@@ -43,24 +43,6 @@ the design table from `Exit`. (hodd-operator, hodd-run)
 `supervisor::run_worker` each carry the same `match`. **Enforce:** `impl From<FatalKind>
 for Exit` and `FatalKind::from_exit`, plus a round-trip test. (hodd-run)
 
-## VAL-003 - `cleanup` and `vss_release` are free-form strings
-
-`Status.cleanup` (`ok|warnings|worker-stuck|vss-unfinished`) and `Status.vss_release`
-(`completed|aborted|unfinished|left|failed`) are `String`s whose allowed values are only in
-doc comments. They are spelled as literals at about ten supervisor sites
-(`supervisor.rs:340,369,377,380,386,387,489,589,781-788`). The `Vec<&str>` plus
-`contains(&"worker-stuck")` ladder is a hand-written ordering. The copies have already
-diverged: design §6.4's schema shows only `ok|warnings`. `commit`, `quality` and `vss` in
-the same struct are already enums. **Enforce:** kebab-case serde enums, with `Cleanup`
-ordered by severity so `max()` replaces the ladder. (hodd-operator, hodd-run)
-
-## VAL-004 - `status.version` is set by the caller and never checked
-
-The literal `1` is at `supervisor.rs:791` and in the test, and `read()` never checks it.
-`Status` also uses `serde(default)` on only some fields, so an older hodd fails on a newer
-file. **Enforce:** `STATUS_VERSION` in `status.rs`, set by a constructor, and `read()`
-refuses an unknown version. (hodd-operator, hodd-run)
-
 ## VAL-005 - Hook environment variable names
 
 `HODD_RUN_ID`, `HODD_PHASE`, `HODD_RESULT` and `HODD_MANIFEST` are literals in
@@ -87,8 +69,8 @@ derives it from the config's parent. The event source `hodd` is spelled at `even
 twice in `register-task.ps1:96-97`, and in design. Drift there is silent, because
 `RegisterEventSourceW` succeeds for an unregistered source. Event ids 1000-1003 live only in
 `eventlog.rs` and design, and whistle consumes them with no shared definition. Proposed fix:
-the script asks the binary; `const SOURCE`; hodd owns event-source registration (in `init`
-or a subcommand). **Enforce:** grep test only, across languages. (hodd-operator)
+the script asks the binary for paths; `const SOURCE` in `eventlog.rs`. **Enforce:** grep test
+only, across languages. (hodd-operator)
 
 ## VAL-008 - Run-tag vocabulary spelled at four or more sites
 
@@ -198,20 +180,11 @@ types are sharded is decided separately: local shards only packs, the cache list
 as sharded. **Enforce:** a `RepoLayout` type as the only path producer and `Id::shard()`,
 plus a text rule against the literals. (repo-storage)
 
-## VAL-018 - Temp-file naming rule has a writer and a recogniser that must agree
+## VAL-019 - One site still spells the crypto overhead as `32`
 
-`backend.rs:207` writes `"{stem}-tmp-"`. `layout.rs:266-272` recognises `64 hex + "-tmp-"`
-with `64` and `5` as bare numbers. If either changes, eviction silently matches nothing.
-The existing test (`layout.rs:430`) builds the name by hand. **Enforce:** shared
-`TEMP_INFIX`/`HEX_LEN`, and a test that feeds the name `AtomicFile::new` produces into
-`is_cache_temp_name`. (repo-storage)
-
-## VAL-019 - Crypto framing sizes spelled at five sites
-
-The 32-byte overhead and 16-byte nonce appear at `aespoly1305.rs:18,20,101,108,135,139`,
-`decrypt.rs:168` and `packfile.rs:27` (`COMP_OVERHEAD`, whose own comment says "TODO: use
-from crypto mod"). **Enforce:** `crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}`. Partly a text rule;
-a bare `32` is too common for a lint. (repo-storage)
+`crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}` now exist in `crypto.rs`, and the AEAD, decrypt and
+packfile sites use them. `BlobLocation::data_length` in `crates/hodd-repo/src/blob.rs` (around
+line 112) still writes the overhead as a bare `32`. (repo-storage)
 
 ## VAL-020 - Error codes have no registry
 
@@ -258,12 +231,16 @@ backend at `repository.rs:240`, `commands/config.rs::save_config`) runs without 
 `DryRunBackend::set_zstd`/`set_extra_verify` decide nothing. **Enforce:** constructor
 arguments (taking the `ConfigFile`), not setters. (repo-storage, repo-datapath)
 
-## VAL-026 - KB/MB defined three times
+## VAL-026 - Binary size units are spelled locally again
 
-`blob/packer.rs` (u32), `repofile/configfile.rs` (u32) and `chunker/rabin.rs` (usize) each
-define them. `DEFAULT_CHUNK_SIZE = 1024 * 1024` sits beside an `MB` it does not use.
-**Enforce:** one module or `bytesize` constants, plus a text rule against `const KB`/`MB`
-elsewhere. (repo-datapath)
+The KB/MB definitions in `packer.rs`, `configfile.rs` and `rabin.rs` were replaced with
+`bytesize::{KIB, MIB}`. Those are `u64`, though, and casting them to `u32`/`usize` trips
+`clippy::cast_possible_truncation`. To clear the lint, the gate fix reintroduced local
+`usize` `KIB`/`MIB` constants in `repofile/configfile.rs` and in the `chunker/rabin.rs` test
+module, and spelled other sizes as shifts (`4076 << 20` in `packer.rs`, `4 << 20`, `32 << 20`,
+`4 << 10`). One home for binary units of the right integer types is still owed. One option is
+a small crate-level `units` module with typed `const`s. **Enforce:** a text rule against local
+`const KIB`/`MIB` declarations outside it. (repo-datapath)
 
 ## VAL-027 - The pack-size ceiling has two owners
 
@@ -271,14 +248,6 @@ elsewhere. (repo-datapath)
 by `size_limit.min(MAX_SIZE)`. The `ConfigOptions` doc says "approximately 4 GiB", so the
 configured default is effectively dead. **Enforce:** a `PackSize` newtype that clamps.
 (repo-datapath)
-
-## VAL-028 - The Rabin window is spelled as `64` and as `6`
-
-`rabin::WINDOW_SIZE = 64` drives the prefill slice, while `chunker.rs` and both tests pass
-`6` (its log2) to `Rabin64::new_with_polynom`. If either changes alone, chunk boundaries
-move, dedup against every snapshot breaks, and no test fails. **Enforce:** `WINDOW_BITS` with
-`WINDOW_SIZE = 1 << WINDOW_BITS`, and `ChunkIter::new` builds the hasher so no other site
-names the window. (repo-datapath)
 
 ## VAL-029 - `ConfigOptions` docs restate the defaults in prose
 
@@ -316,12 +285,6 @@ The four are `excludes::normalise` (letter + `:`), `roots::is_windows_shaped` (l
 or a leading `\`), `fntb::entry_to_glob` (letter + `:\`) and `hodd_vss::path::parse`.
 `normalise` treats FNTB's `?:/x` as relative and turns it into `**/?:/x`. **Enforce:** one
 helper in hodd-vss `path`, plus a text rule on the byte pattern elsewhere. (hodd-source)
-
-## VAL-034 - Exclude match-key normalisation spelled twice
-
-`ExcludeSet::key` and `matching` normalise separately, so `check-config` and the walk share
-no code. **Enforce:** `matching` takes a `&Path` through `key`, with a test that
-`matching(p).is_empty() == !is_excluded(p)` over the preset vectors. (hodd-source)
 
 ## VAL-035 - Preset names: list and match kept in step by hand; `"windows-system"` has three owners
 
@@ -397,19 +360,6 @@ paragraph beneath them. Reword the docs to point at the code. **Enforce:** not m
 would make `bindings_are_current` fail with no pointer to the cause. `brokkr.toml`'s
 `packages` lists every member except `vss-bindgen` by hand. **Enforce:** run rustfmt with the
 workspace config; use an exclude form if brokkr has one. (vss-tooling)
-
-## VAL-044 - Interop release versions spelled in the script and the test
-
-`fetch-interop-bins.sh` (`restic=0.20.0`, `rest_server=0.15.0`) and `rest_server.rs:20-21`
-(the full names, including the `_linux_amd64` suffix and the tarball layout) are kept in step
-by a comment. Drift fails loudly. **Enforce:** one versions file, sourced by the script and
-`include_str!`ed by the test. (vss-tooling, hodd-run)
-
-## VAL-045 - `BACKSLASH` defined three times, component splitting twice
-
-`path.rs:5`, `plan.rs:7` and `volume.rs:18` each define `BACKSLASH`, and
-`plan.rs::split_components` duplicates `split_volume_path`'s tail. Put both in `path`.
-**Enforce:** a text rule. (vss-tooling)
 
 ## VAL-046 - `HODD_FAKE_VSS*` names and resolution rule
 

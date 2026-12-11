@@ -47,13 +47,6 @@ does not go through `retry`, so one transient error at start is an immediate exi
 the next request would have been retried five times. Proposed fix: probe via `retry`, with
 404/401/403 permanent. (hodd-run)
 
-## POL-004 - Four bounded body readers in `rest.rs`
-
-`read_body`, `read_file_body`, `body_differs` and `ListingBody::refill` each re-implement
-`take(max + 1)`, the `Interrupted` retry, a 64 KiB chunk and the whole-body deadline
-(`check_deadline` and `ListingBody::deadline` duplicate each other). **Enforce:** one
-`BoundedBody<R>` with its own test suite. (hodd-run)
-
 ## POL-005 - Whole-file read ceilings chosen per caller, mostly none
 
 `stream_all` and `find_key` use the listed size. `Repository::open` reads the config with

@@ -174,11 +174,11 @@ impl ExcludeSet {
         self.set.is_match(Self::key(original))
     }
 
-    /// The `(origin, glob)` pairs that match a path string (for `hodd check-config`).
+    /// The `(origin, glob)` pairs that match an original path (for `hodd check-config`).
     #[must_use]
-    pub fn matching(&self, original: &str) -> Vec<(String, String)> {
+    pub fn matching(&self, original: impl AsRef<Path>) -> Vec<(String, String)> {
         self.set
-            .matches(original.replace('\\', "/"))
+            .matches(Self::key(original.as_ref()))
             .into_iter()
             .map(|i| self.patterns[i].clone())
             .collect()
@@ -274,6 +274,24 @@ mod tests {
         assert!(hit(&s, r"D:\SQL\Data\Timpex.mdf"));
         assert!(hit(&s, r"D:\SQL\Log\Timpex_log.LDF"));
         assert!(!hit(&s, r"D:\HoddStage\sql\Timpex.bak"));
+    }
+
+    #[test]
+    fn matching_and_is_excluded_share_the_key_for_presets() {
+        for &name in PRESET_NAMES {
+            let s = set(&[name], &[]);
+            for pattern in preset(name).unwrap() {
+                let sample = normalise(pattern)
+                    .replace("**", "sample")
+                    .replace('*', "candidate");
+                let path = Path::new(&sample);
+                assert_eq!(
+                    s.matching(path).is_empty(),
+                    !s.is_excluded(path),
+                    "preset {name}, pattern {pattern}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,11 +2,18 @@
 //!
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
 
-const BACKSLASH: u16 = b'\\' as u16;
+pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
 const COLON: u16 = b':' as u16;
 const DOT: u16 = b'.' as u16;
 const SPACE: u16 = b' ' as u16;
+
+pub(crate) fn split_components(s: &[u16]) -> Vec<Vec<u16>> {
+    s.split(|&c| c == BACKSLASH)
+        .filter(|c| !c.is_empty())
+        .map(<[u16]>::to_vec)
+        .collect()
+}
 
 /// Why a path was rejected by [`parse`]. After `parse`, a path has one meaning to both Win32
 /// and the mapper; everything ambiguous is refused.
@@ -187,6 +194,9 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
     Ok(ParsedPath { drive, components })
 }
 
+// Win32 also recognizes CONIN$/CONOUT$ and superscript COM/LPT digits as DOS devices. We do
+// not reject them: source opens use `\\?\` and shadow results use `\\?\GLOBALROOT`, which
+// bypass Win32's DOS-device path parsing.
 const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
 
 fn check_component(c: &[u16]) -> Result<(), PathError> {

@@ -118,6 +118,31 @@ fn blocked_root_is_an_error() {
 }
 
 #[test]
+fn roots_are_exempt_from_excludes_but_children_are_not() {
+    let fix = fixture();
+    fs::write(fix.path().join("data/.nobackup"), b"").unwrap();
+    let roots = parse_roots(&["/orig/data", "/orig/other.txt"]).unwrap();
+    let excludes = ExcludeSet::compile(&ExcludeRules {
+        globs: vec!["/orig/data".into()],
+        if_present: vec![".nobackup".into()],
+        larger_than: Some(0),
+        ..ExcludeRules::default()
+    })
+    .unwrap();
+    let src = ShadowSource::new(roots, PrefixResolver::new("/orig", fix.path()), excludes);
+    let paths: Vec<_> = src
+        .entries()
+        .map(|item| item.unwrap().path.display().to_string())
+        .collect();
+
+    let has = |wanted: &str| paths.iter().any(|path| path == wanted);
+    assert!(has("/orig/data"));
+    assert!(has("/orig/data/.nobackup"));
+    assert!(has("/orig/other.txt"));
+    assert!(!has("/orig/data/A.txt"));
+}
+
+#[test]
 fn archive_records_original_paths() {
     let fix = fixture();
     let repo_dir = tempfile::tempdir().unwrap();

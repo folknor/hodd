@@ -47,12 +47,8 @@ pub(crate) type PackerResult<T> = Result<T, Box<PackerErrorKind>>;
 pub(super) mod constants {
     use std::time::Duration;
 
-    /// Kilobyte in bytes
-    pub(super) const KB: u32 = 1024;
-    /// Megabyte in bytes
-    pub(super) const MB: u32 = 1024 * KB;
     /// The absolute maximum size of a pack: including headers it should not exceed 4 GB
-    pub(super) const MAX_SIZE: u32 = 4076 * MB;
+    pub(super) const MAX_SIZE: u32 = 4076 << 20;
     /// The maximum number of blobs in a pack
     pub(super) const MAX_COUNT: u32 = 10_000;
     /// The maximum age of a pack

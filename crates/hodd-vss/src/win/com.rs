@@ -50,6 +50,8 @@ impl Drop for ComGuard {
     }
 }
 
+// hodd's command path creates one VSS set per process, so a failed first result is not
+// retried during that run. Keep the process-wide initialization result shared by callers.
 static SECURITY: OnceLock<i32> = OnceLock::new();
 
 /// Applies the COM security choice. Returns a warning to record, if any.

@@ -16,6 +16,18 @@
 # Runs as SYSTEM (NT AUTHORITY\SYSTEM must be sysadmin on the instance), and the SQL Server
 # service account must be able to write -Stage. Unproven until run on a SQL host.
 
+# System.Data.SqlClient remains the provider used by this PowerShell 7 deployment. Moving to
+# Microsoft.Data.SqlClient requires packaging its assembly with the hook.
+#
+# The SQL service, not this process, opens backup files. A trustworthy write preflight would
+# have to issue a real BACKUP (and add a backup-history row); checking this process's ACLs
+# cannot establish the service token's effective access. Let the first real BACKUP report it.
+#
+# Keep the SQL command timeout unbounded: the hook deadline is external and is not passed to
+# this script, so a fixed per-command limit could cancel a valid long backup without matching
+# the total hook budget. A hard-killed hook still cannot cancel SQL Server's request.
+
+#Requires -Version 7.0
 [CmdletBinding()]
 param(
     [string]$Instance = '.',
@@ -53,7 +65,15 @@ function Get-Column([string]$sql) {
     return , $out
 }
 
+$login = (Get-Column "SELECT SUSER_SNAME()")[0]
+$isSysadmin = (Get-Column "SELECT IS_SRVROLEMEMBER(N'sysadmin')")[0]
+if ($isSysadmin -ne 1) {
+    throw "SQL login '$login' is not a sysadmin on instance '$Instance'"
+}
+
 if ($Databases.Count -eq 0) {
+    # This includes all online user databases, including distribution and SSISDB-style
+    # databases. Use -Databases when a host needs a narrower selection.
     $Databases = Get-Column "SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND source_database_id IS NULL ORDER BY name"
 }
 
@@ -76,8 +96,10 @@ foreach ($db in $Databases) {
 }
 $conn.Close()
 
-# Leftovers of failed earlier runs.
-Get-ChildItem -LiteralPath $Stage -Filter '*.bak.partial' | Remove-Item -Force
+# Do not sweep partials from earlier runs. A killed hook may leave SQL Server writing one;
+# deleting it can discard a still-running backup, and even a sharing violation would fail
+# this hook before its manifest is written. Remove leftovers manually after confirming that
+# no SQL BACKUP is still writing them.
 
 $doc = [ordered]@{ run_id = $runId; files = $files }
 $doc | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM

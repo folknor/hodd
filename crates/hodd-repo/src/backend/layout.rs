@@ -11,9 +11,9 @@ use std::{
 use log::{debug, warn};
 
 use crate::{
-    backend::FileType,
+    backend::{FileType, TEMP_INFIX},
     error::{ErrorKind, RusticError, RusticResult},
-    id::Id,
+    id::{Id, constants::HEX_LEN},
 };
 
 fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<RusticError> {
@@ -264,11 +264,11 @@ pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_hours(24);
 /// Whether `name` is a temporary file name `write_atomically` gives a cache file:
 /// `<64 lowercase hex>-tmp-<suffix>`.
 fn is_cache_temp_name(name: &str) -> bool {
-    name.len() > 64 + 5
-        && name.as_bytes()[..64]
+    name.len() > HEX_LEN + TEMP_INFIX.len()
+        && name.as_bytes()[..HEX_LEN]
             .iter()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        && name[64..].starts_with("-tmp-")
+        && name.as_bytes()[HEX_LEN..].starts_with(TEMP_INFIX.as_bytes())
 }
 
 /// Best-effort eviction of stale temporary files in a cache laid out as
@@ -361,7 +361,7 @@ mod tests {
     use super::*;
 
     fn hex(c: char) -> String {
-        std::iter::repeat_n(c, 64).collect()
+        std::iter::repeat_n(c, HEX_LEN).collect()
     }
 
     #[test]
@@ -446,5 +446,13 @@ mod tests {
         assert!(!leftover.exists());
         assert!(file.exists());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn cache_temp_name_matches_atomic_file_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = super::super::AtomicFile::new(tmp.path(), &hex('a')).unwrap();
+        let name = file.tmp.path().file_name().unwrap().to_str().unwrap();
+        assert!(is_cache_temp_name(name));
     }
 }

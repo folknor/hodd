@@ -1,8 +1,8 @@
 //! Windows integration tests. Every test is `#[ignore]`: run explicitly with
 //! `-- --ignored` on an elevated test VM, never first on a production server.
 //! Fixtures (VHDX mounts, exclusive-open files, SQL host) are described in
-//! docs/design-vss.md §10; tests needing a fixture read its location from the environment and
-//! are skipped when it is unset.
+//! docs/design-vss.md §10; fixture-dependent tests require their environment paths when
+//! explicitly run with `-- --ignored`.
 #![cfg(windows)]
 
 use std::path::PathBuf;
@@ -81,9 +81,8 @@ fn inventory_contains_system_writer() {
 #[test]
 #[ignore = "needs an elevated Windows VM with the C -> V1 -> V2 VHDX fixture"]
 fn two_hop_mount_resolves_to_child_shadow() {
-    let Ok(dir) = std::env::var("HODD_VSS_MOUNT_FIXTURE") else {
-        return;
-    };
+    let dir = std::env::var("HODD_VSS_MOUNT_FIXTURE")
+        .expect("set HODD_VSS_MOUNT_FIXTURE when running this ignored fixture test");
     let dir = PathBuf::from(dir);
     let set = SnapshotSet::for_paths(&[&dir], &opts()).expect("create");
     assert!(set.snapshots().len() >= 3);

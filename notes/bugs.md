@@ -47,10 +47,10 @@ so that Linux can test it. (hodd-source)
 ## BUG-003 - `Users\*` presets and FNTB `$UserProfile$` match at any depth
 
 `USER_CACHES`/`ONEDRIVE` and FNTB's `$UserProfile$` produce a relative `Users\*`.
-`excludes::normalise` turns that into `**/Users/*/…`, which matches at any depth. On a file
+`excludes::normalise` turns that into `**/Users/*/...`, which matches at any depth. On a file
 server that keeps redirected folders under a share called `Users`, for example
 `D:\Shares\Users\anna\AppData\Local\Temp`, those paths are excluded. The profile root is
-also really `HKLM\…\ProfileList\ProfilesDirectory`. Proposed fix: resolve the profiles
+also really `HKLM\...\ProfileList\ProfilesDirectory`. Proposed fix: resolve the profiles
 directory (and `%SystemRoot%`, see HOST entries) once in the supervisor and pass both to
 `ExcludeSet::compile`. (hodd-source)
 
@@ -67,17 +67,16 @@ whose lookup panics on user-scope names. The run hunter also noted that status d
 which environment was used, and that design §4.1 accepts the behaviour. (hodd-source,
 hodd-run)
 
-## BUG-005 - A `.nobackup` marker in a root silently drops the root
+## BUG-005 - Design does not state that roots are exempt from every exclude
 
-`visit` skips glob excludes for roots (`!is_root`), but `list()` still applies
-`excluded_by_marker` to them. A root containing the marker returns `Ok(None)`. The path
-stays in `snap.paths`, and nothing warns and nothing errors. Decide whether roots are exempt
-from all excludes or from none, state it, and pin it with a walk test. (hodd-source)
+The code now exempts selected roots from glob, marker and size excludes, while still applying
+those rules to the entries below a root, and a walk test pins it. `docs/design.md` §2 does not
+yet say this policy covers all three kinds of exclude. (hodd-source)
 
 ## BUG-006 - Each blocked root is reported three times
 
 `ShadowWalk::dir` (`source.rs:322-335`) records `Notes::blocked_root` and also returns
-`Err("root … is blocked")`. hodd-repo counts the `Err` in `error_count`, and the worker logs
+`Err("root ... is blocked")`. hodd-repo counts the `Err` in `error_count`, and the worker logs
 and stores it. Then `supervisor.rs:672-675` adds `root {root} was blocked` from
 `blocked_roots`. Status lists the same event twice in `errors`, in two wordings, and
 `error_count` includes it as well. Proposed fix: one channel, through a single `WalkEvent`
@@ -91,25 +90,6 @@ resolve at debug, then skips it. `SeBackupPrivilege` is enabled only in the work
 overlap protection for that root, with no warning. The doc claims "the walk reports it", but
 the walk reports only missing roots. Proposed fix: enable the privileges before the check,
 or return the skipped roots and have the supervisor warn. (hodd-source)
-
-## BUG-008 - Pre-1970 timestamps dropped silently
-
-`sys/unix.rs:71-75` returns `None` for negative seconds, and `source.rs:216` drops any time
-jiff rejects. The node then has no `mtime`, which changes parent matching for that file on
-every run. Proposed fix: compute `UNIX_EPOCH - Duration`, and add a note when a time is
-dropped. The hunter did not check the Windows `filetime_to_system_time` path. (hodd-source)
-
-## BUG-009 - Run-level errors are truncated out of status by per-file errors
-
-In `run_worker`, `self.errors.extend(r.errors)` adds up to `MAX_ERRORS` (20) worker errors.
-Only after that come `root … was blocked`, `artifact … missing from the snapshot` and
-`worker did not check every manifest artifact`, and `finish` then does
-`truncate(MAX_ERRORS)` (`supervisor.rs:779`). A run with 20 unreadable files and a missing
-SQL artifact exits 3 with a status that never mentions the artifact. Errors get no "N more"
-line, although warnings do. The operator hunter reports the same mechanism as `MAX_ERRORS`
-meaning two different things in the two processes. Proposed fix: keep run-level errors
-separate (or first), cap only the per-file list, and use a bounded collection type with an
-overflow count. Pin it with an e2e test. (hodd-run, hodd-operator)
 
 ## BUG-010 - `try_wait` error breaks the worker loop without killing the worker
 
@@ -168,17 +148,6 @@ also inherit cwd, so a relative write lands in System32. Proposed fix: canonical
 config path and resolve every relative path against its directory (or refuse relative
 paths), and set the hook `current_dir(run_dir)`. (hodd-operator)
 
-## BUG-016 - Scheduled runs discard the hodd log
-
-`logging.rs` writes only to stderr. Task Scheduler does not capture it, and the worker
-inherits that stderr. Every log line of a scheduled run goes nowhere, so the only record is
-`status.json` (the last run, 20 errors) and one event. Refusals before status is written
-(`no-start-after`, lock held, config load failure) leave no trace at all, not even an event.
-Log lines also have no timestamp and no run id. Proposed fix: the supervisor writes
-`<run_dir>/hodd.log` (tee stderr and pipe the worker's stderr into it), with RFC 3339 times
-and the run id, plus an event for pre-status refusals. Pin it with an e2e test.
-(hodd-operator, hodd-run)
-
 ## BUG-017 - Worker verbosity is not propagated
 
 `spawn_worker` runs `<exe> worker` with no `-v` (`supervisor.rs:500-501`), so `hodd -vv
@@ -192,7 +161,7 @@ debug line in e2e. (hodd-operator, hodd-run)
 in UTF-16 units. A message of non-BMP characters goes over the limit, the call fails, and
 the failure is logged to stderr, which nobody sees (BUG-016). The truncated message is also
 invalid JSON for whistle. Proposed fix: count `encode_utf16()`, and trim `errors`/`warnings`
-instead of the string. A test with `"😀".repeat(...)` pins it. (hodd-operator)
+instead of the string. A test with `"<4-byte emoji>".repeat(...)` pins it. (hodd-operator)
 
 ## BUG-019 - Reconciled runs report reconciliation time as `last_success.time`
 
@@ -209,39 +178,20 @@ ExecutionTimeLimit then kills hodd before hodd's own deadline. The PS TOML reade
 dotted keys, inline tables and literal strings. Proposed fix (also VAL entry): the script
 asks `hodd check-config` for the effective value. (hodd-operator)
 
-## BUG-021 - `sql-backup.ps1` needs PowerShell 7 but does not say so, and its cleanup can discard good work
+## BUG-021 - Design still promises that `sql-backup.ps1` deletes old partial files
 
-`-Encoding utf8NoBOM` requires PS 6+. Under 5.1 the script throws at the very end, after
-every backup has run, so no manifest is written and the hook fails. There is no
-`#Requires -Version 7.0`, and `register-task.ps1` targets 5.1. The success-path
-`Remove-Item *.bak.partial` deletes partial files of any run, including one still being
-written by a killed earlier run's server-side BACKUP (BUG-014). The sharing violation throws
-under `ErrorActionPreference = 'Stop'`, after the backups succeeded and before the manifest
-is written. (hodd-operator)
+The script now carries `#Requires -Version 7.0` and no longer deletes `*.bak.partial` on
+success. A killed hook may leave SQL Server still writing one, so stale partials are kept for
+manual cleanup. `docs/design.md` (around the hook description, "delete older ones") still
+promises the deletion. Either the design is reworded, or a safe deletion rule is found, such
+as deleting only partials older than any possible running backup. (hodd-operator)
 
-## BUG-022 - REST retry treats 408 and 429 as permanent
+## BUG-024 - Plain password files with invalid UTF-8 are rejected, while restic accepts them
 
-`impl Transient for reqwest::Error`: `s.is_client_error() || s == 507`. A rate-limiting
-proxy then fails the run on the first 429. Proposed fix: an explicit status table with a
-unit test per code. (hodd-run)
-
-## BUG-023 - `hodd password set` echoes the password on Linux
-
-The `password.rs` Unix `echo_off` comment says "No termios without libc", but `libc` is a
-`cfg(unix)` dependency (`interrupt.rs` uses it). Input is echoed. (hodd-run)
-
-## BUG-024 - `password::load` does not trim whitespace like restic
-
-restic's `--password-file` trims surrounding whitespace. A plain password file with a
-trailing space then opens in one tool and not in the other. Plain files are the format the
-interop tests use. (hodd-run)
-
-## BUG-025 - `password::store` temp file collides with a crashed earlier run's
-
-The temp name is `.{name}.tmp-{pid}` with `create_new`. A file left by a crash whose pid is
-later reused makes `password set` fail with "file exists", and nothing cleans it up. The
-function also does not create the parent directory or fsync the directory after the rename
-(Unix). (hodd-run)
+Whitespace trimming, BOM stripping and UTF-16 decoding now match restic. hodd still rejects a
+plain password file containing invalid UTF-8 bytes, which restic passes through as raw bytes,
+because hodd's password API is `String`. Such a repository opens in restic and not in hodd.
+(hodd-run)
 
 ## BUG-026 - `spawn_worker` leaves the child running when the job write fails (Linux)
 
@@ -257,34 +207,6 @@ errors and a directory named `config` all become `Exit::RepoMissing` (exit 10). 
 rule (`local.rs:213-245`) reports those as errors. Proposed fix: probe through
 `LocalBackend::list(FileType::Config)`, with a test against an unreadable root.
 (repo-storage)
-
-## BUG-028 - The cache creates shards that its own listing refuses
-
-`cache.rs:787-800` uses `create_dir_all`, which follows links and accepts an uppercase shard.
-The strict listing at `cache.rs:567` then refuses that shard, which disables
-`remove_not_in_list` for the type until someone fixes the directory by hand. On NTFS that
-can happen through case-insensitivity. Proposed fix: the cache uses `ensure_shard_dir`.
-(repo-storage)
-
-## BUG-029 - One undeletable cache file stops the purge for its type
-
-`Cache::remove_not_in_list` (`cache.rs:582-598`) returns at the first failed `remove`, and
-the caller only warns. A file held open by antivirus stops eviction of every later id.
-Proposed fix: attempt every removal and collect the errors. (repo-storage)
-
-## BUG-030 - u32 arithmetic on index data can overflow
-
-`packfile.rs:152-158` (`length + ENTRY_LEN`) and the `pack_size` fold (`:185-189`) add `u32`
-values read from index files. That panics in debug builds and wraps in release (no
-`overflow-checks`). `binarysorted.rs:216` widens to u64 only after the addition. Proposed
-fix: compute in u64, or `checked_add` and refuse the entry, held by
-`clippy::arithmetic_side_effects` on `repofile/` and `index/`. (repo-storage)
-
-## BUG-031 - `IndexBlob`'s `Eq` and `Ord` disagree
-
-`IndexBlob` derives `PartialEq`/`Eq` over all fields but orders by location only
-(`indexfile.rs:124-166`). Two blobs at one location with different ids are unequal yet
-compare `Equal`, which breaks what `BTreeSet` and `sort`+`dedup` rely on. (repo-storage)
 
 ## BUG-032 - On Windows, names with unpaired surrogates collapse to the same node name
 
@@ -329,12 +251,6 @@ If `rename` fails (on Windows a reader holding `status.json` without `FILE_SHARE
 makes `MoveFileExW` fail), `.status.json.tmp-<pid>` is left behind and accumulates. The
 parent directory is not fsynced either. (hodd-operator)
 
-## BUG-038 - `win32_err` reads the last error after allocating
-
-`win32_err` builds `path: Some(to_path(path))` before `source: io::Error::last_os_error()`.
-Struct fields evaluate in source order, and nothing guarantees the allocation leaves the
-last error alone. Proposed fix: capture `last_os_error()` first. (vss-tooling)
-
 ## BUG-039 - windows-bindgen 0.103 output runs against windows-core 0.101
 
 The workspace pins `windows-bindgen = "=0.103.1"` and `windows-core = "0.101.0"`, and
@@ -343,12 +259,6 @@ unversioned surface. design-vss §2.1/§8 say both are `=0.101.0` "because all w
 crates share the number", and the Rust-1.95 note refers to a version nobody uses. The code
 type-checks in the lint sweep but has never been linked or run. Proposed fix: a check that
 both crates share a release number. (vss-tooling)
-
-## BUG-040 - Unset `HODD_VSS_MOUNT_FIXTURE` makes a test pass instead of skip
-
-`two_hop_mount_resolves_to_child_shadow` returns early, so it counts as passed, while the
-module doc says such tests are skipped. A VM run without the fixture claims mount coverage
-it does not have. (vss-tooling)
 
 ## BUG-041 - Fault-injection statics race between parallel Windows tests
 
@@ -386,6 +296,13 @@ true, and forces a config rewrite. This is latent because hodd never calls `appl
 `archiver.rs:236` `expect`s a parent. hodd never sets `as_path` and always passes roots, so
 this is latent (see DEAD entries). Proposed fix: a `NonEmpty` root list, and refuse `as_path`
 with more than one root. (repo-datapath)
+
+## BUG-047 - `BlobLocation`'s `Eq` and `Ord` disagree
+
+`BlobLocation` (`crates/hodd-repo/src/blob.rs`, around line 103) orders by offset only while
+its `Eq` compares every field. That is the same contract break that was just fixed for
+`IndexBlob`. `IndexBlob` no longer relies on it, because it compares location fields directly,
+but any other sort, dedup or `BTreeSet` use of `BlobLocation` does. (wave-1 lateral finding)
 
 ## BUG-046 - `ShadowMap::resolve` panics on an unvalidated deserialised map
 

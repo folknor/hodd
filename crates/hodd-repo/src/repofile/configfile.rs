@@ -15,15 +15,16 @@ use crate::{
 };
 
 pub(super) mod constants {
-
-    pub(super) const KB: u32 = 1024;
-    pub(super) const MB: u32 = 1024 * KB;
+    /// One kibibyte.
+    const KIB: usize = 1 << 10;
+    /// One mebibyte.
+    const MIB: usize = 1 << 20;
 
     /// Default Tree size
-    pub(super) const DEFAULT_TREE_SIZE: u32 = 4 * MB;
+    pub(super) const DEFAULT_TREE_SIZE: u32 = 4 << 20;
 
     /// Default Data size
-    pub(super) const DEFAULT_DATA_SIZE: u32 = 32 * MB;
+    pub(super) const DEFAULT_DATA_SIZE: u32 = 32 << 20;
 
     /// the default factor used for repo-size dependent pack size.
     /// 32 * sqrt(reposize in bytes) = 1 MB * sqrt(reposize in GB)
@@ -33,11 +34,11 @@ pub(super) mod constants {
     pub(super) const DEFAULT_SIZE_LIMIT: u32 = u32::MAX;
 
     /// The default (average) size of a chunk = 1 MiB.
-    pub(super) const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
+    pub(super) const DEFAULT_CHUNK_SIZE: usize = MIB;
     /// The default minimum size of a chunk = 512 kiB.
-    pub(super) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * 1024;
+    pub(super) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * KIB;
     /// The default maximum size of a chunk = 8 MiB.
-    pub(super) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * 1024 * 1024;
+    pub(super) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * MIB;
 }
 
 define_new_id_struct!(RepositoryId, "repository");

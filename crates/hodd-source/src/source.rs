@@ -213,8 +213,22 @@ pub struct ShadowWalk<R> {
 
 type Item = RusticResult<ReadSourceEntry<BackupFile>>;
 
-fn timestamp(t: Option<SystemTime>) -> Option<Timestamp> {
-    t.and_then(|t| Timestamp::try_from(t).ok())
+fn timestamp(
+    t: Option<SystemTime>,
+    original: &Path,
+    field: &str,
+    notes: &Notes,
+) -> Option<Timestamp> {
+    t.and_then(|t| match Timestamp::try_from(t) {
+        Ok(t) => Some(t),
+        Err(_) => {
+            notes.warn(format!(
+                "{}: {field} timestamp is outside the supported range and was omitted",
+                original.display()
+            ));
+            None
+        }
+    })
 }
 
 fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node {
@@ -231,9 +245,9 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     let meta = Metadata {
         extended_attributes,
         mode: Some(st.mode),
-        mtime: timestamp(st.mtime),
-        atime: timestamp(st.atime),
-        ctime: timestamp(st.ctime),
+        mtime: timestamp(st.mtime, original, "mtime", notes),
+        atime: timestamp(st.atime, original, "atime", notes),
+        ctime: timestamp(st.ctime, original, "ctime", notes),
         uid: st.uid,
         gid: st.gid,
         inode: st.id.index,
@@ -258,6 +272,7 @@ impl<R: Resolver> ShadowWalk<R> {
         read: &Path,
         original: &Path,
         at: Option<(&sys::Dir, &std::ffi::OsStr, &Path, FileId)>,
+        is_root: bool,
     ) -> Result<Option<(sys::Dir, Vec<OsString>)>, Box<RusticError>> {
         let dir = match at {
             Some((parent, name, joined, expect)) if joined == read => {
@@ -267,11 +282,11 @@ impl<R: Resolver> ShadowWalk<R> {
         }
         .map_err(|e| io_error(original, "open directory", e))?;
         let mut names = sys::read_dir(&dir).map_err(|e| io_error(original, "list", e))?;
-        if self
+        let excluded_by_marker = self
             .shared
             .excludes
-            .excluded_by_marker(names.iter().map(OsString::as_os_str))
-        {
+            .excluded_by_marker(names.iter().map(OsString::as_os_str));
+        if !is_root && excluded_by_marker {
             return Ok(None);
         }
         names.sort();
@@ -304,7 +319,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     (Some((d, n, joined)), Some(st)) => Some((d, n, joined, st.id)),
                     _ => None,
                 };
-                match self.list(&read, &original, at) {
+                match self.list(&read, &original, at, is_root) {
                     Err(e) => Some(Err(e)),
                     Ok(None) => None,
                     Ok(Some((dir, names))) => {
@@ -346,6 +361,7 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
+        // Selected roots are explicit backup targets; exclusions apply to entries below them.
         if !is_root && self.shared.excludes.is_excluded(&original) {
             return None;
         }
@@ -362,12 +378,12 @@ impl<R: Resolver> ShadowWalk<R> {
                 return self.dir(original, Some(&st), is_root, at.map(|(d, n)| (d, n, read)));
             }
             Kind::File => {
-                if self
+                let exceeds_size_limit = self
                     .shared
                     .excludes
                     .larger_than()
-                    .is_some_and(|max| st.size > max)
-                {
+                    .is_some_and(|max| st.size > max);
+                if !is_root && exceeds_size_limit {
                     return None;
                 }
                 (
@@ -441,5 +457,31 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrepresentable_timestamp_is_omitted_with_a_warning() {
+        let notes = Notes::default();
+        let far_future = SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(300_000_000_000))
+            .expect("the test timestamp is representable by SystemTime");
+
+        assert!(
+            timestamp(
+                Some(far_future),
+                Path::new("/original/file"),
+                "mtime",
+                &notes
+            )
+            .is_none()
+        );
+        let (warnings, total) = notes.warnings();
+        assert_eq!(total, 1);
+        assert!(warnings[0].contains("/original/file: mtime timestamp"));
     }
 }

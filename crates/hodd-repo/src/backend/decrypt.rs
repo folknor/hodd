@@ -14,7 +14,7 @@ use crate::{
         WriteBackend,
     },
     blob::BlobLocation,
-    crypto::{CryptoKey, hasher::hash},
+    crypto::{CryptoKey, OVERHEAD, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::RepoFile,
@@ -165,7 +165,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         blob_id: &Id,
     ) -> RusticResult<Bytes> {
         // nonce and MAC; anything shorter is a corrupt index entry
-        if location.length < 32 {
+        if location.length < OVERHEAD {
             return Err(RusticError::new(
                 ErrorKind::Verification,
                 "Blob {blob_id} in {tpe}:{id} at {location} is shorter than the encryption overhead. The index is damaged.",

@@ -1,7 +1,7 @@
 //! Interop against a real `rest-server --append-only` with stock `restic` (docs/design.md
-//! §12). Runs on every check against the release binaries in `research/bin/`; a missing
-//! binary fails the test. Fetch them with `scripts/fetch-interop-bins.sh`.
-#![cfg(unix)]
+//! §12). On Linux x86_64, runs against release binaries in `interop-bin/`; a missing binary
+//! fails the test. Fetch them with `scripts/fetch-interop-bins.sh`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::io::{Read, Write};
@@ -15,14 +15,31 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// The pinned release binaries, relative to `research/bin/`. Keep in step with
-/// `scripts/fetch-interop-bins.sh`.
-const RESTIC: &str = "restic_0.20.0_linux_amd64";
-const REST_SERVER: &str = "rest-server_0.15.0_linux_amd64/rest-server";
+/// Release versions shared with `scripts/fetch-interop-bins.sh`.
+const INTEROP_VERSIONS: &str = include_str!("../../../scripts/interop-versions.env");
+
+fn release_version(key: &str) -> &str {
+    INTEROP_VERSIONS
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(name, version)| (name == key).then_some(version))
+        .expect("interop release version is defined")
+}
+
+fn restic_binary() -> String {
+    format!("restic_{}_linux_amd64", release_version("RESTIC_VERSION"))
+}
+
+fn rest_server_binary() -> String {
+    format!(
+        "rest-server_{}_linux_amd64/rest-server",
+        release_version("REST_SERVER_VERSION")
+    )
+}
 
 fn tool(rel: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../research/bin")
+        .join("../../interop-bin")
         .join(rel);
     assert!(
         path.is_file(),
@@ -47,7 +64,7 @@ fn start_server(data: &Path) -> (Server, String) {
         .local_addr()
         .unwrap()
         .port();
-    let child = Command::new(tool(REST_SERVER))
+    let child = Command::new(tool(&rest_server_binary()))
         .args(["--append-only", "--no-auth", "--listen"])
         .arg(format!("127.0.0.1:{port}"))
         .arg("--path")
@@ -67,7 +84,7 @@ fn start_server(data: &Path) -> (Server, String) {
 }
 
 fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
-    let out = Command::new(tool(RESTIC))
+    let out = Command::new(tool(&restic_binary()))
         .arg("-r")
         .arg(repo)
         .arg("--password-file")

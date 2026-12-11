@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt::{self, Display},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::PathBuf,
@@ -15,7 +16,7 @@ use crate::{
     backend::{
         AtomicFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
         check_id,
-        layout::{STALE_TEMP_AGE, list_files, remove_stale_cache_temps},
+        layout::{STALE_TEMP_AGE, ensure_shard_dir, list_files, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
     crypto::hasher::Hasher,
@@ -23,6 +24,21 @@ use crate::{
     id::Id,
     repofile::configfile::RepositoryId,
 };
+
+#[derive(Debug)]
+struct CacheRemovalErrors(Vec<RusticError>);
+
+impl Display for CacheRemovalErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} cache file(s) could not be removed", self.0.len())?;
+        for (index, error) in self.0.iter().enumerate() {
+            write!(f, "\n{}: {error}", index + 1)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CacheRemovalErrors {}
 
 /// Backend that caches data.
 ///
@@ -579,20 +595,33 @@ impl Cache {
     /// # Errors
     ///
     /// * If the cache directory could not be read.
+    /// * If one or more cache files could not be removed (all removals are attempted).
     pub fn remove_not_in_list(&self, tpe: FileType, list: &Vec<(Id, u32)>) -> RusticResult<()> {
         let mut list_cache = self.list_with_size(tpe)?;
+        let mut errors = Vec::new();
         // remove present files from the cache list
         for (id, size) in list {
             if let Some(cached_size) = list_cache.remove(id)
                 && &cached_size != size
             {
                 // remove cache files with non-matching size
-                self.remove(tpe, id)?;
+                if let Err(err) = self.remove(tpe, id) {
+                    errors.push(*err);
+                }
             }
         }
         // remove all remaining (i.e. not present in repo) cache files
         for id in list_cache.keys() {
-            self.remove(tpe, id)?;
+            if let Err(err) = self.remove(tpe, id) {
+                errors.push(*err);
+            }
+        }
+        if !errors.is_empty() {
+            return Err(RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to remove some files from the cache.",
+                CacheRemovalErrors(errors),
+            ));
         }
         Ok(())
     }
@@ -786,15 +815,20 @@ impl Cache {
     /// Creates the directory of the given file if it does not exist, and returns it.
     fn create_dir(&self, tpe: FileType, id: &Id) -> RusticResult<PathBuf> {
         let dir = self.dir(tpe, id);
-        fs::create_dir_all(&dir).map_err(|err| {
+        let type_dir = self.path.join(tpe.dirname());
+        fs::create_dir_all(&type_dir).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to create directories at `{path}`",
                 err,
             )
-            .attach_context("path", dir.display().to_string())
+            .attach_context("path", type_dir.display().to_string())
             .attach_context("tpe", tpe.to_string())
             .attach_context("id", id.to_string())
+        })?;
+        ensure_shard_dir(&dir).map_err(|err| {
+            err.attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())
         })?;
         Ok(dir)
     }

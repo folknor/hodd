@@ -43,6 +43,19 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
 - rustls `ring` provider is deprecated in 0.23.48 (no post-quantum kex); revisit the
   REST backend's TLS provider once aws-lc cross-builds for the Windows target.
 - M6: `hodd restore` (stock `restic restore` covers it today).
+- A per-run log file. `logging.rs` writes only to stderr, which Task Scheduler discards, so a
+  scheduled run's log lines (and the worker's) go nowhere. Proposal: the supervisor writes
+  `<run_dir>/hodd.log` (tee stderr, pipe the worker's stderr into it), with RFC 3339 times
+  and the run id on every line. Also emit an event for refusals that happen before status is
+  written (`no-start-after`, lock held, config load failure).
+- Distinct `hodd status` exit codes. Today a missing file, an unparsable file, a config
+  error, a bad `--max-age` and "too old" all exit 1, so a check script cannot tell "never
+  ran" from "stale" from "typo". This would be a new contract with monitoring; also document
+  clap's exit 2 in design §6.3.
+- hodd owns event-source registration (in `init`, or a subcommand) instead of
+  `register-task.ps1`. While the script owns it, `check-config` could check the
+  `EventLog\Application\hodd` registry key, because an unregistered source fails silently
+  ("description cannot be found").
 
 ## Open questions for the owner
 

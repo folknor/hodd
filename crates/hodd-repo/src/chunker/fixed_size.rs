@@ -80,10 +80,10 @@ mod tests {
     use std::io::Cursor;
 
     #[rstest]
-    #[case(1024*1024)]
-    #[case(1021*1024)]
+    #[case(1 << 20)]
+    #[case(1021 << 10)]
     fn chunk_random(#[case] chunk_size: usize) {
-        const RANDOM_DATA_SIZE: usize = 32 * 1024 * 1024;
+        const RANDOM_DATA_SIZE: usize = 32 << 20;
         const SEED: u64 = 23;
         let mut rng = StdRng::seed_from_u64(SEED);
         let mut data = vec![0u8; RANDOM_DATA_SIZE];

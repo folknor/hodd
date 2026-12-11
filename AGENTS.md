@@ -13,6 +13,6 @@ Built on `crates/hodd-repo`, our hard fork of rustic_core (no upstream tracking;
 - Build only through `brokkr` (`brokkr check`, `brokkr fmt`, `brokkr run`), never raw
   cargo. The `windows-msvc` lint sweep clippy-checks Windows code from Linux; it does not
   run it. Anything under `#[cfg(windows)]` is unproven until run on a Windows box.
-- Repositories must stay restorable by stock restic. The interop test proves it against
-  release binaries kept in `research/bin/`, and runs in every `brokkr check`. It fails
-  when they are missing; fetch them with `scripts/fetch-interop-bins.sh`.
+- Repositories must stay restorable by stock restic. On Linux x86_64, the interop test proves
+  it against release binaries kept in `interop-bin/` during `brokkr check`. It fails when
+  they are missing; fetch them with `scripts/fetch-interop-bins.sh`.

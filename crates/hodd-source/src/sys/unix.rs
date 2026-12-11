@@ -69,9 +69,21 @@ pub fn identity_chain(path: &Path) -> io::Result<Vec<FileId>> {
 }
 
 fn time(secs: i64, nsecs: i64) -> Option<SystemTime> {
-    let secs = u64::try_from(secs).ok()?;
     let nsecs = u32::try_from(nsecs).ok()?;
-    UNIX_EPOCH.checked_add(Duration::new(secs, nsecs))
+    if nsecs >= 1_000_000_000 {
+        return None;
+    }
+    if secs < 0 {
+        let secs = secs.unsigned_abs();
+        let duration = if nsecs == 0 {
+            Duration::from_secs(secs)
+        } else {
+            Duration::new(secs.checked_sub(1)?, 1_000_000_000 - nsecs)
+        };
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(Duration::new(u64::try_from(secs).ok()?, nsecs))
+    }
 }
 
 pub fn stat(path: &Path) -> io::Result<Stat> {
@@ -134,4 +146,22 @@ pub fn open(path: &Path, expect: FileId) -> io::Result<File> {
         ));
     }
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_before_unix_epoch_keep_fractional_seconds() {
+        assert_eq!(time(-1, 0), UNIX_EPOCH.checked_sub(Duration::from_secs(1)));
+        assert_eq!(
+            time(-1, 500_000_000),
+            UNIX_EPOCH.checked_sub(Duration::from_millis(500))
+        );
+        assert_eq!(
+            time(-2, 500_000_000),
+            UNIX_EPOCH.checked_sub(Duration::new(1, 500_000_000))
+        );
+    }
 }

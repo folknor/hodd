@@ -109,8 +109,7 @@ presets = ["pst"]
     }
 }
 
-fn manifest_hook(stage: &Path) -> String {
-    let bak = stage.join("db.bak");
+fn manifest_hook(bak: &Path) -> String {
     format!(
         r#"
 [[hook]]
@@ -137,7 +136,7 @@ fn full_cycle() {
     assert_eq!(code, 0, "{err}");
 
     // First run with a manifest hook: complete, artifact found in the committed tree.
-    let hook = manifest_hook(&e.path("data/stage"));
+    let hook = manifest_hook(&e.path("data/stage/db.bak"));
     fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + &hook).unwrap();
     let (code, err) = e.hodd(&["backup"]);
     assert_eq!(code, 0, "{err}");
@@ -287,6 +286,42 @@ fn unreadable_file_is_partial() {
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["summary"]["error_count"], 1);
     assert!(!s["errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn missing_artifact_survives_file_error_cap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = Env::new();
+    let first = e.path("data/unreadable-0.txt");
+    for i in 0..22 {
+        let file = e.path(&format!("data/unreadable-{i}.txt"));
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    if fs::read(first).is_ok() {
+        return; // privileged test process can read mode-000 files
+    }
+
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    let hook = manifest_hook(&e.path("data/stage/db.pst"));
+    fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + &hook).unwrap();
+    let (code, err) = e.hodd(&["backup"]);
+    assert_eq!(code, 3, "{err}");
+    let s = e.status();
+    assert_eq!(s["commit"], "committed");
+    assert_eq!(s["quality"], "partial");
+    assert_eq!(s["summary"]["error_count"], 22);
+    let errors = s["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 22, "{s}");
+    assert!(
+        errors[0]
+            .as_str()
+            .unwrap()
+            .contains("db.pst missing from the snapshot"),
+        "{s}"
+    );
+    assert_eq!(errors[21], "2 more file errors not shown");
 }
 
 /// Design §6.2 steps 4 and 8 through the Linux fake provider: the worker reads through the

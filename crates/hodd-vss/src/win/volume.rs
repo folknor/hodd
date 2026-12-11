@@ -11,11 +11,10 @@ use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_mount_reparse, wide_eq_ascii_ci,
+    BACKSLASH, BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_mount_reparse,
+    split_components, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 pub(crate) fn nul_terminated(s: &[u16]) -> Vec<u16> {
     let mut v = s.to_vec();
@@ -50,10 +49,11 @@ pub(crate) unsafe fn from_pwstr(p: *const u16) -> Vec<u16> {
 }
 
 fn win32_err(op: &'static str, path: &[u16]) -> Error {
+    let source = io::Error::last_os_error();
     Error::new(ErrorKind::Win32 {
         op,
         path: Some(to_path(path)),
-        source: io::Error::last_os_error(),
+        source,
     })
 }
 
@@ -156,11 +156,7 @@ fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
     let mut volume = p[..=close].to_vec();
     volume.push(BACKSLASH);
     let rest = p.get(close + 1..)?;
-    let rel = rest
-        .split(|&c| c == BACKSLASH)
-        .filter(|c| !c.is_empty())
-        .map(<[u16]>::to_vec)
-        .collect();
+    let rel = split_components(rest);
     Some((volume, rel))
 }
 

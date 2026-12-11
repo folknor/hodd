@@ -111,8 +111,11 @@ impl IndexPack {
     /// Calculate the pack size from the contained blobs
     #[must_use]
     pub fn pack_size(&self) -> u32 {
-        self.size
-            .unwrap_or_else(|| PackHeaderRef::from_index_pack(self).pack_size())
+        self.size.unwrap_or_else(|| {
+            // Pack files use u32 offsets and sizes. Keep a malformed index sum from wrapping
+            // when this legacy API narrows the wide calculation for the pack sizer.
+            u32::try_from(PackHeaderRef::from_index_pack(self).pack_size()).unwrap_or(u32::MAX)
+        })
     }
 
     /// sets the time, but only if it is not already set
@@ -136,7 +139,7 @@ pub struct IndexBlob {
 }
 
 impl PartialOrd<Self> for IndexBlob {
-    /// Compare two blobs by their offset
+    /// Compare by offset, stored length, uncompressed length, type, then id.
     ///
     /// # Arguments
     ///
@@ -151,7 +154,7 @@ impl PartialOrd<Self> for IndexBlob {
 }
 
 impl Ord for IndexBlob {
-    /// Compare two blobs by their offset
+    /// Compare by offset, stored length, uncompressed length, type, then id.
     ///
     /// # Arguments
     ///
@@ -161,6 +164,16 @@ impl Ord for IndexBlob {
     ///
     /// The ordering of the two blobs
     fn cmp(&self, other: &Self) -> Ordering {
-        self.location.cmp(&other.location)
+        self.location
+            .offset
+            .cmp(&other.location.offset)
+            .then_with(|| self.location.length.cmp(&other.location.length))
+            .then_with(|| {
+                self.location
+                    .uncompressed_length
+                    .cmp(&other.location.uncompressed_length)
+            })
+            .then_with(|| self.tpe.cmp(&other.tpe))
+            .then_with(|| self.id.cmp(&other.id))
     }
 }

@@ -188,12 +188,6 @@ test or a builder macro. (repo-storage)
 
 (repo-storage, hodd-operator)
 
-## CHN-015 - `status` collapses every failure to exit 1
-
-Missing file, unparsable file, a config error, a bad `--max-age` and "too old" all exit 1, so
-a check script cannot tell "never ran" from "stale" from "typo". clap's exit 2 is
-undocumented in §6.3. Proposed fix: distinct `Exit` variants. (hodd-operator)
-
 ## CHN-016 - `Cancel::fail` recognises a stop by string matching
 
 `err.to_string().contains(STOPPED)`: any rewording silently reclassifies stops. **Enforce:**
@@ -241,9 +235,3 @@ shipped to whistle. `check-config` prints full hook argv, which nothing forbids 
 `gethostname()` and argv are written into snapshots by the library default (hodd sets
 `command`). Proposed fix: state a data-flow policy. (hodd-operator, hodd-source,
 repo-storage, repo-datapath)
-
-## CHN-022 - The cached `CoInitializeSecurity` failure is sticky
-
-`com.rs:53` stores the first HRESULT in a `OnceLock`, so a transient failure fails every
-later create in the process, and the error does not say it was cached. This is latent
-because hodd creates once per process. (vss-tooling)

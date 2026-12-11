@@ -213,7 +213,7 @@ impl Extend<IndexPack> for IndexCollector {
             let mut bytes: BlobTypeMap<u64> = BlobTypeMap::default();
             for blob in &p.blobs {
                 let tc = &mut self.types[blob.tpe];
-                bytes[blob.tpe] += u64::from(blob_pack_bytes(blob));
+                bytes[blob.tpe] = bytes[blob.tpe].saturating_add(blob_pack_bytes(blob));
                 match &mut tc.entries {
                     EntriesVariants::None => {}
                     EntriesVariants::Ids(idents) => idents.push(blob.id),
@@ -236,9 +236,10 @@ impl Extend<IndexPack> for IndexCollector {
                 Some(first) if p.blobs.iter().all(|b| b.tpe == first.tpe) => first.tpe,
                 _ => BlobType::Data,
             };
-            bytes[overhead_type] += u64::from(PACK_FIXED_OVERHEAD);
+            bytes[overhead_type] =
+                bytes[overhead_type].saturating_add(u64::from(PACK_FIXED_OVERHEAD));
             for (tpe, b) in bytes {
-                self.types[tpe].total_size += b;
+                self.types[tpe].total_size = self.types[tpe].total_size.saturating_add(b);
             }
         }
     }

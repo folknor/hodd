@@ -55,6 +55,32 @@ function ConvertTo-Minutes([string]$text) {
     [math]::Ceiling($minutes)
 }
 
+# Always quote the argument, doubling backslashes before quotes and at the end as required
+# by the Windows command-line parser. In particular, a trailing backslash must not escape
+# the closing quote around the config path.
+function Quote-WindowsCommandLineArgument([string]$Argument) {
+    $quoted = New-Object System.Text.StringBuilder
+    [void]$quoted.Append([char]34)
+    $backslashes = 0
+    foreach ($character in $Argument.ToCharArray()) {
+        if ($character -eq [char]92) {
+            $backslashes++
+            continue
+        }
+        if ($character -eq [char]34) {
+            [void]$quoted.Append([char]92, [int](2 * $backslashes + 1))
+            [void]$quoted.Append([char]34)
+        } else {
+            [void]$quoted.Append([char]92, [int]$backslashes)
+            [void]$quoted.Append($character)
+        }
+        $backslashes = 0
+    }
+    [void]$quoted.Append([char]92, [int](2 * $backslashes))
+    [void]$quoted.Append([char]34)
+    $quoted.ToString()
+}
+
 if (-not (Test-Path -LiteralPath $Exe)) { throw "hodd not found at $Exe" }
 if (-not (Test-Path -LiteralPath $Config)) { throw "config not found at $Config" }
 
@@ -75,7 +101,8 @@ $limit = New-TimeSpan -Minutes ((ConvertTo-Minutes $MaxRuntime) + 30)
 & $Exe check-config --config $Config | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "hodd check-config failed ($LASTEXITCODE)" }
 
-$action = New-ScheduledTaskAction -Execute $Exe -Argument "backup --config `"$Config`""
+$configArgument = Quote-WindowsCommandLineArgument $Config
+$action = New-ScheduledTaskAction -Execute $Exe -Argument "backup --config $configArgument"
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `

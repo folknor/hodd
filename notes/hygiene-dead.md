@@ -151,6 +151,10 @@ sets `-RunLevel Highest` while its comment says it is meaningless for SYSTEM.
 - design-vss §2.1 says `rust-version = "1.85"` is declared, contradicting itself, §8 and
   Cargo.toml.
 - `cli.rs` `snapshots --json` has no doc comment.
+- design.md §7 describes a lost reply followed by a 403 as an unresolved outcome, but
+  `write_new` in `rest.rs` now resolves it by reading back the matching bytes.
+- `config.rs:59` still describes plain password files as "first line". Plain files are now
+  read restic-style: surrounding whitespace trimmed, interior newlines kept.
 
 Per the documentation rule, reword these rather than restate new specifics.
 (hodd-operator, vss-tooling)

@@ -21,7 +21,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::protocol::{Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
-use crate::status::{self, Commit, LastSuccess, MAX_ERRORS, Status, Vss, WriterStatus};
+use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Release, ShadowSet, Start};
 
 /// How long a killed worker may take to actually exit (design §6.2 step 7).
@@ -44,7 +44,7 @@ struct Run<'a> {
     journal: Journal,
     commit: Commit,
     quality: Option<Quality>,
-    cleanup: Vec<&'static str>,
+    cleanup: Cleanup,
     snapshot_id: Option<String>,
     parent_id: Option<String>,
     vss: Vss,
@@ -56,7 +56,7 @@ struct Run<'a> {
     entries: Vec<Entry>,
     /// The live snapshot set, from step 4 until step 8.
     vss_set: Option<Box<dyn ShadowSet>>,
-    vss_release: Option<String>,
+    vss_release: Option<VssRelease>,
     writers: Vec<WriterStatus>,
     writer_findings: Vec<String>,
     /// The killed worker did not exit: VSS must not be released (step 7).
@@ -116,7 +116,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         journal,
         commit: Commit::Not,
         quality: None,
-        cleanup: Vec::new(),
+        cleanup: Cleanup::Ok,
         snapshot_id: None,
         parent_id: None,
         vss: Vss::Off,
@@ -337,7 +337,7 @@ impl Run<'_> {
                 Ok(ResolverSpec::Live)
             }
             Start::Failed(f) => {
-                self.vss_release = Some("failed".into());
+                self.vss_release = Some(VssRelease::Failed);
                 self.writer_findings.extend(f.findings);
                 self.error(format!("VSS snapshot set failed: {}", f.message));
                 Err(Exit::VssFailed)
@@ -366,7 +366,7 @@ impl Run<'_> {
             // Not released: closing the job handle at process exit kills the worker, and the
             // non-persistent set goes with the last reference (design-vss.md §3.4).
             std::mem::forget(set);
-            self.vss_release = Some("left".into());
+            self.vss_release = Some(VssRelease::Left);
             self.warnings
                 .push("VSS set not released: the worker did not exit".into());
             return;
@@ -374,17 +374,21 @@ impl Run<'_> {
         let committed = self.commit == Commit::Committed;
         match vss::release(set, committed, self.cfg.vss_cleanup_timeout) {
             Release::Completed(f) | Release::Aborted(f) => {
-                self.vss_release = Some(if committed { "completed" } else { "aborted" }.into());
+                self.vss_release = Some(if committed {
+                    VssRelease::Completed
+                } else {
+                    VssRelease::Aborted
+                });
                 self.writers.extend(f.writers);
                 if !f.ok {
-                    self.cleanup.push("warnings");
+                    self.cleanup = self.cleanup.max(Cleanup::Warnings);
                     self.warnings
                         .extend(f.messages.into_iter().map(|m| format!("VSS: {m}")));
                 }
             }
             Release::Unfinished { completing } => {
-                self.vss_release = Some("unfinished".into());
-                self.cleanup.push("vss-unfinished");
+                self.vss_release = Some(VssRelease::Unfinished);
+                self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
                 self.warnings.push(format!(
                     "VSS {} did not return within {}s; process exit releases the set",
                     if completing { "complete" } else { "abort" },
@@ -486,7 +490,7 @@ impl Run<'_> {
             self.hooks.push(o.status);
             if !ok {
                 if when != HookWhen::BeforeSnapshot {
-                    self.cleanup.push("warnings");
+                    self.cleanup = self.cleanup.max(Cleanup::Warnings);
                 } else if h.on_failure == OnFailure::Abort {
                     return true;
                 }
@@ -586,7 +590,7 @@ impl Run<'_> {
         if stuck {
             // The job handle closes at process exit and takes the worker with it; no VSS
             // release while it may still read (design §6.2 step 7).
-            self.cleanup.push("worker-stuck");
+            self.cleanup = self.cleanup.max(Cleanup::WorkerStuck);
             self.worker_stuck = true;
             #[allow(clippy::forget_non_drop)] // Drop only exists on Windows
             std::mem::forget(guard);
@@ -639,7 +643,7 @@ impl Run<'_> {
                 FatalKind::Other => Exit::Fatal,
             };
         }
-        let Some(r) = self.result.clone() else {
+        let Some(r) = self.result.as_ref() else {
             if self.commit == Commit::Committed {
                 self.error("worker ended after commit without a report".into());
                 self.quality = Some(Quality::Partial);
@@ -661,7 +665,6 @@ impl Run<'_> {
                 r.warning_count - r.warnings.len() as u64
             ));
         }
-        self.errors.extend(r.errors.iter().cloned());
         if self.args.dry_run {
             return if r.summary.error_count == 0 {
                 Exit::Ok
@@ -776,41 +779,36 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         let result = self.result.take().unwrap_or_default();
-        self.errors.truncate(MAX_ERRORS);
-        self.cleanup.dedup();
-        let cleanup = if self.cleanup.contains(&"worker-stuck") {
-            "worker-stuck".to_string()
-        } else if self.cleanup.contains(&"vss-unfinished") {
-            "vss-unfinished".to_string()
-        } else if self.cleanup.is_empty() {
-            "ok".to_string()
-        } else {
-            "warnings".to_string()
-        };
-        let st = Status {
-            version: 1,
-            host: self.cfg.host.clone(),
-            run_id: self.run_id.clone(),
-            started: self.started.to_string(),
-            finished: Timestamp::now().to_string(),
-            exit_code: exit.code(),
-            commit: self.commit,
-            quality: self.quality,
-            cleanup,
-            snapshot_id: self.snapshot_id.clone(),
-            parent_id: self.parent_id.clone(),
-            vss: self.vss,
-            vss_release: self.vss_release.clone(),
-            writers: self.writers.clone(),
-            writer_findings: self.writer_findings.clone(),
-            summary: result.summary,
-            errors: self.errors.clone(),
-            warnings: self.warnings.clone(),
-            hooks: self.hooks.clone(),
-            artifacts: result.artifacts,
-            unresolved_runs,
-            last_success,
-        };
+        self.errors.extend(result.errors);
+        if result.omitted_errors > 0 {
+            self.errors.push(format!(
+                "{} more file errors not shown",
+                result.omitted_errors
+            ));
+        }
+        let mut st = Status::new(
+            self.cfg.host.clone(),
+            self.run_id.clone(),
+            self.started.to_string(),
+            Timestamp::now().to_string(),
+            exit.code(),
+            self.commit,
+        );
+        st.quality = self.quality;
+        st.cleanup = self.cleanup;
+        st.snapshot_id = self.snapshot_id;
+        st.parent_id = self.parent_id;
+        st.vss = self.vss;
+        st.vss_release = self.vss_release;
+        st.writers = self.writers;
+        st.writer_findings = self.writer_findings;
+        st.summary = result.summary;
+        st.errors = self.errors;
+        st.warnings = self.warnings;
+        st.hooks = self.hooks;
+        st.artifacts = result.artifacts;
+        st.unresolved_runs = unresolved_runs;
+        st.last_success = last_success;
         if let Err(err) = status::write(&self.cfg.status_file, &st) {
             log::error!("writing status: {err:#}");
             if exit == Exit::Ok {

@@ -6,12 +6,12 @@ use rustic_cdc::{Polynom, Polynom64, Rabin64, RollingHash64};
 use crate::error::{ErrorKind, RusticError, RusticResult};
 
 pub(super) mod constants {
-    /// The size of a kilobyte.
-    pub(super) const KB: usize = 1024;
     /// Buffer size used for reading - TODO: Find out optimal size for best performance!
-    pub(super) const BUF_SIZE: usize = 4 * KB;
+    pub(super) const BUF_SIZE: usize = 4 << 10;
+    /// The 64-byte window is part of the chunk boundaries used by existing backups.
+    pub(super) const WINDOW_BITS: u32 = 6;
     /// Size of the rolling hash window, which the data of a chunk has to fill.
-    pub(super) const WINDOW_SIZE: usize = 64;
+    pub(super) const WINDOW_SIZE: usize = 1 << WINDOW_BITS;
     /// Random polynomial maximum tries.
     pub(super) const RAND_POLY_MAX_TRIES: i32 = 1_000_000;
 }
@@ -114,9 +114,9 @@ impl<R: Read + Send> ChunkIter<R> {
     ///
     /// * `reader` - The reader to read from.
     /// * `size_hint` - The size hint is used to optimize memory allocation; this should be an upper bound on the size.
-    /// * `rabin` - The rolling hash.
+    /// * `poly` - The polynomial for the rolling hash.
     pub(crate) fn new(
-        rabin: Rabin64,
+        poly: Polynom64,
         chunk_size: usize,
         chunk_min_size: usize,
         chunk_max_size: usize,
@@ -131,7 +131,7 @@ impl<R: Read + Send> ChunkIter<R> {
             pos: constants::BUF_SIZE,
             reader,
             split_mask,
-            rabin,
+            rabin: Rabin64::new_with_polynom(constants::WINDOW_BITS, &poly),
             size_hint, // size hint is used to optimize memory allocation; this should be an upper bound on the size
             min_size: chunk_min_size,
             max_size: chunk_max_size,
@@ -357,24 +357,26 @@ mod tests {
     use rand::prelude::*;
     use std::io::{Cursor, repeat};
 
+    /// One kibibyte.
+    const KIB: usize = 1 << 10;
+    /// One mebibyte.
+    const MIB: usize = 1 << 20;
+
     /// The Splitmask is used to determine if a chunk is a chunk boundary.
-    const SIZE: usize = 1 << 20;
-    /// The size of a megabyte.
-    const MB: usize = 1024 * constants::KB;
+    const SIZE: usize = MIB;
     /// The minimum size of a chunk.
-    const MIN_SIZE: usize = 512 * constants::KB;
+    const MIN_SIZE: usize = 512 * KIB;
     /// The maximum size of a chunk.
-    const MAX_SIZE: usize = 8 * MB;
+    const MAX_SIZE: usize = 8 * MIB;
 
     fn chunker<R: Read + Send>(reader: R, size_hint: usize) -> ChunkIter<R> {
         let poly = 0x003D_A335_8B4D_C173;
-        let rabin = Rabin64::new_with_polynom(6, &poly);
-        ChunkIter::new(rabin, SIZE, MIN_SIZE, MAX_SIZE, reader, size_hint).unwrap()
+        ChunkIter::new(poly, SIZE, MIN_SIZE, MAX_SIZE, reader, size_hint).unwrap()
     }
 
     #[test]
     fn chunk_random() {
-        const RANDOM_DATA_SIZE: usize = 32 * 1024 * 1024;
+        const RANDOM_DATA_SIZE: usize = 32 * MIB;
         const SEED: u64 = 23;
         let mut rng = StdRng::seed_from_u64(SEED);
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
@@ -393,15 +395,14 @@ mod tests {
 
     #[test]
     fn min_size_below_the_read_buffer_keeps_chunks_within_max_size() {
-        const SMALL_SIZE: usize = 8 * constants::KB;
-        const SMALL_MIN_SIZE: usize = 2 * constants::KB;
-        const SMALL_MAX_SIZE: usize = 32 * constants::KB;
-        let mut data = vec![0u8; MB];
+        const SMALL_SIZE: usize = 8 * KIB;
+        const SMALL_MIN_SIZE: usize = 2 * KIB;
+        const SMALL_MAX_SIZE: usize = 32 * KIB;
+        let mut data = vec![0u8; MIB];
         StdRng::seed_from_u64(23).fill_bytes(&mut data);
-        let rabin = Rabin64::new_with_polynom(6, &0x003D_A335_8B4D_C173);
 
         let chunks = ChunkIter::new(
-            rabin,
+            0x003D_A335_8B4D_C173,
             SMALL_SIZE,
             SMALL_MIN_SIZE,
             SMALL_MAX_SIZE,
@@ -436,6 +437,7 @@ mod tests {
 
         let first_chunk = chunker(Cursor::new(data), 0).next().unwrap().unwrap();
 
+        // Pin the existing chunk boundary independently of the window constant.
         assert_eq!(first_chunk.len(), ZEROS_START + 64);
     }
 

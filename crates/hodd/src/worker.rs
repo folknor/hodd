@@ -12,12 +12,29 @@ use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, 
 
 use crate::exit::Exit;
 use crate::protocol::{ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult};
-use crate::status::MAX_ERRORS;
+
+const MAX_FILE_ERRORS: usize = 20;
+
+#[derive(Debug, Clone, Default)]
+struct ErrorSample {
+    messages: Vec<String>,
+    omitted: u64,
+}
+
+impl ErrorSample {
+    fn push(&mut self, message: String) {
+        if self.messages.len() < MAX_FILE_ERRORS {
+            self.messages.push(message);
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
 
 /// Collects the archiver's per-entry error messages (they are also counted in
 /// `summary.error_count` by hodd-repo).
 #[derive(Debug, Clone, Default)]
-struct Errors(Arc<Mutex<Vec<String>>>);
+struct Errors(Arc<Mutex<ErrorSample>>);
 
 impl RusticProgress for Errors {
     fn is_hidden(&self) -> bool {
@@ -33,10 +50,10 @@ impl RusticProgress for Errors {
             None => format!("{during}: {message}"),
         };
         log::warn!("{line}");
-        let mut v = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if v.len() < MAX_ERRORS {
-            v.push(line);
-        }
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
     }
 }
 
@@ -234,6 +251,11 @@ fn execute(job: &Job) -> Exit {
         warnings.insert(0, warning);
         warning_count += 1;
     }
+    let sample = errors
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let result = WorkerResult {
         snapshot_id,
         parent_id: snap.parent.map(|p| p.to_hex().as_str().to_string()),
@@ -248,11 +270,8 @@ fn execute(job: &Job) -> Exit {
             total_bytes_processed: s.total_bytes_processed,
             error_count: s.error_count,
         },
-        errors: errors
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone(),
+        errors: sample.messages,
+        omitted_errors: sample.omitted,
         warnings,
         warning_count,
         blocked_roots: notes.blocked_roots(),

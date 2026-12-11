@@ -22,13 +22,11 @@ are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
 
 ## HOST-001 - `brokkr.toml` hard-codes one checkout's absolute path
 
-`AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh"`. In any other
-clone, for any other user or in a moved tree, the sweep either fails in the zstd-sys/ring
-build scripts with an error that says nothing about the stub, or silently uses a stale copy.
-`CC_... = "true"` assumes a `true` binary on PATH. Proposed fix: a project-root variable or
-paths relative to `brokkr.toml`, if brokkr supports either; otherwise say in a comment that
-the duplication is forced. Reported independently from three scopes.
-(vss-tooling, hodd-operator, repo-storage)
+`AR_x86_64_pc_windows_msvc` is still an absolute path into one checkout. A comment in
+`brokkr.toml` now records why, along with the `CC=true` PATH assumption: brokkr passes
+`lint_sweep.env` values literally and has no project-root variable or config-relative path
+resolution. This is blocked on that brokkr capability; once brokkr has it, switch to a
+relative path. (vss-tooling, hodd-operator, repo-storage)
 
 ## HOST-002 - The library's default cache is rustic's cache directory
 
@@ -90,49 +88,10 @@ pass it to `ExcludeSet::compile`. The over-broad `Users\*` match is in the bugs 
 
 ## HOST-008 - Archiver tree-name mapping trusts hodd-source to strip prefixes
 
-`comp_to_osstr` maps `\\server\share` to `share` and `\\?\GLOBALROOT\…` to `GLOBALROOT`. That
+`comp_to_osstr` maps `\\server\share` to `share` and `\\?\GLOBALROOT\...` to `GLOBALROOT`. That
 is unreachable today, because roots reject UNC and shadow paths are mapped, but nothing pins
 it. Proposed fix: a test that the archiver never sees `\\?\`. Synthesised directories get
 Unix `0o755` with no mtime, which matches restic. (repo-datapath)
-
-## HOST-009 - Event source registration assumed done by the task script
-
-If `register-task.ps1` was not run, events land with "description cannot be found", silently.
-Proposed fix: `check-config` checks the `EventLog\Application\hodd` key, or hodd registers
-the source itself. (hodd-operator)
-
-## HOST-010 - `sql-backup.ps1` host assumptions
-
-- It uses `System.Data.SqlClient` (deprecated in favour of `Microsoft.Data.SqlClient`).
-- It assumes SYSTEM is sysadmin and that the SQL service account can write `-Stage`, and does
-  not check either up front, so the first failure comes mid-loop.
-- `database_id > 4` includes `distribution` and SSISDB-style databases, probably on purpose.
-- `CommandTimeout = 0` means only hodd's kill stops it, and that kill does not reach SQL
-  Server.
-- `register-task.ps1` `-Argument` would break on a config path ending in `\`.
-
-The PowerShell version and cleanup-race defects are in the bugs document. (hodd-operator)
-
-## HOST-011 - Interop binaries: linux/amd64 only, unverified, in a directory with two owners
-
-`fetch-interop-bins.sh` fetches only `*_linux_amd64`, so on aarch64 or macOS the test fails
-with an exec error. It verifies no checksums, although restic publishes `SHA256SUMS`.
-`research/bin/` reuses `research/`, the ignored reference-source clone area, as a
-test-fixture cache, so cleaning `research/` to re-clone breaks `brokkr check`. Proposed fix:
-an arch precondition in the test, checksum verification in the script, and a dedicated
-ignored directory with its own `.gitignore` comment. (vss-tooling)
-
-## HOST-012 - vss-bindgen depends on whatever rustfmt is first on PATH
-
-A formatter difference shows up as `bindings_are_current` failing in every `brokkr check`.
-The design accepts this. `workspace_root()` bakes the build host's path in via
-`CARGO_MANIFEST_DIR`. (vss-tooling)
-
-## HOST-013 - The shipped Windows feature set is never linted
-
-The sweep sets `hodd-vss/fault-injection`, and feature unification with `hodd` adds `serde`.
-The shipped set (serde, no fault-injection) and the bare crate are never clippy-checked for
-Windows. **Enforce:** one more `[[lint_sweep]]` without the feature. (vss-tooling)
 
 ## HOST-014 - Windows platform assumptions in hodd and hodd-source
 
@@ -162,14 +121,16 @@ data. (repo-storage)
 
 ## HOST-016 - Tests writing outside locations they own
 
-`backends/local.rs:660-667,707-714` create `rustic-local-backend-test-…` directly under
+`backends/local.rs:660-667,707-714` create `rustic-local-backend-test-...` directly under
 `env::temp_dir()` and leak them when a test fails. Every other test uses `tempfile`. They
 also need `sh`. **Enforce:** a text rule against `env::temp_dir()` in `src/`. Repo-datapath
 and hodd-source note that `tempfile::tempdir()` uses the system temp directory and suggest
 `CARGO_TARGET_TMPDIR`, which `hodd-vss/tests/windows.rs` already uses. (repo-storage,
 repo-datapath, hodd-source, vss-tooling)
 
-## HOST-017 - The reserved DOS device list is incomplete
+## HOST-017 - design-vss still promises "one meaning" with the narrower device list
 
-hodd-vss's path parser omits `CONIN$`, `CONOUT$` and the superscript `COM¹-³`/`LPT¹-³`, which
-breaks its promise of "one meaning to both Win32 and the mapper". (vss-tooling)
+The parser keeps its narrower DOS-device list on purpose: hodd's own I/O uses extended paths,
+which bypass DOS-device parsing, and a comment in `path.rs` now says so. `docs/design-vss.md`
+(around line 485) still states the broad "one meaning to both Win32 and the mapper" claim
+alongside that narrower list. Reword it to match the comment. (vss-tooling)

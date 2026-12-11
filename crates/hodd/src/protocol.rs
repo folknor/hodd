@@ -94,6 +94,9 @@ pub struct WorkerResult {
     pub summary: Summary,
     /// First error messages (scan/read), at most 20.
     pub errors: Vec<String>,
+    /// Number of additional scan/read messages omitted from the sample.
+    #[serde(default)]
+    pub omitted_errors: u64,
     pub warnings: Vec<String>,
     pub warning_count: u64,
     /// Roots that could not be read at all (Blocked): partial.
@@ -103,6 +106,10 @@ pub struct WorkerResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one Result message per run; boxing would only add noise at every use"
+)]
 pub enum Msg {
     /// Repository opened, walk starting.
     Started,

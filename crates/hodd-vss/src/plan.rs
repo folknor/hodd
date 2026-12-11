@@ -1,10 +1,8 @@
 //! Volume planning (§6.2): a scope worklist over a mount topology. Portable and pure over a
 //! [`Topology`]; the Windows layer supplies the real one.
 
-use crate::path::{BlockReason, EdgeState, ParsedPath};
+use crate::path::{BACKSLASH, BlockReason, EdgeState, ParsedPath, split_components};
 use crate::{MountPolicy, UnsupportedVolume};
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// A source root after discovery (§6.1).
 #[derive(Debug, Clone)]
@@ -102,13 +100,6 @@ impl Plan {
         });
         self.volumes.len() - 1
     }
-}
-
-fn split_components(s: &[u16]) -> Vec<Vec<u16>> {
-    s.split(|&c| c == BACKSLASH)
-        .filter(|c| !c.is_empty())
-        .map(<[u16]>::to_vec)
-        .collect()
 }
 
 struct Planner<'a, T: Topology> {

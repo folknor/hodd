@@ -21,10 +21,8 @@ pub(crate) type PackFileResult<T> = Result<T, PackFileErrorKind>;
 impl_repoid!(PackId, FileType::Pack);
 
 pub(super) mod constants {
-    // 32 equals the size of the crypto overhead
-    // TODO: use from crypto mod
     /// The overhead of compression and encryption
-    pub(super) const COMP_OVERHEAD: u32 = 32;
+    pub(super) const COMP_OVERHEAD: u32 = crate::crypto::OVERHEAD;
     /// The length of the length field within the pack header
     pub(super) const LENGTH_LEN: u32 = 4;
 }
@@ -145,16 +143,18 @@ impl HeaderEntry {
 
 /// Bytes of a pack file that belong to no blob: the header's encryption
 /// overhead and the trailing header length field.
-pub(crate) const PACK_FIXED_OVERHEAD: u32 = constants::COMP_OVERHEAD + constants::LENGTH_LEN;
+pub(crate) const PACK_FIXED_OVERHEAD: u32 =
+    constants::COMP_OVERHEAD.saturating_add(constants::LENGTH_LEN);
 
 /// Bytes `blob` takes in its pack file: its stored length plus its header entry.
 #[must_use]
-pub(crate) const fn blob_pack_bytes(blob: &IndexBlob) -> u32 {
-    blob.location.length
-        + match blob.location.uncompressed_length {
+pub(crate) fn blob_pack_bytes(blob: &IndexBlob) -> u64 {
+    u64::from(blob.location.length).saturating_add(u64::from(
+        match blob.location.uncompressed_length {
             None => HeaderEntry::ENTRY_LEN,
             Some(_) => HeaderEntry::ENTRY_LEN_COMPRESSED,
-        }
+        },
+    ))
 }
 
 /// Pack header entries borrowed from an index pack.
@@ -174,18 +174,22 @@ impl<'a> PackHeaderRef<'a> {
 
     /// Calculate the pack header size from the contained blobs
     #[must_use]
-    pub(crate) fn size(&self) -> u32 {
-        self.0.iter().fold(constants::COMP_OVERHEAD, |acc, blob| {
-            acc + HeaderEntry::from_blob(blob).length()
-        })
+    pub(crate) fn size(&self) -> usize {
+        self.0
+            .iter()
+            .fold(constants::COMP_OVERHEAD as usize, |acc, blob| {
+                acc.saturating_add(HeaderEntry::from_blob(blob).length() as usize)
+            })
     }
 
     /// Calculate the pack size from the contained blobs
     #[must_use]
-    pub(crate) fn pack_size(&self) -> u32 {
+    pub(crate) fn pack_size(&self) -> u64 {
         self.0
             .iter()
-            .fold(PACK_FIXED_OVERHEAD, |acc, blob| acc + blob_pack_bytes(blob))
+            .fold(u64::from(PACK_FIXED_OVERHEAD), |acc, blob| {
+                acc.saturating_add(blob_pack_bytes(blob))
+            })
     }
 
     /// Generate the binary representation of the pack header
@@ -194,7 +198,7 @@ impl<'a> PackHeaderRef<'a> {
     ///
     /// * If writing the binary representation failed
     pub(crate) fn to_binary(&self) -> PackFileResult<Vec<u8>> {
-        let mut writer = Cursor::new(Vec::with_capacity(self.size() as usize));
+        let mut writer = Cursor::new(Vec::with_capacity(self.size()));
         // collect header entries
         for blob in self.0 {
             HeaderEntry::from_blob(blob)

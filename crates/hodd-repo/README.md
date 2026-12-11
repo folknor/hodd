@@ -39,6 +39,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   failing it and `ConfigOptions::apply` (so `init` and config changes) never produces one,
   leaving its argument unchanged on error. `chunker_polynomial` is a `u64`, read from its
   hex string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
+- The Rabin iterator constructs the rolling hash from the same window definition used
+  for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
+- Pack and chunk sizes use `bytesize::KIB` and `bytesize::MIB` for binary units.
+  Use the `bytesize` definitions throughout the crate. Do not declare local `const KB`
+  or `const MB` constants.
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
@@ -117,7 +122,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   idle on its temporary file that long loses that cache fill. This is eviction of
   unpublished temporaries, distinct from the rule above that a failed check never deletes
   a cache entry. Temporary files of killed writers in a local repository are not removed
-  by hodd.
+  by hodd. Cache writes create the type folder then use the same shard check as the local
+  backend, so they reject shard links and uppercase shard spellings that strict listing
+  rejects. Cache purges attempt every file removal and return the collected failures after
+  the pass, so one undeletable cache file does not prevent later evictions. Atomic cache
+  temp-file writing and stale-temp recognition share the same infix and id-hex length;
+  the recognizer test uses a filename produced by `AtomicFile`.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
@@ -131,7 +141,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   its first blob's type, so a mixed pack from a foreign repository loses no tree and fakes
   no data blob. The per-type sizes feeding the pack sizer come from the blob records (an
   index `size` is ignored), with the fixed pack overhead charged to Data for a mixed or
-  empty pack. `IndexPack::blob_type` is removed.
+  empty pack. Stored lengths are widened before entry overhead is added, index totals use
+  saturating `u64` arithmetic, and a computed size that cannot fit the legacy `u32` pack
+  sizer is clamped instead of wrapping. `IndexBlob` ordering compares all fields, so
+  sorting and deduplication do not merge distinct records at one location. These are
+  in-memory changes; repository bytes are unchanged. `IndexPack::blob_type` is removed.
+- Crypto framing sizes are shared through `crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}` across
+  encryption, decryption, and pack accounting. Short-input diagnostics refer to the
+  missing nonce or framing overhead without embedding a second numeric size.
 - A parent-matched directory is no longer assumed present: `backup_tree` still writes the
   rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
   parent tree, each later emission of that id is written again regardless of `has_tree`.

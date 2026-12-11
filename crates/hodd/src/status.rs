@@ -23,6 +23,37 @@ pub enum Vss {
     Off,
 }
 
+/// Increasing severity, so later cleanup steps can retain the worst outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cleanup {
+    Ok,
+    Warnings,
+    VssUnfinished,
+    WorkerStuck,
+}
+
+impl std::fmt::Display for Cleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ok => "ok",
+            Self::Warnings => "warnings",
+            Self::VssUnfinished => "vss-unfinished",
+            Self::WorkerStuck => "worker-stuck",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VssRelease {
+    Completed,
+    Aborted,
+    Unfinished,
+    Left,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookStatus {
     pub name: String,
@@ -57,7 +88,7 @@ pub struct LastSuccess {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
-    pub version: u32,
+    version: u32,
     pub host: String,
     pub run_id: String,
     pub started: String,
@@ -66,8 +97,7 @@ pub struct Status {
     pub commit: Commit,
     /// `complete` | `partial` | `null`.
     pub quality: Option<crate::journal::Quality>,
-    /// `ok` | `warnings` | `worker-stuck` | `vss-unfinished`.
-    pub cleanup: String,
+    pub cleanup: Cleanup,
     pub snapshot_id: Option<String>,
     pub parent_id: Option<String>,
     pub vss: Vss,
@@ -75,7 +105,7 @@ pub struct Status {
     /// did not return within `vss-cleanup-timeout`) | `left` (worker stuck, set not
     /// released) | `failed` (`required` and creation failed); absent without a set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vss_release: Option<String>,
+    pub vss_release: Option<VssRelease>,
     /// Writer statuses after Prepare, Snapshot and (when completed) BackupComplete.
     pub writers: Vec<WriterStatus>,
     /// Writer findings under the `vss-writers` policy: non-fatal ones of a used set, or
@@ -92,7 +122,43 @@ pub struct Status {
     pub last_success: Option<LastSuccess>,
 }
 
-pub const MAX_ERRORS: usize = 20;
+pub const STATUS_VERSION: u32 = 1;
+
+impl Status {
+    pub fn new(
+        host: String,
+        run_id: String,
+        started: String,
+        finished: String,
+        exit_code: u8,
+        commit: Commit,
+    ) -> Self {
+        Self {
+            version: STATUS_VERSION,
+            host,
+            run_id,
+            started,
+            finished,
+            exit_code,
+            commit,
+            quality: None,
+            cleanup: Cleanup::Ok,
+            snapshot_id: None,
+            parent_id: None,
+            vss: Vss::Off,
+            vss_release: None,
+            writers: Vec::new(),
+            writer_findings: Vec::new(),
+            summary: Summary::default(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            hooks: Vec::new(),
+            artifacts: Vec::new(),
+            unresolved_runs: Vec::new(),
+            last_success: None,
+        }
+    }
+}
 
 /// Temp file in the same directory, then rename over the old one (`MoveFileExW` with
 /// replace on Windows).
@@ -117,8 +183,23 @@ pub fn write(path: &Path, status: &Status) -> Result<()> {
 }
 
 pub fn read(path: &Path) -> Result<Status> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
+    }
+
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    // Check the version before interpreting the rest of the document as this schema.
+    let header: Header =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    anyhow::ensure!(
+        header.version == STATUS_VERSION,
+        "unsupported status version {} in {} (expected {})",
+        header.version,
+        path.display(),
+        STATUS_VERSION
+    );
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -130,30 +211,17 @@ mod tests {
     fn write_read_roundtrip() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("status.json");
-        let s = Status {
-            version: 1,
-            host: "db".into(),
-            run_id: "r".into(),
-            started: "a".into(),
-            finished: "b".into(),
-            exit_code: 3,
-            commit: Commit::Committed,
-            quality: Some(crate::journal::Quality::Partial),
-            cleanup: "ok".into(),
-            snapshot_id: Some("s".into()),
-            parent_id: None,
-            vss: Vss::Off,
-            vss_release: None,
-            writers: vec![],
-            writer_findings: vec![],
-            summary: Summary::default(),
-            errors: vec!["e".into()],
-            warnings: vec![],
-            hooks: vec![],
-            artifacts: vec![],
-            unresolved_runs: vec![],
-            last_success: None,
-        };
+        let mut s = Status::new(
+            "db".into(),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            3,
+            Commit::Committed,
+        );
+        s.quality = Some(crate::journal::Quality::Partial);
+        s.snapshot_id = Some("s".into());
+        s.errors.push("e".into());
         write(&p, &s).unwrap();
         write(&p, &s).unwrap();
         assert_eq!(read(&p).unwrap(), s);
@@ -162,5 +230,21 @@ mod tests {
         assert_eq!(v["commit"], "committed");
         assert_eq!(v["quality"], "partial");
         assert_eq!(v["vss"], "off");
+        assert_eq!(v["version"], STATUS_VERSION);
+        assert_eq!(v["cleanup"], "ok");
+        assert!(v.get("vss_release").is_none());
+    }
+
+    #[test]
+    fn refuses_unknown_version_before_reading_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("status.json");
+        let version = STATUS_VERSION + 1;
+        std::fs::write(&p, format!(r#"{{"version":{version}}}"#)).unwrap();
+        let err = read(&p).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("unsupported status version {version}")),
+            "{err}"
+        );
     }
 }

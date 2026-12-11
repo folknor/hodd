@@ -97,6 +97,9 @@ pub const FILTERS: &[&str] = &[
 ];
 
 /// Workspace root (two levels above this crate's manifest).
+///
+/// Intentionally targets the checkout Cargo is compiling and uses that toolchain's `rustfmt`;
+/// the design accepts version-dependent formatting output.
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()

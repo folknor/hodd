@@ -5,7 +5,7 @@ use aes256ctr_poly1305aes::{
 use rand::{Rng, rng};
 
 use crate::{
-    crypto::CryptoKey,
+    crypto::{CryptoKey, NONCE_LEN, OVERHEAD},
     error::{ErrorKind, RusticError, RusticResult},
 };
 
@@ -15,9 +15,9 @@ pub(crate) type AeadKey = aes256ctr_poly1305aes::Key;
 /// Why `data` cannot be a ciphertext of this scheme whatever the key: shorter than nonce and
 /// MAC, or an all-zero nonce, both of which restic refuses before trying a key.
 pub(crate) fn framing_problem(data: &[u8]) -> Option<&'static str> {
-    if data.len() < 32 {
-        Some("is shorter than its nonce and MAC (32 bytes)")
-    } else if data[..16].iter().all(|b| *b == 0) {
+    if data.len() < OVERHEAD as usize {
+        Some("is shorter than its nonce and MAC")
+    } else if data[..NONCE_LEN as usize].iter().all(|b| *b == 0) {
         Some("has an all-zero nonce")
     } else {
         None
@@ -98,16 +98,16 @@ impl CryptoKey for Key {
     ///
     /// * If the MAC couldn't be checked.
     fn decrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
-        if data.len() < 16 {
+        if data.len() < NONCE_LEN as usize {
             return Err(RusticError::new(
                 ErrorKind::Cryptography,
-                "Data is too short (less than 16 bytes), cannot decrypt.",
+                "Data is too short to contain a nonce, cannot decrypt.",
             ));
         }
 
-        let nonce = Nonce::from_slice(&data[0..16]);
+        let nonce = Nonce::from_slice(&data[..NONCE_LEN as usize]);
         Aes256CtrPoly1305Aes::new(&self.0)
-            .decrypt(nonce, &data[16..])
+            .decrypt(nonce, &data[NONCE_LEN as usize..])
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Cryptography,
@@ -132,11 +132,11 @@ impl CryptoKey for Key {
         let mut nonce = Nonce::default();
         rng().fill_bytes(&mut nonce);
 
-        let mut res = Vec::with_capacity(data.len() + 32);
+        let mut res = Vec::with_capacity(data.len().saturating_add(OVERHEAD as usize));
         res.extend_from_slice(&nonce);
         res.extend_from_slice(data);
         let tag = Aes256CtrPoly1305Aes::new(&self.0)
-            .encrypt_in_place_detached(&nonce, &[], &mut res[16..])
+            .encrypt_in_place_detached(&nonce, &[], &mut res[NONCE_LEN as usize..])
             .map_err(|err| {
                 RusticError::with_source(ErrorKind::Cryptography, "Data encryption failed.", err)
                     .attach_context("nonce", format!("{nonce:?}"))

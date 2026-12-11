@@ -9,9 +9,19 @@ project = "hodd"
 # tools/lint-stub-ar.sh (creates an empty archive): the build scripts "succeed" without
 # objects, and clippy only needs Rust metadata. A real Windows build uses MSVC
 # (docs/design.md §9).
+# `CC=true` relies on the host's POSIX utility. brokkr passes lint-sweep env values literally
+# and has no project-root path expansion, so keep AR absolute until it supports one.
 [[lint_sweep]]
 name = "windows-msvc"
 packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 target = "x86_64-pc-windows-msvc"
 features = ["hodd-vss/fault-injection"]
+env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }
+
+# Resolve each package on its own: this checks bare hodd-vss and hodd's shipped serde edge.
+[[lint_sweep]]
+name = "windows-msvc-shipped"
+packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
+feature_unification = "package"
+target = "x86_64-pc-windows-msvc"
 env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }

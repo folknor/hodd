@@ -173,8 +173,15 @@ trait Transient {
 
 impl Transient for reqwest::Error {
     fn permanent(&self) -> bool {
-        self.status()
-            .is_some_and(|s| s.is_client_error() || s == StatusCode::INSUFFICIENT_STORAGE)
+        self.status().is_some_and(permanent_status)
+    }
+}
+
+fn permanent_status(status: StatusCode) -> bool {
+    match status {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => false,
+        StatusCode::INSUFFICIENT_STORAGE => true,
+        _ => status.is_client_error(),
     }
 }
 
@@ -340,16 +347,56 @@ fn check_whole_reply(
     Ok(declared)
 }
 
-/// Fails the attempt as stalled once the body has taken longer than `timeout`, as
-/// `Response::bytes` would.
-fn check_deadline(start: Instant, timeout: Duration) -> Result<(), Attempt> {
-    if start.elapsed() > timeout {
-        return Err(Attempt::Body(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("body not complete after {timeout:?}"),
-        )));
+/// Reads at most one byte past the ceiling, leaving the caller to interpret a
+/// short or overlong reply. Callers check the deadline where they accept bytes
+/// or EOF so they can preserve their own error precedence.
+struct BoundedBody<R> {
+    reader: std::io::Take<R>,
+    chunk: Vec<u8>,
+    total: u64,
+    max: u64,
+    start: Instant,
+    timeout: Duration,
+}
+
+impl<R: Read> BoundedBody<R> {
+    fn new(reader: R, max: u64, timeout: Duration) -> Self {
+        Self {
+            reader: reader.take(max.saturating_add(1)),
+            chunk: vec![0; 64 * 1024],
+            total: 0,
+            max,
+            start: Instant::now(),
+            timeout,
+        }
     }
-    Ok(())
+
+    fn read_chunk(&mut self) -> std::io::Result<usize> {
+        loop {
+            match self.reader.read(&mut self.chunk) {
+                Ok(n) => {
+                    self.total += n as u64;
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn over_limit(&self) -> bool {
+        self.total > self.max
+    }
+
+    fn check_deadline(&self) -> std::io::Result<()> {
+        if self.start.elapsed() > self.timeout {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("body not complete after {:?}", self.timeout),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Checks a whole-file reply against the caller's ceiling `limit` (see
@@ -381,20 +428,13 @@ fn read_file_body(
     timeout: Duration,
     sink: &mut dyn FnMut(&[u8]) -> RusticResult<()>,
 ) -> Result<(), Attempt> {
-    let start = Instant::now();
-    let mut limited = reply.take(max + 1);
-    let mut chunk = vec![0; 64 * 1024];
-    let mut len = 0_u64;
+    let mut body = BoundedBody::new(reply, max, timeout);
     loop {
-        let n = match limited.read(&mut chunk) {
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(Attempt::Body(err)),
-        };
+        let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
             break;
         }
-        if len + n as u64 > max {
+        if body.over_limit() {
             let err = refused_file(&format!("a body of more than {max} bytes"));
             return Err(Attempt::Refused(if exact {
                 err
@@ -402,14 +442,13 @@ fn read_file_body(
                 err.attach_error_code(FILE_TOO_LARGE)
             }));
         }
-        sink(&chunk[..n]).map_err(Attempt::Refused)?;
-        len += n as u64;
-        check_deadline(start, timeout)?;
+        sink(&body.chunk[..n]).map_err(Attempt::Refused)?;
+        body.check_deadline().map_err(Attempt::Body)?;
     }
-    if exact && len != max {
+    if exact && body.total != max {
         return Err(Attempt::Body(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("body of {len} bytes ended short of {max}"),
+            format!("body of {} bytes ended short of {max}", body.total),
         )));
     }
     Ok(())
@@ -457,14 +496,10 @@ impl std::error::Error for ListingRefused {}
 /// broke off. The whole body must arrive within `timeout`, as in [`read_body`], which
 /// shares its limit: a single read may block up to the client timeout past the deadline.
 struct ListingBody<'a> {
-    reply: &'a mut Response,
-    buf: Vec<u8>,
+    body: BoundedBody<&'a mut Response>,
     pos: usize,
     len: usize,
-    total: u64,
     declared: Option<u64>,
-    start: Instant,
-    timeout: Duration,
     in_string: bool,
     escaped: bool,
     token: u64,
@@ -474,29 +509,15 @@ struct ListingBody<'a> {
 impl<'a> ListingBody<'a> {
     fn new(reply: &'a mut Response, declared: Option<u64>, timeout: Duration) -> Self {
         Self {
-            reply,
-            buf: vec![0; 64 * 1024],
+            body: BoundedBody::new(reply, declared.unwrap_or(MAX_LISTING), timeout),
             pos: 0,
             len: 0,
-            total: 0,
             declared,
-            start: Instant::now(),
-            timeout,
             in_string: false,
             escaped: false,
             token: 0,
             depth: 0,
         }
-    }
-
-    fn deadline(&self) -> std::io::Result<()> {
-        if self.start.elapsed() > self.timeout {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("body not complete after {:?}", self.timeout),
-            ));
-        }
-        Ok(())
     }
 
     fn refuse(reason: String) -> std::io::Error {
@@ -505,33 +526,31 @@ impl<'a> ListingBody<'a> {
 
     /// Refills the buffer; `false` at the end of the body.
     fn refill(&mut self) -> std::io::Result<bool> {
-        self.deadline()?;
-        let n = loop {
-            match self.reply.read(&mut self.buf) {
-                Ok(n) => break n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
-            }
-        };
-        self.deadline()?;
+        self.body.check_deadline()?;
+        let n = self.body.read_chunk()?;
+        self.body.check_deadline()?;
         if n == 0 {
             if let Some(declared) = self.declared
-                && self.total != declared
+                && self.body.total != declared
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    format!("body of {} bytes ended short of {declared}", self.total),
+                    format!(
+                        "body of {} bytes ended short of {declared}",
+                        self.body.total
+                    ),
                 ));
             }
             return Ok(false);
         }
-        self.total += n as u64;
-        let limit = self.declared.unwrap_or(MAX_LISTING);
-        if self.total > limit {
-            return Err(Self::refuse(format!("a body of more than {limit} bytes")));
+        if self.body.over_limit() {
+            return Err(Self::refuse(format!(
+                "a body of more than {} bytes",
+                self.body.max
+            )));
         }
         for i in 0..n {
-            self.scan(self.buf[i])?;
+            self.scan(self.body.chunk[i])?;
         }
         self.pos = 0;
         self.len = n;
@@ -577,11 +596,11 @@ impl<'a> ListingBody<'a> {
 
 impl Read for ListingBody<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos == self.len && !self.refill()? {
+        if out.is_empty() || (self.pos == self.len && !self.refill()?) {
             return Ok(0);
         }
         let n = out.len().min(self.len - self.pos);
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        out[..n].copy_from_slice(&self.body.chunk[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
     }
@@ -668,25 +687,19 @@ fn body_differs(
     content: &[u8],
     timeout: Duration,
 ) -> Result<Option<(usize, Vec<u8>)>, Attempt> {
-    let start = Instant::now();
-    let mut limited = reply.take(content.len() as u64 + 1);
-    let mut chunk = vec![0; 64 * 1024];
+    let mut body = BoundedBody::new(reply, content.len() as u64, timeout);
     let mut pos = 0;
     loop {
-        let n = match limited.read(&mut chunk) {
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(Attempt::Body(err)),
-        };
+        let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
             return Ok((pos != content.len()).then(|| (pos, Vec::new())));
         }
-        if content.get(pos..pos + n) != Some(&chunk[..n]) {
-            chunk.truncate(n);
-            return Ok(Some((pos, chunk)));
+        if content.get(pos..pos + n) != Some(&body.chunk[..n]) {
+            body.chunk.truncate(n);
+            return Ok(Some((pos, body.chunk)));
         }
         pos += n;
-        check_deadline(start, timeout)?;
+        body.check_deadline().map_err(Attempt::Body)?;
     }
 }
 
@@ -733,43 +746,27 @@ fn check_range_reply(
 /// the overrun is seen). A body proven too long is refused even when that proof came late.
 fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Bytes, Attempt> {
     const MAX_INITIAL_CAPACITY: u32 = 1 << 20;
-    let start = Instant::now();
-    let mut body = Vec::with_capacity(length.min(MAX_INITIAL_CAPACITY) as usize);
-    let mut limited = reply.take(u64::from(length) + 1);
-    let mut chunk = vec![0; 64 * 1024];
+    let mut bytes = Vec::with_capacity(length.min(MAX_INITIAL_CAPACITY) as usize);
+    let mut body = BoundedBody::new(reply, u64::from(length), timeout);
     loop {
-        let done = match limited.read(&mut chunk) {
-            Ok(0) => true,
-            Ok(n) => {
-                body.extend_from_slice(&chunk[..n]);
-                false
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(Attempt::Body(err)),
-        };
-        if body.len() > length as usize {
+        let n = body.read_chunk().map_err(Attempt::Body)?;
+        if body.over_limit() {
             return Err(Attempt::Refused(refused(&format!(
                 "a body of more than {length} bytes"
             ))));
         }
-        if done && body.len() != length as usize {
+        if n == 0 && body.total != u64::from(length) {
             return Err(Attempt::Refused(refused(&format!(
                 "a body of {} bytes for a range of {length}",
-                body.len()
+                body.total
             ))));
         }
-        check_deadline(start, timeout)?;
-        if done {
-            break;
+        body.check_deadline().map_err(Attempt::Body)?;
+        if n == 0 {
+            return Ok(bytes.into());
         }
+        bytes.extend_from_slice(&body.chunk[..n]);
     }
-    if body.len() != length as usize {
-        return Err(Attempt::Refused(refused(&format!(
-            "a body of {} bytes for a range of {length}",
-            body.len()
-        ))));
-    }
-    Ok(body.into())
 }
 
 impl RestBackend {
@@ -1162,6 +1159,76 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn bounded_body_reads_only_one_byte_past_the_limit() {
+        let mut input = &b"abcdef"[..];
+        let mut body = BoundedBody::new(&mut input, 3, Duration::from_secs(1));
+        assert_eq!(body.read_chunk().unwrap(), 4);
+        assert_eq!(&body.chunk[..4], b"abcd");
+        assert!(body.over_limit());
+        assert_eq!(body.read_chunk().unwrap(), 0);
+        assert_eq!(input, b"ef");
+    }
+
+    #[test]
+    fn bounded_body_retries_interrupted_reads_and_counts_only_bytes_read() {
+        struct InterruptOnce(Option<&'static [u8]>);
+
+        impl Read for InterruptOnce {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                match &mut self.0 {
+                    Some(input) => input.read(out),
+                    None => {
+                        self.0 = Some(b"abc");
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    }
+                }
+            }
+        }
+
+        let mut body = BoundedBody::new(InterruptOnce(None), 3, Duration::from_secs(1));
+        assert_eq!(body.read_chunk().unwrap(), 3);
+        assert_eq!(body.read_chunk().unwrap(), 0);
+        assert_eq!(body.total, 3);
+        assert!(!body.over_limit());
+    }
+
+    #[test]
+    fn bounded_body_reports_elapsed_deadline_as_timeout() {
+        let timeout = Duration::from_secs(1);
+        let mut body = BoundedBody::new(std::io::empty(), 0, timeout);
+        body.start -= timeout * 2;
+        assert_eq!(
+            body.check_deadline().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn request_timeout_is_retryable() {
+        assert!(!permanent_status(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    #[test]
+    fn too_many_requests_is_retryable() {
+        assert!(!permanent_status(StatusCode::TOO_MANY_REQUESTS));
+    }
+
+    #[test]
+    fn insufficient_storage_is_permanent() {
+        assert!(permanent_status(StatusCode::INSUFFICIENT_STORAGE));
+    }
+
+    #[test]
+    fn forbidden_is_permanent() {
+        assert!(permanent_status(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn internal_server_error_is_retryable() {
+        assert!(!permanent_status(StatusCode::INTERNAL_SERVER_ERROR));
+    }
 
     /// One-shot HTTP server answering every request with `status`; reports request lines
     /// and headers.

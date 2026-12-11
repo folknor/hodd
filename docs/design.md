@@ -567,11 +567,12 @@ supervisor only:
 
 ```json
 {"version":1,"host":"db","run_id":"...","started":"...","finished":"...","exit_code":0,
- "commit":"committed|not|unknown","quality":"complete|partial|null","cleanup":"ok|warnings",
+ "commit":"committed|not|unknown","quality":"complete|partial|null",
+ "cleanup":"ok|warnings|vss-unfinished|worker-stuck",
  "snapshot_id":"...","parent_id":"...","vss":"used|fallback|off",
  "writers":[{"name":"SqlServerWriter","state":"stable"}],
  "summary":{"files_new":0,"files_changed":0,"data_added":0,"error_count":0},
- "errors":["first 20 messages"],
+ "errors":[],
  "warnings":[],
  "hooks":[{"name":"sql-copy-only","ok":true,"secs":42}],
  "artifacts":[{"path":"C:\\HoddStage\\sql\\Timpex.bak","in_snapshot":true}],
@@ -579,13 +580,22 @@ supervisor only:
  "last_success":{"time":"...","snapshot_id":"..."}}
 ```
 
-As built (M2), VSS adds: `vss_release` (`completed` | `aborted` | `unfinished` | `left` |
-`failed`, absent without a set), `writers` entries with `phase` (`prepare`, `snapshot`,
-`complete`), `failure` (HRESULT name when not `S_OK`) and `consistency_unverified`, and
+`hodd status` accepts schema version 1 and rejects unsupported versions before reading
+the status fields. Within version 1, readers ignore extra fields and accept omission of
+fields defined as optional or defaulted.
+
+`errors` lists all run-level diagnostics first, followed by up to 20 worker scan/read
+messages. If any worker messages were omitted, the final entry is
+`N more file errors not shown`. The array may therefore contain more than 20 entries.
+
+VSS adds `vss_release` (`completed` | `aborted` | `unfinished` | `left` |
+`failed`, omitted when there is no release outcome to report), `writers` entries with
+`phase` (`prepare`, `snapshot`, `complete`), `failure` (HRESULT name when not `S_OK`)
+and `consistency_unverified`, and
 `writer_findings` (one line per finding: the non-fatal ones of a used set, or the fatal
-ones of a failed set). `cleanup` can also be `vss-unfinished`. Problems of `complete()` /
-`abort()` (failed `BackupComplete`, shadow copies left) are `warnings` with
-`cleanup = "warnings"`.
+ones of a failed set). Cleanup retains the most severe outcome in increasing order:
+`ok`, `warnings`, `vss-unfinished`, `worker-stuck`. Problems of `complete()` /
+`abort()` (failed `BackupComplete`, shadow copies left) contribute `warnings` to cleanup.
 
 `last_success` moves only for `commit = committed` and `quality = complete`. `hodd status
 --json [--max-age 24h]` prints the file and exits 0/1 for `scripts/check.sh` via `bin/win`.
@@ -796,7 +806,7 @@ Restore: restic (or rustic) until M6.
    privileges, job object, own REST backend), `hooks/sql-backup.ps1`. Tested on Linux
    end to end against a local repository (`crates/hodd/tests/e2e.rs`); the rest-server +
    restic interop and lost-reply tests are `crates/hodd/tests/rest_server.rs`, run in
-   every check against the release binaries in `research/bin/`. Also built: Ctrl-C handling (exit 130),
+   every check on Linux x86_64 against the release binaries in `interop-bin/`. Also built: Ctrl-C handling (exit 130),
    `FilesNotToBackup`, the run-time root alias check, `ps/register-task.ps1`. Everything
    under `cfg(windows)` is unproven until run on the scratch VM.
 2. **M2: VSS and event log.** hodd-vss wired in (`required|preferred|off`, writer policy,

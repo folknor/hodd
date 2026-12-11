@@ -40,6 +40,8 @@ pub const FILE_UNDECODABLE: &str = "C009";
 /// Error code of a repository file that exceeds its read ceiling.
 pub const FILE_TOO_LARGE: &str = "C010";
 
+const TEMP_INFIX: &str = "-tmp-";
+
 /// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
 ///
 /// # Errors
@@ -204,7 +206,7 @@ impl AtomicFile {
     ///
     /// * If the file could not be created.
     pub(crate) fn new(dir: &Path, stem: &str) -> RusticResult<Self> {
-        let prefix = format!("{stem}-tmp-");
+        let prefix = format!("{stem}{TEMP_INFIX}");
         let mut builder = tempfile::Builder::new();
         _ = builder.prefix(&prefix);
         #[cfg(unix)]

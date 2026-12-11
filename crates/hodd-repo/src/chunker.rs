@@ -5,7 +5,6 @@ pub mod rabin;
 
 use fixed_size::ChunkIter as FixedSizeChunkIter;
 use rabin::ChunkIter as RabinChunkIter;
-use rustic_cdc::Rabin64;
 
 use crate::{
     RusticResult,
@@ -25,18 +24,14 @@ impl<R: Read + Send> ChunkIter<R> {
         size_hint: usize,
     ) -> RusticResult<Self> {
         let iter = match config.chunker() {
-            Chunker::Rabin => {
-                let poly = config.poly();
-                let rabin = Rabin64::new_with_polynom(6, &poly);
-                Self::Rabin(Box::new(RabinChunkIter::new(
-                    rabin,
-                    config.chunk_size(),
-                    config.chunk_min_size(),
-                    config.chunk_max_size(),
-                    reader,
-                    size_hint,
-                )?))
-            }
+            Chunker::Rabin => Self::Rabin(Box::new(RabinChunkIter::new(
+                config.poly(),
+                config.chunk_size(),
+                config.chunk_min_size(),
+                config.chunk_max_size(),
+                reader,
+                size_hint,
+            )?)),
             Chunker::FixedSize => Self::FixedSize(FixedSizeChunkIter::new(
                 config.chunk_size(),
                 reader,
