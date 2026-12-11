@@ -570,6 +570,14 @@ impl ShadowMap {
 
     /// Resolves an original path (spelled as the caller registered the root, plus names the
     /// walker enumerated) into its shadow path.
+    ///
+    /// Mount folders match exactly, with no file-id fallback, and that is deliberate. While the
+    /// namespace does not change, both sides are stored on-disk names. `root.rel` and every
+    /// mount folder come from `GetFinalPathNameByHandleW` on a handle, and the suffix is names
+    /// the walker enumerated. So there is no stable spelling difference to match around. They
+    /// diverge only when an ancestor is renamed between planning and the snapshot. The mount
+    /// then misses and the walker records it as a link with a warning. Repairing that is a
+    /// re-spelling from the shadow (or rediscovery), not a looser match.
     pub fn resolve(&self, original: &[u16]) -> Result<Resolution, PathError> {
         let p = parse(original)?;
         let comps = p.components();
