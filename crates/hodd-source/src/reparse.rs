@@ -15,7 +15,9 @@ pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
-/// Same value as `FILE_ATTRIBUTE_EA`; Windows documents it as reported by enumeration only.
+/// Windows documents it as reported by directory enumeration only. On a handle query the
+/// same bit is `FILE_ATTRIBUTE_EA` (the entry has extended attributes), so it is never read
+/// from a handle: the enumeration hint carries it ([`classify`]'s `recall_on_open`).
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
 pub const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
@@ -66,8 +68,11 @@ pub enum EntryClass {
     Dir,
     /// `IO_REPARSE_TAG_SYMLINK`: record as a symlink.
     Symlink,
-    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder; the resolver decides.
-    MountPoint,
+    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder; the resolver decides, unless
+    /// `recall` is set: a recall attribute vetoes crossing it, so it is recorded as a link.
+    MountPoint {
+        recall: bool,
+    },
     /// A file recorded with empty content, never opened. The string says why.
     MetadataOnly(String),
     /// A directory recorded with no children, never listed: a cloud placeholder directory
@@ -76,12 +81,17 @@ pub enum EntryClass {
     OpaqueDir(String),
 }
 
-/// Recall attributes never admit anything: they only veto reads and descent. A directory
-/// is never read through a filter tag.
+/// Recall attributes never admit anything: they only veto reads, descent and mount
+/// crossing. A directory is never read through a filter tag.
+///
+/// `attributes` come from the entry's handle, where `0x40000` means `FILE_ATTRIBUTE_EA` and
+/// is ignored. `recall_on_open` is the enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for the
+/// entry, where it has one (a child of a listed directory, or a path's parent entry).
 #[must_use]
-pub fn classify(attributes: u32, tag: Option<u32>) -> EntryClass {
+pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> EntryClass {
+    let attributes = attributes & !FILE_ATTRIBUTE_RECALL_ON_OPEN;
     let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-    let recall = attributes & RECALL != 0;
+    let recall = recall_on_open || attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0;
     let unread = |why: String| {
         if is_dir {
             EntryClass::OpaqueDir(why)
@@ -99,7 +109,7 @@ pub fn classify(attributes: u32, tag: Option<u32>) -> EntryClass {
     }
     match tag {
         Some(IO_REPARSE_TAG_SYMLINK) => EntryClass::Symlink,
-        Some(IO_REPARSE_TAG_MOUNT_POINT) => EntryClass::MountPoint,
+        Some(IO_REPARSE_TAG_MOUNT_POINT) => EntryClass::MountPoint { recall },
         Some(t) if t & CLOUD_MASK == CLOUD_BASE => placeholder(),
         _ if recall => placeholder(),
         Some(t @ (IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)) if !is_dir => {
@@ -287,7 +297,20 @@ mod tests {
             (
                 R | D,
                 Some(IO_REPARSE_TAG_MOUNT_POINT),
-                EntryClass::MountPoint,
+                EntryClass::MountPoint { recall: false },
+            ),
+            (
+                R | D | ROD,
+                Some(IO_REPARSE_TAG_MOUNT_POINT),
+                EntryClass::MountPoint { recall: true },
+            ),
+            // On a handle 0x40000 is FILE_ATTRIBUTE_EA, never a recall attribute.
+            (ROO, None, file()),
+            (D | ROO, None, EntryClass::Dir),
+            (
+                R | ROO,
+                Some(IO_REPARSE_TAG_WOF),
+                EntryClass::FilterFile(IO_REPARSE_TAG_WOF),
             ),
             // Data-transparent filters: read through the filter.
             (
@@ -324,9 +347,28 @@ mod tests {
             (R, None, meta("unsupported reparse tag (none reported)")),
         ] {
             assert_eq!(
-                classify(attributes, tag),
+                classify(attributes, tag, false),
                 expected,
                 "{attributes:#x} {tag:x?}"
+            );
+        }
+        // The enumeration's RECALL_ON_OPEN vetoes whatever the handle says, and only vetoes.
+        for (attributes, tag, expected) in [
+            (0x20 | ROO, None, meta(cloud)),
+            (D, None, opaque(cloud)),
+            (R, Some(IO_REPARSE_TAG_DEDUP), meta(cloud)),
+            (
+                R | D,
+                Some(IO_REPARSE_TAG_MOUNT_POINT),
+                EntryClass::MountPoint { recall: true },
+            ),
+            (R, Some(IO_REPARSE_TAG_SYMLINK), EntryClass::Symlink),
+            (R, Some(HSM), meta(cloud)),
+        ] {
+            assert_eq!(
+                classify(attributes, tag, true),
+                expected,
+                "hint {attributes:#x} {tag:x?}"
             );
         }
     }

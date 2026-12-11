@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hodd_repo::repofile::NodeType;
 
 use super::{
-    FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+    Entry, FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
 };
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
@@ -24,9 +24,19 @@ use crate::winattrs::WinMeta;
 #[derive(Debug, Clone)]
 pub struct Dir(Arc<PathBuf>);
 
-pub fn open_dir(path: &Path) -> io::Result<Dir> {
-    if !fs::symlink_metadata(path)?.is_dir() {
-        return Err(io::Error::other("not a directory"));
+/// Opens a directory by path. With `expect` (the directory was stat'ed) it must still be
+/// that directory, as in [`open_dir_at`].
+pub fn open_dir(path: &Path, expect: Option<FileId>) -> io::Result<Dir> {
+    let st = lstat(path)?;
+    match expect {
+        Some(expect) => verify(
+            expect,
+            st.id,
+            st.kind == Kind::Dir,
+            IdentityChanged::Directory,
+        )?,
+        None if st.kind != Kind::Dir => return Err(io::Error::other("not a directory")),
+        None => {}
     }
     Ok(Dir(Arc::new(path.to_path_buf())))
 }
@@ -34,25 +44,27 @@ pub fn open_dir(path: &Path) -> io::Result<Dir> {
 /// Opens the child directory `name` of `parent`, which must still be the directory that
 /// was stat'ed (`expect`), not a link.
 pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir> {
-    let path = parent.0.join(name);
-    let st = lstat(&path)?;
-    verify(
-        expect,
-        st.id,
-        st.kind == Kind::Dir,
-        IdentityChanged::Directory,
-    )?;
-    Ok(Dir(Arc::new(path)))
+    open_dir(&parent.0.join(name), Some(expect))
 }
 
 pub fn read_dir(dir: &Dir) -> io::Result<Names> {
     // std::fs::ReadDir omits the current and parent directory entries.
     fs::read_dir(&*dir.0)?
-        .map(|e| e.map(|e| e.file_name()))
+        .map(|e| {
+            e.map(|e| Entry {
+                name: e.file_name(),
+                recall_on_open: false,
+            })
+        })
         .collect()
 }
 
-pub fn stat_at(parent: &Dir, name: &OsStr, _policy: &SdPolicy) -> io::Result<Stat> {
+pub fn stat_at(
+    parent: &Dir,
+    name: &OsStr,
+    _recall_on_open: bool,
+    _policy: &SdPolicy,
+) -> io::Result<Stat> {
     lstat(&parent.0.join(name))
 }
 

@@ -9,28 +9,32 @@ use crate::le_cursor::LeCursor;
 
 /// Offset of `NextEntryOffset` (u32).
 pub const NEXT_ENTRY_OFFSET: usize = 0;
+/// Offset of `FileAttributes` (u32). Read only for `FILE_ATTRIBUTE_RECALL_ON_OPEN`, which
+/// Windows reports through enumeration and not on a handle.
+pub const FILE_ATTRIBUTES: usize = 56;
 /// Offset of `FileNameLength` (u32, bytes).
 pub const FILE_NAME_LENGTH: usize = 60;
 /// Offset of `FileName` (UTF-16, not NUL-terminated).
 pub const FILE_NAME: usize = 68;
 
-/// The names in one buffer of `FILE_FULL_DIR_INFO` records, without `.` and `..`.
-/// `None` if the buffer is malformed (an entry or name runs past the end, or an offset
+/// The names and attributes in one buffer of `FILE_FULL_DIR_INFO` records, without `.`
+/// and `..`. `None` if the buffer is malformed (an entry or name runs past the end, or an offset
 /// does not advance). `NextEntryOffset = 0` ends the chain.
 #[must_use]
-pub fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
+pub fn parse_entries(buf: &[u8]) -> Option<Vec<(Vec<u16>, u32)>> {
     let mut out = Vec::new();
     let mut entry = buf;
     loop {
         let mut cursor = LeCursor::new(entry);
         let next = usize::try_from(cursor.u32()?).ok()?;
-        cursor.take(FILE_NAME_LENGTH - size_of::<u32>())?;
+        cursor.take(FILE_ATTRIBUTES - size_of::<u32>())?;
+        let attributes = cursor.u32()?;
         let len = usize::try_from(cursor.u32()?).ok()?;
         cursor.take(FILE_NAME - FILE_NAME_LENGTH - size_of::<u32>())?;
         let name = cursor.wide(len)?;
         let dot = u16::from(b'.');
         if name != [dot] && name != [dot, dot] {
-            out.push(name);
+            out.push((name, attributes));
         }
         if next == 0 {
             return Some(out);
@@ -40,8 +44,13 @@ pub fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The names alone, for the tests about the chain.
+    pub(crate) fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
+        parse_entries(buf).map(|v| v.into_iter().map(|(n, _)| n).collect())
+    }
 
     fn entry(name: &str, last: bool) -> Vec<u8> {
         let name: Vec<u16> = name.encode_utf16().collect();
@@ -69,6 +78,17 @@ mod tests {
         buf.extend(entry("a.txt", false));
         buf.extend(entry("Ünïcode name", true));
         assert_eq!(parse_names(&buf), Some(vec![w("a.txt"), w("Ünïcode name")]));
+    }
+
+    #[test]
+    fn attributes() {
+        let mut buf = entry("a", false);
+        buf[FILE_ATTRIBUTES..FILE_ATTRIBUTES + 4].copy_from_slice(&0x0004_0010u32.to_le_bytes());
+        buf.extend(entry("b", true));
+        assert_eq!(
+            parse_entries(&buf),
+            Some(vec![(w("a"), 0x0004_0010), (w("b"), 0)])
+        );
     }
 
     #[test]

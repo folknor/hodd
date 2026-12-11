@@ -66,9 +66,9 @@ mod tests {
             dir[dirinfo::FILE_NAME_LENGTH..][..4]
                 .copy_from_slice(&u32::from(wide_bytes).to_le_bytes());
             dir.extend(name.iter().flat_map(|c| c.to_le_bytes()));
-            assert_eq!(dirinfo::parse_names(&dir), Some(vec![name.clone()]));
+            assert_eq!(dirinfo::tests::parse_names(&dir), Some(vec![name.clone()]));
             for end in 0..dir.len() {
-                assert!(dirinfo::parse_names(&dir[..end]).is_none());
+                assert!(dirinfo::tests::parse_names(&dir[..end]).is_none());
             }
 
             let mut link = Vec::new();
@@ -109,7 +109,10 @@ mod tests {
 
             dir[..4].copy_from_slice(&u32::try_from(dir_end).unwrap().to_le_bytes());
             ea[..4].copy_from_slice(&u32::try_from(ea_end).unwrap().to_le_bytes());
-            assert_eq!(dirinfo::parse_names(&dir), Some(vec![name.clone(), name]));
+            assert_eq!(
+                dirinfo::tests::parse_names(&dir),
+                Some(vec![name.clone(), name])
+            );
             assert_eq!(winattrs::parse_full_ea(&ea).unwrap().len(), 2);
 
             // The next record can be valid in isolation and still overlap its predecessor.
@@ -117,7 +120,7 @@ mod tests {
             ea.remove(ea_end - 1);
             dir[..4].copy_from_slice(&u32::try_from(dir_end - 1).unwrap().to_le_bytes());
             ea[..4].copy_from_slice(&u32::try_from(ea_end - 1).unwrap().to_le_bytes());
-            assert!(dirinfo::parse_names(&dir).is_none());
+            assert!(dirinfo::tests::parse_names(&dir).is_none());
             assert!(winattrs::parse_full_ea(&ea).is_none());
         }
     }

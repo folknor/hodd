@@ -157,7 +157,9 @@ Consequences:
 metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
 
 - `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
-- `IO_REPARSE_TAG_MOUNT_POINT` → the resolver controls crossing and blocking as above.
+- `IO_REPARSE_TAG_MOUNT_POINT` → the resolver controls crossing and blocking as above,
+  except that a recall attribute on the mount point vetoes crossing: it is recorded as a
+  link with a warning.
   On link fallback, the walker classifies a substitute name that names a volume GUID
   root as a volume mount folder and emits the warning. Both volume mount folders and
   ordinary junctions use the print name as the symlink target when available. Live reads
@@ -173,10 +175,19 @@ metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
   shadow, checked byte for byte against a conventional read of a nonzero fixture;
 - cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
   `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
-  independent of the `onedrive` preset. A recall attribute vetoes any read or descent
-  whatever the tag. The attributes are read from the entry's handle; `RECALL_ON_OPEN` is
-  documented as reported by enumeration only and shares its value with
-  `FILE_ATTRIBUTE_EA`, so the handle check is conservative and incomplete;
+  independent of the `onedrive` preset. A recall attribute vetoes any read, descent or
+  mount crossing whatever the tag, and never authorises one. `RECALL_ON_DATA_ACCESS` and
+  the tag are read from the entry's handle. `RECALL_ON_OPEN` is documented as reported by
+  enumeration only, and on a handle the same bit is `FILE_ATTRIBUTE_EA`, so it is never
+  read from a handle (nor recorded from one): it comes from the parent's
+  `FileFullDirectoryInfo` record for a child, and from `FindFirstFileW` on the path for a
+  root or a crossed mount's target (none for a volume root, and a failed lookup gives no
+  veto). Metadata handles are opened with no-recall (`FILE_OPEN_NO_RECALL`,
+  `FILE_FLAG_OPEN_NO_RECALL`). The veto is best effort: a recall state that appears after
+  the stat is seen at the content or listing open only through the handle's tag and
+  `RECALL_ON_DATA_ACCESS`, and those opens do not use no-recall, so the filters serve
+  their bytes. Unproven until run on Windows: which enumeration and handle queries report
+  which bit, on NTFS with an EA-bearing file and directory and under a cloud provider;
 - any other tag → metadata only, with a warning.
 
 "Metadata only" keeps the entry's kind. A file is a file node with empty content
@@ -184,7 +195,8 @@ metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
 children and is never listed: listing a cloud directory can make the provider populate
 the namespace over the network, and an unknown tag's semantics are unknown. Each gets a
 status warning, and a root that would be recorded this way is an error. Entries recorded
-as a plain file or directory (filter-backed files, unread directories) drop
+as a plain file or directory (filter-backed files, unread files and directories, blocked
+mounts) drop
 `FILE_ATTRIBUTE_REPARSE_POINT`, `OFFLINE`, `RECALL_*`, `PINNED` and `UNPINNED` from their
 recorded attributes, since stock restic applies the recorded attributes on restore to an
 object that has no reparse payload or provider.
@@ -206,11 +218,14 @@ time). Each child is stat'ed through its own `NtCreateFile` relative to the pare
 (`FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT`, case-sensitive name). A child
 directory is opened relative to the parent with `FILE_DIRECTORY_FILE` and must still have
 the stat'ed file id and no reparse attribute, else it is a counted error and is not
-descended. File content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`)
+descended. A directory opened by path (a root, or a crossed mount's target) is held to the
+id of its path stat the same way; only a synthesised volume root has no stat and gets the
+kind check alone. File content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`)
 and id-checked as before; the opened handle must also classify as the stat did (a plain
 file, or a file under the same filter tag), so a tag or recall attribute that appeared
-after the stat is a counted error rather than a raw-stream read. Path opens remain for roots and wherever the resolver's read
-path is not "parent read path + name" (a crossed mount in a shadow copy). The same walk is
+after the stat is a counted error rather than a raw-stream read. Path opens remain for
+roots and crossed mounts in a shadow copy; every other directory is read where its parent
+led. The same walk is
 used through the shadow, where it is merely cheaper. On Unix the `*_at` calls are
 path-joins (std has no `openat`); Linux only runs tests.
 

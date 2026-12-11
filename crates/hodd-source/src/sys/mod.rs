@@ -6,7 +6,8 @@
 //! races"): a [`Dir`] is an opened directory, and children are stat'ed and opened relative
 //! to it (`*_at`), never through a path that could have been swapped for a junction since
 //! the parent was validated. Path-based calls are used for roots and where the resolver
-//! moves to another volume (a crossed mount in a shadow copy).
+//! moves to another volume (a crossed mount in a shadow copy); a path-opened directory is
+//! still checked against the file id its stat saw, where there was a stat.
 
 use std::ffi::OsString;
 use std::io;
@@ -117,11 +118,13 @@ pub enum Kind {
     OpaqueDir(String),
     /// A symbolic link.
     Symlink(PathBuf),
-    /// A Windows junction or mount folder. The resolver decides whether to cross it.
+    /// A Windows junction or mount folder. The resolver decides whether to cross it, unless
+    /// `recall` is set: a recall attribute vetoes crossing, and it is recorded as a link.
     #[cfg(any(windows, test))]
     MountPoint {
         target: PathBuf,
         is_volume_mount: bool,
+        recall: bool,
     },
     /// A file recorded with empty content, never opened. The string says why.
     MetadataOnly(String),
@@ -155,11 +158,20 @@ impl Stat {
         self.kind = Kind::Dir;
         self.mode = crate::mode::windows_mode(crate::mode::ModeKind::Dir, 0);
         if let Some(attrs) = &mut self.win.attrs.file_attributes {
-            *attrs &= !crate::reparse::FILE_ATTRIBUTE_REPARSE_POINT;
+            *attrs &= !crate::reparse::PROVIDER_STATE;
         }
         self
     }
 }
 
-/// Names in a directory, without `.` and `..`, unsorted.
-pub type Names = Vec<OsString>;
+/// One entry of a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    pub name: OsString,
+    /// The enumeration reported `FILE_ATTRIBUTE_RECALL_ON_OPEN` (always false on Unix). A
+    /// veto hint for the entry's stat: it can stop a read, never allow one.
+    pub recall_on_open: bool,
+}
+
+/// Entries in a directory, without `.` and `..`, unsorted.
+pub type Names = Vec<Entry>;

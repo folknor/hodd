@@ -14,13 +14,21 @@
 //!   `NtQueryEaFile` on the same handle;
 //! - a child directory is opened relative to its parent with `FILE_DIRECTORY_FILE`, and its
 //!   file id must equal the stat'ed one and it must not be a reparse point, so a directory
-//!   swapped for a junction after the stat is never descended;
+//!   swapped for a junction after the stat is never descended (a directory opened by path,
+//!   a root or a crossed mount's target, is checked against its path stat's id the same way);
+//! - `FILE_ATTRIBUTE_RECALL_ON_OPEN` is taken from enumeration only (the child's
+//!   `FILE_FULL_DIR_INFO`, or `FindFirstFileW` for a path), never from a handle, where the
+//!   same bit is `FILE_ATTRIBUTE_EA`; metadata handles are opened with no-recall;
 //! - file content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`), and
 //!   the opened file id must equal the enumerated one and the handle must classify as the
 //!   stat did; a file under a data-transparent filter (Data Deduplication, WOF) is then
 //!   reopened from that handle without the reparse flag so the filter serves its bytes.
 //!
 //! Path-based opens remain for roots and where the resolver moves to another volume.
+//!
+//! The recall veto is best effort: a placeholder state that appears between the stat and
+//! a content or listing open (which do not use no-recall, so filters serve their bytes)
+//! is caught only through the handle's tag and `RECALL_ON_DATA_ACCESS`.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
@@ -36,8 +44,8 @@ use hodd_vss::filetime_to_system_time;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
-    FILE_OPEN_REPARSE_POINT, FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-    NtQueryEaFile,
+    FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SEQUENTIAL_ONLY,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD,
@@ -55,26 +63,26 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    FindClose, FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, ReOpenFile,
-    SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, FindClose, FindFirstFileW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    READ_CONTROL, ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
 
 use super::{
-    FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+    Entry, FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
 };
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
-    EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, Link, PROVIDER_STATE,
-    classify, parse_link,
+    EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, Link, PROVIDER_STATE, classify, parse_link,
 };
 use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
@@ -101,6 +109,7 @@ const _: () = {
     assert!(
         std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset) == dirinfo::NEXT_ENTRY_OFFSET
     );
+    assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes) == dirinfo::FILE_ATTRIBUTES);
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength) == dirinfo::FILE_NAME_LENGTH);
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName) == dirinfo::FILE_NAME);
 };
@@ -176,34 +185,48 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-pub fn open_dir(path: &Path) -> io::Result<Dir> {
-    let f = path_open(
-        path,
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        0,
-    )?;
+/// The handle to be listed must be a plain directory and, where it was stat'ed (`expect`),
+/// the one stat'ed.
+fn listable(f: File, expect: Option<FileId>) -> io::Result<Dir> {
     let st = stat_handle(&f)?;
-    if st.kind != Kind::Dir {
-        return Err(io::Error::other("not a directory (or a reparse point)"));
+    match expect {
+        Some(expect) => verify(
+            expect,
+            st.id,
+            st.kind == Kind::Dir,
+            IdentityChanged::Directory,
+        )?,
+        None if st.kind != Kind::Dir => {
+            return Err(io::Error::other("not a directory (or a reparse point)"));
+        }
+        None => {}
     }
     Ok(Dir(Arc::new(DirInner { handle: f })))
 }
 
-pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir> {
-    let f = open_relative(
-        parent,
-        name,
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-        FILE_DIRECTORY_FILE,
-    )?;
-    let st = stat_handle(&f)?;
-    verify(
+/// Opens a directory by path (a root, a crossed mount's target). `expect` is the id its
+/// path stat saw; only a synthesised volume root has none.
+pub fn open_dir(path: &Path, expect: Option<FileId>) -> io::Result<Dir> {
+    listable(
+        path_open(
+            path,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0,
+        )?,
         expect,
-        st.id,
-        st.kind == Kind::Dir,
-        IdentityChanged::Directory,
-    )?;
-    Ok(Dir(Arc::new(DirInner { handle: f })))
+    )
+}
+
+pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir> {
+    listable(
+        open_relative(
+            parent,
+            name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_DIRECTORY_FILE,
+        )?,
+        Some(expect),
+    )
 }
 
 pub fn read_dir(dir: &Dir) -> io::Result<Names> {
@@ -232,9 +255,12 @@ pub fn read_dir(dir: &Dir) -> io::Result<Names> {
         class = FileFullDirectoryInfo;
         // SAFETY: plain bytes view of the initialised u64 buffer.
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
-        let batch = dirinfo::parse_names(bytes)
+        let batch = dirinfo::parse_entries(bytes)
             .ok_or_else(|| io::Error::other("malformed directory information"))?;
-        names.extend(batch.into_iter().map(|n| OsString::from_wide(&n)));
+        names.extend(batch.into_iter().map(|(n, attributes)| Entry {
+            name: OsString::from_wide(&n),
+            recall_on_open: attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0,
+        }));
     }
 }
 
@@ -304,16 +330,23 @@ fn reparse_tag(f: &File, attrs: u32) -> io::Result<Option<u32>> {
     Ok(Some(t.ReparseTag))
 }
 
-fn stat_handle(f: &File) -> io::Result<Stat> {
-    stat_basic(f).map(|(st, _)| st)
+/// A handle's attribute word. `0x40000` there is `FILE_ATTRIBUTE_EA`, not the recall
+/// attribute it is in enumeration, and restore has no use for it (EAs travel separately).
+fn handle_attributes(raw: u32) -> u32 {
+    raw & !FILE_ATTRIBUTE_RECALL_ON_OPEN
 }
 
-fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
+fn stat_handle(f: &File) -> io::Result<Stat> {
+    stat_basic(f, false).map(|(st, _)| st)
+}
+
+/// `recall_on_open` is the enumeration's hint for the entry ([`classify`]).
+fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_INFO)> {
     let basic: FILE_BASIC_INFO = info_ex(f, FileBasicInfo)?;
     let bh = by_handle(f)?;
-    let attrs = basic.FileAttributes;
+    let attrs = handle_attributes(basic.FileAttributes);
     let tag = reparse_tag(f, attrs)?;
-    let (kind, mode_kind) = match classify(attrs, tag) {
+    let (kind, mode_kind) = match classify(attrs, tag, recall_on_open) {
         EntryClass::Dir => (Kind::Dir, ModeKind::Dir),
         EntryClass::File => (Kind::File, ModeKind::File),
         EntryClass::FilterFile(t) => (Kind::FilterFile(t), ModeKind::File),
@@ -326,12 +359,13 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
                 ModeKind::Symlink,
             )
         }
-        EntryClass::MountPoint => {
+        EntryClass::MountPoint { recall } => {
             let link = read_link(f)?;
             (
                 Kind::MountPoint {
                     target: PathBuf::from(OsString::from_wide(&link.target)),
                     is_volume_mount: link.is_volume_mount,
+                    recall,
                 },
                 ModeKind::Symlink,
             )
@@ -522,18 +556,28 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
 /// SD and EAs only for files and directories (here also the entries recorded as plain
 /// file or directory nodes), not for links. Failures to read SD or EAs are warnings, not
 /// errors.
-fn stat_full(open: &dyn Fn(u32) -> io::Result<File>, policy: &SdPolicy) -> io::Result<Stat> {
+/// `open` opens the metadata handle with no-recall: it never needs the data.
+fn stat_full(
+    open: &dyn Fn(u32) -> io::Result<File>,
+    recall_on_open: bool,
+    policy: &SdPolicy,
+) -> io::Result<Stat> {
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
-    let (mut st, basic) = stat_basic(&f)?;
+    let (mut st, basic) = stat_basic(&f, recall_on_open)?;
     let mut win = WinMeta::default();
     win.attrs.creation_time = u64::try_from(basic.CreationTime).ok();
-    // A filter-backed file restores as a plain file and an opaque directory as an empty
-    // ordinary one: neither may carry the source's reparse or provider state.
-    let recorded = if matches!(st.kind, Kind::FilterFile(_) | Kind::OpaqueDir(_)) {
-        basic.FileAttributes & !PROVIDER_STATE
+    // A filter-backed file restores as a plain file, an opaque directory as an empty
+    // ordinary one and a metadata-only file as an empty one: none may carry the source's
+    // reparse or provider state.
+    let attrs = handle_attributes(basic.FileAttributes);
+    let recorded = if matches!(
+        st.kind,
+        Kind::FilterFile(_) | Kind::OpaqueDir(_) | Kind::MetadataOnly(_)
+    ) {
+        attrs & !PROVIDER_STATE
     } else {
-        basic.FileAttributes
+        attrs
     };
     win.attrs.file_attributes = Some(recorded);
     let with_sd = matches!(
@@ -560,18 +604,62 @@ fn stat_full(open: &dyn Fn(u32) -> io::Result<File>, policy: &SdPolicy) -> io::R
     Ok(st)
 }
 
-pub fn stat(path: &Path, policy: &SdPolicy) -> io::Result<Stat> {
-    stat_full(&|access| path_open(path, access, 0), policy)
+/// The enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for a path's final component, read
+/// from its parent's listing. False where there is no parent entry (a volume root) or the
+/// lookup fails: the hint only ever vetoes, so a missing one reads as no veto.
+fn enumerated_recall(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return false;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // FindFirstFileW rejects a trailing separator.
+    while wide.len() > 1
+        && matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/'))
+    {
+        _ = wide.pop();
+    }
+    wide.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated and `data` is writable for the duration of the call.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // SAFETY: the successful search returned a live handle owned by this call.
+    unsafe { FindClose(handle) };
+    data.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
 }
 
-pub fn stat_at(parent: &Dir, name: &OsStr, policy: &SdPolicy) -> io::Result<Stat> {
-    stat_full(&|access| open_relative(parent, name, access, 0), policy)
+/// Stats a path (a root, a crossed mount's target), with the recall hint from its parent's
+/// enumeration ([`enumerated_recall`]).
+pub fn stat(path: &Path, policy: &SdPolicy) -> io::Result<Stat> {
+    stat_full(
+        &|access| path_open(path, access, FILE_FLAG_OPEN_NO_RECALL),
+        enumerated_recall(path),
+        policy,
+    )
+}
+
+/// Stats the child `name` of `parent`; `recall_on_open` is its enumeration's hint.
+pub fn stat_at(
+    parent: &Dir,
+    name: &OsStr,
+    recall_on_open: bool,
+    policy: &SdPolicy,
+) -> io::Result<Stat> {
+    stat_full(
+        &|access| open_relative(parent, name, access, FILE_OPEN_NO_RECALL),
+        recall_on_open,
+        policy,
+    )
 }
 
 /// Checks that an opened handle is still the stat'ed file and still classifies as it did:
 /// a plain file (no reparse point, no recall attribute) when `filter` is `None`, else a
 /// file under exactly that filter tag. A class change is an entry error, so content is
 /// never read from a raw reparse stream or a placeholder that appeared after the stat.
+/// Only the handle's recall attribute is seen here: an enumeration-only
+/// `RECALL_ON_OPEN` that appeared after the stat is not.
 fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
     let bh = by_handle(f)?;
     verify(
@@ -580,7 +668,8 @@ fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
         bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
         IdentityChanged::File,
     )?;
-    let class = classify(bh.dwFileAttributes, reparse_tag(f, bh.dwFileAttributes)?);
+    let attrs = handle_attributes(bh.dwFileAttributes);
+    let class = classify(attrs, reparse_tag(f, attrs)?, false);
     let expected = match filter {
         None => EntryClass::File,
         Some(tag) => EntryClass::FilterFile(tag),

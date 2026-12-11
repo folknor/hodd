@@ -245,12 +245,12 @@ struct Frame {
     original: PathBuf,
     read: PathBuf,
     dir: sys::Dir,
-    names: std::vec::IntoIter<OsString>,
+    names: std::vec::IntoIter<sys::Entry>,
 }
 
-/// A child being visited: its parent directory and name (handle-relative access), or
-/// nothing for a root (path access).
-type At<'a> = Option<(&'a sys::Dir, &'a std::ffi::OsStr)>;
+/// A child being visited: its parent directory and listing entry (handle-relative access),
+/// or nothing for a root or a crossed mount's target (path access).
+type At<'a> = Option<(&'a sys::Dir, &'a sys::Entry)>;
 
 /// The iterator behind [`ShadowSource::entries`].
 pub struct ShadowWalk<R> {
@@ -324,28 +324,27 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
 
 impl<R: Resolver> ShadowWalk<R> {
     /// Opens and lists a directory to be descended into. `Ok(None)` = excluded by
-    /// `if-present`. The directory is opened relative to its parent when the resolver
-    /// reads it where the parent's handle leads (`read == parent read + name`), by path
-    /// otherwise (roots, crossed mounts).
+    /// `if-present`. A child is opened relative to its parent (`at`), a root or a crossed
+    /// mount's target by path. Either open must find the directory that was stat'ed
+    /// (`expect`); only a synthesised volume root has no stat.
     fn list(
         &self,
         read: &Path,
         original: &Path,
-        at: Option<(&sys::Dir, &std::ffi::OsStr, &Path, FileId)>,
+        at: Option<(&sys::Dir, &std::ffi::OsStr)>,
+        expect: Option<FileId>,
         is_root: bool,
-    ) -> Result<Option<(sys::Dir, Vec<OsString>)>, Box<RusticError>> {
-        let dir = match at {
-            Some((parent, name, joined, expect)) if joined == read => {
-                sys::open_dir_at(parent, name, expect)
-            }
-            _ => sys::open_dir(read),
+    ) -> Result<Option<(sys::Dir, Vec<sys::Entry>)>, Box<RusticError>> {
+        let dir = match (at, expect) {
+            (Some((parent, name)), Some(expect)) => sys::open_dir_at(parent, name, expect),
+            _ => sys::open_dir(read, expect),
         }
         .map_err(|e| io_error(original, "open directory", e))?;
         let mut names = sys::read_dir(&dir).map_err(|e| io_error(original, "list", e))?;
         let excluded_by_marker = self
             .shared
             .excludes
-            .excluded_by_marker(names.iter().map(OsString::as_os_str));
+            .excluded_by_marker(names.iter().map(|e| e.name.as_os_str()));
         if !is_root && excluded_by_marker {
             return Ok(None);
         }
@@ -354,15 +353,15 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     /// Lists and pushes a resolved directory and returns its entry when it has its own node.
-    /// Hodd-repo synthesises volume roots. `at` is the parent
-    /// directory, the name and the read path the parent leads to.
+    /// Hodd-repo synthesises volume roots. `at` is the parent directory and the name, for
+    /// a child read where its parent led.
     fn dir(
         &mut self,
         original: PathBuf,
         st: Option<&Stat>,
         resolved: Resolved,
         is_root: bool,
-        at: Option<(&sys::Dir, &std::ffi::OsStr, &Path)>,
+        at: Option<(&sys::Dir, &std::ffi::OsStr)>,
     ) -> Option<Item> {
         let notes = self.shared.notes.clone();
         let emit = |n: Option<&Stat>| {
@@ -376,11 +375,7 @@ impl<R: Resolver> ShadowWalk<R> {
         };
         match resolved {
             Resolved::Read(read) => {
-                let at = match (at, st) {
-                    (Some((d, n, joined)), Some(st)) => Some((d, n, joined, st.id)),
-                    _ => None,
-                };
-                match self.list(&read, &original, at, is_root) {
+                match self.list(&read, &original, at, st.map(|st| st.id), is_root) {
                     Err(e) => Some(failed(&original, e)),
                     Ok(None) => None,
                     Ok(Some((dir, names))) => {
@@ -426,7 +421,7 @@ impl<R: Resolver> ShadowWalk<R> {
 
     fn stat(&self, original: &Path, read: &Path, at: At<'_>) -> RusticResult<Stat> {
         let st = match at {
-            Some((d, n)) => sys::stat_at(d, n, &self.sd),
+            Some((d, e)) => sys::stat_at(d, &e.name, e.recall_on_open, &self.sd),
             None => sys::stat(read, &self.sd),
         };
         // Report the SACL switch before the result can be dropped (stat error, exclusion).
@@ -470,7 +465,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     Some(&st),
                     Resolved::Read(read.to_path_buf()),
                     is_root,
-                    at.map(|(d, n)| (d, n, read)),
+                    at.map(|(d, e)| (d, e.name.as_os_str())),
                 );
             }
             Kind::File => self.file(&original, read, at, is_root, &st, None)?,
@@ -500,7 +495,26 @@ impl<R: Resolver> ShadowWalk<R> {
             Kind::MountPoint {
                 target,
                 is_volume_mount,
+                recall,
             } => {
+                // A recall attribute vetoes crossing: the mount is recorded as a link.
+                if *recall {
+                    self.shared.notes.warn(
+                        WalkNoteKind::BlockedMount,
+                        Some(&original),
+                        "recall attribute; recorded as a link, target contents not read",
+                    );
+                    return Some(Ok(ReadSourceEntry {
+                        node: node(
+                            &original,
+                            &st,
+                            NodeType::from_link(target),
+                            &self.shared.notes,
+                        ),
+                        path: original,
+                        open: None,
+                    }));
+                }
                 // A verified mount can be blocked if its shadow entry became a junction.
                 if !is_root
                     && let Some(resolved) =
@@ -518,6 +532,16 @@ impl<R: Resolver> ShadowWalk<R> {
                 (NodeType::from_link(target), None)
             }
             Kind::MetadataOnly(why) => {
+                if is_root {
+                    // An explicit root whose content is not read is not a backup of it.
+                    let e = RusticError::new(
+                        ErrorKind::InputOutput,
+                        "root `{path}` is not read: {reason}",
+                    )
+                    .attach_context("path", original.display().to_string())
+                    .attach_context("reason", why.clone());
+                    return Some(failed(&original, e));
+                }
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
                     Some(&original),
@@ -555,7 +579,7 @@ impl<R: Resolver> ShadowWalk<R> {
             return None;
         }
         let from = match at {
-            Some((d, n)) => OpenFrom::At(d.clone(), n.to_os_string()),
+            Some((d, e)) => OpenFrom::At(d.clone(), e.name.clone()),
             None => OpenFrom::Path(read.to_path_buf()),
         };
         Some((
@@ -632,9 +656,10 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
         loop {
             if let Some(frame) = self.stack.last_mut() {
                 match frame.names.next() {
-                    Some(name) => {
+                    Some(entry) => {
+                        let name = &entry.name;
                         if !matches!(
-                            Path::new(&name).components().next(),
+                            Path::new(name).components().next(),
                             Some(Component::Normal(component)) if component == name.as_os_str()
                         ) {
                             return Some(failed(
@@ -646,11 +671,11 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                                 ),
                             ));
                         }
-                        let original = frame.original.join(&name);
-                        let read = frame.read.join(&name);
+                        let original = frame.original.join(name);
+                        let read = frame.read.join(name);
                         let parent = frame.dir.clone();
                         if let Some(item) =
-                            self.visit(original, &read, Some((&parent, &name)), false)
+                            self.visit(original, &read, Some((&parent, &entry)), false)
                         {
                             return Some(item);
                         }
@@ -744,6 +769,7 @@ mod tests {
             st.kind = Kind::MountPoint {
                 target: link.clone(),
                 is_volume_mount,
+                recall: false,
             };
             let source = ShadowSource::new(
                 Vec::new(),
@@ -778,6 +804,91 @@ mod tests {
                 assert!(group.is_none());
             }
         }
+    }
+
+    /// A mount point with a recall attribute is never crossed, even where the resolver
+    /// would read it.
+    #[cfg(unix)]
+    #[test]
+    fn recall_vetoes_crossing_a_mount() {
+        #[derive(Debug)]
+        struct Crossing(PathBuf);
+
+        impl Resolver for Crossing {
+            fn resolve(&self, _: &Path) -> Resolved {
+                Resolved::Read(self.0.clone())
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let shadow = fixture.path().join("shadow");
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::write(shadow.join("file"), b"must not be read").unwrap();
+        // The entry's own read path differs from the mapped target, so the resolver would
+        // cross it.
+        let mount = fixture.path().join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        let link = PathBuf::from("target");
+        let mut st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
+        st.kind = Kind::MountPoint {
+            target: link.clone(),
+            is_volume_mount: true,
+            recall: true,
+        };
+        let source = ShadowSource::new(
+            Vec::new(),
+            Crossing(shadow.clone()),
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+        );
+        let mut walk = source.entries();
+        let original = PathBuf::from("/original/mount");
+        let entry = walk
+            .visit_stat(original.clone(), &mount, None, false, st.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.node.node_type, NodeType::from_link(&link));
+        assert!(walk.next().is_none());
+        // Without the recall attribute the same entry is crossed.
+        if let Kind::MountPoint { recall, .. } = &mut st.kind {
+            *recall = false;
+        }
+        let entry = walk
+            .visit_stat(original.clone(), &mount, None, false, st)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.node.node_type, NodeType::Dir);
+        assert_eq!(walk.next().unwrap().unwrap().path, original.join("file"));
+        assert!(walk.next().is_none());
+        let groups = source.notes().groups();
+        assert_eq!(groups[&WalkNoteKind::BlockedMount].count, 1);
+    }
+
+    /// A directory opened by path (a root, a crossed mount's target) must still be the one
+    /// its stat saw.
+    #[cfg(unix)]
+    #[test]
+    fn path_opened_directories_keep_their_identity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let st = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        let source = ShadowSource::new(
+            Vec::new(),
+            crate::LiveResolver,
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+        );
+        let walk = source.entries();
+        assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_ok());
+        // The original stays alive under another name, so its inode cannot be reused.
+        std::fs::rename(&dir, fixture.path().join("aside")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let swapped = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        assert_ne!(
+            swapped.id, st.id,
+            "the fixture must give the new directory a new id"
+        );
+        assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_err());
+        assert!(walk.list(&dir, &dir, None, None, true).is_ok());
     }
 
     /// Unread entries keep their kind: a directory is a directory node with no children
@@ -831,6 +942,18 @@ mod tests {
 
         let mut st = sys::stat(&file, &sys::SdPolicy::default()).unwrap();
         st.kind = Kind::MetadataOnly("unsupported reparse tag 0xc0000004".into());
+        assert!(
+            walk.visit_stat(
+                PathBuf::from("/original/file"),
+                &file,
+                None,
+                true,
+                st.clone()
+            )
+            .unwrap()
+            .is_err(),
+            "a root whose content is not read is an error"
+        );
         let entry = walk
             .visit_stat(PathBuf::from("/original/file"), &file, None, false, st)
             .unwrap()
