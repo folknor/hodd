@@ -6,7 +6,6 @@ pub(crate) mod tree_archiver;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
 
-use jiff::ZonedDateTime;
 use pariter::IteratorExt;
 
 use crate::parallelism::Parallelism;
@@ -146,7 +145,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let chunker = ChunkerParams::for_backup(config)?;
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
-        summary.backup_start = ZonedDateTime::now();
+        summary.backup_start = crate::repofile::snapshotfile::now_utc();
 
         let cancel = Cancel::default();
         let file_archiver = FileArchiver::new(

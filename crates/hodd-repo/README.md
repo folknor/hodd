@@ -22,6 +22,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   The `vfs.rs` node constructors and the `archiver::tree` insta snapshots carry it, and
   `serde_json` is built with `raw_value`.
 - Crate renamed; imports, doctests and insta snapshot names follow.
+- No ambient defaults in snapshot creation: `SnapshotFile::from_options` leaves an unset
+  host or command empty instead of reading `gethostname()` or the process argv (the
+  `gethostname` dependency is gone). Snapshot, summary and pack times come from one
+  crate-private `now_utc`, the wall clock in UTC rather than `ZonedDateTime::now`'s system
+  zone, and `SnapshotSummary::default` samples it once for both start and end.
 - `rustic_backend`'s URL dispatch lost its feature-gated backends.
 - Removed the upstream repository maintenance, reporting, restore and VFS operations and
   their supporting tree, pack and index code. Removed local source scanning, stdin and

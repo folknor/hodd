@@ -61,7 +61,6 @@ bytes.workspace = true
 bytesize = "2.3.1"
 ecow = "0.3.0"
 enum-map = "3.1.0"
-gethostname = "1.1.0"
 itertools = "0.15.0"
 jiff.workspace = true
 lockable = { version = "0.2.0", default-features = false }

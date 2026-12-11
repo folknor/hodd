@@ -50,18 +50,35 @@ pub fn replace_file(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
     #[cfg(not(windows))]
     {
         std::fs::rename(tmp, target).map_err(ReplaceError::NotPublished)?;
-        let dir = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(dir)
-            .and_then(|directory| directory.sync_all())
+        sync_dir(target.parent().unwrap_or_else(|| Path::new(".")))
             .map_err(ReplaceError::NotDurable)
     }
     #[cfg(windows)]
     {
         win::replace_by_path(tmp, target).map_err(ReplaceError::NotPublished)
     }
+}
+
+/// Syncs `dir` itself (`fsync` of the directory), so the entries created or renamed in it
+/// survive a crash. An empty path means the current directory.
+///
+/// A rename [`replace_file`] reported as [`ReplaceError::NotDurable`] stays visible, so a
+/// later reader that is about to rely on it calls this first to confirm it.
+///
+/// Not on Windows, which documents no flush for a directory (see the module
+/// documentation): there the renames this module publishes are write-through instead.
+///
+/// # Errors
+///
+/// * If the directory could not be opened or synced.
+#[cfg(not(windows))]
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::File::open(dir).and_then(|directory| directory.sync_all())
 }
 
 /// Renames the open, already synced `file` to `target` with a write-through rename (see

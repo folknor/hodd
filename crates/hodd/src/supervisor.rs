@@ -50,6 +50,9 @@ struct Run<'a> {
     roots: Vec<PathBuf>,
     args: Args,
     run_id: String,
+    /// The snapshot host, resolved once after the journal records the start so a lookup
+    /// failure ends the run through `finish` like any other; `None` when it failed.
+    host: Option<String>,
     started: Timestamp,
     start: Instant,
     journal: Journal<'a>,
@@ -210,6 +213,10 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the run id is minted here once and passed everywhere"
+    )]
     let run_id = uuid::Uuid::new_v4().to_string();
     if let Some(w) = cfg.no_start_after {
         let zone = match TimeZone::try_system() {
@@ -222,6 +229,10 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             }
         };
         // The zoned timestamp shows the local time, UTC offset and zone used for the check.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the maintenance window is judged against the local wall clock"
+        )]
         let now = Timestamp::now().to_zoned_datetime(zone);
         log::info!("run {run_id}: evaluating no-start-after at {now}");
         if w.contains(
@@ -241,6 +252,10 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     }
     log::info!("run {run_id} started");
     // Clocks first, so the journal read counts against max-runtime.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "status reports the run's wall-clock start"
+    )]
     let started = Timestamp::now();
     let start = Instant::now();
     // History is read here, before any step that can fail, so every status this run
@@ -260,10 +275,12 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         ),
     };
     let history_clean = journal_intact && journal_warnings.is_empty();
+    let host = cfg.snapshot_host();
     let mut run = Run {
         cfg,
         args,
         run_id,
+        host: host.as_ref().ok().cloned(),
         started,
         start,
         roots: hodd_source::canonical_roots(&cfg.roots),
@@ -291,6 +308,10 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     };
     for warning in journal_warnings {
         run.diagnostics.warn(warning);
+    }
+    if let Err(e) = host {
+        run.diagnostics.error(format!("{e:#}"));
+        return run.finish(Exit::Fatal);
     }
     // The exit says how the backup ended. An interrupt arriving after `main()` returns
     // (during the release or the after hooks) does not rewrite it: a committed run stays
@@ -516,6 +537,12 @@ impl Run<'_> {
         // Step 6-7: worker.
         let mut tags = vec![HODD_TAG.to_string(), run_tag(&self.run_id)];
         tags.extend(cfg.tags.iter().filter(|t| *t != HODD_TAG).cloned());
+        // `backup_inner` finishes the run before `main` when the host lookup failed.
+        let Some(host) = self.host.clone() else {
+            self.diagnostics
+                .error("the snapshot host is unknown".to_string());
+            return Exit::Fatal;
+        };
         let job = Job {
             protocol_version: protocol::VERSION,
             release: protocol::RELEASE.into(),
@@ -530,7 +557,7 @@ impl Run<'_> {
             roots: self.roots.clone(),
             resolver,
             excludes,
-            host: cfg.host.clone(),
+            host,
             tags,
             parent,
             artifacts: self.artifacts.clone(),
@@ -740,7 +767,12 @@ impl Run<'_> {
     fn check_binding(&mut self, id: &str) -> Result<(), String> {
         let journal = self.journal.path().display().to_string();
         match self.repositories.as_slice() {
-            [bound] if bound == id => Ok(()),
+            // A previous rewrite may be visible without being durable; confirm it before
+            // anything relies on it.
+            [bound] if bound == id => self.journal.confirm_binding().map_err(|err| {
+                self.journal_intact = false;
+                format!("confirming the journal's binding to repository {id}: {err:#}")
+            }),
             [bound] => Err(format!(
                 "journal {journal} belongs to repository {bound}, but the configured repository is {id}; give this repository its own state directory, or clear this one if the repository was deliberately re-created"
             )),
@@ -844,7 +876,7 @@ impl Run<'_> {
                     .filter_map(|t| run_id_of(t))
                     .any(|id| good.contains(id))
             })
-            .filter(|s| s.hostname == self.cfg.host)
+            .filter(|s| Some(&s.hostname) == self.host.as_ref())
             .filter(|s| s.paths.iter().cloned().collect::<BTreeSet<_>>() == paths)
             .max_by_key(|s| s.time.timestamp())
             .map(|s| s.id.to_hex().as_str().to_string())
@@ -1256,8 +1288,12 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         let result = self.result.take().unwrap_or_default();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "status reports the run's wall-clock finish"
+        )]
         let mut st = Status::new(
-            self.cfg.host.clone(),
+            self.host.clone(),
             self.run_id.clone(),
             self.started.to_string(),
             Timestamp::now().to_string(),
@@ -1487,7 +1523,7 @@ mod tests {
         }
         d.repository_warning(hodd_repo::RepositoryWarning::RestRetry);
         let mut st = Status::new(
-            "h".into(),
+            Some("h".into()),
             "r".into(),
             "a".into(),
             "b".into(),

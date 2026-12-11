@@ -75,6 +75,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an entry records when it was written; `at` takes the time explicitly"
+    )]
     pub fn new(run_id: &str, state: State) -> Self {
         Self::at(run_id, state, Timestamp::now())
     }
@@ -180,6 +184,26 @@ impl<'a> Journal<'a> {
         }
         // A binding whose durability is unconfirmed must not authorise a worker.
         self.replace(&bytes, true)
+    }
+
+    /// Confirms that the binding a read found is durable before the run relies on it.
+    ///
+    /// A rewrite of the journal (the bind, or a compaction) can be visible while its
+    /// directory sync failed; a crash can still roll it back, restoring an unbound journal
+    /// and losing whatever this run appends. So every run that trusts a binding syncs the
+    /// state directory first, under the same lock as every writer.
+    ///
+    /// On Windows there is nothing to do: the journal is only ever replaced by a
+    /// write-through rename. Both platforms assume the state directory's own entry is
+    /// already durable.
+    pub fn confirm_binding(&mut self) -> Result<()> {
+        #[cfg(not(windows))]
+        {
+            let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+            hodd_repo::durable::sync_dir(dir)
+                .with_context(|| format!("syncing the directory of {}", self.path.display()))?;
+        }
+        Ok(())
     }
 
     fn append_line(&mut self, mut line: String, what: &str) -> Result<()> {
@@ -343,6 +367,10 @@ impl<'a> Journal<'a> {
     fn replace(&mut self, bytes: &[u8], need_durable: bool) -> Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         self.remove_temps(dir);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a fresh name so the temp never collides with a leftover"
+        )]
         let tmp = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
         let mut file = std::fs::File::create_new(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
@@ -436,6 +464,7 @@ mod tests {
     fn compaction_keeps_unresolved_and_good_runs_in_order() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("runs.jsonl");
+        #[expect(clippy::disallowed_methods, reason = "test fixture name")]
         let leftover = d
             .path()
             .join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
@@ -539,5 +568,28 @@ mod tests {
         let read = j.latest().unwrap();
         assert_eq!(read.repositories, ["repo-b", "repo-a"]);
         assert!(read.entries.is_empty());
+    }
+
+    /// A trusted binding is confirmed by syncing the state directory, and a directory that
+    /// cannot be synced is an error rather than a silent pass.
+    #[cfg(unix)]
+    #[test]
+    fn confirming_a_binding_syncs_the_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
+        j.bind("repo-a").unwrap();
+        j.confirm_binding().unwrap();
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
+        mode(0o300).unwrap();
+        // Privileged users open the directory regardless; nothing to observe then.
+        let unreadable = std::fs::File::open(d.path()).is_err();
+        let confirmed = j.confirm_binding();
+        mode(0o700).unwrap();
+        if unreadable {
+            let err = format!("{:#}", confirmed.unwrap_err());
+            assert!(err.contains("syncing the directory"), "{err}");
+        }
     }
 }

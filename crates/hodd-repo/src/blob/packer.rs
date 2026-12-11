@@ -13,7 +13,6 @@ use std::{
 use bytes::Bytes;
 use crossbeam_channel::{Sender, bounded};
 use integer_sqrt::IntegerSquareRoot;
-use jiff::Timestamp;
 use log::debug;
 use pariter::IteratorExt;
 
@@ -850,7 +849,7 @@ impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
         index.id = id;
         self.be
             .write_bytes(BackendFile::Pack(self.blob_type), &id, file)?;
-        index.time = Some(Timestamp::now());
+        index.time = Some(crate::repofile::snapshotfile::now_utc().timestamp());
         Ok(index)
     }
 

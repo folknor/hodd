@@ -326,6 +326,43 @@ pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
 #[cfg(windows)]
 pub use self::win::{enable_privileges, exclude_host_paths, files_not_to_backup};
 
+/// The physical DNS host name, the one stock restic (Go's `os.Hostname`) records, so
+/// hodd and restic agree on the host apart from case. Not `COMPUTERNAME`, the NetBIOS
+/// name truncated to 15 characters, and not `ComputerNameDnsHostname`, which on a
+/// cluster node can return the cluster's name and so merge the nodes' parent chains.
+#[cfg(windows)]
+pub fn machine_host_name() -> std::io::Result<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut len = 0u32;
+    // SAFETY: a null buffer with length 0 only asks for the required length, which the
+    // call writes to `len` (including the terminating NUL) while failing.
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` u16s, the length the first call asked for; on success
+    // the call sets `len` to the characters written, excluding the NUL.
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(len as usize);
+    String::from_utf16(&buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The kernel's host name, which is what Go's `os.Hostname` reads on Linux.
+#[cfg(not(windows))]
+pub fn machine_host_name() -> std::io::Result<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+}
+
 #[cfg(windows)]
 mod win {
     //! Unproven until run on Windows.

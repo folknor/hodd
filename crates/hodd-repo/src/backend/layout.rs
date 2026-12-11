@@ -291,14 +291,7 @@ fn list_flat(
 pub(crate) fn sync_dir(dir: &Path) -> RusticResult<()> {
     #[cfg(unix)]
     {
-        // An empty relative parent means the current directory.
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        fs::File::open(dir)
-            .and_then(|f| f.sync_all())
+        crate::durable::sync_dir(dir)
             .map_err(|err| io_err("Failed to sync the directory `{path}` to disk.", dir, err))?;
     }
     #[cfg(not(unix))]
@@ -354,6 +347,10 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
             Vec::new()
         }
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "temp age is file mtime against the wall clock, the only clock mtimes share"
+    )]
     let now = SystemTime::now();
     for tpe in crate::ALL_FILE_TYPES {
         let tdir = RepoLayout::Cache.type_dir(root, tpe);

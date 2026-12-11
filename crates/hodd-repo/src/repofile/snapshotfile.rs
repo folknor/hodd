@@ -8,7 +8,6 @@ use std::{
 };
 
 use derive_setters::Setters;
-use gethostname::gethostname;
 use itertools::Itertools;
 use jiff::{Span, Unit, ZonedDateTime};
 use log::warn;
@@ -110,10 +109,10 @@ pub struct SnapshotOptions {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub delete_after: Option<Span>,
 
-    /// Set the host name manually
+    /// The snapshot's host name; empty when unset (never read from the machine)
     pub host: Option<String>,
 
-    /// Set the backup command manually
+    /// The summary's backup command; empty when unset (never read from argv)
     pub command: Option<String>,
 }
 
@@ -173,7 +172,6 @@ impl SnapshotOptions {
     ///
     /// # Errors
     ///
-    /// * If the hostname is not valid unicode
     ///
     /// # Returns
     ///
@@ -298,8 +296,22 @@ const fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// The wall clock as a UTC [`ZonedDateTime`]: the crate's one reading of it for snapshot,
+/// summary and pack times. UTC, not the system zone (`ZonedDateTime::now`), so nothing
+/// the library computes or stores depends on the host's zone; `RusticTime` serialises in
+/// UTC either way.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single deliberate wall-clock read for repository times"
+)]
+pub(crate) fn now_utc() -> ZonedDateTime {
+    jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC)
+}
+
 impl Default for SnapshotSummary {
     fn default() -> Self {
+        // One sample, so start and end agree with the zero durations.
+        let now = now_utc();
         Self {
             files_new: Default::default(),
             files_changed: Default::default(),
@@ -320,8 +332,8 @@ impl Default for SnapshotSummary {
             data_added_trees: Default::default(),
             data_added_trees_packed: Default::default(),
             command: String::default(),
-            backup_start: ZonedDateTime::now(),
-            backup_end: ZonedDateTime::now(),
+            backup_start: now.clone(),
+            backup_end: now,
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
@@ -343,7 +355,7 @@ impl SnapshotSummary {
     ///
     /// * If the time is not in the range of `Local::now()`
     pub(crate) fn finalize(&mut self, snap_time: &ZonedDateTime) {
-        let end_time = ZonedDateTime::now();
+        let end_time = now_utc();
         self.backup_duration = end_time
             .since(&self.backup_start)
             .and_then(|span| span.total(Unit::Second))
@@ -457,7 +469,7 @@ pub struct SnapshotFile {
 impl Default for SnapshotFile {
     fn default() -> Self {
         Self {
-            time: ZonedDateTime::now(),
+            time: now_utc(),
             program_version: String::new(),
             parent: Option::default(),
             parents: Vec::default(),
@@ -487,7 +499,6 @@ impl SnapshotFile {
     ///
     /// # Errors
     ///
-    /// * If the hostname is not valid unicode
     /// * If the delete time is not in the range of `Local::now()`
     /// * If the description file could not be read
     ///
@@ -495,23 +506,11 @@ impl SnapshotFile {
     ///
     /// This is the preferred way to create a new [`SnapshotFile`] to be used within [`crate::Repository::archive`].
     pub fn from_options(opts: &SnapshotOptions) -> RusticResult<Self> {
-        let hostname = if let Some(host) = &opts.host {
-            host.clone()
-        } else {
-            let hostname = gethostname();
-            hostname
-                .to_str()
-                .ok_or_else(|| {
-                    RusticError::new(
-                        ErrorKind::InvalidInput,
-                        "Failed to convert hostname `{hostname}` to string. The value must be a valid unicode string.",
-                    )
-                    .attach_context("hostname", hostname.to_string_lossy().to_string())
-                })?
-                .to_string()
-        };
+        // No ambient defaults: the caller names the host and the command. Unset stays
+        // empty rather than reading the machine's name or this process's argv.
+        let hostname = opts.host.clone().unwrap_or_default();
 
-        let time = opts.time.clone().unwrap_or_else(ZonedDateTime::now);
+        let time = opts.time.clone().unwrap_or_else(now_utc);
 
         let delete = match (opts.delete_never, opts.delete_after) {
             (true, _) => DeleteOption::Never,
@@ -519,15 +518,7 @@ impl SnapshotFile {
             (false, None) => DeleteOption::NotSet,
         };
 
-        let command: String = opts.command.as_ref().map_or_else(
-            || {
-                std::env::args_os()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            },
-            Clone::clone,
-        );
+        let command = opts.command.clone().unwrap_or_default();
 
         let mut snap = Self {
             time,

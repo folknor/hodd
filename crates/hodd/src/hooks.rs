@@ -435,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture ids and mtimes")]
     fn old_run_dirs_are_pruned_keeping_the_current_one() {
         let d = tempfile::tempdir().unwrap();
         let runs = d.path().join("runs");

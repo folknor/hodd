@@ -391,7 +391,7 @@ script. Keys are kebab-case like rustic.
 url = "rest:https://speilegg.<tailnet>.ts.net:8000/db/"
 password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
 password-format = "dpapi"          # dpapi (default) | plain (restic text file; the tests use it)
-host = "db"                        # snapshot hostname; default: computer name, lower-case
+host = "db"                        # snapshot hostname; default: machine host name, lower-case
 
 [backup]
 paths = ['C:\', 'D:\Shares\Timpex']
@@ -423,6 +423,15 @@ file = 'C:\ProgramData\hodd\status.json'
 event-log = true
 ```
 
+- Snapshot host: `[repository] host` if set (an empty value is a load error), else the
+  machine's physical DNS host name, lower-cased: on Windows
+  `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`, the name stock restic records
+  (not the NetBIOS `COMPUTERNAME`, truncated to 15 characters, nor the DNS name a
+  cluster node can report as the cluster's), on Linux the kernel host name. Parsing never
+  reads it; `backup`, `init` and `check-config` resolve it. A name that cannot be read
+  or is empty fails them rather than becoming a placeholder, because the host selects the
+  parent chain (§6.2 step 5). A backup that fails this way ends after its journal start,
+  with `"host": null` in its status.
 - Exclude globs are Windows paths. They are matched case-insensitively against the
   original path with `globset` after normalising `\` → `/`. Matching is pure string code,
   so it is tested on Linux.
@@ -680,7 +689,11 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    else, since every entry it holds is from a run that never got past an open and so
    never reached a worker. The binding is written as the journal's first line (a
    durable rewrite, once), so a journal cut short keeps all of its binding or none of
-   its runs. A journal written before bindings existed is not recognised as foreign:
+   its runs. A rewrite can be visible while its directory sync failed, and a crash can
+   still undo it, so a run that finds its repository's binding already in place syncs the
+   state directory before relying on it, and refuses the run if that sync fails (on
+   Windows the journal is only replaced by write-through rename, so there is nothing to
+   sync; the state directory's own entry is assumed durable). A journal written before bindings existed is not recognised as foreign:
    clear the state directory of an older build. An unbound journal that could not be read, or that had an unreadable line
    (possibly its lost binding), binds nothing, publishes no history in status and refuses
    the run until it is repaired or cleared. The worker receives the bound id and refuses to back up if its own open of
@@ -979,8 +992,8 @@ than leave hodd's events in that log.
 
 #### Personal data in backup reports
 
-- `status.json` reports the configured host label. Its default on Windows is the
-  lower-case computer name. Artifact checks include paths and problem text. Warnings
+- `status.json` reports the snapshot host label (§4). Its default is the
+  lower-case machine host name. Artifact checks include paths and problem text. Warnings
   and errors can include sampled source paths, hook executable or log paths, and
   operating system and repository error text. Names embedded in paths and messages
   can identify users. The status has no separate account-name, hook argv, hook
@@ -997,8 +1010,8 @@ than leave hodd's events in that log.
 - Hodd snapshots record the same host label, backup roots and tree entry names,
   which can include user names. They leave snapshot-level username empty and store
   the hodd version string as the summary command. Hodd supplies these options
-  explicitly, bypassing the repository library's hostname and process argv
-  defaults. Snapshot metadata does not copy hook argv, report diagnostics or the
+  explicitly; the repository library has no hostname or process argv defaults and
+  leaves an unset one empty. Snapshot metadata does not copy hook argv, report diagnostics or the
   repository password. Files included by the backup rules retain their contents.
 
 ### 6.5 Privileges and task

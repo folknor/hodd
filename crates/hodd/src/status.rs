@@ -101,7 +101,8 @@ pub struct LastSuccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     version: u32,
-    pub host: String,
+    /// The snapshot host; `null` when the run could not read the machine's host name.
+    pub host: Option<String>,
     pub run_id: String,
     pub started: String,
     pub finished: String,
@@ -142,7 +143,7 @@ pub const STATUS_VERSION: u32 = 1;
 
 impl Status {
     pub fn new(
-        host: String,
+        host: Option<String>,
         run_id: String,
         started: String,
         finished: String,
@@ -188,6 +189,10 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
         .with_context(|| format!("creating status directory {}", dir.display()))?;
     let text = serde_json::to_string_pretty(status)
         .with_context(|| format!("serializing status for {}", path.display()))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a fresh name so the temp never collides with a leftover"
+    )]
     let tmp = dir.join(format!(".status.json.tmp-{}", uuid::Uuid::new_v4()));
     let mut file =
         std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -254,7 +259,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("status.json");
         let mut s = Status::new(
-            "db".into(),
+            Some("db".into()),
             "r".into(),
             "a".into(),
             "b".into(),
@@ -283,7 +288,7 @@ mod tests {
         let p = d.path().join("status.json");
         std::fs::create_dir(&p).unwrap();
         let s = Status::new(
-            "db".into(),
+            Some("db".into()),
             "r".into(),
             "a".into(),
             "b".into(),

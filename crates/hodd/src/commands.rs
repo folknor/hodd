@@ -90,6 +90,10 @@ fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Ex
         .time
         .parse()
         .with_context(|| format!("last_success time `{}`", last.time))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "--max-age measures against the reader's wall clock"
+    )]
     let age = hodd_repo::jiff::Timestamp::now().duration_since(t);
     if age.is_negative() {
         // A clock that went backwards, or a snapshot stamped ahead: freshness is unknown.
@@ -116,6 +120,7 @@ fn password_set(path: &Path) -> Result<Exit> {
 
 fn init(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
+    let host = cfg.snapshot_host()?;
     let pw = zeroize::Zeroizing::new(crate::password::load(
         &cfg.repository.password_file,
         cfg.repository.password_format,
@@ -126,7 +131,7 @@ fn init(path: &Path) -> Result<Exit> {
     let repo = repo
         .init(
             pw.as_slice(),
-            &KeyOptions::default().hostname(cfg.host.clone()),
+            &KeyOptions::default().hostname(host),
             &ConfigOptions::default(),
         )
         .map_err(|e| anyhow!(e.display_log()))?;
@@ -271,7 +276,8 @@ fn check_config(
     }
     let set = hodd_source::ExcludeSet::compile(&rules)?;
     match output {
-        Report::Config => report::check_config(&cfg, &set, tests)?,
+        // A backup on this machine resolves the host the same way and fails without one.
+        Report::Config => report::check_config(&cfg, &cfg.snapshot_host()?, &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
         Report::EventSource => report::event_source()?,
     }

@@ -46,7 +46,8 @@ pub struct RepositoryConfig<O = BackendOptions> {
     pub password_file: PathBuf,
     #[serde(default)]
     pub password_format: PasswordFormat,
-    /// Snapshot hostname; default: computer name, lower-case.
+    /// Snapshot hostname; default: the machine's host name, lower-case, resolved only by
+    /// the commands that need it (`Config::snapshot_host`).
     pub host: Option<String>,
     /// Backend options (`timeout`, `retry`, `http-connect-timeout`, ...).
     #[serde(default)]
@@ -258,7 +259,6 @@ pub struct Config {
     pub repository: RepositoryConfig,
     /// The validated form of `repository.url`.
     pub repository_location: RepoLocation,
-    pub host: String,
     pub roots: Vec<PathBuf>,
     pub vss: VssMode,
     pub vss_writers: VssWriters,
@@ -438,10 +438,14 @@ impl Config {
         } = raw.repository;
         let options = resolve_backend_options(&repository_location, options)
             .context("[repository.options]")?;
-        let host = configured_host.clone().unwrap_or_else(default_host);
+        if configured_host
+            .as_ref()
+            .is_some_and(|h| h.trim().is_empty())
+        {
+            bail!("[repository] host: must not be empty; omit it to use the machine's host name");
+        }
         Ok(Self {
             path,
-            host,
             roots,
             vss: raw.backup.vss,
             vss_writers: raw.backup.vss_writers.clone(),
@@ -477,6 +481,23 @@ impl Config {
     pub fn cache_dir(&self) -> PathBuf {
         self.state_dir.join("cache")
     }
+
+    /// The snapshot host: `[repository] host`, else the machine's host name, lower-case.
+    /// Parsing never reads it, so commands that do not stamp or select snapshots (status,
+    /// snapshots, password, vss-test) work on a machine whose name cannot be read. The
+    /// host selects the parent chain, so a lookup failure is an error, never a placeholder.
+    pub fn snapshot_host(&self) -> Result<String> {
+        if let Some(host) = &self.repository.host {
+            return Ok(host.clone());
+        }
+        let name =
+            crate::platform::machine_host_name().context("reading the machine's host name")?;
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            bail!("the machine's host name is empty; set [repository] host");
+        }
+        Ok(name)
+    }
 }
 
 /// Resolve a configured file or directory against the config directory.
@@ -505,20 +526,6 @@ where
         ));
     }
     Ok(duration)
-}
-
-/// Computer name, lower-case.
-pub fn default_host() -> String {
-    let name = if cfg!(windows) {
-        std::env::var("COMPUTERNAME").ok()
-    } else {
-        std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok())
-    };
-    name.map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "unknown".into())
 }
 
 #[cfg(test)]
@@ -615,7 +622,11 @@ event-log = true
     fn design_example_parses() {
         let dir = std::env::current_dir().unwrap().join("example");
         let c = Config::parse(EXAMPLE, &dir.join("hodd.toml")).unwrap();
-        assert_eq!(c.host, "db");
+        assert_eq!(c.snapshot_host().unwrap(), "db");
+        let blank = EXAMPLE.replace("host = \"db\"", "host = \" \"");
+        assert_ne!(blank, EXAMPLE);
+        let err = Config::parse(&blank, &dir.join("hodd.toml")).unwrap_err();
+        assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
         assert_eq!(c.roots.len(), 2);
         assert_eq!(c.max_runtime, Duration::from_secs(6 * 3600));
         assert_eq!(c.excludes.rules().larger_than, Some(50 << 30));

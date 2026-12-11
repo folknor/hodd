@@ -24,7 +24,13 @@ pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
         return json(st);
     }
     let mut out = io::stdout().lock();
-    writeln!(out, "host       {}", st.host)?;
+    writeln!(
+        out,
+        "host       {}",
+        st.host
+            .as_deref()
+            .unwrap_or("(unknown: host name lookup failed)")
+    )?;
     writeln!(
         out,
         "run        {} ({} .. {})",
@@ -97,7 +103,12 @@ pub(super) fn event_source() -> io::Result<()> {
     writeln!(io::stdout().lock(), "{}", crate::eventlog::SOURCE)
 }
 
-pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> io::Result<()> {
+pub(super) fn check_config(
+    cfg: &Config,
+    host: &str,
+    set: &ExcludeSet,
+    tests: &[String],
+) -> io::Result<()> {
     const CONFIG_LABEL_WIDTH: usize = "larger-than".len();
     let mut out = io::stdout().lock();
     writeln!(
@@ -106,7 +117,7 @@ pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> 
         "config",
         cfg.path.display()
     )?;
-    writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "host", cfg.host)?;
+    writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "host", host)?;
     writeln!(
         out,
         "{:<CONFIG_LABEL_WIDTH$} {}",
