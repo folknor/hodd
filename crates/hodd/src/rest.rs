@@ -6,6 +6,15 @@
 //! provider, so the windows-msvc lint sweep does not need aws-lc's C build (brokkr.toml).
 //! Also [`probe_config`], which keeps the HTTP status that rustic_backend's config probe
 //! throws away (docs/design.md §7).
+//!
+//! There is deliberately no request limit here (no semaphore around requests). In one
+//! process the callers already bound what is in flight by construction: an enumeration
+//! reads with hodd-repo's fixed metadata reader count, enumerations run one after another,
+//! and the backup walk has one parent-tree reader and one writer thread per packer. A cap
+//! here at or above that changes nothing, one below it would only add a wait that no
+//! budget or interrupt bounds, and no client-side cap can reach other processes, other
+//! hosts, or server work that outlives a timed-out request. A load limit for the NAS as a
+//! whole belongs to the server's admission, not to this client.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
