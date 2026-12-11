@@ -4,6 +4,7 @@ use std::{
     fmt::{self, Display},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Mutex, PoisonError},
 };
 
 use derive_setters::Setters;
@@ -11,7 +12,6 @@ use gethostname::gethostname;
 use itertools::Itertools;
 use jiff::{Span, Unit, ZonedDateTime};
 use log::warn;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -24,6 +24,7 @@ use crate::{
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
+    parallelism::Parallelism,
     progress::Progress,
     repofile::{RepoFile, RusticTime},
 };
@@ -599,24 +600,65 @@ impl SnapshotFile {
         let ids = be.list(FileType::Snapshot)?;
         p.set_length(ids.len() as u64);
         // Synchronous, so every listed id has an outcome (a panic in a read propagates).
-        let outcomes = ids
-            .into_par_iter()
-            .map(|id| {
+        // Its own workers rather than a shared pool, so a paused stream elsewhere cannot
+        // hold the threads this needs (see `Parallelism`).
+        let workers = Parallelism::get().metadata_reads.min(ids.len()).max(1);
+        let mut slots: Vec<Option<ListedFile<SnapshotId, Self>>> = Vec::new();
+        slots.resize_with(ids.len(), || None);
+        // The queue and the first read failure share a lock: no read is claimed after
+        // the failure is recorded, while reads claimed before it finish.
+        let work = Mutex::new((ids.into_iter().enumerate(), None::<Box<RusticError>>));
+        let worker = || {
+            let mut done = Vec::new();
+            loop {
+                let next = {
+                    let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
+                    if work.1.is_some() {
+                        break;
+                    }
+                    work.0.next()
+                };
+                let Some((pos, id)) = next else { break };
                 let id = SnapshotId::from(id);
                 let res = be.read_listed::<Self>(id, u32::MAX);
                 p.inc(1);
-                res.map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::Backend,
-                        "Could not read snapshot file {id}.",
-                        err,
-                    )
-                    .attach_context("id", id.to_hex().as_str())
-                })
-            })
-            .collect::<RusticResult<Vec<_>>>()?;
+                match res {
+                    Ok(file) => done.push((pos, file)),
+                    Err(err) => {
+                        let err = RusticError::with_source(
+                            ErrorKind::Backend,
+                            "Could not read snapshot file {id}.",
+                            err,
+                        )
+                        .attach_context("id", id.to_hex().as_str());
+                        _ = work
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .1
+                            .get_or_insert(err);
+                        break;
+                    }
+                }
+            }
+            done
+        };
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
+            for handle in handles {
+                let done = handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for (pos, file) in done {
+                    slots[pos] = Some(file);
+                }
+            }
+        });
+        if let Some(err) = work.into_inner().unwrap_or_else(PoisonError::into_inner).1 {
+            return Err(err);
+        }
         let mut listing = SnapshotListing::default();
-        for file in outcomes {
+        // in listing order, as each slot was filled by its own id
+        for file in slots.into_iter().flatten() {
             match file {
                 ListedFile::Read(id, snap) => listing.snapshots.push(Self::set_id((id, snap))),
                 ListedFile::Unreadable(id, err) => listing.unreadable.push((id, err)),

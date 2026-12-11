@@ -1,8 +1,16 @@
-use std::{fmt, io::Read, num::NonZeroU32, sync::Arc};
+use std::{
+    fmt,
+    io::Read,
+    num::NonZeroU32,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
-use rayon::{prelude::*, spawn};
 use zstd::stream::{copy_encode, encode_all, read::Decoder};
 
 pub use zstd::compression_level_range;
@@ -17,6 +25,7 @@ use crate::{
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
+    parallelism::Parallelism,
     repofile::{ConfigFile, RepoFile},
 };
 
@@ -349,14 +358,53 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         let (tx, rx) = bounded(0);
         let be = self.clone();
         let p = p.clone();
+        let workers = Parallelism::get().metadata_reads.min(list.len()).max(1);
+        let work = Mutex::new(list.into_iter());
+        // set once the receiver is gone, so no worker claims another read
+        let stop = AtomicBool::new(false);
 
-        spawn(move || {
-            _ = list.into_par_iter().try_for_each(|(id, limit)| {
-                let file = be.read_listed::<F>(id, limit);
-                p.inc(1);
-                tx.send(file).ok() // abort as soon as possible if sending fails, i.e. if the receiver is dropped
-            });
-        });
+        // Each stream has its own workers, not a shared pool: a consumer that holds the
+        // receiver without draining it blocks only this stream's workers, never another
+        // enumeration's. A panicking worker would leave its file without an outcome, and
+        // a closed stream reads as complete, so the panic is sent as an error instead.
+        _ = std::thread::Builder::new()
+            .name("hodd-read-listed".into())
+            .spawn(move || {
+                let worker = || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some((id, limit)) =
+                            work.lock().unwrap_or_else(PoisonError::into_inner).next()
+                        else {
+                            break;
+                        };
+                        let file = be.read_listed::<F>(id, limit);
+                        p.inc(1);
+                        if tx.send(file).is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                };
+                let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            _ = s.spawn(worker);
+                        }
+                    });
+                }));
+                if run.is_err() {
+                    _ = tx.send(Err(RusticError::new(
+                        ErrorKind::Internal,
+                        "A thread reading repository files panicked.",
+                    )));
+                }
+            })
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Internal,
+                    "Could not start a thread to read repository files.",
+                    err,
+                )
+            })?;
         Ok(rx)
     }
 }
@@ -765,7 +813,12 @@ impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{backend::MockBackend, crypto::aespoly1305::Key};
+    use crate::{
+        backend::MockBackend,
+        crypto::aespoly1305::Key,
+        progress::{NoProgress, Progress},
+        repofile::indexfile::{IndexFile, IndexId},
+    };
     use anyhow::Result;
 
     use super::*;
@@ -817,6 +870,50 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.is_code(FILE_TOO_LARGE));
+    }
+
+    /// A stream over `count` index ids whose store runs `read` for every full read.
+    fn stream_of(
+        count: usize,
+        read: impl Fn() + Send + Sync + 'static,
+    ) -> Receiver<RusticResult<ListedFile<IndexId, IndexFile>>> {
+        let mut mock = MockBackend::new();
+        _ = mock.expect_read_full_at_most().returning(move |_, _, _| {
+            read();
+            Ok(Bytes::new())
+        });
+        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
+        let list = (0..count).map(|_| (Id::random().into(), 100)).collect();
+        be.stream_sized::<IndexFile>(list, &Progress::new(NoProgress))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stream_reads_no_more_files_at_once_than_its_limit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let r = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let m = most.clone();
+        let rx = stream_of(24, move || {
+            let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+            _ = m.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            _ = r.fetch_sub(1, Ordering::SeqCst);
+        });
+        assert_eq!(rx.iter().count(), 24);
+        let most = most.load(Ordering::SeqCst);
+        assert!(
+            most <= Parallelism::get().metadata_reads,
+            "{most} reads at once"
+        );
+    }
+
+    #[test]
+    fn a_panicking_read_ends_the_stream_with_an_error() {
+        let rx = stream_of(3, || panic!("read failed by panicking"));
+        let outcomes: Vec<_> = rx.iter().collect();
+        assert!(outcomes.last().expect("an outcome").is_err());
     }
 
     #[test]

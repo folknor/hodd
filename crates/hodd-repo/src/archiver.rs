@@ -9,6 +9,8 @@ use std::thread::scope;
 use jiff::ZonedDateTime;
 use pariter::IteratorExt;
 
+use crate::parallelism::Parallelism;
+
 use crate::{
     Progress,
     archiver::{
@@ -225,6 +227,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let cancel = self.cancel.clone();
+        let readers = Parallelism::get().file_readers;
         scope(|s| -> Result<(), Cancelled> {
             let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
@@ -274,7 +277,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 })
             })
             // archive files in parallel
-            .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
+            .parallel_map_scoped_custom(
+                s,
+                |b| b.threads(readers).buffer_size(readers),
+                |item| self.file_archiver.process(item, p),
+            )
             .readahead_scoped(s)
             .filter_map(|item| match item {
                 Ok(item) => Some(item),

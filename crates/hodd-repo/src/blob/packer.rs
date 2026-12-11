@@ -17,6 +17,8 @@ use jiff::Timestamp;
 use log::debug;
 use pariter::IteratorExt;
 
+use crate::parallelism::Parallelism;
+
 use crate::{
     backend::{BackendFile, BytesList, decrypt::DecryptWriteBackend},
     blob::{BlobId, BlobType},
@@ -263,6 +265,7 @@ impl Packer {
         ));
 
         let (tx, rx) = bounded(0);
+        let compressors = Parallelism::get().compressors(blob_type);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
@@ -282,15 +285,19 @@ impl Packer {
                             .has(id)
                     })
                     .readahead_scoped(scope)
-                    .parallel_map_scoped(scope, |(data, id): (Bytes, BlobId)| {
-                        // recorded here, not downstream: later stages may discard the item
-                        let (data, data_len, uncompressed_length) =
-                            be.process_data(&data).map_err(|err| {
-                                cancel.fail(err);
-                                Cancelled
-                            })?;
-                        Ok((data, id, u64::from(data_len), uncompressed_length))
-                    })
+                    .parallel_map_scoped_custom(
+                        scope,
+                        |b| b.threads(compressors).buffer_size(compressors),
+                        |(data, id): (Bytes, BlobId)| {
+                            // recorded here, not downstream: later stages may discard the item
+                            let (data, data_len, uncompressed_length) =
+                                be.process_data(&data).map_err(|err| {
+                                    cancel.fail(err);
+                                    Cancelled
+                                })?;
+                            Ok((data, id, u64::from(data_len), uncompressed_length))
+                        },
+                    )
                     .readahead_scoped(scope)
                     .try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline

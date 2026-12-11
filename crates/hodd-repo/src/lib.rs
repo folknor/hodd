@@ -59,6 +59,7 @@ pub(crate) mod crypto;
 pub(crate) mod error;
 pub(crate) mod id;
 pub(crate) mod index;
+pub(crate) mod parallelism;
 pub(crate) mod progress;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
@@ -92,8 +93,7 @@ pub use crate::{
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},
     },
     repository::{
-        IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
-        IndexedTreesStatus, Open, OpenStatus, ReadWarningSink, Repository, RepositoryOptions,
-        RepositoryWarning, credentials::Credentials, log_read_warning,
+        IndexedIds, IndexedIdsStatus, IndexedTree, Open, OpenStatus, ReadWarningSink, Repository,
+        RepositoryOptions, RepositoryWarning, credentials::Credentials, log_read_warning,
     },
 };
