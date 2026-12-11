@@ -132,6 +132,10 @@ pub struct Status {
     pub artifacts: Vec<ArtifactCheck>,
     pub unresolved_runs: Vec<String>,
     pub last_success: Option<LastSuccess>,
+    /// The repository id the state directory's journal is bound to, which
+    /// `unresolved_runs` and `last_success` belong to; `null` before the first open
+    /// binds it. A run that fails before its open reports this binding unverified.
+    pub repository_id: Option<String>,
 }
 
 pub const STATUS_VERSION: u32 = 1;
@@ -168,6 +172,7 @@ impl Status {
             artifacts: Vec::new(),
             unresolved_runs: Vec::new(),
             last_success: None,
+            repository_id: None,
         }
     }
 }

@@ -66,6 +66,13 @@ struct Run<'a> {
     entries: Vec<Entry>,
     /// The history read and every append of this run succeeded, so compaction may run.
     journal_intact: bool,
+    /// The journal's repository bindings, as read with `entries` (normally none or one).
+    repositories: Vec<String>,
+    /// The history read succeeded with no unreadable line, so a journal without a
+    /// binding really holds none (no damaged binding line was skipped).
+    history_clean: bool,
+    /// Run ids tagged on the bound repository's snapshots, when the listing was complete.
+    listed_runs: Option<BTreeSet<String>>,
     /// The live snapshot set, from step 4 until step 8.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
@@ -242,15 +249,17 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // still wait for a usable snapshot listing.
     let history = journal.latest();
     let journal_intact = history.is_ok();
-    let (entries, journal_warnings) = match history {
-        Ok(read) => (read.entries, read.warnings),
+    let (entries, journal_warnings, repositories) = match history {
+        Ok(read) => (read.entries, read.warnings, read.repositories),
         Err(e) => (
             Vec::new(),
             vec![format!(
-                "reading journal failed; run history, reconciliation and parent selection are unavailable: {e:#}"
+                "reading journal failed; run history is unavailable and the repository cannot be checked against the state directory: {e:#}"
             )],
+            Vec::new(),
         ),
     };
+    let history_clean = journal_intact && journal_warnings.is_empty();
     let mut run = Run {
         cfg,
         args,
@@ -271,6 +280,9 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         artifacts: Vec::new(),
         entries,
         journal_intact,
+        repositories,
+        history_clean,
+        listed_runs: None,
         vss_set: None,
         vss_release: None,
         writers: Vec::new(),
@@ -398,13 +410,26 @@ impl Run<'_> {
             if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
                 self.diagnostics.warn(warning);
             }
+            // Before the listing: nothing of another repository is read as this one's.
+            let bound = self
+                .check_binding(repo.config().id.to_hex().as_str())
+                .map(|()| repo.get_all_snapshots());
             // Taken before the listing, so a failed listing still runs without a parent.
-            (repo.master_key(), repo.get_all_snapshots())
+            (repo.master_key(), bound)
         });
         drop(password);
         for warning in read_warnings_rx.try_iter() {
             self.diagnostics.repository_warning(warning);
         }
+        // A refusal is decided already; a pending deadline must not hide its ids.
+        let listed = match listed {
+            Ok((_, Err(refusal))) => {
+                self.diagnostics.error(refusal);
+                return Exit::Fatal;
+            }
+            Ok((master_key, Ok(listing))) => Ok((master_key, listing)),
+            Err(e) => Err(e),
+        };
         // Checked before the outcome: a listing cut short by the budget is not evidence.
         let cut = match &listed {
             Err((_, msg)) => msg.clone(),
@@ -442,6 +467,16 @@ impl Run<'_> {
         };
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
+            if snaps.is_complete() {
+                self.listed_runs = Some(
+                    snaps
+                        .snapshots
+                        .iter()
+                        .flat_map(|s| s.tags.iter().filter_map(|t| run_id_of(t)))
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
         }
         let parent = snaps
             .as_ref()
@@ -487,6 +522,8 @@ impl Run<'_> {
             verbosity: crate::logging::verbosity(),
             run_id: self.run_id.clone(),
             repository: cfg.repository.url.clone(),
+            // `check_binding` passed, so the journal names exactly this one.
+            repository_id: self.repositories.concat(),
             repository_options: cfg.repository.options.clone(),
             master_key: protocol::MasterKey::new(master_key),
             cache_dir: cfg.cache_dir(),
@@ -693,6 +730,38 @@ impl Run<'_> {
                     if completing { "complete" } else { "abort" },
                 ));
             }
+        }
+    }
+
+    /// Design §6.2 step 2: the state directory serves the repository its journal is
+    /// bound to, and binds an unbound journal to the one just opened. Fails closed: a
+    /// journal that could not be read, or that skipped a line and carries no binding,
+    /// may have lost another repository's binding, so it binds nothing.
+    fn check_binding(&mut self, id: &str) -> Result<(), String> {
+        let journal = self.journal.path().display().to_string();
+        match self.repositories.as_slice() {
+            [bound] if bound == id => Ok(()),
+            [bound] => Err(format!(
+                "journal {journal} belongs to repository {bound}, but the configured repository is {id}; give this repository its own state directory, or clear this one if the repository was deliberately re-created"
+            )),
+            [] if !self.history_clean => Err(format!(
+                "journal {journal} could not be read in full and names no repository, so it may belong to another one; repair or clear it before backing up to repository {id}"
+            )),
+            [] => match self.journal.bind(id) {
+                Ok(()) => {
+                    log::info!("state directory bound to repository {id}");
+                    self.repositories.push(id.to_string());
+                    Ok(())
+                }
+                Err(err) => {
+                    self.journal_intact = false;
+                    Err(format!("binding the journal to repository {id}: {err:#}"))
+                }
+            },
+            many => Err(format!(
+                "journal {journal} names several repositories ({}); its history cannot be attributed, clear it",
+                many.join(", ")
+            )),
         }
     }
 
@@ -1160,6 +1229,16 @@ impl Run<'_> {
         } else {
             self.entries.push(e);
         }
+        // History is attributed only to a single binding, or to a clean unbound journal
+        // (runs that never reached an open). Several bindings, or none beside a skipped
+        // line that may have been the binding, leave nothing that can be attributed.
+        let attributable = match self.repositories.len() {
+            0 => self.history_clean,
+            n => n == 1,
+        };
+        if !attributable {
+            self.entries.clear();
+        }
 
         let last_success = self
             .entries
@@ -1200,6 +1279,10 @@ impl Run<'_> {
         st.artifacts = result.artifacts;
         st.unresolved_runs = unresolved_runs;
         st.last_success = last_success;
+        st.repository_id = match self.repositories.as_slice() {
+            [id] => Some(id.clone()),
+            _ => None,
+        };
         let json = match status::write(&self.cfg.status_file, &st) {
             Ok(json) => self.cfg.event_log.then_some(Ok(json)),
             Err(err) => {
@@ -1235,7 +1318,9 @@ impl Run<'_> {
         // Housekeeping after the outcome is published: it may be slow or fail, and
         // neither changes how the run ended.
         if self.journal_intact
-            && let Err(err) = self.journal.compact()
+            && let Err(err) = self
+                .journal
+                .compact(self.listed_runs.as_ref(), &self.run_id)
         {
             log::warn!("run {}: compacting the journal: {err:#}", self.run_id);
         }

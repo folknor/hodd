@@ -231,7 +231,8 @@ fn d_hook_timeout() -> Duration {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StatusConfig {
     /// Defaults to `<state-dir>/status.json`. Configs targeting the same status file
-    /// must use the same state directory so they serialize writes under the same run lock.
+    /// must use the same state directory so they serialize writes under the same run lock,
+    /// and so the same repository: a state directory's journal is bound to one.
     pub file: Option<PathBuf>,
     /// Windows event log entry per run.
     #[serde(default)]

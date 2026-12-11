@@ -477,10 +477,13 @@ event-log = true
   end of each run hodd keeps the 30 run-id directories with the newest modification time
   (the current run's always among them) and removes the rest, so a hook must not keep
   anything it needs later in its working directory. A hook log has no size cap.
-  `[status] file` defaults to `<state-dir>\status.json`. Status
+  A state directory serves exactly one repository: its journal is bound to the
+  repository id the first open finds (§6.2 step 2), and a run whose repository has
+  another id is refused (exit 1). Configs for different repositories need different
+  state directories. `[status] file` defaults to `<state-dir>\status.json`. Status
   writes are serialised by the run lock in the state directory, so two configs that set
-  the same explicit `[status] file` must share one state directory; configs with
-  different state directories must not share a status file.
+  the same explicit `[status] file` must share one state directory, and therefore one
+  repository; configs with different state directories must not share a status file.
 - Relative paths resolve against the directory of the config file, not the working
   directory: `password-file`, `state-dir`, `[status] file`, a local repository `url`, and
   a hook executable written with a separator (`.\hooks\x.exe`). A rooted path without a
@@ -652,18 +655,36 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    included). The window is evaluated in the system time zone, and the log records the
    zoned time used (local time, UTC offset and zone) under the run id. If the system zone
    cannot be determined, the check uses UTC and logs a warning saying so. Generate the
-   run id and append it to `C:\ProgramData\hodd\runs.jsonl`
+   run id and append it to `<state-dir>\runs.jsonl`
    (state `started`) **before** anything else. This journal, not `status.json`, is the
    record of unresolved runs. The journal is read straight after that append, so every
    status the run writes, including one for a run that fails before it reaches the
-   repository, carries `last_success` and `unresolved_runs` from it. After publishing
-   status, a run whose history read and appends all succeeded compacts the journal once
-   enough lines are droppable: a fresh read is rewritten (synced temp, durable replace)
-   with the latest entry of every unresolved and every committed-complete run, in
-   first-appearance order; superseded lines, runs resolved `not` or partial, and
-   unreadable lines go. Committed-complete entries are all kept, since entries name no
-   repository and one state directory may serve several.
-2. Reconcile: every journal entry still in `started` or `unknown` (a hard kill leaves
+   repository, carries `last_success`, `unresolved_runs` and the journal's bound
+   `repository_id` from it (before the open, that binding is unverified). After
+   publishing status, a run whose history read and appends all succeeded compacts the
+   journal once enough lines are droppable: a fresh read is rewritten (synced temp,
+   durable replace) with the binding first, then the latest entry of every unresolved
+   run and of the committed-complete runs, in first-appearance order; superseded lines,
+   runs resolved `not` or partial, and unreadable lines go. When the run's snapshot
+   listing was complete, a committed-complete run whose `hodd-run=` tag it did not show
+   is dropped too (no snapshot is left to be a parent), except the newest one (it is
+   `last_success`) and the current run (the listing predates it); without a complete
+   listing all are kept. An unbound journal with an unreadable line is never compacted
+   (see step 2).
+2. Bind, then reconcile. The journal is bound to one repository by a record
+   `{"repository":"<id>"}` naming the repository config id, kept inside `runs.jsonl` so
+   the two are lost or restored together. Straight after the open, before the listing:
+   a bound journal whose id differs from the opened repository's refuses the run (exit
+   1, the error names both ids), as does one naming several ids (whose history status
+   then omits); an unbound journal is bound to the opened repository before anything
+   else, since every entry it holds is from a run that never got past an open and so
+   never reached a worker. The binding is written as the journal's first line (a
+   durable rewrite, once), so a journal cut short keeps all of its binding or none of
+   its runs. A journal written before bindings existed is not recognised as foreign:
+   clear the state directory of an older build. An unbound journal that could not be read, or that had an unreadable line
+   (possibly its lost binding), binds nothing, publishes no history in status and refuses
+   the run until it is repaired or cleared. The worker receives the bound id and refuses to back up if its own open of
+   the URL finds another. Then every journal entry still in `started` or `unknown` (a hard kill leaves
    `started`) is looked up by its exact `hodd-run=<id>` tag. A match is recorded as
    commit evidence only (`committed`, quality read from that snapshot's `summary`). No
    match with a successful lookup → `not`. Lookup failure → stays unresolved for the next
@@ -768,9 +789,12 @@ As built (M1):
   is the 8-character short form, which M1 recorded by mistake).
 - Journal damage (a malformed line, such as a torn write, or one that is not UTF-8) is a
   status warning naming the line number; the readable entries are still used for
-  reconciliation, parent selection and the status history fields. Only a journal that
-  cannot be read at all skips all three, with a warning. The next compaction drops the
-  damaged lines, so the warning does not repeat after it.
+  reconciliation, parent selection and the status history fields once the journal is
+  bound. In a journal with no binding the damaged line may be the binding, so the run
+  refuses after its open and the journal is left uncompacted (§6.2 step 2). A journal
+  that cannot be read at all gives no history, with a warning, and refuses the run
+  after its open. In a bound journal the next compaction drops the damaged lines, so the
+  warning does not repeat after it.
 - Walk notes (blocked mount folders, metadata-only entries, unreadable security
   descriptors or EAs, omitted timestamps, ...) are reported per kind: one status warning
   each, with the full count and a few sample paths. The dropped-SACL note is run-level
@@ -879,8 +903,13 @@ does not block it and NTFS flushes the rename) by the supervisor only:
  "hooks":[{"name":"sql-copy-only","ok":true,"secs":42}],
  "artifacts":[{"path":"C:\\HoddStage\\sql\\Timpex.bak","in_snapshot":true}],
  "unresolved_runs":[],
- "last_success":{"time":"...","snapshot_id":"..."}}
+ "last_success":{"time":"...","snapshot_id":"..."},
+ "repository_id":"..."}
 ```
+
+`repository_id` is the repository the state directory's journal is bound to (§6.2
+step 2), which `unresolved_runs` and `last_success` belong to; `null` until the first
+open binds it.
 
 `hodd status` accepts schema version 1 and rejects unsupported versions before reading
 the status fields. Within version 1, readers ignore extra fields and accept omission of

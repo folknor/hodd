@@ -214,6 +214,15 @@ fn execute(job: &Job) -> Exit {
         Ok(r) => r,
         Err((_, msg)) => return fatal(msg),
     };
+    let opened = repo.config().id.to_hex();
+    if opened.as_str() != job.repository_id {
+        return fatal(format!(
+            "repository at {} is now {}, not the {} the supervisor opened",
+            job.repository,
+            opened.as_str(),
+            job.repository_id
+        ));
+    }
     let repo = match repo.to_indexed_ids() {
         Ok(r) => r,
         Err(e) => return fatal(e.display_log()),

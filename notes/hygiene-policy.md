@@ -51,9 +51,6 @@ repo-datapath, vss-tooling, hodd-source)
 
 ## POL-020 - State that grows without bound
 
-- Compacted `runs.jsonl` still keeps every committed-complete entry, one line per good run:
-  entries name no repository, so none can be proven stale (the bugs document has the
-  repository-identity gap).
 - `.status.json.tmp-<uuid>` files a crash leaves between creation and rename are never
   swept. No sweep is safe: a status file's writers are tied to one run lock only by a
   config comment, so another writer's live temp cannot be told from a leftover, and an age

@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::repo::BackendOptions;
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
@@ -104,6 +104,9 @@ pub struct Job {
     // Require a different key so legacy workers reject the job before opening the repo.
     #[serde(rename = "repository-url")]
     pub repository: String,
+    /// The id the supervisor's open found and the journal is bound to. The worker opens
+    /// the URL again and refuses a repository with another id.
+    pub repository_id: String,
     /// Typed and validated at config load (docs/design.md §4).
     pub repository_options: BackendOptions,
     pub master_key: MasterKey,
@@ -254,6 +257,7 @@ mod tests {
             verbosity: 2,
             run_id: "run".into(),
             repository: "local-repo".into(),
+            repository_id: "id".into(),
             repository_options: BackendOptions::Rest(crate::rest::RestOptions::default()),
             master_key: MasterKey::new(Zeroizing::new(KEY)),
             cache_dir: "cache".into(),

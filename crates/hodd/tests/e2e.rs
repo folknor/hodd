@@ -413,7 +413,8 @@ fn repository_failure_keeps_run_history_in_status() {
     // An older run left `started` (a hard kill), which only a listing can resolve.
     let journal = e.path("state/runs.jsonl");
     let text = fs::read_to_string(&journal).unwrap();
-    let mut stale: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let entry = text.lines().find(|l| l.contains("\"run_id\"")).unwrap();
+    let mut stale: Value = serde_json::from_str(entry).unwrap();
     stale["run_id"] = "stale-run".into();
     stale["state"] = "started".into();
     stale.as_object_mut().unwrap().remove("snapshot_id");
@@ -432,6 +433,50 @@ fn repository_failure_keeps_run_history_in_status() {
     );
 }
 
+/// A state directory serves one repository: a config pointed at another one is refused
+/// before it reconciles, so the first repository's open runs are not declared `not`
+/// against the second one's listing.
+#[test]
+fn state_directory_refuses_a_second_repository() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    assert_eq!(e.hodd(&["backup"]).0, 0);
+    let first = e.status();
+    let bound = first["repository_id"].as_str().unwrap().to_string();
+    assert_eq!(bound.len(), 64, "{first}");
+
+    // A run of the first repository left `started`.
+    let journal = e.path("state/runs.jsonl");
+    let text = fs::read_to_string(&journal).unwrap();
+    fs::write(
+        &journal,
+        format!("{text}{{\"run_id\":\"a-open\",\"state\":\"started\",\"time\":\"2026-01-01T00:00:00Z\"}}\n"),
+    )
+    .unwrap();
+
+    let config = fs::read_to_string(e.config()).unwrap();
+    let repo = e.path("repo").display().to_string();
+    fs::write(e.config(), config.replace(&repo, &format!("{repo}2"))).unwrap();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    let (code, log) = e.hodd(&["backup"]);
+    assert_eq!(code, 1, "{log}");
+    let s = e.status();
+    assert_eq!(s["commit"], "not");
+    assert_eq!(s["repository_id"], bound.as_str(), "{s}");
+    assert_eq!(s["last_success"], first["last_success"], "{s}");
+    assert_eq!(s["unresolved_runs"], serde_json::json!(["a-open"]), "{s}");
+    assert!(
+        s["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| m.contains(&format!("belongs to repository {bound}"))),
+        "{s}"
+    );
+    assert!(e.journal().iter().all(|j| j["reconciled"] != true));
+}
+
 #[test]
 fn journal_read_failure_reaches_log_and_status() {
     let e = Env::new();
@@ -439,14 +484,30 @@ fn journal_read_failure_reaches_log_and_status() {
     assert_eq!(e.hodd(&["backup"]).0, 0);
     assert!(e.status()["last_success"].is_object());
 
-    // A line that is not UTF-8 is skipped with a line-numbered warning; the readable
-    // entries (none here) are used.
+    // A line that is not UTF-8 is skipped with a line-numbered warning. With no binding
+    // left, the skipped line may have been another repository's binding, so the run
+    // refuses to bind and the journal is kept for repair.
     fs::write(e.path("state/runs.jsonl"), b"\xff\n").unwrap();
     let (code, log) = e.hodd(&["backup", "--dry-run"]);
-    assert_eq!(code, 0, "{log}");
+    assert_eq!(code, 1, "{log}");
     let s = e.status();
     assert!(s["parent_id"].is_null(), "{s}");
     assert!(s["last_success"].is_null(), "{s}");
+    assert!(s["repository_id"].is_null(), "{s}");
+    assert!(
+        s["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| m.contains("could not be read in full and names no repository")),
+        "{s}"
+    );
+    assert!(
+        fs::read(e.path("state/runs.jsonl"))
+            .unwrap()
+            .starts_with(b"\xff\n")
+    );
     let warning = s["warnings"]
         .as_array()
         .unwrap()

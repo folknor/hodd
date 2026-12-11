@@ -1,8 +1,14 @@
 //! The run journal `runs.jsonl` (docs/design.md §6.2 steps 1-2): appended, one JSON
 //! line per state change; the last line for a run id wins. This, not `status.json`, is
 //! the record of unresolved runs. A run ends by compacting it ([`Journal::compact`]).
+//!
+//! A journal serves one repository. The first run to open a repository appends a
+//! binding record (`{"repository":"<id>"}`) before it reconciles or starts a worker, and
+//! every later run refuses a repository with another id. The binding lives in the
+//! journal itself so the two are lost or restored together: a journal without a
+//! binding holds only runs that never got past the repository open.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -93,6 +99,20 @@ impl Entry {
     }
 }
 
+/// The repository the journal belongs to; a line of its own, never an [`Entry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    repository: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Line {
+    Binding(Binding),
+    Entry(Entry),
+}
+
 /// The exclusive borrow keeps the state directory locked and allows one journal
 /// handle per lock. Appends need exclusive access to the handle for torn-line repair.
 pub struct Journal<'a> {
@@ -106,6 +126,9 @@ pub struct JournalRead {
     pub warnings: Vec<String>,
     /// Non-blank lines read, unreadable ones included.
     pub lines: usize,
+    /// Distinct repository bindings, in order of appearance. More than one means the
+    /// journal was tampered with or merged; nothing in it can be attributed.
+    pub repositories: Vec<String>,
 }
 
 impl<'a> Journal<'a> {
@@ -116,14 +139,50 @@ impl<'a> Journal<'a> {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn append(&mut self, e: &Entry) -> Result<()> {
-        let mut line = serde_json::to_string(e).with_context(|| {
+        let line = serde_json::to_string(e).with_context(|| {
             format!(
                 "serializing run {} for journal {}",
                 e.run_id,
                 self.path.display()
             )
         })?;
+        self.append_line(line, &format!("run {}", e.run_id))
+    }
+
+    /// Records that this journal belongs to `repository`. The caller has checked, from a
+    /// read under the same lock, that the journal carries no binding yet.
+    ///
+    /// The binding goes in as the first line (a durable rewrite, once per journal), not
+    /// appended: a journal cut short then loses either everything or nothing of its
+    /// binding, and never leaves an unbound prefix of a bound journal.
+    pub fn bind(&mut self, repository: &str) -> Result<()> {
+        let binding = Binding {
+            repository: repository.to_string(),
+        };
+        let mut text = serde_json::to_string(&binding).context("serializing journal binding")?;
+        text.push('\n');
+        let old = match std::fs::read(&self.path) {
+            Ok(old) => old,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading journal {}", self.path.display()));
+            }
+        };
+        let mut bytes = text.into_bytes();
+        bytes.extend_from_slice(&old);
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        // A binding whose durability is unconfirmed must not authorise a worker.
+        self.replace(&bytes, true)
+    }
+
+    fn append_line(&mut self, mut line: String, what: &str) -> Result<()> {
         line.push('\n');
         let mut f = OpenOptions::new()
             .create(true)
@@ -148,13 +207,8 @@ impl<'a> Journal<'a> {
                 line.insert(0, '\n');
             }
         }
-        f.write_all(line.as_bytes()).with_context(|| {
-            format!(
-                "appending run {} to journal {}",
-                e.run_id,
-                self.path.display()
-            )
-        })?;
+        f.write_all(line.as_bytes())
+            .with_context(|| format!("appending {what} to journal {}", self.path.display()))?;
         f.sync_data()
             .with_context(|| format!("syncing journal {}", self.path.display()))?;
         Ok(())
@@ -174,6 +228,7 @@ impl<'a> Journal<'a> {
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
         let mut warnings = Vec::new();
         let mut lines = 0;
+        let mut repositories: Vec<String> = Vec::new();
         for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
             let line = line.with_context(|| {
                 format!("reading line {} of journal {}", n + 1, self.path.display())
@@ -196,8 +251,13 @@ impl<'a> Journal<'a> {
             if text.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Entry>(text) {
-                Ok(e) => {
+            match serde_json::from_str::<Line>(text) {
+                Ok(Line::Binding(b)) => {
+                    if !repositories.contains(&b.repository) {
+                        repositories.push(b.repository);
+                    }
+                }
+                Ok(Line::Entry(e)) => {
                     if !map.contains_key(&e.run_id) {
                         order.push(e.run_id.clone());
                     }
@@ -214,33 +274,56 @@ impl<'a> Journal<'a> {
             entries: order.into_iter().filter_map(|id| map.remove(&id)).collect(),
             warnings,
             lines,
+            repositories,
         })
     }
 
-    /// Rewrites the journal with only what a later run reads: the latest entry of every
-    /// unresolved run and of every good run, in first-appearance order (which
-    /// `last_success` depends on). Superseded lines, runs resolved as `not` or partial,
-    /// and unreadable lines are dropped. Reads the file afresh, so an append whose sync
-    /// failed after it reached the file is not overwritten by stale memory. Rewrites only
-    /// once the dropped lines outnumber both [`COMPACT_SLACK`] and the kept entries, so
-    /// the rewrite cost stays linear in appends. Returns whether it rewrote.
+    /// Rewrites the journal with only what a later run reads: the binding first, then
+    /// the latest entry of every unresolved run and of every good run, in
+    /// first-appearance order (which `last_success` depends on). Superseded lines, runs
+    /// resolved as `not` or partial, and unreadable lines are dropped. Reads the file
+    /// afresh, so an append whose sync failed after it reached the file is not
+    /// overwritten by stale memory. Rewrites only once the dropped lines outnumber both
+    /// [`COMPACT_SLACK`] and the kept entries, so the rewrite cost stays linear in
+    /// appends. Returns whether it rewrote.
     ///
-    /// Good entries are all kept: one state directory may serve several repositories,
-    /// and an entry records no repository, so no snapshot listing can prove one stale.
-    pub fn compact(&mut self) -> Result<bool> {
+    /// `listed` holds the run ids of the bound repository's snapshots when this run's
+    /// listing was complete. A good run outside it has no snapshot left to be a parent,
+    /// so only the newest good run (`last_success`) and `current` (whose snapshot the
+    /// listing predates) are kept beside the listed ones. Without a complete listing
+    /// every good run is kept. An unbound journal with an unreadable line is left as it
+    /// is.
+    pub fn compact(&mut self, listed: Option<&BTreeSet<String>>, current: &str) -> Result<bool> {
         let read = self.latest()?;
+        // An unreadable line in an unbound journal may be its lost binding: keep it, so
+        // the next run still refuses to bind instead of seeing a clean journal.
+        if read.repositories.is_empty() && !read.warnings.is_empty() {
+            return Ok(false);
+        }
+        let newest_good = read.entries.iter().rev().find(|e| e.is_good());
         let kept: Vec<&Entry> = read
             .entries
             .iter()
-            .filter(|e| e.is_unresolved() || e.is_good())
+            .filter(|e| {
+                e.is_unresolved()
+                    || e.is_good()
+                        && (listed.is_none_or(|l| l.contains(&e.run_id))
+                            || e.run_id == current
+                            || newest_good.is_some_and(|n| std::ptr::eq(n, *e)))
+            })
             .collect();
-        let dropped = read.lines - kept.len();
+        let dropped = read.lines - kept.len() - read.repositories.len();
         if dropped < COMPACT_SLACK.max(kept.len()) {
             return Ok(false);
         }
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        self.remove_temps(dir);
         let mut text = String::new();
+        for repository in &read.repositories {
+            let binding = Binding {
+                repository: repository.clone(),
+            };
+            text.push_str(&serde_json::to_string(&binding).context("serializing journal binding")?);
+            text.push('\n');
+        }
         for e in kept {
             text.push_str(
                 &serde_json::to_string(e).with_context(|| {
@@ -249,12 +332,21 @@ impl<'a> Journal<'a> {
             );
             text.push('\n');
         }
+        // Only its durability can be unconfirmed then, and the dropped lines carried
+        // nothing a later run reads.
+        self.replace(text.as_bytes(), false)?;
+        Ok(true)
+    }
+
+    /// Replaces the journal with `bytes` (synced temp, durable replace). With
+    /// `need_durable`, an unconfirmed directory sync is an error rather than a warning.
+    fn replace(&mut self, bytes: &[u8], need_durable: bool) -> Result<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        self.remove_temps(dir);
         let tmp = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
         let mut file = std::fs::File::create_new(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
-        let written = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         let published = written
             .with_context(|| format!("writing {}", tmp.display()))
@@ -263,11 +355,12 @@ impl<'a> Journal<'a> {
                 Err(ReplaceError::NotPublished(e)) => {
                     Err(anyhow::Error::new(e).context(format!("replacing {}", self.path.display())))
                 }
-                // The compacted journal is in place; only its durability is unconfirmed,
-                // and the dropped lines carried nothing a later run reads.
+                Err(ReplaceError::NotDurable(e)) if need_durable => Err(anyhow::Error::new(e)
+                    .context(format!("syncing the directory of {}", self.path.display()))),
+                // The new journal is in place; only its durability is unconfirmed.
                 Err(ReplaceError::NotDurable(e)) => {
                     log::warn!(
-                        "journal {} compacted, but syncing its directory failed: {e}",
+                        "journal {} rewritten, but syncing its directory failed: {e}",
                         self.path.display()
                     );
                     Ok(())
@@ -277,7 +370,7 @@ impl<'a> Journal<'a> {
             _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Removes compaction temporaries a killed run left. Safe under the run lock: every
@@ -357,8 +450,9 @@ mod tests {
         j.append(&Entry::new("old-good", State::Started)).unwrap();
         j.append(&good("old-good")).unwrap();
         j.append(&Entry::new("open", State::Started)).unwrap();
+        j.bind("repo-a").unwrap();
         // Below the slack nothing is rewritten.
-        assert!(!j.compact().unwrap());
+        assert!(!j.compact(None, "new-good").unwrap());
         for n in 0..COMPACT_SLACK {
             let id = format!("not-{n}");
             j.append(&Entry::new(&id, State::Started)).unwrap();
@@ -370,13 +464,80 @@ mod tests {
         j.append(&good("new-good")).unwrap();
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
         f.write_all(b"torn\n").unwrap();
-        assert!(j.compact().unwrap());
+        assert!(j.compact(None, "new-good").unwrap());
         let read = j.latest().unwrap();
         assert!(read.warnings.is_empty());
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
         assert_eq!(ids, ["old-good", "open", "new-good"]);
-        assert_eq!(read.lines, 3);
+        assert_eq!(read.lines, 4);
+        assert_eq!(read.repositories, ["repo-a"]);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("{\"repository\":\"repo-a\"}\n"), "{text}");
         assert!(!leftover.exists());
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+    }
+
+    /// With a complete listing, a good run whose snapshot is gone is dropped unless it
+    /// is the newest good run or the current one.
+    #[test]
+    fn compaction_prunes_good_runs_missing_from_a_complete_listing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
+        j.bind("repo-a").unwrap();
+        let good = |id: &str| {
+            let mut e = Entry::new(id, State::Committed);
+            e.quality = Some(Quality::Complete);
+            e
+        };
+        for id in ["forgotten", "listed", "current", "newest"] {
+            j.append(&good(id)).unwrap();
+        }
+        for n in 0..COMPACT_SLACK {
+            j.append(&Entry::new(&format!("not-{n}"), State::Not))
+                .unwrap();
+        }
+        let listed: BTreeSet<String> = ["listed".to_string()].into();
+        assert!(j.compact(Some(&listed), "current").unwrap());
+        let read = j.latest().unwrap();
+        let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
+        assert_eq!(ids, ["listed", "current", "newest"]);
+        assert_eq!(read.repositories, ["repo-a"]);
+    }
+
+    /// The binding is the first line, so no prefix of a bound journal reads as unbound.
+    #[test]
+    fn binding_is_written_first_and_keeps_earlier_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("runs.jsonl");
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
+        j.append(&Entry::new("before", State::Started)).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"{\"run_id\":\"torn").unwrap();
+        j.bind("repo-a").unwrap();
+        j.append(&Entry::new("after", State::Started)).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("{\"repository\":\"repo-a\"}\n"), "{text}");
+        let read = j.latest().unwrap();
+        assert_eq!(read.repositories, ["repo-a"]);
+        let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
+        assert_eq!(ids, ["before", "after"]);
+        assert_eq!(read.warnings.len(), 1);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn differing_bindings_are_reported_not_merged() {
+        let d = tempfile::tempdir().unwrap();
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
+        j.bind("repo-a").unwrap();
+        j.bind("repo-a").unwrap();
+        assert_eq!(j.latest().unwrap().repositories, ["repo-a"]);
+        j.bind("repo-b").unwrap();
+        let read = j.latest().unwrap();
+        assert_eq!(read.repositories, ["repo-b", "repo-a"]);
+        assert!(read.entries.is_empty());
     }
 }

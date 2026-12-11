@@ -81,14 +81,14 @@ it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow a
 it is not a reparse point and has the discovered file id), not more resolver logic.
 (vss-tooling)
 
-## BUG-124 - Journal entries name no repository, but a state directory can serve several
+## BUG-137 - A journal binding whose directory sync failed is trusted by later runs
 
-Nothing binds a state directory to one repository: configs that share a status file must
-share a state directory (config.rs `StatusConfig::file`), and each config names its own
-repository. `runs.jsonl` entries carry no repository identity, so a run against repository B
-reconciles A's `started`/`unknown` runs against B's complete listing and records them `not`
-(supervisor.rs `reconcile`); B's good runs satisfy A's `last_success` freshness; and parent
-selection mixes both. The same gap is why journal compaction must keep every good entry
-forever (one line per successful run). Fix: either bind the state directory to one repository
-id and refuse another, or record the repository id on every entry once the repository is open
-(a `started` entry predates the open, so it needs an "identity unknown" form). (hodd-run)
+`Journal::bind` (journal.rs) writes the repository binding as the journal's first line by a
+durable replace, and fails the run when `replace_file` reports `NotDurable`. The renamed
+file is visible all the same, so the next run reads the binding and accepts it
+(supervisor.rs `check_binding`) without syncing the state directory; its own appends sync
+only the file. A power loss that then rolls back the rename restores the unbound journal,
+which a later run may bind to another repository while this run's committed entry is
+gone. Fix: sync the state directory once when a run first trusts a binding (or on every
+bind check). That needs a directory-sync helper next to `replace_file` in
+`hodd_repo::durable`, whose Windows side is flushing a directory handle. (hodd-run)
