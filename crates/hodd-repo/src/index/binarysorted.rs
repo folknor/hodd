@@ -21,25 +21,17 @@ pub(crate) struct SortedEntry {
     location: BlobLocation,
 }
 
-/// `IndexType` determines which information is stored in the index.
-#[derive(Debug, Clone, Copy)]
-pub enum IndexType {
-    /// Index everything.
-    Full,
-    /// Index only Ids for data blobs (+ full information for tree blobs)
-    DataIds,
-}
-
-// TODO: add documentation!
-#[derive(Debug, Default)]
+/// What the index keeps for one blob type: full entries (locations) for trees,
+/// which a backup reads back as parents, and ids alone for data blobs, which a
+/// backup only needs to dedupe against. Restic-format repositories keep full
+/// locations in their index files either way; this is only what is held in memory.
+#[derive(Debug)]
 pub(crate) enum EntriesVariants {
-    #[default]
-    None,
     Ids(Vec<BlobId>),
     FullEntries(Vec<SortedEntry>),
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct TypeIndexCollector {
     packs: Vec<PackId>,
     entries: EntriesVariants,
@@ -104,7 +96,7 @@ fn equal_range<'e>(entries: &'e [SortedEntry], id: &BlobId) -> &'e [SortedEntry]
     &entries[start..start + len]
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct IndexCollector {
     types: BlobTypeMap<TypeIndexCollector>,
     marked_trees: MarkedTrees,
@@ -123,38 +115,20 @@ pub struct Index {
     marked_trees: MarkedTrees,
 }
 
-impl Index {
-    /// drop all index entries related to data blobs
-    pub(crate) fn drop_data(self) -> Self {
-        Self {
-            types: self.types.map(|blob_type, i| {
-                if blob_type == BlobType::Data {
-                    TypeIndex {
-                        packs: Vec::new(),
-                        entries: EntriesVariants::None,
-                        total_size: 0,
-                    }
-                } else {
-                    i
-                }
-            }),
-            marked_trees: self.marked_trees,
-        }
-    }
-}
-
 impl IndexCollector {
     #[must_use]
-    pub fn new(tpe: IndexType) -> Self {
-        let mut collector = Self::default();
-
-        collector.types[BlobType::Tree].entries = EntriesVariants::FullEntries(Vec::new());
-        collector.types[BlobType::Data].entries = match tpe {
-            IndexType::DataIds => EntriesVariants::Ids(Vec::new()),
-            IndexType::Full => EntriesVariants::FullEntries(Vec::new()),
-        };
-
-        collector
+    pub fn new() -> Self {
+        Self {
+            types: BlobTypeMap::from_fn(|blob_type| TypeIndexCollector {
+                packs: Vec::new(),
+                entries: match blob_type {
+                    BlobType::Tree => EntriesVariants::FullEntries(Vec::new()),
+                    BlobType::Data => EntriesVariants::Ids(Vec::new()),
+                },
+                total_size: 0,
+            }),
+            marked_trees: MarkedTrees::default(),
+        }
     }
 
     // Turns Collector into an index by sorting the entries by ID.
@@ -165,7 +139,6 @@ impl IndexCollector {
         Index {
             types: self.types.map(|_, mut tc| {
                 match &mut tc.entries {
-                    EntriesVariants::None => {}
                     EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
                     EntriesVariants::FullEntries(entries) => {
                         entries.par_sort_unstable_by_key(|e| e.id);
@@ -215,7 +188,6 @@ impl Extend<IndexPack> for IndexCollector {
                 let tc = &mut self.types[blob.tpe];
                 bytes[blob.tpe] = bytes[blob.tpe].saturating_add(blob_pack_bytes(blob));
                 match &mut tc.entries {
-                    EntriesVariants::None => {}
                     EntriesVariants::Ids(idents) => idents.push(blob.id),
                     EntriesVariants::FullEntries(entries) => {
                         let pack_idx = *slot[blob.tpe].get_or_insert_with(|| {
@@ -245,22 +217,6 @@ impl Extend<IndexPack> for IndexCollector {
 }
 
 impl ReadIndex for Index {
-    fn get_id(&self, blob_type: BlobType, id: &BlobId) -> Option<IndexEntry> {
-        let EntriesVariants::FullEntries(vec) = &self.types[blob_type].entries else {
-            // get_id() only gives results if index contains full entries
-            return None;
-        };
-
-        vec.binary_search_by_key(id, |e| e.id).ok().map(|index| {
-            let be = &vec[index];
-            IndexEntry {
-                blob_type,
-                pack: self.types[blob_type].packs[be.pack_idx],
-                location: be.location,
-            }
-        })
-    }
-
     fn get_ids(&self, blob_type: BlobType, id: &BlobId) -> Vec<IndexEntry> {
         let EntriesVariants::FullEntries(vec) = &self.types[blob_type].entries else {
             return Vec::new();
@@ -285,8 +241,6 @@ impl ReadIndex for Index {
                 entries.binary_search_by_key(id, |e| e.id).is_ok()
             }
             EntriesVariants::Ids(ids) => ids.binary_search(id).is_ok(),
-            // has() only gives results if index contains full entries or ids
-            EntriesVariants::None => false,
         }
     }
 
@@ -356,100 +310,93 @@ mod tests {
                   ]}
         ]}"#;
 
-    fn index(it: IndexType) -> Index {
+    fn index() -> Index {
         let index: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
-        let mut collector = IndexCollector::new(it);
+        let mut collector = IndexCollector::new();
         collector.extend(index.packs);
         collector.into_index()
     }
 
     #[test]
-    fn all_index_types() -> RusticResult<()> {
-        for it in [IndexType::DataIds, IndexType::Full] {
-            let index = index(it);
+    fn lookups() -> RusticResult<()> {
+        let index = index();
 
-            let id = "0000000000000000000000000000000000000000000000000000000000000000".parse()?;
-            assert!(!index.has(BlobType::Data, &id));
-            assert!(index.get_id(BlobType::Data, &id).is_none());
-            assert!(!index.has(BlobType::Tree, &id));
-            assert!(index.get_id(BlobType::Tree, &id).is_none());
+        let id = "0000000000000000000000000000000000000000000000000000000000000000".parse()?;
+        assert!(!index.has(BlobType::Data, &id));
+        assert_eq!(index.get_ids(BlobType::Data, &id), []);
+        assert!(!index.has(BlobType::Tree, &id));
+        assert_eq!(index.get_ids(BlobType::Tree, &id), []);
 
-            let id = "aac5e908151e5652b7570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
-            assert!(!index.has(BlobType::Data, &id));
-            assert!(index.get_id(BlobType::Data, &id).is_none());
-            assert!(!index.has(BlobType::Tree, &id));
-            assert!(index.get_id(BlobType::Tree, &id).is_none());
+        let id = "aac5e908151e5652b7570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
+        assert!(!index.has(BlobType::Data, &id));
+        assert_eq!(index.get_ids(BlobType::Data, &id), []);
+        assert!(!index.has(BlobType::Tree, &id));
+        assert_eq!(index.get_ids(BlobType::Tree, &id), []);
 
-            let id = "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
-            assert!(!index.has(BlobType::Data, &id));
-            assert!(index.get_id(BlobType::Data, &id).is_none());
-            assert!(index.has(BlobType::Tree, &id));
-            assert_eq!(
-                index.get_id(BlobType::Tree, &id),
-                Some(IndexEntry {
-                    blob_type: BlobType::Tree,
-                    pack: "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274"
-                        .parse()?,
-                    location: BlobLocation {
-                        offset: 794,
-                        length: 592,
-                        uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
-                    }
-                }),
-            );
-        }
+        let id = "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+        assert!(!index.has(BlobType::Data, &id));
+        assert_eq!(index.get_ids(BlobType::Data, &id), []);
+        assert!(index.has(BlobType::Tree, &id));
+        assert_eq!(
+            index.get_ids(BlobType::Tree, &id),
+            vec![IndexEntry {
+                blob_type: BlobType::Tree,
+                pack: "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?,
+                location: BlobLocation {
+                    offset: 794,
+                    length: 592,
+                    uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
+                }
+            }],
+        );
         Ok(())
     }
 
     #[test]
     fn marked_trees_are_parent_hints_only() -> RusticResult<()> {
-        for it in [IndexType::DataIds, IndexType::Full] {
-            let mut index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
-            // Mark the tree pack, with a data blob put first (a mixed pack must
-            // not lose its trees), and the second data pack.
-            let mut marked = index_file.packs.split_off(1);
-            let tree_pack = marked.pop().unwrap();
-            let mut mixed = marked[0].blobs[..1].to_vec();
-            mixed.extend(tree_pack.blobs.iter().copied());
-            let mut mixed_pack = tree_pack.clone();
-            mixed_pack.blobs = mixed;
-            let mut collector = IndexCollector::new(it);
-            collector.extend(index_file.packs);
-            collector.extend_marked(marked);
-            collector.extend_marked([mixed_pack]);
-            let index = collector.into_index();
+        let mut index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+        // Mark the tree pack, with a data blob put first (a mixed pack must
+        // not lose its trees), and the second data pack.
+        let mut marked = index_file.packs.split_off(1);
+        let tree_pack = marked.pop().unwrap();
+        let mut mixed = marked[0].blobs[..1].to_vec();
+        mixed.extend(tree_pack.blobs.iter().copied());
+        let mut mixed_pack = tree_pack.clone();
+        mixed_pack.blobs = mixed;
+        let mut collector = IndexCollector::new();
+        collector.extend(index_file.packs);
+        collector.extend_marked(marked);
+        collector.extend_marked([mixed_pack]);
+        let index = collector.into_index();
 
-            let tree: TreeId =
-                "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
-            let tree_blob = BlobId::from(*tree);
-            assert!(!index.has(BlobType::Tree, &tree_blob));
-            assert!(index.get_id(BlobType::Tree, &tree_blob).is_none());
-            assert_eq!(index.get_ids(BlobType::Tree, &tree_blob).len(), 0);
-            assert_eq!(
-                index.get_marked_trees(&tree),
-                vec![IndexEntry {
-                    blob_type: BlobType::Tree,
-                    pack: tree_pack.id,
-                    location: BlobLocation {
-                        offset: 794,
-                        length: 592,
-                        uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
-                    }
-                }],
-            );
+        let tree: TreeId =
+            "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+        let tree_blob = BlobId::from(*tree);
+        assert!(!index.has(BlobType::Tree, &tree_blob));
+        assert_eq!(index.get_ids(BlobType::Tree, &tree_blob), []);
+        assert_eq!(index.get_ids(BlobType::Tree, &tree_blob).len(), 0);
+        assert_eq!(
+            index.get_marked_trees(&tree),
+            vec![IndexEntry {
+                blob_type: BlobType::Tree,
+                pack: tree_pack.id,
+                location: BlobLocation {
+                    offset: 794,
+                    length: 592,
+                    uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
+                }
+            }],
+        );
 
-            // Data of marked packs is neither deduped against nor readable.
-            let data =
-                "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
-            assert!(!index.has(BlobType::Data, &data));
-            assert!(index.get_id(BlobType::Data, &data).is_none());
-            // Live data stays.
-            let data =
-                "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
-            assert!(index.has(BlobType::Data, &data));
-            // Only live packs count towards pack sizing.
-            assert_eq!(index.total_size(BlobType::Tree), 0);
-        }
+        // Data of marked packs is neither deduped against nor readable.
+        let data = "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
+        assert!(!index.has(BlobType::Data, &data));
+        assert_eq!(index.get_ids(BlobType::Data, &data), []);
+        // Live data stays.
+        let data = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
+        assert!(index.has(BlobType::Data, &data));
+        // Only live packs count towards pack sizing.
+        assert_eq!(index.total_size(BlobType::Tree), 0);
         Ok(())
     }
 
@@ -458,7 +405,7 @@ mod tests {
         let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
         let mut marked = index_file.packs[2].clone();
         marked.id = "1111111111111111111111111111111111111111111111111111111111111111".parse()?;
-        let mut collector = IndexCollector::new(IndexType::DataIds);
+        let mut collector = IndexCollector::new();
         collector.extend(index_file.packs);
         collector.extend_marked([marked]);
         let index = collector.into_index();
@@ -483,41 +430,38 @@ mod tests {
     /// can fall back to the second copy.
     #[test]
     fn duplicate_entries_are_all_returned() -> RusticResult<()> {
-        for it in [IndexType::DataIds, IndexType::Full] {
-            let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
-            let mut copy = index_file.packs[2].clone();
-            copy.id = "2222222222222222222222222222222222222222222222222222222222222222".parse()?;
-            let mut collector = IndexCollector::new(it);
-            collector.extend(index_file.packs);
-            collector.extend([copy.clone()]);
-            let index = collector.into_index();
+        let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+        let mut copy = index_file.packs[2].clone();
+        copy.id = "2222222222222222222222222222222222222222222222222222222222222222".parse()?;
+        let mut collector = IndexCollector::new();
+        collector.extend(index_file.packs);
+        collector.extend([copy.clone()]);
+        let index = collector.into_index();
 
-            let tree: BlobId =
-                "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
-            let mut packs: Vec<PackId> = index
-                .get_ids(BlobType::Tree, &tree)
-                .into_iter()
-                .map(|e| e.pack)
-                .collect();
-            packs.sort();
-            let mut expected: Vec<PackId> = vec![
-                "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?,
-                copy.id,
-            ];
-            expected.sort();
-            assert_eq!(packs, expected);
-            // Neighbouring ids are not swept in.
-            assert_eq!(
-                index
-                    .get_ids(
-                        BlobType::Tree,
-                        &"3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc"
-                            .parse()?
-                    )
-                    .len(),
-                2
-            );
-        }
+        let tree: BlobId =
+            "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+        let mut packs: Vec<PackId> = index
+            .get_ids(BlobType::Tree, &tree)
+            .into_iter()
+            .map(|e| e.pack)
+            .collect();
+        packs.sort();
+        let mut expected: Vec<PackId> = vec![
+            "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?,
+            copy.id,
+        ];
+        expected.sort();
+        assert_eq!(packs, expected);
+        // Neighbouring ids are not swept in.
+        assert_eq!(
+            index
+                .get_ids(
+                    BlobType::Tree,
+                    &"3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc".parse()?
+                )
+                .len(),
+            2
+        );
         Ok(())
     }
 
@@ -539,11 +483,6 @@ mod tests {
             "5555555555555555555555555555555555555555555555555555555555555555".parse()?;
         let tree: BlobId =
             "6666666666666666666666666666666666666666666666666666666666666666".parse()?;
-        let data_loc = BlobLocation {
-            offset: 0,
-            length: 100,
-            uncompressed_length: None,
-        };
         let tree_loc = BlobLocation {
             offset: 100,
             length: 50,
@@ -557,56 +496,40 @@ mod tests {
 
         let mut sizes = Vec::new();
         for reverse in [false, true] {
-            for it in [IndexType::DataIds, IndexType::Full] {
-                let mut index_file: IndexFile = serde_json::from_str(MIXED).unwrap();
-                if reverse {
-                    index_file.packs[0].blobs.reverse();
-                }
-                // A second record of the same pack (a fragment in another
-                // index file) is kept, not merged away.
-                let mut fragment = index_file.packs[0].clone();
-                fragment.blobs.retain(|b| b.id == tree);
-                let mut collector = IndexCollector::new(it);
-                collector.extend(index_file.packs);
-                let index = collector.into_index();
-
-                assert!(index.has(BlobType::Data, &shared));
-                assert!(index.has(BlobType::Tree, &shared));
-                assert!(index.has(BlobType::Tree, &tree));
-                assert!(!index.has(BlobType::Data, &tree));
-                assert_eq!(
-                    index.get_id(BlobType::Tree, &shared),
-                    Some(entry(BlobType::Tree, tree_loc))
-                );
-                match it {
-                    IndexType::Full => assert_eq!(
-                        index.get_id(BlobType::Data, &shared),
-                        Some(entry(BlobType::Data, data_loc))
-                    ),
-                    IndexType::DataIds => {
-                        assert!(index.get_id(BlobType::Data, &shared).is_none());
-                    }
-                }
-                sizes.push((
-                    index.total_size(BlobType::Data),
-                    index.total_size(BlobType::Tree),
-                ));
-
-                let index = index.drop_data();
-                assert_eq!(
-                    index.get_ids(BlobType::Tree, &shared),
-                    vec![entry(BlobType::Tree, tree_loc)]
-                );
-                assert!(!index.has(BlobType::Data, &shared));
-
-                let mut collector = IndexCollector::new(it);
-                collector.extend(serde_json::from_str::<IndexFile>(MIXED).unwrap().packs);
-                collector.extend([fragment]);
-                assert_eq!(
-                    collector.into_index().get_ids(BlobType::Tree, &tree).len(),
-                    2
-                );
+            let mut index_file: IndexFile = serde_json::from_str(MIXED).unwrap();
+            if reverse {
+                index_file.packs[0].blobs.reverse();
             }
+            // A second record of the same pack (a fragment in another
+            // index file) is kept, not merged away.
+            let mut fragment = index_file.packs[0].clone();
+            fragment.blobs.retain(|b| b.id == tree);
+            let mut collector = IndexCollector::new();
+            collector.extend(index_file.packs);
+            let index = collector.into_index();
+
+            assert!(index.has(BlobType::Data, &shared));
+            assert!(index.has(BlobType::Tree, &shared));
+            assert!(index.has(BlobType::Tree, &tree));
+            assert!(!index.has(BlobType::Data, &tree));
+            assert_eq!(
+                index.get_ids(BlobType::Tree, &shared),
+                vec![entry(BlobType::Tree, tree_loc)]
+            );
+            // Data blobs are held by id only.
+            assert_eq!(index.get_ids(BlobType::Data, &shared), []);
+            sizes.push((
+                index.total_size(BlobType::Data),
+                index.total_size(BlobType::Tree),
+            ));
+
+            let mut collector = IndexCollector::new();
+            collector.extend(serde_json::from_str::<IndexFile>(MIXED).unwrap().packs);
+            collector.extend([fragment]);
+            assert_eq!(
+                collector.into_index().get_ids(BlobType::Tree, &tree).len(),
+                2
+            );
         }
         // Data: 100 + 37 + 36 fixed (mixed pack); tree: 50 + 41 + 30 + 37.
         assert!(sizes.iter().all(|s| *s == (173, 158)));
@@ -614,78 +537,20 @@ mod tests {
     }
 
     #[test]
-    fn only_trees() -> RusticResult<()> {
-        let index = index(IndexType::DataIds).drop_data();
-
-        let id = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
-        assert!(!index.has(BlobType::Data, &id));
-        assert!(index.get_id(BlobType::Data, &id).is_none());
-        assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
-
-        let id = "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
-        assert!(!index.has(BlobType::Data, &id));
-        assert!(index.get_id(BlobType::Data, &id).is_none());
-        assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
-        Ok(())
-    }
-
-    #[test]
     fn full_trees() -> RusticResult<()> {
-        let index = index(IndexType::DataIds);
+        let index = index();
 
         let id = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
         assert!(index.has(BlobType::Data, &id));
-        assert!(index.get_id(BlobType::Data, &id).is_none());
+        assert_eq!(index.get_ids(BlobType::Data, &id), []);
         assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
+        assert_eq!(index.get_ids(BlobType::Tree, &id), []);
 
         let id = "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
         assert!(index.has(BlobType::Data, &id));
-        assert!(index.get_id(BlobType::Data, &id).is_none());
+        assert_eq!(index.get_ids(BlobType::Data, &id), []);
         assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn full() -> RusticResult<()> {
-        let index = index(IndexType::Full);
-
-        let id = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
-        assert!(index.has(BlobType::Data, &id));
-        assert_eq!(
-            index.get_id(BlobType::Data, &id),
-            Some(IndexEntry {
-                blob_type: BlobType::Data,
-                pack: "217f145b63fbc10267f5a686186689ea3389bed0d6a54b50ffc84d71f99eb7fa".parse()?,
-                location: BlobLocation {
-                    offset: 5185,
-                    length: 2095,
-                    uncompressed_length: Some(NonZeroU32::new(6411).unwrap()),
-                }
-            }),
-        );
-        assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
-
-        let id = "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
-        assert!(index.has(BlobType::Data, &id));
-        assert_eq!(
-            index.get_id(BlobType::Data, &id),
-            Some(IndexEntry {
-                blob_type: BlobType::Data,
-                pack: "3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc".parse()?,
-                location: BlobLocation {
-                    offset: 6324,
-                    length: 1413,
-                    uncompressed_length: Some(NonZeroU32::new(3752).unwrap()),
-                }
-            }),
-        );
-        assert!(!index.has(BlobType::Tree, &id));
-        assert!(index.get_id(BlobType::Tree, &id).is_none());
+        assert_eq!(index.get_ids(BlobType::Tree, &id), []);
         Ok(())
     }
 }

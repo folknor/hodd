@@ -9,7 +9,6 @@ use std::{
     sync::Arc,
 };
 
-use bytes::Bytes;
 use log::info;
 
 use crate::{
@@ -20,11 +19,11 @@ use crate::{
         decrypt::{DecryptBackend, decrypt_file},
         node::Node,
     },
-    blob::{BlobId, BlobType, PackedId, tree::TreeId},
+    blob::tree::TreeId,
     commands::{self, backup::BackupOptions, config::ConfigOptions, key::KeyOptions},
     crypto::aespoly1305::Key,
     error::{ErrorKind, RusticResult},
-    index::{GlobalIndex, IndexEntry, ReadGlobalIndex, ReadIndex},
+    index::{GlobalIndex, ReadGlobalIndex},
     progress::{NoProgressBars, Progress, ProgressBars, ProgressType},
     repofile::{
         ConfigFile, SnapshotFile, Tree,
@@ -66,14 +65,6 @@ pub fn log_read_warning(warning: RepositoryWarning) {
     {
         log::warn!("{message}");
     }
-}
-
-mod constants {
-    /// Estimated item capacity used for cache in [`FullIndex`](super::FullIndex)
-    pub(super) const ESTIMATED_ITEM_CAPACITY: usize = 32;
-
-    /// Estimated weight capacity used for cache in [`FullIndex`](super::FullIndex) (in bytes)
-    pub(super) const WEIGHT_CAPACITY: u64 = 32_000_000;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -459,41 +450,6 @@ impl<S: Open> Repository<S> {
         result
     }
 
-    /// Turn the repository into the `IndexedFull` state by reading and storing the index
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Note
-    ///
-    /// This saves the full index in memory which can be quite memory-consuming!
-    pub fn to_indexed(self) -> RusticResult<Repository<IndexedFullStatus>> {
-        let index = GlobalIndex::new(self.dbe(), &self.progress_counter(""))?;
-        Ok(self.into_indexed_with_index(index))
-    }
-
-    // helper function to deduplicate code
-    fn into_indexed_with_index(self, index: GlobalIndex) -> Repository<IndexedFullStatus> {
-        let status = IndexedFullStatus {
-            open: self.status.into_open_status(),
-            index,
-            // TODO: Make cache size (32MB currently) customizable!
-            cache: quick_cache::sync::Cache::with_weighter(
-                constants::ESTIMATED_ITEM_CAPACITY,
-                constants::WEIGHT_CAPACITY,
-                BytesWeighter {},
-            ),
-        };
-        Repository {
-            name: self.name,
-            be: self.be,
-            opts: self.opts,
-            pb: self.pb,
-            status,
-        }
-    }
-
     /// Turn the repository into the `IndexedIds` state by reading and storing a size-optimized index
     ///
     /// # Errors
@@ -529,83 +485,21 @@ impl<S: Open> Repository<S> {
     }
 }
 
-impl<S: IndexedFull> Repository<S> {
-    /// Get the [`IndexEntry`] of the given blob
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// # Errors
-    ///
-    /// * If the id is not found in the index
-    pub fn get_index_entry<T: PackedId>(&self, id: &T) -> RusticResult<IndexEntry> {
-        let blob_id: BlobId = (*id).into();
-        let ie = self.index().get_id(T::TYPE, &blob_id).ok_or_else(|| {
-            RusticError::new(
-                ErrorKind::Internal,
-                "Blob ID `{id}` not found in index, but should be there.",
-            )
-            .attach_context("id", blob_id.to_string())
-            .ask_report()
-        })?;
-
-        Ok(ie)
-    }
-}
-
 impl<S: IndexedTree> Repository<S> {
-    /// Get a [`Tree`] by [`Id`] from the repository.
+    /// Get a [`Tree`] by its id from the repository.
     ///
-    /// # Arguments
-    ///
-    /// * `id` - The `Id` of the tree
-    // TODO!: This ID should be a tree ID, we should refactor it to wrap it in a TreeId type
+    /// The backup path does not need it; it is kept on purpose as the one-tree
+    /// read that tests and a future restore or browse start from, and it costs
+    /// nothing beyond `Tree::from_backend`.
     ///
     /// # Errors
     ///
     /// * If the tree ID is not found in the backend.
     /// * If deserialization fails.
-    ///
-    /// # Returns
-    ///
-    /// The tree with the given `Id`
     pub fn get_tree(&self, id: &TreeId) -> RusticResult<Tree> {
         Tree::from_backend(self.dbe(), self.index(), *id)
     }
 
-    /// Get a [`Node`] from a root tree and a path
-    ///
-    /// This traverses into the path to get the node.
-    ///
-    /// # Arguments
-    ///
-    /// * `root_tree` - The `TreeId` of the root tree
-    /// * `path` - The path
-    ///
-    /// # Errors
-    ///
-    /// * If the path is not a directory.
-    /// * If the path is not found.
-    /// * If the path is not UTF-8 conform.
-    pub fn node_from_path(&self, root_tree: TreeId, path: &Path) -> RusticResult<Node> {
-        Tree::node_from_path(self.dbe(), self.index(), root_tree, Path::new(path))
-    }
-
-    /// drop the `Repository` index leaving an `Open` `Repository`
-    pub fn drop_index(self) -> Repository<OpenStatus> {
-        Repository {
-            name: self.name,
-            be: self.be,
-            opts: self.opts,
-            pb: self.pb,
-            status: self.status.into_open_status(),
-        }
-    }
-}
-
-impl<S: IndexedTree> Repository<S> {
     pub(crate) fn index(&self) -> &impl ReadGlobalIndex {
         self.status.index()
     }
@@ -662,38 +556,6 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Iter: Send,
     {
         commands::backup::archive(self, opts, parent, src, snap, backup_paths)
-    }
-}
-
-impl<S: IndexedFull> Repository<S> {
-    /// Get a blob utilizing the internal blob cache
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the blob
-    /// * `tpe` - The type of the blob
-    ///
-    /// # Errors
-    ///
-    /// * If the blob is not found in the index
-    ///
-    /// # Returns
-    ///
-    /// The cached blob in bytes.
-    pub fn get_blob_cached(&self, id: &BlobId, tpe: BlobType) -> RusticResult<Bytes> {
-        self.status
-            .get_blob_or_insert_with(id, || self.index().blob_from_backend(self.dbe(), tpe, id))
-    }
-
-    /// drop the data pack information from the `Repository` index leaving an `IndexedTree` `Repository`
-    pub fn drop_data_from_index(self) -> Repository<impl IndexedTree> {
-        Repository {
-            name: self.name,
-            be: self.be,
-            opts: self.opts,
-            pb: self.pb,
-            status: self.status.into_indexed_tree(),
-        }
     }
 }
 

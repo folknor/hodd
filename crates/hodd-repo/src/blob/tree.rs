@@ -189,6 +189,9 @@ impl Tree {
 
     /// Creates a new node from a path.
     ///
+    /// Live, not leftover restore code: `Repository::node_from_snapshot_and_path`
+    /// calls it, and hodd's artifact check reaches it through that.
+    ///
     /// # Arguments
     ///
     /// * `be` - The backend to read from.

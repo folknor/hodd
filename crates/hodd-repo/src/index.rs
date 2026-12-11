@@ -1,4 +1,4 @@
-use std::{sync::Arc, thread::sleep, time::Duration};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -9,13 +9,10 @@ use crate::{
         decrypt::{DecryptReadBackend, ListedFile},
     },
     blob::{BlobId, BlobLocation, BlobType, DataId, tree::TreeId},
-    error::{ErrorKind, RusticError, RusticResult},
-    index::binarysorted::{Index, IndexCollector, IndexType},
+    error::{RusticError, RusticResult},
+    index::binarysorted::{Index, IndexCollector},
     progress::Progress,
-    repofile::{
-        indexfile::{IndexBlob, IndexFile},
-        packfile::PackId,
-    },
+    repofile::{indexfile::IndexFile, packfile::PackId},
 };
 
 pub(crate) mod binarysorted;
@@ -33,21 +30,6 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
-    /// Create an [`IndexEntry`] from an [`IndexBlob`]
-    ///
-    /// # Arguments
-    ///
-    /// * `blob` - The [`IndexBlob`] to create the [`IndexEntry`] from
-    /// * `pack` - The pack the blob is in
-    #[must_use]
-    pub const fn from_index_blob(blob: &IndexBlob, pack: PackId) -> Self {
-        Self {
-            blob_type: blob.tpe,
-            pack,
-            location: blob.location,
-        }
-    }
-
     /// Get a blob described by [`IndexEntry`] from the backend
     ///
     /// # Arguments
@@ -67,36 +49,19 @@ impl IndexEntry {
             id,
         )
     }
-
-    /// Get the length of the data described by the [`IndexEntry`]
-    #[must_use]
-    pub const fn data_length(&self) -> u32 {
-        self.location.data_length()
-    }
 }
 
 /// The index of the repository
 ///
 /// The index is a list of [`IndexEntry`]s
 pub trait ReadIndex {
-    /// Get an [`IndexEntry`] from the index
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// # Returns
-    ///
-    /// The [`IndexEntry`] - If it exists otherwise `None`
-    fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry>;
-
     /// Get every [`IndexEntry`] the index holds for a blob.
     ///
     /// The index keeps duplicates (a blob written again into a second pack
-    /// keeps both entries), and [`get_id`](Self::get_id) returns an arbitrary
-    /// one of them. A reader that must survive one unreadable copy tries them
-    /// all, as restic does.
+    /// keeps both entries). A reader that must survive one unreadable copy
+    /// tries them all, as restic does. Only tree blobs have locations: data
+    /// blobs are indexed by id alone (see [`has`](Self::has)), since a backup
+    /// never reads file content back.
     fn get_ids(&self, tpe: BlobType, id: &BlobId) -> Vec<IndexEntry>;
 
     /// Get the total size of all blobs of the given type
@@ -152,35 +117,6 @@ pub trait ReadIndex {
     fn has_data(&self, id: &DataId) -> bool {
         self.has(BlobType::Data, &BlobId::from(**id))
     }
-
-    /// Get a blob from the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// Every indexed copy is tried in turn until one passes its id check.
-    ///
-    /// # Errors
-    ///
-    /// * If the blob could not be found in the index
-    /// * If no indexed copy could be read (the last copy's error)
-    fn blob_from_backend(
-        &self,
-        be: &impl DecryptReadBackend,
-        tpe: BlobType,
-        id: &BlobId,
-    ) -> RusticResult<Bytes> {
-        read_first(be, &self.get_ids(tpe, id), id).unwrap_or_else(|| {
-            Err(RusticError::new(
-                ErrorKind::RepositoryDamage,
-                "Blob `{id}` with type `{type}` not found in index",
-            )
-            .attach_context("id", id.to_string())
-            .attach_context("type", tpe.to_string()))
-        })
-    }
 }
 
 /// Read `id` from the first of `entries` whose copy passes its id check.
@@ -224,20 +160,6 @@ pub struct GlobalIndex {
 }
 
 impl ReadIndex for GlobalIndex {
-    /// Get an [`IndexEntry`] from the index
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// # Returns
-    ///
-    /// The [`IndexEntry`] - If it exists otherwise `None`
-    fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry> {
-        self.index.get_id(tpe, id)
-    }
-
     fn get_ids(&self, tpe: BlobType, id: &BlobId) -> Vec<IndexEntry> {
         self.index.get_ids(tpe, id)
     }
@@ -322,16 +244,6 @@ impl GlobalIndex {
         Ok(Self::new_from_index(collector.into_index()))
     }
 
-    /// Create a new [`GlobalIndex`]
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from
-    /// * `p` - The progress tracker
-    pub fn new(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(IndexType::Full))
-    }
-
     /// Create a new [`GlobalIndex`] with only full trees
     ///
     /// # Arguments
@@ -343,26 +255,7 @@ impl GlobalIndex {
     ///
     /// * If the index could not be read
     pub fn only_full_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(IndexType::DataIds))
-    }
-
-    /// Convert the `Arc<Index>` to an Index
-    pub fn into_index(self) -> Index {
-        match Arc::try_unwrap(self.index) {
-            Ok(index) => index,
-            Err(arc) => {
-                // Seems index is still in use; this could be due to some threads using it which didn't yet completely shut down.
-                // sleep a bit to let threads using the index shut down, after this index should be available to unwrap
-                sleep(Duration::from_millis(100));
-                Arc::try_unwrap(arc).expect("index still in use")
-            }
-        }
-    }
-
-    pub(crate) fn drop_data(self) -> Self {
-        Self {
-            index: Arc::new(self.into_index().drop_data()),
-        }
+        Self::new_from_collector(be, p, IndexCollector::new())
     }
 }
 
