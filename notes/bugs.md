@@ -42,14 +42,18 @@ blocks its next trigger. (hodd-operator)
 
 ## BUG-058 - Local repository writes are not made durable on Windows
 
-`hodd-repo`'s `layout::sync_dir` is a no-op on Windows, and `AtomicFile::commit` publishes with
-`tempfile`'s `persist`/`persist_noclobber` (`MoveFileExW` without `MOVEFILE_WRITE_THROUGH`). So
-on Windows nothing makes durable: a newly published repository or cache file; the
-`AlreadyExists` path, where the local backend accepts an existing matching file and returns
-success without any rename of its own; and `LocalBackend::create`'s type and shard
-directories and the root's ancestors. `hodd`'s `platform::replace_file` (write-through handle,
-`FileRenameInfoEx`) covers renames only; directory creation needs a flush primitive Windows
-does not document for directory handles. (spar of the status write)
+Files `hodd-repo` publishes on Windows now go through a write-through rename
+(`hodd_repo::durable`), but `layout::sync_dir` is still a no-op there, so nothing makes
+durable: `LocalBackend::create`'s type and shard directories and the root's ancestors, a type
+or shard directory a write creates lazily, and, on the `AlreadyExists` path, the entry of an
+identical file another writer (possibly restic, without write-through) published, which the
+local backend accepts and reports as written. Windows documents no directory-handle flush.
+Documented candidates: an admin-only volume `FlushFileBuffers` (volume-wide, heavy per write),
+or creating directories under a staging name and publishing them with a write-through
+no-replace rename top-down from a durable ancestor (leaves pre-existing directories of unknown
+provenance). Separately, the write-through rename passes an absolute path without the
+long-path prefix, so a target past `MAX_PATH` relies on system long-path support. None of it
+has run on Windows. (spar of the status write)
 
 ## BUG-057 - A rename between planning and the snapshot misses a planned mount
 
@@ -66,43 +70,29 @@ folder outside the scope that fails to open fails planning. Discovering mounts b
 from the scope roots would avoid that. A Windows run to confirm the normalization is still
 outstanding. (vss-tooling)
 
-## BUG-092 - Windows file identity uses the 64-bit file index
+## BUG-093 - An exact root can be redirected through another scope's mount edge
 
-`sys::windows::file_id` builds `FileId` from `BY_HANDLE_FILE_INFORMATION`'s volume serial
-and `nFileIndexHigh/Low`. Microsoft documents that on ReFS the 64-bit index may not be
-unique; the 128-bit id comes from `FileIdInfo` (`FILE_ID_INFO`). Every identity check
-(`open_dir`, `open_dir_at`, `check_file`, the root alias chain) compares that index, so on
-ReFS a swapped entry could pass as the stat'ed one. Fix: take `FILE_ID_INFO` (with its
-64-bit volume serial) for `FileId`, falling back to the index where the query is not
-supported. Unproven until run on Windows. (hodd-source)
+A root that is itself a mount folder at discovery is refused (`RootIsReparsePoint`), and
+on the live path its own stat meets `visit_stat`'s recall veto, so `ShadowWalk::root`
+needs no stat of its own. The residue is in `ShadowMap::resolve`: select `C:\Data\M` and
+`D:\Backup`, where `D:\Backup\ToC` mounts `C:\`. If `M` turns into a mount folder to E
+after discovery and before mount enumeration, the `D:\Backup` scope plans the edge
+`Data\M -> E` in C's shared edge table, and resolving the root `C:\Data\M` matches its
+stored `rel` against that edge and returns E's shadow. The walker reads E in place of the
+discovered directory, never seeing the mount entry or its recall state. The same holds for
+lookups below the root (`root\child`). Fix in the resolver: an edge equal to `root.rel`
+returns the parent-shadow entry for the root's no-follow stat and authorises no
+descendants; an edge that is a strict prefix of `root.rel` fails the root (its ancestry
+changed); a `Blocked(MountChanged)` edge at a prefix rejects conservatively. A new
+ancestor reparse point absent from the map is not caught by edge checks at all and would
+need shadow-path validation in hodd-vss. (vss-tooling)
 
-## BUG-093 - An explicit root at a mount folder skips the mount's recall veto
+## BUG-118 - The design says the metadata comes from one handle and one call
 
-A recall attribute on a mount point vetoes crossing it when the walker meets it as a
-child (`visit_stat`, `Kind::MountPoint { recall }`). `ShadowWalk::root` resolves a
-selected root before any stat, so a root that is itself a mount folder is stat'ed and
-listed at the mapped target, and the source mount entry's tag and recall state are never
-seen. Fix: stat the source entry of a root that resolves across a mount and apply the
-same veto before reading the mapped target. (hodd-source)
-
-## BUG-088 - Overlapping shadow-map keys can select the wrong edge
-
-When the shadow map holds overlapping mount keys `M` and `M\J` and the walker has crossed
-`M`, a fresh lookup for a path under `M\J` can pick the longer key rather than the edge the
-walk actually took. Raised by the codex partner while fixing the replaced-mount walk; it
-is independent of that fix and not verified on Windows. Sites: the shadow-map lookup in
-`crates/hodd-vss/src/path.rs` (`ShadowMap::resolve`) and its caller in
-`crates/hodd-source/src/resolve.rs`. Fix: resolve against the edge the walk crossed (by
-volume and location) rather than a longest-prefix lookup, or prove the two cannot differ.
-(vss-tooling)
-
-## BUG-098 - An interrupt after the run's exit is chosen does not change it
-
-`supervisor::run` picks the exit in `main()`, then releases VSS and runs `finish(exit)`.
-A Ctrl-C or console close that arrives after `main()` returns (during the VSS release or
-the after hooks) is seen by the release wait and hook launch, but the exit stays what
-`main()` chose: a committed run reports exit 0 with `vss_release = "unfinished"` or
-killed after hooks, not 130. This holds whether or not the release then succeeds within
-the grace. Decide whether a late interrupt makes the run exit 130 (and skips after hooks
-it has not started), independent of the release outcome, and make design §6.2 say so.
-(hodd-run)
+`docs/design.md`, "Metadata filled", says the values are "all from one handle,
+`GetFileInformationByHandleEx`". In `crates/hodd-source/src/sys/windows.rs` the file id
+comes from `GetFileInformationByHandleEx` (`FILE_ID_INFO`), but the size, link count and the
+legacy volume serial and index fallback come from `GetFileInformationByHandle`
+(`by_handle`), and the module header lists both. The handle is shared; the call is not.
+Fix: reword the sentence to say the values come from the entry's open handle through the
+handle information queries the module header lists, without naming one call. (hodd-source)
