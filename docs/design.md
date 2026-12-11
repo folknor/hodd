@@ -806,6 +806,16 @@ As built (M2):
   parent-death `SIGKILL`; on Windows a second Ctrl-C/Break goes to the system's default
   handler, which ends the process with its own exit code. Either way the journal entry
   stays `started`, as for any hard kill.
+  An interrupt only makes the exit 130 while it can still stop the backup: between steps
+  before the worker starts, when handing the job to the worker fails with an interrupt
+  pending (the same Ctrl-C may have killed it; by policy, not proof), when the supervisor
+  stops the worker for it (that stop wins even over a result already read), or when the
+  worker dies without a result while one is pending. A result already read defeats only
+  that last inference. Once `main` has returned the run's ending, a late interrupt (during the VSS release or the after hooks) leaves the exit as
+  it was, whatever the release outcome: a committed run stays 0/3, and `commit` and
+  `snapshot_id` say what exists. In either phase an interrupt starts no further hook: an
+  interrupt observed before a hook is launched skips that hook with a warning (`hook <name>
+  not run: interrupted`), not recorded as a failed hook; a running hook is killed and recorded as failed.
   Console close/logoff/shutdown: Windows ends the process a few seconds after the event,
   and hodd's handler holds it at most 4 s. Every cleanup wait (worker reap, reading the
   worker's report, VSS release) ends 1 s before that, no further hook starts, and if no

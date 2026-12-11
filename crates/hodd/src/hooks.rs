@@ -204,7 +204,8 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
 
 /// Runs one hook within its timeout and the remaining run budget, plus a bounded wait
 /// for its exit after a kill. `roots` are the configured backup roots, which bound the
-/// manifest's artifact paths.
+/// manifest's artifact paths. `None` when an interrupt came before the hook's process
+/// started: the hook was skipped, not failed.
 pub fn run(
     hook: &Hook,
     run_id: &str,
@@ -212,7 +213,7 @@ pub fn run(
     result: &str,
     budget: Duration,
     roots: &[PathBuf],
-) -> Outcome {
+) -> Option<Outcome> {
     let start = Instant::now();
     let limit = hook.timeout.min(budget);
     let mut log_path = run_dir.join(format!("{}.log", hook.name));
@@ -261,11 +262,13 @@ pub fn run(
         if let Some(m) = &manifest_path {
             cmd.env(ENV_HODD_MANIFEST, m);
         }
+        // Checked first: an interrupt observed before the spawn is a skip, not a failed
+        // hook, even when the budget also ran out meanwhile.
+        if crate::interrupt::requested() {
+            return Err(anyhow::Error::new(NotStarted));
+        }
         if start.elapsed() >= limit {
             bail!("no time left to start hook");
-        }
-        if crate::interrupt::requested() {
-            bail!("interrupted");
         }
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
         // a service, such as a SQL Server BACKUP, is not cancelled.
@@ -300,7 +303,8 @@ pub fn run(
         }
     })();
     let secs = start.elapsed().as_secs();
-    match r {
+    Some(match r {
+        Err(e) if e.is::<NotStarted>() => return None,
         Ok(artifacts) => Outcome {
             status: HookStatus {
                 name: hook.name.clone(),
@@ -324,8 +328,20 @@ pub fn run(
             },
             artifacts: Vec::new(),
         },
+    })
+}
+
+/// An interrupt seen before the hook's process was started.
+#[derive(Debug)]
+struct NotStarted;
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted before the hook started")
     }
 }
+
+impl std::error::Error for NotStarted {}
 
 fn stop_error(error: anyhow::Error, gone: Result<ChildGone, Unconfirmed>) -> anyhow::Error {
     match gone {
@@ -377,7 +393,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "committed",
             Duration::from_secs(10),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(o.status.ok, "{:?}", o.status);
         assert_eq!(
             o.artifacts,
@@ -401,6 +418,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots()
             )
+            .expect("not interrupted")
             .status
             .ok
         );
@@ -414,6 +432,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots()
             )
+            .expect("not interrupted")
             .status
             .ok
         );
@@ -430,7 +449,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             Duration::from_secs(10),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(!o.status.ok);
         assert!(
             o.status
@@ -483,7 +503,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             Duration::from_millis(500),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(t.status.error.unwrap().contains("timed out"));
         assert!(gone(background_pid(d.path())));
         // Exited first: what it left running is killed too.
@@ -495,7 +516,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             Duration::from_secs(10),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(o.status.ok, "{:?}", o.status);
         assert!(gone(background_pid(d.path())));
     }
@@ -512,6 +534,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots(),
             )
+            .expect("not interrupted")
             .status
             .ok
         );
@@ -522,7 +545,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             Duration::from_millis(300),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(!t.status.ok);
         assert!(t.status.error.unwrap().contains("timed out"));
         let env = run(
@@ -537,7 +561,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             Duration::from_secs(10),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(env.status.ok);
     }
 
@@ -553,7 +578,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "success",
             Duration::from_secs(10),
             &roots(),
-        );
+        )
+        .expect("not interrupted");
         assert!(outcome.status.ok, "{:?}", outcome.status);
 
         let output = std::fs::read_to_string(d.path().join("env.log")).unwrap();

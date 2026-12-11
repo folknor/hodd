@@ -275,6 +275,9 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     for warning in journal_warnings {
         run.diagnostics.warn(warning);
     }
+    // The exit says how the backup ended. An interrupt arriving after `main()` returns
+    // (during the release or the after hooks) does not rewrite it: a committed run stays
+    // 0/3 with `commit` and `snapshot_id` to match. It only stops further hooks (design §6.2).
     let exit = run.main();
     if matches!(run.worker, Worker::Unconfirmed) {
         run.cleanup = run.cleanup.max(Cleanup::WorkerStuck);
@@ -491,6 +494,9 @@ impl Run<'_> {
             artifacts: self.artifacts.clone(),
             dry_run: self.args.dry_run,
         };
+        if interrupt::requested() {
+            return self.interrupted();
+        }
         self.run_worker(&job)
     }
 
@@ -774,10 +780,20 @@ impl Run<'_> {
         let cfg = self.cfg;
         let run_dir = cfg.run_dir(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
-            if interrupt::close_deadline().is_some() {
-                // A console close: no new hook gets the little time left.
-                self.diagnostics
-                    .warn(format!("hook {} not run: the console is closing", h.name));
+            // An interrupt (a console close is one too) starts no further hook, in either
+            // phase. One that arrives after the backup's ending is settled skips the after
+            // hooks still to come but leaves the exit as it is (design §6.2).
+            let skipped = |me: &mut Self| {
+                let why = if interrupt::close_deadline().is_some() {
+                    "the console is closing"
+                } else {
+                    "interrupted"
+                };
+                me.diagnostics
+                    .warn(format!("hook {} not run: {why}", h.name));
+            };
+            if interrupt::requested() {
+                skipped(self);
                 continue;
             }
             let limit = match when {
@@ -786,7 +802,10 @@ impl Run<'_> {
             };
             let budget = limit.saturating_duration_since(Instant::now());
             log::info!("hook {} ({})", h.name, hooks::phase(when));
-            let o = hooks::run(h, &self.run_id, &run_dir, result, budget, &self.roots);
+            let Some(o) = hooks::run(h, &self.run_id, &run_dir, result, budget, &self.roots) else {
+                skipped(self);
+                continue;
+            };
             let ok = o.status.ok;
             if let Some(e) = &o.status.error {
                 // The hook runner does not log failures; the phase and policy choose
@@ -811,13 +830,15 @@ impl Run<'_> {
         false
     }
 
-    /// On failure, also says whether a worker process may still be running.
-    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker)> {
+    /// On failure, also says whether a worker process may still be running and whether
+    /// the worker was started (the failure was handing it the job).
+    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker, bool)> {
         // The serialized job holds the master key; wipe it once written to the worker.
         let text = zeroize::Zeroizing::new(
-            serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), Worker::NotSpawned))?,
+            serde_json::to_vec(job)
+                .map_err(|e| (std::io::Error::other(e), Worker::NotSpawned, false))?,
         );
-        let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
+        let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned, false))?;
         let mut command = Command::new(exe);
         command
             .arg("worker")
@@ -825,11 +846,11 @@ impl Run<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = crate::platform::spawn_contained(&mut command, REAP_TIMEOUT)
-            .map_err(|e| (e.error, Worker::from(e.gone)))?;
+            .map_err(|e| (e.error, Worker::from(e.gone), false))?;
         let mut stdin = child.take_stdin().expect("piped");
         if let Err(e) = stdin.write_all(&text) {
             drop(stdin);
-            return Err((e, Worker::from(child.stop(REAP_TIMEOUT))));
+            return Err((e, Worker::from(child.stop(REAP_TIMEOUT)), true));
         }
         drop(stdin);
         Ok(child)
@@ -843,15 +864,27 @@ impl Run<'_> {
         self.worker = Worker::Unconfirmed;
         let mut child = match Self::spawn_worker(job) {
             Ok(c) => c,
-            Err((e, worker)) => {
-                self.diagnostics
-                    .error(format!("run {}: starting worker: {e}", self.run_id));
+            Err((e, worker, handoff)) => {
+                // The same Ctrl-C reaches the worker (it shares the console) and can kill it
+                // before it has read the job. By policy a failed hand-off with an interrupt
+                // pending is the interrupt's; a failure to start the worker at all is not.
+                let interrupted = handoff && interrupt::requested();
+                let msg = format!("run {}: starting worker: {e}", self.run_id);
+                if interrupted {
+                    self.diagnostics.warn(msg);
+                } else {
+                    self.diagnostics.error(msg);
+                }
                 if let Worker::Unconfirmed = worker {
                     self.diagnostics
                         .error("worker exit unconfirmed after a failed start".into());
                 }
                 self.worker = worker;
-                return Exit::Fatal;
+                return if interrupted {
+                    self.interrupted()
+                } else {
+                    Exit::Fatal
+                };
             }
         };
         let stdout = child.take_stdout().expect("piped");
