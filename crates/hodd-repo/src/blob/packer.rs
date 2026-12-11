@@ -100,14 +100,15 @@ impl PackSizer {
     #[allow(clippy::cast_possible_truncation)]
     pub fn pack_size(&self) -> u32 {
         let size = if self.grow_factor == 0 {
-            self.default_size
+            u64::from(self.default_size)
         } else {
-            // The cast actually shouldn't pose any problems.
-            // `current_size` is `u64`, the maximum value is `2^64-1`.
-            // `isqrt(2^64-1) = 2^32-1` which fits into a `u32`. (@aawsome)
-            self.current_size.integer_sqrt() as u32 * self.grow_factor + self.default_size
+            self.current_size
+                .integer_sqrt()
+                .saturating_mul(u64::from(self.grow_factor))
+                .saturating_add(u64::from(self.default_size))
         };
-        size.min(self.size_limit).min(constants::MAX_SIZE)
+        // Both limits fit in u32, so narrowing after clamping is lossless.
+        size.min(u64::from(self.size_limit.min(constants::MAX_SIZE))) as u32
     }
 
     /// Adds the given size to the current size.
@@ -1064,6 +1065,20 @@ mod tests {
     }
 
     type TestIndexer = SharedIndexer<DecryptBackend<Key>>;
+
+    #[test]
+    fn pack_size_clamps_before_narrowing() {
+        let mut sizer = PackSizer {
+            default_size: u32::MAX,
+            grow_factor: u32::MAX,
+            size_limit: 1000,
+            current_size: u64::MAX,
+        };
+        assert_eq!(sizer.pack_size(), 1000);
+
+        sizer.size_limit = u32::MAX;
+        assert_eq!(sizer.pack_size(), constants::MAX_SIZE);
+    }
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
     fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer, Cancel) {

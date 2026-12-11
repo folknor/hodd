@@ -125,6 +125,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   references the id. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
+- `PackSizer` computes target pack sizes with saturating `u64` arithmetic and applies both size caps before narrowing to `u32`.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
   stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without
