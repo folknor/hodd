@@ -57,6 +57,7 @@ pub(crate) fn inventory(
         IVssBackupComponents::FreeWriterMetadata,
         || {
             let mut count = 0u32;
+            budget.check("GetWriterMetadataCount")?;
             // SAFETY: valid out pointer.
             check("GetWriterMetadataCount", unsafe {
                 c.GetWriterMetadataCount(&mut count)
@@ -65,6 +66,7 @@ pub(crate) fn inventory(
             for i in 0..count {
                 let mut instance = GUID::zeroed();
                 let mut examine: Option<IVssExamineWriterMetadata> = None;
+                budget.check("GetWriterMetadata")?;
                 // SAFETY: valid out pointers.
                 check("GetWriterMetadata", unsafe {
                     c.GetWriterMetadata(i, &mut instance, &mut examine)
@@ -74,6 +76,7 @@ pub(crate) fn inventory(
                 };
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let (mut usage, mut source) = (0, 0);
+                budget.check("GetIdentity")?;
                 // SAFETY: valid out pointers; `examine` released at end of scope.
                 check("GetIdentity", unsafe {
                     examine.GetIdentity(&mut inst, &mut class, &mut name, &mut usage, &mut source)
@@ -117,6 +120,7 @@ fn gather(
         IVssBackupComponents::FreeWriterStatus,
         || {
             let mut count = 0u32;
+            budget.check("GetWriterStatusCount")?;
             // SAFETY: valid out pointer.
             check("GetWriterStatusCount", unsafe {
                 c.GetWriterStatusCount(&mut count)
@@ -126,6 +130,7 @@ fn gather(
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let mut state: VSS_WRITER_STATE = 0;
                 let mut failure = HRESULT(0);
+                budget.check("GetWriterStatus")?;
                 // SAFETY: valid out pointers.
                 check("GetWriterStatus", unsafe {
                     c.GetWriterStatus(

@@ -41,39 +41,6 @@ free), `Index::drop_data`, `get_tree`, and `node_from_path` on both `Repository`
 hodd uses `node_from_snapshot_and_path`. Repo-datapath asks to verify against the artifacts
 path before deleting. Same M6 caveat. (repo-storage, repo-datapath)
 
-## DEAD-003 - Prefix-id lookup plumbing
-
-`FindInBackend` (`backend.rs:489-539`), `find_starts_with_from_iter`, `FindResult`,
-`FindUniqueResults`, `FindUniqueMultiple`, `find_ids`, `get_snapshots`, `update_snapshots`,
-`update_from_ids`, and `fill_missing` (whose filter is always `|_| true`). The README says the
-selection syntax was removed. (repo-storage)
-
-## DEAD-004 - Streaming, key and config wrappers
-
-`stream_files`, `stream_files_list`, `get_file`, `list`, and `DecryptReadBackend::stream_list`.
-`add_key`, `add_current_key_to_repo`, `add_key_to_repo`, `delete_key`, `key()` and `key_id()`.
-`KeyOptions::{username, with_created}` are never set. `apply_config` and
-`commands::config::apply_config` (see the bugs document for its latent defect).
-`progress_spinner` and `progress_bytes`. `ConfigOptions`'s `Deserialize` derive with
-`deny_unknown_fields`, which nothing deserialises. (repo-storage, repo-datapath)
-
-## DEAD-005 - `RusticError` fields and enums nothing sets
-
-`docs_url`, `existing_issue_urls`, `new_issue_url`, `severity`, `status`, their `attach_*`
-setters, the `overwrite_*` methods, `RusticError::from`, the `Severity`/`Status` enums
-(re-exported), their `Display` branches, and `ErrorKind::{Vfs, MissingInput}`. The README
-confirms these are dead by intent. (repo-storage)
-
-## DEAD-006 - Upstream semver shims and small helpers
-
-`Id::from_hex` (deprecated since 0.14.0), `StringList::sort` (a deprecated no-op),
-`blob_matches_reader`, `as_u32`, `random_from_rng`, `RusticTime::parse_system`, and
-`hash_reader` (packer use only). `RepositoryBackends` wraps one `Arc` and is left over from
-the hot/cold split. `WriteBackend::create`'s default `Ok(())` is overridden by both real
-backends, so a new backend that forgets silently creates nothing. `DryRunBackend::set_zstd`
-and `set_extra_verify` branches decide nothing. `deserialize_null_default` carries a TODO
-about RON tests that don't exist. (repo-storage, repo-datapath)
-
 ## DEAD-007 - Local-backend hooks: a second hook system
 
 `post-create-command`, `post-delete-command`, `CommandInput`, and the `aho-corasick` and
@@ -115,22 +82,16 @@ create is untested; the fake could log `opts.timeout`. `RawConfig`'s public fiel
 sets `-RunLevel Highest` while its comment says it is meaningless for SYSTEM.
 `/etc/hodd/hodd.toml` is a second install layout nobody uses. (hodd-run, hodd-operator)
 
-## DEAD-012 - hodd-vss leftovers
-
-- `fault::set_hold_after_start`/`hold_after_start` have no caller, because the contention
-  test was never written (and the hold sleeps outside the budget).
-- `sys/mod.rs` allows `unused_qualifications` and `clippy::pedantic`, which nothing enables.
-- The `cfg_attr(not(windows), allow(dead_code))` list is maintained by hand.
-- `names_table`'s `ends_with("_u32") ||` is subsumed by the second test.
-- `split_volume_path` is portable but tested only inside the `cfg(windows)` module; move it
-  to `path`.
-- `Verdict` is rebuilt at `requester.rs:289` just to call `warned_instances`.
-
-(vss-tooling)
-
 ## DEAD-008 - `ParentOptions` switches kept without a note saying why
 
 `as_path`, `no_scan`, the size-scan thread and `ReadSource::size` are gone. `skip_if_unchanged`,
 `ignore_ctime` and `ignore_inode` are kept on purpose, because tests exercise distinct
 behaviour through them, but hodd never sets them. A comment at `ParentOptions` stating that
 they are deliberately retained, test-exercised and unused by hodd is still owed. (repo-datapath)
+
+## DEAD-014 - `ConfigOptions::Serialize` and an unenforced `append_only`
+
+`ConfigOptions` still derives `Serialize` with no caller in the workspace. The repository config
+field `append_only` is still stored, but now that the config-rewrite guard is gone nothing in
+the workspace enforces it. Decide whether hodd honours `append_only`, and either enforce it or
+say in the hodd-repo README that it is ignored. (wave-3 lateral finding)

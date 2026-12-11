@@ -111,8 +111,14 @@ pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
     Ok(Vec::new())
 }
 
+/// The host directories host-rooted exclusions hang off (design §4). None off Windows.
+#[cfg(not(windows))]
+pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
+    hodd_source::ExcludeHostPaths::default()
+}
+
 #[cfg(windows)]
-pub use self::win::{contain, enable_privileges, files_not_to_backup};
+pub use self::win::{contain, enable_privileges, exclude_host_paths, files_not_to_backup};
 
 #[cfg(windows)]
 mod win {
@@ -305,5 +311,72 @@ mod win {
         // SAFETY: key opened above, closed once.
         unsafe { RegCloseKey(key) };
         result.map(|()| out)
+    }
+
+    /// The machine Windows directory and the default profiles directory (the expanded
+    /// `ProfileList\ProfilesDirectory` value). Either is `None` when it cannot be read.
+    pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
+        hodd_source::ExcludeHostPaths {
+            system_root: system_windows_directory(),
+            profiles_directory: profiles_directory(),
+        }
+    }
+
+    fn system_windows_directory() -> Option<String> {
+        use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+        let mut buf = vec![0u16; 260];
+        loop {
+            let size = u32::try_from(buf.len()).ok()?;
+            // SAFETY: the buffer holds `size` characters.
+            let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), size) } as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return String::from_utf16(&buf[..n]).ok();
+            }
+            // Too small: `n` is the required size including the NUL.
+            buf.resize(n, 0);
+        }
+    }
+
+    fn profiles_directory() -> Option<String> {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        };
+
+        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\0"
+            .encode_utf16()
+            .collect();
+        let value: Vec<u16> = "ProfilesDirectory\0".encode_utf16().collect();
+        let mut buf = vec![0u16; 512];
+        loop {
+            let mut bytes = u32::try_from(buf.len() * 2).ok()?;
+            // SAFETY: NUL-terminated names, a buffer of `bytes` bytes. Without RRF_NOEXPAND
+            // a REG_EXPAND_SZ value is expanded and accepted as REG_SZ.
+            let r = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &raw mut bytes,
+                )
+            };
+            if r == ERROR_MORE_DATA && buf.len() < 32_768 {
+                buf.resize((bytes as usize).div_ceil(2).max(buf.len() * 2), 0);
+                continue;
+            }
+            if r != ERROR_SUCCESS {
+                return None;
+            }
+            let chars = &buf[..(bytes as usize / 2).min(buf.len())];
+            let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+            return String::from_utf16(&chars[..end]).ok();
+        }
     }
 }

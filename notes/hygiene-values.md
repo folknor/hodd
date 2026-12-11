@@ -43,23 +43,6 @@ the design table from `Exit`. (hodd-operator, hodd-run)
 `supervisor::run_worker` each carry the same `match`. **Enforce:** `impl From<FatalKind>
 for Exit` and `FatalKind::from_exit`, plus a round-trip test. (hodd-run)
 
-## VAL-005 - Hook environment variable names
-
-`HODD_RUN_ID`, `HODD_PHASE`, `HODD_RESULT` and `HODD_MANIFEST` are literals in
-`hooks.rs:81-85`, in its module doc, in design §4, and in `sql-backup.ps1:30-31`. The
-cross-language copy is forced by the boundary. The unit test covers only `HODD_PHASE`.
-**Enforce:** `const`s, a unix test that every variable is set, and a test that reads
-`hooks/*.ps1` and checks each `$env:HODD_*` against the const list. (hodd-operator)
-
-## VAL-006 - `register-task.ps1` restates the max-runtime default, the duration grammar and TOML parsing
-
-Line 63 copies the `'6h'` default from `config::d_max_runtime`. `ConvertTo-Minutes`
-re-implements `units::parse_duration` as a regex, and a line regex parses `[backup]`. The
-copies have diverged (see the bugs document's `register-task` header entry). The `+30` min
-backstop margin is known only to the script and design §6.5. Proposed fix: `check-config`
-emits the effective `max-runtime` in seconds (or `--json`), and the script reads that.
-**Enforce:** structural, since the script then holds no copy. (hodd-operator)
-
 ## VAL-008 - Run-tag vocabulary spelled at four or more sites
 
 `"hodd"` and `"hodd-run="` appear in `supervisor.rs` `main` (format and the `*t != "hodd"`
@@ -215,13 +198,6 @@ with `size == 0` archives empty content, and only `validate` prevents it. **Enfo
 pre-validated `ChunkerParams` (`NonZeroUsize`) makes `ChunkIter::new` infallible.
 (repo-datapath)
 
-## VAL-035 - Preset names: list and match kept in step by hand; `"windows-system"` has three owners
-
-`PRESET_NAMES` and the `match` in `preset()` duplicate each other. `"windows-system"` is in
-`excludes.rs`, `supervisor.rs:284` (gating FNTB) and design, so renaming the preset silently
-turns off FNTB. **Enforce:** one table; a `pub const`, or fold FNTB into the preset's own
-expansion with the registry read injected. (hodd-source)
-
 ## VAL-037 - Windows attribute, tag and reparse-layout constants re-declared
 
 `reparse.rs` and `mode.rs` re-declare `FILE_ATTRIBUTE_*` (in two homes) and
@@ -265,37 +241,12 @@ would make `bindings_are_current` fail with no pointer to the cause. `brokkr.tom
 `packages` lists every member except `vss-bindgen` by hand. **Enforce:** run rustfmt with the
 workspace config; use an exclude form if brokkr has one. (vss-tooling)
 
-## VAL-046 - `HODD_FAKE_VSS*` names and resolution rule
-
-The names are spelled in `vss.rs`, `e2e.rs` and design. That copy is forced (tests cannot
-import bin constants), and a rename fails the e2e tests. Unset, empty and any unknown value
-all mean "unavailable", which hides a typo. `note()` re-reads `HODD_FAKE_VSS_LOG` per event.
-Proposed fix: parse once into a `FakeSpec` and refuse unknown modes. (hodd-run)
-
 ## VAL-047 - `state_name` derives status strings from `Debug`
 
 `vss::state_name` kebab-cases `format!("{s:?}")` of `WriterState`, so a variant rename
 changes `status.json`. The test covers two variants. **Enforce:** an explicit table or serde
 names in hodd-vss, plus an exhaustive test. See also the `Display` entry in
 `hygiene-channels.md`. (hodd-run, vss-tooling)
-
-## VAL-048 - `privileges` and `cache_dir` protocol fields have one value
-
-The supervisor always sends the same two privilege names and always `Some(cache_dir)`.
-`Job` and `Msg` carry `serde(default)` on four fields, a compatibility path for build skew
-that should be refused. The protocol has no version, and `current_exe()` can be a different
-build after an in-place upgrade. Proposed fix: a version plus build id in `Job`,
-`deny_unknown_fields`, and no defaults. **Enforce:** a round-trip test. (hodd-run)
-
-## VAL-049 - Timeout budgets of the VSS finish phase have two owners
-
-`complete()` applies `phase_timeout` twice (for `BackupComplete`, then afresh for
-`GatherWriterStatus`) and ignores `timeout`. hodd bounds the same phase with
-`vss-cleanup-timeout`. If that is below 2 × phase, hodd abandons a worker still inside its
-budget. hodd also clamps `phase_timeout.min(timeout)` itself (`vss.rs:330`), restating a
-rule `SnapshotOptions` should own. **Enforce:** private `SnapshotOptions` fields with a
-validating builder, a single `Budget` constructor, and hodd's bound derived from it.
-(vss-tooling)
 
 ## VAL-007 - The event source name is still spelled in the registration script
 
@@ -338,3 +289,10 @@ open:
 - The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
 
 (vss-tooling, hodd-source, wave-2 docs pass)
+
+## VAL-048 - The protocol check has no build identity
+
+`Job` now carries a protocol `VERSION` and the package `RELEASE`, and mismatches are refused.
+Two rebuilds with the same protocol and package versions but different code can still
+interoperate, because there is no embedded build id. The reason is noted at the constants in
+`protocol.rs`. (hodd-run)

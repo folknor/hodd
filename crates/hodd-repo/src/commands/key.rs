@@ -3,11 +3,9 @@ use bytes::Bytes;
 use derive_setters::Setters;
 
 use crate::{
-    backend::{FileType, WriteBackend, decrypt::DecryptWriteBackend},
     crypto::{aespoly1305::Key, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{KeyFile, KeyId},
-    repository::{Open, Repository},
 };
 
 #[derive(Debug, Clone, Default, Setters)]
@@ -17,68 +15,6 @@ use crate::{
 pub struct KeyOptions {
     /// Set 'hostname' in public key information
     pub hostname: Option<String>,
-
-    /// Set 'username' in public key information
-    pub username: Option<String>,
-
-    /// Add 'created' date in public key information
-    pub with_created: bool,
-}
-
-/// Add the current key to the repository.
-///
-/// # Type Parameters
-///
-/// * `P` - The progress bar type
-/// * `S` - The state the repository is in
-///
-/// # Arguments
-///
-/// * `repo` - The repository to add the key to
-/// * `opts` - The key options to use
-/// * `pass` - The password to encrypt the key with
-///
-/// # Errors
-///
-/// * If the key could not be serialized
-///
-/// # Returns
-///
-/// The id of the key.
-pub(crate) fn add_current_key_to_repo<S: Open>(
-    repo: &Repository<S>,
-    opts: &KeyOptions,
-    pass: &str,
-) -> RusticResult<KeyId> {
-    let key = repo.dbe().key();
-    add_key_to_repo(repo, opts, pass, *key)
-}
-
-/// Add a key to the repository.
-///
-/// # Arguments
-///
-/// * `repo` - The repository to add the key to
-/// * `opts` - The key options to use
-/// * `pass` - The password to encrypt the key with
-/// * `key` - The key to add
-///
-/// # Errors
-///
-/// * If the key could not be serialized.
-///
-/// # Returns
-///
-/// The id of the key.
-pub(crate) fn add_key_to_repo<S>(
-    repo: &Repository<S>,
-    opts: &KeyOptions,
-    pass: &str,
-    key: Key,
-) -> RusticResult<KeyId> {
-    let (id, data) = key_file(opts, pass, key)?;
-    repo.be.write_new(FileType::Key, &id, data)?;
-    Ok(id)
 }
 
 /// Builds the key file wrapping `key` under `pass`, without writing it.
@@ -91,8 +27,7 @@ pub(crate) fn add_key_to_repo<S>(
 ///
 /// The id of the key file and its bytes.
 pub(crate) fn key_file(opts: &KeyOptions, pass: &str, key: Key) -> RusticResult<(KeyId, Bytes)> {
-    let ko = opts.clone();
-    let keyfile = KeyFile::generate(key, &pass, ko.hostname, ko.username, ko.with_created)?;
+    let keyfile = KeyFile::generate(key, &pass, opts.hostname.clone())?;
 
     let data = serde_json::to_vec(&keyfile).map_err(|err| {
         RusticError::with_source(

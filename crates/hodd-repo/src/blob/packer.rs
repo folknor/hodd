@@ -19,7 +19,7 @@ use pariter::IteratorExt;
 use crate::{
     backend::{BytesList, FileType, decrypt::DecryptWriteBackend},
     blob::{BlobId, BlobType},
-    crypto::{CryptoKey, hasher::hash_reader},
+    crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
     index::indexer::SharedIndexer,
     repofile::{
@@ -176,6 +176,7 @@ impl Cancel {
     }
 
     /// Records `err` (see [`Cancel::fail`]) and returns the error a stopped stage returns.
+    #[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
     pub(crate) fn record(&self, err: Box<RusticError>) -> Box<RusticError> {
         self.fail(err);
         Self::stopped()
@@ -191,6 +192,7 @@ impl Cancel {
     }
 
     /// The error returned by a stage that stopped because of a recorded cause.
+    #[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
     pub(crate) fn stopped() -> Box<RusticError> {
         RusticError::new(ErrorKind::Internal, STOPPED)
     }
@@ -595,9 +597,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
 
         // write file to backend; hashing here overlaps with the writer's previous write
         let (file, index) = self.basic.take_data();
-        let id = PackId::from(
-            hash_reader(file.clone().reader()).expect("reading from memory cannot fail"),
-        );
+        let id = PackId::from(file.hash());
         let sent = self
             .file_writer
             .as_ref()
@@ -1032,6 +1032,10 @@ mod tests {
     }
 
     impl WriteBackend for PackStore {
+        fn create(&self) -> RusticResult<()> {
+            Ok(())
+        }
+
         fn write_bytes(
             &self,
             tpe: FileType,

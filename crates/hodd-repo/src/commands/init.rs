@@ -12,7 +12,7 @@ use crate::{
     crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
-    repofile::{ConfigFile, KeyId, configfile::RepositoryId},
+    repofile::{ConfigFile, configfile::RepositoryId},
     repository::Repository,
 };
 
@@ -39,13 +39,13 @@ use crate::{
 ///
 /// # Returns
 ///
-/// The master key, the id of the key file and the config.
+/// The master key and the config.
 pub(crate) fn init<S>(
     repo: &Repository<S>,
     password: &str,
     key_opts: &KeyOptions,
     config_opts: &ConfigOptions,
-) -> RusticResult<(Key, KeyId, ConfigFile)> {
+) -> RusticResult<(Key, ConfigFile)> {
     let repo_id = RepositoryId::from(Id::random());
     let chunker_poly = random_poly()?;
     let mut config = ConfigFile::new(2, repo_id, chunker_poly);
@@ -82,7 +82,7 @@ pub(crate) fn init<S>(
     info!("key {key_id} successfully added.");
     info!("repository {repo_id} successfully created.");
 
-    Ok((key, key_id, config))
+    Ok((key, config))
 }
 
 #[cfg(test)]
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn init_then_open_with_the_password() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, key_id, _) = init(
+        let (_, config) = init(
             &repo(dir.path()),
             "pw",
             &KeyOptions::default(),
@@ -132,7 +132,7 @@ mod tests {
         )
         .unwrap();
         let open = repo(dir.path()).open(&Credentials::password("pw")).unwrap();
-        assert_eq!(open.key_id(), &Some(key_id));
+        assert_eq!(open.config(), &config);
     }
 
     #[test]

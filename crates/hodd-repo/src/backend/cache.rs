@@ -374,6 +374,7 @@ impl CachedBackend {
 }
 
 /// Adds the failure of the cached copy to the error of the store copy.
+#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
 fn with_cached_failure(err: Box<RusticError>, cached: Option<&RusticError>) -> Box<RusticError> {
     match cached {
         Some(cached) => err.append_guidance_line(format!(

@@ -224,21 +224,20 @@ pub enum MountPolicy {
 }
 
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct SnapshotOptions {
-    pub com: ComSecurity,
-    pub writers: WriterPolicy,
+    com: ComSecurity,
+    writers: WriterPolicy,
     /// Soft budget for the whole create, retries included. Default 600 s.
-    pub timeout: Duration,
-    /// Budget for one async VSS operation. Default 180 s.
-    pub phase_timeout: Duration,
+    timeout: Duration,
+    /// Requested limit for one async VSS operation. Default 180 s.
+    phase_timeout: Duration,
     /// Retries after the first attempt. Default 2.
-    pub retries: u32,
-    pub unsupported: UnsupportedVolume,
-    pub mounts: MountPolicy,
+    retries: u32,
+    unsupported: UnsupportedVolume,
+    mounts: MountPolicy,
     /// Test hooks for this snapshot request, including retries.
     #[cfg(feature = "fault-injection")]
-    pub fault_injection: crate::fault::FaultInjection,
+    fault_injection: crate::fault::FaultInjection,
 }
 
 impl SnapshotOptions {
@@ -254,6 +253,85 @@ impl SnapshotOptions {
             #[cfg(feature = "fault-injection")]
             fault_injection: crate::fault::FaultInjection::default(),
         }
+    }
+
+    /// Shortens the whole-create budget, including retries.
+    pub fn with_timeout_cap(mut self, cap: Duration) -> Self {
+        self.timeout = self.timeout.min(cap);
+        self
+    }
+
+    /// Sets the whole-create budget, including retries.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the per-operation limit. The effective value is capped by the create budget.
+    pub fn with_phase_timeout(mut self, phase_timeout: Duration) -> Self {
+        self.phase_timeout = phase_timeout;
+        self
+    }
+
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        // The reported attempt count includes the first attempt.
+        self.retries = retries.min(u32::MAX - 1);
+        self
+    }
+
+    pub fn with_unsupported(mut self, unsupported: UnsupportedVolume) -> Self {
+        self.unsupported = unsupported;
+        self
+    }
+
+    pub fn with_mounts(mut self, mounts: MountPolicy) -> Self {
+        self.mounts = mounts;
+        self
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn with_fault_injection(mut self, fault_injection: crate::fault::FaultInjection) -> Self {
+        self.fault_injection = fault_injection;
+        self
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn phase_timeout(&self) -> Duration {
+        self.phase_timeout.min(self.timeout)
+    }
+
+    /// Shared soft budget for notification and writer status after the finish command.
+    /// Synchronous COM calls, cancellation and teardown can outlast this budget.
+    pub fn completion_budget(&self) -> Duration {
+        self.phase_timeout()
+    }
+
+    pub fn com(&self) -> ComSecurity {
+        self.com
+    }
+
+    pub fn writers(&self) -> &WriterPolicy {
+        &self.writers
+    }
+
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
+    pub fn unsupported(&self) -> UnsupportedVolume {
+        self.unsupported
+    }
+
+    pub fn mounts(&self) -> MountPolicy {
+        self.mounts
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn fault_injection(&self) -> &crate::fault::FaultInjection {
+        &self.fault_injection
     }
 }
 
@@ -320,6 +398,42 @@ pub fn filetime_to_system_time(ticks: i64) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_and_phase_budgets_respect_create_cap() {
+        let options = || {
+            SnapshotOptions::new(
+                ComSecurity::HostManaged,
+                WriterPolicy {
+                    required: Vec::new(),
+                    others: crate::OtherWriters::Fail,
+                },
+            )
+        };
+        let short = Duration::from_secs(30);
+        let phase = Duration::from_secs(90);
+        let opts = options().with_timeout_cap(short).with_phase_timeout(phase);
+        assert_eq!(opts.timeout(), short);
+        assert_eq!(opts.phase_timeout(), short);
+        assert_eq!(opts.completion_budget(), short);
+        assert_eq!(
+            options()
+                .with_phase_timeout(phase)
+                .with_timeout_cap(short)
+                .completion_budget(),
+            short
+        );
+        assert_eq!(
+            options().with_phase_timeout(phase).completion_budget(),
+            phase
+        );
+        assert_eq!(
+            options()
+                .with_timeout_cap(Duration::ZERO)
+                .completion_budget(),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn guid_layout_format_parse() {

@@ -9,7 +9,7 @@ use super::com::{Budget, ComGuard, WaitOutcome, hres, run_async, security};
 use super::requester::{self, Created};
 use super::status::{check_status, guid};
 use super::sys::*;
-use crate::error::{CleanupIssue, Error, ErrorKind, HResult};
+use crate::error::{CleanupIssue, Error, ErrorKind};
 use crate::path::ParsedPath;
 use crate::types::{Completion, DeletionOutcome, Phase, SnapshotOptions, StatusReport};
 
@@ -52,36 +52,11 @@ impl Session {
         };
         let mut issues = Vec::new();
         if self.prepare_attempted {
-            // SAFETY: live interface on its owning thread.
-            let hr = unsafe { c.AbortBackup() };
-            if hr.is_err() {
-                issues.push(CleanupIssue {
-                    op: "AbortBackup",
-                    hr: hres(hr),
-                    detail: None,
-                });
-            }
+            issues.extend(abort_backup(&c));
         }
-        if !matches!(self.creation, Creation::NotAttempted | Creation::Failed)
-            && let (
-                DeletionOutcome::Partial {
-                    hr,
-                    deleted,
-                    first_undeleted,
-                },
-                _,
-            ) = delete_set(&c, self.set_id)
-        {
-            issues.push(CleanupIssue {
-                op: "DeleteSnapshots",
-                hr,
-                detail: Some(format!(
-                    "deleted {deleted}; first undeleted {}",
-                    first_undeleted
-                        .map(|g| g.to_string())
-                        .unwrap_or_else(|| "unknown".into())
-                )),
-            });
+        if !matches!(self.creation, Creation::NotAttempted | Creation::Failed) {
+            let (_, issue) = delete_set(&c, self.set_id);
+            issues.extend(issue);
         }
         drop(c); // release: the backstop for auto-release sets
         issues
@@ -96,8 +71,18 @@ impl Drop for Session {
     }
 }
 
+fn abort_backup(c: &IVssBackupComponents) -> Option<CleanupIssue> {
+    // SAFETY: live interface on its owning thread.
+    let hr = unsafe { c.AbortBackup() };
+    hr.is_err().then(|| CleanupIssue {
+        op: "AbortBackup",
+        hr: hres(hr),
+        detail: None,
+    })
+}
+
 /// `DeleteSnapshots(set, VSS_OBJECT_SNAPSHOT_SET, TRUE)`.
-pub(crate) fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, HResult) {
+fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, Option<CleanupIssue>) {
     let mut deleted = 0i32;
     let mut nondeleted = GUID::zeroed();
     // SAFETY: out pointers derived from &mut (the binding declares them `*const`).
@@ -110,70 +95,54 @@ pub(crate) fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOut
             (&raw mut nondeleted).cast_const(),
         )
     };
-    let outcome = if hr.is_ok() {
-        DeletionOutcome::Deleted { deleted }
-    } else {
-        let first = guid(&nondeleted);
-        DeletionOutcome::Partial {
-            hr: hres(hr),
-            deleted,
-            first_undeleted: (!first.is_nil()).then_some(first),
-        }
+    if hr.is_ok() {
+        return (DeletionOutcome::Deleted { deleted }, None);
+    }
+    let hr = hres(hr);
+    let first = guid(&nondeleted);
+    let first_undeleted = (!first.is_nil()).then_some(first);
+    let issue = CleanupIssue {
+        op: "DeleteSnapshots",
+        hr,
+        detail: Some(format!(
+            "deleted {deleted}; first undeleted {}",
+            first_undeleted.map_or_else(|| "unknown".into(), |g| g.to_string())
+        )),
     };
-    (outcome, hres(hr))
+    (
+        DeletionOutcome::Partial {
+            hr,
+            deleted,
+            first_undeleted,
+        },
+        Some(issue),
+    )
 }
 
 /// §4.2.
-fn complete(mut session: Session, phase_timeout: std::time::Duration) -> Completion {
+fn complete(mut session: Session, budget: Budget) -> Completion {
     let c = session.components();
-    let budget = Budget {
-        deadline: Instant::now() + phase_timeout,
-        phase: phase_timeout,
-    };
     let mut cleanup = Vec::new();
-    let abort = |cleanup: &mut Vec<CleanupIssue>| {
-        // SAFETY: live interface.
-        let hr = unsafe { c.AbortBackup() };
-        if hr.is_err() {
-            cleanup.push(CleanupIssue {
-                op: "AbortBackup",
-                hr: hres(hr),
-                detail: None,
-            });
-        }
-    };
     // SAFETY: live interface, valid out pointer.
     let outcome = run_async(&budget, "BackupComplete", |p| unsafe {
         c.BackupComplete(p)
     });
     let (notify, writers) = match outcome {
-        Ok(WaitOutcome::Finished) => {
-            let budget = Budget {
-                deadline: Instant::now() + phase_timeout,
-                phase: phase_timeout,
-            };
-            (Ok(()), check_status(&c, &budget, Phase::Complete))
-        }
+        Ok(WaitOutcome::Finished) => (Ok(()), check_status(&c, &budget, Phase::Complete)),
         Ok(o @ (WaitOutcome::Failed(_) | WaitOutcome::Cancelled)) => {
-            abort(&mut cleanup);
+            cleanup.extend(abort_backup(&c));
             (o.into_result("BackupComplete"), StatusReport::NotCollected)
         }
         Ok(o @ (WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. })) => {
             (o.into_result("BackupComplete"), StatusReport::NotCollected)
         }
         Err(e) => {
-            abort(&mut cleanup);
+            cleanup.extend(abort_backup(&c));
             (Err(e), StatusReport::NotCollected)
         }
     };
-    let (deletion, _) = delete_set(&c, session.set_id);
-    if let DeletionOutcome::Partial { hr, deleted, .. } = &deletion {
-        cleanup.push(CleanupIssue {
-            op: "DeleteSnapshots",
-            hr: *hr,
-            detail: Some(format!("deleted {deleted}")),
-        });
-    }
+    let (deletion, issue) = delete_set(&c, session.set_id);
+    cleanup.extend(issue);
     // Disarm: deletion already ran; never AbortBackup after a confirmed BackupComplete.
     session.prepare_attempted = false;
     session.creation = Creation::Failed;
@@ -188,7 +157,7 @@ fn complete(mut session: Session, phase_timeout: std::time::Duration) -> Complet
 }
 
 pub(crate) enum Command {
-    Complete,
+    Complete { deadline: Option<Instant> },
     Abort,
 }
 
@@ -236,7 +205,7 @@ pub(crate) fn run(
     let setup = (|| {
         native_only()?;
         let com = ComGuard::init()?;
-        if let Some(w) = security(opts.com)? {
+        if let Some(w) = security(opts.com())? {
             warnings.push(w);
         }
         Ok::<_, Error>(com)
@@ -263,7 +232,10 @@ pub(crate) fn run(
         return Exit::Aborted(Ok(()));
     }
     match commands.recv() {
-        Ok(Command::Complete) => Exit::Completed(complete(session, opts.phase_timeout)),
+        Ok(Command::Complete { deadline }) => {
+            let limit = opts.completion_budget();
+            Exit::Completed(complete(session, Budget::ending_by(limit, deadline)))
+        }
         Ok(Command::Abort) => Exit::Aborted(abort_result(session.teardown())),
         Err(_) => {
             // Handle dropped: nobody is left to receive the issues.

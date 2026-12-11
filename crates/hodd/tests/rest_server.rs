@@ -5,9 +5,9 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
@@ -59,28 +59,36 @@ impl Drop for Server {
 }
 
 fn start_server(data: &Path) -> (Server, String) {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let log = tempfile::NamedTempFile::new().unwrap();
     let child = Command::new(tool(&rest_server_binary()))
-        .args(["--append-only", "--no-auth", "--listen"])
-        .arg(format!("127.0.0.1:{port}"))
+        .env_clear()
+        .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
         .arg("--path")
         .arg(data)
+        .stderr(Stdio::from(log.reopen().unwrap()))
         .spawn()
         .expect("spawn rest-server");
-    let server = Server(child);
+    let mut server = Server(child);
     let t = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    loop {
+        let output = fs::read_to_string(log.path()).unwrap();
+        if let Some(status) = server.0.try_wait().expect("poll rest-server") {
+            panic!("rest-server exited with {status}: {output}");
+        }
+        // The pinned release logs the bound address after creating the listener.
+        if let Some(addr) = output
+            .lines()
+            .find_map(|line| line.strip_prefix("start server on "))
+            .and_then(|addr| addr.parse::<SocketAddrV4>().ok())
+        {
+            return (server, format!("rest:http://{addr}/repo/"));
+        }
         assert!(
             t.elapsed() < Duration::from_secs(10),
-            "rest-server did not start"
+            "rest-server did not report its listener: {output}"
         );
         sleep(Duration::from_millis(50));
     }
-    (server, format!("rest:http://127.0.0.1:{port}/repo/"))
 }
 
 fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
@@ -222,6 +230,7 @@ vss = "off"
     .unwrap();
     let hodd = || {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .env_clear()
             .args(["backup", "--config"])
             .arg(&config)
             .output()
@@ -311,6 +320,7 @@ vss = "off"
     .unwrap();
     let hodd = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .env_clear()
             .args(args)
             .arg("--config")
             .arg(&config)

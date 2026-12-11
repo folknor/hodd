@@ -32,13 +32,6 @@ deadline, stuck and interrupt-during-worker paths have no e2e coverage. A
 `Msg::Started` meaning carries the `Commit::Unknown` decision, and a comment at the `send`
 site would protect it. (hodd-run)
 
-## POL-003 - `retry` is the only backoff owner but knows no deadline or interrupt
-
-It should also own the time budgets (the overrun defect is in the bugs document). The probe
-does not go through `retry`, so one transient error at start is an immediate exit 1 where
-the next request would have been retried five times. Proposed fix: probe via `retry`, with
-404/401/403 permanent. (hodd-run)
-
 ## POL-005 - Whole-file read ceilings chosen per caller, mostly none
 
 `stream_all` and `find_key` use the listed size. `Repository::open` reads the config with
@@ -95,14 +88,6 @@ The run id is checked in `hooks.rs` and the artifacts in the worker. Nothing che
 paths are absolute, under a configured root, or of the stated size. Validate once, at read.
 (hodd-operator)
 
-## POL-013 - hodd-vss budgets and free guards invented per site
-
-`create`, `complete` (twice) and the Drop/abort path (no budget) build budgets differently.
-Free guards come three ways (`with_free`, a local `Free`, and the `Find`/`Handle` structs),
-each with its own failure policy. `CleanupIssue` for `DeleteSnapshots` and `AbortBackup` is
-built in two places with different detail. `Budget::check("IsVolumeSupported")` runs once
-before an unbounded planning pass. See the VAL entry on finish-phase budgets. (vss-tooling)
-
 ## POL-014 - Ambient clock, randomness, environment and process identity
 
 - **hodd:** `Uuid::new_v4`, `Timestamp::now` (supervisor twice, `Entry::new`,
@@ -131,12 +116,6 @@ Proposed fix: a `RunContext`/`Clock`/`Rng` handed in. **Enforce:** `clippy.toml`
 `TimeZone::system`, `Uuid::new_v4`, `rand::rng`, `dirs::cache_dir`, `gethostname`,
 `env::args_os`), with per-site allows. (hodd-operator, hodd-run, repo-storage,
 repo-datapath, vss-tooling, hodd-source)
-
-## POL-015 - Hooks inherit the whole supervisor environment
-
-The "never the password" promise holds only because the password never enters the
-environment. Restic's `RESTIC_PASSWORD` convention or a future credential variable would flow
-to every hook. **Enforce:** `env_clear()` plus an allowlist. (hodd-operator)
 
 ## POL-016 - Process-global state whose safety rests on one use per process
 

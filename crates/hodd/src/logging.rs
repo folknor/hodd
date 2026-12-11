@@ -3,17 +3,16 @@
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-struct Stderr {
-    level: LevelFilter,
-}
+struct Stderr;
 
 impl Log for Stderr {
     fn enabled(&self, m: &Metadata<'_>) -> bool {
         // hodd-repo is chatty at info; keep it at warn unless asked for debug.
-        let floor = if m.target().starts_with("hodd_repo") && self.level < LevelFilter::Debug {
+        let level = log::max_level();
+        let floor = if m.target().starts_with("hodd_repo") && level < LevelFilter::Debug {
             LevelFilter::Warn
         } else {
-            self.level
+            level
         };
         m.level() <= floor
     }
@@ -35,12 +34,24 @@ impl Log for Stderr {
 }
 
 pub fn init(verbose: u8) {
+    if log::set_logger(&Stderr).is_ok() {
+        set_verbosity(verbose);
+    }
+}
+
+pub fn set_verbosity(verbose: u8) {
     let level = match verbose {
         0 => LevelFilter::Info,
         1 => LevelFilter::Debug,
         _ => LevelFilter::Trace,
     };
-    if log::set_boxed_logger(Box::new(Stderr { level })).is_ok() {
-        log::set_max_level(level);
+    log::set_max_level(level);
+}
+
+pub fn verbosity() -> u8 {
+    match log::max_level() {
+        LevelFilter::Trace => 2,
+        LevelFilter::Debug => 1,
+        _ => 0,
     }
 }

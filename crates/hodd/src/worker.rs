@@ -8,10 +8,13 @@ use hodd_repo::{
     BackupOptions, Id, Progress, ProgressBars, ProgressType, RusticProgress, SnapshotOptions,
     repofile::SnapshotId,
 };
+use hodd_source::source::{WalkNoteGroup, WalkNoteKind};
 use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
-use crate::protocol::{ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult};
+use crate::protocol::{
+    self, ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult,
+};
 
 const MAX_FILE_ERRORS: usize = 20;
 
@@ -113,20 +116,38 @@ pub fn run() -> Exit {
         Err(e) => return fatal(FatalKind::Other, format!("parsing job: {e}")),
     };
     drop(input);
+    if job.protocol_version != protocol::VERSION || job.release != protocol::RELEASE {
+        return fatal(
+            FatalKind::Other,
+            format!(
+                "incompatible worker job: supervisor protocol {} and release {}, worker protocol {} and release {}",
+                job.protocol_version,
+                job.release,
+                protocol::VERSION,
+                protocol::RELEASE
+            ),
+        );
+    }
+    crate::logging::set_verbosity(job.verbosity);
+    log::debug!("worker: running job for run {}", job.run_id);
     execute(&job)
 }
 
 fn execute(job: &Job) -> Exit {
-    let failed = crate::platform::enable_privileges(&job.privileges);
-    if cfg!(windows) && !failed.is_empty() {
-        log::warn!("could not enable {}", failed.join(", "));
+    let privileges: [String; 2] = ["SeBackupPrivilege".into(), "SeSecurityPrivilege".into()];
+    let failed = crate::platform::enable_privileges(&privileges);
+    if !failed.is_empty() {
+        // Report this before opening the repository so it survives a fatal exit.
+        send(&Msg::Warning {
+            message: format!("could not enable {}", failed.join(", ")),
+        });
     }
     let errors = Errors::default();
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
         &job.password,
-        job.cache_dir.clone(),
+        Some(job.cache_dir.clone()),
         errors.clone(),
     ) {
         Ok(r) => r,
@@ -206,7 +227,7 @@ fn execute(job: &Job) -> Exit {
     };
     let opts = BackupOptions::default().dry_run(job.dry_run);
 
-    send(&Msg::Started);
+    send(&Msg::Started {});
     // Parent warnings reach the log through the supervisor, which records and logs the
     // result's warnings; only a run that ends without a result logs them here.
     let snap = match repo.archive(&opts, parent.as_ref(), &src, snap, &job.roots) {
@@ -246,12 +267,14 @@ fn execute(job: &Job) -> Exit {
     };
 
     let s = snap.summary.clone().unwrap_or_default();
-    let (mut warnings, mut warning_count) = notes.warnings();
-    if let Some(warning) = parent_warning {
-        // first, so the cap on the source's warnings cannot drop it
-        warnings.insert(0, warning);
-        warning_count += 1;
-    }
+    // The parent warning stands on its own; walk notes follow, one line per kind.
+    let mut warnings: Vec<String> = parent_warning.into_iter().collect();
+    warnings.extend(
+        notes
+            .groups()
+            .iter()
+            .map(|(kind, group)| render_notes(*kind, group)),
+    );
     let sample = errors
         .0
         .lock()
@@ -275,12 +298,43 @@ fn execute(job: &Job) -> Exit {
         errors: sample.messages,
         omitted_errors: sample.omitted,
         warnings,
-        warning_count,
-        blocked_roots: notes.blocked_roots(),
         artifacts,
     };
     send(&Msg::Result(result));
     Exit::Ok
+}
+
+/// One status warning for a kind of walk note: its full count and the retained samples.
+fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
+    let what = match kind {
+        WalkNoteKind::BlockedMount => "mount points not read",
+        WalkNoteKind::MetadataOnly => "entries backed up as metadata only",
+        WalkNoteKind::SecurityDescriptor => "security descriptors not read",
+        WalkNoteKind::ExtendedAttributes => "extended attributes not read",
+        WalkNoteKind::SecurityDescriptorAndExtendedAttributes => {
+            "security descriptors and extended attributes not read"
+        }
+        WalkNoteKind::SaclDropped => "SACLs not backed up",
+        WalkNoteKind::Timestamp => "timestamps omitted",
+        WalkNoteKind::OtherWindowsMetadata => "other Windows metadata warnings",
+    };
+    let samples: Vec<String> = group
+        .samples
+        .iter()
+        .map(|sample| match &sample.path {
+            Some(path) => format!("{}: {}", path.display(), sample.detail),
+            None => sample.detail.clone(),
+        })
+        .collect();
+    if samples.is_empty() {
+        return format!("{what}: {}", group.count);
+    }
+    let partial = if (samples.len() as u64) < group.count {
+        "e.g. "
+    } else {
+        ""
+    };
+    format!("{what}: {} ({partial}{})", group.count, samples.join("; "))
 }
 
 fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<ArtifactCheck> {
@@ -298,7 +352,7 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
         &job.repository,
         &job.repository_options,
         &job.password,
-        job.cache_dir.clone(),
+        Some(job.cache_dir.clone()),
         hodd_repo::NoProgressBars,
     )
     .map_err(|(_, m)| m)

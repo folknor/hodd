@@ -57,15 +57,19 @@ pub struct Verdict {
 impl Verdict {
     /// Instance ids named by warnings: their statuses get `consistency_unverified`.
     pub fn warned_instances(&self) -> Vec<Guid> {
-        self.warnings
-            .iter()
-            .filter_map(|f| match f {
-                WriterFinding::MissingInstance { identity, .. } => Some(identity.instance_id),
-                WriterFinding::Failed(s) => Some(s.identity.instance_id),
-                _ => None,
-            })
-            .collect()
+        warned_instances(&self.warnings)
     }
+}
+
+pub(crate) fn warned_instances(warnings: &[WriterFinding]) -> Vec<Guid> {
+    warnings
+        .iter()
+        .filter_map(|f| match f {
+            WriterFinding::MissingInstance { identity, .. } => Some(identity.instance_id),
+            WriterFinding::Failed(s) => Some(s.identity.instance_id),
+            _ => None,
+        })
+        .collect()
 }
 
 fn healthy(phase: Phase, s: &WriterStatus) -> bool {

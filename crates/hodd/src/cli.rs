@@ -1,6 +1,7 @@
 //! Command line (docs/design.md §10).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use hodd_repo::jiff::SignedDuration;
@@ -72,6 +73,12 @@ pub enum Command {
         /// Original paths to test against the excludes.
         #[arg(long = "test-path")]
         test_paths: Vec<String>,
+        /// Print the scheduled task's execution time limit as a single integer in minutes.
+        #[arg(long, conflicts_with = "test_paths")]
+        task_time_limit: bool,
+        /// Override the runtime used to calculate the task limit (e.g. `6h`).
+        #[arg(long, requires = "task_time_limit", value_parser = crate::units::parse_duration)]
+        task_max_runtime: Option<Duration>,
     },
     /// Create and abort a VSS snapshot set and print writers.
     VssTest {

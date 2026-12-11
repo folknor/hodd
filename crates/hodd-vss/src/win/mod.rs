@@ -11,6 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use crate::error::{Error, ErrorKind};
 use crate::path::{self, BlockReason};
@@ -39,7 +40,7 @@ pub struct SnapshotSet {
 
 impl SnapshotSet {
     /// Creates a snapshot set covering the volumes behind `roots` (and, per
-    /// `opts.mounts`, volumes mounted below them).
+    /// `opts.mounts()`, volumes mounted below them).
     pub fn for_paths(roots: &[impl AsRef<Path>], opts: &SnapshotOptions) -> Result<Self, Error> {
         let parsed = roots
             .iter()
@@ -125,14 +126,24 @@ impl SnapshotSet {
 
     /// Signals `BackupComplete`, deletes the set and releases the requester. Never "fails":
     /// every outcome is inside the [`Completion`].
-    pub fn complete(mut self) -> Completion {
+    pub fn complete(self) -> Completion {
+        self.finish_completion(None)
+    }
+
+    /// Completes with the async budget additionally capped by a caller deadline.
+    /// Synchronous COM calls, cancellation and teardown may finish after that deadline.
+    pub fn complete_by(self, deadline: Instant) -> Completion {
+        self.finish_completion(Some(deadline))
+    }
+
+    fn finish_completion(mut self, deadline: Option<Instant>) -> Completion {
         let lost = |kind| Completion {
             notify: Err(Error::new(kind)),
             writers: StatusReport::NotCollected,
             deletion: DeletionOutcome::NotAttempted,
             cleanup: Vec::new(),
         };
-        match self.finish(Command::Complete) {
+        match self.finish(Command::Complete { deadline }) {
             Ok(Exit::Completed(c)) => c,
             Ok(_) => lost(ErrorKind::WorkerLost),
             Err(kind) => lost(kind),

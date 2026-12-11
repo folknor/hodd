@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::{self, Display},
     path::{Path, PathBuf},
     str::FromStr,
@@ -17,7 +17,7 @@ use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
 use crate::{
     Id,
-    backend::{FileType, FindInBackend, decrypt::DecryptReadBackend},
+    backend::{FileType, decrypt::DecryptReadBackend},
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
@@ -569,63 +569,6 @@ impl SnapshotFile {
         Ok(Self::set_id((*id, be.get_file(id)?)))
     }
 
-    /// Update a list of [`SnapshotFile`]s from the backend by supplying a list of/parts of their Ids
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `ids` - The list of (parts of the) ids of the snapshots
-    /// * `p` - A progress bar to use
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    pub(crate) fn update_from_ids<B: DecryptReadBackend, T: AsRef<str>>(
-        be: &B,
-        current: Vec<Self>,
-        ids: &[T],
-        p: &Progress,
-    ) -> RusticResult<Vec<Self>> {
-        let ids = be.find_ids(FileType::Snapshot, ids)?;
-        Self::fill_missing(be, current, &ids, |_| true, p)
-    }
-
-    // helper func
-    fn fill_missing<B, F>(
-        be: &B,
-        current: Vec<Self>,
-        ids: &[Id],
-        mut filter: F,
-        p: &Progress,
-    ) -> RusticResult<Vec<Self>>
-    where
-        B: DecryptReadBackend,
-        F: FnMut(&Self) -> bool,
-    {
-        let mut snaps: BTreeMap<_, _> = current.into_iter().map(|snap| (snap.id, snap)).collect();
-        let missing_ids: Vec<_> = ids
-            .iter()
-            .map(|id| SnapshotId::from(*id))
-            .filter(|id| !snaps.contains_key(id))
-            .collect();
-        for res in be.stream_list::<Self>(missing_ids, p)? {
-            let (id, snap) = res?;
-            if filter(&snap) {
-                let _ = snaps.insert(id, snap);
-            }
-        }
-        // sort back to original order + handle duplicates
-        Ok(ids
-            .iter()
-            .filter_map(|id| {
-                let id = SnapshotId::from(*id);
-                snaps.get(&id).map(|sn| Self::set_id((id, sn.clone())))
-            })
-            .collect())
-    }
-
     /// Reads every snapshot file in the repository. See [`SnapshotListing`].
     ///
     /// # Errors
@@ -880,11 +823,6 @@ impl StringList {
         }
     }
 
-    #[allow(clippy::needless_pass_by_ref_mut)]
-    #[deprecated(since = "0.14.0", note = "StringLists are now automatically sorted")]
-    /// Sort the Strings in the [`StringList`]
-    pub fn sort(&mut self) {}
-
     /// Format this [`StringList`] using newlines
     #[must_use]
     pub fn formatln(&self) -> String {
@@ -914,7 +852,7 @@ mod tests {
     use crate::{
         backend::{
             MockBackend,
-            decrypt::{DecryptBackend, DecryptWriteBackend},
+            decrypt::DecryptBackend,
         },
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,

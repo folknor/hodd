@@ -14,7 +14,6 @@ use std::{
 
 use bytes::{Buf, Bytes, buf::Reader};
 use enum_map::Enum;
-use log::trace;
 
 #[cfg(test)]
 use mockall::mock;
@@ -81,9 +80,7 @@ pub(crate) fn verify_file_id_list(tpe: FileType, id: &Id, data: &BytesList) -> R
     if tpe == FileType::Config {
         return Ok(());
     }
-    let mut hasher = Hasher::new();
-    data.slice().iter().for_each(|b| hasher.update(b));
-    check_id(tpe, id, hasher.finalize())
+    check_id(tpe, id, data.hash())
 }
 
 pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
@@ -194,6 +191,7 @@ pub(crate) struct AtomicFile {
     tmp: tempfile::NamedTempFile,
 }
 
+#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
 fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())
@@ -481,65 +479,6 @@ pub trait ReadBackend: Send + Sync + 'static {
     }
 }
 
-/// Trait for Searching in a backend.
-///
-/// This trait is implemented by all backends that can be searched in.
-///
-/// # Note
-///
-/// This trait is used to find the id of a snapshot that contains a given file name.
-pub trait FindInBackend: ReadBackend {
-    /// Finds the id of the file starting with the given string.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `T` - The type of the strings.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `vec` - The strings to search for.
-    ///
-    /// # Errors
-    ///
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    ///
-    /// # Note
-    ///
-    /// This function is used to find the id of a snapshot.
-    fn find_starts_with<T: AsRef<str>>(&self, tpe: FileType, vec: &[T]) -> RusticResult<Vec<Id>> {
-        Id::find_starts_with_from_iter(vec, self.list(tpe)?)
-    }
-
-    /// Finds the ids of the files starting with the given strings.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `T` - The type of the strings.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `ids` - The strings to search for.
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    fn find_ids<T: AsRef<str>>(&self, tpe: FileType, ids: &[T]) -> RusticResult<Vec<Id>> {
-        ids.iter()
-            .map(|id| id.as_ref().parse())
-            .collect::<RusticResult<Vec<_>>>()
-            .or_else(|err|{
-                trace!("no valid IDs given: {err}, searching for ID starting with given strings instead");
-                self.find_starts_with(tpe, ids)})
-    }
-}
-
-impl<T: ReadBackend> FindInBackend for T {}
-
 /// A list of Bytes - used to write to backend
 #[derive(Debug, Clone, Default)]
 pub struct BytesList(Vec<Bytes>);
@@ -556,6 +495,14 @@ impl From<Vec<u8>> for BytesList {
 }
 
 impl BytesList {
+    pub(crate) fn hash(&self) -> Id {
+        let mut hasher = Hasher::new();
+        for chunk in &self.0 {
+            hasher.update(chunk);
+        }
+        hasher.finalize()
+    }
+
     /// Turn this `BytesList` into  `Vec<Bytes>`
     #[must_use]
     pub fn into_vec(self) -> Vec<Bytes> {
@@ -619,9 +566,7 @@ pub trait WriteBackend: ReadBackend {
     /// # Returns
     ///
     /// The result of the creation.
-    fn create(&self) -> RusticResult<()> {
-        Ok(())
-    }
+    fn create(&self) -> RusticResult<()>;
 
     /// Writes bytes to the given file.
     ///
@@ -850,6 +795,7 @@ pub trait ReadSource: Sync + Send {
 /// This struct is used to initialize a [`Repository`].
 ///
 /// [`Repository`]: crate::Repository
+// Retained for hodd-source integration tests that construct repositories directly.
 #[derive(Debug, Clone)]
 pub struct RepositoryBackends {
     /// The main repository of this [`RepositoryBackends`].

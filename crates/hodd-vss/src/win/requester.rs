@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_core::{BSTR, GUID, Interface};
 
@@ -40,19 +40,19 @@ fn jitter_backoff() -> Duration {
     Duration::from_millis(5_000 + r % 10_001)
 }
 
-/// Discovery, then attempts with retry, all within `opts.timeout`.
+/// Discovery, then attempts with retry, all within `opts.timeout()`.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     mut warnings: Vec<String>,
 ) -> Result<(Session, Created), Error> {
-    let budget = Budget {
-        deadline: Instant::now() + opts.timeout,
-        phase: opts.phase_timeout,
-    };
+    let budget = Budget::new(opts.timeout(), opts.phase_timeout());
     let sources = roots
         .iter()
-        .map(volume::discover)
+        .map(|root| {
+            budget.check("DiscoverSourceRoot")?;
+            volume::discover(root, &budget)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut prior = Vec::new();
     let mut attempts = 0u32;
@@ -68,9 +68,9 @@ pub(crate) fn create(
                 return Ok((session, created));
             }
             Err(mut e) => {
-                if e.kind.is_retryable() && attempts <= opts.retries {
+                if e.kind.is_retryable() && attempts <= opts.retries() {
                     let backoff = jitter_backoff();
-                    if Instant::now() + backoff < budget.deadline {
+                    if backoff < budget.remaining() {
                         log::warn!("VSS attempt {attempts} failed ({e}); retrying in {backoff:?}");
                         std::thread::sleep(backoff);
                         prior.push(e);
@@ -149,7 +149,9 @@ fn steps(
     check("InitializeForBackup", unsafe {
         c.InitializeForBackup(&BSTR::new())
     })?;
+    budget.check("SetContext")?;
     check("SetContext", unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
+    budget.check("SetBackupState")?;
     check("SetBackupState", unsafe {
         c.SetBackupState(false, false, VSS_BT_COPY, false)
     })?;
@@ -157,7 +159,7 @@ fn steps(
     // 5-6
     let inventory = status::inventory(&c, budget)?;
     let verdict = decide(
-        &opts.writers,
+        opts.writers(),
         Phase::Inventory,
         &inventory,
         &StatusReport::NotCollected,
@@ -171,12 +173,14 @@ fn steps(
     let mut writer_warnings = verdict.warnings;
 
     // 7-8: mount enumeration and support probing, per scope.
-    budget.check("IsVolumeSupported")?;
     let plan = plan::plan(
         sources,
-        opts.mounts,
-        opts.unsupported,
-        &mut LiveTopology { components: &c },
+        opts.mounts(),
+        opts.unsupported(),
+        &mut LiveTopology {
+            components: &c,
+            budget,
+        },
     )
     .map_err(|e| match e {
         PlanError::Topology(e) => e,
@@ -203,6 +207,7 @@ fn steps(
     // 10
     let mut snap_ids = Vec::with_capacity(volumes.len());
     for &v in &volumes {
+        budget.check("AddToSnapshotSet")?;
         let mut name = nul_terminated(&plan.volumes[v].name);
         let mut id = GUID::zeroed();
         check("AddToSnapshotSet", unsafe {
@@ -210,22 +215,14 @@ fn steps(
         })?;
         snap_ids.push((v, id));
     }
-    #[cfg(feature = "fault-injection")]
-    {
-        let hold = opts.fault_injection.hold_after_start;
-        if !hold.is_zero() {
-            std::thread::sleep(hold);
-        }
-    }
-
     // 11-12
-    session.prepare_attempted = true;
-    run_async(budget, "PrepareForBackup", |p| unsafe {
-        c.PrepareForBackup(p)
+    run_async(budget, "PrepareForBackup", |p| {
+        session.prepare_attempted = true;
+        unsafe { c.PrepareForBackup(p) }
     })?
     .into_result("PrepareForBackup")?;
     #[cfg(feature = "fault-injection")]
-    if opts.fault_injection.fail_after_prepare {
+    if opts.fault_injection().fail_after_prepare {
         return Err(com_err(
             "fault-injection: after PrepareForBackup",
             windows_core::HRESULT(0x8000_4005_u32 as i32),
@@ -234,7 +231,7 @@ fn steps(
     let mut writers = Vec::new();
     let report = status::check_status(&c, budget, Phase::Prepare);
     apply_status(
-        &opts.writers,
+        opts.writers(),
         Phase::Prepare,
         &inventory,
         report,
@@ -243,9 +240,10 @@ fn steps(
     )?;
 
     // 13
-    budget.check("DoSnapshotSet")?;
-    session.creation = Creation::Unresolved;
-    let outcome = run_async(budget, "DoSnapshotSet", |p| unsafe { c.DoSnapshotSet(p) })?;
+    let outcome = run_async(budget, "DoSnapshotSet", |p| {
+        session.creation = Creation::Unresolved;
+        unsafe { c.DoSnapshotSet(p) }
+    })?;
     session.creation = match outcome {
         WaitOutcome::Finished => Creation::Succeeded,
         WaitOutcome::Failed(_)
@@ -260,7 +258,7 @@ fn steps(
     // 14
     let report = status::check_status(&c, budget, Phase::Snapshot);
     apply_status(
-        &opts.writers,
+        opts.writers(),
         Phase::Snapshot,
         &inventory,
         report,
@@ -272,6 +270,7 @@ fn steps(
     let mut snapshots = Vec::with_capacity(snap_ids.len());
     let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
     for (v, id) in snap_ids {
+        budget.check("GetSnapshotProperties")?;
         let (device, ticks) = snapshot_properties(&c, id)?;
         let created = filetime_to_system_time(ticks).ok_or(ErrorKind::BadTimestamp { ticks })?;
         snapshots.push(Snapshot {
@@ -284,16 +283,13 @@ fn steps(
     }
     let mut map = ShadowMap::from_plan(&plan, |i| devices[i].clone());
     let mut warnings = Vec::new();
-    volume::verify_edges(&mut map, &mut warnings);
+    volume::verify_edges(&mut map, &mut warnings, budget)?;
 
-    let unverified: Vec<Guid> = crate::writer::Verdict {
-        fatal: Vec::new(),
-        warnings: writer_warnings.clone(),
-    }
-    .warned_instances();
+    let unverified = crate::writer::warned_instances(&writer_warnings);
     for w in &mut writers {
         w.consistency_unverified = unverified.contains(&w.identity.instance_id);
     }
+    budget.check("FinishCreate")?;
     Ok(Created {
         set_id: guid(&session.set_id),
         snapshots,

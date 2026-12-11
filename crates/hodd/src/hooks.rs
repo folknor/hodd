@@ -1,7 +1,7 @@
-//! Hooks (docs/design.md §4, §5): argv commands with a timeout, env `HODD_RUN_ID`,
-//! `HODD_PHASE`, `HODD_RESULT`, `HODD_MANIFEST`, never the password. Output goes to
-//! `<state>/runs/<run_id>/<name>.log`.
+//! Hooks (docs/design.md §4, §5): argv commands with a timeout, four context variables,
+//! never the password. Output goes to `<state>/runs/<run_id>/<name>.log`.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +15,76 @@ use crate::protocol::Artifact;
 use crate::status::HookStatus;
 
 const HOOK_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ENV_HODD_RUN_ID: &str = "HODD_RUN_ID";
+const ENV_HODD_PHASE: &str = "HODD_PHASE";
+const ENV_HODD_RESULT: &str = "HODD_RESULT";
+const ENV_HODD_MANIFEST: &str = "HODD_MANIFEST";
+#[cfg(all(test, unix))]
+const HOOK_CONTEXT_ENV: [&str; 4] = [
+    ENV_HODD_RUN_ID,
+    ENV_HODD_PHASE,
+    ENV_HODD_RESULT,
+    ENV_HODD_MANIFEST,
+];
+
+// A Windows hook runs as SYSTEM. Keep the host values needed by Windows programs,
+// executable discovery, temporary files, PowerShell modules, and the SYSTEM profile;
+// clear everything else so supervisor credentials and unrelated settings do not flow
+// into hook processes. Unix hooks retain PATH for executable discovery.
+#[cfg(any(windows, all(test, unix)))]
+const WINDOWS_HOOK_ENV: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "LOGONSERVER",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PSModulePath",
+    "PUBLIC",
+    "SystemDrive",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE",
+    "USERDNSDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "windir",
+];
+
+fn inherited_hook_env_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        WINDOWS_HOOK_ENV
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    }
+    #[cfg(not(windows))]
+    {
+        name == "PATH"
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -82,16 +152,22 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
         }
         let log = std::fs::File::create(run_dir.join(format!("{}.log", hook.name)))?;
         let mut cmd = Command::new(&hook.command[0]);
+        cmd.env_clear();
+        for (name, value) in std::env::vars_os() {
+            if inherited_hook_env_name(&name) {
+                cmd.env(name, value);
+            }
+        }
         cmd.args(&hook.command[1..])
             .current_dir(&run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .env("HODD_RUN_ID", run_id)
-            .env("HODD_PHASE", phase(hook.when))
-            .env("HODD_RESULT", result);
+            .env(ENV_HODD_RUN_ID, run_id)
+            .env(ENV_HODD_PHASE, phase(hook.when))
+            .env(ENV_HODD_RESULT, result);
         if let Some(m) = &manifest_path {
-            cmd.env("HODD_MANIFEST", m);
+            cmd.env(ENV_HODD_MANIFEST, m);
         }
         if start.elapsed() >= limit {
             bail!("no time left to start hook");
@@ -176,6 +252,7 @@ fn stop_error(error: anyhow::Error, reaped: std::io::Result<bool>) -> anyhow::Er
 mod tests {
     use super::*;
     use crate::config::OnFailure;
+    use std::collections::BTreeSet;
 
     fn hook(name: &str, script: &str, manifest: bool, timeout: u64) -> Hook {
         Hook {
@@ -191,13 +268,15 @@ mod tests {
     #[test]
     fn manifest_checked() {
         let d = tempfile::tempdir().unwrap();
-        let ok = hook(
-            "m",
-            r#"printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x"}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST""#,
-            true,
-            10,
-        );
-        let o = run(&ok, "r1", d.path(), "", Duration::from_secs(10));
+        let script = r#"
+test "$HODD_RUN_ID" = r1 &&
+test "$HODD_PHASE" = before-snapshot &&
+test "$HODD_RESULT" = committed &&
+test -n "$HODD_MANIFEST" &&
+printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x"}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST"
+"#;
+        let ok = hook("m", script, true, 10);
+        let o = run(&ok, "r1", d.path(), "committed", Duration::from_secs(10));
         assert!(o.status.ok, "{:?}", o.status);
         assert_eq!(
             o.artifacts,
@@ -261,5 +340,95 @@ mod tests {
             Duration::from_secs(10),
         );
         assert!(env.status.ok);
+    }
+
+    #[test]
+    fn hook_environment_is_allowlisted() {
+        let d = tempfile::tempdir().unwrap();
+        let mut env_hook = hook("env", "", false, 10);
+        env_hook.command = vec!["/usr/bin/env".into()];
+        let outcome = run(
+            &env_hook,
+            "r1",
+            d.path(),
+            "success",
+            Duration::from_secs(10),
+        );
+        assert!(outcome.status.ok, "{:?}", outcome.status);
+
+        let output = std::fs::read_to_string(d.path().join("env.log")).unwrap();
+        let actual: BTreeSet<String> = output
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect();
+        let expected: BTreeSet<String> = std::env::vars_os()
+            .filter(|(name, _)| inherited_hook_env_name(name))
+            .filter_map(|(name, _)| name.into_string().ok())
+            .chain(
+                [ENV_HODD_RUN_ID, ENV_HODD_PHASE, ENV_HODD_RESULT]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(!actual.contains("RESTIC_PASSWORD"));
+        assert!(!actual.contains(ENV_HODD_MANIFEST));
+    }
+
+    #[test]
+    fn hook_context_names_match_power_shell_hooks() {
+        let hooks_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+        let mut referenced = BTreeSet::new();
+        for entry in std::fs::read_dir(hooks_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(OsStr::to_str) != Some("ps1") {
+                continue;
+            }
+            let script = std::fs::read_to_string(&path).unwrap();
+            let mut remaining = script.as_str();
+            while let Some(start) = remaining.find("$env:HODD_") {
+                let suffix = &remaining[start + "$env:".len()..];
+                let name_len = suffix
+                    .chars()
+                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                    .count();
+                let name = &suffix[..name_len];
+                assert!(
+                    HOOK_CONTEXT_ENV.contains(&name),
+                    "{} references undeclared hook variable {name}",
+                    path.display()
+                );
+                referenced.insert(name.to_owned());
+                remaining = &suffix[name_len..];
+            }
+        }
+        assert!(referenced.contains(ENV_HODD_RUN_ID));
+        assert!(referenced.contains(ENV_HODD_MANIFEST));
+    }
+
+    #[test]
+    fn windows_hook_environment_keeps_runtime_requirements_only() {
+        for required in [
+            "SystemRoot",
+            "windir",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "ComputerName",
+            "ProgramData",
+            "ProgramFiles",
+        ] {
+            assert!(
+                WINDOWS_HOOK_ENV
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(required))
+            );
+        }
+        assert!(
+            !WINDOWS_HOOK_ENV
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("RESTIC_PASSWORD"))
+        );
     }
 }

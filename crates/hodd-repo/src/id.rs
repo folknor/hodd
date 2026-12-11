@@ -1,6 +1,6 @@
 //! The `Id` type and related functions
 
-use std::{fmt, io::Read, ops::Deref, path::Path, str::FromStr};
+use std::{fmt, ops::Deref, path::Path, str::FromStr};
 
 use binrw::{BinRead, BinWrite};
 use derive_more::{Constructor, Display};
@@ -10,8 +10,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::{
     FileType,
-    crypto::hasher::hash_reader,
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorKind, RusticError},
 };
 
 pub(crate) mod constants {
@@ -101,28 +100,6 @@ impl FromStr for Id {
 }
 
 impl Id {
-    /// Parse an `Id` from a hexadecimal string
-    ///
-    /// # Arguments
-    ///
-    /// * `s` - The hexadecimal string to parse
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use hodd_repo::Id;
-    /// let id = Id::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
-    /// # assert_eq!(id.to_hex().as_str(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    /// ```
-    #[deprecated(since = "0.14.0", note = "use FromStr::from_str instead")]
-    pub fn from_hex(s: &str) -> RusticResult<Self> {
-        s.parse()
-    }
-
     /// Parse ID ignoring (but logging) errors
     #[must_use]
     pub fn parse_some(name: &str, tpe: FileType) -> Option<Self> {
@@ -135,16 +112,10 @@ impl Id {
 
     /// Generate a random `Id`.
     #[must_use]
-    pub fn random_from_rng(rng: &mut impl Rng) -> Self {
-        let mut id = Self::default();
-        rng.fill_bytes(&mut id.0);
-        id
-    }
-
-    /// Generate a random `Id`.
-    #[must_use]
     pub fn random() -> Self {
-        Self::random_from_rng(&mut rng())
+        let mut id = Self::default();
+        rng().fill_bytes(&mut id.0);
+        id
     }
 
     /// Convert to [`HexId`].
@@ -154,7 +125,7 @@ impl Id {
     /// ```
     /// use hodd_repo::Id;
     ///
-    /// let id = Id::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+    /// let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".parse::<Id>().unwrap();
     ///
     /// assert_eq!(id.to_hex().as_str(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     /// ```
@@ -178,58 +149,13 @@ impl Id {
     /// ```
     /// use hodd_repo::Id;
     ///
-    /// let id = Id::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap();
+    /// let id = "0000000000000000000000000000000000000000000000000000000000000000".parse::<Id>().unwrap();
     ///
     /// assert!(id.is_null());
     /// ```
     #[must_use]
     pub fn is_null(&self) -> bool {
         self == &Self::default()
-    }
-
-    /// Checks if this [`Id`] matches the content of a reader
-    ///
-    /// # Arguments
-    ///
-    /// * `length` - The length of the blob
-    /// * `r` - The reader to check
-    ///
-    /// # Returns
-    ///
-    /// `true` if the SHA256 matches, `false` otherwise
-    pub fn blob_matches_reader(&self, length: u64, r: &mut impl Read) -> bool {
-        // check if SHA256 matches
-        let r = r.take(length);
-        hash_reader(r).is_ok_and(|id| self == &id)
-    }
-
-    /// returns the first 4 bytes as u32 (interpreted as little endian)
-    #[must_use]
-    pub fn as_u32(&self) -> u32 {
-        u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]])
-    }
-
-    /// Finds the [`Id`]s starting with the given strings from an iterator over [`Id`]s.
-    /// # Type Parameters
-    ///
-    /// * `T` - The type of the strings.
-    /// * `I` - The iterator used to produce [`Id`]s.
-    ///
-    /// # Arguments
-    ///
-    /// * `vec` - The strings to search for.
-    ///
-    /// # Errors
-    ///
-    /// * If no id could be found for any request.
-    /// * If the id is not unique for any request.
-    pub fn find_starts_with_from_iter<T: AsRef<str>, I: IntoIterator<Item = Self>>(
-        vec: &[T],
-        iter: I,
-    ) -> RusticResult<Vec<Self>> {
-        iter.into_iter()
-            .find_unique_multiple(|id: &Self, v: &T| id.to_hex().starts_with(v.as_ref()), vec)
-            .assert_found(vec)
     }
 }
 
@@ -273,70 +199,3 @@ impl AsRef<Path> for HexId {
         self.as_str().as_ref()
     }
 }
-
-/// Possible results when searching for a criterion in an iterator
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FindResult<T> {
-    NotFound,
-    Found(T),
-    NonUnique,
-}
-
-#[derive(Debug)]
-/// results when searching for multiple criterion in an iterator
-pub struct FindUniqueResults<T>(Vec<FindResult<T>>);
-
-impl<T: Clone> FindUniqueResults<T> {
-    pub fn new<S>(vec: &[S]) -> Self {
-        Self(vec![FindResult::NotFound; vec.len()])
-    }
-    pub fn add_item<S, F: FnMut(&T, &S) -> bool>(&mut self, item: T, mut cmp: F, with: &[S]) {
-        for (i, v) in with.iter().enumerate() {
-            if cmp(&item, v) {
-                if matches!(self.0[i], FindResult::NotFound) {
-                    self.0[i] = FindResult::Found(item.clone());
-                } else {
-                    self.0[i] = FindResult::NonUnique;
-                }
-            }
-        }
-    }
-    pub fn assert_found<S: AsRef<str>>(self, vec: &[S]) -> RusticResult<Vec<T>> {
-        self.0
-            .into_iter()
-            .enumerate()
-            .map(|(i, id)| match id {
-                FindResult::Found(id) => Ok(id),
-                FindResult::NotFound => Err(RusticError::new(
-                    ErrorKind::Backend,
-                    "No suitable id found for `{id}`.",
-                )
-                .attach_context("id", vec[i].as_ref().to_string())),
-                FindResult::NonUnique => Err(RusticError::new(
-                    ErrorKind::Backend,
-                    "Id not unique: `{id}`.",
-                )
-                .attach_context("id", vec[i].as_ref().to_string())),
-            })
-            .collect()
-    }
-}
-
-pub trait FindUniqueMultiple: Iterator + Sized
-where
-    Self::Item: Clone,
-{
-    fn find_unique_multiple<T, F: FnMut(&Self::Item, &T) -> bool>(
-        self,
-        mut cmp: F,
-        with: &[T],
-    ) -> FindUniqueResults<Self::Item> {
-        let mut results = FindUniqueResults::new(with);
-        for item in self {
-            results.add_item(item, &mut cmp, with);
-        }
-        results
-    }
-}
-
-impl<I: Iterator> FindUniqueMultiple for I where I::Item: Clone {}

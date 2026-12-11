@@ -52,15 +52,37 @@ pub fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
     None
 }
 
-/// Run-time overlap check of parsed roots (design §2). A root that cannot be resolved
-/// (missing, access denied) is skipped here; the walk reports it.
-pub fn check_aliases(roots: &[PathBuf]) -> Result<(), RootError> {
+/// A root whose identity chain could not be checked for overlaps.
+#[derive(Debug)]
+pub struct SkippedRoot {
+    pub path: PathBuf,
+    pub cause: std::io::Error,
+}
+
+impl std::fmt::Display for SkippedRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "root `{}`: alias check skipped: {}",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+/// Run-time overlap check of parsed roots (design §2). Returns roots whose identity
+/// chains could not be resolved so the caller can report the incomplete check.
+pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
+    let mut skipped = Vec::new();
     let chains: Vec<Option<Vec<FileId>>> = roots
         .iter()
-        .map(|r| match sys::identity_chain(r) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                log::debug!("alias check: {}: {e}", r.display());
+        .map(|root| match sys::identity_chain(root) {
+            Ok(chain) => Some(chain),
+            Err(cause) => {
+                skipped.push(SkippedRoot {
+                    path: root.clone(),
+                    cause,
+                });
                 None
             }
         })
@@ -70,7 +92,7 @@ pub fn check_aliases(roots: &[PathBuf]) -> Result<(), RootError> {
             roots[i].display().to_string(),
             roots[j].display().to_string(),
         )),
-        None => Ok(()),
+        None => Ok(skipped),
     }
 }
 
@@ -231,7 +253,10 @@ mod tests {
             d.path().join("missing").to_str().unwrap(),
         ])
         .unwrap();
-        assert_eq!(check_aliases(&ok), Ok(()));
+        let skipped = check_aliases(&ok).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, d.path().join("missing"));
+        assert_eq!(skipped[0].cause.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[cfg(not(windows))]

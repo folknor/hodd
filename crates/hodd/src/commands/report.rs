@@ -82,6 +82,13 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
+    // Task Scheduler's outer backstop (design §6.5), rounded up to whole minutes.
+    const BACKSTOP_MARGIN_MINUTES: u64 = 30;
+    let minutes = max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES;
+    writeln!(io::stdout().lock(), "{minutes}")
+}
+
 pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> io::Result<()> {
     const CONFIG_LABEL_WIDTH: usize = "larger-than".len();
     let mut out = io::stdout().lock();

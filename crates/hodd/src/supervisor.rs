@@ -21,7 +21,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::platform::{ChildOutcome, ChildStop, Containment};
-use crate::protocol::{Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
+use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Release, ShadowSet, Start};
 
@@ -156,9 +156,16 @@ impl Run<'_> {
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
         // Aliases the lexical check at config time could not see (design §2).
-        if let Err(e) = hodd_source::check_aliases(&cfg.roots) {
-            self.diagnostics.error(e.to_string());
-            return Exit::Fatal;
+        match hodd_source::check_aliases(&cfg.roots) {
+            Ok(skipped) => {
+                for root in skipped {
+                    self.diagnostics.warn(root.to_string());
+                }
+            }
+            Err(e) => {
+                self.diagnostics.error(e.to_string());
+                return Exit::Fatal;
+            }
         }
         let password = match crate::password::load(
             &cfg.repository.password_file,
@@ -212,7 +219,12 @@ impl Run<'_> {
             }
         };
         self.entries = match self.journal.latest() {
-            Ok(entries) => entries,
+            Ok(read) => {
+                for warning in read.warnings {
+                    self.diagnostics.warn(warning);
+                }
+                read.entries
+            }
             Err(e) => {
                 self.diagnostics.warn(format!(
                     "reading journal failed; skipping reconciliation and parent selection: {e:#}"
@@ -258,11 +270,14 @@ impl Run<'_> {
         let mut tags = vec!["hodd".to_string(), format!("hodd-run={}", self.run_id)];
         tags.extend(cfg.tags.iter().filter(|t| *t != "hodd").cloned());
         let job = Job {
+            protocol_version: protocol::VERSION,
+            release: protocol::RELEASE.into(),
+            verbosity: crate::logging::verbosity(),
             run_id: self.run_id.clone(),
             repository: cfg.repository.url.clone(),
             repository_options: cfg.repository.options.clone(),
             password,
-            cache_dir: Some(cfg.cache_dir()),
+            cache_dir: cfg.cache_dir(),
             roots: cfg.roots.clone(),
             resolver,
             excludes,
@@ -270,7 +285,6 @@ impl Run<'_> {
             tags,
             parent,
             artifacts: self.artifacts.clone(),
-            privileges: vec!["SeBackupPrivilege".into(), "SeSecurityPrivilege".into()],
             dry_run: self.args.dry_run,
         };
         self.run_worker(&job)
@@ -286,7 +300,18 @@ impl Run<'_> {
     /// skipped with a warning.
     fn excludes(&mut self) -> hodd_source::ExcludeRules {
         let mut rules = self.cfg.excludes.clone();
-        if !rules.presets.iter().any(|p| p == "windows-system") {
+        rules.host_paths = crate::platform::exclude_host_paths();
+        // Off Windows there are no host directories and nothing to warn about.
+        if cfg!(windows) {
+            for warning in lost_host_patterns(&rules) {
+                self.diagnostics.warn(warning);
+            }
+        }
+        if !rules
+            .presets
+            .iter()
+            .any(|p| p == hodd_source::WINDOWS_SYSTEM_PRESET)
+        {
             return rules;
         }
         let values = match crate::platform::files_not_to_backup() {
@@ -297,8 +322,9 @@ impl Run<'_> {
                 return rules;
             }
         };
-        let (globs, skipped) =
-            hodd_source::fntb::to_globs(&values, |name| std::env::var(name).ok());
+        let (globs, skipped) = hodd_source::fntb::to_globs(&values, &rules.host_paths, |name| {
+            std::env::var(name).ok()
+        });
         for warning in skipped {
             self.diagnostics.warn(warning);
         }
@@ -702,12 +728,6 @@ impl Run<'_> {
         for warning in &r.warnings {
             self.diagnostics.warn(warning.clone());
         }
-        if r.warning_count > r.warnings.len() as u64 {
-            self.diagnostics.warn(format!(
-                "{} more warnings not shown",
-                r.warning_count - r.warnings.len() as u64
-            ));
-        }
         let unrepaired = r.summary.unrepaired_trees;
         if unrepaired > 0 {
             self.diagnostics.error(format!(
@@ -722,11 +742,7 @@ impl Run<'_> {
                 Exit::Partial
             };
         }
-        let mut partial =
-            r.summary.error_count > 0 || unrepaired > 0 || !r.blocked_roots.is_empty();
-        for root in &r.blocked_roots {
-            self.diagnostics.error(format!("root {root} was blocked"));
-        }
+        let mut partial = r.summary.error_count > 0 || unrepaired > 0;
         for a in &r.artifacts {
             if !a.in_snapshot {
                 partial = true;
@@ -758,7 +774,8 @@ impl Run<'_> {
     ) {
         while let Ok(m) = rx.try_recv() {
             match m {
-                Msg::Started => *started = true,
+                Msg::Started {} => *started = true,
+                Msg::Warning { message } => self.diagnostics.warn(message),
                 Msg::Committed { snapshot_id } => {
                     log::info!("snapshot {snapshot_id} saved");
                     self.commit = Commit::Committed;
@@ -881,6 +898,32 @@ impl Run<'_> {
         );
         exit
     }
+}
+
+/// One warning per selected preset that loses host-rooted patterns because its host
+/// directory (system root, profiles directory) is unavailable in `rules.host_paths`.
+pub(crate) fn lost_host_patterns(rules: &hodd_source::ExcludeRules) -> Vec<String> {
+    use hodd_source::excludes::preset;
+    // Stand-in directories that make every host-rooted pattern of a preset appear.
+    let complete = hodd_source::ExcludeHostPaths {
+        system_root: Some(r"C:\Windows".into()),
+        profiles_directory: Some(r"C:\Users".into()),
+    };
+    rules
+        .presets
+        .iter()
+        .filter_map(|name| {
+            let have = preset(name, &rules.host_paths)?.len();
+            let full = preset(name, &complete)?.len();
+            (have < full).then(|| {
+                format!(
+                    "exclude preset `{name}`: {} host-rooted patterns omitted because the \
+                     host directory they depend on is unavailable",
+                    full - have
+                )
+            })
+        })
+        .collect()
 }
 
 /// The run's errors and warnings bound for `status.json`, logged as they are recorded.

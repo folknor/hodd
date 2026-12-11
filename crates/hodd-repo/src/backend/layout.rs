@@ -16,6 +16,7 @@ use crate::{
     id::{Id, constants::HEX_LEN},
 };
 
+#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
 fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())

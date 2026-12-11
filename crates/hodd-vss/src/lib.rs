@@ -27,7 +27,7 @@ mod error;
 mod hresult_names;
 pub mod path;
 // Planning is driven by the Windows requester; on other targets only its tests use it.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 mod plan;
 mod types;
 mod writer;

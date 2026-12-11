@@ -1,5 +1,6 @@
 //! `status.json` (docs/design.md §6.4), written atomically by the supervisor only.
 
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -168,17 +169,33 @@ pub fn write(path: &Path, status: &Status) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".status.json.tmp-{}", std::process::id()));
     let mut text = serde_json::to_string_pretty(status)?;
     text.push('\n');
-    {
-        use std::io::Write;
-        let mut f =
-            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+    let tmp = dir.join(format!(".status.json.tmp-{}", uuid::Uuid::new_v4()));
+    let mut file =
+        std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let published = written
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if let Err(err) = published {
+        if let Err(cleanup) = std::fs::remove_file(&tmp) {
+            return Err(err.context(format!(
+                "also failed to remove temporary status file {}: {cleanup}",
+                tmp.display()
+            )));
+        }
+        return Err(err);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("syncing status directory {}", dir.display()))?;
     Ok(())
 }
 
@@ -233,6 +250,26 @@ mod tests {
         assert_eq!(v["version"], STATUS_VERSION);
         assert_eq!(v["cleanup"], "ok");
         assert!(v.get("vss_release").is_none());
+    }
+
+    #[test]
+    fn failed_replace_removes_temporary_status() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("status.json");
+        std::fs::create_dir(&p).unwrap();
+        let s = Status::new(
+            "db".into(),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            0,
+            Commit::Committed,
+        );
+
+        let err = write(&p, &s).unwrap_err();
+        assert!(err.to_string().contains("replacing"), "{err:#}");
+        assert!(p.is_dir());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]

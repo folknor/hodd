@@ -48,7 +48,6 @@
 //! All types that we want to attach to an error should implement `Display` and `Debug` to provide a good error message and a nice way
 //! to display the error.
 
-use derive_more::derive::Display;
 use ecow::{EcoString, EcoVec};
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
@@ -110,35 +109,6 @@ impl Display for ErrorCode {
     }
 }
 
-/// Severity of an error, ranging from informational to fatal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
-pub enum Severity {
-    /// Informational
-    Info,
-
-    /// Warning
-    Warning,
-
-    /// Error
-    Error,
-
-    /// Fatal
-    Fatal,
-}
-
-/// Status of an error, indicating whether it is permanent, temporary, or persistent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
-pub enum Status {
-    /// Permanent, may not be retried
-    Permanent,
-
-    /// Temporary, may be retried
-    Temporary,
-
-    /// Persistent, may be retried, but may not succeed
-    Persistent,
-}
-
 // NOTE:
 //
 // we use `an error related to {kind}` in the Display impl, so the variant display comments
@@ -152,8 +122,6 @@ pub enum Status {
 #[non_exhaustive]
 #[derive(thiserror::Error, Debug, displaydoc::Display, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// append-only mode
-    AppendOnly,
     /// the backend
     Backend,
     /// the configuration
@@ -173,8 +141,6 @@ pub enum ErrorKind {
     InputOutput,
     /// a key
     Key,
-    /// missing user input
-    MissingInput,
     /// general operations
     #[default]
     Other,
@@ -186,8 +152,6 @@ pub enum ErrorKind {
     Unsupported,
     /// verification
     Verification,
-    /// the virtual filesystem
-    Vfs,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -200,32 +164,17 @@ pub struct RusticError {
     /// The error message with guidance.
     guidance: EcoString,
 
-    /// The URL of the documentation for the error.
-    docs_url: Option<EcoString>,
-
     /// Error code.
     error_code: Option<ErrorCode>,
 
     /// Whether to ask the user to report the error.
     ask_report: bool,
 
-    /// The URL of an already existing issue that is related to this error.
-    existing_issue_urls: EcoVec<EcoString>,
-
-    /// The URL of the issue tracker for opening a new issue.
-    new_issue_url: Option<EcoString>,
-
     /// The context of the error.
     context: EcoVec<(EcoString, EcoString)>,
 
     /// Chain to the cause of the error.
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
-
-    /// Severity of the error.
-    severity: Option<Severity>,
-
-    /// The status of the error.
-    status: Option<Status>,
 
     /// Backtrace of the error.
     ///
@@ -234,7 +183,6 @@ pub struct RusticError {
 }
 
 impl Display for RusticError {
-    #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "hodd encountered an error related to `{}`.", self.kind)?;
 
@@ -243,39 +191,10 @@ impl Display for RusticError {
         let (guidance, used_context) = self.render_guidance();
         writeln!(f, "{guidance}")?;
 
-        if let (Some(code), Some(docs_url)) = (&self.error_code, &self.docs_url) {
-            let docs_url = docs_url.to_string();
-            // If the docs_url doesn't end with a slash, add one.
-            let docs_url = if docs_url.ends_with('/') {
-                docs_url
-            } else {
-                docs_url + "/"
-            };
-
-            writeln!(f)?;
-            writeln!(f, "For more information, see: {docs_url}{code}")?;
-        }
-
-        if !self.existing_issue_urls.is_empty() {
-            writeln!(f)?;
-            writeln!(f, "Related issues:")?;
-            self.existing_issue_urls
-                .iter()
-                .try_for_each(|url| writeln!(f, "- {url}"))?;
-        }
-
         if self.ask_report {
             writeln!(f)?;
 
             writeln!(f, "This may be a bug in hodd.")?;
-            if let Some(url) = &self.new_issue_url {
-                writeln!(f, "Report it at {url}")?;
-                writeln!(f)?;
-                writeln!(
-                    f,
-                    "If you can, please attach an anonymized debug log to the issue."
-                )?;
-            }
         }
 
         writeln!(f)?;
@@ -301,16 +220,6 @@ impl Display for RusticError {
                 write!(f, " : (source: {source})")?;
             }
             writeln!(f)?;
-        }
-
-        if let Some(severity) = &self.severity {
-            writeln!(f)?;
-            writeln!(f, "Severity: {severity}")?;
-        }
-
-        if let Some(status) = &self.status {
-            writeln!(f)?;
-            writeln!(f, "Status: {status}")?;
         }
 
         if let Some(backtrace) = &self.backtrace {
@@ -340,11 +249,6 @@ impl RusticError {
             context: EcoVec::default(),
             source: None,
             error_code: None,
-            docs_url: None,
-            new_issue_url: None,
-            existing_issue_urls: EcoVec::default(),
-            severity: None,
-            status: None,
             ask_report: false,
             // `Backtrace::capture()` will check if backtrace has been enabled
             // internally. It's zero cost if backtrace is disabled.
@@ -369,14 +273,6 @@ impl RusticError {
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code(ErrorCode::IncorrectPassword)
-    }
-
-    /// Creates a new error from a given error.
-    pub fn from<T: std::error::Error + Display + Send + Sync + 'static>(
-        kind: ErrorKind,
-        error: T,
-    ) -> Box<Self> {
-        Self::with_source(kind, error.to_string(), error)
     }
 
     /// Get a context value by key, if present.
@@ -459,6 +355,7 @@ impl RusticError {
 // BEWARE! `attach_context` is manually implemented to allow for multiple contexts
 // to be added and is not generated by `derive_setters`.
 impl RusticError {
+    // FileArchiver adds I/O classification while preserving chunk-read error details.
     /// Attach what kind the error is.
     pub fn overwrite_kind(self, value: impl Into<ErrorKind>) -> Box<Self> {
         Box::new(Self {
@@ -482,14 +379,6 @@ impl RusticError {
     ) -> Box<Self> {
         Box::new(Self {
             source: Some(value.into()),
-            ..self
-        })
-    }
-
-    /// Attach the error message with guidance.
-    pub fn overwrite_guidance(self, value: impl Into<EcoString>) -> Box<Self> {
-        Box::new(Self {
-            guidance: value.into(),
             ..self
         })
     }
@@ -523,71 +412,10 @@ impl RusticError {
         Box::new(self)
     }
 
-    /// Overwrite context of the error.
-    ///
-    /// # Caution
-    ///
-    /// This should not be used in most cases, as it will overwrite any existing contexts.
-    /// Rather use `attach_context` for multiple contexts.
-    pub fn overwrite_context(self, value: impl Into<EcoVec<(EcoString, EcoString)>>) -> Box<Self> {
-        Box::new(Self {
-            context: value.into(),
-            ..self
-        })
-    }
-
-    /// Attach the URL of the documentation for the error.
-    pub fn attach_docs_url(self, value: impl Into<EcoString>) -> Box<Self> {
-        Box::new(Self {
-            docs_url: Some(value.into()),
-            ..self
-        })
-    }
-
     /// Attach an error code.
     pub fn attach_error_code(self, value: ErrorCode) -> Box<Self> {
         Box::new(Self {
             error_code: Some(value),
-            ..self
-        })
-    }
-
-    /// Attach the URL of the issue tracker for opening a new issue.
-    pub fn attach_new_issue_url(self, value: impl Into<EcoString>) -> Box<Self> {
-        Box::new(Self {
-            new_issue_url: Some(value.into()),
-            ..self
-        })
-    }
-
-    /// Attach the URL of an already existing issue that is related to this error.
-    pub fn attach_existing_issue_url(mut self, value: impl Into<EcoString>) -> Box<Self> {
-        self.existing_issue_urls.push(value.into());
-        Box::new(self)
-    }
-
-    /// Attach the severity of the error.
-    pub fn attach_severity(self, value: impl Into<Severity>) -> Box<Self> {
-        Box::new(Self {
-            severity: Some(value.into()),
-            ..self
-        })
-    }
-
-    /// Attach the status of the error.
-    pub fn attach_status(self, value: impl Into<Status>) -> Box<Self> {
-        Box::new(Self {
-            status: Some(value.into()),
-            ..self
-        })
-    }
-
-    /// Overwrite the backtrace of the error.
-    ///
-    /// This should not be used in most cases, as the backtrace is automatically captured.
-    pub fn overwrite_backtrace(self, value: impl Into<Backtrace>) -> Box<Self> {
-        Box::new(Self {
-            backtrace: Some(value.into()),
             ..self
         })
     }

@@ -1,91 +1,17 @@
 //! `config` subcommand
 use bytesize::ByteSize;
 use derive_setters::Setters;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
-    backend::decrypt::{DecryptBackend, DecryptWriteBackend},
-    crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{ConfigFile, configfile::Chunker},
-    repository::{Open, Repository},
 };
 
-/// Apply the [`ConfigOptions`] to a given [`ConfigFile`]
-///
-/// # Type Parameters
-///
-/// * `S` - The state the repository is in.
-///
-/// # Arguments
-///
-/// * `repo` - The repository to apply the config to
-/// * `opts` - The options to apply
-///
-/// # Errors
-///
-/// * If the version is not supported.
-/// * If the version is lower than the current version.
-/// * If compression is set for a v1 repo.
-/// * If the compression level is not supported.
-/// * If the size is too large.
-/// * If the file could not be serialized to json.
-///
-/// # Returns
-///
-/// Whether the config was changed
-pub(crate) fn apply_config<S: Open>(
-    repo: &mut Repository<S>,
-    opts: &ConfigOptions,
-) -> RusticResult<bool> {
-    if repo.config().append_only == Some(true) && opts.set_append_only != Some(false) {
-        return Err(RusticError::new(
-            ErrorKind::AppendOnly,
-            "Changing config is not allowed in append-only repositories. Please disable append-only mode first, if you know what you are doing. Aborting.",
-        ));
-    }
-
-    let mut new_config = repo.config().clone();
-    opts.apply(&mut new_config)?;
-    if &new_config == repo.config() {
-        Ok(false)
-    } else {
-        // saved first, so a failed save leaves the open repository on its old config
-        save_config(repo, &new_config, *repo.dbe().key())?;
-        repo.set_config(new_config);
-        Ok(true)
-    }
-}
-
-/// Save a [`ConfigFile`] to the repository
-///
-/// # Type Parameters
-///
-/// * `S` - The state the repository is in.
-///
-/// # Arguments
-///
-/// * `repo` - The repository to save the config to
-/// * `new_config` - The config to save
-/// * `key` - The key to encrypt the config with
-///
-/// # Errors
-///
-/// * If the file could not be serialized to json.
-pub(crate) fn save_config<S>(
-    repo: &Repository<S>,
-    new_config: &ConfigFile,
-    key: impl CryptoKey,
-) -> RusticResult<()> {
-    let dbe = DecryptBackend::new(repo.be.clone(), key);
-    _ = dbe.save_file_uncompressed(new_config)?;
-    Ok(())
-}
-
 #[serde_as]
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Setters)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Setters)]
+#[serde(rename_all = "kebab-case")]
 #[setters(into)]
 #[non_exhaustive]
 /// Options for the `config` command, used to set repository-wide options
@@ -117,8 +43,7 @@ pub struct ConfigOptions {
     /// Note that 0 equals to no compression
     pub set_compression: Option<i32>,
 
-    /// Set append-only mode.
-    /// Note that only append-only commands work once this is set. `forget`, `prune` or `config` won't work any longer.
+    /// Record the append-only setting in the repository config.
     pub set_append_only: Option<bool>,
 
     /// Set default packsize for tree packs. rustic tries to always produce packs greater than this value.
@@ -301,12 +226,15 @@ impl ConfigOptions {
             );
         }
 
-        config.extra_verify = self.set_extra_verify;
+        if let Some(extra_verify) = self.set_extra_verify {
+            config.extra_verify = Some(extra_verify);
+        }
 
         Ok(())
     }
 }
 
+#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
 fn construct_size_too_large_error(
     err: std::num::TryFromIntError,
     size: ByteSize,

@@ -3,11 +3,10 @@
 //! Windows; this module turns the raw `REG_MULTI_SZ` data into hodd exclude globs and is
 //! tested on Linux.
 //!
-//! Entry syntax (Microsoft, "Excluding files from backup"): a path, optionally ending in a
+//! Entry syntax (Microsoft, "Registry Keys and Values for Backup and Restore"): a path, optionally ending in a
 //! wildcard file name (`*`, `*.*`, `*.tmp`), optionally followed by ` /s` for "and in all
-//! subdirectories". Environment variables (`%SystemRoot%`) are expanded. A path without a
-//! drive (`\Pagefile.sys`) applies to every volume. `$UserProfile$` stands for every user
-//! profile.
+//! subdirectories". Only supported machine variables are expanded. A path without a
+//! drive (`\Pagefile.sys`) applies to every volume.
 //!
 //! Mapping to globs (globset syntax as compiled by [`crate::ExcludeSet`], case-insensitive,
 //! `\` separators):
@@ -16,11 +15,40 @@
 //! - `dir\*.tmp /s` → `dir\**\*.tmp`;
 //! - `dir\*.tmp` → `dir\*.tmp` (`*` does not cross a separator); `*.*` → `*`;
 //! - `\x` → `?:\x` (any drive);
-//! - `$UserProfile$\x` → `Users\*\x` (at any depth, like the `user-caches` preset);
+//! - hodd's `$UserProfile$\x` mapping uses `<ProfilesDirectory>\*\x` under the resolved local
+//!   profiles directory;
 //! - glob metacharacters that are literal in Windows names (`[ ] { }`) are escaped as
 //!   character classes; `?` and `*` keep their wildcard meaning.
 
-use hodd_vss::path::is_drive_absolute;
+use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
+
+use crate::excludes::{ExcludeHostPaths, local_directory};
+
+const MACHINE_VARIABLES: &[&str] = &[
+    "SystemDrive",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+];
+
+fn machine_variable(
+    name: &str,
+    host_paths: &ExcludeHostPaths,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if name.eq_ignore_ascii_case("SystemRoot") || name.eq_ignore_ascii_case("windir") {
+        return host_paths.system_root().map(str::to_owned);
+    }
+    let &name = MACHINE_VARIABLES
+        .iter()
+        .find(|entry| entry.eq_ignore_ascii_case(name))?;
+    let value = lookup(name)?;
+    if name == "SystemDrive" {
+        return (value.len() == 2 && has_drive_prefix(value.as_bytes())).then_some(value);
+    }
+    local_directory(&value).map(str::to_owned)
+}
 
 /// Splits `REG_MULTI_SZ` data (UTF-16, NUL-separated, double-NUL-terminated) into strings.
 /// Tolerates a missing terminator; empty strings are dropped.
@@ -77,6 +105,7 @@ fn escape(component: &str) -> String {
 /// Converts one entry into a glob. `Err` names why it was skipped.
 pub fn entry_to_glob(
     entry: &str,
+    host_paths: &ExcludeHostPaths,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
     let mut e = entry.trim();
@@ -90,13 +119,17 @@ pub fn entry_to_glob(
     if e.is_empty() {
         return Err("empty entry".into());
     }
-    let e = expand_env(e, lookup).ok_or_else(|| format!("unknown variable in `{entry}`"))?;
-    let (prefix, path) = if let Some(rest) = strip_prefix_ci(&e, "$UserProfile$") {
-        ("Users\\*".to_string(), rest.to_string())
+    let e = expand_env(e, |name| machine_variable(name, host_paths, &lookup))
+        .ok_or_else(|| format!("unsupported or unavailable machine variable in `{entry}`"))?;
+    let (prefix, path) = if let Some(rest) = strip_prefix_ci(&e, r"$UserProfile$\") {
+        let directory = host_paths
+            .profiles_directory()
+            .ok_or_else(|| format!("profiles directory unavailable for `{entry}`"))?;
+        (format!(r"{}\*", globset::escape(directory)), rest)
     } else if e.starts_with('\\') && !e.starts_with("\\\\") {
-        ("?:".to_string(), e.clone())
+        ("?:".to_string(), e.as_str())
     } else if is_drive_absolute(e.as_bytes()) {
-        (e[..2].to_string(), e[2..].to_string())
+        (e[..2].to_string(), &e[2..])
     } else {
         return Err(format!("not an absolute path: `{entry}`"));
     };
@@ -141,15 +174,18 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// All entries of all values, converted; the second list holds skip messages.
+/// The lookup receives only canonical names from the machine-variable allowlist.
+/// SystemRoot and windir both use the supplied host path.
 pub fn to_globs(
     values: &[Vec<u16>],
+    host_paths: &ExcludeHostPaths,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut globs = Vec::new();
     let mut skipped = Vec::new();
     for v in values {
         for entry in parse_multi_sz(v) {
-            match entry_to_glob(&entry, &lookup) {
+            match entry_to_glob(&entry, host_paths, &lookup) {
                 Ok(g) => {
                     if !globs.contains(&g) {
                         globs.push(g);
@@ -175,8 +211,15 @@ mod tests {
         }
     }
 
+    fn host_paths() -> ExcludeHostPaths {
+        ExcludeHostPaths {
+            system_root: Some(r"C:\Windows".into()),
+            profiles_directory: Some(r"E:\Profiles[Local]".into()),
+        }
+    }
+
     fn g(e: &str) -> Result<String, String> {
-        entry_to_glob(e, env)
+        entry_to_glob(e, &host_paths(), env)
     }
 
     fn multi(entries: &[&str]) -> Vec<u16> {
@@ -226,16 +269,34 @@ mod tests {
         assert_eq!(g(r"%windir%\memory.dmp").unwrap(), r"C:\Windows\memory.dmp");
         assert_eq!(
             g(r"$UserProfile$\AppData\Local\Microsoft\Windows\INetCache\* /s").unwrap(),
-            r"Users\*\AppData\Local\Microsoft\Windows\INetCache\**"
+            r"E:\Profiles[[]Local[]]\*\AppData\Local\Microsoft\Windows\INetCache\**"
         );
         assert_eq!(
             g(r"%ProgramData%\{4E1B8C1F-0000}\x").unwrap(),
             r"C:\ProgramData\[{]4E1B8C1F-0000[}]\x"
         );
-        assert!(g(r"%TEMP%\* /s").is_err(), "unknown variable");
+        assert!(g(r"%TEMP%\* /s").is_err(), "unsupported variable");
         assert!(g("relative.txt").is_err());
         assert!(g(r"\\server\share\x").is_err());
         assert!(g(" /s").is_err());
+    }
+
+    #[test]
+    fn unavailable_host_paths_and_user_variables_skip_entries() {
+        let (globs, skipped) = to_globs(
+            &[multi(&[
+                r"%UserProfile%\x",
+                r"%tEmP%\x",
+                r"%LocalAppData%\x",
+                r"%SystemRoot%\x",
+                r"$UserProfile$\x",
+                r"\Pagefile.sys",
+            ])],
+            &ExcludeHostPaths::default(),
+            |name| panic!("unexpected lookup of {name}"),
+        );
+        assert_eq!(globs, [r"?:\Pagefile.sys"]);
+        assert_eq!(skipped.len(), 5);
     }
 
     #[test]
@@ -243,8 +304,13 @@ mod tests {
         let (globs, skipped) = to_globs(
             &[
                 multi(&[r"%SystemRoot%\Temp\* /s", r"\Pagefile.sys", r"%TEMP%\x"]),
-                multi(&[r"C:\Logs\*.log /s", r"%ProgramData%\{guid}\cache.bin"]),
+                multi(&[
+                    r"C:\Logs\*.log /s",
+                    r"%ProgramData%\{guid}\cache.bin",
+                    r"$UserProfile$\AppData\Local\Temp\* /s",
+                ]),
             ],
+            &host_paths(),
             env,
         );
         assert_eq!(skipped.len(), 1, "{skipped:?}");
@@ -268,5 +334,8 @@ mod tests {
         assert!(!hit(r"C:\Logs\a.txt"));
         assert!(hit(r"C:\ProgramData\{guid}\cache.bin"));
         assert!(!hit(r"C:\ProgramData\guid\cache.bin"));
+        assert!(hit(r"E:\Profiles[Local]\anna\AppData\Local\Temp\x"));
+        assert!(!hit(r"E:\Shares\Users\anna\AppData\Local\Temp\x"));
+        assert!(!hit(r"E:\Profiles[Local]\anna\x\AppData\Local\Temp\x"));
     }
 }

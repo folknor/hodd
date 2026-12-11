@@ -64,6 +64,7 @@ pub(crate) enum LiveRead {
     Failed { marked: Option<Bytes> },
 }
 
+#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
 fn not_in_index(id: TreeId) -> Box<RusticError> {
     RusticError::new(
         ErrorKind::Internal,
@@ -73,7 +74,7 @@ fn not_in_index(id: TreeId) -> Box<RusticError> {
 }
 
 /// Deserializes `Option<T>` as `T::default()` if the value is `null`
-// TODO: Use serde_with::DefaultOnNull instead. But this has problems with RON which is used in our integration tests...
+// Repository trees may encode an empty node list as JSON null.
 pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,

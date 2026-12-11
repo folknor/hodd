@@ -80,7 +80,7 @@ pub use crate::{
         config::ConfigOptions,
         key::KeyOptions,
     },
-    error::{ErrorCode, ErrorKind, RusticError, RusticResult, Severity, Status},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
     progress::{
         HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,

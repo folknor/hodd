@@ -10,6 +10,15 @@ use std::process::Command;
 
 use serde_json::Value;
 
+fn hodd_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hodd"));
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+}
+
 struct Env {
     dir: tempfile::TempDir,
 }
@@ -74,7 +83,7 @@ presets = ["pst"]
 
     /// With environment variables (the Linux fake VSS provider reads `HODD_FAKE_VSS*`).
     fn hodd_env(&self, args: &[&str], env: &[(&str, &Path)]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+        let out = hodd_command()
             .args(args)
             .arg("--config")
             .arg(self.config())
@@ -159,7 +168,7 @@ fn full_cycle() {
     assert_eq!(s2["summary"]["files_new"], 0, "{s2}");
 
     // Snapshots carry the run tags; the excluded file is absent.
-    let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+    let out = hodd_command()
         .args(["snapshots", "--json", "--config"])
         .arg(e.config())
         .output()
@@ -331,7 +340,8 @@ fn journal_read_failure_reaches_log_and_status() {
     assert_eq!(e.hodd(&["backup"]).0, 0);
     assert!(e.status()["last_success"].is_object());
 
-    // The journal can still be appended to, but reading it as UTF-8 fails.
+    // A line that is not UTF-8 is skipped with a line-numbered warning; the readable
+    // entries (none here) are used.
     fs::write(e.path("state/runs.jsonl"), b"\xff\n").unwrap();
     let (code, log) = e.hodd(&["backup", "--dry-run"]);
     assert_eq!(code, 0, "{log}");
@@ -343,7 +353,7 @@ fn journal_read_failure_reaches_log_and_status() {
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
-        .find(|warning| warning.contains("reading journal failed"))
+        .find(|warning| warning.starts_with("journal line 1 unreadable"))
         .unwrap_or_else(|| panic!("missing journal warning: {s}"));
     assert!(log.contains(&format!("warn: {warning}")), "{log}");
 }
@@ -504,7 +514,15 @@ fn vss_test_command() {
     assert!(out.contains("Fake Writer"), "{out}");
     assert!(out.contains("aborted     ok"), "{out}");
     assert_eq!(e.vss_log(), vec!["create", "abort"]);
-    assert_eq!(e.hodd(&["vss-test"]).0, 22, "no VSS on Linux");
+    let (code, out) = e.hodd(&["vss-test"]);
+    assert_eq!(code, 22, "{out}");
+    assert!(out.contains("VSS is only available on Windows"), "{out}");
+
+    for mode in ["", "typo"] {
+        let (code, out) = e.hodd_env(&["vss-test"], &[("HODD_FAKE_VSS", Path::new(mode))]);
+        assert_eq!(code, 22, "{out}");
+        assert!(out.contains("invalid HODD_FAKE_VSS"), "{out}");
+    }
 }
 
 /// SIGINT while a hook runs: the hook is killed, status is written, exit 130.
@@ -516,7 +534,7 @@ fn interrupt_exits_130_with_status() {
         "off",
         "[[hook]]\nname = \"slow\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"sleep 30\"]\n",
     );
-    let child = Command::new(env!("CARGO_BIN_EXE_hodd"))
+    let child = hodd_command()
         .args(["backup", "--config"])
         .arg(e.config())
         .stderr(std::process::Stdio::piped())
@@ -581,9 +599,22 @@ fn root_alias_is_rejected_at_run_time() {
 }
 
 #[test]
+fn worker_inherits_verbosity() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    let (code, log) = e.hodd(&["-vv", "backup"]);
+    assert_eq!(code, 0, "{log}");
+    // The worker's own debug line: it gets the level through the job, not its arguments.
+    assert!(log.contains("debug: worker: running job for run"), "{log}");
+    let (code, log) = e.hodd(&["backup"]);
+    assert_eq!(code, 0, "{log}");
+    assert!(!log.contains("debug: worker:"), "{log}");
+}
+
+#[test]
 fn check_config_lists_matches() {
     let e = Env::new();
-    let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+    let out = hodd_command()
         .args(["check-config", "--config"])
         .arg(e.config())
         .args([

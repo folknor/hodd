@@ -4,7 +4,7 @@
 //! each subtree contiguous, a directory before its descendants, logical paths unique,
 //! siblings in `Path` order. Roots are sorted and non-overlapping ([`crate::roots`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -22,59 +22,82 @@ use crate::excludes::ExcludeSet;
 use crate::resolve::{Resolved, Resolver};
 use crate::sys::{self, FileId, Kind, Stat};
 
-/// Most warnings kept verbatim; the rest are only counted.
-const MAX_NOTES: usize = 100;
+const MAX_NOTE_SAMPLES: usize = 5;
 
-/// Warnings collected during the walk (blocked mounts, metadata-only entries). Errors go
-/// through hodd-repo's error count instead.
-#[derive(Debug, Clone, Default)]
-pub struct Notes(Arc<Mutex<NotesInner>>);
-
-#[derive(Debug, Default)]
-struct NotesInner {
-    messages: Vec<String>,
-    total: u64,
-    blocked_roots: Vec<String>,
+/// Warning categories collected during the walk. Entry errors go through hodd-repo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WalkNoteKind {
+    BlockedMount,
+    MetadataOnly,
+    SecurityDescriptor,
+    ExtendedAttributes,
+    SecurityDescriptorAndExtendedAttributes,
+    SaclDropped,
+    Timestamp,
+    OtherWindowsMetadata,
 }
 
+/// A retained warning example. Run-level warnings have no associated path.
+#[derive(Debug, Clone)]
+pub struct WalkNoteSample {
+    pub path: Option<PathBuf>,
+    pub detail: String,
+}
+
+/// The full count and the first few examples of a warning kind.
+#[derive(Debug, Clone, Default)]
+pub struct WalkNoteGroup {
+    pub count: u64,
+    pub samples: Vec<WalkNoteSample>,
+}
+
+/// Warnings collected during the walk, with independent sample limits per kind.
+#[derive(Debug, Clone, Default)]
+pub struct Notes(Arc<Mutex<BTreeMap<WalkNoteKind, WalkNoteGroup>>>);
+
 impl Notes {
-    fn warn(&self, msg: String) {
-        let mut n = self
+    fn warn(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
+        let mut groups = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        n.total += 1;
-        if n.messages.len() < MAX_NOTES {
-            n.messages.push(msg);
+        let group = groups.entry(kind).or_default();
+        group.count += 1;
+        if group.samples.len() < MAX_NOTE_SAMPLES {
+            group.samples.push(WalkNoteSample {
+                path: path.map(Path::to_path_buf),
+                detail: detail.to_owned(),
+            });
         }
     }
 
-    fn blocked_root(&self, root: String) {
-        let mut n = self
-            .0
+    /// Take a snapshot of the warning counts and samples for the caller's diagnostic sink.
+    #[must_use]
+    pub fn groups(&self) -> BTreeMap<WalkNoteKind, WalkNoteGroup> {
+        self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        n.blocked_roots.push(root);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    /// `(first messages, total count)`.
-    #[must_use]
-    pub fn warnings(&self) -> (Vec<String>, u64) {
-        let n = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (n.messages.clone(), n.total)
-    }
-
-    /// Roots that resolved to `Blocked` (counts towards exit 3).
-    #[must_use]
-    pub fn blocked_roots(&self) -> Vec<String> {
-        let n = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        n.blocked_roots.clone()
+    // WinMeta currently supplies strings. Keep unfamiliar messages visible if a
+    // producer adds a warning or changes its wording.
+    fn windows_metadata(&self, path: &Path, detail: &str) {
+        let (kind, path) = if detail.starts_with("SACL access needs SeSecurityPrivilege,") {
+            (WalkNoteKind::SaclDropped, None)
+        } else {
+            let kind = if detail.starts_with("security descriptor and EAs not readable") {
+                WalkNoteKind::SecurityDescriptorAndExtendedAttributes
+            } else if detail.starts_with("security descriptor not read:") {
+                WalkNoteKind::SecurityDescriptor
+            } else if detail.starts_with("extended attributes not read:") {
+                WalkNoteKind::ExtendedAttributes
+            } else {
+                WalkNoteKind::OtherWindowsMetadata
+            };
+            (kind, Some(path))
+        };
+        self.warn(kind, path, detail);
     }
 }
 
@@ -218,10 +241,11 @@ fn timestamp(
     t.and_then(|t| match Timestamp::try_from(t) {
         Ok(t) => Some(t),
         Err(_) => {
-            notes.warn(format!(
-                "{}: {field} timestamp is outside the supported range and was omitted",
-                original.display()
-            ));
+            notes.warn(
+                WalkNoteKind::Timestamp,
+                Some(original),
+                &format!("{field} timestamp is outside the supported range and was omitted"),
+            );
             None
         }
     })
@@ -229,7 +253,7 @@ fn timestamp(
 
 fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node {
     for note in &st.win.notes {
-        notes.warn(format!("{}: {note}", original.display()));
+        notes.windows_metadata(original, note);
     }
     let name = original.file_name().unwrap_or(original.as_os_str());
     let extended_attributes = if st.win.eas.is_empty() {
@@ -331,11 +355,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 }
             }
             Resolved::Blocked(reason) => {
-                let msg = format!("{}: not read ({reason})", original.display());
                 if is_root {
-                    self.shared
-                        .notes
-                        .blocked_root(original.display().to_string());
                     let e = RusticError::new(
                         ErrorKind::InputOutput,
                         "root `{path}` is blocked: {reason}",
@@ -344,7 +364,11 @@ impl<R: Resolver> ShadowWalk<R> {
                     .attach_context("reason", reason);
                     return Some(Err(e));
                 }
-                self.shared.notes.warn(msg);
+                self.shared.notes.warn(
+                    WalkNoteKind::BlockedMount,
+                    Some(&original),
+                    &format!("not read ({reason})"),
+                );
                 emit(st)
             }
             Resolved::Outside => Some(Err(RusticError::new(
@@ -398,9 +422,11 @@ impl<R: Resolver> ShadowWalk<R> {
             }
             Kind::Symlink(target) => (NodeType::from_link(target), None),
             Kind::MetadataOnly(why) => {
-                self.shared
-                    .notes
-                    .warn(format!("{}: metadata only ({why})", original.display()));
+                self.shared.notes.warn(
+                    WalkNoteKind::MetadataOnly,
+                    Some(&original),
+                    &format!("metadata only ({why})"),
+                );
                 (NodeType::File, Some(BackupFile::empty(original.clone())))
             }
             Kind::Special(t) => (t.clone(), None),
@@ -461,6 +487,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noisy_metadata_warnings_preserve_other_groups_and_the_run_warning() {
+        let notes = Notes::default();
+        let path = Path::new("/original/file");
+        for _ in 0..101 {
+            notes.windows_metadata(
+                path,
+                "security descriptor and EAs not readable (access denied)",
+            );
+        }
+        notes.windows_metadata(path, "security descriptor not read: SD error");
+        notes.windows_metadata(path, "extended attributes not read: EA error");
+        notes.windows_metadata(
+            path,
+            "SACL access needs SeSecurityPrivilege, which is not held",
+        );
+
+        let groups = notes.groups();
+        let denied = &groups[&WalkNoteKind::SecurityDescriptorAndExtendedAttributes];
+        assert_eq!(denied.count, 101);
+        assert_eq!(denied.samples.len(), MAX_NOTE_SAMPLES);
+        for kind in [
+            WalkNoteKind::SecurityDescriptor,
+            WalkNoteKind::ExtendedAttributes,
+        ] {
+            let group = &groups[&kind];
+            assert_eq!(group.count, 1);
+            assert_eq!(group.samples[0].path.as_deref(), Some(path));
+        }
+        let sacl = &groups[&WalkNoteKind::SaclDropped];
+        assert_eq!(sacl.count, 1);
+        assert_eq!(sacl.samples[0].path, None);
+    }
+
+    #[test]
     fn unrepresentable_timestamp_is_omitted_with_a_warning() {
         let notes = Notes::default();
         let far_future = SystemTime::UNIX_EPOCH
@@ -476,8 +536,13 @@ mod tests {
             )
             .is_none()
         );
-        let (warnings, total) = notes.warnings();
-        assert_eq!(total, 1);
-        assert!(warnings[0].contains("/original/file: mtime timestamp"));
+        let groups = notes.groups();
+        let group = &groups[&WalkNoteKind::Timestamp];
+        assert_eq!(group.count, 1);
+        assert_eq!(
+            group.samples[0].path.as_deref(),
+            Some(Path::new("/original/file"))
+        );
+        assert!(group.samples[0].detail.starts_with("mtime timestamp"));
     }
 }

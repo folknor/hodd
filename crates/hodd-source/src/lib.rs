@@ -19,7 +19,9 @@ pub mod source;
 pub mod sys;
 pub mod winattrs;
 
-pub use excludes::{ExcludeError, ExcludeRules, ExcludeSet};
+pub use excludes::{
+    ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, WINDOWS_SYSTEM_PRESET,
+};
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
 pub use roots::{RootError, check_aliases, parse_roots};
 pub use source::{BackupFile, BackupReader, Notes, ShadowSource, ShadowWalk};

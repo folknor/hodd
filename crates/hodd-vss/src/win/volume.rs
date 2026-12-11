@@ -8,11 +8,12 @@ use std::path::PathBuf;
 
 use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
 
+use super::com::Budget;
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
     BACKSLASH, BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_mount_reparse,
-    split_components, wide_eq_ascii_ci,
+    split_volume_path, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
 
@@ -88,7 +89,7 @@ fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
 }
 
 /// §6.1: resolves one parsed root to its volume GUID path and volume-relative components.
-pub(crate) fn discover(root: &ParsedPath) -> Result<SourceRoot, Error> {
+pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot, Error> {
     let original = root.original();
     let drive = nul_terminated(&root.drive_root());
     // SAFETY: NUL-terminated.
@@ -98,7 +99,9 @@ pub(crate) fn discover(root: &ParsedPath) -> Result<SourceRoot, Error> {
             root: to_path(&original),
         }));
     }
+    budget.check("CreateFileW")?;
     let h = open_no_follow(&root.verbatim())?;
+    budget.check("GetFileInformationByHandleEx")?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: buffer of the declared size for this information class.
     let ok = unsafe {
@@ -119,6 +122,7 @@ pub(crate) fn discover(root: &ParsedPath) -> Result<SourceRoot, Error> {
     }
     let mut buf = vec![0u16; 512];
     let final_path = loop {
+        budget.check("GetFinalPathNameByHandleW")?;
         // SAFETY: buffer length passed in characters.
         let n = unsafe {
             GetFinalPathNameByHandleW(
@@ -150,19 +154,10 @@ pub(crate) fn discover(root: &ParsedPath) -> Result<SourceRoot, Error> {
     })
 }
 
-/// `\\?\Volume{g}\a\b` → (`\\?\Volume{g}\`, [a, b]).
-fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
-    let close = p.iter().position(|&c| c == u16::from(b'}'))?;
-    let mut volume = p[..=close].to_vec();
-    volume.push(BACKSLASH);
-    let rest = p.get(close + 1..)?;
-    let rel = split_components(rest);
-    Some((volume, rel))
-}
-
 /// The live topology plus the requester's `IsVolumeSupported`.
 pub(crate) struct LiveTopology<'a> {
     pub components: &'a IVssBackupComponents,
+    pub budget: &'a Budget,
 }
 
 const MOUNT_BUF: usize = 32_768;
@@ -171,6 +166,7 @@ impl Topology for LiveTopology<'_> {
     type Error = Error;
 
     fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<u16>>, Error> {
+        self.budget.check("FindFirstVolumeMountPointW")?;
         let z = nul_terminated(volume);
         let mut buf = vec![0u16; MOUNT_BUF];
         // SAFETY: NUL-terminated root, buffer length in characters.
@@ -204,6 +200,7 @@ impl Topology for LiveTopology<'_> {
         loop {
             // SAFETY: the API wrote a NUL-terminated string into `buf`.
             out.push(unsafe { from_pwstr(buf.as_ptr()) });
+            self.budget.check("FindNextVolumeMountPointW")?;
             // SAFETY: as above.
             let ok = unsafe {
                 FindNextVolumeMountPointW(find.0, PWSTR(buf.as_mut_ptr()), MOUNT_BUF as u32)
@@ -223,6 +220,7 @@ impl Topology for LiveTopology<'_> {
     }
 
     fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Error> {
+        self.budget.check("GetVolumeNameForVolumeMountPointW")?;
         let mut full = volume.to_vec();
         full.extend_from_slice(folder);
         if full.last() != Some(&BACKSLASH) {
@@ -246,6 +244,7 @@ impl Topology for LiveTopology<'_> {
     }
 
     fn is_supported(&mut self, volume: &[u16]) -> Result<bool, Error> {
+        self.budget.check("IsVolumeSupported")?;
         let mut z = nul_terminated(volume);
         let mut supported = BOOL(0);
         // SAFETY: NUL-terminated volume name; out pointer derived from a &mut.
@@ -263,8 +262,13 @@ impl Topology for LiveTopology<'_> {
 
 /// §6.2: verifies every crossable edge in its parent shadow; mismatches become
 /// `Blocked(MountChanged)` with a warning.
-pub(crate) fn verify_edges(map: &mut ShadowMap, warnings: &mut Vec<String>) {
+pub(crate) fn verify_edges(
+    map: &mut ShadowMap,
+    warnings: &mut Vec<String>,
+    budget: &Budget,
+) -> Result<(), Error> {
     for edge in map.crossable_edges() {
+        budget.check("VerifyShadowMount")?;
         match read_mount_target(&edge.shadow_folder) {
             Ok(Some(sub)) if wide_eq_ascii_ci(&sub, &nt_volume_name(&edge.child)) => {}
             outcome => {
@@ -282,6 +286,7 @@ pub(crate) fn verify_edges(map: &mut ShadowMap, warnings: &mut Vec<String>) {
             }
         }
     }
+    Ok(())
 }
 
 /// `Ok(None)`: not a mount-point reparse point.
@@ -314,19 +319,4 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
         Some((tag, sub)) if tag == IO_REPARSE_TAG_MOUNT_POINT => Some(sub),
         _ => None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn split() {
-        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        let (v, r) = split_volume_path(&w(r"\\?\Volume{abc}\a\b")).unwrap();
-        assert_eq!(v, w(r"\\?\Volume{abc}\"));
-        assert_eq!(r, vec![w("a"), w("b")]);
-        let (_, r) = split_volume_path(&w(r"\\?\Volume{abc}\")).unwrap();
-        assert!(r.is_empty());
-    }
 }

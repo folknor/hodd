@@ -36,7 +36,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
   a chunker polynomial stock restic's `LoadConfig` accepts (irreducible), of degree 8 to 56
   for the Rabin chunker, and chunk sizes the chunker can use. `open` refuses a config
-  failing it and `ConfigOptions::apply` (so `init` and config changes) never produces one,
+  failing it and `ConfigOptions::apply` (used by `init`) never produces one,
   leaving its argument unchanged on error. `chunker_polynomial` is a `u64`, read from its
   hex string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
 - The Rabin iterator constructs the rolling hash from the same window definition used
@@ -52,11 +52,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Error display and log output substitute guidance placeholders in one pass over the
   template. Inserted context values are copied verbatim and unmatched placeholders
   remain literal.
+- Removed the dormant documentation and issue URLs, severity and status metadata,
+  unused error constructors and setters, and unused error kinds.
 - `format_passed_over_keys` formats the full ids and reasons for skipped key files.
   Repository open errors use it and callers can use it for warnings.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
-  A whole encrypted file (`get_file`, `read_encrypted_full`) that was read but cannot be
+  A whole encrypted file (internal `get_file`, `read_encrypted_full`) that was read but cannot be
   decrypted, decompressed or parsed is C009, and its errors name the file.
 - Blob reads do not trust the index's sizes before the id check: the local backend and
   the cache refuse a range past the end of the file before allocating for it (a cache
@@ -70,6 +72,17 @@ in this directory, copied from upstream). hodd's changes are under the same term
   while a file the backend cannot deliver still fails it. Lookups by id stay strict. The
   filtered and incremental listing variants (`get_matching_snapshots`,
   `update_all_snapshots`, `update_matching_snapshots`) are removed.
+- Removed prefix-ID resolution, snapshot batch lookup and incremental refresh, and the
+  generic repository listing, reading and streaming wrappers. Exact snapshot reads
+  and bounded index streaming remain in use.
+- Removed key-management and config-rewrite commands, repository key accessors and
+  unused key creation options. Key files still decode username and creation time.
+  Init still applies typed `ConfigOptions`, which no longer deserialize and preserve an
+  existing `extra_verify` value when the option is omitted.
+- Removed spinner progress and deprecated ID, time and string-list helpers. Pack IDs
+  use the same incremental SHA-256 over the same byte sequence as whole-file
+  verification. Backends now implement `WriteBackend::create` explicitly, and
+  compression and verification settings are applied directly to the decrypt backend.
 - `init` takes a password only (no master-key-only init, which wrote no key file) and
   writes like restic: everything is built and checked first, the repository must hold
   no config, key or snapshot files, and the config is published before the key. Both go

@@ -166,7 +166,7 @@ impl ConfigFile {
     /// Checks that hodd can use this config and stock restic can open it.
     ///
     /// `open` refuses a config failing this, and `ConfigOptions::apply` refuses to produce
-    /// one, so `init` never publishes one and a config change never saves one.
+    /// one, so `init` never publishes one.
     ///
     /// This checks the decoded config, not Go's JSON decoding of it: a config only a key
     /// holder can write that spells the hex with JSON escapes or repeats a field under

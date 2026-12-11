@@ -86,15 +86,6 @@ impl RusticTime {
 
     /// Best-effort parsing of a string into a `ZonedDateTime`.
     ///
-    /// Uses 00:00 if no time is given and the system timezone if no zone is given.
-    ///
-    /// # Errors
-    pub fn parse_system(s: &str) -> Result<ZonedDateTime, jiff::Error> {
-        Self::parse(s, Time::MIN, TimeZone::system())
-    }
-
-    /// Best-effort parsing of a string into a `ZonedDateTime`.
-    ///
     /// Uses 00:00 if no time is given and UTC if no zone is given.
     ///
     /// # Errors

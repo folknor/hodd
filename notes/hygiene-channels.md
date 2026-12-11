@@ -27,17 +27,6 @@ supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicat
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
 
-## CHN-004 - Walk notes are never logged and are capped before anyone sees them
-
-`Notes::warn` only stores. The source's errors are logged one by one (`worker.rs:35`). The
-101st note appears in no log and no status, only in a count. One deny-ACL folder fills all
-100 slots with "security descriptor and EAs not readable", which pushes out every other
-kind. Notes are assembled ad hoc in three phrasings. The once-per-run "SACL not backed up
-for the rest of this run" note is charged to whichever file hit it first, with that file's
-path. Proposed fix: a typed note enum (`BlockedMount`, `MetadataOnly`, `Sd`, `Ea`,
-`SaclDropped`) grouped by kind with a count and the first N paths, a run-level slot for
-process events, and a hodd-owned sink. (hodd-source)
-
 ## CHN-005 - Data-path events go straight to `log` while per-file errors go through `Progress`
 
 The direct `warn!` sites are `parent.rs:89,95,233,301`, `archiver.rs:201,358` and
@@ -182,15 +171,6 @@ delete the `allow`. (repo-datapath, repo-storage)
 panic on it, which cascades and buries the original panic. **Enforce:** one wrapper type, or
 `disallowed-methods`. (repo-datapath)
 
-## CHN-019 - Repository URLs with credentials may reach stderr and status
-
-`rest::redact` covers only the sites that call it. `Probe::Other(e.to_string())` and
-`warn!("REST error {e}, retrying")` format `reqwest::Error`, whose Display includes the URL.
-The hunter could not verify whether the locked reqwest strips userinfo. If it does not, the
-basic-auth password reaches stderr on every retry and reaches status. Proposed fix: clients
-built with a default `Authorization` header and a userinfo-free `Url`. **Enforce:** a
-`RepoUrl` type without userinfo, or `Redacted<Url>`. (hodd-run, hodd-operator)
-
 ## CHN-020 - Key material and passwords have derived `Debug`
 
 `aespoly1305::Key`, `MasterKey`, `Mac`, `DecryptBackend`, `OpenStatus`, the `Indexed*Status`
@@ -227,8 +207,14 @@ Substitution is now a single pass, and context values are copied verbatim. Two g
 
 **Enforce:** a source-walking test or a builder macro. (repo-storage)
 
-## CHN-023 - Malformed journal lines are skipped with a log-only warning
+## CHN-004 - Windows walk notes are classified from strings, and their delivery depends on the worker result
 
-`crates/hodd/src/journal.rs` (around line 126) skips a JSON line it cannot parse with only a
-`log::warn!`. Status never says the journal was damaged, and reconciliation and parent
-selection act on the remaining lines. (wave-2 lateral finding)
+Walk notes are now grouped per kind with full counts and samples, and the SACL note is
+run-level. Two gaps remain:
+- The Windows producer (`winattrs.rs`, `sys/windows.rs`) still hands over strings, which the
+  source classifies by prefix. Anything unfamiliar falls under `OtherWindowsMetadata`. Typed
+  notes from the producer would remove the prefix matching.
+- Notes collected before a fatal worker failure are lost, because they travel only in
+  `WorkerResult`.
+
+(hodd-source)

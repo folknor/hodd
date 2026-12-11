@@ -16,26 +16,21 @@ use log::info;
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
     backend::{
-        FileType, FindInBackend, ReadBackend, WriteBackend,
+        FileType, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
-        decrypt::{DecryptBackend, DecryptReadBackend, DecryptWriteBackend},
+        decrypt::DecryptBackend,
         node::Node,
     },
     blob::{BlobId, BlobType, PackedId, tree::TreeId},
-    commands::{
-        self,
-        backup::BackupOptions,
-        config::ConfigOptions,
-        key::{KeyOptions, add_current_key_to_repo},
-    },
+    commands::{self, backup::BackupOptions, config::ConfigOptions, key::KeyOptions},
     crypto::aespoly1305::Key,
     error::{ErrorKind, RusticResult},
     index::{GlobalIndex, IndexEntry, ReadGlobalIndex, ReadIndex},
-    progress::{HiddenProgress, NoProgressBars, Progress, ProgressBars, ProgressType},
+    progress::{NoProgressBars, Progress, ProgressBars, ProgressType},
     repofile::{
-        ConfigFile, KeyId, RepoFile, RepoId, SnapshotFile, Tree,
+        ConfigFile, SnapshotFile, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, check_config_framing, find_key},
+        keyfile::{check_config_framing, find_key},
         snapshotfile::{SnapshotId, SnapshotListing},
     },
     repository::credentials::Credentials,
@@ -139,20 +134,6 @@ impl Repository<()> {
 }
 
 impl<S> Repository<S> {
-    /// Start a new progress, which is hidden
-    pub fn progress_hidden(&self) -> Progress {
-        Progress::new(HiddenProgress)
-    }
-
-    /// Start a new progress spinner. Note that this progress doesn't get a length and is not advanced, only finished.
-    ///
-    /// # Arguments
-    ///
-    /// * `prefix` - The prefix of the progress
-    pub fn progress_spinner(&self, prefix: &str) -> Progress {
-        self.pb.progress(ProgressType::Spinner, prefix)
-    }
-
     /// Start a new progress which counts something
     ///
     /// # Arguments
@@ -162,12 +143,13 @@ impl<S> Repository<S> {
         self.pb.progress(ProgressType::Counter, prefix)
     }
 
+    // Backup requests byte progress from the caller-supplied progress provider.
     /// Start a new progress which counts bytes
     ///
     /// # Arguments
     ///
     /// * `prefix` - The prefix of the progress
-    pub fn progress_bytes(&self, prefix: &str) -> Progress {
+    pub(crate) fn progress_bytes(&self, prefix: &str) -> Progress {
         self.pb.progress(ProgressType::Bytes, prefix)
     }
 
@@ -222,18 +204,17 @@ impl<S> Repository<S> {
         // Read once: every key is tried against these same bytes.
         let stored = self.be.read_full(FileType::Config, &config_id)?;
         check_config_framing(&stored)?;
-        let (key, key_id, passed_over) = match credentials {
+        let (key, passed_over) = match credentials {
             Credentials::Password(password) => {
                 let found = find_key(&self.be, password, &stored)?;
                 info!("repository {}: password is correct.", self.name);
-                (found.key, Some(found.id), found.passed_over)
+                (found.key, found.passed_over)
             }
             Credentials::Masterkey(key) => (
                 key.key().map_err(|problem| {
                     RusticError::new(ErrorKind::Credentials, "The master key {problem}.")
                         .attach_context("problem", problem)
                 })?,
-                None,
                 Vec::new(),
             ),
         };
@@ -250,7 +231,7 @@ impl<S> Repository<S> {
                 })
             })
             .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
-        let mut open = self.open_raw(key, key_id, config)?;
+        let mut open = self.open_raw(key, config)?;
         open.status.passed_over = passed_over;
         Ok(open)
     }
@@ -280,8 +261,8 @@ impl<S> Repository<S> {
         key_opts: &KeyOptions,
         config_opts: &ConfigOptions,
     ) -> RusticResult<Repository<OpenStatus>> {
-        let (key, key_id, config) = commands::init::init(&self, password, key_opts, config_opts)?;
-        self.open_raw(key, Some(key_id), config)
+        let (key, config) = commands::init::init(&self, password, key_opts, config_opts)?;
+        self.open_raw(key, config)
     }
 
     /// Open the repository with given [`Key`] and [`ConfigFile`].
@@ -298,12 +279,7 @@ impl<S> Repository<S> {
     /// # Errors
     ///
     /// * If the config fails [`ConfigFile::validate`]
-    fn open_raw(
-        mut self,
-        key: Key,
-        key_id: Option<KeyId>,
-        config: ConfigFile,
-    ) -> RusticResult<Repository<OpenStatus>> {
+    fn open_raw(mut self, key: Key, config: ConfigFile) -> RusticResult<Repository<OpenStatus>> {
         config.validate()?;
 
         let cache = (!self.opts.no_cache)
@@ -324,7 +300,6 @@ impl<S> Repository<S> {
         let open = OpenStatus {
             dbe,
             config,
-            key_id,
             passed_over: Vec::new(),
         };
 
@@ -336,86 +311,17 @@ impl<S> Repository<S> {
             status: open,
         })
     }
-
-    /// List all file [`Id`]s of a [`FileType`] which are present in the repository
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn list<T: RepoId>(&self) -> RusticResult<impl Iterator<Item = T>> {
-        Ok(self.be.list(T::TYPE)?.into_iter().map(Into::into))
-    }
-
-    /// Searches for matching ids of a [`FileType`] which are present in the repository
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The list of (parts of the) ids of the snapshots
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn find_ids<I: RepoId, T: AsRef<str>>(
-        &self,
-        ids: &[T],
-    ) -> RusticResult<impl Iterator<Item = I>> {
-        Ok(self.be.find_ids(I::TYPE, ids)?.into_iter().map(I::from))
-    }
 }
 
 impl<S: Open> Repository<S> {
-    /// Add a new key to the repository
-    ///
-    /// # Arguments
-    ///
-    /// * `pass` - The password to use for the new key
-    /// * `opts` - The options to use for the new key
-    ///
-    /// # Errors
-    ///
-    /// * If the key could not be serialized.
-    pub fn add_key(&self, pass: &str, opts: &KeyOptions) -> RusticResult<KeyId> {
-        add_current_key_to_repo(self, opts, pass)
-    }
-
-    /// Update the repository config by applying the given [`ConfigOptions`]
-    ///
-    /// # Arguments
-    ///
-    /// * `opts` - The options to apply
-    ///
-    /// # Errors
-    ///
-    /// * If the version is not supported
-    /// * If the version is lower than the current version
-    /// * If compression is set for a v1 repo
-    /// * If the compression level is not supported
-    /// * If the size is too large
-    /// * If the min pack size tolerance percent is wrong
-    /// * If the max pack size tolerance percent is wrong
-    /// * If the file could not be serialized to json.
-    pub fn apply_config(&mut self, opts: &ConfigOptions) -> RusticResult<bool> {
-        commands::config::apply_config(self, opts)
-    }
-
     /// Get the repository configuration
     pub fn config(&self) -> &ConfigFile {
         &self.status.open_status().config
     }
 
-    /// Set the repository configuration
-    pub(crate) fn set_config(&mut self, config: ConfigFile) {
-        self.status.open_status_mut().config = config;
-    }
-
     // TODO: add documentation!
     pub(crate) fn dbe(&self) -> &DecryptBackend<Key> {
         &self.status.open_status().dbe
-    }
-
-    /// Get the [`KeyId`] of the key used to open the repository
-    pub fn key_id(&self) -> &Option<KeyId> {
-        &self.status.open_status().key_id
     }
 
     /// Key files [`Repository::open`] passed over before the key that opened the
@@ -431,43 +337,6 @@ impl<S: Open> Repository<S> {
         &self.status.open_status().passed_over
     }
 
-    /// Get the [`MasterKey`] used to open the repository
-    pub fn key(&self) -> MasterKey {
-        MasterKey::from_key(*self.status.open_status().dbe.key())
-    }
-
-    /// Delete the key with the given id
-    ///
-    /// # Errors
-    ///
-    /// * If the key could not be removed.
-    pub fn delete_key(&self, id: &KeyId) -> RusticResult<()> {
-        if self.key_id().as_ref() == Some(id) {
-            return Err(RusticError::new(
-                ErrorKind::Repository,
-                "Cannot remove the currently used key",
-            ));
-        }
-        self.dbe().remove(FileType::Key, id, false)
-    }
-
-    /// Get the given snapshots.
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The ids of the snapshots to get
-    ///
-    /// # Notes
-    ///
-    /// `ids` may contain part of snapshots id which will be resolved.
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn get_snapshots<T: AsRef<str>>(&self, ids: &[T]) -> RusticResult<Vec<SnapshotFile>> {
-        self.update_snapshots(Vec::new(), ids)
-    }
-
     /// Reads the snapshot with exactly this id: no prefix lookup, no listing.
     ///
     /// # Errors
@@ -475,31 +344,6 @@ impl<S: Open> Repository<S> {
     /// * If the snapshot file cannot be read or decoded.
     pub fn get_snapshot(&self, id: &SnapshotId) -> RusticResult<SnapshotFile> {
         SnapshotFile::from_backend(self.dbe(), id)
-    }
-
-    /// Update the given snapshots.
-    ///
-    /// # Arguments
-    ///
-    /// * `current` - The existing snapshots
-    /// * `ids` - The ids of the snapshots to get
-    ///
-    /// # Notes
-    ///
-    /// `ids` may contain part of snapshots id which will be resolved.
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn update_snapshots<T: AsRef<str>>(
-        &self,
-        current: Vec<SnapshotFile>,
-        ids: &[T],
-    ) -> RusticResult<Vec<SnapshotFile>> {
-        let p = self.progress_counter("getting snapshots...");
-        let result = SnapshotFile::update_from_ids(self.dbe(), current, ids, &p);
-        p.finish();
-        result
     }
 
     /// Reads every snapshot file in the repository.
@@ -584,64 +428,6 @@ impl<S: Open> Repository<S> {
             pb: self.pb,
             status,
         }
-    }
-
-    /// Read a given [`RepoFile`]
-    ///
-    /// # Errors
-    ///
-    /// If the file cannot be read or processed
-    ///
-    /// # Returns
-    ///
-    /// The file
-    pub fn get_file<F: RepoFile>(&self, id: &F::Id) -> RusticResult<F> {
-        self.dbe().get_file(id)
-    }
-
-    /// Read all files of a given [`RepoFile`]
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Returns
-    ///
-    /// An iterator over all files of the given type
-    ///
-    /// # Note
-    ///
-    /// The result is not sorted and may come in random order!
-    pub fn stream_files<F: RepoFile>(
-        &self,
-    ) -> RusticResult<impl Iterator<Item = RusticResult<(F::Id, F)>>> {
-        Ok(self
-            .dbe()
-            .stream_all::<F>(&self.progress_hidden())?
-            .into_iter())
-    }
-
-    /// Read the files [`RepoFile`] of a given list of IDs.
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Returns
-    ///
-    /// An iterator over the resulting files of the given type
-    ///
-    /// # Note
-    ///
-    /// The result is not sorted and may come in random order!
-    pub fn stream_files_list<F: RepoFile>(
-        &self,
-        list: Vec<F::Id>,
-    ) -> RusticResult<impl Iterator<Item = RusticResult<(F::Id, F)>>> {
-        Ok(self
-            .dbe()
-            .stream_list::<F>(list, &self.progress_hidden())?
-            .into_iter())
     }
 }
 
@@ -816,7 +602,12 @@ impl<S: IndexedFull> Repository<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Id, backends::LocalBackend, repofile::configfile::RepositoryId};
+    use crate::{
+        Id,
+        backends::LocalBackend,
+        crypto::{CryptoKey, hasher::hash},
+        repofile::{MasterKey, configfile::RepositoryId},
+    };
 
     /// An irreducible polynomial of degree 53, as init draws.
     const POLY: u64 = 0x003D_A335_8B4D_C173;
@@ -830,7 +621,10 @@ mod tests {
         let master = MasterKey::new();
         let credentials = Credentials::Masterkey(master.clone());
         repo.be.create()?;
-        commands::config::save_config(&repo, config, master.key().unwrap())?;
+        let plain = serde_json::to_vec(config).unwrap();
+        let stored = master.key().unwrap().encrypt_data(&plain)?;
+        repo.be
+            .write_new(FileType::Config, &hash(&stored), stored.into())?;
         Ok(repo.open(&credentials).unwrap_err().display_log())
     }
 

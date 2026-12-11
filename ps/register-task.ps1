@@ -30,30 +30,12 @@ param(
     [string]$Config = 'C:\ProgramData\hodd\hodd.toml',
     [string]$TaskName = 'hodd backup',
     [string]$TaskPath = '\hodd\',
-    # Overrides `[backup] max-runtime` from the config (same syntax: 6h, 90m, 1h30m).
+    # Overrides the runtime used to calculate the task limit only.
     [string]$MaxRuntime = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
-
-function ConvertTo-Minutes([string]$text) {
-    $t = $text.Trim()
-    if ($t -notmatch '^(\d+[dhms])+$') {
-        throw "cannot parse duration '$text' (use e.g. 6h, 90m, 1h30m)"
-    }
-    $minutes = 0.0
-    foreach ($m in [regex]::Matches($t, '(\d+)([dhms])')) {
-        $n = [double]$m.Groups[1].Value
-        switch ($m.Groups[2].Value) {
-            'd' { $minutes += $n * 1440 }
-            'h' { $minutes += $n * 60 }
-            'm' { $minutes += $n }
-            's' { $minutes += $n / 60 }
-        }
-    }
-    [math]::Ceiling($minutes)
-}
 
 # Always quote the argument, doubling backslashes before quotes and at the end as required
 # by the Windows command-line parser. In particular, a trailing backslash must not escape
@@ -84,22 +66,20 @@ function Quote-WindowsCommandLineArgument([string]$Argument) {
 if (-not (Test-Path -LiteralPath $Exe)) { throw "hodd not found at $Exe" }
 if (-not (Test-Path -LiteralPath $Config)) { throw "config not found at $Config" }
 
-if ($MaxRuntime -eq '') {
-    # The [backup] table's max-runtime, else hodd's default.
-    $MaxRuntime = '6h'
-    $inBackup = $false
-    foreach ($line in Get-Content -LiteralPath $Config) {
-        if ($line -match '^\s*\[(.+?)\]\s*$') { $inBackup = ($Matches[1].Trim() -eq 'backup'); continue }
-        if ($inBackup -and $line -match '^\s*max-runtime\s*=\s*["'']([^"'']+)["'']') {
-            $MaxRuntime = $Matches[1]
-        }
-    }
+# Validate the config and ask hodd for the complete Task Scheduler limit.
+$checkArgs = @('check-config', '--config', $Config, '--task-time-limit')
+if ($MaxRuntime -ne '') {
+    $checkArgs += "--task-max-runtime=$MaxRuntime"
 }
-$limit = New-TimeSpan -Minutes ((ConvertTo-Minutes $MaxRuntime) + 30)
-
-# Check the config parses before scheduling it.
-& $Exe check-config --config $Config | Out-Null
+$limitOutput = & $Exe @checkArgs
 if ($LASTEXITCODE -ne 0) { throw "hodd check-config failed ($LASTEXITCODE)" }
+
+$limitMinutes = 0
+if (-not [int]::TryParse([string]$limitOutput, [System.Globalization.NumberStyles]::None,
+        [System.Globalization.CultureInfo]::InvariantCulture, [ref]$limitMinutes) -or $limitMinutes -le 0) {
+    throw 'hodd check-config did not return a supported task time limit in minutes'
+}
+$limit = New-TimeSpan -Minutes $limitMinutes
 
 $configArgument = Quote-WindowsCommandLineArgument $Config
 $action = New-ScheduledTaskAction -Execute $Exe -Argument "backup --config $configArgument"

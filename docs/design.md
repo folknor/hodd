@@ -98,8 +98,10 @@ Consequences:
   8.3 names) that string comparison can't see. Overlaps are never coalesced. As built:
   `hodd_source::check_aliases`, run by the supervisor before anything else; the ids come
   from opening each root and each ancestor with the OS resolving links (on Unix
-  `stat`, so the check also runs, and is tested, on Linux with symlinks). A root that
-  can't be opened is skipped there and reported by the walk. An alias is exit 1.
+  `stat`, so the check also runs, and is tested, on Linux with symlinks). When a root or
+  one of its ancestors can't be resolved, the supervisor warns that the alias check for
+  that root was skipped; overlap detection covers the chains it could resolve. An alias
+  is exit 1.
 - A subdirectory root (`D:\Shares\Timpex`) is emitted as a dir entry before its children,
   so its ACL is kept. A drive root (`C:\`) is left to the synthesised `C` node. Test this
   representation explicitly. Like restic, volume roots get no generic attributes.
@@ -326,9 +328,12 @@ event-log = true
   original path with `globset` after normalising `\` → `/`. Matching is pure string code,
   so it is tested on Linux.
 - Commands are argv arrays, never shell strings, and must hold no secrets (event 4688 logs
-  argv). Hooks get `HODD_RUN_ID`, `HODD_PHASE`, `HODD_RESULT` and `HODD_MANIFEST` in env,
-  never the password. A hook runs with its run directory (`<state-dir>\runs\<run_id>`) as
-  working directory, and `HODD_MANIFEST` is an absolute path. On Windows each hook runs
+  argv). A hook starts from a cleared environment: only an allowlist of the supervisor's
+  variables is passed through (the list lives in `crates/hodd/src/hooks.rs`), plus
+  `HODD_RUN_ID`, `HODD_PHASE` and `HODD_RESULT`, and `HODD_MANIFEST` only for a hook with
+  `manifest = true`; never the password. A hook runs with its run directory
+  (`<state-dir>\runs\<run_id>`) as working directory, and `HODD_MANIFEST` is an absolute
+  path. On Windows each hook runs
   in a kill-on-close job, so processes it starts are stopped with it (work already handed
   to a service, such as a SQL Server backup, is not). A hook is bounded by the smaller of
   its timeout and what is left of the run; after a kill hodd waits a short, fixed grace
@@ -340,6 +345,9 @@ event-log = true
   so a missing database is the hook's failure, not something a glob would notice. A
   missing or wrong-`run_id` manifest counts as a hook failure.
 - `hodd check-config` prints the compiled excludes and tests given paths against them.
+  It resolves the host directories (§4.1) as a backup on the same host would, so the
+  host-rooted preset patterns it shows are the run's. `--task-time-limit [--task-max-runtime
+  DURATION]` instead prints the scheduled task's limit in whole minutes (§6.5).
 - Glob anchoring: a pattern with a drive (`D:\...`) or a leading separator is absolute;
   any other pattern matches at any depth (`pagefile.sys` = `**\pagefile.sys`). `*` stops
   at a separator, `**` does not.
@@ -359,21 +367,32 @@ event-log = true
 
 ### 4.1 Presets (compiled in)
 
-- `windows-system`: `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `C:\Windows\Installer`,
-  `C:\Windows\WinSxS`, `C:\Windows\SoftwareDistribution\Download`, `C:\Windows\Temp`,
-  `*\$Recycle.Bin`, `*\System Volume Information`. On Windows also the entries of
-  `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read at run
-  time by the supervisor and sent in the job as `system_globs`. Mapping
-  (`hodd-source/src/fntb.rs`, pure and tested on Linux): `%VAR%` expanded from the
-  supervisor's environment (an unknown variable skips the entry with a warning);
-  `dir\* /s` and `dir\*.* /s` → `dir\**` (the directory itself stays, empty);
-  `dir\*.x /s` → `dir\**\*.x`; `*.*` → `*`; a driveless `\x` → `?:\x` (every volume);
-  `$UserProfile$\x` → `Users\*\x` at any depth; `[ ] { }` escaped. An entry whose glob
-  doesn't compile is skipped with a warning in status. `hodd check-config` does not read
-  the registry, so these globs are not in its output.
-- `user-caches`: `Users\*\AppData\Local\Temp`, Chrome/Edge/Firefox cache dirs,
-  `INetCache`, Office file cache.
-- `onedrive`: `Users\*\OneDrive*`.
+Some presets are **host-rooted**: their patterns hang off a directory of the host, which
+the supervisor resolves before sending the rules in the job (`host_paths`): the system
+root (the machine Windows directory) and the profiles directory (the expanded
+`ProfileList\ProfilesDirectory` value). When a directory is unavailable (and always off
+Windows) the patterns that depend on it are omitted, and on Windows the run warns, per
+preset, how many were dropped. The preset lists themselves live in
+`crates/hodd-source/src/excludes.rs`.
+
+- `windows-system`: `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `*\$Recycle.Bin`,
+  `*\System Volume Information` anywhere, and `Installer`, `WinSxS`,
+  `SoftwareDistribution\Download`, `Temp` under the system root. On Windows also the
+  entries of `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read
+  at run time by the supervisor and sent in the job as `system_globs`. Mapping
+  (`hodd-source/src/fntb.rs`, pure and tested on Linux): only machine-scope variables on
+  an allowlist are expanded (`%SystemRoot%` and `%windir%` from the resolved system root,
+  the rest from the supervisor's environment; the list is in `fntb.rs`); a user-scope,
+  unknown or unavailable variable skips the entry with a warning; `dir\* /s` and
+  `dir\*.* /s` → `dir\**` (the directory itself stays, empty); `dir\*.x /s` →
+  `dir\**\*.x`; `*.*` → `*`; a driveless `\x` → `?:\x` (every volume);
+  `$UserProfile$\x` → `<profiles directory>\*\x` (skipped with a warning when the
+  profiles directory is unavailable); `[ ] { }` escaped. An entry whose glob doesn't
+  compile is skipped with a warning in status. `hodd check-config` does not read the
+  registry value, so these globs are not in its output.
+- `user-caches`: under the profiles directory, `*\AppData\Local\Temp`,
+  Chrome/Edge/Firefox cache dirs, `INetCache`, Office file cache.
+- `onedrive`: `*\OneDrive*` under the profiles directory.
 - `pst`: `**\*.pst`, `**\*.ost`.
 - `sql-data`: `**\*.mdf`, `**\*.ndf`, `**\*.ldf` (taken as native backups by the hook).
 
@@ -417,14 +436,22 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   original roots plus the serialised resolver state (the snapshot devices and mount
   edges from `SnapshotSet::map()`, or "live"), serialisable exclude rules (compiled in
   the worker),
-  tags incl. `hodd-run=<uuid>`, explicit parent id, privileges to enable.
+  tags incl. `hodd-run=<uuid>`, explicit parent id, the supervisor's log verbosity, and a
+  required cache path. The job carries a protocol version and the hodd release; a worker
+  refuses a job whose version or release differs from its own, and unknown or missing
+  fields fail parsing (`crates/hodd/src/protocol.rs`). The worker owns its privilege list
+  (§6.5); it is not in the job.
   The password goes through the anonymous pipe, never argv or env. As built (M2): the
   resolver is `{"kind":"live"}`, `{"kind":"shadow","map":...}` (the `ShadowMap` itself,
   serialised through hodd-vss's optional `serde` feature; deserialising it runs
   `ShadowMap::validate`, so a job with an inconsistent map is refused) or
   `{"kind":"prefix",...}` (only the Linux test provider, §6.2).
 - The worker writes newline-delimited JSON progress and a final result (snapshot id,
-  summary, errors) to stdout. The supervisor drains it concurrently.
+  summary, errors, warnings) to stdout. The supervisor drains it concurrently. A warning
+  that must survive a run ending without a final result (privileges that could not be
+  enabled, reported before the repository is opened) goes out at once as its own
+  `warning` message; warnings only known at the end (walk notes, the parent warning)
+  ride in the result.
 - The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
   handle is not inheritable, so the worker can't outlive a crashed supervisor. As built
   (M1), the worker is spawned with std's `Command` and assigned with
@@ -527,6 +554,14 @@ As built (M1):
   cannot undo a commit, so `on-failure` matters only for `before-snapshot` hooks.
 - Snapshot ids in status and the journal are full 64-hex ids (rustic's `Id` `Display`
   is the 8-character short form, which M1 recorded by mistake).
+- Journal damage (a malformed line, such as a torn write, or one that is not UTF-8) is a
+  status warning naming the line number; the readable entries are still used for
+  reconciliation and parent selection. Only a journal that cannot be read at all skips
+  both, with a warning.
+- Walk notes (blocked mount folders, metadata-only entries, unreadable security
+  descriptors or EAs, omitted timestamps, ...) are reported per kind: one status warning
+  each, with the full count and a few sample paths. The dropped-SACL note is run-level
+  and carries no path.
 
 As built (M2):
 
@@ -539,13 +574,18 @@ As built (M2):
   `SnapshotSet::for_paths` with `ComSecurity::LocalRequester`; elsewhere it is a test
   fake driven by `HODD_FAKE_VSS` (`ok` / `fail` / `hang`), `HODD_FAKE_VSS_SHADOW` and
   `HODD_FAKE_VSS_LOG`, not compiled on Windows. Without `HODD_FAKE_VSS` it reports "VSS is
-  only available on Windows".
+  only available on Windows"; an empty or unknown value fails the create with a message
+  naming the accepted values.
 - `vss-writers`: `strict` = no named writer, every writer must be healthy
   (`others: Fail`); `lenient` = unhealthy writers are warnings (`others: Warn`); a list =
   those writers required (by name, or by class id when the entry is a GUID), others warn.
 - The set is released after the worker has exited or been killed and reaped, for every
   exit path after step 4 (worker failure, deadline, Ctrl-C), before the after hooks: `complete()` only if the worker reported `committed` (so never for a
-  dry run), else `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. Expiry:
+  dry run), else `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. One
+  deadline is taken before the helper starts; the supervisor waits for the remaining time
+  to it, and `complete()` receives it (`SnapshotSet::complete_by`) so hodd-vss's own
+  asynchronous waits end by then too (design-vss.md §4.2). `vss-cleanup-timeout` stays
+  hodd's watchdog: synchronous COM calls can still outlast it. Expiry:
   `vss_release = "unfinished"`, `cleanup = "vss-unfinished"`, the exit code is unchanged
   (a committed run stays 0/3). A stuck worker: the set is leaked on purpose
   (`std::mem::forget`, so `SnapshotSet`'s `Drop` does not signal abort),
@@ -652,13 +692,16 @@ insertion string for any id.
   `MultipleInstancesPolicy = IgnoreNew`, `StartWhenAvailable = false` (no catch-up start
   that could land in the maintenance window), `ExecutionTimeLimit` = max-runtime + 30 min,
   `DisallowStartIfOnBatteries = false`. Lifetime guarantees come from the job object and
-  the `no-start-after` check (§6.2 step 1), not from task settings. The worker enables
-  SeBackupPrivilege and SeSecurityPrivilege (`AdjustTokenPrivileges`) before walking.
+  the `no-start-after` check (§6.2 step 1), not from task settings. The worker tries to
+  enable SeBackupPrivilege and SeSecurityPrivilege (`AdjustTokenPrivileges`) before
+  opening the repository; the names it could not enable reach status as a warning.
   As built: `ps/register-task.ps1 -At 22:00 [-Exe ...] [-Config ...] [-MaxRuntime 6h]`
-  (Windows PowerShell 5.1, elevated). It reads `max-runtime` from the config's
-  `[backup]` table unless given, runs `hodd check-config` first, registers the task under
-  `\hodd\` with the settings above and `backup --config "<path>"` as the only arguments,
-  and registers the event source.
+  (Windows PowerShell 5.1, elevated). It validates the config and takes the task limit
+  from `hodd check-config --task-time-limit` (whole minutes, rounded up, including the
+  backstop margin). `-MaxRuntime` is passed on as `--task-max-runtime` and only changes
+  that limit: the run itself still stops at the config's `max-runtime`. The script
+  registers the task under `\hodd\` with the settings above and `backup --config
+  "<path>"` as the only arguments, and registers the event source.
 - Acceptance: enumeration, metadata and reads under SYSTEM on a deny-ACL fixture
   (Everyone: deny on a folder). The privileged open has to cover the directory walk too,
   not just content reads.
@@ -675,7 +718,9 @@ insertion string for any id.
 - Repository-missing classification: rustic_backend's config probe throws the HTTP status
   away (`rest.rs:235-249`). Before opening, hodd's supervisor makes its own `HEAD
   <url>/config` with the same credentials and classifies 404 → exit 10, 401/403 → 1,
-  other → 1. The race between that probe and the open only matters if the repo is
+  other → 1. Transient failures (timeouts, connection errors, retryable statuses) are
+  retried under the repository's retry policy (`[repository] options` `retry`) before
+  they are classified. The race between that probe and the open only matters if the repo is
   deleted in between, which append-only rules out.
 - **hodd-repo (like rustic_core) writes no lock files** (`backend.rs:50`: `FileType` has no lock variant).
   So restic's prune can't see a hodd backup, and a backup that runs during prune can
@@ -769,6 +814,8 @@ hodd password set  [--config PATH]                            # stdin/console ->
 hodd init          [--config PATH]                            # owner only: init repo
 hodd snapshots     [--config PATH] [--json]                   # convenience listing
 hodd check-config  [--config PATH] [--test-path P ...]        # parse, show excludes, test paths
+hodd check-config  [--config PATH] --task-time-limit [--task-max-runtime DURATION]
+                                                              # print the task limit in minutes
 hodd vss-test      [--config PATH]                            # create + abort a set, print writers
 hodd worker                                                   # hidden; job on stdin
 ```
@@ -843,11 +890,16 @@ the Linux tests spawn the real binary as supervisor and worker.
   records the original paths; iterator ordering with empty dirs, odd names, a `Blocked`
   subdirectory.
 - End-to-end: worker plus a supervisor using the Linux `Platform` against `rest-server
-  --append-only --private-repos` on localhost, then `restic check`, `restic ls`,
+  --append-only --no-auth` on localhost (the fixture tests interop, not the per-host
+  users of production's `--private-repos`), then `restic check`, `restic ls`,
   `restic restore`, `restic cat snapshot` (run tag, `error_count`), and a
-  parent/incremental run. Lost-reply handling is owned by `crates/hodd/src/rest.rs`;
-  uncertain writes are read back and compared there. The integration scenario is maintained
-  in `crates/hodd/tests/rest_server.rs`.
+  parent/incremental run. Lost-reply handling is owned by `crates/hodd/src/rest.rs`: an
+  uncertain `write_new` (the files written once at init or key creation; the list is in
+  `rest.rs`) is read back and compared there. Everything written through `write_bytes`,
+  snapshot files included, has no readback; a lost reply to the snapshot write leaves
+  `commit = unknown`, and the next run's reconciliation (§6.2 step 2) finds the
+  snapshot by its run tag. The integration scenario is maintained in
+  `crates/hodd/tests/rest_server.rs`.
 - Supervisor VSS behaviour (modes, `complete` only after commit, `abort` otherwise, the
   bounded release, `vss-test`) through the Linux fake provider; Ctrl-C (SIGINT during a
   hook → 130 with status); the root alias check with symlinks.

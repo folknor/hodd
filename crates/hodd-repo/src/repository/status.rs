@@ -1,19 +1,14 @@
 use bytes::Bytes;
 
 use crate::{
-    BlobId, Id, RusticResult,
-    backend::decrypt::DecryptBackend,
-    crypto::aespoly1305::Key,
-    index::GlobalIndex,
-    repofile::{ConfigFile, KeyId},
+    BlobId, Id, RusticResult, backend::decrypt::DecryptBackend, crypto::aespoly1305::Key,
+    index::GlobalIndex, repofile::ConfigFile,
 };
 
 /// A repository which is open, i.e. the password has been checked and the decryption key is available.
 pub trait Open {
     /// Get the open status
     fn open_status(&self) -> &OpenStatus;
-    /// Get the mutable open status
-    fn open_status_mut(&mut self) -> &mut OpenStatus;
     /// Get the open status
     fn into_open_status(self) -> OpenStatus;
 }
@@ -62,17 +57,12 @@ pub struct OpenStatus {
     pub(super) dbe: DecryptBackend<Key>,
     /// The [`ConfigFile`]
     pub(super) config: ConfigFile,
-    /// The [`KeyId`] of the used key
-    pub(super) key_id: Option<KeyId>,
     /// Key files the password open passed over, with why (`Repository::passed_over_keys`)
     pub(super) passed_over: Vec<(Id, String)>,
 }
 
 impl Open for OpenStatus {
     fn open_status(&self) -> &OpenStatus {
-        self
-    }
-    fn open_status_mut(&mut self) -> &mut OpenStatus {
         self
     }
     fn into_open_status(self) -> OpenStatus {
@@ -92,9 +82,6 @@ pub struct IndexedTreesStatus {
 impl Open for IndexedTreesStatus {
     fn open_status(&self) -> &OpenStatus {
         &self.open
-    }
-    fn open_status_mut(&mut self) -> &mut OpenStatus {
-        &mut self.open
     }
     fn into_open_status(self) -> OpenStatus {
         self.open
@@ -119,9 +106,6 @@ pub struct IndexedIdsStatus {
 impl Open for IndexedIdsStatus {
     fn open_status(&self) -> &OpenStatus {
         &self.open
-    }
-    fn open_status_mut(&mut self) -> &mut OpenStatus {
-        &mut self.open
     }
     fn into_open_status(self) -> OpenStatus {
         self.open
@@ -169,9 +153,6 @@ pub struct IndexedFullStatus {
 impl Open for IndexedFullStatus {
     fn open_status(&self) -> &OpenStatus {
         &self.open
-    }
-    fn open_status_mut(&mut self) -> &mut OpenStatus {
-        &mut self.open
     }
     fn into_open_status(self) -> OpenStatus {
         self.open

@@ -54,6 +54,7 @@ pub struct KeyFile {
     pub hostname: Option<String>,
 
     /// User which created the key
+    // Restic key files can supply this metadata when hodd opens an existing repository.
     pub username: Option<String>,
 
     #[serde_as(as = "Option<RusticTime>")]
@@ -180,8 +181,6 @@ impl KeyFile {
     /// * `key` - The key to use for encryption
     /// * `passwd` - The password to use for the key derivation function
     /// * `hostname` - The hostname to use for the [`KeyFile`]
-    /// * `username` - The username to use for the [`KeyFile`]
-    /// * `with_created` - Whether to set the creation time of the [`KeyFile`] to the current time
     ///
     /// # Errors
     ///
@@ -195,8 +194,6 @@ impl KeyFile {
         key: Key,
         passwd: &impl AsRef<[u8]>,
         hostname: Option<String>,
-        username: Option<String>,
-        with_created: bool,
     ) -> RusticResult<Self> {
         let masterkey = MasterKey::from_key(key);
         let params = Params::RECOMMENDED;
@@ -227,12 +224,12 @@ impl KeyFile {
 
         Ok(Self {
             hostname,
-            username,
+            username: None,
             kdf: "scrypt".to_string(),
             n: 2_u32.pow(u32::from(params.log_n())),
             r: params.r(),
             p: params.p(),
-            created: with_created.then(ZonedDateTime::now),
+            created: None,
             data,
             salt,
         })
@@ -363,6 +360,7 @@ pub(crate) fn find_key<B: ReadBackend>(
                 if key.decrypt_data(config).is_ok() {
                     return Ok(FoundKey {
                         key,
+                        #[cfg(test)]
                         id: KeyId::from(*id),
                         passed_over: findings,
                     });
@@ -416,7 +414,8 @@ pub(crate) fn find_key<B: ReadBackend>(
 pub(crate) struct FoundKey {
     /// The master key.
     pub(crate) key: Key,
-    /// The key file holding it.
+    // Key selection tests assert which file matched the config.
+    #[cfg(test)]
     pub(crate) id: KeyId,
     /// Key files listed before it that could not be used, with why.
     pub(crate) passed_over: Vec<(Id, String)>,

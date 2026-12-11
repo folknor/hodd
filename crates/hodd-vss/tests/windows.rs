@@ -98,8 +98,9 @@ fn two_hop_mount_resolves_to_child_shadow() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn failure_after_prepare_aborts() {
-    let mut options = opts();
-    options.fault_injection.fail_after_prepare = true;
+    let options = opts().with_fault_injection(hodd_vss::fault::FaultInjection {
+        fail_after_prepare: true,
+    });
     let err = SnapshotSet::for_paths(&[temp_root()], &options).expect_err("injected");
     assert!(
         matches!(

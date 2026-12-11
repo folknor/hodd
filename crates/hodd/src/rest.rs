@@ -19,13 +19,12 @@ use hodd_repo::{
     RusticResult, WriteBackend, check_at_most, check_existing,
 };
 use log::{trace, warn};
-use reqwest::StatusCode;
-use reqwest::Url;
-use reqwest::blocking::{Body, Client, Response};
+use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::header::{
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE,
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE,
     TRANSFER_ENCODING,
 };
+use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 
 const DEFAULT_RETRY: usize = 5;
@@ -80,26 +79,77 @@ fn client_with(
 }
 
 fn normalise(url: &str) -> RusticResult<Url> {
-    let mut url = url.to_string();
-    if !url.ends_with('/') {
-        url.push('/');
+    let mut url = Url::parse(url).map_err(|e| {
+        RusticError::with_source(
+            ErrorKind::InvalidInput,
+            "parsing the REST repository URL failed",
+            e,
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "The REST repository URL must use HTTP or HTTPS and have a host.",
+        ));
     }
-    Url::parse(&url).map_err(|e| {
-        RusticError::with_source(ErrorKind::InvalidInput, "URL `{url}` parsing failed", e)
-            .attach_context("url", redact(&url))
-    })
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
 }
 
-/// The URL with any password replaced, for messages.
+/// The repository URL without userinfo, query or fragment, for messages.
 pub fn redact(url: &str) -> String {
     match Url::parse(url) {
-        Ok(mut u) => {
-            if u.password().is_some() {
-                _ = u.set_password(Some("***"));
-            }
-            u.to_string()
+        Ok(mut url) => {
+            _ = url.set_password(None);
+            _ = url.set_username("");
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
         }
         Err(_) => "<unparseable url>".into(),
+    }
+}
+
+/// Holds the repository URL after reqwest has moved its userinfo into Basic Auth.
+#[derive(Clone, Debug)]
+struct Endpoint {
+    url: Url,
+    authorization: Option<HeaderValue>,
+}
+
+impl Endpoint {
+    fn new(mut url: Url, client: &Client) -> RusticResult<Self> {
+        // Relative repository routes replace the base query and fragment.
+        url.set_query(None);
+        url.set_fragment(None);
+        // Building locally uses reqwest's percent-decoding and Basic Auth encoding.
+        let request = client.head(url).build().map_err(|_| Self::invalid_auth())?;
+        let url = request.url();
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Self::invalid_auth());
+        }
+        Ok(Self {
+            url: url.clone(),
+            authorization: request.headers().get(AUTHORIZATION).cloned(),
+        })
+    }
+
+    fn invalid_auth() -> Box<RusticError> {
+        RusticError::new(
+            ErrorKind::InvalidInput,
+            "Invalid REST repository URL userinfo.",
+        )
+    }
+
+    fn request(&self, client: &Client, method: Method, url: Url) -> RequestBuilder {
+        let request = client.request(method, url);
+        match &self.authorization {
+            Some(value) => request.header(AUTHORIZATION, value.clone()),
+            None => request,
+        }
     }
 }
 
@@ -114,29 +164,39 @@ pub enum Probe {
 
 /// hodd's own repository probe: only a definitive 404 means "missing" (exit 10).
 pub fn probe_config(url: &str, options: &BTreeMap<String, String>) -> Probe {
-    let url = match normalise(url).and_then(|u| {
-        u.join("config")
-            .map_err(|e| RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e))
-    }) {
-        Ok(u) => u,
-        Err(e) => return Probe::Other(e.display_log()),
+    let probe = || -> RusticResult<Probe> {
+        let url = normalise(url)?;
+        let retries = retry_count(options)?;
+        let client = client(options)?;
+        let endpoint = Endpoint::new(url, &client)?;
+        let url = endpoint.url.join("config").map_err(|e| {
+            RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
+        })?;
+        let result = retry(retries, || {
+            endpoint
+                .request(&client, Method::HEAD, url.clone())
+                .send()?
+                .error_for_status()
+        });
+        Ok(match result {
+            Ok(r) if r.status().is_success() => Probe::Exists,
+            Ok(r) => Probe::Other(format!("HTTP {}", r.status())),
+            Err(e) => match e.status() {
+                Some(StatusCode::NOT_FOUND) => Probe::Missing,
+                Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => {
+                    Probe::Denied(status.as_u16())
+                }
+                Some(status) => Probe::Other(format!("HTTP {status}")),
+                None => Probe::Other(e.without_url().to_string()),
+            },
+        })
     };
-    let client = match client(options) {
-        Ok(c) => c,
-        Err(e) => return Probe::Other(e.display_log()),
-    };
-    match client.head(url).send() {
-        Ok(r) if r.status().is_success() => Probe::Exists,
-        Ok(r) if r.status() == StatusCode::NOT_FOUND => Probe::Missing,
-        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => Probe::Denied(r.status().as_u16()),
-        Ok(r) => Probe::Other(format!("HTTP {}", r.status())),
-        Err(e) => Probe::Other(e.to_string()),
-    }
+    probe().unwrap_or_else(|e| Probe::Other(e.display_log()))
 }
 
 #[derive(Clone, Debug)]
 pub struct RestBackend {
-    url: Url,
+    endpoint: Endpoint,
     client: Client,
     /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
     publish_client: Client,
@@ -165,7 +225,7 @@ enum ReadBack {
     Unknown(Box<RusticError>),
 }
 
-/// A failed request attempt, as [`RestBackend::retry`] classifies it.
+/// A failed request attempt, as [`retry`] classifies it.
 trait Transient {
     /// Whether retrying cannot help.
     fn permanent(&self) -> bool;
@@ -769,23 +829,56 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
     }
 }
 
+fn retry_count(options: &BTreeMap<String, String>) -> RusticResult<usize> {
+    match options.get("retry").map(String::as_str) {
+        None | Some("default") => Ok(DEFAULT_RETRY),
+        Some("false" | "off") => Ok(0),
+        Some(v) => v.parse().map_err(|e| {
+            RusticError::with_source(
+                ErrorKind::InvalidInput,
+                "invalid value `{value}` for option `retry`",
+                e,
+            )
+            .attach_context("value", v.to_string())
+        }),
+    }
+}
+
+/// Retries transient failures with exponential backoff from 1 s.
+/// A retried POST that the server already stored answers 403 under
+/// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
+/// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
+/// file back and accepts matching bytes (docs/design.md §7).
+fn retry<T, E: Transient + std::fmt::Display>(
+    retries: usize,
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut delay = Duration::from_secs(1);
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if e.permanent() || attempt >= retries {
+                    return Err(e);
+                }
+                warn!("REST error {e}, retrying in {delay:?}");
+                sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(60));
+                attempt += 1;
+            }
+        }
+    }
+}
+
 impl RestBackend {
     pub fn new(url: &str, options: &BTreeMap<String, String>) -> RusticResult<Self> {
-        let retries = match options.get("retry").map(String::as_str) {
-            None | Some("default") => DEFAULT_RETRY,
-            Some("false" | "off") => 0,
-            Some(v) => v.parse().map_err(|e| {
-                RusticError::with_source(
-                    ErrorKind::InvalidInput,
-                    "invalid value `{value}` for option `retry`",
-                    e,
-                )
-                .attach_context("value", v.to_string())
-            })?,
-        };
+        let url = normalise(url)?;
+        let retries = retry_count(options)?;
+        let client = client(options)?;
         Ok(Self {
-            url: normalise(url)?,
-            client: client(options)?,
+            endpoint: Endpoint::new(url, &client)?,
+            client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries,
             timeout: options
@@ -795,41 +888,17 @@ impl RestBackend {
         })
     }
 
-    /// Retries everything except client errors and 507 (server full), with exponential
-    /// backoff from 1 s. A retried POST that the server already stored answers 403 under
-    /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
-    /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
-    /// file back and accepts matching bytes (docs/design.md §7).
-    fn retry<T, E: Transient + std::fmt::Display>(
-        &self,
-        mut op: impl FnMut() -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mut delay = Duration::from_secs(1);
-        let mut attempt = 0;
-        loop {
-            match op() {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    if e.permanent() || attempt >= self.retries {
-                        return Err(e);
-                    }
-                    warn!("REST error {e}, retrying in {delay:?}");
-                    sleep(delay);
-                    delay = (delay * 2).min(Duration::from_secs(60));
-                    attempt += 1;
-                }
-            }
-        }
-    }
-
     /// Reads back a file `write_new` published and compares it with `content`.
     ///
     /// The body is compared as it arrives and never held, so the server cannot make it
     /// buffer more than `content`. Only a complete `200` reply in no coding is evidence: a
     /// reply that is not the file (a `206`, a coded body) leaves the outcome unknown.
     fn read_back(&self, tpe: FileType, id: &Id, url: &Url, content: &Bytes) -> ReadBack {
-        let stored = self.retry(|| {
-            let mut reply = self.publish_client.get(url.clone()).send()?;
+        let stored = retry(self.retries, || {
+            let mut reply = self
+                .endpoint
+                .request(&self.publish_client, Method::GET, url.clone())
+                .send()?;
             let status = reply.status();
             if status == StatusCode::NOT_FOUND {
                 return Ok(Err(status));
@@ -865,7 +934,7 @@ impl RestBackend {
         } else {
             format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
         };
-        self.url.join(&path).map_err(|e| {
+        self.endpoint.url.join(&path).map_err(|e| {
             RusticError::with_source(ErrorKind::Internal, "joining URL for `{path}` failed", e)
                 .attach_context("path", path)
         })
@@ -874,7 +943,7 @@ impl RestBackend {
 
 impl ReadBackend for RestBackend {
     fn location(&self) -> String {
-        format!("rest:{}", redact(self.url.as_str()))
+        format!("rest:{}", self.endpoint.url)
     }
 
     /// Other types are listed with a GET that succeeds only with a complete `200` reply in
@@ -883,15 +952,17 @@ impl ReadBackend for RestBackend {
         trace!("listing {tpe:?}");
         if tpe == FileType::Config {
             let url = self.url(tpe, &Id::default())?;
-            let exists = self
-                .retry(|| {
-                    let r = self.client.head(url.clone()).send()?;
-                    if r.status() == StatusCode::NOT_FOUND {
-                        return Ok(false);
-                    }
-                    Ok(r.error_for_status()?.status().is_success())
-                })
-                .map_err(backoff_error)?;
+            let exists = retry(self.retries, || {
+                let r = self
+                    .endpoint
+                    .request(&self.client, Method::HEAD, url.clone())
+                    .send()?;
+                if r.status() == StatusCode::NOT_FOUND {
+                    return Ok(false);
+                }
+                Ok(r.error_for_status()?.status().is_success())
+            })
+            .map_err(backoff_error)?;
             return Ok(if exists {
                 vec![(Id::default(), 0)]
             } else {
@@ -899,13 +970,14 @@ impl ReadBackend for RestBackend {
             });
         }
         let url = self
+            .endpoint
             .url
             .join(&format!("{}/", tpe.dirname()))
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
-        self.retry(|| {
+        retry(self.retries, || {
             let mut reply = self
-                .client
-                .get(url.clone())
+                .endpoint
+                .request(&self.client, Method::GET, url.clone())
                 .header("Accept", "application/vnd.x.restic.rest.v2")
                 .send()?
                 .error_for_status()?;
@@ -932,8 +1004,12 @@ impl ReadBackend for RestBackend {
         const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
         trace!("reading {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        self.retry(|| -> Result<Bytes, Attempt> {
-            let mut reply = self.client.get(url.clone()).send()?.error_for_status()?;
+        retry(self.retries, || -> Result<Bytes, Attempt> {
+            let mut reply = self
+                .endpoint
+                .request(&self.client, Method::GET, url.clone())
+                .send()?
+                .error_for_status()?;
             let (max, exact) = check_file_limit(&reply, tpe, id, limit)?;
             #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
             let mut body = Vec::with_capacity(max.min(MAX_INITIAL_CAPACITY) as usize);
@@ -957,8 +1033,12 @@ impl ReadBackend for RestBackend {
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
         trace!("reading {tpe:?} {id} into a sink");
         let url = self.url(tpe, id)?;
-        self.retry(|| {
-            let mut reply = self.client.get(url.clone()).send()?.error_for_status()?;
+        retry(self.retries, || {
+            let mut reply = self
+                .endpoint
+                .request(&self.client, Method::GET, url.clone())
+                .send()?
+                .error_for_status()?;
             let (max, exact) = check_file_limit(&reply, tpe, id, u32::MAX)?;
             sink.restart().map_err(Attempt::Refused)?;
             read_file_body(&mut reply, max, exact, self.timeout, &mut |data| {
@@ -998,10 +1078,10 @@ impl ReadBackend for RestBackend {
         let url = self.url(tpe, id)?;
         let end = u64::from(offset) + u64::from(length) - 1;
         let range = format!("bytes={offset}-{end}");
-        self.retry(|| {
+        retry(self.retries, || {
             let mut reply = self
-                .client
-                .get(url.clone())
+                .endpoint
+                .request(&self.client, Method::GET, url.clone())
                 .header(RANGE, range.clone())
                 .send()?
                 .error_for_status()?;
@@ -1020,12 +1100,16 @@ impl ReadBackend for RestBackend {
 
 impl WriteBackend for RestBackend {
     fn create(&self) -> RusticResult<()> {
-        let url = self
-            .url
-            .join("?create=true")
-            .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
-        self.retry(|| {
-            _ = self.client.post(url.clone()).send()?.error_for_status()?;
+        let url =
+            self.endpoint.url.join("?create=true").map_err(|e| {
+                RusticError::with_source(ErrorKind::Internal, "joining URL failed", e)
+            })?;
+        retry(self.retries, || {
+            _ = self
+                .endpoint
+                .request(&self.client, Method::POST, url.clone())
+                .send()?
+                .error_for_status()?;
             Ok(())
         })
         .map_err(backoff_error)
@@ -1046,10 +1130,10 @@ impl WriteBackend for RestBackend {
             body.extend_from_slice(b);
         }
         let body = Bytes::from(body);
-        self.retry(|| {
+        retry(self.retries, || {
             _ = self
-                .client
-                .post(url.clone())
+                .endpoint
+                .request(&self.client, Method::POST, url.clone())
                 .header(CONTENT_LENGTH, length)
                 .body(Body::from(body.clone()))
                 .send()?
@@ -1079,10 +1163,10 @@ impl WriteBackend for RestBackend {
         let mut server_error: Option<String> = None;
         // Redirects are not followed (a 303 would turn the POST into a GET whose 200
         // acknowledges something else); only a direct 2xx acknowledges the upload.
-        let posted = self.retry(|| {
+        let posted = retry(self.retries, || {
             let reply = self
-                .publish_client
-                .post(url.clone())
+                .endpoint
+                .request(&self.publish_client, Method::POST, url.clone())
                 .header(CONTENT_LENGTH, length)
                 .body(Body::from(content.clone()))
                 .send()?;
@@ -1145,8 +1229,12 @@ impl WriteBackend for RestBackend {
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         trace!("removing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        self.retry(|| {
-            _ = self.client.delete(url.clone()).send()?.error_for_status()?;
+        retry(self.retries, || {
+            _ = self
+                .endpoint
+                .request(&self.client, Method::DELETE, url.clone())
+                .send()?
+                .error_for_status()?;
             Ok(())
         })
         .map_err(backoff_error)
@@ -1275,15 +1363,22 @@ mod tests {
 
     #[test]
     fn probe_classifies_status() {
-        let none = BTreeMap::new();
-        let (url, _rx) = server("404 Not Found");
-        assert_eq!(probe_config(&url, &none), Probe::Missing);
-        let (url, _rx) = server("401 Unauthorized");
-        assert_eq!(probe_config(&url, &none), Probe::Denied(401));
-        let (url, _rx) = server("200 OK");
-        assert_eq!(probe_config(&url, &none), Probe::Exists);
-        let (url, _rx) = server("500 Internal Server Error");
-        assert!(matches!(probe_config(&url, &none), Probe::Other(_)));
+        let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
+        for (status, expected, requests) in [
+            ("404 Not Found", Probe::Missing, 1),
+            ("401 Unauthorized", Probe::Denied(401), 1),
+            ("403 Forbidden", Probe::Denied(403), 1),
+            ("200 OK", Probe::Exists, 1),
+            (
+                "500 Internal Server Error",
+                Probe::Other("HTTP 500 Internal Server Error".into()),
+                2,
+            ),
+        ] {
+            let (url, rx) = server(status);
+            assert_eq!(probe_config(&url, &options), expected);
+            assert_eq!(rx.try_iter().count(), requests);
+        }
     }
 
     #[test]
@@ -1596,10 +1691,53 @@ mod tests {
     }
 
     #[test]
-    fn redacts_password() {
+    fn normalises_only_the_path() {
+        let url = normalise("https://example.test/team%2Fdb?token=secret#anchor").unwrap();
         assert_eq!(
-            redact("https://u:secret@h:8000/db/"),
-            "https://u:***@h:8000/db/"
+            url.as_str(),
+            "https://example.test/team%2Fdb/?token=secret#anchor"
+        );
+        assert_eq!(
+            url.join("config").unwrap().as_str(),
+            "https://example.test/team%2Fdb/config"
+        );
+        let url = normalise("https://example.test/db/?token=secret#anchor").unwrap();
+        assert_eq!(url.path(), "/db/");
+    }
+
+    #[test]
+    fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() {
+        let options = BTreeMap::new();
+        let client = client(&options).unwrap();
+        let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor").unwrap();
+        let endpoint = Endpoint::new(url, &client).unwrap();
+        let request = endpoint
+            .request(&client, Method::HEAD, endpoint.url.join("config").unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(request.url().as_str(), "https://example.test/db/config");
+        let authorization = &request.headers()[AUTHORIZATION];
+        assert_eq!(authorization.to_str().unwrap(), "Basic dXNlcjpwYXNz");
+        assert!(authorization.is_sensitive());
+    }
+
+    #[test]
+    fn probe_rejects_undecodable_userinfo_without_exposing_it() {
+        let (url, rx) = server("200 OK");
+        let url = url.replacen("http://", "http://%FF:password-marker@", 1);
+        let Probe::Other(message) = probe_config(&url, &BTreeMap::new()) else {
+            panic!("the probe accepted invalid userinfo");
+        };
+        assert!(message.contains("Invalid REST repository URL userinfo"));
+        assert!(!message.contains("password-marker"));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn redacts_url_credentials_and_parameters() {
+        assert_eq!(
+            redact("https://u:secret@h:8000/db/?token=secret#anchor"),
+            "https://h:8000/db/"
         );
     }
 }

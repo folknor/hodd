@@ -120,8 +120,6 @@ pub trait RusticProgress: Send + Sync + 'static + std::fmt::Debug {
 /// Type of progress
 #[derive(Debug, Clone, Copy)]
 pub enum ProgressType {
-    /// a progress spinner. Note that this progress doesn't get a length and is not advanced, only finished.
-    Spinner,
     /// a progress which counts something
     Counter,
     /// a progress which counts bytes

@@ -62,14 +62,6 @@ rest-server). pariter's default threads are used in the archiver and in both pac
 logs it. Proposed fix: values in the tunables structs, logged once at start. The hunter could
 not open pariter's source to confirm its default. (repo-storage, repo-datapath)
 
-## HOST-006 - `%SystemRoot%` assumed to be `C:\Windows`
-
-The `WINDOWS_SYSTEM` preset hard-codes `C:\Windows\Installer|WinSxS|...`, while FNTB expands
-`%SystemRoot%`, which resolves the same subject two ways. On a host where it differs, the
-globs match nothing and nothing says so. Proposed fix: resolve it once in the supervisor and
-pass it to `ExcludeSet::compile`. The over-broad `Users\*` match is in the bugs document.
-(hodd-source)
-
 ## HOST-007 - Root and name case on case-insensitive NTFS
 
 - `Parent::p_node` compares names byte-wise, and hodd-source upper-cases only the drive
@@ -127,3 +119,10 @@ also need `sh`. **Enforce:** a text rule against `env::temp_dir()` in `src/`. Re
 and hodd-source note that `tempfile::tempdir()` uses the system temp directory and suggest
 `CARGO_TARGET_TMPDIR`, which `hodd-vss/tests/windows.rs` already uses. (repo-storage,
 repo-datapath, hodd-source, vss-tooling)
+
+## HOST-018 - The FNTB parser accepts wildcards in directory components
+
+Microsoft's documented FilesNotToBackup syntax allows wildcards only in the final component.
+hodd's parser (`fntb.rs` around line 138) also accepts them in directory components, which can
+produce broader exclusions than Windows' own backup would apply to the same registry value.
+(wave-3 lateral finding)

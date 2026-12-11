@@ -7,6 +7,7 @@
 mod report;
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use hodd_repo::{ConfigOptions, KeyOptions, Repository, jiff::SignedDuration};
@@ -43,7 +44,17 @@ pub fn dispatch(cli: Cli) -> Exit {
         } => password_set(&config.config),
         Command::Init { config } => init(&config.config),
         Command::Snapshots { config, json } => snapshots(&config.config, json),
-        Command::CheckConfig { config, test_paths } => check_config(&config.config, &test_paths),
+        Command::CheckConfig {
+            config,
+            test_paths,
+            task_time_limit,
+            task_max_runtime,
+        } => check_config(
+            &config.config,
+            &test_paths,
+            task_time_limit,
+            task_max_runtime,
+        ),
         Command::VssTest { config } => vss_test(&config.config),
     };
     match r {
@@ -170,9 +181,27 @@ fn vss_test(path: &Path) -> Result<Exit> {
     report::vss_release(release, cfg.vss_cleanup_timeout)
 }
 
-fn check_config(path: &Path, tests: &[String]) -> Result<Exit> {
+fn check_config(
+    path: &Path,
+    tests: &[String],
+    task_time_limit: bool,
+    task_max_runtime: Option<Duration>,
+) -> Result<Exit> {
     let cfg = Config::load(path)?;
-    let set = hodd_source::ExcludeSet::compile(&cfg.excludes)?;
-    report::check_config(&cfg, &set, tests)?;
+    // Resolve host-rooted preset patterns as a backup on this host would, so the
+    // exclude report matches the real run.
+    let mut rules = cfg.excludes.clone();
+    rules.host_paths = crate::platform::exclude_host_paths();
+    if cfg!(windows) && !task_time_limit {
+        for warning in crate::supervisor::lost_host_patterns(&rules) {
+            log::warn!("{warning}");
+        }
+    }
+    let set = hodd_source::ExcludeSet::compile(&rules)?;
+    if task_time_limit {
+        report::task_time_limit(task_max_runtime.unwrap_or(cfg.max_runtime))?;
+    } else {
+        report::check_config(&cfg, &set, tests)?;
+    }
     Ok(Exit::Ok)
 }

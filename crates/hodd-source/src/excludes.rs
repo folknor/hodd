@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use hodd_vss::path::has_drive_prefix;
+use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
 use serde::{Deserialize, Serialize};
 
 /// The serialisable form, as sent to the worker in the job (compiled there).
@@ -29,11 +29,56 @@ pub struct ExcludeRules {
     /// Extra raw globs from the host (Windows `FilesNotToBackup`), already in glob form.
     #[serde(default)]
     pub system_globs: Vec<String>,
+    /// Host paths resolved by the supervisor before sending the rules to the worker.
+    #[serde(default)]
+    pub host_paths: ExcludeHostPaths,
+}
+
+/// Local Windows directories used by host-dependent exclusions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ExcludeHostPaths {
+    #[serde(default)]
+    pub system_root: Option<String>,
+    #[serde(default)]
+    pub profiles_directory: Option<String>,
+}
+
+impl ExcludeHostPaths {
+    /// The usable Windows directory, with any trailing separator removed.
+    #[must_use]
+    pub fn system_root(&self) -> Option<&str> {
+        local_directory(self.system_root.as_deref()?)
+    }
+
+    /// The usable default profiles directory, with any trailing separator removed.
+    #[must_use]
+    pub fn profiles_directory(&self) -> Option<&str> {
+        local_directory(self.profiles_directory.as_deref()?)
+    }
+}
+
+pub(crate) fn local_directory(path: &str) -> Option<&str> {
+    if !is_drive_absolute(path.as_bytes()) {
+        return None;
+    }
+    let path = path.trim_end_matches('\\');
+    let tail = &path[2..];
+    if tail.is_empty()
+        || tail.contains(['/', ':', '*', '?', '<', '>', '|', '"'])
+        || tail.chars().any(char::is_control)
+        || tail[1..]
+            .split('\\')
+            .any(|part| part.is_empty() || part.ends_with(['.', ' ']))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExcludeError {
-    #[error("unknown exclude preset `{0}` (known: {known})", known = PRESET_NAMES.join(", "))]
+    #[error("unknown exclude preset `{0}` (known: {known})", known = PRESETS.iter().map(|preset| preset.name).collect::<Vec<_>>().join(", "))]
     UnknownPreset(String),
     #[error("invalid exclude glob `{pattern}`: {source}")]
     Glob {
@@ -46,50 +91,90 @@ const WINDOWS_SYSTEM: &[&str] = &[
     "pagefile.sys",
     "hiberfil.sys",
     "swapfile.sys",
-    r"C:\Windows\Installer",
-    r"C:\Windows\WinSxS",
-    r"C:\Windows\SoftwareDistribution\Download",
-    r"C:\Windows\Temp",
     r"*\$Recycle.Bin",
     r"*\System Volume Information",
 ];
 
 const USER_CACHES: &[&str] = &[
-    r"Users\*\AppData\Local\Temp",
-    r"Users\*\AppData\Local\Microsoft\Windows\INetCache",
-    r"Users\*\AppData\Local\Google\Chrome\User Data\*\Cache",
-    r"Users\*\AppData\Local\Google\Chrome\User Data\*\Code Cache",
-    r"Users\*\AppData\Local\Microsoft\Edge\User Data\*\Cache",
-    r"Users\*\AppData\Local\Microsoft\Edge\User Data\*\Code Cache",
-    r"Users\*\AppData\Local\Mozilla\Firefox\Profiles\*\cache2",
-    r"Users\*\AppData\Local\Microsoft\Office\*\OfficeFileCache",
+    r"*\AppData\Local\Temp",
+    r"*\AppData\Local\Microsoft\Windows\INetCache",
+    r"*\AppData\Local\Google\Chrome\User Data\*\Cache",
+    r"*\AppData\Local\Google\Chrome\User Data\*\Code Cache",
+    r"*\AppData\Local\Microsoft\Edge\User Data\*\Cache",
+    r"*\AppData\Local\Microsoft\Edge\User Data\*\Code Cache",
+    r"*\AppData\Local\Mozilla\Firefox\Profiles\*\cache2",
+    r"*\AppData\Local\Microsoft\Office\*\OfficeFileCache",
 ];
 
-const ONEDRIVE: &[&str] = &[r"Users\*\OneDrive*"];
+const ONEDRIVE: &[&str] = &[r"*\OneDrive*"];
 
 const PST: &[&str] = &[r"**\*.pst", r"**\*.ost"];
 
 const SQL_DATA: &[&str] = &[r"**\*.mdf", r"**\*.ndf", r"**\*.ldf"];
 
-const PRESET_NAMES: &[&str] = &[
-    "windows-system",
-    "user-caches",
-    "onedrive",
-    "pst",
-    "sql-data",
+/// Preset that also enables Windows FilesNotToBackup in the supervisor.
+pub const WINDOWS_SYSTEM_PRESET: &str = "windows-system";
+
+struct Preset {
+    name: &'static str,
+    globs: &'static [&'static str],
+    under_host: &'static [&'static str],
+    host_dir: fn(&ExcludeHostPaths) -> Option<&str>,
+}
+
+const PRESETS: &[Preset] = &[
+    Preset {
+        name: WINDOWS_SYSTEM_PRESET,
+        globs: WINDOWS_SYSTEM,
+        under_host: &[
+            "Installer",
+            "WinSxS",
+            r"SoftwareDistribution\Download",
+            "Temp",
+        ],
+        host_dir: ExcludeHostPaths::system_root,
+    },
+    Preset {
+        name: "user-caches",
+        globs: &[],
+        under_host: USER_CACHES,
+        host_dir: ExcludeHostPaths::profiles_directory,
+    },
+    Preset {
+        name: "onedrive",
+        globs: &[],
+        under_host: ONEDRIVE,
+        host_dir: ExcludeHostPaths::profiles_directory,
+    },
+    Preset {
+        name: "pst",
+        globs: PST,
+        under_host: &[],
+        host_dir: |_| None,
+    },
+    Preset {
+        name: "sql-data",
+        globs: SQL_DATA,
+        under_host: &[],
+        host_dir: |_| None,
+    },
 ];
 
-/// The globs of a compiled-in preset.
+/// Expands a compiled-in preset. An unavailable host directory omits its dependent globs.
 #[must_use]
-pub fn preset(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "windows-system" => WINDOWS_SYSTEM,
-        "user-caches" => USER_CACHES,
-        "onedrive" => ONEDRIVE,
-        "pst" => PST,
-        "sql-data" => SQL_DATA,
-        _ => return None,
-    })
+pub fn preset(name: &str, host_paths: &ExcludeHostPaths) -> Option<Vec<String>> {
+    let preset = PRESETS.iter().find(|preset| preset.name == name)?;
+    let mut globs: Vec<_> = preset.globs.iter().map(|&glob| glob.to_owned()).collect();
+    if let Some(dir) = (preset.host_dir)(host_paths) {
+        let dir = globset::escape(dir);
+        globs.extend(
+            preset
+                .under_host
+                .iter()
+                .map(|glob| format!(r"{dir}\{glob}")),
+        );
+    }
+    Some(globs)
 }
 
 /// Normalises a Windows-style glob: `\` → `/`, and a relative pattern is anchored at any
@@ -119,7 +204,8 @@ impl ExcludeSet {
     pub fn compile(rules: &ExcludeRules) -> Result<Self, ExcludeError> {
         let mut patterns = Vec::new();
         for name in &rules.presets {
-            let globs = preset(name).ok_or_else(|| ExcludeError::UnknownPreset(name.clone()))?;
+            let globs = preset(name, &rules.host_paths)
+                .ok_or_else(|| ExcludeError::UnknownPreset(name.clone()))?;
             patterns.extend(
                 globs
                     .iter()
@@ -219,10 +305,18 @@ impl ExcludeSet {
 mod tests {
     use super::*;
 
+    fn host_paths() -> ExcludeHostPaths {
+        ExcludeHostPaths {
+            system_root: Some(r"E:\Win[Server]".into()),
+            profiles_directory: Some(r"D:\Local Profiles".into()),
+        }
+    }
+
     fn set(presets: &[&str], globs: &[&str]) -> ExcludeSet {
         ExcludeSet::compile(&ExcludeRules {
             presets: presets.iter().map(|s| s.to_string()).collect(),
             globs: globs.iter().map(|s| s.to_string()).collect(),
+            host_paths: host_paths(),
             ..ExcludeRules::default()
         })
         .unwrap()
@@ -237,32 +331,53 @@ mod tests {
         let s = set(&["windows-system"], &[]);
         assert!(hit(&s, r"C:\pagefile.sys"));
         assert!(hit(&s, r"D:\PAGEFILE.SYS"));
-        assert!(hit(&s, r"C:\Windows\WinSxS"));
-        assert!(hit(&s, r"c:\windows\temp"));
+        assert!(hit(&s, r"E:\Win[Server]\WinSxS"));
+        assert!(hit(&s, r"e:\win[server]\temp"));
         assert!(hit(&s, r"C:\$Recycle.Bin"));
         assert!(hit(&s, r"D:\System Volume Information"));
-        assert!(!hit(&s, r"C:\Windows\System32"));
-        assert!(!hit(&s, r"C:\Windows\TempX"));
-        assert!(
-            !hit(&s, r"D:\Windows\Temp"),
-            "C:-anchored entries stay on C:"
-        );
+        assert!(!hit(&s, r"E:\Win[Server]\System32"));
+        assert!(!hit(&s, r"E:\Win[Server]\TempX"));
+        assert!(!hit(&s, r"C:\Windows\Temp"));
+        assert!(!hit(&s, r"E:\WinS\Temp"));
     }
 
     #[test]
     fn user_caches_and_onedrive() {
         let s = set(&["user-caches", "onedrive"], &[]);
-        assert!(hit(&s, r"C:\Users\anna\AppData\Local\Temp"));
+        assert!(hit(&s, r"D:\Local Profiles\anna\AppData\Local\Temp"));
         assert!(hit(
             &s,
-            r"C:\Users\anna\AppData\Local\Google\Chrome\User Data\Default\Cache"
+            r"D:\Local Profiles\anna\AppData\Local\Google\Chrome\User Data\Default\Cache"
         ));
-        assert!(hit(&s, r"C:\Users\anna\OneDrive - Firma"));
-        assert!(!hit(&s, r"C:\Users\anna\Documents"));
+        assert!(hit(&s, r"D:\Local Profiles\anna\OneDrive - Firma"));
+        assert!(!hit(&s, r"D:\Local Profiles\anna\Documents"));
+        assert!(!hit(&s, r"D:\Shares\Users\anna\AppData\Local\Temp"));
+        assert!(!hit(&s, r"D:\Shares\Local Profiles\anna\OneDrive - Firma"));
         assert!(
-            !hit(&s, r"C:\Users\anna\x\AppData\Local\Temp"),
+            !hit(&s, r"D:\Local Profiles\anna\x\AppData\Local\Temp"),
             "* is one level"
         );
+    }
+
+    #[test]
+    fn unusable_host_paths_keep_only_host_independent_patterns() {
+        for path in [None, Some(r"Users"), Some(r"C:\"), Some(r"C:\Users\..")] {
+            let s = ExcludeSet::compile(&ExcludeRules {
+                presets: [WINDOWS_SYSTEM_PRESET, "user-caches", "onedrive"]
+                    .map(str::to_owned)
+                    .into(),
+                host_paths: ExcludeHostPaths {
+                    system_root: path.map(str::to_owned),
+                    profiles_directory: path.map(str::to_owned),
+                },
+                ..ExcludeRules::default()
+            })
+            .unwrap();
+            assert_eq!(s.patterns().len(), WINDOWS_SYSTEM.len());
+            assert!(hit(&s, r"C:\pagefile.sys"));
+            assert!(!hit(&s, r"C:\Windows\Temp"));
+            assert!(!hit(&s, r"C:\Users\anna\OneDrive - Firma"));
+        }
     }
 
     #[test]
@@ -277,12 +392,11 @@ mod tests {
 
     #[test]
     fn matching_and_is_excluded_share_the_key_for_presets() {
-        for &name in PRESET_NAMES {
+        for preset in PRESETS {
+            let name = preset.name;
             let s = set(&[name], &[]);
-            for pattern in preset(name).unwrap() {
-                let sample = normalise(pattern)
-                    .replace("**", "sample")
-                    .replace('*', "candidate");
+            for (_, pattern) in s.patterns() {
+                let sample = pattern.replace("**", "sample").replace('*', "candidate");
                 let path = Path::new(&sample);
                 assert_eq!(
                     s.matching(path).is_empty(),

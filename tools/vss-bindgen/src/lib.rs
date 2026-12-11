@@ -189,7 +189,7 @@ pub fn names_table(bindings: &str) -> String {
          pub(crate) const NAMES: &[(i32, &str)] = &[\n",
     );
     for (name, value) in entries {
-        let value = if value.ends_with("_u32") || value.ends_with("u32") {
+        let value = if value.ends_with("u32") {
             format!("{value} as i32")
         } else {
             value

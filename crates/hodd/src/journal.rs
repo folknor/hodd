@@ -69,6 +69,12 @@ pub struct Journal {
     path: PathBuf,
 }
 
+#[derive(Default)]
+pub struct JournalRead {
+    pub entries: Vec<Entry>,
+    pub warnings: Vec<String>,
+}
+
 impl Journal {
     pub fn new(path: &Path) -> Self {
         Self {
@@ -101,32 +107,43 @@ impl Journal {
         Ok(())
     }
 
-    /// Latest entry per run id, in order of first appearance. Unparseable lines (a torn
-    /// write from a crash) are skipped with a warning.
-    pub fn latest(&self) -> Result<Vec<Entry>> {
+    /// Latest entry per run id, in order of first appearance, and diagnostics for skipped
+    /// lines. An I/O failure still fails the read.
+    pub fn latest(&self) -> Result<JournalRead> {
         let f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JournalRead::default()),
             Err(e) => return Err(e).context("reading journal"),
         };
         let mut order = Vec::new();
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
-        for (n, line) in BufReader::new(f).lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
+        let mut warnings = Vec::new();
+        for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
+            let line = line.context("reading journal")?;
+            let text = match std::str::from_utf8(&line) {
+                Ok(text) => text,
+                Err(err) => {
+                    warnings.push(format!("journal line {} unreadable: {err}", n + 1));
+                    continue;
+                }
+            };
+            if text.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<Entry>(&line) {
+            match serde_json::from_str::<Entry>(text) {
                 Ok(e) => {
                     if !map.contains_key(&e.run_id) {
                         order.push(e.run_id.clone());
                     }
                     _ = map.insert(e.run_id.clone(), e);
                 }
-                Err(err) => log::warn!("journal line {} unreadable: {err}", n + 1),
+                Err(err) => warnings.push(format!("journal line {} unreadable: {err}", n + 1)),
             }
         }
-        Ok(order.into_iter().filter_map(|id| map.remove(&id)).collect())
+        Ok(JournalRead {
+            entries: order.into_iter().filter_map(|id| map.remove(&id)).collect(),
+            warnings,
+        })
     }
 }
 
@@ -148,7 +165,10 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
         f.write_all(b"{\"run_id\":\"c\",\"sta").unwrap();
         j.append(&Entry::new("d", State::Not)).unwrap();
-        let l = j.latest().unwrap();
+        let read = j.latest().unwrap();
+        assert_eq!(read.warnings.len(), 1);
+        assert!(read.warnings[0].starts_with("journal line 4 unreadable:"));
+        let l = read.entries;
         assert_eq!(l.len(), 3);
         assert_eq!(l[2].run_id, "d");
         assert!(l[0].is_good());

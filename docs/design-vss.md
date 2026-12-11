@@ -74,9 +74,10 @@ Windows code is `#[cfg(windows)]`; `path`, `error`, `writer::decide` are portabl
 lint-only brokkr sweep checks Windows code from Linux; its package, feature and target
 settings are maintained in `brokkr.toml`. It does not run that code.
 
-Clippy runs it with `--all-targets`, so `tests/windows.rs` is linted as well. Windows-only
-helpers in the portable modules (`plan`, parts of `path`) carry
-`#[cfg_attr(not(windows), allow(dead_code))]`.
+Clippy runs it with `--all-targets`, so `tests/windows.rs` is linted as well. Helpers in
+the portable modules that only the requester uses (`plan`, parts of `path`) are compiled
+on Windows or for tests only (`#[cfg(any(windows, test))]`), so their Linux unit tests
+still run while a non-test Linux build does not carry them as dead code.
 
 Needs `rustup target add x86_64-pc-windows-msvc`. clippy/rustdoc do not link, so no MSVC
 linker or import libraries are needed (`windows-link` uses `raw-dylib` anyway). The
@@ -119,9 +120,10 @@ Worker start:
 
 ### 4.1 Create
 
-Budget: `deadline = Instant::now() + opts.timeout` (monotonic) for the whole create
-including retries. Each async wait gets `min(opts.phase_timeout, deadline - now)`, clamped
-below `INFINITE`; the budget is checked before every step. The budget is soft: synchronous
+Budget: `deadline = Instant::now() + opts.timeout()` (monotonic) for the whole create
+including retries. Each async wait gets `min(opts.phase_timeout(), deadline - now)`,
+clamped below `INFINITE`; the budget is checked before every step, including each
+synchronous writer-metadata and writer-status call. The budget is soft: synchronous
 calls, `Cancel` and cleanup can overrun it. A caller that needs a hard deadline must put
 the requester in a child process.
 
@@ -168,7 +170,13 @@ Errors here become `CleanupIssue`s attached to the primary error, never replace 
 The caller signals completion **after its backup is committed to the destination**, not
 after reading.
 
-`complete(self)`:
+`complete(self)` / `complete_by(self, deadline)`: steps 1 and 2 share one finish budget,
+`opts.completion_budget()` (the per-operation limit, itself capped by the create budget),
+taken when the worker receives the command; `complete_by` also ends it at the caller's
+deadline (hodd passes its release watchdog's). The budget is soft like the create budget.
+An expired finish budget can skip writer-status collection (step 2 reports it
+unavailable); deletion and release (steps 3-4) still run.
+
 1. `BackupComplete` → `wait`. Three outcomes:
    - `Finished`: go to 2.
    - definite failure (`Failed`, `Cancelled`, or the call itself failed): best-effort
@@ -198,7 +206,8 @@ last backstop (it releases the requester, which deletes the auto-release set).
 ### 4.3 Waiting on `IVssAsync`
 
 `wait(async, op, phase_deadline) -> Result<WaitOutcome, Error>` where `phase_deadline =
-min(now + phase_timeout, create_deadline)` is fixed *before* the initiating call and the
+min(now + phase_timeout, budget_deadline)` (the create budget in §4.1, the finish budget
+in §4.2) is fixed *before* the initiating call and the
 wait gets `phase_deadline - now` (clamped below `INFINITE`). If the budget is already gone
 before a step starts, the step is not started: `Timeout { op, cancel: None }`.
 
@@ -424,24 +433,35 @@ mod types;   pub use types::*;        // Guid, Phase, WriterState, WriterStatus,
 mod writer;  pub use writer::{WriterPolicy, WriterSelector, OtherWriters, WriterFinding,
                               decide, Verdict};    // Verdict::warned_instances()
 pub use path::BlockReason;
-mod plan;                             // §6.2 planning over a Topology trait: portable, internal
+#[cfg(any(windows, test))] mod plan;  // §6.2 planning over a Topology trait: internal
 #[cfg(feature = "fault-injection")] pub mod fault;   // test hooks (§10)
 #[cfg(windows)] mod win;
 #[cfg(windows)] pub use win::SnapshotSet;
 
-#[non_exhaustive]
-pub struct SnapshotOptions {
-    pub com: ComSecurity,
-    pub writers: WriterPolicy,
-    pub timeout: Duration,             // 600 s
-    pub phase_timeout: Duration,       // 180 s
-    pub retries: u32,                  // 2
-    pub unsupported: UnsupportedVolume,// Fail
-    pub mounts: MountPolicy,           // Include
-    #[cfg(feature = "fault-injection")]
-    pub fault_injection: fault::FaultInjection, // off by default (§10)
+pub struct SnapshotOptions { /* private: com, writers, timeout (600 s), phase_timeout
+    (180 s), retries (2), unsupported (Fail), mounts (Include), and with the
+    fault-injection feature fault_injection (off, §10) */ }
+impl SnapshotOptions {
+    pub fn new(com: ComSecurity, writers: WriterPolicy) -> Self;
+    // Builders consume and return Self.
+    pub fn with_timeout_cap(self, cap: Duration) -> Self;   // min(current, cap)
+    pub fn with_timeout(self, timeout: Duration) -> Self;
+    pub fn with_phase_timeout(self, phase_timeout: Duration) -> Self;
+    pub fn with_retries(self, retries: u32) -> Self;
+    pub fn with_unsupported(self, u: UnsupportedVolume) -> Self;
+    pub fn with_mounts(self, m: MountPolicy) -> Self;
+    // Getters; phase_timeout() is capped by timeout().
+    pub fn timeout(&self) -> Duration;
+    pub fn phase_timeout(&self) -> Duration;
+    pub fn completion_budget(&self) -> Duration;   // shared finish budget (§4.2)
+    pub fn com(&self) -> ComSecurity;
+    pub fn writers(&self) -> &WriterPolicy;
+    pub fn retries(&self) -> u32;
+    pub fn unsupported(&self) -> UnsupportedVolume;
+    pub fn mounts(&self) -> MountPolicy;
 }
-impl SnapshotOptions { pub fn new(com: ComSecurity, writers: WriterPolicy) -> Self; }
+// The source (crates/hodd-vss/src/types.rs) owns the exact list, including the
+// fault-injection builder and getter.
 pub enum ComSecurity { LocalRequester, HostManaged }
 pub enum UnsupportedVolume { Fail, Skip }
 pub enum MountPolicy { Include, Block }
@@ -483,6 +503,7 @@ impl SnapshotSet {                     // Send + Sync: shared access is read-onl
     pub fn attempts(&self) -> u32;
     pub fn prior_failures(&self) -> &[Error];   // failed attempts that were retried
     pub fn complete(self) -> Completion;        // never "fails": outcomes are inside
+    pub fn complete_by(self, deadline: Instant) -> Completion;  // finish budget also ends at deadline
     pub fn abort(self) -> Result<(), Error>;
 }
 pub struct Completion {
@@ -528,6 +549,8 @@ pub struct CleanupIssue { pub op: &'static str, pub hr: HResult, pub detail: Opt
 is hand-written (kind + attempt count + cleanup count) and its `source()` is the kind's
 cause. `abort()` returns `Err` with kind `CleanupFailed` and the issues in `cleanup` when
 teardown had problems.
+The options' fields are private so their invariants (a phase limit within the create
+budget, a retry count whose attempt total fits) hold; callers use the builders.
 Fault injection is a field of `SnapshotOptions` that exists only with the
 `fault-injection` feature, so it applies to the one request (including its retries) made
 with those options; there is no process-global fault state.

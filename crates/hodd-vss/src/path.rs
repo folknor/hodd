@@ -9,6 +9,7 @@ const DOT: u16 = b'.' as u16;
 const SPACE: u16 = b' ' as u16;
 const VERBATIM_PREFIX: &[u16] = &[BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
 
+#[cfg(any(windows, test))]
 pub(crate) fn split_components(s: &[u16]) -> Vec<Vec<u16>> {
     s.split(|&c| c == BACKSLASH)
         .filter(|c| !c.is_empty())
@@ -321,7 +322,7 @@ struct RootEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct VolumeEntry {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     name: Vec<u16>,
     /// Device path with one trailing `\`; `None` = not snapshotted.
     device: Option<Vec<u16>>,
@@ -374,7 +375,7 @@ impl TryFrom<UncheckedShadowMap> for ShadowMap {
 
 /// A crossable mount edge to be verified in the parent shadow (§6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) struct EdgeCheck {
     pub volume: usize,
     pub edge: usize,
@@ -384,7 +385,7 @@ pub(crate) struct EdgeCheck {
     pub child: Vec<u16>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl ShadowMap {
     /// Builds the map from a plan; `device(i)` gives the shadow device of planned volume `i`
     /// (with one trailing `\`), or `None` when it was not snapshotted.
@@ -592,7 +593,7 @@ mod win_path {
 
 /// Parses an `FSCTL_GET_REPARSE_POINT` output buffer into (tag, substitute name) for a
 /// mount-point reparse buffer. Returns `None` for truncated or malformed data.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn parse_mount_reparse(buf: &[u8]) -> Option<(u32, Vec<u16>)> {
     let u16_at =
         |o: usize| -> Option<u16> { Some(u16::from_le_bytes(buf.get(o..o + 2)?.try_into().ok()?)) };
@@ -610,7 +611,7 @@ pub(crate) fn parse_mount_reparse(buf: &[u8]) -> Option<(u32, Vec<u16>)> {
 }
 
 /// `\\?\Volume{g}\` → `\??\Volume{g}\`, the substitute-name spelling of a mount point.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
     let mut out = win32.to_vec();
     if out.starts_with(VERBATIM_PREFIX) {
@@ -620,9 +621,20 @@ pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
     out
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn wide_eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
     eq_ascii_ci(a, b)
+}
+
+/// `\\?\Volume{g}\a\b` → (`\\?\Volume{g}\`, [a, b]).
+#[cfg(any(windows, test))]
+pub(crate) fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
+    let close = p.iter().position(|&c| c == u16::from(b'}'))?;
+    let mut volume = p[..=close].to_vec();
+    volume.push(BACKSLASH);
+    let rest = p.get(close + 1..)?;
+    let rel = split_components(rest);
+    Some((volume, rel))
 }
 
 #[cfg(test)]
@@ -641,6 +653,15 @@ mod tests {
 
     fn err(s: &str) -> PathError {
         parse(&w(s)).expect_err(s)
+    }
+
+    #[test]
+    fn splits_volume_path() {
+        let (v, r) = split_volume_path(&w(r"\\?\Volume{abc}\a\b")).unwrap();
+        assert_eq!(v, w(r"\\?\Volume{abc}\"));
+        assert_eq!(r, vec![w("a"), w("b")]);
+        let (_, r) = split_volume_path(&w(r"\\?\Volume{abc}\")).unwrap();
+        assert!(r.is_empty());
     }
 
     #[test]

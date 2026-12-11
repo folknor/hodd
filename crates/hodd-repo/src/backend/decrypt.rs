@@ -217,6 +217,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         self.read_partial_checked(tpe, id, cacheable, location.offset, location.length, &check)
     }
 
+    // Exact snapshot reads use this path without a repository listing.
     /// Gets the given file.
     ///
     /// # Arguments
@@ -309,7 +310,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         self.stream_sized(list, p)
     }
 
-    /// [`DecryptReadBackend::stream_list`] with a size ceiling per file (see
+    /// Streams files with a size ceiling per file (see
     /// [`ReadBackend::read_full_at_most`]).
     ///
     /// # Errors
@@ -334,22 +335,6 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             });
         });
         Ok(rx)
-    }
-
-    /// Streams a list of files.
-    ///
-    /// Note: The result comes in arbitrary order!
-    ///
-    /// # Arguments
-    ///
-    /// * `list` - The list of files to stream.
-    /// * `p` - The progress bar.
-    ///
-    /// # Errors
-    ///
-    /// If the files could not be read.
-    fn stream_list<F: RepoFile>(&self, list: Vec<F::Id>, p: &Progress) -> StreamResult<F::Id, F> {
-        self.stream_sized(list.into_iter().map(|id| (id, u32::MAX)).collect(), p)
     }
 }
 
@@ -384,26 +369,6 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
     /// The processed data, the original data length and when compression is used, the uncomressed length
     fn process_data(&self, data: &[u8]) -> RusticResult<(Vec<u8>, u32, Option<NonZeroU32>)>;
 
-    /// Writes the given data to the backend without compression and returns the id of the data.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `data` - The data to write.
-    ///
-    /// # Errors
-    ///
-    /// * If the data could not be written.
-    ///
-    /// # Returns
-    ///
-    /// The hash of the written data.
-    fn hash_write_full_uncompressed(&self, tpe: FileType, data: &[u8]) -> RusticResult<Id> {
-        let data = self.key().encrypt_data(data)?;
-        let id = hash(&data);
-        self.write_bytes(tpe, &id, false, data.into())?;
-        Ok(id)
-    }
     /// Saves the given file.
     ///
     /// # Arguments
@@ -436,40 +401,6 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
             Ok(id)
         }
     }
-
-    /// Saves the given file uncompressed.
-    ///
-    /// # Arguments
-    ///
-    /// * `file` - The file to save.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be serialized to json.
-    ///
-    /// # Returns
-    ///
-    /// The id of the file.
-    fn save_file_uncompressed<F: RepoFile>(&self, file: &F) -> RusticResult<Id> {
-        let data = serde_json::to_vec(file).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to serialize file to JSON.",
-                err,
-            )
-            .ask_report()
-        })?;
-
-        self.hash_write_full_uncompressed(F::TYPE, &data)
-    }
-
-    /// Sets the compression level to use for zstd.
-    ///
-    /// # Arguments
-    ///
-    /// * `zstd` - The compression level to use for zstd. TODO: What happens if this is None? What are defaults?
-    fn set_zstd(&mut self, zstd: Option<i32>);
-    fn set_extra_verify(&mut self, extra_check: bool);
 }
 
 /// A backend that can decrypt data.
@@ -490,6 +421,16 @@ pub struct DecryptBackend<C: CryptoKey> {
 }
 
 impl<C: CryptoKey> DecryptBackend<C> {
+    /// Sets the compression level used for new data.
+    pub(crate) fn set_zstd(&mut self, zstd: Option<i32>) {
+        self.zstd = zstd;
+    }
+
+    /// Enables verification after compression and encryption.
+    pub(crate) fn set_extra_verify(&mut self, extra_verify: bool) {
+        self.extra_verify = extra_verify;
+    }
+
     /// Creates a new decrypt backend.
     ///
     /// # Type Parameters
@@ -670,24 +611,6 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
         self.very_data(&data_encrypted, uncompressed_length, data)?;
 
         Ok((data_encrypted, data_len, uncompressed_length))
-    }
-
-    /// Sets the compression level to use for zstd.
-    ///
-    /// # Arguments
-    ///
-    /// * `zstd` - The compression level to use for zstd.
-    fn set_zstd(&mut self, zstd: Option<i32>) {
-        self.zstd = zstd;
-    }
-
-    /// Sets `extra_check`, i.e. whether to do an extra check after compressing/encrypting
-    ///
-    /// # Arguments
-    ///
-    /// * `extra_echeck` - The compression level to use for zstd.
-    fn set_extra_verify(&mut self, extra_verify: bool) {
-        self.extra_verify = extra_verify;
     }
 }
 

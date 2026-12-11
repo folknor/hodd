@@ -12,6 +12,7 @@ use hodd_repo::{
     BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource, Repository,
     RepositoryBackends, RepositoryOptions, SnapshotOptions,
 };
+use hodd_source::source::WalkNoteKind;
 use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
 
 fn fixture() -> tempfile::TempDir {
@@ -47,6 +48,7 @@ fn rules() -> ExcludeRules {
         if_present: vec![".nobackup".into()],
         larger_than: Some(1024),
         system_globs: vec![],
+        host_paths: Default::default(),
     }
 }
 
@@ -83,9 +85,14 @@ fn walk_order_excludes_and_blocked() {
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect();
     assert_eq!(paths, expect);
-    let (warnings, total) = src.notes().warnings();
-    assert_eq!(total, 1, "{warnings:?}");
-    assert!(warnings[0].contains("/orig/data/blocked"));
+    let groups = src.notes().groups();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[&WalkNoteKind::BlockedMount];
+    assert_eq!(group.count, 1);
+    assert_eq!(
+        group.samples[0].path.as_deref(),
+        Some(Path::new("/orig/data/blocked"))
+    );
 }
 
 #[test]
@@ -113,8 +120,10 @@ fn blocked_root_is_an_error() {
     );
     let items: Vec<_> = src.entries().collect();
     assert_eq!(items.len(), 1);
-    assert!(items[0].is_err());
-    assert_eq!(src.notes().blocked_roots(), vec!["/orig/data".to_string()]);
+    let error = items[0].as_ref().unwrap_err();
+    assert_eq!(error.context_value("path"), Some("/orig/data"));
+    assert!(error.display_log().contains("is blocked"));
+    assert!(src.notes().groups().is_empty());
 }
 
 #[test]

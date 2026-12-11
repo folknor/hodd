@@ -7,14 +7,14 @@
 //! - Windows: [`system`] is `hodd_vss::SnapshotSet::for_paths` with
 //!   `ComSecurity::LocalRequester` and the configured writer policy.
 //! - Elsewhere there is no VSS. [`system`] is a fake driven by `HODD_FAKE_VSS` (unset: VSS
-//!   unavailable; `ok`; `fail`; `hang` = complete/abort never return),
+//!   unavailable; `ok`; `fail`; `hang` = complete/abort never return; other values fail),
 //!   `HODD_FAKE_VSS_SHADOW` (a directory the first root is read from instead of the live
 //!   one) and `HODD_FAKE_VSS_LOG` (a file the fake appends `create`/`complete`/`abort` to).
 //!   It exists for the end-to-end tests and is not compiled on Windows.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hodd_vss::{
     Guid, OtherWriters, Phase, WriterFinding, WriterPolicy, WriterSelector, WriterState,
@@ -52,6 +52,12 @@ pub trait ShadowSet: Send {
     fn created(&self) -> &Created;
     /// `BackupComplete`, then delete and release. Call only after the snapshot is committed.
     fn complete(self: Box<Self>) -> Finished;
+    /// [`complete`](Self::complete) with its asynchronous waits also bounded by `deadline`
+    /// (hodd's release watchdog). Sets without such a budget just complete.
+    fn complete_by(self: Box<Self>, deadline: Instant) -> Finished {
+        _ = deadline;
+        self.complete()
+    }
     /// `AbortBackup`, then delete and release.
     fn abort(self: Box<Self>) -> Finished;
 }
@@ -150,12 +156,18 @@ pub enum Release {
 
 /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`, on a
 /// helper thread, waiting at most `timeout`. The caller must have stopped and reaped the
-/// worker first (step 7).
+/// worker first (step 7). One deadline, taken before the helper starts, bounds both the
+/// wait here and the completion's own asynchronous waits.
 pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> Release {
+    let now = Instant::now();
+    // An unrepresentable instant (a `Duration::MAX`-like timeout) means "a year from now".
+    let deadline = now
+        .checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
     let (tx, rx) = mpsc::channel();
     let work = move || {
         let r = if committed {
-            set.complete()
+            set.complete_by(deadline)
         } else {
             set.abort()
         };
@@ -171,7 +183,7 @@ pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> R
             completing: committed,
         };
     }
-    match rx.recv_timeout(timeout) {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(f) if committed => Release::Completed(f),
         Ok(f) => Release::Aborted(f),
         Err(mpsc::RecvTimeoutError::Timeout) => Release::Unfinished {
@@ -314,7 +326,7 @@ pub fn system() -> Box<dyn Provider> {
     }
     #[cfg(not(windows))]
     {
-        Box::new(fake::FromEnv)
+        Box::new(fake::FakeSpec::from_env())
     }
 }
 
@@ -323,8 +335,11 @@ mod win {
     //! Unproven until run on Windows.
 
     use std::path::PathBuf;
+    use std::time::Instant;
 
-    use hodd_vss::{ComSecurity, DeletionOutcome, SnapshotOptions, SnapshotSet, StatusReport};
+    use hodd_vss::{
+        ComSecurity, Completion, DeletionOutcome, SnapshotOptions, SnapshotSet, StatusReport,
+    };
 
     use super::{
         Created, Failure, Finished, Options, Provider, ShadowSet, error_text, finding_text,
@@ -336,9 +351,9 @@ mod win {
 
     impl Provider for System {
         fn create(&self, roots: &[PathBuf], opts: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
-            let mut o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone());
-            o.timeout = o.timeout.min(opts.timeout);
-            o.phase_timeout = o.phase_timeout.min(o.timeout);
+            // The library caps the per-operation limit by the create budget itself.
+            let o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone())
+                .with_timeout_cap(opts.timeout);
             let set = SnapshotSet::for_paths(roots, &o).map_err(|e| Failure::from_error(&e))?;
             let mut warnings: Vec<String> = set.warnings().to_vec();
             warnings.extend(
@@ -387,46 +402,11 @@ mod win {
         }
 
         fn complete(self: Box<Self>) -> Finished {
-            let c = self.set.complete();
-            let mut messages = Vec::new();
-            if let Err(e) = &c.notify {
-                messages.push(format!("BackupComplete: {}", error_text(e)));
-            }
-            let writers = match &c.writers {
-                StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
-                StatusReport::Unavailable(e) => {
-                    messages.push(format!(
-                        "writer status after BackupComplete unavailable: {}",
-                        error_text(e)
-                    ));
-                    Vec::new()
-                }
-                StatusReport::NotCollected => Vec::new(),
-            };
-            let deleted = match &c.deletion {
-                DeletionOutcome::Deleted { .. } => true,
-                DeletionOutcome::Partial {
-                    hr,
-                    deleted,
-                    first_undeleted,
-                } => {
-                    messages.push(format!(
-                        "shadow copies not all deleted: {hr}, {deleted} deleted, first left {}",
-                        first_undeleted.map_or_else(|| "?".to_string(), |g| g.to_string())
-                    ));
-                    false
-                }
-                DeletionOutcome::NotAttempted => {
-                    messages.push("shadow copy deletion not attempted".into());
-                    false
-                }
-            };
-            messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
-            Finished {
-                ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
-                writers,
-                messages,
-            }
+            finished(self.set.complete())
+        }
+
+        fn complete_by(self: Box<Self>, deadline: Instant) -> Finished {
+            finished(self.set.complete_by(deadline))
         }
 
         fn abort(self: Box<Self>) -> Finished {
@@ -443,21 +423,87 @@ mod win {
             }
         }
     }
+
+    fn finished(c: Completion) -> Finished {
+        let mut messages = Vec::new();
+        if let Err(e) = &c.notify {
+            messages.push(format!("BackupComplete: {}", error_text(e)));
+        }
+        let writers = match &c.writers {
+            StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
+            StatusReport::Unavailable(e) => {
+                messages.push(format!(
+                    "writer status after BackupComplete unavailable: {}",
+                    error_text(e)
+                ));
+                Vec::new()
+            }
+            StatusReport::NotCollected => Vec::new(),
+        };
+        let deleted = match &c.deletion {
+            DeletionOutcome::Deleted { .. } => true,
+            // The DeleteSnapshots cleanup issue below carries the hr, the count and the
+            // first undeleted id; rendering them here too would say it twice.
+            DeletionOutcome::Partial { .. } => false,
+            DeletionOutcome::NotAttempted => {
+                messages.push("shadow copy deletion not attempted".into());
+                false
+            }
+        };
+        messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
+        Finished {
+            ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
+            writers,
+            messages,
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod fake {
+    use std::ffi::OsStr;
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{Created, Failure, Finished, Options, Provider, ShadowSet};
     use crate::protocol::ResolverSpec;
     use crate::status::WriterStatus;
 
-    pub struct FromEnv;
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Unavailable,
+        Ok,
+        Fail,
+        Hang,
+    }
 
-    fn note(event: &str) {
-        if let Some(p) = std::env::var_os("HODD_FAKE_VSS_LOG")
+    pub struct FakeSpec {
+        mode: Result<Mode, Failure>,
+        shadow: Option<PathBuf>,
+        log: Option<PathBuf>,
+    }
+
+    impl FakeSpec {
+        pub fn from_env() -> Self {
+            let mode = match std::env::var_os("HODD_FAKE_VSS").as_deref() {
+                None => Ok(Mode::Unavailable),
+                Some(value) if value == OsStr::new("ok") => Ok(Mode::Ok),
+                Some(value) if value == OsStr::new("fail") => Ok(Mode::Fail),
+                Some(value) if value == OsStr::new("hang") => Ok(Mode::Hang),
+                Some(value) => Err(Failure::new(format!(
+                    "invalid HODD_FAKE_VSS value {value:?}; expected ok, fail, or hang"
+                ))),
+            };
+            Self {
+                mode,
+                shadow: std::env::var_os("HODD_FAKE_VSS_SHADOW").map(PathBuf::from),
+                log: std::env::var_os("HODD_FAKE_VSS_LOG").map(PathBuf::from),
+            }
+        }
+    }
+
+    fn note(log: Option<&Path>, event: &str) {
+        if let Some(p) = log
             && let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -467,36 +513,36 @@ mod fake {
         }
     }
 
-    impl Provider for FromEnv {
+    impl Provider for FakeSpec {
         fn create(
             &self,
             roots: &[PathBuf],
             _opts: &Options,
         ) -> Result<Box<dyn ShadowSet>, Failure> {
-            let mode = std::env::var("HODD_FAKE_VSS").unwrap_or_default();
-            match mode.as_str() {
-                "ok" | "hang" => {}
-                "fail" => {
-                    note("create-failed");
+            let mode = self.mode.clone()?;
+            match mode {
+                Mode::Ok | Mode::Hang => {}
+                Mode::Fail => {
+                    note(self.log.as_deref(), "create-failed");
                     return Err(Failure {
                         message: "fake VSS failure (HODD_FAKE_VSS=fail)".into(),
                         findings: vec!["writer `Fake Writer` failed-at-freeze at snapshot".into()],
                     });
                 }
-                _ => return Err(Failure::new("VSS is only available on Windows")),
+                Mode::Unavailable => return Err(Failure::new("VSS is only available on Windows")),
             }
-            note("create");
-            let shadow = std::env::var_os("HODD_FAKE_VSS_SHADOW").map(PathBuf::from);
+            note(self.log.as_deref(), "create");
             let maps = roots
                 .iter()
                 .enumerate()
-                .map(|(i, r)| match (&shadow, i) {
+                .map(|(i, r)| match (&self.shadow, i) {
                     (Some(s), 0) => (r.clone(), s.clone()),
                     _ => (r.clone(), r.clone()),
                 })
                 .collect();
             Ok(Box::new(Fake {
-                hang: mode == "hang",
+                hang: matches!(mode, Mode::Hang),
+                log: self.log.clone(),
                 created: Created {
                     resolver: ResolverSpec::Prefix { maps },
                     writers: vec![WriterStatus {
@@ -515,12 +561,13 @@ mod fake {
 
     struct Fake {
         hang: bool,
+        log: Option<PathBuf>,
         created: Created,
     }
 
     impl Fake {
         fn finish(&self, event: &str) -> Finished {
-            note(event);
+            note(self.log.as_deref(), event);
             if self.hang {
                 loop {
                     std::thread::park();

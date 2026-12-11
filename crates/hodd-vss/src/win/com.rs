@@ -92,26 +92,53 @@ pub(crate) fn security(choice: ComSecurity) -> Result<Option<String>, Error> {
     }
 }
 
-/// Time budget: a whole-create deadline plus a per-phase limit (§4.1).
+/// A shared soft time budget with a per-operation limit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Budget {
-    pub deadline: Instant,
-    pub phase: Duration,
+    started: Instant,
+    total: Duration,
+    phase: Duration,
 }
 
+const MAX_WAIT_MS: u32 = u32::MAX - 1;
+
 impl Budget {
-    /// The deadline for the next async step, or `Timeout { cancel: None }` when the budget is
-    /// already gone (the step is then not started).
+    pub fn new(total: Duration, phase: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            total,
+            phase,
+        }
+    }
+
+    pub fn ending_by(limit: Duration, deadline: Option<Instant>) -> Self {
+        let mut budget = Self::new(limit, limit);
+        if let Some(deadline) = deadline {
+            budget.total = limit.min(deadline.saturating_duration_since(budget.started));
+        }
+        budget
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.total.saturating_sub(self.started.elapsed())
+    }
+
+    /// Fix the deadline before issuing the initiating call.
     pub fn phase_deadline(&self, op: &'static str) -> Result<Instant, Error> {
         let now = Instant::now();
-        if now >= self.deadline {
+        let remaining = self.total.saturating_sub(now.duration_since(self.started));
+        let limit = remaining.min(self.phase);
+        if limit.is_zero() {
             return Err(Error::new(ErrorKind::Timeout { op, cancel: None }));
         }
-        Ok((now + self.phase).min(self.deadline))
+        Ok(now + limit.min(Duration::from_millis(u64::from(MAX_WAIT_MS))))
     }
 
     pub fn check(&self, op: &'static str) -> Result<(), Error> {
-        self.phase_deadline(op).map(|_| ())
+        if self.remaining().is_zero() {
+            return Err(Error::new(ErrorKind::Timeout { op, cancel: None }));
+        }
+        Ok(())
     }
 }
 
@@ -155,7 +182,7 @@ fn millis_until(deadline: Instant) -> u32 {
         .saturating_duration_since(Instant::now())
         .as_millis();
     // INFINITE is u32::MAX: stay strictly below it.
-    u32::try_from(ms).unwrap_or(u32::MAX - 1).min(u32::MAX - 1)
+    u32::try_from(ms).unwrap_or(MAX_WAIT_MS).min(MAX_WAIT_MS)
 }
 
 /// Starts an async operation with `start` and waits for it within `budget`.

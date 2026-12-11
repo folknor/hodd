@@ -280,6 +280,7 @@ impl Config {
             if_present: raw.exclude.if_present.clone(),
             larger_than,
             system_globs: Vec::new(),
+            host_paths: Default::default(),
         };
         ExcludeSet::compile(&excludes).context("[exclude]")?;
         for t in &raw.backup.tags {

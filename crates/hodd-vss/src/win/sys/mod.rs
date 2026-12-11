@@ -4,9 +4,7 @@
     non_camel_case_types,
     non_upper_case_globals,
     dead_code,
-    unused_qualifications,
-    clippy::all,
-    clippy::pedantic
+    clippy::all
 )]
 
 include!("bindings.rs");
