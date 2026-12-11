@@ -237,7 +237,8 @@ is used only where `FileIdInfo` is unsupported on a FAT or exFAT volume, which h
 query is an error. Ids of the two schemes never compare equal. Unproven until run on
 Windows.
 
-**Metadata filled** (all from one handle, `GetFileInformationByHandleEx`):
+**Metadata filled** from the entry's open handle using the information queries listed in
+[`windows.rs`](../crates/hodd-source/src/sys/windows.rs)'s module header.
 `mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = the file id where it fits 64 bits
 (every NTFS id), else a fixed nonzero fold of its 128 bits (ReFS, whose low half is the
 parent directory's and so shared by siblings), `size`, `mode`. The

@@ -75,6 +75,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   order and duplicate names are rejected.
 - The archiver refuses Windows paths with a verbatim, device-namespace or UNC prefix, both
   for backup roots before they enter snapshot metadata and for source entries.
+- `Parent::is_parent` (`src/archiver/parent.rs`) requires equal `device_id` values,
+  including zero, for every node type. Upstream ignores `device_id`. A different device
+  id prevents reusing the parent node, even when file ids, sizes and timestamps match.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
   panicking. Local backend hooks split the configured command into shell words before
   substituting `%file`, `%type` and `%id`, so a repository path with spaces or quotes

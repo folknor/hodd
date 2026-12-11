@@ -86,13 +86,3 @@ descendants; an edge that is a strict prefix of `root.rel` fails the root (its a
 changed); a `Blocked(MountChanged)` edge at a prefix rejects conservatively. A new
 ancestor reparse point absent from the map is not caught by edge checks at all and would
 need shadow-path validation in hodd-vss. (vss-tooling)
-
-## BUG-118 - The design says the metadata comes from one handle and one call
-
-`docs/design.md`, "Metadata filled", says the values are "all from one handle,
-`GetFileInformationByHandleEx`". In `crates/hodd-source/src/sys/windows.rs` the file id
-comes from `GetFileInformationByHandleEx` (`FILE_ID_INFO`), but the size, link count and the
-legacy volume serial and index fallback come from `GetFileInformationByHandle`
-(`by_handle`), and the module header lists both. The handle is shared; the call is not.
-Fix: reword the sentence to say the values come from the entry's open handle through the
-handle information queries the module header lists, without naming one call. (hodd-source)
