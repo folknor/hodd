@@ -362,6 +362,30 @@ impl ReadBackend for LocalBackend {
             .attach_context("offset", offset.to_string())
         })?;
 
+        // `length` comes from the index and may be damaged: refuse a range the file
+        // cannot hold before allocating for it.
+        let file_len = file
+            .metadata()
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Backend,
+                    "Failed to get the metadata of the file `{path}`.",
+                    err,
+                )
+                .attach_context("path", filename.to_string_lossy())
+            })?
+            .len();
+        if u64::from(offset) + u64::from(length) > file_len {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "Range `{offset}`+`{length}` is past the end of the file `{path}` ({file_len} bytes).",
+            )
+            .attach_context("path", filename.to_string_lossy())
+            .attach_context("offset", offset.to_string())
+            .attach_context("length", length.to_string())
+            .attach_context("file_len", file_len.to_string()));
+        }
+
         let mut vec = vec![
             0;
             length.try_into().map_err(|err| {
@@ -626,7 +650,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use crate::{FileType, Id, WriteBackend};
+    use crate::{FileType, Id, ReadBackend, WriteBackend};
     use bytes::Bytes;
 
     use super::LocalBackend;
@@ -676,5 +700,38 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    #[test]
+    fn a_partial_read_past_the_end_of_the_file_is_refused() {
+        let repo = env::temp_dir().join(format!(
+            "rustic-local-backend-range-test-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&repo).unwrap();
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        let id = Id::random();
+        backend
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                false,
+                Bytes::from_static(b"0123456789").into(),
+            )
+            .unwrap();
+
+        let exact = backend.read_partial(FileType::Pack, &id, false, 4, 6);
+        // a damaged index length must not be allocated before the range is checked
+        let huge = backend.read_partial(FileType::Pack, &id, false, 4, u32::MAX);
+        let past = backend.read_partial(FileType::Pack, &id, false, 4, 7);
+        fs::remove_dir_all(repo).unwrap();
+        assert_eq!(&*exact.unwrap(), b"456789");
+        assert!(huge.is_err());
+        assert!(past.is_err());
     }
 }

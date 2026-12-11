@@ -68,10 +68,18 @@ Line numbers are as of the sweep; re-grep before editing.
   build or in `Cargo.lock`; anything that needs date/time handling (serde_with
   integration included) uses jiff.
 
-## UP13: Blob reads allocate and decompress to sizes taken from the index unchecked
+## UP22: The REST backend buffers whatever a range request returns
 
-- Upstream: none (found while adding the read-path id checks).
-- Code: `Cache::read_partial` (`crates/hodd-repo/src/backend/cache.rs`) and `LocalBackend::read_partial` (`crates/hodd-repo/src/backends/local.rs`) allocate `length` bytes before reading; `read_encrypted_from_partial` (`crates/hodd-repo/src/backend/decrypt.rs`) runs zstd `decode_all` unbounded and compares with `uncompressed_length` only afterwards.
-- Wrong here: a damaged (but MAC-valid, i.e. written wrong) index entry with a huge length or uncompressed length makes a read allocate up to 4 GiB, or a decompression bomb inflate without bound, before the blob id check rejects it. Ranges shorter than the encryption overhead and ranges past the end of a fetched pack are already refused.
-- Fix: where the file size is known, reject out-of-bounds ranges before allocating; decode zstd through a reader limited to `uncompressed_length + 1` bytes.
-- Confidence: medium that it is reachable (needs a corrupt index that still decrypts).
+- Upstream: none (found while bounding blob reads by their index lengths).
+- Code: `RestBackend::read_partial` (`crates/hodd/src/rest.rs`) sends `Range` and reads `.bytes()`, accepting any success status.
+- Wrong here: a server that ignores `Range` answers `200` with the whole file, which is buffered in full; if its length happens to equal the requested length it goes on to decryption and the blob id check as if it were the range. The size is the server's, not the index's, so the local backend's bound before allocating does not apply.
+- Fix: require `206` with a `Content-Range` matching the request, read at most `length + 1` bytes, and require exactly `length`.
+- Confidence: medium (static trace; rest-server honours `Range`).
+
+## UP23: Whole repository files decompress without a bound
+
+- Upstream: none (found while bounding blob reads by their index lengths).
+- Code: `DecryptBackend::decrypt_file` (`crates/hodd-repo/src/backend/decrypt.rs`) runs zstd `decode_all` on index, snapshot and config files; nothing states their decoded size.
+- Wrong here: a MAC-valid file written wrong (or a hostile writer with the key) can inflate without limit while being read. Blob reads are bounded by the index's `uncompressed_length`; these files have no such length to check against.
+- Fix: decide a resource policy (a fixed ceiling per file type, as restic's 16 GiB decoder memory cap, or a ceiling relative to the stored size) and decode through a limited reader.
+- Confidence: low (needs a key-holding writer to produce it).

@@ -40,6 +40,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
   A whole encrypted file (`get_file`, `read_encrypted_full`) that was read but cannot be
   decrypted, decompressed or parsed is C009, and its errors name the file.
+- Blob reads do not trust the index's sizes before the id check: the local backend and
+  the cache refuse a range past the end of the file before allocating for it (a cache
+  copy that is too short is replaced from the store), and a compressed blob decodes only
+  up to one byte past its `uncompressed_length`, without reserving that length up front.
 - `get_all_snapshots` returns a `SnapshotListing`: snapshot files read but bad (C004,
   C009) are reported in `unreadable` with their errors instead of failing the listing,
   while a file the backend cannot deliver still fails it. Lookups by id stay strict. The

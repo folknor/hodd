@@ -1,9 +1,9 @@
-use std::{num::NonZeroU32, sync::Arc};
+use std::{io::Read, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
 use rayon::{prelude::*, spawn};
-use zstd::stream::{copy_encode, decode_all, encode_all};
+use zstd::stream::{copy_encode, decode_all, encode_all, read::Decoder};
 
 pub use zstd::compression_level_range;
 
@@ -23,6 +23,37 @@ use crate::{
 #[must_use]
 pub fn max_compression_level() -> i32 {
     *compression_level_range().end()
+}
+
+/// Decodes zstd `data` that the index says inflates to `length` bytes.
+///
+/// `length` comes from the index and may be damaged, so it is neither preallocated in full
+/// nor trusted as a bound to inflate past: decoding stops one byte beyond it. Reading to
+/// that extra byte, not to `length`, still makes an exact-length stream prove it ends
+/// cleanly (no truncated frame or trailing garbage).
+fn decode_bounded(data: &[u8], length: NonZeroU32) -> RusticResult<Vec<u8>> {
+    const MAX_INITIAL_CAPACITY: u32 = 1 << 20;
+    let mut out = Vec::with_capacity(length.get().min(MAX_INITIAL_CAPACITY) as usize);
+    let undecodable = |err| {
+        RusticError::with_source(
+            ErrorKind::Internal,
+            "Failed to decode zstd compressed data. The data may be corrupted.",
+            err,
+        )
+    };
+    _ = Decoder::with_buffer(data)
+        .map_err(undecodable)?
+        .take(u64::from(length.get()) + 1)
+        .read_to_end(&mut out)
+        .map_err(undecodable)?;
+    if out.len() > length.get() as usize {
+        return Err(RusticError::new(
+            ErrorKind::Internal,
+            "Uncompressed data exceeds the given length `{expected_length}`.",
+        )
+        .attach_context("expected_length", length.get().to_string()));
+    }
+    Ok(out)
 }
 
 /// A backend that can decrypt data.
@@ -77,13 +108,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ) -> RusticResult<Bytes> {
         let mut data = self.decrypt(data)?;
         if let Some(length) = uncompressed_length {
-            data = decode_all(&*data).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Failed to decode zstd compressed data. The data may be corrupted.",
-                    err,
-                )
-            })?;
+            data = decode_bounded(&data, length)?;
 
             if data.len() != length.get() as usize {
                 return Err(RusticError::new(
@@ -753,6 +778,31 @@ mod tests {
         let mut be = DecryptBackend::new(Arc::new(mock), Key::new());
         be.set_zstd(Some(0));
         be
+    }
+
+    #[test]
+    fn decode_bounded_stops_at_the_given_length() -> Result<()> {
+        let plain = vec![7_u8; 100_000];
+        let frame = encode_all(&*plain, 0)?;
+        let len = |n: u32| NonZeroU32::new(n).unwrap();
+
+        assert_eq!(decode_bounded(&frame, len(100_000))?, plain);
+        // concatenated frames decode as one stream
+        let mut two = frame.clone();
+        two.extend_from_slice(&encode_all(&b"tail"[..], 0)?);
+        assert_eq!(decode_bounded(&two, len(100_004))?.len(), 100_004);
+        // a damaged length: more output than claimed is refused, a huge claim only
+        // yields what the data holds (the exact-length check is the caller's)
+        assert!(decode_bounded(&frame, len(10)).is_err());
+        assert_eq!(decode_bounded(&frame, len(u32::MAX))?.len(), 100_000);
+        // an exact-length prefix followed by a truncated frame or garbage is refused
+        let mut truncated = frame.clone();
+        truncated.extend_from_slice(&frame[..frame.len() / 2]);
+        assert!(decode_bounded(&truncated, len(100_000)).is_err());
+        let mut garbage = frame;
+        garbage.extend_from_slice(b"garbage");
+        assert!(decode_bounded(&garbage, len(100_000)).is_err());
+        Ok(())
     }
 
     #[test]

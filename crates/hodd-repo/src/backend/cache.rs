@@ -570,6 +570,31 @@ impl Cache {
                 .attach_context("offset", offset.to_string())
             })?;
 
+        // `length` comes from the index and may be damaged: refuse a range the file
+        // cannot hold before allocating for it.
+        let file_len = file.metadata().map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to get the metadata of file `{path}`",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+        })?;
+        if u64::from(offset) + u64::from(length) > file_len.len() {
+            return Err(RusticError::new(
+                ErrorKind::InputOutput,
+                "Range `{offset}`+`{length}` is past the end of file `{path}` ({file_len} bytes)",
+            )
+            .attach_context("path", path.display().to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .attach_context("offset", offset.to_string())
+            .attach_context("length", length.to_string())
+            .attach_context("file_len", file_len.len().to_string()));
+        }
+
         let mut vec = vec![0; length as usize];
 
         file.read_exact(&mut vec).map_err(|err| {
@@ -751,6 +776,43 @@ mod tests {
             .read_partial_checked(FileType::Pack, &id, true, 10, 10, &check)
             .unwrap();
         assert_eq!(got, wanted);
+    }
+
+    #[test]
+    fn a_cached_range_past_the_end_of_the_cached_file_is_refused_before_reading() {
+        let (_dir, cache) = cache();
+        let id = Id::random();
+        cache
+            .write_bytes(FileType::Pack, &id, &vec![0_u8; 100].into())
+            .unwrap();
+        assert_eq!(
+            cache.read_partial(FileType::Pack, &id, 90, 10).unwrap(),
+            Some(Bytes::from(vec![0_u8; 10]))
+        );
+        // a damaged index length is refused, not allocated
+        assert!(
+            cache
+                .read_partial(FileType::Pack, &id, 90, u32::MAX)
+                .is_err()
+        );
+        assert!(cache.read_partial(FileType::Pack, &id, 90, 11).is_err());
+    }
+
+    #[test]
+    fn a_truncated_cached_pack_is_read_from_the_store_and_replaced() {
+        let (_dir, cache) = cache();
+        let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
+        let id = hash(&pack);
+        cache
+            .write_bytes(FileType::Pack, &id, &pack.slice(..50).into())
+            .unwrap();
+
+        let be = cached(&cache, pack.clone(), 1);
+        let got = be
+            .read_partial_checked(FileType::Pack, &id, true, 60, 10, &Ok)
+            .unwrap();
+        assert_eq!(got, pack.slice(60..70));
+        assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
     }
 
     #[test]
