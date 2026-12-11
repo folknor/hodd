@@ -106,3 +106,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   references the id. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
+- The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
+  stops at the first error, so no pack write starts after one failed (upstream's readahead
+  stages kept writing every queued pack); the packer then returns that error from
+  `finalize`. Only `Packer::finalize` saves the unfinished pack: a packer dropped without
+  it (a backup failing elsewhere) discards the blobs still in its pipeline and the packs
+  queued for writing, and waits for a write already in progress and its index entry.
+  Both worker threads are joined (`finalize` and drop), so no pack write outlives its
+  packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
+  the packer thread, not the writer.

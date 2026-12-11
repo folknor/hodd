@@ -29,7 +29,6 @@ use crate::{
 /// # Type Parameters
 ///
 /// * `I` - The index to read from.
-#[derive(Clone)]
 pub(crate) struct FileArchiver<'a, I: ReadGlobalIndex> {
     index: &'a I,
     data_packer: Packer,

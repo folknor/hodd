@@ -33,13 +33,13 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: in `fill_missing`, skip and report undecryptable snapshot files (return the skipped ids so callers can warn), as restic does. Attach `tpe` and `id` context to the JSON error in `get_file`. Decide whether backup parent lookup should stay strict (a silently missing snapshot also has a cost); keep that path strict if so.
 - Confidence: high that the behaviour exists; medium on which policy hodd wants.
 
-## UP7: Dropped packer saves its unfinished pack; later packs retried after a failed write
+## UP20: A backup whose pack write failed reads the rest of its source anyway
 
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/689, https://github.com/rustic-rs/rustic_core/pull/690 (stacked on merged https://github.com/rustic-rs/rustic_core/pull/672, commit f834deda, which our tree lacks)
-- Code: `crates/hodd-repo/src/blob/packer.rs:179-209` (`Packer::new` thread; `.and_then(|()| raw_packer...finalize())` at :206 runs when the sender is dropped without `finalize`), `Packer::finalize` at :242, and the pack write stage in `Actor::new`.
-- Wrong here: when the data packer fails and the archiver returns early, the tree packer is dropped and still saves its unfinished pack, with full backend retries. On a slow or failing NAS a doomed backup spends minutes writing a pack no snapshot references. The "readahead keeps writing queued packs" half of the issue does not apply to our shape (our writes sit inside the `try_for_each`, which stops at the first error); re-check the `Actor::new` write stage when porting.
-- Fix: port #672 first (join writer threads before `finalize` returns and on drop; no `JoinedOnDrop` in our packer.rs), then #690: a `finalizing` flag set in `finalize()`, skip the final `raw_packer.finalize()` when closed without it, and a `failed` flag in `Actor::new` so later packs error at once. #690 changes what #672's `dropping_a_packer_waits_for_its_pack_writes` test asserts.
-- Confidence: medium (read from code; #690's tests not run).
+- Upstream: none (found while fixing the packer's failure handling).
+- Code: `crates/hodd-repo/src/blob/packer.rs` `Packer::new` (the pariter readahead workers drain the blob channel until the sender closes, so `Packer::add` keeps succeeding after the pipeline failed), `crates/hodd-repo/src/archiver.rs` `archive` (errors from `FileArchiver::process` go to `report_source_error`).
+- Wrong here: no pack is written after a failed one, but the backup keeps reading, chunking and compressing every remaining file and reports the failure only at `finalize`. On a large source a dead NAS costs the whole read time.
+- Fix: let the packer publish its failure (a shared flag or error slot) and have the archiver check it and stop as a fatal error, separate from per-file source errors. Making `add` fail alone would count every later file as a source error.
+- Confidence: medium (static trace).
 
 ## UP18: `open` accepts a config stock restic rejects
 
