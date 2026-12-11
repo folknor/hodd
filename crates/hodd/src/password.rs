@@ -134,13 +134,13 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
             }
         }
     };
-    match crate::replace::replace_file(&tmp, path) {
+    match hodd_repo::durable::replace_file(&tmp, path) {
         Ok(()) => Ok(()),
-        Err(crate::replace::ReplaceError::NotPublished(e)) => {
+        Err(hodd_repo::durable::ReplaceError::NotPublished(e)) => {
             _ = std::fs::remove_file(&tmp);
             Err(e).with_context(|| format!("replacing {}", path.display()))
         }
-        Err(crate::replace::ReplaceError::NotDurable(e)) => Err(e).with_context(|| {
+        Err(hodd_repo::durable::ReplaceError::NotDurable(e)) => Err(e).with_context(|| {
             format!(
                 "{} was replaced, but syncing password directory {} failed",
                 path.display(),

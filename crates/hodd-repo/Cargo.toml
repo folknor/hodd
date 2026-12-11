@@ -70,6 +70,10 @@ shell-words = "1.1.1"
 strum = { version = "0.28.0", features = ["derive"] }
 zstd = "0.14.3"
 
+# write-through renames (`durable`)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 anyhow.workspace = true
 insta = { version = "1.46.3", features = ["redactions", "ron"] }
@@ -113,7 +117,8 @@ trivial_casts = "warn"
 trivial_numeric_casts = "warn"
 unconditional_recursion = "warn"
 unreachable_pub = "allow"
-unsafe_code = "forbid"
+# `deny`, not `forbid`, so `durable` alone can allow it for its Windows calls
+unsafe_code = "deny"
 unused_allocation = "warn"
 unused_comparisons = "warn"
 unused_extern_crates = "warn"

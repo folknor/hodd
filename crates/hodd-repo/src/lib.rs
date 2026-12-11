@@ -56,6 +56,7 @@ pub(crate) mod blob;
 pub(crate) mod chunker;
 pub(crate) mod commands;
 pub(crate) mod crypto;
+pub mod durable;
 pub(crate) mod error;
 pub(crate) mod id;
 pub(crate) mod index;

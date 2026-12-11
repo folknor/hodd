@@ -125,9 +125,10 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// there under the same `<name>-tmp-` prefix, and an age cutoff cannot prove a writer of
 /// either tool dead, so a backup client deleting them could break a live writer.
 ///
-/// This does not sync the directory; a caller that needs the rename to survive a crash
-/// syncs it afterwards (`layout::sync_dir`), as the local backend does on Unix (on Windows
-/// `sync_dir` does nothing).
+/// On Unix this does not sync the directory; a caller that needs the rename to survive a
+/// crash syncs it afterwards (`layout::sync_dir`), as the local backend does. On Windows
+/// the rename is itself write-through (`durable`), durable once it returns provided the
+/// directory's own entry is, and `sync_dir` does nothing.
 ///
 /// On Unix the file gets mode 0666 less the umask, as a plain file creation would (and not
 /// tempfile's owner-only default), so files stay readable for the other accounts the
@@ -248,14 +249,21 @@ impl AtomicFile {
         let prefix = format!("{stem}{TEMP_INFIX}");
         let mut builder = tempfile::Builder::new();
         _ = builder.prefix(&prefix);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // tempfile passes the mode to open(2), so the umask still applies
-            _ = builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
+        // Our own open rather than `tempfile_in`: on Windows that marks the file
+        // FILE_ATTRIBUTE_TEMPORARY, which only tempfile's own persist clears, and the
+        // Windows commit renames the file itself.
         let tmp = builder
-            .tempfile_in(dir)
+            .make_in(dir, |path| {
+                let mut options = std::fs::OpenOptions::new();
+                _ = options.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // passed to open(2), so the umask still applies
+                    _ = options.mode(0o666);
+                }
+                options.open(path)
+            })
             .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))?;
         Ok(Self { tmp })
     }
@@ -284,25 +292,41 @@ impl AtomicFile {
         tmp.as_file()
             .sync_all()
             .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
-        // On error the temporary file is removed when `tmp` (or `err.file`) is dropped.
-        let persisted = if replace {
+        // On error the temporary file is removed as its `TempPath` (or `err.file`) drops.
+        #[cfg(windows)]
+        let renamed = {
+            // A write-through rename of this very file object (`durable::publish_file`):
+            // tempfile's persist is a plain `MoveFileExW`, which nothing makes durable.
+            let (file, mut path) = tmp.into_parts();
+            match crate::durable::publish_file(file, target, replace) {
+                Ok(()) => {
+                    path.disable_cleanup(true);
+                    Ok(())
+                }
+                Err(err) => Err((err, path.display().to_string())),
+            }
+        };
+        #[cfg(not(windows))]
+        let renamed = if replace {
             tmp.persist(target)
         } else {
             // The hard-link fallback can fail on FAT/exFAT. An overwrite fallback
             // would lose the no-replace guarantee.
             tmp.persist_noclobber(target)
-        };
-        match persisted {
-            Ok(_) => Ok(true),
-            Err(err) if !replace && err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        }
+        .map(drop)
+        .map_err(|err| (err.error, err.file.path().display().to_string()));
+        match renamed {
+            Ok(()) => Ok(true),
+            Err((err, _)) if !replace && err.kind() == std::io::ErrorKind::AlreadyExists => {
                 Ok(false)
             }
-            Err(err) => Err(RusticError::with_source(
+            Err((err, path_tmp)) => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to move `{path_tmp}` to `{path}`",
-                err.error,
+                err,
             )
-            .attach_context("path_tmp", err.file.path().display().to_string())
+            .attach_context("path_tmp", path_tmp)
             .attach_context("path", target.display().to_string())
             .ask_report()),
         }

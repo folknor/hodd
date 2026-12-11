@@ -279,9 +279,10 @@ fn list_flat(
 
 /// Syncs `dir` itself, so the directory entries created or renamed in it survive a crash.
 ///
-/// On Windows this does nothing: a directory cannot be opened as a `File` there, and the
-/// rename is not made durable by any call here. A Windows-specific flush would need
-/// verification on Windows before replacing the no-op.
+/// On Windows this does nothing. A file's rename is made durable by the write-through
+/// rename that publishes it (`durable`), but Windows documents no flush for a directory
+/// handle, so a newly created directory's own entry is not made durable by anything
+/// (an open limitation).
 ///
 /// # Errors
 ///

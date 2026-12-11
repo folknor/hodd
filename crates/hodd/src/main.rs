@@ -18,7 +18,6 @@ mod logging;
 mod password;
 mod platform;
 mod protocol;
-mod replace;
 mod repo;
 mod rest;
 mod status;

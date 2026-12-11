@@ -194,9 +194,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   root after the rename, and `create` syncs the new layout and the root's ancestors. So a
   written file survives a power loss provided the repository root's own entry is durable,
   as it is after `create`. A local write no longer creates the
-  repository root, only a missing type or shard directory. On Windows nothing syncs a
-  directory (unverified limitation). The cache does not sync directories: a lost cache
-  file is fetched again.
+  repository root, only a missing type or shard directory. On Windows the local backend
+  and the cache publish with a rename issued on a write-through handle reopened from the
+  temporary file's own handle (`durable`, the crate's only unsafe code; `unsafe_code` is
+  `deny` rather than `forbid` so that module can allow it), which NTFS documents as
+  flushed before returning. Windows documents no directory flush, so there nothing makes a
+  newly created directory durable, nor the entry of an identical file another writer
+  published that a no-replace write accepts (open limitations; not yet run on Windows).
+  The cache does not sync directories: a lost cache file is fetched again.
 - Opening the cache evicts, best effort, temporary files of killed writers older than a
   day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
   symbolic links and never removing a link). It does not coordinate with writers: one

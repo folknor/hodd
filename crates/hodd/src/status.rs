@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ArtifactCheck, Summary};
-use crate::replace::{ReplaceError, replace_file};
+use hodd_repo::durable::{ReplaceError, replace_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -173,7 +173,7 @@ impl Status {
 }
 
 /// Temp file in the same directory, then a durable rename over the old one
-/// (`replace::replace_file`). Returns the serialized status for the event log.
+/// (`hodd_repo::durable::replace_file`). Returns the serialized status for the event log.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
     let dir = path
         .parent()

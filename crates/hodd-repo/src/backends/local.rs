@@ -430,7 +430,10 @@ impl LocalBackend {
 
         // Make the rename durable: sync the file's directory and each one above it up to
         // the repository root. Done on every write, whoever created those directories, so
-        // a shard another writer created but has not synced yet is covered too.
+        // a shard another writer created but has not synced yet is covered too. On Windows
+        // this does nothing: our own publish was a write-through rename, but a file another
+        // writer published (the not-`published` path) and the directories above are not
+        // made durable here, since Windows documents no directory flush.
         let mut dir = parent.as_path();
         loop {
             sync_dir(dir).map_err(|err| {
@@ -513,7 +516,9 @@ impl WriteBackend for LocalBackend {
             )
             .attach_context("path", self.path.display().to_string())
         })?;
-        // Windows skips directory syncs, so verbatim drive roots need no special handling.
+        // `sync_dir` does nothing on Windows, so the prefixed drive-root ancestors that
+        // canonicalize gives there are never opened; a Windows directory flush would have
+        // to handle them.
         for dir in root.ancestors() {
             sync_dir(dir)?;
         }
