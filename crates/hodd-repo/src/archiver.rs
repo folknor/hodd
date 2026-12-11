@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
 
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use log::warn;
 use pariter::IteratorExt;
 
@@ -101,7 +101,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ) -> RusticResult<Self> {
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
-        summary.backup_start = Zoned::now();
+        summary.backup_start = ZonedDateTime::now();
 
         let cancel = Cancel::default();
         let file_archiver =

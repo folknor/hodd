@@ -27,12 +27,12 @@ opt-level = 3
 thiserror = "2"
 log = "0.4"
 windows-core = "0.101.0"
-windows-bindgen = "=0.101.0"
+windows-bindgen = "=0.103.1"
 windows-sys = "0.101.0"
 hodd-vss = { path = "crates/hodd-vss" }
 hodd-source = { path = "crates/hodd-source" }
 hodd-repo = { path = "crates/hodd-repo" }
-jiff = { version = "0.2.46", features = ["logging", "serde"] }
+jiff = { version = "1.1.1", features = ["logging", "serde"] }
 clap = { version = "4.5.57", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["raw_value"] }

@@ -12,7 +12,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use hodd_repo::SnapshotListing;
-use hodd_repo::jiff::{Timestamp, Zoned};
+use hodd_repo::jiff::{Timestamp, ZonedDateTime};
 use hodd_repo::repofile::SnapshotFile;
 
 use crate::config::{Config, HookWhen, OnFailure, VssMode};
@@ -91,7 +91,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         }
     };
     if let Some(w) = cfg.no_start_after {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         if w.contains(
             u32::from(now.hour().unsigned_abs()),
             u32::from(now.minute().unsigned_abs()),
