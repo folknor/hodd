@@ -6,7 +6,6 @@ use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
     backend::decrypt::{DecryptBackend, DecryptWriteBackend},
-    chunker::rabin::check_rabin_params,
     crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{ConfigFile, configfile::Chunker},
@@ -52,8 +51,9 @@ pub(crate) fn apply_config<S: Open>(
     if &new_config == repo.config() {
         Ok(false)
     } else {
-        repo.set_config(new_config.clone());
+        // saved first, so a failed save leaves the open repository on its old config
         save_config(repo, &new_config, *repo.dbe().key())?;
+        repo.set_config(new_config);
         Ok(true)
     }
 }
@@ -176,8 +176,19 @@ impl ConfigOptions {
     /// * If compression is set for a v1 repo
     /// * If the compression level is not supported
     /// * If the size is too large
-    #[allow(clippy::too_many_lines)]
+    /// * If the resulting config fails [`ConfigFile::validate`]
+    ///
+    /// On error `config` is left unchanged.
     pub fn apply(&self, config: &mut ConfigFile) -> RusticResult<()> {
+        let mut candidate = config.clone();
+        self.apply_unchecked(&mut candidate)?;
+        candidate.validate()?;
+        *config = candidate;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_unchecked(&self, config: &mut ConfigFile) -> RusticResult<()> {
         if let Some(version) = self.set_version {
             // only allow versions 1 and 2
             let range = 1..=2;
@@ -227,15 +238,6 @@ impl ConfigOptions {
                 .try_into()
                 .map_err(|err| construct_size_too_large_error(err, size))?;
             config.chunk_max_size = Some(chunk_max_size);
-        }
-
-        // validate chunker parameters
-        if matches!(config.chunker(), Chunker::Rabin) {
-            check_rabin_params(
-                config.chunk_size(),
-                config.chunk_min_size(),
-                config.chunk_max_size(),
-            )?;
         }
 
         if let Some(compression) = self.set_compression {

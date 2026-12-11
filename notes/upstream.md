@@ -9,14 +9,6 @@ sweep, so there is no security-first section; the integrity items come first.
 
 Line numbers are as of the sweep; re-grep before editing.
 
-## UP18: `open` accepts a config stock restic rejects
-
-- Upstream: none (found while reworking `open`'s key search).
-- Code: `Repository::open` and `open_raw` (`crates/hodd-repo/src/repository.rs`) check only JSON, `is_hot` and the version (via `ConfigFile::zstd`); restic's `Config` validation (`research/restic/internal/restic/config.go`) also requires an irreducible chunker polynomial.
-- Wrong here: a config that authenticates but carries a polynomial restic refuses opens in hodd and is backed up into, while stock restic cannot open the repository even with the right key hint.
-- Fix: validate the config at open as restic does (`Pol::irreducible` exists in `chunker/rabin.rs`), and at init for caller-supplied options.
-- Confidence: medium (static comparison).
-
 ## UP19: Key files `open` passed over reach only the worker log
 
 - Upstream: none (found while reworking `open`'s key search).

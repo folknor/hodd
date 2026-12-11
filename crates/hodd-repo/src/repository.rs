@@ -209,6 +209,8 @@ impl<S> Repository<S> {
     /// * If no suitable key is found
     /// * If listing the repository config file failed
     /// * If there is more than one repository config file
+    /// * If the config fails [`ConfigFile::validate`]: one stock restic refuses (version,
+    ///   reducible chunker polynomial) or hodd cannot back up into
     pub fn open(self, credentials: &Credentials) -> RusticResult<Repository<OpenStatus>> {
         let config_id = self.config_id()?.ok_or_else(|| {
             RusticError::new(
@@ -297,19 +299,14 @@ impl<S> Repository<S> {
     ///
     /// # Errors
     ///
-    /// * If the config file has `is_hot` set to `true`
+    /// * If the config fails [`ConfigFile::validate`]
     fn open_raw(
         mut self,
         key: Key,
         key_id: Option<KeyId>,
         config: ConfigFile,
     ) -> RusticResult<Repository<OpenStatus>> {
-        if config.is_hot == Some(true) {
-            return Err(RusticError::new(
-                ErrorKind::Repository,
-                "This repository is the hot part of a split repository. hodd cannot open it.",
-            ));
-        }
+        config.validate()?;
 
         let cache = (!self.opts.no_cache)
             .then(|| Cache::new(config.id, self.opts.cache_dir.clone()).ok())
@@ -806,25 +803,43 @@ mod tests {
     use super::*;
     use crate::{Id, backends::LocalBackend, repofile::configfile::RepositoryId};
 
-    #[test]
-    fn open_rejects_hot_only_repository() -> RusticResult<()> {
+    /// An irreducible polynomial of degree 53, as init draws.
+    const POLY: u64 = 0x003D_A335_8B4D_C173;
+
+    /// The error `open` gives for a repository holding only `config`.
+    fn open_error(config: &ConfigFile) -> RusticResult<String> {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(dir.path().to_str().unwrap(), [])?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?;
         let master = MasterKey::new();
         let credentials = Credentials::Masterkey(master.clone());
-        let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()), 0);
-        config.is_hot = Some(true);
         repo.be.create()?;
-        commands::config::save_config(&repo, &config, master.key().unwrap())?;
+        commands::config::save_config(&repo, config, master.key().unwrap())?;
+        Ok(repo.open(&credentials).unwrap_err().display_log())
+    }
 
-        let error = repo.open(&credentials).unwrap_err();
-        assert!(
-            error
-                .display_log()
-                .contains("hot part of a split repository")
-        );
+    #[test]
+    fn open_rejects_hot_only_repository() -> RusticResult<()> {
+        let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY);
+        config.is_hot = Some(true);
+        assert!(open_error(&config)?.contains("hot part of a split repository"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_a_polynomial_restic_rejects() -> RusticResult<()> {
+        // even, so divisible by x
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY ^ 1);
+        assert!(open_error(&config)?.contains("is reducible"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_a_polynomial_rabin_cannot_use() -> RusticResult<()> {
+        // restic's predicate passes 0, but the Rabin chunker cannot divide by it
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), 0);
+        assert!(open_error(&config)?.contains("needs 8 to 56"));
         Ok(())
     }
 }

@@ -49,9 +49,8 @@ pub(crate) fn init<S>(
     let repo_id = RepositoryId::from(Id::random());
     let chunker_poly = random_poly()?;
     let mut config = ConfigFile::new(2, repo_id, chunker_poly);
+    // validates the result: what `open` would refuse must not be published
     config_opts.apply(&mut config)?;
-    // what `open` would refuse must not be published
-    _ = config.zstd()?;
 
     let key = Key::new();
     let config_json = serde_json::to_vec(&config).map_err(|err| {

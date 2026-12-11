@@ -7,6 +7,7 @@ use strum::Display;
 use crate::{
     backend::FileType,
     blob::BlobType,
+    chunker::rabin::{check_polynomial, check_rabin_params},
     define_new_id_struct,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
@@ -44,6 +45,10 @@ impl_repofile!(ConfigId, FileType::Config, ConfigFile);
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[allow(
+    missing_copy_implementations,
+    reason = "a repository's config is handed around by reference, not copied"
+)]
 /// The config file describes all repository-wide information.
 ///
 /// It is usually saved in the repository as `config`
@@ -57,8 +62,10 @@ pub struct ConfigFile {
     /// The chunker polynomial used to chunk data
     pub chunker: Option<Chunker>,
 
-    /// The chunker polynomial used to chunk data in case of Rabin content defined chunking
-    pub chunker_polynomial: String,
+    /// The chunker polynomial used to chunk data in case of Rabin content defined chunking.
+    /// Stored as a lowercase hex string, read with the rules of restic's parser.
+    #[serde(with = "hex_polynomial")]
+    pub chunker_polynomial: u64,
 
     /// The (average) chunk size. For `FixedSized` chunking, this is the chunk size, for Rabin chunking, this size
     /// will be reached on average for chunks.
@@ -150,26 +157,58 @@ impl ConfigFile {
         Self {
             version,
             id,
-            chunker_polynomial: format!("{poly:x}"),
+            chunker_polynomial: poly,
             ..Self::default()
         }
     }
 
-    /// Get the chunker polynomial
+    /// Checks that hodd can use this config and stock restic can open it.
+    ///
+    /// `open` refuses a config failing this, and `ConfigOptions::apply` refuses to produce
+    /// one, so `init` never publishes one and a config change never saves one.
+    ///
+    /// This checks the decoded config, not Go's JSON decoding of it: a config only a key
+    /// holder can write that spells the hex with JSON escapes or repeats a field under
+    /// another letter case can still read differently in restic. No restic, rustic or hodd
+    /// writer emits either, so no wire-level parity check is kept.
     ///
     /// # Errors
     ///
-    /// * If the polynomial could not be parsed
-    pub fn poly(&self) -> RusticResult<u64> {
-        let chunker_poly = u64::from_str_radix(&self.chunker_polynomial, 16)
-            .map_err(|err| RusticError::with_source(
-                ErrorKind::InvalidInput,
-                "Parsing u64 from hex failed for polynomial `{polynomial}`, the value must be a valid hexadecimal string.",
-                err)
-            .attach_context("polynomial",&self.chunker_polynomial))
-            ?;
+    /// * If the config is the hot part of a split repository
+    /// * If the version is not 1 or 2
+    /// * If the chunker polynomial is reducible, or unusable by the Rabin chunker
+    /// * If the chunk sizes are unusable by the configured chunker
+    pub fn validate(&self) -> RusticResult<()> {
+        // first: a hot half is unusable whatever else it holds, and saying so is the
+        // useful diagnosis
+        if self.is_hot == Some(true) {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                "This repository is the hot part of a split repository. hodd cannot open it.",
+            ));
+        }
+        _ = self.zstd()?;
+        let rabin = self.chunker() == Chunker::Rabin;
+        check_polynomial(self.chunker_polynomial, rabin)?;
+        if rabin {
+            check_rabin_params(
+                self.chunk_size(),
+                self.chunk_min_size(),
+                self.chunk_max_size(),
+            )?;
+        } else if self.chunk_size() == 0 {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "The fixed-size chunker needs a chunk size above zero.",
+            ));
+        }
+        Ok(())
+    }
 
-        Ok(chunker_poly)
+    /// Get the chunker polynomial
+    #[must_use]
+    pub fn poly(&self) -> u64 {
+        self.chunker_polynomial
     }
 
     /// Get the compression level
@@ -266,6 +305,33 @@ impl ConfigFile {
     }
 }
 
+/// The polynomial's wire form: a hex string, as restic's `chunker.Pol` writes and reads it.
+mod hex_polynomial {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `with` signature"
+    )]
+    pub(super) fn serialize<S: Serializer>(poly: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{poly:x}"))
+    }
+
+    /// Go's `strconv.ParseUint(s, 16, 64)`: hex digits only, so no sign, `0x` prefix or
+    /// underscore. `u64::from_str_radix` alone would take a leading `+`.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(D::Error::custom(format!(
+                "chunker polynomial `{text}` is not a hex number"
+            )));
+        }
+        u64::from_str_radix(&text, 16).map_err(|_| {
+            D::Error::custom(format!("chunker polynomial `{text}` does not fit 64 bits"))
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Display, Default, Clone, Copy, PartialEq, Eq)]
 /// Supported chunkers used to cut large files into Blobs.
 pub enum Chunker {
@@ -289,5 +355,54 @@ impl FromStr for Chunker {
                 "only ``rabin`` and ``fixed_size`` are valid chunkers",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Id, commands::config::ConfigOptions};
+
+    const POLY: u64 = 0x003D_A335_8B4D_C173;
+
+    fn config_json(poly: &str) -> String {
+        format!(
+            r#"{{"version":2,"id":"{}","chunker_polynomial":"{poly}"}}"#,
+            &*Id::random().to_hex()
+        )
+    }
+
+    #[test]
+    fn polynomial_reads_as_restic_does() {
+        let config: ConfigFile = serde_json::from_str(&config_json("3da3358b4dc173")).unwrap();
+        assert_eq!(config.poly(), POLY);
+        let config: ConfigFile = serde_json::from_str(&config_json("3DA3358B4DC173")).unwrap();
+        assert_eq!(config.poly(), POLY);
+        for bad in [
+            "",
+            "+3da3358b4dc173",
+            "0x3da3358b4dc173",
+            "3da3_358b",
+            "1ffffffffffffffff",
+        ] {
+            assert!(
+                serde_json::from_str::<ConfigFile>(&config_json(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let written =
+            serde_json::to_value(ConfigFile::new(2, RepositoryId::default(), POLY)).unwrap();
+        assert_eq!(written["chunker_polynomial"], "3da3358b4dc173");
+    }
+
+    #[test]
+    fn apply_refuses_a_config_open_would_refuse_and_leaves_it_alone() {
+        let mut config = ConfigFile::new(2, RepositoryId::default(), 0);
+        config.chunker = Some(Chunker::FixedSize);
+        config.validate().unwrap();
+        let before = config.clone();
+        let opts = ConfigOptions::default().set_chunker(Chunker::Rabin);
+        assert!(opts.apply(&mut config).is_err());
+        assert_eq!(config, before);
     }
 }

@@ -21,7 +21,7 @@ pub(crate) fn check_rabin_params(
     chunk_min_size: usize,
     chunk_max_size: usize,
 ) -> RusticResult<()> {
-    if (chunk_size & (chunk_size - 1)) != 0 {
+    if !chunk_size.is_power_of_two() {
         return Err(RusticError::new(
             ErrorKind::Unsupported,
             "Chunk size must be a power of 2 for the rabin chunker. chunk size = {chunk_size}.",
@@ -46,6 +46,33 @@ pub(crate) fn check_rabin_params(
             ErrorKind::Unsupported,
             "Chunk max size must be larger or equal than the chunk size.",
         ));
+    }
+    Ok(())
+}
+
+/// Checks a repository's chunker polynomial.
+///
+/// Every config must hold a polynomial stock restic's `LoadConfig` accepts: one
+/// `Irreducible` reports true for. That predicate (ported exactly below) also passes the
+/// degenerate polynomials of degree below 2, `0` included. When the repository chunks with
+/// Rabin, the degree must also be one `Rabin64` computes correctly with: at least 8 (it
+/// shifts by `degree - 8`) and at most 56 (above that the byte shifted in overflows `u64`).
+/// restic's own chunker only takes degree 53, the degree every init draws.
+pub(crate) fn check_polynomial(poly: u64, rabin: bool) -> RusticResult<()> {
+    if !poly.irreducible() {
+        return Err(RusticError::new(
+            ErrorKind::Unsupported,
+            "The chunker polynomial `{polynomial}` is reducible. Stock restic refuses such a repository.",
+        )
+        .attach_context("polynomial", format!("{poly:x}")));
+    }
+    if rabin && !(8..=56).contains(&poly.degree()) {
+        return Err(RusticError::new(
+            ErrorKind::Unsupported,
+            "The chunker polynomial `{polynomial}` has degree {degree}; the Rabin chunker needs 8 to 56.",
+        )
+        .attach_context("polynomial", format!("{poly:x}"))
+        .attach_context("degree", poly.degree().to_string()));
     }
     Ok(())
 }

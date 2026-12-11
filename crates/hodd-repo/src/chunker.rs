@@ -26,7 +26,7 @@ impl<R: Read + Send> ChunkIter<R> {
     ) -> RusticResult<Self> {
         let iter = match config.chunker() {
             Chunker::Rabin => {
-                let poly = config.poly()?;
+                let poly = config.poly();
                 let rabin = Rabin64::new_with_polynom(6, &poly);
                 Self::Rabin(Box::new(RabinChunkIter::new(
                     rabin,
