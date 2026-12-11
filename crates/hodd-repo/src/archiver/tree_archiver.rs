@@ -175,10 +175,13 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         self.summary.total_dirs_processed += 1;
         self.summary.total_dirsize_processed += dirsize;
         match parent {
+            // A matched directory node can reference a subtree the index does not hold
+            // (the parent snapshot predates a lost index entry). Fall through to the
+            // index check so the reconstructed tree is written if needed; returning
+            // here would leave the new snapshot pointing at a missing blob.
             ParentResult::Matched(p_id) if id == *p_id => {
                 debug!("unchanged tree: {}", path.display());
                 self.summary.dirs_unmodified += 1;
-                return Ok(id);
             }
             ParentResult::NotFound => {
                 debug!("new       tree: {} {dirsize_bytes}", path.display());
@@ -224,5 +227,55 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         stats.apply(&mut self.summary, BlobType::Tree);
 
         Ok((id, self.summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        backends::LocalBackend, index::ReadIndex, index::indexer::Indexer,
+    };
+
+    /// A parent-matched tree whose blob the index lacks is written, not assumed present.
+    #[test]
+    fn unchanged_tree_missing_from_index_is_saved() -> RusticResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path().to_str().unwrap(), [])?;
+        let backends = RepositoryBackends::new(Arc::new(backend));
+        let opts = RepositoryOptions::default().no_cache(true);
+        let creds = Credentials::password("test");
+        let repo = Repository::new(&opts, &backends)?
+            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+
+        // Supply a matching parent id directly to drive the matched branch while the
+        // (empty) index lacks that tree.
+        let (_, root) = Tree::new().serialize().unwrap();
+        assert!(!repo.index().has_tree(&root));
+
+        let be = repo.dbe().clone();
+        let indexer = Indexer::new(be.clone()).into_shared();
+        let archiver = TreeArchiver::new(
+            be,
+            repo.index(),
+            indexer.clone(),
+            repo.config(),
+            SnapshotSummary::default(),
+        )?;
+        let (id, summary) = archiver.finalize(Some(root))?;
+        indexer.write().unwrap().finalize()?;
+        assert_eq!(id, root);
+        assert_eq!(summary.dirs_unmodified, 1);
+
+        let repo = Repository::new(&opts, &backends)?
+            .open(&creds)?
+            .to_indexed_ids()?;
+        assert!(repo.index().has_tree(&root));
+        assert_eq!(repo.get_tree(&root)?.nodes.len(), 0);
+        Ok(())
     }
 }

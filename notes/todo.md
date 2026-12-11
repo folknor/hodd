@@ -21,6 +21,10 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
 - M3 acceptance: stock restic restore on Windows brings back owner, DACL, SACL,
   attributes, creation time and EAs. Check junction encoding against a restic-made
   fixture.
+- `write_atomically` (`crates/hodd-repo/src/backend.rs`, `tmp.persist(target)`) replacing
+  an existing cache or local file while another process has it open for reading: not
+  exercised on Windows. Run the concurrent-write and cache-repair tests of `hodd-repo`
+  there, with a second process reading the same cache file.
 - Open questions from the VSS design: does SQL Server write msdb history in
   `VSS_BT_COPY` non-component mode; does a timed-out async op settle cleanly on release.
 
@@ -31,6 +35,8 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
   `hodd-run` tag, and the expected artifacts in the tree (`restic ls`). For
   `scripts/check.sh` in mgmt.
 - Add a `CLAUDE.md` containing `@AGENTS.md`.
+- `docs/design.md:351` still calls hodd's cache directory "the rustic cache"; reword it
+  to "the repository cache" (stale since the fork).
 
 ## Later
 

@@ -9,13 +9,13 @@ sweep, so there is no security-first section; the integrity items come first.
 
 Line numbers are as of the sweep; re-grep before editing.
 
-## UP1: Unchanged tree is not saved when its blob is missing from the index
+## UP15: Unchanged tree whose pack is unreadable is reused, not rewritten
 
-- Upstream: https://github.com/rustic-rs/rustic_core/pull/631 (first hunk only; the rest touches pruned code)
-- Code: `crates/hodd-repo/src/archiver/tree_archiver.rs:178-182`, the `ParentResult::Matched(p_id) if id == *p_id` arm ends in `return Ok(id);`.
-- Wrong here: when the parent's subtree id equals the new one, the tree is never written, even if the index does not contain that tree blob (parent snapshot referencing a tree whose pack or index entry is gone). The new snapshot then references a tree blob that is not in the repository.
-- Fix: drop the `return Ok(id);` (keep the `dirs_unmodified` count) so control reaches the `!self.index.has_tree(&id)` check at :194. Unchanged indexed trees still cost nothing. Add a test where the tree is absent from the index.
-- Confidence: high that the code is as described; medium on how often the precondition occurs (needs an already damaged repo).
+- Upstream: none (found while closing the "unchanged tree missing from the index" fix, rustic_core#631 first hunk).
+- Code: `crates/hodd-repo/src/archiver/parent.rs` `set_dir` (warns and skips a parent subtree that fails to load), `crates/hodd-repo/src/archiver/tree_archiver.rs` `backup_tree` (`!self.index.has_tree(&id)` guard).
+- Wrong here: if the index still lists a parent subtree but its pack is missing or unreadable, the read fails and is skipped, the rebuilt tree hashes to the same id, `has_tree` is true, and the new snapshot references the unreadable tree again.
+- Fix: open. The parent side would have to report "read failed" distinctly from "matched", and recovery must bypass index-based reuse and make later reads pick a usable pack (the index has one entry per blob).
+- Confidence: medium (static trace).
 
 ## UP5: Local backend listing swallows errors and returns a short or empty list
 
