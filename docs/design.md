@@ -502,6 +502,14 @@ event-log = true
   other scheme is refused, and anything else is a local path (`local:` takes any path).
 - Durations (`max-runtime`, `cleanup-budget`, `vss-cleanup-timeout`, hook `timeout`) must
   be greater than zero.
+- Operator-adjustable runtime settings are typed hodd config keys, checked at load, and
+  nothing else is a setting. Every other limit (reap and close bounds, poll intervals,
+  retry backoff, buffer sizes, caps on samples, warnings and allocations, pack and index
+  flush thresholds, the parallelism caps) is a fixed value beside the code that enforces
+  it, not gathered into a per-crate tunables struct that no caller varies. Equal values
+  with independent reasons stay separate; paths that enforce one invariant share one
+  check. A caller's deadline travels with the operation it governs. Injecting clocks or
+  sleeps for tests is a separate concern from where a limit lives.
 
 ### 4.1 Presets (compiled in)
 
@@ -658,8 +666,13 @@ stop is safe because the recorded error, not the EOF, decides the result.)
 
 ### 6.2 Run sequence
 
-1. Acquire the run lock (`C:\ProgramData\hodd\run.lock`, exclusive open; held → exit
-   11). Refuse to start inside the configured maintenance cutoff (`[backup]
+1. Acquire the run lock (`<state-dir>\run.lock`, exclusive open; held → exit 11),
+   creating the state directory if missing. Once the lock is held, a Unix build syncs
+   every ancestor of the resolved state directory up to the root, on every run (an
+   earlier run may have created it and crashed before it was durable), and refuses the
+   run if a sync fails; a symlink on the configured path must already be durable. Windows
+   documents no directory flush, so there the state directory and its path must be
+   durably provisioned before the first run. Refuse to start inside the configured maintenance cutoff (`[backup]
    no-start-after`, a daily time window, checked for **every** entry point, manual runs
    included). The window is evaluated in the system time zone, and the log records the
    zoned time used (local time, UTC offset and zone) under the run id. If the system zone
@@ -693,8 +706,9 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    still undo it, so a run that finds its repository's binding already in place syncs the
    state directory before relying on it, and refuses the run if that sync fails (on
    Windows the journal is only replaced by write-through rename, so there is nothing to
-   sync; the state directory's own entry is assumed durable). A journal written before bindings existed is not recognised as foreign:
-   clear the state directory of an older build. An unbound journal that could not be read, or that had an unreadable line
+   sync; the state directory's own entry is durable per step 1). A journal written
+   before bindings existed is not recognised as foreign: clear the state directory of an
+   older build. An unbound journal that could not be read, or that had an unreadable line
    (possibly its lost binding), binds nothing, publishes no history in status and refuses
    the run until it is repaired or cleared. The worker receives the bound id and refuses to back up if its own open of
    the URL finds another. Then every journal entry still in `started` or `unknown` (a hard kill leaves

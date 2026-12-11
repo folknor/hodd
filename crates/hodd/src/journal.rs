@@ -194,8 +194,8 @@ impl<'a> Journal<'a> {
     /// state directory first, under the same lock as every writer.
     ///
     /// On Windows there is nothing to do: the journal is only ever replaced by a
-    /// write-through rename. Both platforms assume the state directory's own entry is
-    /// already durable.
+    /// write-through rename. The state directory's own entry is made durable by
+    /// `lock::acquire` on Unix, and is a provisioning prerequisite on Windows.
     pub fn confirm_binding(&mut self) -> Result<()> {
         #[cfg(not(windows))]
         {
