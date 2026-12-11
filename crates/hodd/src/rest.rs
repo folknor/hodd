@@ -306,6 +306,15 @@ const MAX_FILE: u64 = u32::MAX as u64;
 /// (a `206` would satisfy its own Content-Length with part of the file), in no coding,
 /// with one consistent Content-Length of at most [`MAX_FILE`].
 fn check_file_reply(reply: &Response) -> Result<Option<u64>, Box<RusticError>> {
+    check_whole_reply(reply, refused_file)
+}
+
+/// [`check_file_reply`] with its refusal worded by `refused_file`, for any reply that must
+/// be one whole resource (a file or a listing).
+fn check_whole_reply(
+    reply: &Response,
+    refused_file: fn(&str) -> Box<RusticError>,
+) -> Result<Option<u64>, Box<RusticError>> {
     if reply.status() != StatusCode::OK {
         return Err(refused_file(&format!(
             "HTTP {} instead of 200 OK",
@@ -385,6 +394,250 @@ fn read_file_body(
         )));
     }
     Ok(body.into())
+}
+
+/// A listing reply that is not a listing hodd accepts; not retried.
+fn refused_listing(reason: &str) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::Backend,
+        "The server did not answer the listing request with a listing: {reason}.",
+    )
+    .attach_context("reason", reason.to_string())
+}
+
+/// The largest listing body read, the same sanity ceiling as [`MAX_FILE`]. It is a
+/// compatibility cutoff (about 46 million entries in the v2 format), not a memory bound:
+/// the parsed result, about 36 bytes per entry, is what a valid listing costs.
+const MAX_LISTING: u64 = MAX_FILE;
+/// The longest JSON string in a listing, in raw (escaped) bytes. A file name is at most
+/// 255 bytes on the filesystems rest-server stores on, six times that fully escaped.
+const MAX_LISTING_TOKEN: u64 = 4096;
+/// The deepest array or object nesting in a listing; the v2 format needs two levels, the
+/// rest leaves room for fields a server adds and hodd ignores.
+const MAX_LISTING_DEPTH: u32 = 128;
+
+/// Marks an I/O error from [`ListingBody`] that refuses the reply, so it is told apart
+/// from a transport error once `serde_json` hands it back.
+#[derive(Debug)]
+struct ListingRefused(String);
+
+impl std::fmt::Display for ListingRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ListingRefused {}
+
+/// The body of a listing reply as `serde_json` reads it, bounding what the parser can be
+/// made to hold. `serde_json` keeps each string token, and one entry per level of nesting
+/// in a value it skips, in a scratch buffer that grows with the input; this scans the bytes
+/// ahead of it and refuses a string longer than [`MAX_LISTING_TOKEN`] or nesting deeper
+/// than [`MAX_LISTING_DEPTH`]. The body is at most its Content-Length (or [`MAX_LISTING`]
+/// without one), a body seen one byte past that is refused, and one ending short of it
+/// broke off. The whole body must arrive within `timeout`, as in [`read_body`], which
+/// shares its limit: a single read may block up to the client timeout past the deadline.
+struct ListingBody<'a> {
+    reply: &'a mut Response,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    total: u64,
+    declared: Option<u64>,
+    start: Instant,
+    timeout: Duration,
+    in_string: bool,
+    escaped: bool,
+    token: u64,
+    depth: u32,
+}
+
+impl<'a> ListingBody<'a> {
+    fn new(reply: &'a mut Response, declared: Option<u64>, timeout: Duration) -> Self {
+        Self {
+            reply,
+            buf: vec![0; 64 * 1024],
+            pos: 0,
+            len: 0,
+            total: 0,
+            declared,
+            start: Instant::now(),
+            timeout,
+            in_string: false,
+            escaped: false,
+            token: 0,
+            depth: 0,
+        }
+    }
+
+    fn deadline(&self) -> std::io::Result<()> {
+        if self.start.elapsed() > self.timeout {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("body not complete after {:?}", self.timeout),
+            ));
+        }
+        Ok(())
+    }
+
+    fn refuse(reason: String) -> std::io::Error {
+        std::io::Error::other(ListingRefused(reason))
+    }
+
+    /// Refills the buffer; `false` at the end of the body.
+    fn refill(&mut self) -> std::io::Result<bool> {
+        self.deadline()?;
+        let n = loop {
+            match self.reply.read(&mut self.buf) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        };
+        self.deadline()?;
+        if n == 0 {
+            if let Some(declared) = self.declared
+                && self.total != declared
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("body of {} bytes ended short of {declared}", self.total),
+                ));
+            }
+            return Ok(false);
+        }
+        self.total += n as u64;
+        let limit = self.declared.unwrap_or(MAX_LISTING);
+        if self.total > limit {
+            return Err(Self::refuse(format!("a body of more than {limit} bytes")));
+        }
+        for i in 0..n {
+            self.scan(self.buf[i])?;
+        }
+        self.pos = 0;
+        self.len = n;
+        Ok(true)
+    }
+
+    fn scan(&mut self, b: u8) -> std::io::Result<()> {
+        if self.in_string {
+            self.token += 1;
+            if self.token > MAX_LISTING_TOKEN {
+                return Err(Self::refuse(format!(
+                    "a string of more than {MAX_LISTING_TOKEN} bytes"
+                )));
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'"' {
+                self.in_string = false;
+            }
+            return Ok(());
+        }
+        match b {
+            b'"' => {
+                self.in_string = true;
+                self.token = 0;
+            }
+            b'[' | b'{' => {
+                self.depth += 1;
+                if self.depth > MAX_LISTING_DEPTH {
+                    return Err(Self::refuse(format!(
+                        "nesting deeper than {MAX_LISTING_DEPTH}"
+                    )));
+                }
+            }
+            b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Read for ListingBody<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos == self.len && !self.refill()? {
+            return Ok(0);
+        }
+        let n = out.len().min(self.len - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Parses a v2 listing (`null` or an array of `{name, size}`) into the entries whose name
+/// is an ID of `tpe`; other names are dropped, since a server may hold foreign files.
+struct Listing(FileType);
+
+impl<'de> serde::de::Visitor<'de> for Listing {
+    type Value = Vec<(Id, u32)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null or an array of {name, size}")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        #[derive(Deserialize)]
+        struct ListEntry {
+            name: String,
+            size: u32,
+        }
+        let mut out = Vec::new();
+        while let Some(e) = seq.next_element::<ListEntry>()? {
+            if let Some(id) = Id::parse_some(&e.name, self.0) {
+                out.push((id, e.size));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Reads and parses a listing body through [`ListingBody`]. A body that broke off, stalled
+/// or ended mid-value is retried; one refused by its bounds, or that is not a listing, is not.
+fn read_listing(
+    reply: &mut Response,
+    declared: Option<u64>,
+    timeout: Duration,
+    tpe: FileType,
+) -> Result<Vec<(Id, u32)>, Attempt> {
+    let classify = |err: serde_json::Error| {
+        if err.is_io() {
+            let err = std::io::Error::from(err);
+            match err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<ListingRefused>())
+            {
+                Some(refusal) => Attempt::Refused(refused_listing(&refusal.0)),
+                None => Attempt::Body(err),
+            }
+        } else if err.is_eof() {
+            Attempt::Body(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                err.to_string(),
+            ))
+        } else {
+            Attempt::Refused(refused_listing(&err.to_string()))
+        }
+    };
+    let mut de = serde_json::Deserializer::from_reader(ListingBody::new(reply, declared, timeout));
+    let list = serde::Deserializer::deserialize_option(&mut de, Listing(tpe)).map_err(classify)?;
+    de.end().map_err(classify)?;
+    Ok(list)
 }
 
 /// Compares a read-back body with `content` as it arrives, keeping at most one chunk:
@@ -606,12 +859,9 @@ impl ReadBackend for RestBackend {
         format!("rest:{}", redact(self.url.as_str()))
     }
 
+    /// Other types are listed with a GET that succeeds only with a complete `200` reply in
+    /// no coding, read through [`read_listing`]'s bounds.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
-        #[derive(Deserialize)]
-        struct ListEntry {
-            name: String,
-            size: u32,
-        }
         trace!("listing {tpe:?}");
         if tpe == FileType::Config {
             let url = self.url(tpe, &Id::default())?;
@@ -634,21 +884,21 @@ impl ReadBackend for RestBackend {
             .url
             .join(&format!("{}/", tpe.dirname()))
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
-        let list = self
-            .retry(|| {
-                self.client
-                    .get(url.clone())
-                    .header("Accept", "application/vnd.x.restic.rest.v2")
-                    .send()?
-                    .error_for_status()?
-                    .json::<Option<Vec<ListEntry>>>()
-            })
-            .map_err(backoff_error)?
-            .unwrap_or_default();
-        Ok(list
-            .into_iter()
-            .filter_map(|e| Some((Id::parse_some(&e.name, tpe)?, e.size)))
-            .collect())
+        self.retry(|| {
+            let mut reply = self
+                .client
+                .get(url.clone())
+                .header("Accept", "application/vnd.x.restic.rest.v2")
+                .send()?
+                .error_for_status()?;
+            let declared = check_whole_reply(&reply, refused_listing).map_err(Attempt::Refused)?;
+            read_listing(&mut reply, declared, self.timeout, tpe)
+        })
+        .map_err(|failure| {
+            failure
+                .into_error()
+                .attach_context("tpe", format!("{tpe:?}"))
+        })
     }
 
     /// Succeeds only with a complete `200` reply in no coding whose body matches its
@@ -1051,6 +1301,71 @@ mod tests {
             read_file("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nabcd");
         assert!(read.is_err());
         assert_eq!(reqs, 3);
+    }
+
+    /// Lists snapshots from a server answering every request with `reply` (a 200 with
+    /// `body` when `reply` has no status line); returns the result and the request count.
+    fn list(body: &str) -> (RusticResult<Vec<(Id, u32)>>, usize) {
+        let reply = if body.starts_with("HTTP/") {
+            body.to_string()
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (url, rx) = serve(reply);
+        let opts = BTreeMap::from([
+            ("retry".to_string(), "1".to_string()),
+            ("timeout".to_string(), "5s".to_string()),
+        ]);
+        let be = RestBackend::new(&url, &opts).unwrap();
+        let listed = be.list_with_size(FileType::Snapshot);
+        let reqs: Vec<_> = rx.try_iter().collect();
+        (listed, reqs.len())
+    }
+
+    #[test]
+    fn listing_is_bounded() {
+        let id = "ab".repeat(32);
+        let (listed, reqs) = list(&format!(
+            r#" [{{"name":"{id}","size":7,"extra":[{{"a":"b"}}]}},{{"name":"x","size":1}}] "#
+        ));
+        assert_eq!(listed.unwrap(), vec![(id.parse().unwrap(), 7)]);
+        assert_eq!(reqs, 1);
+        assert_eq!(list("null").0.unwrap(), vec![]);
+        // No Content-Length: the body ends at close.
+        let (listed, _) = list("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[]");
+        assert_eq!(listed.unwrap(), vec![]);
+
+        // Refused without retry: a long string, deep nesting, not a listing, a coded or
+        // partial reply.
+        let long = format!(r#"[{{"name":"{}","size":1}}]"#, "a".repeat(5000));
+        let deep = format!(r#"[{{"name":"x","size":1,"e":{}}}]"#, "[".repeat(200));
+        for reply in [
+            long.as_str(),
+            deep.as_str(),
+            r#"[{"name":"x","size":-1}]"#,
+            "[] x",
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 2\r\n\
+             connection: close\r\n\r\n[]",
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-1/4\r\n\
+             content-length: 2\r\nconnection: close\r\n\r\n[]",
+        ] {
+            let (listed, reqs) = list(reply);
+            assert!(listed.is_err(), "{reply}");
+            assert_eq!(reqs, 1, "{reply}");
+        }
+
+        // A body that breaks off, even as valid JSON, or ends mid-value is retried.
+        for reply in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n[]",
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[{\"name\"",
+        ] {
+            let (listed, reqs) = list(reply);
+            assert!(listed.is_err(), "{reply}");
+            assert_eq!(reqs, 2, "{reply}");
+        }
     }
 
     /// Publishes `abcd` to a server answering every request with `reply` (so the POST
