@@ -10,8 +10,11 @@ pub enum Resolved {
     /// Read the directory from this path.
     Read(PathBuf),
     /// Must not be read (VSS mount policy, skipped volume): record it as an empty
-    /// directory and do not descend. The string is the reason, for status.
-    Blocked(String),
+    /// directory and do not descend. `reason` is for status. `at_entry` says the block sits
+    /// at the queried path itself rather than at an ancestor: a mount point the walker
+    /// reached below a blocked ancestor got there because that ancestor is an ordinary
+    /// directory in the snapshot, so the ancestor's block does not apply to it.
+    Blocked { reason: String, at_entry: bool },
     /// Not under any source root. Cannot happen for paths under a root; treated as a bug.
     Outside,
 }
@@ -21,12 +24,16 @@ pub trait Resolver: Send + Sync + std::fmt::Debug + 'static {
     fn resolve(&self, original: &Path) -> Resolved;
 }
 
-/// An unchanged read path has no mount mapping. A redirected path comes from the
-/// resolver's topology, never from the reparse point's link target.
+/// An unchanged read path has no mount mapping, and neither does a mount point under an
+/// ancestor whose block does not reach it (see [`Resolved::Blocked`]). A redirected path
+/// comes from the resolver's topology, never from the reparse point's link target.
 #[cfg(any(windows, test))]
 pub(crate) fn resolve_mount(resolved: Resolved, read: &Path) -> Option<Resolved> {
     match &resolved {
         Resolved::Read(mapped) if mapped == read => None,
+        Resolved::Blocked {
+            at_entry: false, ..
+        } => None,
         _ => Some(resolved),
     }
 }
@@ -40,7 +47,11 @@ impl Resolver for LiveResolver {
     fn resolve(&self, original: &Path) -> Resolved {
         match verbatim(original) {
             Some(read) => Resolved::Read(read),
-            None => Resolved::Blocked("expected a local drive-absolute path".into()),
+            None => Resolved::Blocked {
+                reason: "expected a local drive-absolute path".into(),
+                // Names no mount: a mount point falls back to a link, a root fails.
+                at_entry: false,
+            },
         }
     }
 }
@@ -83,7 +94,8 @@ impl PrefixResolver {
         }
     }
 
-    /// Blocks `original` and everything below it.
+    /// Blocks `original` and everything below it. The walker consults the resolver only
+    /// for roots and mount points, so a block on an ordinary directory has no effect there.
     #[must_use]
     pub fn block(mut self, original: impl Into<PathBuf>) -> Self {
         self.blocked.push(original.into());
@@ -94,7 +106,10 @@ impl PrefixResolver {
 impl Resolver for PrefixResolver {
     fn resolve(&self, original: &Path) -> Resolved {
         if self.blocked.iter().any(|b| original.starts_with(b)) {
-            return Resolved::Blocked("blocked by path mapping policy".into());
+            return Resolved::Blocked {
+                reason: "blocked by path mapping policy".into(),
+                at_entry: self.blocked.iter().any(|b| original == b),
+            };
         }
         match original.strip_prefix(&self.from) {
             Ok(rel) if rel.as_os_str().is_empty() => Resolved::Read(self.to.clone()),
@@ -107,15 +122,34 @@ impl Resolver for PrefixResolver {
 /// M2: reads through the VSS shadow devices (design-vss.md §6.3).
 impl Resolver for ShadowMap {
     fn resolve(&self, original: &Path) -> Resolved {
-        match ShadowMap::resolve(self, &to_wide(original)) {
+        let wide = to_wide(original);
+        match ShadowMap::resolve(self, &wide) {
             Ok(Resolution::Shadow(p)) => Resolved::Read(from_wide(&p)),
-            Ok(Resolution::Blocked { mount, reason }) => {
-                Resolved::Blocked(format!("{reason:?} at {}", from_wide(&mount).display()))
-            }
+            Ok(Resolution::Blocked { mount, reason }) => Resolved::Blocked {
+                reason: format!("{reason:?} at {}", from_wide(&mount).display()),
+                // `mount` is the original spelled from the registered root plus the
+                // consumed names, so it can differ from `original` in drive-letter case
+                // only; equal depth means the block sits at `original` itself.
+                at_entry: depth(&mount) == depth(&wide),
+            },
             Ok(Resolution::Outside) => Resolved::Outside,
-            Err(e) => Resolved::Blocked(format!("path not resolvable: {e}")),
+            // A path the map cannot parse names no edge, so it is no evidence of a block at
+            // a mount point: it falls back to a link there, and a root still fails on it.
+            Err(e) => Resolved::Blocked {
+                reason: format!("path not resolvable: {e}"),
+                at_entry: false,
+            },
         }
     }
+}
+
+/// Number of names in a drive-absolute Windows path (`C:\` is 1, `C:\a\b` is 3), on every
+/// host: hodd-vss's paths are Windows-spelled even where tests run on Unix. The `?` of a
+/// verbatim prefix, which `ShadowMap::resolve` accepts and drops, is not a name.
+fn depth(w: &[u16]) -> usize {
+    w.split(|&c| c == u16::from(b'\\'))
+        .filter(|s| !s.is_empty() && *s != [u16::from(b'?')])
+        .count()
 }
 
 /// UTF-16 of a path, as hodd-vss's portable path code wants it.
@@ -162,8 +196,15 @@ mod tests {
             Resolved::Read("/fixture/a/x".into())
         );
         assert!(matches!(
+            r.resolve(Path::new("/orig/b")),
+            Resolved::Blocked { at_entry: true, .. }
+        ));
+        assert!(matches!(
             r.resolve(Path::new("/orig/b/c")),
-            Resolved::Blocked(_)
+            Resolved::Blocked {
+                at_entry: false,
+                ..
+            }
         ));
         assert_eq!(r.resolve(Path::new("/elsewhere")), Resolved::Outside);
     }
@@ -176,6 +217,58 @@ mod tests {
                 Resolved::Read("/a/b".into())
             );
         }
+    }
+
+    /// A blocked edge at `C:\Data\M` blocks `M` itself, but a path below it (reached only
+    /// because `M` is an ordinary directory in the snapshot) is not blocked at its own entry.
+    #[test]
+    fn shadow_map_block_is_at_the_edge_only() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let map: ShadowMap = serde_json::from_value(serde_json::json!({
+            "roots": [{
+                "drive": u16::from(b'C'),
+                "original": [w("Data")],
+                "volume": 0,
+                "rel": [w("Data")],
+            }],
+            "volumes": [
+                {
+                    "name": w("volume1"),
+                    "device": w(r"shadow1\"),
+                    "skip_reason": "VolumeSkipped",
+                    "mounts": [{
+                        "folder": [w("Data"), w("M")],
+                        "child": 1,
+                        "state": {"Blocked": "MountChanged"},
+                    }],
+                },
+                {
+                    "name": w("volume2"),
+                    "device": w(r"shadow2\"),
+                    "skip_reason": "VolumeSkipped",
+                    "mounts": [],
+                },
+            ],
+        }))
+        .unwrap();
+        assert!(matches!(
+            Resolver::resolve(&map, Path::new(r"c:\Data\M")),
+            Resolved::Blocked { at_entry: true, .. }
+        ));
+        assert!(matches!(
+            Resolver::resolve(&map, Path::new(r"C:\Data\M\J")),
+            Resolved::Blocked {
+                at_entry: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Resolver::resolve(&map, Path::new(r"C:\Data\odd.\J")),
+            Resolved::Blocked {
+                at_entry: false,
+                ..
+            }
+        ));
     }
 
     #[test]

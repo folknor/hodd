@@ -12,7 +12,6 @@ use hodd_repo::{
     BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource, Repository,
     RepositoryBackends, RepositoryOptions, SnapshotOptions,
 };
-use hodd_source::source::WalkNoteKind;
 use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
 
 fn fixture() -> tempfile::TempDir {
@@ -59,7 +58,7 @@ fn source(fix: &Path) -> ShadowSource<PrefixResolver> {
 }
 
 #[test]
-fn walk_order_excludes_and_blocked() {
+fn walk_order_excludes_and_replaced_mount() {
     let fix = fixture();
     let src = source(fix.path());
     let paths: Vec<(String, String)> = src
@@ -79,21 +78,18 @@ fn walk_order_excludes_and_blocked() {
         ("/orig/data/b/empty", "dir"),
         ("/orig/data/b/pagefile.sys", "file"),
         ("/orig/data/blocked", "dir"),
+        ("/orig/data/blocked/x", "dir"),
+        ("/orig/data/blocked/x/f", "file"),
         ("/orig/data/link", "symlink:a/1.txt"),
         ("/orig/other.txt", "file"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect();
+    // `blocked` is mapped as blocked but is an ordinary directory in the snapshot (a mount
+    // folder replaced by a directory): it is read in full, from where its parent led.
     assert_eq!(paths, expect);
-    let groups = src.notes().groups();
-    assert_eq!(groups.len(), 1);
-    let group = &groups[&WalkNoteKind::BlockedMount];
-    assert_eq!(group.count, 1);
-    assert_eq!(
-        group.samples[0].path.as_deref(),
-        Some(Path::new("/orig/data/blocked"))
-    );
+    assert!(src.notes().groups().is_empty());
 }
 
 #[test]
@@ -223,10 +219,11 @@ fn archive_records_original_paths() {
         .node_from_snapshot_and_path(&snap, "/orig/data/blocked")
         .unwrap();
     assert!(n.is_dir());
-    assert!(
-        repo.node_from_snapshot_and_path(&snap, "/orig/data/blocked/x")
-            .is_err()
-    );
+    // An ordinary directory where a blocked mount was planned is archived with its contents.
+    let n = repo
+        .node_from_snapshot_and_path(&snap, "/orig/data/blocked/x/f")
+        .unwrap();
+    assert_eq!(n.meta.size, 1);
 
     // Incremental run with the first snapshot, read back by its exact id as the worker
     // does, as the parent reuses content.

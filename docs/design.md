@@ -78,12 +78,16 @@ because `LocalSource`:
 file operations live under `crates/hodd-source/src/sys/`. Those files own the current fields
 and signatures.
 
-The walker works in **original-path space**. It resolves each directory it is about to
-enumerate through the `Resolver`. Mount crossing, skipped volumes and `Blocked` edges come
-from hodd-vss (`MountPolicy::{Include, Block}`, design-vss.md §6.2). When the result is
-`Blocked`, hodd records the mount folder as an empty directory, does not descend, and adds
-a warning to status. A `Blocked` root is an error that counts towards exit 3. `Outside`
-can't happen for paths under a root and is treated as a bug.
+The walker works in **original-path space**. It resolves each root and each mount point
+through the `Resolver`; an entry the snapshot shows as an ordinary directory is read from
+where its parent led, whatever the mapping says about its path. So a planned mount folder
+replaced by a directory before the snapshot is backed up from the parent volume. Mount
+crossing, skipped volumes and `Blocked` edges come from hodd-vss (`MountPolicy::{Include,
+Block}`, design-vss.md §6.2). When the result for a mount point is `Blocked` at that mount
+point, hodd records the mount folder as an empty directory, does not descend, and adds a
+warning to status; a block that sits at an ancestor (an ordinary directory in the
+snapshot) does not reach it. A `Blocked` root is an error that counts towards exit 3.
+`Outside` can't happen for paths under a root and is treated as a bug.
 
 A mount point below a root is crossed only through the resolver: when the verified shadow
 mapping redirects its path, the walker stats the mapped shadow directory (it must be a

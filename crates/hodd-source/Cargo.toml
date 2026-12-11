@@ -28,4 +28,5 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+hodd-vss = { workspace = true, features = ["serde"] }
 tempfile.workspace = true

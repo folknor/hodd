@@ -395,7 +395,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     }
                 }
             }
-            Resolved::Blocked(reason) => {
+            Resolved::Blocked { reason, .. } => {
                 if is_root {
                     let e = RusticError::new(
                         ErrorKind::InputOutput,
@@ -460,16 +460,15 @@ impl<R: Resolver> ShadowWalk<R> {
         st: Stat,
     ) -> Option<Item> {
         let (node_type, open) = match &st.kind {
+            // An ordinary directory is read where its parent led, never through the mapping.
+            // The no-follow stat sees the snapshot, and a crossable mount is a mount point
+            // there, so a directory at a planned mount folder (replaced before the snapshot)
+            // belongs to the parent volume whatever the map says about that folder.
             Kind::Dir => {
-                let resolved = if is_root {
-                    Resolved::Read(read.to_path_buf())
-                } else {
-                    self.shared.resolver.resolve(&original)
-                };
                 return self.dir(
                     original,
                     Some(&st),
-                    resolved,
+                    Resolved::Read(read.to_path_buf()),
                     is_root,
                     at.map(|(d, n)| (d, n, read)),
                 );
@@ -589,7 +588,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 }
                 Err(e) => return Some(failed(&original, e)),
             },
-            Resolved::Blocked(_) => st.blocked_mount(),
+            Resolved::Blocked { .. } => st.blocked_mount(),
             Resolved::Outside => st,
         };
         self.dir(original, Some(&st), resolved, false, None)
@@ -713,10 +712,25 @@ mod tests {
             ),
             (
                 false,
-                Resolved::Blocked("policy".into()),
+                Resolved::Blocked {
+                    reason: "policy".into(),
+                    at_entry: true,
+                },
                 NodeType::Dir,
                 false,
                 Some("not read (policy)"),
+            ),
+            // A junction below a mount folder that became an ordinary directory: the
+            // ancestor's block does not reach it, so it stays a link.
+            (
+                false,
+                Resolved::Blocked {
+                    reason: "policy".into(),
+                    at_entry: false,
+                },
+                NodeType::from_link(&link),
+                false,
+                None,
             ),
             (
                 true,

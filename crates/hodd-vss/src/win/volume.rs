@@ -328,7 +328,9 @@ pub(crate) fn verify_edges(
                 // no source root leads to it.
                 let folder = edge.operator.as_deref().unwrap_or(&edge.shadow_folder);
                 warnings.push(format!(
-                    "mount {} in the shadow {why}, expected {}; blocked",
+                    // Not crossed. The walker still reads an ordinary directory there from
+                    // the parent shadow; a reparse point there is recorded unread.
+                    "mount {} in the shadow {why}, expected {}; not crossed",
                     lossy(folder),
                     lossy(&edge.child)
                 ));
@@ -339,7 +341,7 @@ pub(crate) fn verify_edges(
     Ok(())
 }
 
-/// `Ok(None)`: not a mount-point reparse point.
+/// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
 fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
     let h = open_no_follow(path)?;
     let mut buf = vec![0u32; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / 4];
@@ -358,6 +360,12 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
         )
     };
     if !ok.as_bool() {
+        // An ordinary directory (a mount folder replaced before the snapshot) carries no
+        // reparse point at all.
+        const ERROR_NOT_A_REPARSE_POINT: i32 = 4390;
+        if io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT) {
+            return Ok(None);
+        }
         return Err(win32_err("DeviceIoControl(FSCTL_GET_REPARSE_POINT)", path));
     }
     let bytes: Vec<u8> = buf

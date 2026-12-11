@@ -388,7 +388,10 @@ FILE_FLAG_OPEN_REPARSE_POINT`, `DeviceIoControl(FSCTL_GET_REPARSE_POINT)`, requi
 `Blocked(MountChanged)` (warning). Verification is complete before `create` returns, i.e.
 before any descendant can be opened. `resolve` at or below a crossable edge returns the
 child device path. The walker opens the parent-shadow entry without following the reparse
-point to classify it before it descends into the mapped child device.
+point to classify it before it descends into the mapped child device. An entry that is an
+ordinary directory in the parent shadow (no reparse point; the planned mount was replaced)
+is read from the parent shadow, not through the map: the blocked edge only stops a
+crossing.
 
 The portable decoder in `hodd-vss::path` bounds both name ranges by the declared
 `ReparseDataLength` and returns raw UTF-16 names and any symbolic-link flags.
