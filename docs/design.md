@@ -729,7 +729,11 @@ can't build it. `crates/hodd/src/rest.rs` is rustic_backend's `rest.rs` adapted
 carries the config probe that keeps the HTTP status (§7). Unlike restic, a range read
 takes only a `206` whose `Content-Range` is the requested range, with no content coding,
 and reads at most one byte past the range: a server or proxy that ignores `Range` fails
-the read instead of sending the whole pack. hodd-repo's zstd-sys and
+the read instead of sending the whole pack. A whole-file read takes only a `200` with no
+content coding whose body matches its `Content-Length`, reading at most one byte past
+that length or past 4 GiB without one (the largest file a repository's `u32` sizes can
+address; callers pass no expected size yet). The readback after `write_new` compares
+the body with what was written as it arrives instead of buffering it. hodd-repo's zstd-sys and
 ring still compile C in build scripts; the lint sweep stubs the target C compiler and
 archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
 sweep never links. A real Windows build uses MSVC.

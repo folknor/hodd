@@ -23,7 +23,8 @@ use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::{Body, Client, Response};
 use reqwest::header::{
-    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, RANGE, TRANSFER_ENCODING,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE,
+    TRANSFER_ENCODING,
 };
 use serde::Deserialize;
 
@@ -177,13 +178,13 @@ impl Transient for reqwest::Error {
     }
 }
 
-/// A failed attempt of a ranged read.
+/// A failed attempt of a read whose body hodd reads itself.
 enum Attempt {
     /// Sending, or an error status; retried as any request.
     Http(reqwest::Error),
     /// The body broke off or stalled; retried.
     Body(std::io::Error),
-    /// A complete reply that is not the requested range; not retried.
+    /// A complete reply that is not what was requested; not retried.
     Refused(Box<RusticError>),
 }
 
@@ -219,7 +220,7 @@ impl Attempt {
             Self::Http(err) => backoff_error(err),
             Self::Body(err) => RusticError::with_source(
                 ErrorKind::Backend,
-                "Reading a REST range failed after retries, see the log for details.",
+                "Reading a REST reply body failed after retries, see the log for details.",
                 err,
             ),
             Self::Refused(err) => err,
@@ -257,6 +258,166 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((number(first)?, number(last)?, total))
 }
 
+/// Checks that the body is the stored bytes themselves: every content coding must be
+/// `identity`, and every transfer coding a single `chunked` (which the HTTP stack removes);
+/// any other would hand back coded bytes.
+fn check_codings(headers: &HeaderMap) -> Result<(), String> {
+    for (name, allowed) in [
+        (CONTENT_ENCODING, "identity"),
+        (TRANSFER_ENCODING, "chunked"),
+    ] {
+        for coding in headers.get_all(&name) {
+            let plain = coding
+                .to_str()
+                .is_ok_and(|v| v.split(',').all(|c| c.trim().eq_ignore_ascii_case(allowed)));
+            if !plain {
+                return Err(format!(
+                    "{name} {coding:?}, but reads address the stored bytes"
+                ));
+            }
+        }
+    }
+    // The stack removes one chunked framing; a second would stay in the body.
+    let chunked: usize = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .map(|v| v.to_str().map_or(0, |v| v.split(',').count()))
+        .sum();
+    if chunked > 1 {
+        return Err("chunked framing applied more than once".into());
+    }
+    Ok(())
+}
+
+/// A whole-file reply that is not the file; not retried.
+fn refused_file(reason: &str) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::Backend,
+        "The server did not answer the file request with the file: {reason}.",
+    )
+    .attach_context("reason", reason.to_string())
+}
+
+/// The largest repository file: listings and pack offsets are `u32`, so no file the
+/// repository can address is longer.
+const MAX_FILE: u64 = u32::MAX as u64;
+
+/// Checks a whole-file reply and returns its declared length, if any: it must be a `200`
+/// (a `206` would satisfy its own Content-Length with part of the file), in no coding,
+/// with one consistent Content-Length of at most [`MAX_FILE`].
+fn check_file_reply(reply: &Response) -> Result<Option<u64>, Box<RusticError>> {
+    if reply.status() != StatusCode::OK {
+        return Err(refused_file(&format!(
+            "HTTP {} instead of 200 OK",
+            reply.status()
+        )));
+    }
+    let headers = reply.headers();
+    check_codings(headers).map_err(|reason| refused_file(&reason))?;
+    let mut declared = None;
+    for len in headers.get_all(CONTENT_LENGTH) {
+        let len = len.to_str().ok().and_then(|l| l.parse::<u64>().ok());
+        match (len, declared) {
+            (Some(len), None) if len <= MAX_FILE => declared = Some(len),
+            (Some(len), Some(d)) if len == d => {}
+            _ => {
+                return Err(refused_file(&format!(
+                    "Content-Length {:?} (at most {MAX_FILE} and one value allowed)",
+                    headers.get_all(CONTENT_LENGTH).iter().collect::<Vec<_>>()
+                )));
+            }
+        }
+    }
+    Ok(declared)
+}
+
+/// Fails the attempt as stalled once the body has taken longer than `timeout`, as
+/// `Response::bytes` would.
+fn check_deadline(start: Instant, timeout: Duration) -> Result<(), Attempt> {
+    if start.elapsed() > timeout {
+        return Err(Attempt::Body(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("body not complete after {timeout:?}"),
+        )));
+    }
+    Ok(())
+}
+
+/// Reads a whole-file body of at most `declared` bytes (or [`MAX_FILE`] without a
+/// Content-Length), seeing one byte past it to refuse a longer body. The limit is checked
+/// before a chunk is kept, so an overrun allocates nothing. A body that ends short of
+/// `declared` broke off and is retried. The whole body must arrive within `timeout`, as
+/// in [`read_body`].
+fn read_file_body(
+    reply: &mut Response,
+    declared: Option<u64>,
+    timeout: Duration,
+) -> Result<Bytes, Attempt> {
+    const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
+    let start = Instant::now();
+    let limit = declared.unwrap_or(MAX_FILE);
+    let mut body = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);
+    let mut limited = reply.take(limit + 1);
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let n = match limited.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Attempt::Body(err)),
+        };
+        if n == 0 {
+            break;
+        }
+        if body.len() as u64 + n as u64 > limit {
+            return Err(Attempt::Refused(refused_file(&format!(
+                "a body of more than {limit} bytes"
+            ))));
+        }
+        body.extend_from_slice(&chunk[..n]);
+        check_deadline(start, timeout)?;
+    }
+    if let Some(declared) = declared
+        && body.len() as u64 != declared
+    {
+        return Err(Attempt::Body(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("body of {} bytes ended short of {declared}", body.len()),
+        )));
+    }
+    Ok(body.into())
+}
+
+/// Compares a read-back body with `content` as it arrives, keeping at most one chunk:
+/// `None` if it is `content`, else the offset and the stored bytes there that differ
+/// (a differing chunk, one running past `content`'s end, or nothing at a clean end short
+/// of it). A body that breaks off or stalls is an error, since it proves nothing.
+fn body_differs(
+    reply: &mut Response,
+    content: &[u8],
+    timeout: Duration,
+) -> Result<Option<(usize, Vec<u8>)>, Attempt> {
+    let start = Instant::now();
+    let mut limited = reply.take(content.len() as u64 + 1);
+    let mut chunk = vec![0; 64 * 1024];
+    let mut pos = 0;
+    loop {
+        let n = match limited.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Attempt::Body(err)),
+        };
+        if n == 0 {
+            return Ok((pos != content.len()).then(|| (pos, Vec::new())));
+        }
+        if content.get(pos..pos + n) != Some(&chunk[..n]) {
+            chunk.truncate(n);
+            return Ok(Some((pos, chunk)));
+        }
+        pos += n;
+        check_deadline(start, timeout)?;
+    }
+}
+
 /// Checks that `reply` claims to carry exactly the stored bytes `first..=last`.
 fn check_range_reply(
     reply: &Response,
@@ -271,32 +432,7 @@ fn check_range_reply(
         )));
     }
     let headers = reply.headers();
-    // Every content coding must be `identity`, and every transfer coding `chunked` (which
-    // the HTTP stack removes); any other would hand back coded bytes.
-    for (name, allowed) in [
-        (CONTENT_ENCODING, "identity"),
-        (TRANSFER_ENCODING, "chunked"),
-    ] {
-        for coding in headers.get_all(&name) {
-            let plain = coding
-                .to_str()
-                .is_ok_and(|v| v.split(',').all(|c| c.trim().eq_ignore_ascii_case(allowed)));
-            if !plain {
-                return Err(refused(&format!(
-                    "{name} {coding:?}, but ranges address the stored bytes"
-                )));
-            }
-        }
-    }
-    // The stack removes one chunked framing; a second would stay in the body.
-    let chunked: usize = headers
-        .get_all(TRANSFER_ENCODING)
-        .iter()
-        .map(|v| v.to_str().map_or(0, |v| v.split(',').count()))
-        .sum();
-    if chunked > 1 {
-        return Err(refused("chunked framing applied more than once"));
-    }
+    check_codings(headers).map_err(|reason| refused(&reason))?;
     let ranges: Vec<&HeaderValue> = headers.get_all(CONTENT_RANGE).iter().collect();
     let range = match ranges.as_slice() {
         [one] => one.to_str().ok().and_then(parse_content_range),
@@ -350,12 +486,7 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
                 body.len()
             ))));
         }
-        if start.elapsed() > timeout {
-            return Err(Attempt::Body(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("body not complete after {timeout:?}"),
-            )));
-        }
+        check_deadline(start, timeout)?;
         if done {
             break;
         }
@@ -421,18 +552,23 @@ impl RestBackend {
     }
 
     /// Reads back a file `write_new` published and compares it with `content`.
+    ///
+    /// The body is compared as it arrives and never held, so the server cannot make it
+    /// buffer more than `content`. Only a complete `200` reply in no coding is evidence: a
+    /// reply that is not the file (a `206`, a coded body) leaves the outcome unknown.
     fn read_back(&self, tpe: FileType, id: &Id, url: &Url, content: &Bytes) -> ReadBack {
         let stored = self.retry(|| {
-            let reply = self.publish_client.get(url.clone()).send()?;
+            let mut reply = self.publish_client.get(url.clone()).send()?;
             let status = reply.status();
             if status == StatusCode::NOT_FOUND {
                 return Ok(Err(status));
             }
-            let reply = reply.error_for_status()?;
+            reply = reply.error_for_status()?;
             if !reply.status().is_success() {
                 return Ok(Err(reply.status()));
             }
-            reply.bytes().map(Ok)
+            check_file_reply(&reply).map_err(Attempt::Refused)?;
+            body_differs(&mut reply, content, self.timeout).map(Ok)
         });
         match stored {
             Ok(Err(StatusCode::NOT_FOUND)) => ReadBack::Missing,
@@ -440,11 +576,15 @@ impl RestBackend {
                 RusticError::new(ErrorKind::Backend, "Reading back answered HTTP {status}.")
                     .attach_context("status", status.to_string()),
             ),
-            Ok(Ok(stored)) => match check_existing(tpe, id, &stored, content) {
-                Ok(()) => ReadBack::Same,
-                Err(err) => ReadBack::Other(err),
-            },
-            Err(err) => ReadBack::Unknown(backoff_error(err)),
+            Ok(Ok(None)) => ReadBack::Same,
+            // Different by construction, so `check_existing` reports it as any mismatch.
+            Ok(Ok(Some((pos, stored)))) => {
+                match check_existing(tpe, id, &stored, &content[pos..]) {
+                    Ok(()) => ReadBack::Same,
+                    Err(err) => ReadBack::Other(err),
+                }
+            }
+            Err(err) => ReadBack::Unknown(err.into_error()),
         }
     }
 
@@ -511,17 +651,25 @@ impl ReadBackend for RestBackend {
             .collect())
     }
 
+    /// Succeeds only with a complete `200` reply in no coding whose body matches its
+    /// Content-Length, and reads no more than that length, or [`MAX_FILE`] without one,
+    /// plus one byte. That bounds what a server can make hodd buffer only by the largest
+    /// file a repository can hold, not by the file's real size, which callers do not
+    /// pass. Transport and body errors are retried; a reply that breaks these rules is not.
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
         trace!("reading {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         self.retry(|| {
-            self.client
-                .get(url.clone())
-                .send()?
-                .error_for_status()?
-                .bytes()
+            let mut reply = self.client.get(url.clone()).send()?.error_for_status()?;
+            let declared = check_file_reply(&reply).map_err(Attempt::Refused)?;
+            read_file_body(&mut reply, declared, self.timeout)
         })
-        .map_err(backoff_error)
+        .map_err(|failure| {
+            failure
+                .into_error()
+                .attach_context("tpe", format!("{tpe:?}"))
+                .attach_context("id", id.to_string())
+        })
     }
 
     /// Succeeds only with exactly the `length` stored bytes at `offset`: the reply must be a
@@ -857,6 +1005,75 @@ mod tests {
             let (read, reqs) = read_range(reply);
             assert!(read.is_err(), "{reply}");
             assert_eq!(reqs, 1, "{reply}");
+        }
+    }
+
+    /// Reads a whole file from a server sending `reply`; returns the result and the number
+    /// of requests made.
+    fn read_file(reply: &str) -> (RusticResult<Bytes>, usize) {
+        let (url, rx) = serve(reply.to_string());
+        let opts = BTreeMap::from([
+            ("retry".to_string(), "2".to_string()),
+            ("timeout".to_string(), "5s".to_string()),
+        ]);
+        let be = RestBackend::new(&url, &opts).unwrap();
+        let read = be.read_full(FileType::Pack, &Id::default());
+        let reqs: Vec<_> = rx.try_iter().collect();
+        (read, reqs.len())
+    }
+
+    #[test]
+    fn read_full_takes_only_the_file() {
+        let (read, reqs) =
+            read_file("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd");
+        assert_eq!(read.unwrap(), Bytes::from_static(b"abcd"));
+        assert_eq!(reqs, 1);
+
+        // No Content-Length: the body ends at close.
+        let (read, _) = read_file("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcd");
+        assert_eq!(read.unwrap(), Bytes::from_static(b"abcd"));
+
+        // Complete replies that are not the file, refused without retry.
+        for reply in [
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\nabcd",
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 4\r\n\
+             connection: close\r\n\r\nabcd",
+            "HTTP/1.1 200 OK\r\ncontent-length: 4294967296\r\nconnection: close\r\n\r\nabcd",
+        ] {
+            let (read, reqs) = read_file(reply);
+            assert!(read.is_err(), "{reply}");
+            assert_eq!(reqs, 1, "{reply}");
+        }
+
+        // A body that breaks off short of its Content-Length is retried.
+        let (read, reqs) =
+            read_file("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nabcd");
+        assert!(read.is_err());
+        assert_eq!(reqs, 3);
+    }
+
+    /// Publishes `abcd` to a server answering every request with `reply` (so the POST
+    /// is acknowledged when `reply` is a 200) and reads it back.
+    fn publish(reply: &str) -> RusticResult<()> {
+        let (url, _rx) = serve(reply.to_string());
+        let opts = BTreeMap::from([("retry".to_string(), "0".to_string())]);
+        let be = RestBackend::new(&url, &opts).unwrap();
+        be.write_new(
+            FileType::Snapshot,
+            &Id::default(),
+            Bytes::from_static(b"abcd"),
+        )
+    }
+
+    #[test]
+    fn read_back_compares_without_buffering_more() {
+        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}");
+        publish(&ok("abcd")).unwrap();
+        // Longer, shorter or other bytes are another file.
+        for body in ["abcde", "abc", "abxd", ""] {
+            let err = publish(&ok(body)).unwrap_err();
+            assert!(err.is_code(hodd_repo::FILE_EXISTS), "{body}");
         }
     }
 
