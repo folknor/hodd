@@ -18,7 +18,10 @@
 //!   enumeration. Each read may hold up to the stored-metadata ceiling plus its decoded
 //!   form. The limit is per enumeration, not for the whole NAS: two enumerations running
 //!   at once read twice as many, and pack uploads and single-file reads are not counted.
-//!   A NAS-wide request limit would belong at the REST client.
+//!   Hodd bounds in-flight requests within each process through its callers. The REST
+//!   client has no request cap. The server's admission control is where a NAS-wide
+//!   limit belongs, since it can account for work from other processes and hosts and
+//!   work that continues after a client times out.
 //!
 //! Each pariter map gets a window (its `buffer_size`) equal to its thread count, so a map
 //! holds at most that many items between being submitted and yielded, in place of
