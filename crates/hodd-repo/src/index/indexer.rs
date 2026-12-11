@@ -1,12 +1,12 @@
 use std::{
-    collections::BTreeSet,
     sync::{Arc, PoisonError, RwLock},
     time::Instant,
 };
 
+#[cfg(test)]
+use crate::blob::{BlobId, BlobType};
 use crate::{
     backend::decrypt::DecryptWriteBackend,
-    blob::BlobId,
     error::RusticResult,
     repofile::indexfile::{IndexFile, IndexPack},
 };
@@ -22,7 +22,8 @@ pub(super) mod constants {
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 
-/// Shared index state used by both pack writers and their deduplication stages.
+/// The index of the packs a backup writes, shared by both pack writers. It records
+/// packs; whether a blob is already stored this backup is each packer's own decision.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedIndexer<BE: DecryptWriteBackend>(Arc<RwLock<Indexer<BE>>>);
 
@@ -34,11 +35,18 @@ impl<BE: DecryptWriteBackend> SharedIndexer<BE> {
             .add(pack)
     }
 
-    pub(crate) fn has(&self, id: &BlobId) -> bool {
+    /// Whether the index file not yet saved records `id` as a `tpe` blob. Tests only:
+    /// an entry is gone from here once the indexer saves its file.
+    #[cfg(test)]
+    pub(crate) fn pending_has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .has(id)
+            .file
+            .packs
+            .iter()
+            .flat_map(|pack| &pack.blobs)
+            .any(|blob| blob.tpe == tpe && blob.id == *id)
     }
 
     pub(crate) fn finalize(&self) -> RusticResult<()> {
@@ -63,8 +71,6 @@ where
     count: usize,
     /// The time the indexer was created.
     created: Instant,
-    /// The set of indexed blob ids.
-    indexed: BTreeSet<BlobId>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -83,7 +89,6 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             file: IndexFile::default(),
             count: 0,
             created: Instant::now(),
-            indexed: BTreeSet::new(),
         }
     }
 
@@ -136,8 +141,6 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     fn add(&mut self, pack: IndexPack) -> RusticResult<()> {
         self.count += pack.blobs.len();
 
-        self.indexed.extend(pack.blobs.iter().map(|blob| blob.id));
-
         self.file.add(pack);
 
         if self.count >= constants::MAX_COUNT || self.created.elapsed() >= constants::MAX_AGE {
@@ -145,14 +148,5 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             self.reset();
         }
         Ok(())
-    }
-
-    /// Returns whether the given id is indexed.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id to check.
-    fn has(&self, id: &BlobId) -> bool {
-        self.indexed.contains(id)
     }
 }

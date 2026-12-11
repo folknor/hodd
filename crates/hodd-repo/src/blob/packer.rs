@@ -256,7 +256,7 @@ impl Packer {
         let raw_packer = RwLock::new(RawPacker::new(
             be.clone(),
             blob_type,
-            indexer.clone(),
+            indexer,
             pack_sizer,
             aborted.clone(),
             cancel.clone(),
@@ -273,8 +273,8 @@ impl Packer {
             let status = scope(|scope| {
                 rx.into_iter()
                     .readahead_scoped(scope)
-                    // early check if id is already contained
-                    .filter(|(_, id)| !indexer.has(id))
+                    // An early skip before compression. `add_raw` makes the decision;
+                    // a blob admitted after this check is dropped there.
                     .filter(|(_, id)| {
                         !raw_packer
                             .read()
@@ -292,9 +292,6 @@ impl Packer {
                         Ok((data, id, u64::from(data_len), uncompressed_length))
                     })
                     .readahead_scoped(scope)
-                    // check again if id is already contained
-                    // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
-                    .filter(|res| !res.as_ref().is_ok_and(|(_, id, _, _)| indexer.has(id)))
                     .try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline
                         if aborted.load(Ordering::SeqCst) {
@@ -569,10 +566,12 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         data_len: u64,
         uncompressed_length: Option<NonZeroU32>,
     ) -> RusticResult<()> {
-        self.basic
+        let admitted = self
+            .basic
             .add_raw(data, id, data_len, uncompressed_length)?;
 
-        if self.basic.should_save() {
+        // a dropped duplicate leaves the pack as it was, which may be empty
+        if admitted && self.basic.should_save() {
             self.save()?;
         }
         Ok(())
@@ -621,7 +620,13 @@ pub(crate) struct BasicPacker {
     created: Instant,
     /// The index of the pack
     index: IndexPack,
-    /// Membership of the current pack. The index retains serialization order.
+    /// Every blob id this packer admitted in this backup: in the pack being assembled,
+    /// queued for the writer, being written, or written. It is not cleared when a pack is
+    /// handed to the writer, so a blob is never in a window where nothing knows it was
+    /// stored. An admitted blob that is never written cannot reach a snapshot: a failed
+    /// write stops the backup, and a dropped packer means the backup is not committed.
+    /// The set is per packer, so per blob type; the index looks blobs up by type and id,
+    /// and a data blob whose bytes equal a tree blob's must still be stored as data.
     ids: HashSet<BlobId>,
     /// The pack sizer
     pack_sizer: PackSizer,
@@ -670,7 +675,8 @@ impl BasicPacker {
         Ok(len)
     }
 
-    /// Adds the already compressed/encrypted blob to the packfile without any check
+    /// Adds the already compressed/encrypted blob to the packfile unless this packer
+    /// admitted its id before. This is the packer's one admission decision.
     ///
     /// # Arguments
     ///
@@ -678,6 +684,10 @@ impl BasicPacker {
     /// * `id` - The blob id
     /// * `data_len` - The length of the blob data
     /// * `uncompressed_length` - The length of the blob data before compression
+    ///
+    /// # Returns
+    ///
+    /// Whether the blob was admitted; `false` for a duplicate, which is dropped.
     ///
     /// # Errors
     ///
@@ -688,9 +698,9 @@ impl BasicPacker {
         id: &BlobId,
         data_len: u64,
         uncompressed_length: Option<NonZeroU32>,
-    ) -> RusticResult<()> {
+    ) -> RusticResult<bool> {
         if self.has(id) {
-            return Ok(());
+            return Ok(false);
         }
         let offset = self.size;
         let data_len_packed = data.len();
@@ -713,15 +723,16 @@ impl BasicPacker {
         self.count += 1;
         let _ = self.ids.insert(*id);
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn should_save(&self) -> bool {
         let size_limit = self.pack_sizer.pack_size();
 
-        self.count >= constants::MAX_COUNT
-            || self.size >= size_limit
-            || self.created.elapsed() >= constants::MAX_AGE
+        !self.is_empty()
+            && (self.count >= constants::MAX_COUNT
+                || self.size >= size_limit
+                || self.created.elapsed() >= constants::MAX_AGE)
     }
 
     pub fn header_bytes(&self) -> RusticResult<Bytes> {
@@ -795,7 +806,6 @@ impl BasicPacker {
         self.pack_sizer.add_size(self.index.pack_size());
         self.count = 0;
         self.created = Instant::now();
-        self.ids.clear();
         (
             std::mem::take(&mut self.file),
             std::mem::take(&mut self.index),
@@ -806,6 +816,7 @@ impl BasicPacker {
         std::mem::take(&mut self.stats)
     }
 
+    /// Whether this packer admitted `id` in this backup.
     pub fn has(&self, id: &BlobId) -> bool {
         self.ids.contains(id)
     }
@@ -1049,15 +1060,31 @@ mod tests {
     fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer, Cancel) {
         let be = DecryptBackend::with_write_settings(store.clone(), Key::new(), None, false);
         let indexer = Indexer::new(be.clone()).into_shared();
+        let cancel = Cancel::default();
+        let packer = packer_on(&be, BlobType::Data, &indexer, &cancel);
+        (packer, indexer, cancel)
+    }
+
+    /// A packer of `blob_type` on `be` writing to `indexer`, with 1000-byte packs.
+    fn packer_on(
+        be: &DecryptBackend<Key>,
+        blob_type: BlobType,
+        indexer: &TestIndexer,
+        cancel: &Cancel,
+    ) -> Packer {
         let sizer = PackSizer {
             default_size: 1000,
             grow_factor: 0,
             size_limit: PackSizeLimit::new(1000),
             current_size: 0,
         };
-        let cancel = Cancel::default();
-        let packer = Packer::new(be, BlobType::Data, indexer.clone(), sizer, cancel.clone());
-        (packer, indexer, cancel)
+        Packer::new(
+            be.clone(),
+            blob_type,
+            indexer.clone(),
+            sizer,
+            cancel.clone(),
+        )
     }
 
     /// The recorded cause, asserted to be the store's write failure.
@@ -1084,8 +1111,49 @@ mod tests {
         packer.add(data, id).unwrap();
         _ = packer.finalize().unwrap();
         assert_eq!(store.done(), 1);
-        assert!(indexer.has(&id));
+        assert!(indexer.pending_has(BlobType::Data, &id));
         assert!(!cancel.is_set());
+    }
+
+    #[test]
+    fn a_blob_sent_again_while_its_pack_is_being_written_is_not_stored_again() {
+        // The first pack's write takes a second, so the second copy of `x` reaches the
+        // packer while the pack holding the first is queued or being written: no longer
+        // the pack being assembled and not yet indexed.
+        let store = Arc::new(PackStore {
+            delay: Duration::from_secs(1),
+            ..PackStore::default()
+        });
+        let (packer, indexer, _) = packer(&store);
+        let (data, x) = blob(0, 2000);
+        packer.add(data.clone(), x).unwrap();
+        packer.add(data, x).unwrap();
+        let (data, y) = blob(1, 2000);
+        packer.add(data, y).unwrap();
+        _ = packer.finalize().unwrap();
+        assert_eq!(store.done(), 2, "x was stored in a second pack");
+        assert!(indexer.pending_has(BlobType::Data, &x));
+        assert!(indexer.pending_has(BlobType::Data, &y));
+    }
+
+    #[test]
+    fn a_tree_with_the_bytes_of_a_stored_data_blob_is_still_stored() {
+        // The index looks blobs up by type and id; the same bytes stored as data do not
+        // make the tree present.
+        let store = Arc::new(PackStore::default());
+        let be = DecryptBackend::with_write_settings(store.clone(), Key::new(), None, false);
+        let indexer = Indexer::new(be.clone()).into_shared();
+        let cancel = Cancel::default();
+        let (data, id) = blob(0, 100);
+        let data_packer = packer_on(&be, BlobType::Data, &indexer, &cancel);
+        data_packer.add(data.clone(), id).unwrap();
+        _ = data_packer.finalize().unwrap();
+        let tree_packer = packer_on(&be, BlobType::Tree, &indexer, &cancel);
+        tree_packer.add(data, id).unwrap();
+        _ = tree_packer.finalize().unwrap();
+        assert_eq!(store.done(), 2);
+        assert!(indexer.pending_has(BlobType::Data, &id));
+        assert!(indexer.pending_has(BlobType::Tree, &id));
     }
 
     #[test]
@@ -1208,6 +1276,6 @@ mod tests {
         // nothing was left running to start another write
         sleep(Duration::from_millis(1500));
         assert_eq!(store.started(), 1);
-        assert!(indexer.has(&ids[0]));
+        assert!(indexer.pending_has(BlobType::Data, &ids[0]));
     }
 }
