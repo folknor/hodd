@@ -1,50 +1,17 @@
-windows_core::link!("kernel32.dll" "system" fn CloseHandle(hobject : HANDLE) -> windows_core::BOOL);
 windows_core::link!("ole32.dll" "system" fn CoInitializeEx(pvreserved : LPVOID, dwcoinit : DWORD) -> windows_core::HRESULT);
 windows_core::link!("ole32.dll" "system" fn CoInitializeSecurity(psecdesc : PSECURITY_DESCRIPTOR, cauthsvc : LONG, asauthsvc : *const SOLE_AUTHENTICATION_SERVICE, preserved1 : *const core::ffi::c_void, dwauthnlevel : DWORD, dwimplevel : DWORD, pauthlist : *const core::ffi::c_void, dwcapabilities : DWORD, preserved3 : *const core::ffi::c_void) -> windows_core::HRESULT);
 windows_core::link!("ole32.dll" "system" fn CoUninitialize());
-windows_core::link!("kernel32.dll" "system" fn CreateFileW(lpfilename : windows_core::PCWSTR, dwdesiredaccess : DWORD, dwsharemode : DWORD, lpsecurityattributes : LPSECURITY_ATTRIBUTES, dwcreationdisposition : DWORD, dwflagsandattributes : DWORD, htemplatefile : HANDLE) -> HANDLE);
 windows_core::link!("vssapi.dll" "system" fn CreateVssBackupComponentsInternal(ppbackup : *mut *mut core::ffi::c_void) -> windows_core::HRESULT);
-windows_core::link!("kernel32.dll" "system" fn DeviceIoControl(hdevice : HANDLE, dwiocontrolcode : DWORD, lpinbuffer : LPVOID, ninbuffersize : DWORD, lpoutbuffer : LPVOID, noutbuffersize : DWORD, lpbytesreturned : LPDWORD, lpoverlapped : LPOVERLAPPED) -> windows_core::BOOL);
-windows_core::link!("kernel32.dll" "system" fn FindFirstVolumeMountPointW(lpszrootpathname : windows_core::PCWSTR, lpszvolumemountpoint : windows_core::PWSTR, cchbufferlength : DWORD) -> HANDLE);
-windows_core::link!("kernel32.dll" "system" fn FindNextVolumeMountPointW(hfindvolumemountpoint : HANDLE, lpszvolumemountpoint : windows_core::PWSTR, cchbufferlength : DWORD) -> windows_core::BOOL);
-windows_core::link!("kernel32.dll" "system" fn FindVolumeMountPointClose(hfindvolumemountpoint : HANDLE) -> windows_core::BOOL);
-windows_core::link!("kernel32.dll" "system" fn GetCurrentProcess() -> HANDLE);
-windows_core::link!("kernel32.dll" "system" fn GetDriveTypeW(lprootpathname : windows_core::PCWSTR) -> UINT);
-windows_core::link!("kernel32.dll" "system" fn GetFileInformationByHandleEx(hfile : HANDLE, fileinformationclass : FILE_INFO_BY_HANDLE_CLASS, lpfileinformation : LPVOID, dwbuffersize : DWORD) -> windows_core::BOOL);
-windows_core::link!("kernel32.dll" "system" fn GetFinalPathNameByHandleW(hfile : HANDLE, lpszfilepath : windows_core::PWSTR, cchfilepath : DWORD, dwflags : DWORD) -> DWORD);
-windows_core::link!("kernel32.dll" "system" fn GetVolumeNameForVolumeMountPointW(lpszvolumemountpoint : windows_core::PCWSTR, lpszvolumename : windows_core::PWSTR, cchbufferlength : DWORD) -> windows_core::BOOL);
-windows_core::link!("kernel32.dll" "system" fn IsWow64Process2(hprocess : HANDLE, pprocessmachine : *mut USHORT, pnativemachine : *mut USHORT) -> windows_core::BOOL);
 windows_core::link!("vssapi.dll" "system" fn VssFreeSnapshotPropertiesInternal(pprop : *const VSS_SNAPSHOT_PROP));
 pub type COINIT = i32;
 pub const COINIT_MULTITHREADED: COINIT = 0;
-pub const DRIVE_REMOTE: i32 = 4;
 pub type DWORD = u32;
 pub const EOAC_NONE: EOLE_AUTHENTICATION_CAPABILITIES = 0;
 pub type EOLE_AUTHENTICATION_CAPABILITIES = i32;
-pub const ERROR_NO_MORE_FILES: i32 = 18;
 pub const E_ACCESSDENIED: windows_core::HRESULT = windows_core::HRESULT(0x80070005_u32 as _);
 pub const E_FAIL: windows_core::HRESULT = windows_core::HRESULT(0x80004005_u32 as _);
 pub const E_POINTER: windows_core::HRESULT = windows_core::HRESULT(0x80004003_u32 as _);
-pub const FILE_ATTRIBUTE_REPARSE_POINT: i32 = 1024;
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FILE_ATTRIBUTE_TAG_INFO {
-    pub FileAttributes: DWORD,
-    pub ReparseTag: DWORD,
-}
-pub const FILE_FLAG_BACKUP_SEMANTICS: i32 = 33554432;
-pub const FILE_FLAG_OPEN_REPARSE_POINT: i32 = 2097152;
-pub type FILE_INFO_BY_HANDLE_CLASS = i32;
-pub const FILE_SHARE_DELETE: i32 = 4;
-pub const FILE_SHARE_READ: i32 = 1;
-pub const FILE_SHARE_WRITE: i32 = 2;
-pub const FSCTL_GET_REPARSE_POINT: i32 = 589992;
-pub const FileAttributeTagInfo: FILE_INFO_BY_HANDLE_CLASS = 9;
-pub type HANDLE = *mut core::ffi::c_void;
-pub const IMAGE_FILE_MACHINE_UNKNOWN: i32 = 0;
 pub type INT = i32;
-pub const INVALID_HANDLE_VALUE: HANDLE = -1 as _;
-pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 2684354563;
 windows_core::imp::define_interface!(
     IVssAsync,
     IVssAsync_Vtbl,
@@ -1177,61 +1144,13 @@ impl IVssWriterComponentsExt {
     }
 }
 pub type LONG = i32;
-pub type LPDWORD = *mut u32;
-pub type LPOVERLAPPED = *mut OVERLAPPED;
-pub type LPSECURITY_ATTRIBUTES = *mut SECURITY_ATTRIBUTES;
 pub type LPVOID = *mut core::ffi::c_void;
-pub const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: i32 = 16384;
 pub type OLECHAR = u16;
-pub const OPEN_EXISTING: i32 = 3;
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct OVERLAPPED {
-    pub Internal: ULONG_PTR,
-    pub InternalHigh: ULONG_PTR,
-    pub Anonymous: OVERLAPPED_0,
-    pub hEvent: HANDLE,
-}
-impl Default for OVERLAPPED {
-    fn default() -> Self {
-        unsafe { core::mem::zeroed() }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union OVERLAPPED_0 {
-    pub Anonymous: OVERLAPPED_0_0,
-    pub Pointer: PVOID,
-}
-impl Default for OVERLAPPED_0 {
-    fn default() -> Self {
-        unsafe { core::mem::zeroed() }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct OVERLAPPED_0_0 {
-    pub Offset: DWORD,
-    pub OffsetHigh: DWORD,
-}
 pub type PSECURITY_DESCRIPTOR = *mut core::ffi::c_void;
-pub type PVOID = *mut core::ffi::c_void;
 pub const RPC_C_AUTHN_LEVEL_PKT_PRIVACY: i32 = 6;
 pub const RPC_C_IMP_LEVEL_IDENTIFY: i32 = 2;
 pub const RPC_E_CHANGED_MODE: windows_core::HRESULT = windows_core::HRESULT(0x80010106_u32 as _);
 pub const RPC_E_TOO_LATE: windows_core::HRESULT = windows_core::HRESULT(0x80010119_u32 as _);
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SECURITY_ATTRIBUTES {
-    pub nLength: DWORD,
-    pub lpSecurityDescriptor: LPVOID,
-    pub bInheritHandle: windows_core::BOOL,
-}
-impl Default for SECURITY_ATTRIBUTES {
-    fn default() -> Self {
-        unsafe { core::mem::zeroed() }
-    }
-}
 #[repr(C, packed(8))]
 #[derive(Clone, Copy)]
 pub struct SOLE_AUTHENTICATION_SERVICE {
@@ -1248,9 +1167,6 @@ impl Default for SOLE_AUTHENTICATION_SERVICE {
 pub const S_FALSE: windows_core::HRESULT = windows_core::HRESULT(0x1_u32 as _);
 pub const S_OK: windows_core::HRESULT = windows_core::HRESULT(0x0_u32 as _);
 pub type UINT = u32;
-pub type ULONG_PTR = usize;
-pub type USHORT = u16;
-pub const VOLUME_NAME_GUID: i32 = 1;
 pub type VSS_BACKUP_TYPE = i32;
 pub const VSS_BT_COPY: VSS_BACKUP_TYPE = 5;
 pub const VSS_BT_DIFFERENTIAL: VSS_BACKUP_TYPE = 3;

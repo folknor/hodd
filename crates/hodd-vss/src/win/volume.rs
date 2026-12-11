@@ -6,10 +6,24 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
+use windows_core::{BOOL, GUID};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, ERROR_NOT_A_REPARSE_POINT, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileAttributeTagInfo, FindFirstVolumeMountPointW, FindNextVolumeMountPointW,
+    FindVolumeMountPointClose, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use super::com::Budget;
-use super::sys::*;
+use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
     BACKSLASH, BlockReason, ParsedPath, ShadowMap, is_extended_unc_path, mount_folder_components,
@@ -73,12 +87,12 @@ fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
     // SAFETY: NUL-terminated path; null security attributes and template.
     let h = unsafe {
         CreateFileW(
-            PCWSTR(z.as_ptr()),
+            z.as_ptr(),
             0,
-            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32,
-            std::ptr::null_mut(),
-            OPEN_EXISTING as u32,
-            (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) as u32,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
     };
@@ -93,8 +107,8 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
     let original = root.original();
     let drive = nul_terminated(&root.drive_root());
     // SAFETY: NUL-terminated.
-    let kind = unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) };
-    if kind == DRIVE_REMOTE as u32 {
+    let kind = unsafe { GetDriveTypeW(drive.as_ptr()) };
+    if kind == DRIVE_REMOTE {
         return Err(Error::new(ErrorKind::NotLocal {
             root: to_path(&original),
         }));
@@ -112,21 +126,19 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     };
-    if !ok.as_bool() {
+    if ok == 0 {
         return Err(win32_err("GetFileInformationByHandleEx", &original));
     }
-    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT as u32 != 0 {
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(Error::new(ErrorKind::RootIsReparsePoint {
             root: to_path(&original),
         }));
     }
-    let final_path = match query_final_path(&h, &original, VOLUME_NAME_GUID as u32, budget) {
+    let final_path = match query_final_path(&h, &original, VOLUME_NAME_GUID, budget) {
         Ok(path) => path,
         Err(error) if matches!(&error.kind, ErrorKind::Win32 { .. }) => {
             // A share has no volume GUID. Check the resolved handle's DOS path for
             // UNC, using the opened name to avoid SMB normalization queries.
-            const VOLUME_NAME_DOS: u32 = 0;
-            const FILE_NAME_OPENED: u32 = 8;
             let resolved =
                 query_final_path(&h, &original, VOLUME_NAME_DOS | FILE_NAME_OPENED, budget);
             if resolved.is_ok_and(|path| is_extended_unc_path(&path)) {
@@ -162,9 +174,8 @@ fn query_final_path(
     loop {
         budget.check("GetFinalPathNameByHandleW")?;
         // SAFETY: buffer length passed in characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(h.0, PWSTR(buf.as_mut_ptr()), buf.len() as u32, flags)
-        } as usize;
+        let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), buf.len() as u32, flags) }
+            as usize;
         if n == 0 {
             return Err(win32_err("GetFinalPathNameByHandleW", original));
         }
@@ -193,7 +204,7 @@ fn normalized_mount_folder(
     path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
     budget.check("CreateFileW")?;
     let handle = open_no_follow(&path)?;
-    let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID as u32, budget)?;
+    let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
     mount_folder_components(volume, &final_path).ok_or_else(|| {
         Error::new(ErrorKind::Win32 {
             op: "GetFinalPathNameByHandleW",
@@ -216,16 +227,11 @@ impl Topology for LiveTopology<'_> {
         let z = nul_terminated(volume);
         let mut buf = vec![0u16; MOUNT_BUF];
         // SAFETY: NUL-terminated root, buffer length in characters.
-        let h = unsafe {
-            FindFirstVolumeMountPointW(
-                PCWSTR(z.as_ptr()),
-                PWSTR(buf.as_mut_ptr()),
-                MOUNT_BUF as u32,
-            )
-        };
+        let h =
+            unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF as u32) };
         if h == INVALID_HANDLE_VALUE {
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                 return Ok(Vec::new());
             }
             return Err(Error::new(ErrorKind::Win32 {
@@ -249,12 +255,11 @@ impl Topology for LiveTopology<'_> {
             out.push(normalized_mount_folder(volume, &folder, self.budget)?);
             self.budget.check("FindNextVolumeMountPointW")?;
             // SAFETY: as above.
-            let ok = unsafe {
-                FindNextVolumeMountPointW(find.0, PWSTR(buf.as_mut_ptr()), MOUNT_BUF as u32)
-            };
-            if !ok.as_bool() {
+            let ok =
+                unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF as u32) };
+            if ok == 0 {
                 let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                     return Ok(out);
                 }
                 return Err(Error::new(ErrorKind::Win32 {
@@ -277,13 +282,9 @@ impl Topology for LiveTopology<'_> {
         let mut buf = vec![0u16; 64];
         // SAFETY: NUL-terminated input; buffer length in characters.
         let ok = unsafe {
-            GetVolumeNameForVolumeMountPointW(
-                PCWSTR(z.as_ptr()),
-                PWSTR(buf.as_mut_ptr()),
-                buf.len() as u32,
-            )
+            GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
         };
-        if !ok.as_bool() {
+        if ok == 0 {
             return Err(win32_err("GetVolumeNameForVolumeMountPointW", &full));
         }
         // SAFETY: NUL-terminated on success.
@@ -350,8 +351,8 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
     let ok = unsafe {
         DeviceIoControl(
             h.0,
-            FSCTL_GET_REPARSE_POINT as u32,
-            std::ptr::null_mut(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
             0,
             buf.as_mut_ptr().cast(),
             (buf.len() * 4) as u32,
@@ -359,14 +360,18 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
             std::ptr::null_mut(),
         )
     };
-    if !ok.as_bool() {
+    if ok == 0 {
+        let source = io::Error::last_os_error();
         // An ordinary directory (a mount folder replaced before the snapshot) carries no
         // reparse point at all.
-        const ERROR_NOT_A_REPARSE_POINT: i32 = 4390;
-        if io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT) {
+        if source.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT as i32) {
             return Ok(None);
         }
-        return Err(win32_err("DeviceIoControl(FSCTL_GET_REPARSE_POINT)", path));
+        return Err(Error::new(ErrorKind::Win32 {
+            op: "DeviceIoControl(FSCTL_GET_REPARSE_POINT)",
+            path: Some(to_path(path)),
+            source,
+        }));
     }
     let bytes: Vec<u8> = buf
         .iter()

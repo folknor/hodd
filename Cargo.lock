@@ -975,6 +975,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "windows-core",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

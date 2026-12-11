@@ -734,6 +734,13 @@ pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 /// The symbolic-link reparse tag used by Windows.
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
+#[cfg(windows)]
+const _: () = {
+    use windows_sys::Win32::System::SystemServices as ss;
+    assert!(IO_REPARSE_TAG_MOUNT_POINT == ss::IO_REPARSE_TAG_MOUNT_POINT);
+    assert!(IO_REPARSE_TAG_SYMLINK == ss::IO_REPARSE_TAG_SYMLINK);
+};
+
 /// Raw names from a mount-point or symbolic-link reparse buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReparseLink {

@@ -12,6 +12,8 @@ use super::sys::*;
 use crate::error::{CleanupIssue, Error, ErrorKind};
 use crate::path::ParsedPath;
 use crate::types::{Completion, DeletionOutcome, Phase, SnapshotOptions, StatusReport};
+use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Creation {
@@ -171,14 +173,14 @@ fn native_only() -> Result<(), Error> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: pseudo-handle of this process; valid out pointers.
     let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
-    if !ok.as_bool() {
+    if ok == 0 {
         return Err(Error::new(ErrorKind::Win32 {
             op: "IsWow64Process2",
             path: None,
             source: std::io::Error::last_os_error(),
         }));
     }
-    if i32::from(process) != IMAGE_FILE_MACHINE_UNKNOWN {
+    if process != IMAGE_FILE_MACHINE_UNKNOWN {
         return Err(Error::new(ErrorKind::NotNative));
     }
     Ok(())

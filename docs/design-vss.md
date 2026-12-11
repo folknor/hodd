@@ -40,9 +40,13 @@ with `windows-bindgen` (checked: `Windows.Win32.winmd` contains `IVssBackupCompo
 `VssFreeSnapshotPropertiesInternal`, `VSS_SNAPSHOT_PROP`, `VSS_WRITER_STATE`, the
 `VSS_E_*`/`VSS_S_ASYNC_*` constants, and every Win32 helper used below). Decision:
 
-- Generate **all** Windows bindings the crate uses (VSS, COM, file/volume APIs) with
-  `windows-bindgen`. Runtime dependency: `windows-core` only. No `windows`, no
-  `windows-sys`, no hand-written vtables.
+- Generate the requester's VSS and COM surface (the VSS interfaces, the `vssapi.dll` and
+  `ole32.dll` entry points, the HRESULT constants) with `windows-bindgen`, whose runtime
+  is `windows-core`. No `windows` crate, no hand-written vtables.
+- Plain Win32 calls (file, volume and process APIs) come from `windows-sys`, as in every
+  other crate of the workspace: one declaration and one `HANDLE` per call across the
+  workspace, with the constants typed as the SDK types them. The `generated-imports` text
+  rule in `brokkr.toml` fails a generated import from any other DLL.
 - Dependency versions and generation inputs are owned by the workspace and package
   manifests. The research clone is a reference only; use the selected generator and its
   checked-in output as the API authority.

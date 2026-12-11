@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The requester's VSS and COM surface only. Plain Win32 calls, in hodd-vss as in every
+/// other crate, come from `windows-sys` (`docs/design-vss.md` §2.1); the `generated-imports`
+/// text rule in `brokkr.toml` holds the generated imports to `vssapi.dll` and `ole32.dll`.
 pub const FILTERS: &[&str] = &[
     // VSS requester
     "CreateVssBackupComponentsInternal",
@@ -62,37 +65,6 @@ pub const FILTERS: &[&str] = &[
     "E_POINTER",
     "S_OK",
     "S_FALSE",
-    // files and volumes
-    "CreateFileW",
-    "CloseHandle",
-    "INVALID_HANDLE_VALUE",
-    "OPEN_EXISTING",
-    "FILE_SHARE_READ",
-    "FILE_SHARE_WRITE",
-    "FILE_SHARE_DELETE",
-    "GetFileInformationByHandleEx",
-    "FileAttributeTagInfo",
-    "FILE_ATTRIBUTE_TAG_INFO",
-    "FILE_ATTRIBUTE_REPARSE_POINT",
-    "IO_REPARSE_TAG_MOUNT_POINT",
-    "DeviceIoControl",
-    "FSCTL_GET_REPARSE_POINT",
-    "MAXIMUM_REPARSE_DATA_BUFFER_SIZE",
-    "GetFinalPathNameByHandleW",
-    "VOLUME_NAME_GUID",
-    "FILE_FLAG_BACKUP_SEMANTICS",
-    "FILE_FLAG_OPEN_REPARSE_POINT",
-    "GetDriveTypeW",
-    "DRIVE_REMOTE",
-    "FindFirstVolumeMountPointW",
-    "FindNextVolumeMountPointW",
-    "FindVolumeMountPointClose",
-    "GetVolumeNameForVolumeMountPointW",
-    "ERROR_NO_MORE_FILES",
-    // process
-    "IsWow64Process2",
-    "GetCurrentProcess",
-    "IMAGE_FILE_MACHINE_UNKNOWN",
 ];
 
 /// Workspace root (two levels above this crate's manifest).

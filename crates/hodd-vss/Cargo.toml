@@ -3,7 +3,7 @@ name = "hodd-vss"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-# See docs/design-vss.md §2.1: 1.85 (windows-core's MSRV) is the target, but it is not
+# See docs/design-vss.md §2.1: 1.85 (windows-core's and windows-sys's MSRV) is the target, but it is not
 # claimed until a package-scoped Windows build with 1.85 has passed.
 description = "Windows Volume Shadow Copy (VSS) requester: writer-coordinated snapshots"
 
@@ -24,6 +24,18 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dependencies]
 log.workspace = true
 windows-core.workspace = true
+# Plain Win32 calls; the generated bindings cover only the VSS and COM surface (§2.1).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"

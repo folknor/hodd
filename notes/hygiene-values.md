@@ -54,15 +54,6 @@ partly; a text rule that `Duration`/size `const`s and `Duration::from_*` live on
 modules. The hunters differ on whether that is too noisy (hodd-run says it is, repo-storage
 and vss-tooling propose it). (all six scopes)
 
-## VAL-040 - Two Win32 binding stacks for the same calls
-
-hodd-vss generates `CreateFileW`, `DeviceIoControl`, `FSCTL_GET_REPARSE_POINT`, `CloseHandle`
-and others through windows-bindgen. hodd and hodd-source import the same calls from
-windows-sys. That gives two `HANDLE`s and two constant types (`as u32` everywhere in
-`volume.rs`). The design's reason (published-crate footprint) does not apply to an
-unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner is chosen.
-(vss-tooling)
-
 ## VAL-042 - Design docs: intent questions the code cannot answer
 
 Still open, waiting on the owner:
