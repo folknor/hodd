@@ -726,7 +726,10 @@ compiles C against Windows headers, so the `windows-msvc` lint sweep (clippy fro
 can't build it. `crates/hodd/src/rest.rs` is rustic_backend's `rest.rs` adapted
 (Apache-2.0 OR MIT, attributed): blocking reqwest, a plain retry loop, rustls with ring
 (deprecated in rustls 0.23.48 only for lacking post-quantum key exchange). It also
-carries the config probe that keeps the HTTP status (§7). hodd-repo's zstd-sys and
+carries the config probe that keeps the HTTP status (§7). Unlike restic, a range read
+takes only a `206` whose `Content-Range` is the requested range, with no content coding,
+and reads at most one byte past the range: a server or proxy that ignores `Range` fails
+the read instead of sending the whole pack. hodd-repo's zstd-sys and
 ring still compile C in build scripts; the lint sweep stubs the target C compiler and
 archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
 sweep never links. A real Windows build uses MSVC.

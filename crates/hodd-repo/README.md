@@ -44,6 +44,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   the cache refuse a range past the end of the file before allocating for it (a cache
   copy that is too short is replaced from the store), and a compressed blob decodes only
   up to one byte past its `uncompressed_length`, without reserving that length up front.
+- A compressed whole file (index, snapshot, config) decodes to at most 16 GiB, restic's
+  own zstd decoder limit; past it the read fails (C009 through `read_encrypted_full`), and
+  writing a compressed file larger than that is refused.
 - `get_all_snapshots` returns a `SnapshotListing`: snapshot files read but bad (C004,
   C009) are reported in `unreadable` with their errors instead of failing the listing,
   while a file the backend cannot deliver still fails it. Lookups by id stay strict. The

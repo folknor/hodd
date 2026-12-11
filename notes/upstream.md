@@ -76,18 +76,10 @@ Line numbers are as of the sweep; re-grep before editing.
   build or in `Cargo.lock`; anything that needs date/time handling (serde_with
   integration included) uses jiff.
 
-## UP22: The REST backend buffers whatever a range request returns
+## UP27: Whole-file REST reads buffer whatever the server sends
 
-- Upstream: none (found while bounding blob reads by their index lengths).
-- Code: `RestBackend::read_partial` (`crates/hodd/src/rest.rs`) sends `Range` and reads `.bytes()`, accepting any success status.
-- Wrong here: a server that ignores `Range` answers `200` with the whole file, which is buffered in full; if its length happens to equal the requested length it goes on to decryption and the blob id check as if it were the range. The size is the server's, not the index's, so the local backend's bound before allocating does not apply.
-- Fix: require `206` with a `Content-Range` matching the request, read at most `length + 1` bytes, and require exactly `length`.
-- Confidence: medium (static trace; rest-server honours `Range`).
-
-## UP23: Whole repository files decompress without a bound
-
-- Upstream: none (found while bounding blob reads by their index lengths).
-- Code: `DecryptBackend::decrypt_file` (`crates/hodd-repo/src/backend/decrypt.rs`) runs zstd `decode_all` on index, snapshot and config files; nothing states their decoded size.
-- Wrong here: a MAC-valid file written wrong (or a hostile writer with the key) can inflate without limit while being read. Blob reads are bounded by the index's `uncompressed_length`; these files have no such length to check against.
-- Fix: decide a resource policy (a fixed ceiling per file type, as restic's 16 GiB decoder memory cap, or a ceiling relative to the stored size) and decode through a limited reader.
-- Confidence: low (needs a key-holding writer to produce it).
+- Upstream: none (found while bounding REST range reads).
+- Code: `RestBackend::read_full` and `read_back` (`crates/hodd/src/rest.rs`) collect the body with `.bytes()`; the cache (`CachedBackend::read_partial_checked`, `crates/hodd-repo/src/backend/cache.rs`) fills a miss with `read_full` of the whole pack.
+- Wrong here: no expected size bounds these bodies, so a broken server or proxy decides how much is buffered; the id check comes only after. `list_with_size` already returns stored sizes that could bound them, and range reads now are bounded.
+- Fix: pass an expected size (from the listing or the index) to whole-file reads and read at most one byte past it.
+- Confidence: medium (static trace).

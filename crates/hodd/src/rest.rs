@@ -8,9 +8,10 @@
 //! throws away (docs/design.md §7).
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::Once;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hodd_repo::{
@@ -20,8 +21,10 @@ use hodd_repo::{
 use log::{trace, warn};
 use reqwest::StatusCode;
 use reqwest::Url;
-use reqwest::blocking::{Body, Client};
-use reqwest::header::CONTENT_LENGTH;
+use reqwest::blocking::{Body, Client, Response};
+use reqwest::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, RANGE, TRANSFER_ENCODING,
+};
 use serde::Deserialize;
 
 const DEFAULT_RETRY: usize = 5;
@@ -137,6 +140,8 @@ pub struct RestBackend {
     /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
     publish_client: Client,
     retries: usize,
+    /// The client's request timeout, also applied by `read_partial` to a whole body.
+    timeout: Duration,
 }
 
 fn backoff_error(err: reqwest::Error) -> Box<RusticError> {
@@ -159,6 +164,211 @@ enum ReadBack {
     Unknown(Box<RusticError>),
 }
 
+/// A failed request attempt, as [`RestBackend::retry`] classifies it.
+trait Transient {
+    /// Whether retrying cannot help.
+    fn permanent(&self) -> bool;
+}
+
+impl Transient for reqwest::Error {
+    fn permanent(&self) -> bool {
+        self.status()
+            .is_some_and(|s| s.is_client_error() || s == StatusCode::INSUFFICIENT_STORAGE)
+    }
+}
+
+/// A failed attempt of a ranged read.
+enum Attempt {
+    /// Sending, or an error status; retried as any request.
+    Http(reqwest::Error),
+    /// The body broke off or stalled; retried.
+    Body(std::io::Error),
+    /// A complete reply that is not the requested range; not retried.
+    Refused(Box<RusticError>),
+}
+
+impl From<reqwest::Error> for Attempt {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err)
+    }
+}
+
+impl Transient for Attempt {
+    fn permanent(&self) -> bool {
+        match self {
+            Self::Http(err) => err.permanent(),
+            Self::Body(_) => false,
+            Self::Refused(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Display for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(err) => err.fmt(f),
+            Self::Body(err) => write!(f, "reading the body failed: {err}"),
+            Self::Refused(err) => f.write_str(&err.display_log()),
+        }
+    }
+}
+
+impl Attempt {
+    fn into_error(self) -> Box<RusticError> {
+        match self {
+            Self::Http(err) => backoff_error(err),
+            Self::Body(err) => RusticError::with_source(
+                ErrorKind::Backend,
+                "Reading a REST range failed after retries, see the log for details.",
+                err,
+            ),
+            Self::Refused(err) => err,
+        }
+    }
+}
+
+fn refused(reason: &str) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::Backend,
+        "The server did not answer the range request with that range: {reason}.",
+    )
+    .attach_context("reason", reason.to_string())
+}
+
+/// Parses `bytes <first>-<last>/<total or *>` (RFC 9110 §14.4: the unit is
+/// case-insensitive, the numbers plain decimal digits).
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    fn number(s: &str) -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (unit, rest) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total) = rest.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let total = match total {
+        "*" => None,
+        t => Some(number(t)?),
+    };
+    Some((number(first)?, number(last)?, total))
+}
+
+/// Checks that `reply` claims to carry exactly the stored bytes `first..=last`.
+fn check_range_reply(
+    reply: &Response,
+    first: u64,
+    last: u64,
+    length: u32,
+) -> Result<(), Box<RusticError>> {
+    if reply.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(refused(&format!(
+            "HTTP {} instead of 206 Partial Content",
+            reply.status()
+        )));
+    }
+    let headers = reply.headers();
+    // Every content coding must be `identity`, and every transfer coding `chunked` (which
+    // the HTTP stack removes); any other would hand back coded bytes.
+    for (name, allowed) in [
+        (CONTENT_ENCODING, "identity"),
+        (TRANSFER_ENCODING, "chunked"),
+    ] {
+        for coding in headers.get_all(&name) {
+            let plain = coding
+                .to_str()
+                .is_ok_and(|v| v.split(',').all(|c| c.trim().eq_ignore_ascii_case(allowed)));
+            if !plain {
+                return Err(refused(&format!(
+                    "{name} {coding:?}, but ranges address the stored bytes"
+                )));
+            }
+        }
+    }
+    // The stack removes one chunked framing; a second would stay in the body.
+    let chunked: usize = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .map(|v| v.to_str().map_or(0, |v| v.split(',').count()))
+        .sum();
+    if chunked > 1 {
+        return Err(refused("chunked framing applied more than once"));
+    }
+    let ranges: Vec<&HeaderValue> = headers.get_all(CONTENT_RANGE).iter().collect();
+    let range = match ranges.as_slice() {
+        [one] => one.to_str().ok().and_then(parse_content_range),
+        _ => None,
+    };
+    match range {
+        Some((f, l, total)) if f == first && l == last && total.is_none_or(|t| t > last) => {}
+        _ => return Err(refused(&format!("Content-Range {ranges:?}"))),
+    }
+    let lengths: Vec<&HeaderValue> = headers.get_all(CONTENT_LENGTH).iter().collect();
+    if !lengths.is_empty()
+        && !lengths.iter().all(|len| {
+            len.to_str().ok().and_then(|l| l.parse::<u64>().ok()) == Some(u64::from(length))
+        })
+    {
+        return Err(refused(&format!("Content-Length {lengths:?}")));
+    }
+    Ok(())
+}
+
+/// Reads at most `length + 1` bytes of `reply`'s body and requires exactly `length`.
+///
+/// The client's timeout applies to each read of a blocking body, not to the whole of it
+/// as with `Response::bytes`, so the whole body, its end included, must arrive within
+/// `timeout` of the first read (one read may still block up to `timeout` past it before
+/// the overrun is seen). A body proven too long is refused even when that proof came late.
+fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Bytes, Attempt> {
+    const MAX_INITIAL_CAPACITY: u32 = 1 << 20;
+    let start = Instant::now();
+    let mut body = Vec::with_capacity(length.min(MAX_INITIAL_CAPACITY) as usize);
+    let mut limited = reply.take(u64::from(length) + 1);
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let done = match limited.read(&mut chunk) {
+            Ok(0) => true,
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Attempt::Body(err)),
+        };
+        if body.len() > length as usize {
+            return Err(Attempt::Refused(refused(&format!(
+                "a body of more than {length} bytes"
+            ))));
+        }
+        if done && body.len() != length as usize {
+            return Err(Attempt::Refused(refused(&format!(
+                "a body of {} bytes for a range of {length}",
+                body.len()
+            ))));
+        }
+        if start.elapsed() > timeout {
+            return Err(Attempt::Body(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("body not complete after {timeout:?}"),
+            )));
+        }
+        if done {
+            break;
+        }
+    }
+    if body.len() != length as usize {
+        return Err(Attempt::Refused(refused(&format!(
+            "a body of {} bytes for a range of {length}",
+            body.len()
+        ))));
+    }
+    Ok(body.into())
+}
+
 impl RestBackend {
     pub fn new(url: &str, options: &BTreeMap<String, String>) -> RusticResult<Self> {
         let retries = match options.get("retry").map(String::as_str) {
@@ -178,26 +388,27 @@ impl RestBackend {
             client: client(options)?,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries,
+            timeout: options
+                .get("timeout")
+                .and_then(|v| parse_secs(v))
+                .unwrap_or(DEFAULT_TIMEOUT),
         })
     }
 
     /// Retries everything except client errors and 507 (server full), with exponential
     /// backoff from 1 s. A retried POST that the server already stored answers 403 under
     /// `--append-only` and surfaces as an error (docs/design.md §7).
-    fn retry<T>(
+    fn retry<T, E: Transient + std::fmt::Display>(
         &self,
-        mut op: impl FnMut() -> Result<T, reqwest::Error>,
-    ) -> Result<T, reqwest::Error> {
+        mut op: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut delay = Duration::from_secs(1);
         let mut attempt = 0;
         loop {
             match op() {
                 Ok(v) => return Ok(v),
                 Err(e) => {
-                    let permanent = e.status().is_some_and(|s| {
-                        s.is_client_error() || s == StatusCode::INSUFFICIENT_STORAGE
-                    });
-                    if permanent || attempt >= self.retries {
+                    if e.permanent() || attempt >= self.retries {
                         return Err(e);
                     }
                     warn!("REST error {e}, retrying in {delay:?}");
@@ -313,6 +524,11 @@ impl ReadBackend for RestBackend {
         .map_err(backoff_error)
     }
 
+    /// Succeeds only with exactly the `length` stored bytes at `offset`: the reply must be a
+    /// `206` whose `Content-Range` is the requested range, in no content coding, and its
+    /// body is read only up to one byte past `length`. A server that ignores `Range` (a
+    /// `200` with the whole file) is refused rather than buffered. Transport and body
+    /// errors are retried; a complete reply that breaks these rules is not.
     fn read_partial(
         &self,
         tpe: FileType,
@@ -322,20 +538,34 @@ impl ReadBackend for RestBackend {
         length: u32,
     ) -> RusticResult<Bytes> {
         trace!("reading {tpe:?} {id} at {offset}+{length}");
+        if length == 0 {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "Reading an empty range of {tpe}:{id} is not a request.",
+            )
+            .attach_context("tpe", format!("{tpe:?}"))
+            .attach_context("id", id.to_string()));
+        }
         let url = self.url(tpe, id)?;
-        let range = format!(
-            "bytes={offset}-{}",
-            u64::from(offset) + u64::from(length) - 1
-        );
+        let end = u64::from(offset) + u64::from(length) - 1;
+        let range = format!("bytes={offset}-{end}");
         self.retry(|| {
-            self.client
+            let mut reply = self
+                .client
                 .get(url.clone())
-                .header("Range", range.clone())
+                .header(RANGE, range.clone())
                 .send()?
-                .error_for_status()?
-                .bytes()
+                .error_for_status()?;
+            check_range_reply(&reply, u64::from(offset), end, length).map_err(Attempt::Refused)?;
+            read_body(&mut reply, length, self.timeout)
         })
-        .map_err(backoff_error)
+        .map_err(|failure| {
+            failure
+                .into_error()
+                .attach_context("tpe", format!("{tpe:?}"))
+                .attach_context("id", id.to_string())
+                .attach_context("range", range.clone())
+        })
     }
 }
 
@@ -486,6 +716,13 @@ mod tests {
     /// One-shot HTTP server answering every request with `status`; reports request lines
     /// and headers.
     fn server(status: &'static str) -> (String, mpsc::Receiver<Vec<String>>) {
+        serve(format!(
+            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ))
+    }
+
+    /// One-shot HTTP server answering every request with the raw `reply`.
+    fn serve(reply: String) -> (String, mpsc::Receiver<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -511,10 +748,7 @@ mod tests {
                     .map_or(0, |l| l.parse().unwrap());
                 _ = std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink());
                 _ = tx.send(lines);
-                _ = stream.write_all(
-                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                        .as_bytes(),
-                );
+                _ = stream.write_all(reply.as_bytes());
             }
         });
         (format!("http://{addr}/repo/"), rx)
@@ -548,6 +782,91 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0][0].starts_with("post /repo/snapshots/"));
         assert!(reqs[0].iter().any(|h| h == "content-length: 1024"));
+    }
+
+    /// Reads 4 bytes at offset 2 from a server sending `reply`; returns the result and the
+    /// number of requests made.
+    fn read_range(reply: &str) -> (RusticResult<Bytes>, usize) {
+        let (url, rx) = serve(reply.to_string());
+        let opts = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let be = RestBackend::new(&url, &opts).unwrap();
+        let read = be.read_partial(FileType::Pack, &Id::default(), false, 2, 4);
+        let reqs: Vec<_> = rx.try_iter().collect();
+        (read, reqs.len())
+    }
+
+    #[test]
+    fn read_partial_takes_only_the_requested_range() {
+        let (read, reqs) = read_range(
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\ncdef",
+        );
+        assert_eq!(read.unwrap(), Bytes::from_static(b"cdef"));
+        assert_eq!(reqs, 1);
+
+        // A total of `*`, the unit in any case and no Content-Length (body ends at close)
+        // are allowed.
+        let (read, _) = read_range(
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: Bytes 2-5/*\r\n\
+             connection: close\r\n\r\ncdef",
+        );
+        assert_eq!(read.unwrap(), Bytes::from_static(b"cdef"));
+
+        // Each of these is a complete reply that is not the range, refused without retry.
+        for reply in [
+            // the server ignored Range, even though the body happens to be 4 bytes
+            "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd",
+            // another range
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/10\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\nabcd",
+            // a range past the end of the file
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/5\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a second, conflicting Content-Range
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             content-range: bytes 0-3/10\r\ncontent-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a signed number
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes +2-5/10\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a coding behind an identity line
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             content-encoding: identity\r\ncontent-encoding: gzip\r\n\
+             content-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a transfer coding besides chunked
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             transfer-encoding: gzip, chunked\r\nconnection: close\r\n\r\n4\r\ncdef\r\n0\r\n\r\n",
+            // chunked framing applied twice
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             transfer-encoding: chunked, chunked\r\nconnection: close\r\n\r\n\
+             9\r\n1\r\nc\r\n0\r\n\r\n0\r\n\r\n",
+            // no Content-Range
+            "HTTP/1.1 206 Partial Content\r\ncontent-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a coded body
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             content-encoding: gzip\r\ncontent-length: 4\r\nconnection: close\r\n\r\ncdef",
+            // a Content-Length other than the range
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             content-length: 8\r\nconnection: close\r\n\r\ncdefghij",
+            // a body longer than the range, ended by close
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             connection: close\r\n\r\ncdefghij",
+            // a body shorter than the range, ended by close
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             connection: close\r\n\r\ncd",
+        ] {
+            let (read, reqs) = read_range(reply);
+            assert!(read.is_err(), "{reply}");
+            assert_eq!(reqs, 1, "{reply}");
+        }
+    }
+
+    #[test]
+    fn read_partial_refuses_an_empty_range() {
+        let be = RestBackend::new("http://127.0.0.1:9/repo/", &BTreeMap::new()).unwrap();
+        assert!(
+            be.read_partial(FileType::Pack, &Id::default(), false, 0, 0)
+                .is_err()
+        );
     }
 
     #[test]

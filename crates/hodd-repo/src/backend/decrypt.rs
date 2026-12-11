@@ -3,7 +3,7 @@ use std::{io::Read, num::NonZeroU32, sync::Arc};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
 use rayon::{prelude::*, spawn};
-use zstd::stream::{copy_encode, decode_all, encode_all, read::Decoder};
+use zstd::stream::{copy_encode, encode_all, read::Decoder};
 
 pub use zstd::compression_level_range;
 
@@ -25,15 +25,25 @@ pub fn max_compression_level() -> i32 {
     *compression_level_range().end()
 }
 
-/// Decodes zstd `data` that the index says inflates to `length` bytes.
+/// The most a compressed whole repository file (index, snapshot, config) may decode to.
 ///
-/// `length` comes from the index and may be damaged, so it is neither preallocated in full
-/// nor trusted as a bound to inflate past: decoding stops one byte beyond it. Reading to
-/// that extra byte, not to `length`, still makes an exact-length stream prove it ends
-/// cleanly (no truncated frame or trailing garbage).
-fn decode_bounded(data: &[u8], length: NonZeroU32) -> RusticResult<Vec<u8>> {
-    const MAX_INITIAL_CAPACITY: u32 = 1 << 20;
-    let mut out = Vec::with_capacity(length.get().min(MAX_INITIAL_CAPACITY) as usize);
+/// These files state no decoded size, so the bound is a fixed one: restic's own ceiling on
+/// decoded zstd output (`WithDecoderMaxMemory` in its `getZstdDecoder`), so that this
+/// bound refuses no file stock restic's does. It turns a file that inflates without end into an error rather
+/// than an allocation until the process dies; it does not keep a reader with less memory
+/// than this from running out first. hodd refuses to write a compressed file over it.
+pub(crate) const MAX_DECODED_FILE: u64 = 16 << 30;
+
+/// Decodes zstd `data` that may inflate to at most `limit` bytes.
+///
+/// `limit` may come from a damaged index, so it is neither preallocated in full nor
+/// trusted as a bound to inflate past: decoding stops one byte beyond it. Reading to that
+/// extra byte, not to `limit`, still makes an exact-length stream prove it ends cleanly
+/// (no truncated frame or trailing garbage).
+fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
+    const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
+    #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
+    let mut out = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);
     let undecodable = |err| {
         RusticError::with_source(
             ErrorKind::Internal,
@@ -43,15 +53,15 @@ fn decode_bounded(data: &[u8], length: NonZeroU32) -> RusticResult<Vec<u8>> {
     };
     _ = Decoder::with_buffer(data)
         .map_err(undecodable)?
-        .take(u64::from(length.get()) + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(undecodable)?;
-    if out.len() > length.get() as usize {
+    if out.len() as u64 > limit {
         return Err(RusticError::new(
             ErrorKind::Internal,
             "Uncompressed data exceeds the given length `{expected_length}`.",
         )
-        .attach_context("expected_length", length.get().to_string()));
+        .attach_context("expected_length", limit.to_string()));
     }
     Ok(out)
 }
@@ -108,7 +118,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ) -> RusticResult<Bytes> {
         let mut data = self.decrypt(data)?;
         if let Some(length) = uncompressed_length {
-            data = decode_bounded(&data, length)?;
+            data = decode_at_most(&data, length.get().into())?;
 
             if data.len() != length.get() as usize {
                 return Err(RusticError::new(
@@ -461,18 +471,14 @@ impl<C: CryptoKey> DecryptBackend<C> {
         }
     }
 
-    /// Decrypt and potentially decompress an already read repository file
+    /// Decrypt and potentially decompress an already read repository file. A compressed
+    /// file decodes to at most [`MAX_DECODED_FILE`] bytes; an uncompressed one is as large
+    /// as what was read.
     pub(crate) fn decrypt_file(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         let decrypted = self.decrypt(data)?;
         Ok(match decrypted.first() {
             Some(b'{' | b'[') => decrypted, // not compressed
-            Some(2) => decode_all(&decrypted[1..]).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Failed to decode zstd compressed data. The data may be corrupted.",
-                    err,
-                )
-            })?, // 2 indicates compressed data following
+            Some(2) => decode_at_most(&decrypted[1..], MAX_DECODED_FILE)?, // 2 indicates compressed data following
             _ => {
                 return Err(RusticError::new(
                     ErrorKind::Unsupported,
@@ -485,6 +491,14 @@ impl<C: CryptoKey> DecryptBackend<C> {
     /// encrypt and potentially compress a repository file
     fn encrypt_file(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         let data_encrypted = match self.zstd {
+            Some(_) if data.len() as u64 > MAX_DECODED_FILE => {
+                return Err(RusticError::new(
+                    ErrorKind::Internal,
+                    "A repository file of {length} bytes is over the {limit} bytes a compressed file may decode to; readers would refuse it.",
+                )
+                .attach_context("length", data.len().to_string())
+                .attach_context("limit", MAX_DECODED_FILE.to_string()));
+            }
             Some(level) => {
                 let mut out = vec![2_u8];
                 copy_encode(data, &mut out, level).map_err(|err| {
@@ -781,27 +795,36 @@ mod tests {
     }
 
     #[test]
-    fn decode_bounded_stops_at_the_given_length() -> Result<()> {
+    fn decode_at_most_stops_at_the_given_length() -> Result<()> {
         let plain = vec![7_u8; 100_000];
         let frame = encode_all(&*plain, 0)?;
-        let len = |n: u32| NonZeroU32::new(n).unwrap();
 
-        assert_eq!(decode_bounded(&frame, len(100_000))?, plain);
+        assert_eq!(decode_at_most(&frame, 100_000)?, plain);
         // concatenated frames decode as one stream
         let mut two = frame.clone();
         two.extend_from_slice(&encode_all(&b"tail"[..], 0)?);
-        assert_eq!(decode_bounded(&two, len(100_004))?.len(), 100_004);
+        assert_eq!(decode_at_most(&two, 100_004)?.len(), 100_004);
         // a damaged length: more output than claimed is refused, a huge claim only
         // yields what the data holds (the exact-length check is the caller's)
-        assert!(decode_bounded(&frame, len(10)).is_err());
-        assert_eq!(decode_bounded(&frame, len(u32::MAX))?.len(), 100_000);
+        assert!(decode_at_most(&frame, 10).is_err());
+        assert_eq!(decode_at_most(&frame, MAX_DECODED_FILE)?.len(), 100_000);
         // an exact-length prefix followed by a truncated frame or garbage is refused
         let mut truncated = frame.clone();
         truncated.extend_from_slice(&frame[..frame.len() / 2]);
-        assert!(decode_bounded(&truncated, len(100_000)).is_err());
+        assert!(decode_at_most(&truncated, 100_000).is_err());
         let mut garbage = frame;
         garbage.extend_from_slice(b"garbage");
-        assert!(decode_bounded(&garbage, len(100_000)).is_err());
+        assert!(decode_at_most(&garbage, 100_000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decrypt_file_decodes_a_compressed_file() -> Result<()> {
+        let (be, _) = init();
+        let plain = vec![b'['; 100_000];
+        let stored = be.encrypt_file(&plain)?;
+        assert_eq!(be.key().decrypt_data(&stored)?[0], 2);
+        assert_eq!(be.decrypt_file(&stored)?, plain);
         Ok(())
     }
 
