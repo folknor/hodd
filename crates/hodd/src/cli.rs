@@ -1,0 +1,91 @@
+//! Command line (docs/design.md §10).
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(name = "hodd", version, about = "Backup to a restic-format repository")]
+pub struct Cli {
+    /// More log output (repeat for debug).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ConfigArg {
+    /// Configuration file.
+    #[arg(long, default_value_os_t = crate::config::default_path())]
+    pub config: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// The scheduled run (supervisor).
+    Backup {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Read and chunk everything, write nothing to the repository.
+        #[arg(long)]
+        dry_run: bool,
+        /// Read live files even if the config asks for VSS.
+        #[arg(long)]
+        no_vss: bool,
+    },
+    /// Show the last run's status.
+    Status {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Print the raw status JSON.
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 unless the last complete backup is younger than this (e.g. `24h`).
+        #[arg(long)]
+        max_age: Option<String>,
+    },
+    /// Manage the repository password file.
+    Password {
+        #[command(subcommand)]
+        action: PasswordAction,
+    },
+    /// Initialise the repository (owner only).
+    Init {
+        #[command(flatten)]
+        config: ConfigArg,
+    },
+    /// List snapshots.
+    Snapshots {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parse the config, show compiled excludes and test paths against them.
+    CheckConfig {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Original paths to test against the excludes.
+        #[arg(long = "test-path")]
+        test_paths: Vec<String>,
+    },
+    /// Create and abort a VSS snapshot set and print writers (M2).
+    VssTest {
+        #[command(flatten)]
+        config: ConfigArg,
+    },
+    /// Internal: the archive worker; reads its job from stdin.
+    #[command(hide = true)]
+    Worker,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PasswordAction {
+    /// Read the password from stdin or the console and write the password file.
+    Set {
+        #[command(flatten)]
+        config: ConfigArg,
+    },
+}

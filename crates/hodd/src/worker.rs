@@ -1,0 +1,238 @@
+//! `hodd worker` (docs/design.md §6.1): reads the job from stdin, archives, reports on
+//! stdout. It never writes status; the supervisor does.
+
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hodd_source::{ExcludeSet, LiveResolver, ShadowSource};
+use rustic_core::{
+    BackupOptions, ParentOptions, Progress, ProgressBars, ProgressType, RusticProgress,
+    SnapshotOptions,
+};
+
+use crate::exit::Exit;
+use crate::protocol::{ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult};
+use crate::status::MAX_ERRORS;
+
+/// Collects the archiver's per-entry error messages (they are also counted in
+/// `summary.error_count` by rustic_core).
+#[derive(Debug, Clone, Default)]
+struct Errors(Arc<Mutex<Vec<String>>>);
+
+impl RusticProgress for Errors {
+    fn is_hidden(&self) -> bool {
+        true
+    }
+    fn set_length(&self, _len: u64) {}
+    fn set_title(&self, _title: &str) {}
+    fn inc(&self, _inc: u64) {}
+    fn finish(&self) {}
+    fn error(&self, item: Option<&str>, during: &str, message: &str) {
+        let line = match item {
+            Some(i) => format!("{during} {i}: {message}"),
+            None => format!("{during}: {message}"),
+        };
+        log::warn!("{line}");
+        let mut v = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if v.len() < MAX_ERRORS {
+            v.push(line);
+        }
+    }
+}
+
+impl ProgressBars for Errors {
+    fn progress(&self, _t: ProgressType, _prefix: &str) -> Progress {
+        Progress::new(self.clone())
+    }
+}
+
+fn send(m: &Msg) {
+    let mut out = std::io::stdout().lock();
+    if let Ok(line) = serde_json::to_string(m) {
+        _ = writeln!(out, "{line}");
+        _ = out.flush();
+    }
+}
+
+fn fatal(kind: FatalKind, message: String) -> Exit {
+    log::error!("{message}");
+    send(&Msg::Fatal { kind, message });
+    match kind {
+        FatalKind::WrongPassword => Exit::WrongPassword,
+        FatalKind::RepoMissing => Exit::RepoMissing,
+        FatalKind::Other => Exit::Fatal,
+    }
+}
+
+pub fn run() -> Exit {
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        return fatal(FatalKind::Other, format!("reading job: {e}"));
+    }
+    let job: Job = match serde_json::from_str(&input) {
+        Ok(j) => j,
+        Err(e) => return fatal(FatalKind::Other, format!("parsing job: {e}")),
+    };
+    drop(input);
+    execute(&job)
+}
+
+fn execute(job: &Job) -> Exit {
+    let failed = crate::platform::enable_privileges(&job.privileges);
+    if cfg!(windows) && !failed.is_empty() {
+        log::warn!("could not enable {}", failed.join(", "));
+    }
+    let errors = Errors::default();
+    let repo = match crate::repo::open(
+        &job.repository,
+        &job.repository_options,
+        &job.password,
+        job.cache_dir.clone(),
+        errors.clone(),
+    ) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            let kind = match code {
+                Exit::WrongPassword => FatalKind::WrongPassword,
+                Exit::RepoMissing => FatalKind::RepoMissing,
+                _ => FatalKind::Other,
+            };
+            return fatal(kind, msg);
+        }
+    };
+    let repo = match repo.to_indexed_ids() {
+        Ok(r) => r,
+        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+    };
+    let excludes = match ExcludeSet::compile(&job.excludes) {
+        Ok(x) => x,
+        Err(e) => return fatal(FatalKind::Other, e.to_string()),
+    };
+    let src = match job.resolver {
+        ResolverSpec::Live => ShadowSource::new(job.roots.clone(), LiveResolver, excludes),
+    };
+    let notes = src.notes();
+
+    let mut snap_opts = SnapshotOptions::default()
+        .host(job.host.clone())
+        .command(format!("hodd {}", env!("CARGO_PKG_VERSION")));
+    for t in &job.tags {
+        snap_opts = match snap_opts.add_tags(t) {
+            Ok(o) => o,
+            Err(e) => return fatal(FatalKind::Other, e.display_log()),
+        };
+    }
+    let snap = match snap_opts.to_snapshot() {
+        Ok(s) => s,
+        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+    };
+    // Never rustic's own parent selection: explicit id or none (design §6.2 step 5).
+    let parent_opts = match &job.parent {
+        Some(id) => ParentOptions::default().parents(vec![id.clone()]),
+        None => ParentOptions::default().force(true),
+    };
+    let opts = BackupOptions::default()
+        .parent_opts(parent_opts)
+        .no_scan(true)
+        .dry_run(job.dry_run);
+
+    send(&Msg::Started);
+    let snap = match repo.archive(&opts, &src, snap, &job.roots) {
+        Ok(s) => s,
+        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+    };
+    let snapshot_id = (!job.dry_run).then(|| snap.id.to_string());
+    if let Some(id) = &snapshot_id {
+        send(&Msg::Committed {
+            snapshot_id: id.clone(),
+        });
+    }
+    if job.parent.is_some() && snap.parent.is_none() {
+        log::warn!(
+            "parent {:?} was not usable; all files were read",
+            job.parent
+        );
+    }
+
+    // Manifest files must be regular files of the stated size in the committed tree
+    // (design §5). The index loaded above predates the backup, so reopen.
+    let artifacts = if job.artifacts.is_empty() || job.dry_run {
+        Vec::new()
+    } else {
+        check_artifacts(job, &snap)
+    };
+
+    let s = snap.summary.clone().unwrap_or_default();
+    let (warnings, warning_count) = notes.warnings();
+    let result = WorkerResult {
+        snapshot_id,
+        parent_id: snap.parent.map(|p| p.to_string()),
+        summary: Summary {
+            files_new: s.files_new,
+            files_changed: s.files_changed,
+            files_unmodified: s.files_unmodified,
+            dirs_new: s.dirs_new,
+            data_added: s.data_added,
+            data_added_packed: s.data_added_packed,
+            total_files_processed: s.total_files_processed,
+            total_bytes_processed: s.total_bytes_processed,
+            error_count: s.error_count,
+        },
+        errors: errors
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        warnings,
+        warning_count,
+        blocked_roots: notes.blocked_roots(),
+        artifacts,
+    };
+    send(&Msg::Result(result));
+    Exit::Ok
+}
+
+fn check_artifacts(job: &Job, snap: &rustic_core::repofile::SnapshotFile) -> Vec<ArtifactCheck> {
+    let fail = |problem: String| -> Vec<ArtifactCheck> {
+        job.artifacts
+            .iter()
+            .map(|a| ArtifactCheck {
+                path: a.path.clone(),
+                in_snapshot: false,
+                problem: Some(problem.clone()),
+            })
+            .collect()
+    };
+    let repo = match crate::repo::open(
+        &job.repository,
+        &job.repository_options,
+        &job.password,
+        job.cache_dir.clone(),
+        rustic_core::NoProgressBars,
+    )
+    .map_err(|(_, m)| m)
+    .and_then(|r| r.to_indexed_ids().map_err(|e| e.display_log()))
+    {
+        Ok(r) => r,
+        Err(e) => return fail(format!("could not reopen repository: {e}")),
+    };
+    job.artifacts
+        .iter()
+        .map(|a| {
+            let problem = match repo.node_from_snapshot_and_path(snap, &a.path) {
+                Err(e) => Some(format!("not in snapshot: {}", e.display_log())),
+                Ok(n) if !n.is_file() => Some("not a regular file".to_string()),
+                Ok(n) if n.meta.size != a.size => Some(format!(
+                    "size {} in snapshot, {} in manifest",
+                    n.meta.size, a.size
+                )),
+                Ok(_) => None,
+            };
+            ArtifactCheck {
+                path: a.path.clone(),
+                in_snapshot: problem.is_none(),
+                problem,
+            }
+        })
+        .collect()
+}

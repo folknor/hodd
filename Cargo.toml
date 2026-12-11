@@ -6,8 +6,44 @@ members = ["crates/*", "tools/*"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# Repository key derivation (scrypt) and the crypto under it take seconds per open in an
+# unoptimised build; the end-to-end tests open repositories many times.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+
 [workspace.dependencies]
 thiserror = "2"
 log = "0.4"
 windows-core = "0.101.0"
 windows-bindgen = "=0.101.0"
+windows-sys = "0.101.0"
+hodd-vss = { path = "crates/hodd-vss" }
+hodd-source = { path = "crates/hodd-source" }
+rustic_core = "0.14.0"
+# No `rest` feature: it forces reqwest's `rustls` feature, which in reqwest 0.13 means
+# aws-lc-rs, whose build script needs a C toolchain with Windows headers for the target and
+# breaks the windows-msvc lint sweep. hodd has its own blocking REST backend
+# (crates/hodd/src/rest.rs) on rustls + ring instead. Only the local backend is used from here.
+rustic_backend = { version = "0.8.0", default-features = false }
+clap = { version = "4.5.57", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.149", features = ["raw_value"] }
+toml = "1.0.3"
+globset = "0.4.18"
+anyhow = "1.0.101"
+uuid = { version = "1", features = ["v4"] }
+# `rustls-no-provider` + an explicitly installed ring provider (see rustic_backend above).
+reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+bytes = "1"
+tempfile = "3"

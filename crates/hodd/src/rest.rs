@@ -1,0 +1,429 @@
+//! Blocking REST backend for restic's rest-server protocol.
+//!
+//! Adapted from rustic_backend 0.8.0 `src/rest.rs` and `src/reqwest.rs` (Copyright the
+//! rustic-rs team, Apache-2.0 OR MIT). Changes: blocking reqwest instead of a tokio runtime,
+//! a hand-written retry loop instead of `backon`, and TLS through rustls with the ring
+//! provider, so the windows-msvc lint sweep does not need aws-lc's C build (brokkr.toml).
+//! Also [`probe_config`], which keeps the HTTP status that rustic_backend's config probe
+//! throws away (docs/design.md §7).
+
+use std::collections::BTreeMap;
+use std::sync::Once;
+use std::thread::sleep;
+use std::time::Duration;
+
+use bytes::Bytes;
+use log::{trace, warn};
+use reqwest::StatusCode;
+use reqwest::Url;
+use reqwest::blocking::{Body, Client};
+use reqwest::header::CONTENT_LENGTH;
+use rustic_core::{
+    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
+};
+use serde::Deserialize;
+
+const DEFAULT_RETRY: usize = 5;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Installs ring as the process-wide rustls provider (reqwest's `rustls-no-provider`).
+pub fn install_tls_provider() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange; acceptable
+        // for a tailnet hop, and the alternative (aws-lc) cannot be linted from Linux.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        _ = provider.install_default();
+    });
+}
+
+fn parse_secs(s: &str) -> Option<Duration> {
+    crate::units::parse_duration(s).ok()
+}
+
+fn client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    install_tls_provider();
+    let mut b = Client::builder()
+        .user_agent(concat!("hodd/", env!("CARGO_PKG_VERSION")))
+        .timeout(DEFAULT_TIMEOUT);
+    for (k, v) in options {
+        match k.as_str() {
+            "timeout" => match parse_secs(v) {
+                Some(d) => b = b.timeout(d),
+                None => warn!("cannot use timeout `{v}`"),
+            },
+            "http-connect-timeout" => match parse_secs(v) {
+                Some(d) => b = b.connect_timeout(d),
+                None => warn!("cannot use http-connect-timeout `{v}`"),
+            },
+            "retry" => {}
+            other => warn!("unknown repository option `{other}` ignored"),
+        }
+    }
+    b.build().map_err(|e| {
+        RusticError::with_source(ErrorKind::Backend, "building the HTTP client failed", e)
+    })
+}
+
+fn normalise(url: &str) -> RusticResult<Url> {
+    let mut url = url.to_string();
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    Url::parse(&url).map_err(|e| {
+        RusticError::with_source(ErrorKind::InvalidInput, "URL `{url}` parsing failed", e)
+            .attach_context("url", redact(&url))
+    })
+}
+
+/// The URL with any password replaced, for messages.
+pub fn redact(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut u) => {
+            if u.password().is_some() {
+                _ = u.set_password(Some("***"));
+            }
+            u.to_string()
+        }
+        Err(_) => "<unparseable url>".into(),
+    }
+}
+
+/// Result of `HEAD <url>/config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Exists,
+    Missing,
+    Denied(u16),
+    Other(String),
+}
+
+/// hodd's own repository probe: only a definitive 404 means "missing" (exit 10).
+pub fn probe_config(url: &str, options: &BTreeMap<String, String>) -> Probe {
+    let url = match normalise(url).and_then(|u| {
+        u.join("config")
+            .map_err(|e| RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e))
+    }) {
+        Ok(u) => u,
+        Err(e) => return Probe::Other(e.display_log()),
+    };
+    let client = match client(options) {
+        Ok(c) => c,
+        Err(e) => return Probe::Other(e.display_log()),
+    };
+    match client.head(url).send() {
+        Ok(r) if r.status().is_success() => Probe::Exists,
+        Ok(r) if r.status() == StatusCode::NOT_FOUND => Probe::Missing,
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => Probe::Denied(r.status().as_u16()),
+        Ok(r) => Probe::Other(format!("HTTP {}", r.status())),
+        Err(e) => Probe::Other(e.to_string()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RestBackend {
+    url: Url,
+    client: Client,
+    retries: usize,
+}
+
+fn backoff_error(err: reqwest::Error) -> Box<RusticError> {
+    RusticError::with_source(
+        ErrorKind::Backend,
+        "REST request failed after retries, see the log for details.",
+        err,
+    )
+}
+
+impl RestBackend {
+    pub fn new(url: &str, options: &BTreeMap<String, String>) -> RusticResult<Self> {
+        let retries = match options.get("retry").map(String::as_str) {
+            None | Some("default") => DEFAULT_RETRY,
+            Some("false" | "off") => 0,
+            Some(v) => v.parse().map_err(|e| {
+                RusticError::with_source(
+                    ErrorKind::InvalidInput,
+                    "invalid value `{value}` for option `retry`",
+                    e,
+                )
+                .attach_context("value", v.to_string())
+            })?,
+        };
+        Ok(Self {
+            url: normalise(url)?,
+            client: client(options)?,
+            retries,
+        })
+    }
+
+    /// Retries everything except client errors and 507 (server full), with exponential
+    /// backoff from 1 s. A retried POST that the server already stored answers 403 under
+    /// `--append-only` and surfaces as an error (docs/design.md §7).
+    fn retry<T>(
+        &self,
+        mut op: impl FnMut() -> Result<T, reqwest::Error>,
+    ) -> Result<T, reqwest::Error> {
+        let mut delay = Duration::from_secs(1);
+        let mut attempt = 0;
+        loop {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let permanent = e.status().is_some_and(|s| {
+                        s.is_client_error() || s == StatusCode::INSUFFICIENT_STORAGE
+                    });
+                    if permanent || attempt >= self.retries {
+                        return Err(e);
+                    }
+                    warn!("REST error {e}, retrying in {delay:?}");
+                    sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(60));
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    fn url(&self, tpe: FileType, id: &Id) -> RusticResult<Url> {
+        let path = if tpe == FileType::Config {
+            "config".to_string()
+        } else {
+            format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
+        };
+        self.url.join(&path).map_err(|e| {
+            RusticError::with_source(ErrorKind::Internal, "joining URL for `{path}` failed", e)
+                .attach_context("path", path)
+        })
+    }
+}
+
+impl ReadBackend for RestBackend {
+    fn location(&self) -> String {
+        format!("rest:{}", redact(self.url.as_str()))
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        #[derive(Deserialize)]
+        struct ListEntry {
+            name: String,
+            size: u32,
+        }
+        trace!("listing {tpe:?}");
+        if tpe == FileType::Config {
+            let url = self.url(tpe, &Id::default())?;
+            let exists = self
+                .retry(|| {
+                    let r = self.client.head(url.clone()).send()?;
+                    if r.status() == StatusCode::NOT_FOUND {
+                        return Ok(false);
+                    }
+                    Ok(r.error_for_status()?.status().is_success())
+                })
+                .map_err(backoff_error)?;
+            return Ok(if exists {
+                vec![(Id::default(), 0)]
+            } else {
+                Vec::new()
+            });
+        }
+        let url = self
+            .url
+            .join(&format!("{}/", tpe.dirname()))
+            .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
+        let list = self
+            .retry(|| {
+                self.client
+                    .get(url.clone())
+                    .header("Accept", "application/vnd.x.restic.rest.v2")
+                    .send()?
+                    .error_for_status()?
+                    .json::<Option<Vec<ListEntry>>>()
+            })
+            .map_err(backoff_error)?
+            .unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter_map(|e| Some((Id::parse_some(&e.name, tpe)?, e.size)))
+            .collect())
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        trace!("reading {tpe:?} {id}");
+        let url = self.url(tpe, id)?;
+        self.retry(|| {
+            self.client
+                .get(url.clone())
+                .send()?
+                .error_for_status()?
+                .bytes()
+        })
+        .map_err(backoff_error)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> RusticResult<Bytes> {
+        trace!("reading {tpe:?} {id} at {offset}+{length}");
+        let url = self.url(tpe, id)?;
+        let range = format!(
+            "bytes={offset}-{}",
+            u64::from(offset) + u64::from(length) - 1
+        );
+        self.retry(|| {
+            self.client
+                .get(url.clone())
+                .header("Range", range.clone())
+                .send()?
+                .error_for_status()?
+                .bytes()
+        })
+        .map_err(backoff_error)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.url(tpe, id).map(|u| u.to_string()).unwrap_or_default()
+    }
+}
+
+impl WriteBackend for RestBackend {
+    fn create(&self) -> RusticResult<()> {
+        let url = self
+            .url
+            .join("?create=true")
+            .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
+        self.retry(|| {
+            _ = self.client.post(url.clone()).send()?.error_for_status()?;
+            Ok(())
+        })
+        .map_err(backoff_error)
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        trace!("writing {tpe:?} {id}");
+        let url = self.url(tpe, id)?;
+        let length = content.size();
+        let mut body = Vec::with_capacity(length);
+        for b in content.slice() {
+            body.extend_from_slice(b);
+        }
+        let body = Bytes::from(body);
+        self.retry(|| {
+            _ = self
+                .client
+                .post(url.clone())
+                .header(CONTENT_LENGTH, length)
+                .body(Body::from(body.clone()))
+                .send()?
+                .error_for_status()?;
+            Ok(())
+        })
+        .map_err(backoff_error)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+        trace!("removing {tpe:?} {id}");
+        let url = self.url(tpe, id)?;
+        self.retry(|| {
+            _ = self.client.delete(url.clone()).send()?.error_for_status()?;
+            Ok(())
+        })
+        .map_err(backoff_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    /// One-shot HTTP server answering every request with `status`; reports request lines
+    /// and headers.
+    fn server(status: &'static str) -> (String, mpsc::Receiver<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                let len = lines
+                    .iter()
+                    .find_map(|h| h.strip_prefix("content-length: "))
+                    .map_or(0, |l| l.parse().unwrap());
+                _ = std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink());
+                _ = tx.send(lines);
+                _ = stream.write_all(
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+        });
+        (format!("http://{addr}/repo/"), rx)
+    }
+
+    #[test]
+    fn probe_classifies_status() {
+        let none = BTreeMap::new();
+        let (url, _rx) = server("404 Not Found");
+        assert_eq!(probe_config(&url, &none), Probe::Missing);
+        let (url, _rx) = server("401 Unauthorized");
+        assert_eq!(probe_config(&url, &none), Probe::Denied(401));
+        let (url, _rx) = server("200 OK");
+        assert_eq!(probe_config(&url, &none), Probe::Exists);
+        let (url, _rx) = server("500 Internal Server Error");
+        assert!(matches!(probe_config(&url, &none), Probe::Other(_)));
+    }
+
+    #[test]
+    fn append_only_403_on_write_is_not_retried() {
+        let (url, rx) = server("403 Forbidden");
+        let opts = BTreeMap::from([("retry".to_string(), "3".to_string())]);
+        let be = RestBackend::new(&url, &opts).unwrap();
+        let mut content = BytesList::from(vec![1u8; 1000]);
+        content.add(Bytes::from(vec![2u8; 24]));
+        assert!(
+            be.write_bytes(FileType::Snapshot, &Id::default(), false, content)
+                .is_err()
+        );
+        let reqs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0][0].starts_with("post /repo/snapshots/"));
+        assert!(reqs[0].iter().any(|h| h == "content-length: 1024"));
+    }
+
+    #[test]
+    fn redacts_password() {
+        assert_eq!(
+            redact("https://u:secret@h:8000/db/"),
+            "https://u:***@h:8000/db/"
+        );
+    }
+}

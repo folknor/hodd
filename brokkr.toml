@@ -1,9 +1,17 @@
 project = "hodd"
 
-# Lint the Windows-only code of hodd-vss from Linux (clippy/rustdoc, no linking).
-# Needs `rustup target add x86_64-pc-windows-msvc`.
+# Lint the Windows-only code of hodd-vss, hodd-source and hodd from Linux (clippy/rustdoc,
+# no linking). Needs `rustup target add x86_64-pc-windows-msvc`.
+#
+# rustic_core needs zstd-sys and hodd's TLS needs ring; both compile C for the target in
+# their build scripts, and this host has no Windows C headers. Since a lint sweep never
+# links, the target C compiler is stubbed with `true` and the archiver with
+# tools/lint-stub-ar.sh (creates an empty archive): the build scripts "succeed" without
+# objects, and clippy only needs Rust metadata. A real Windows build uses MSVC
+# (docs/design.md §9).
 [[lint_sweep]]
 name = "windows-msvc"
-packages = ["hodd-vss"]
+packages = ["hodd-vss", "hodd-source", "hodd"]
 target = "x86_64-pc-windows-msvc"
-features = ["fault-injection"]
+features = ["hodd-vss/fault-injection"]
+env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }

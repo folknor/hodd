@@ -117,10 +117,13 @@ Consequences:
 - `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
 - `IO_REPARSE_TAG_MOUNT_POINT` → a mount folder hodd-vss verified (crossed or `Blocked`
   per the resolver), otherwise a junction, recorded as a symlink to its target. How restic
-  represents junctions has to be checked against a restic-made fixture before M3;
+  represents junctions has to be checked against a restic-made fixture before M3. In M1
+  (live reads, no hodd-vss mount data) every mount point is recorded as a symlink, so
+  mount folders are not crossed;
 - cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
   `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
-  independent of the `onedrive` preset;
+  independent of the `onedrive` preset. "Metadata only" is a file node with empty content
+  (rustic_core requires content for file nodes) plus a status warning;
 - any other tag → metadata only, with a warning.
 
 **Live reads (no VSS) and races.** A shadow copy is immutable, so there is no TOCTOU
@@ -286,6 +289,13 @@ event-log = true
   so a missing database is the hook's failure, not something a glob would notice. A
   missing or wrong-`run_id` manifest counts as a hook failure.
 - `hodd check-config` prints the compiled excludes and tests given paths against them.
+- Glob anchoring: a pattern with a drive (`D:\...`) or a leading separator is absolute;
+  any other pattern matches at any depth (`pagefile.sys` = `**\pagefile.sys`). `*` stops
+  at a separator, `**` does not.
+- Keys beyond the example: `[repository] options` (backend options such as `timeout`,
+  `retry`, `http-connect-timeout`), `[backup] state-dir` (default: the config file's
+  directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
+  and the rustic cache), `[status] file` defaults to `<state-dir>\status.json`.
 
 ### 4.1 Presets (compiled in)
 
@@ -293,7 +303,8 @@ event-log = true
   `C:\Windows\WinSxS`, `C:\Windows\SoftwareDistribution\Download`, `C:\Windows\Temp`,
   `*\$Recycle.Bin`, `*\System Volume Information`. On Windows also the entries of
   `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read at run
-  time.
+  time (not yet implemented: the job carries them as `system_globs`, but nothing fills
+  them in M1).
 - `user-caches`: `Users\*\AppData\Local\Temp`, Chrome/Edge/Firefox cache dirs,
   `INetCache`, Office file cache.
 - `onedrive`: `Users\*\OneDrive*`.
@@ -343,10 +354,14 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   The password goes through the anonymous pipe, never argv or env.
 - The worker writes newline-delimited JSON progress and a final result (snapshot id,
   summary, errors) to stdout. The supervisor drains it concurrently.
-- The worker is put in a Job object at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) with
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job handle is not inheritable, and only the
-  stdio handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so the worker can't
-  outlive a crashed supervisor.
+- The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
+  handle is not inheritable, so the worker can't outlive a crashed supervisor. As built
+  (M1), the worker is spawned with std's `Command` and assigned with
+  `AssignProcessToJobObject` right after spawn, because std has no stable way to pass
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST` / `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. The residual
+  window (supervisor crash between spawn and assignment) is accepted; std creates every
+  handle non-inheritable except the child's stdio ends. A raw `CreateProcessW` with both
+  attributes is the fix if this window ever matters.
 - `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` is in the system-wide device
   namespace. A same-token child can read it while the supervisor keeps the
   `IVssBackupComponents` alive. To be verified in a real scheduled SYSTEM run (M2
@@ -403,6 +418,24 @@ adds no error and rustic_core would save a snapshot that looks complete.
 The scheduled task's `ExecutionTimeLimit` = max-runtime + 30 min is the outer backstop
 (Task Scheduler kills the tree; the job object takes the worker with it).
 
+As built (M1):
+
+- A held lock (exit 11) and a start inside `no-start-after` (exit 1) return before the
+  journal entry and leave `status.json` untouched, since another run owns it or nothing
+  ran. Every later failure writes status.
+- The worker sends `committed` the moment `archive` returns, before the manifest check,
+  so a crash afterwards still counts as committed (partial). A worker failure after the
+  walk started is `commit = unknown` (the snapshot POST may have landed), before it
+  `not`.
+- The manifest check reopens the repository in the worker: the index loaded before the
+  backup does not know the new trees.
+- Reconciliation takes `quality` from the found snapshot's `summary.error_count` only;
+  the artifact check of a hard-killed run is not repeated.
+- `after-success` / `always-after` hook failures only set `cleanup = "warnings"`; they
+  cannot undo a commit, so `on-failure` matters only for `before-snapshot` hooks.
+- `vss = "required"` exits 22 until M2, `preferred` reads live with `vss: "fallback"`,
+  `--no-vss` forces `off`. M1 pilot configs use `vss = "off"`.
+
 ### 6.3 Exit codes
 
 restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-277`):
@@ -418,7 +451,7 @@ restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-27
 | 20 | deadline hit; `commit` may be `unknown` |
 | 21 | a hook with `on-failure = "abort"` failed |
 | 22 | `vss = "required"` and the snapshot set failed |
-| 130 | interrupted (Ctrl-C / task stopped) |
+| 130 | interrupted (Ctrl-C / task stopped); not produced yet, M1 has no console/stop handler |
 
 ### 6.4 Status
 
@@ -541,15 +574,30 @@ manifests:
 | crate | version | use |
 |---|---|---|
 | rustic_core | 0.14.0 | repository, archiver |
-| rustic_backend | 0.8.0, `default-features = false, features = ["rest"]` | REST backend (reqwest 0.13.2, rustls) |
+| rustic_backend | 0.8.0, `default-features = false` (no `rest`) | local backend only (tests) |
+| reqwest | 0.13.2, `blocking`, `json`, `rustls-no-provider` | hodd's own REST backend and config probe |
+| rustls | 0.23, `ring` (no default features) | TLS provider, installed explicitly |
 | clap | 4.5.57, `derive` | CLI |
 | serde / serde_json | 1.0.228 / 1.0.149 (`raw_value`) | config, status, job pipe, generic attrs |
 | toml | 1.0.3 | config |
 | globset | 0.4.18 | excludes |
-| jiff | 1 | times, durations |
+| jiff | rustic_core's re-export (0.2 in the published 0.14.0) | times |
 | anyhow / thiserror | 1.0.101 / 2.0.18 | errors |
 | log | 0.4.29 | logging |
-| windows / windows-core | 0.101.0 (as in design-vss.md) | DPAPI, privileges, SD/EA, job objects, event log |
+| uuid | 1, `v4` | run ids |
+| windows-sys | 0.101.0 | Win32 calls in hodd and hodd-source (DPAPI, privileges, job objects, file walk) |
+| windows-core | 0.101.0 (as in design-vss.md) | hodd-vss COM |
+
+**Why hodd has its own REST backend.** rustic_backend's `rest` feature turns on reqwest's
+`rustls` feature, which in reqwest 0.13 selects aws-lc-rs. aws-lc-sys's build script
+compiles C against Windows headers, so the `windows-msvc` lint sweep (clippy from Linux)
+can't build it. `crates/hodd/src/rest.rs` is rustic_backend's `rest.rs` adapted
+(Apache-2.0 OR MIT, attributed): blocking reqwest, a plain retry loop, rustls with ring
+(deprecated in rustls 0.23.48 only for lacking post-quantum key exchange). It also
+carries the config probe that keeps the HTTP status (§7). rustic_core's own zstd-sys and
+ring still compile C in build scripts; the lint sweep stubs the target C compiler and
+archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
+sweep never links. A real Windows build uses MSVC.
 
 From M3: at the workspace root,
 `[patch.crates-io] rustic_core = { git = "https://github.com/<owner>/rustic_core", rev = "<sha>" }`.
@@ -584,6 +632,15 @@ Restore: restic (or rustic) until M6.
    fixture readable; `restic check`; `restic restore` of one file and of the `.bak`;
    restore the `.bak` into a scratch SQL instance and run `DBCC CHECKDB`. Basic restic
    interop is proven here, not later.
+
+   Built so far: `hodd-source` (ShadowSource, excludes and presets, roots, reparse
+   parsing, Windows walk), `hodd` (config, supervisor and worker, journal, reconciliation,
+   parent selection, hooks with manifest check, status, exit codes, run lock, DPAPI,
+   privileges, job object, own REST backend), `hooks/sql-backup.ps1`. Tested on Linux
+   end to end against a local repository (`crates/hodd/tests/e2e.rs`); the rest-server +
+   restic interop test is `crates/hodd/tests/rest_server.rs`, ignored unless both tools
+   are installed. Missing for M1: the scheduled-task `ps/` script, and everything under
+   `cfg(windows)` is unproven until run on the scratch VM.
 2. **M2: VSS and event log.** hodd-vss wired in (`required|preferred|off`, writer policy,
    writers in status), and handle-relative live traversal (§2) before `preferred`
    fallback is allowed in production. Acceptance: open files read from the shadow copy in a real
@@ -605,7 +662,9 @@ Linux's `PathBuf` doesn't parse drive prefixes (`C:` is a normal component there
 everything Windows-path-shaped is tested as strings/UTF-16 through hodd-vss's portable
 `path` module and hodd's own string matchers, and the supervisor's OS side (process
 spawn, job object, lock file) sits behind a small `Platform` trait with a Linux test
-implementation.
+implementation. As built, there is no trait: `crates/hodd/src/platform.rs` has a
+`cfg(windows)` and a no-op Linux variant, the lock is std's `File::try_lock` on both, and
+the Linux tests spawn the real binary as supervisor and worker.
 
 - Config parsing, presets, exclude matching on Windows path strings.
 - Root parsing and lexical overlap rejection (expected: rejected); hodd-vss `ShadowMap`

@@ -1,0 +1,31 @@
+//! hodd: backup of Windows servers into restic-format repositories (docs/design.md).
+//!
+//! `hodd backup` is the supervisor (§6.1): run lock, journal, hooks, deadline, status. The
+//! archive runs in a `hodd worker` child that reads its job from stdin.
+
+mod cli;
+mod commands;
+mod config;
+mod exit;
+mod hooks;
+mod journal;
+mod lock;
+mod logging;
+mod password;
+mod platform;
+mod protocol;
+mod repo;
+mod rest;
+mod status;
+mod supervisor;
+mod units;
+mod worker;
+
+use clap::Parser;
+
+fn main() -> std::process::ExitCode {
+    let cli = cli::Cli::parse();
+    logging::init(cli.verbose);
+    let code = commands::dispatch(cli);
+    std::process::ExitCode::from(code.code())
+}

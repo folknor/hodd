@@ -1,0 +1,374 @@
+//! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive` (docs/design.md §2).
+//!
+//! Iterator contract (rustic_core `archiver/tree.rs`, `archiver/parent.rs`): depth-first,
+//! each subtree contiguous, a directory before its descendants, logical paths unique,
+//! siblings in `Path` order. Roots are sorted and non-overlapping ([`crate::roots`]).
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use rustic_core::jiff::Timestamp;
+use rustic_core::repofile::{Metadata, Node, NodeType};
+use rustic_core::{
+    ErrorKind, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError, RusticResult,
+};
+
+use crate::excludes::ExcludeSet;
+use crate::resolve::{Resolved, Resolver};
+use crate::sys::{self, FileId, Kind, Stat};
+
+/// Most warnings kept verbatim; the rest are only counted.
+const MAX_NOTES: usize = 100;
+
+/// Warnings collected during the walk (blocked mounts, metadata-only entries). Errors go
+/// through rustic_core's error count instead.
+#[derive(Debug, Clone, Default)]
+pub struct Notes(Arc<Mutex<NotesInner>>);
+
+#[derive(Debug, Default)]
+struct NotesInner {
+    messages: Vec<String>,
+    total: u64,
+    blocked_roots: Vec<String>,
+}
+
+impl Notes {
+    fn warn(&self, msg: String) {
+        let mut n = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        n.total += 1;
+        if n.messages.len() < MAX_NOTES {
+            n.messages.push(msg);
+        }
+    }
+
+    fn blocked_root(&self, root: String) {
+        let mut n = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        n.blocked_roots.push(root);
+    }
+
+    /// `(first messages, total count)`.
+    #[must_use]
+    pub fn warnings(&self) -> (Vec<String>, u64) {
+        let n = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (n.messages.clone(), n.total)
+    }
+
+    /// Roots that resolved to `Blocked` (counts towards exit 3).
+    #[must_use]
+    pub fn blocked_roots(&self) -> Vec<String> {
+        let n = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        n.blocked_roots.clone()
+    }
+}
+
+/// Walks original roots through a [`Resolver`].
+#[derive(Debug)]
+pub struct ShadowSource<R: Resolver> {
+    shared: Arc<Shared<R>>,
+}
+
+#[derive(Debug)]
+struct Shared<R> {
+    roots: Vec<PathBuf>,
+    resolver: R,
+    excludes: ExcludeSet,
+    notes: Notes,
+}
+
+impl<R: Resolver> ShadowSource<R> {
+    /// `roots` must come from [`crate::roots::parse_roots`] (sorted, non-overlapping).
+    #[must_use]
+    pub fn new(roots: Vec<PathBuf>, resolver: R, excludes: ExcludeSet) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                roots,
+                resolver,
+                excludes,
+                notes: Notes::default(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn notes(&self) -> Notes {
+        self.shared.notes.clone()
+    }
+}
+
+impl<R: Resolver> ReadSource for ShadowSource<R> {
+    type Open = BackupFile;
+    type Iter = ShadowWalk<R>;
+
+    fn size(&self) -> RusticResult<Option<u64>> {
+        Ok(None)
+    }
+
+    fn entries(&self) -> Self::Iter {
+        ShadowWalk {
+            shared: self.shared.clone(),
+            roots: self.shared.roots.clone().into(),
+            stack: Vec::new(),
+        }
+    }
+}
+
+/// How to read one file's content.
+#[derive(Debug, Clone)]
+pub struct BackupFile {
+    original: PathBuf,
+    read: Option<(PathBuf, FileId)>,
+}
+
+impl BackupFile {
+    /// A file whose content is never opened (cloud placeholder, unknown reparse tag).
+    fn empty(original: PathBuf) -> Self {
+        Self {
+            original,
+            read: None,
+        }
+    }
+}
+
+/// The reader for a [`BackupFile`].
+#[derive(Debug)]
+pub enum BackupReader {
+    File(File),
+    Empty,
+}
+
+impl Read for BackupReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(f) => f.read(buf),
+            Self::Empty => Ok(0),
+        }
+    }
+}
+
+impl ReadSourceOpen for BackupFile {
+    type Reader = BackupReader;
+
+    fn open(self) -> RusticResult<Self::Reader> {
+        match self.read {
+            None => Ok(BackupReader::Empty),
+            Some((path, expect)) => sys::open(&path, expect)
+                .map(BackupReader::File)
+                .map_err(|e| io_error(&self.original, "open", e)),
+        }
+    }
+}
+
+fn io_error(original: &Path, during: &str, e: io::Error) -> Box<RusticError> {
+    RusticError::with_source(ErrorKind::InputOutput, "{during} `{path}` failed", e)
+        .attach_context("path", original.display().to_string())
+        .attach_context("during", during.to_string())
+}
+
+struct Frame {
+    original: PathBuf,
+    read: PathBuf,
+    names: std::vec::IntoIter<OsString>,
+}
+
+/// The iterator behind [`ShadowSource::entries`].
+pub struct ShadowWalk<R> {
+    shared: Arc<Shared<R>>,
+    roots: VecDeque<PathBuf>,
+    stack: Vec<Frame>,
+}
+
+type Item = RusticResult<ReadSourceEntry<BackupFile>>;
+
+fn timestamp(t: Option<SystemTime>) -> Option<Timestamp> {
+    t.and_then(|t| Timestamp::try_from(t).ok())
+}
+
+fn node(original: &Path, st: &Stat, node_type: NodeType) -> Node {
+    let name = original.file_name().unwrap_or(original.as_os_str());
+    let meta = Metadata {
+        mode: Some(st.mode),
+        mtime: timestamp(st.mtime),
+        atime: timestamp(st.atime),
+        ctime: timestamp(st.ctime),
+        uid: st.uid,
+        gid: st.gid,
+        inode: st.id.index,
+        device_id: st.id.volume,
+        size: st.size,
+        links: st.links,
+        ..Metadata::default()
+    };
+    Node::new_node(name, node_type, meta)
+}
+
+impl<R: Resolver> ShadowWalk<R> {
+    /// Lists a directory to be descended into. `Ok(None)` = excluded by `if-present`.
+    fn list(
+        &self,
+        read: &Path,
+        original: &Path,
+    ) -> Result<Option<Vec<OsString>>, Box<RusticError>> {
+        let mut names = sys::read_dir(read).map_err(|e| io_error(original, "list", e))?;
+        if self
+            .shared
+            .excludes
+            .excluded_by_marker(names.iter().map(OsString::as_os_str))
+        {
+            return Ok(None);
+        }
+        names.sort();
+        Ok(Some(names))
+    }
+
+    /// Handles a directory: resolves, lists and pushes it, and returns its entry
+    /// (`emit = false` for a volume root, which rustic synthesises).
+    fn dir(&mut self, original: PathBuf, st: Option<&Stat>, is_root: bool) -> Option<Item> {
+        let emit = |n: Option<&Stat>| {
+            n.map(|st| {
+                Ok(ReadSourceEntry {
+                    path: original.clone(),
+                    node: node(&original, st, NodeType::Dir),
+                    open: None,
+                })
+            })
+        };
+        match self.shared.resolver.resolve(&original) {
+            Resolved::Read(read) => match self.list(&read, &original) {
+                Err(e) => Some(Err(e)),
+                Ok(None) => None,
+                Ok(Some(names)) => {
+                    let item = emit(st);
+                    self.stack.push(Frame {
+                        original: original.clone(),
+                        read,
+                        names: names.into_iter(),
+                    });
+                    item
+                }
+            },
+            Resolved::Blocked(reason) => {
+                let msg = format!("{}: not read ({reason})", original.display());
+                if is_root {
+                    self.shared
+                        .notes
+                        .blocked_root(original.display().to_string());
+                    let e = RusticError::new(
+                        ErrorKind::InputOutput,
+                        "root `{path}` is blocked: {reason}",
+                    )
+                    .attach_context("path", original.display().to_string())
+                    .attach_context("reason", reason);
+                    return Some(Err(e));
+                }
+                self.shared.notes.warn(msg);
+                emit(st)
+            }
+            Resolved::Outside => Some(Err(RusticError::new(
+                ErrorKind::Internal,
+                "path `{path}` resolved outside every root",
+            )
+            .attach_context("path", original.display().to_string())
+            .ask_report())),
+        }
+    }
+
+    fn visit(&mut self, original: PathBuf, read: &Path, is_root: bool) -> Option<Item> {
+        if !is_root && self.shared.excludes.is_excluded(&original) {
+            return None;
+        }
+        let st = match sys::stat(read) {
+            Ok(st) => st,
+            Err(e) => return Some(Err(io_error(&original, "stat", e))),
+        };
+        let (node_type, open) = match &st.kind {
+            Kind::Dir => return self.dir(original, Some(&st), is_root),
+            Kind::File => {
+                if self
+                    .shared
+                    .excludes
+                    .larger_than()
+                    .is_some_and(|max| st.size > max)
+                {
+                    return None;
+                }
+                (
+                    NodeType::File,
+                    Some(BackupFile {
+                        original: original.clone(),
+                        read: Some((read.to_path_buf(), st.id)),
+                    }),
+                )
+            }
+            Kind::Symlink(target) => (NodeType::from_link(target), None),
+            Kind::MetadataOnly(why) => {
+                self.shared
+                    .notes
+                    .warn(format!("{}: metadata only ({why})", original.display()));
+                (NodeType::File, Some(BackupFile::empty(original.clone())))
+            }
+            Kind::Special(t) => (t.clone(), None),
+        };
+        Some(Ok(ReadSourceEntry {
+            node: node(&original, &st, node_type),
+            path: original,
+            open,
+        }))
+    }
+
+    fn root(&mut self, original: PathBuf) -> Option<Item> {
+        if original.parent().is_none() {
+            // Volume root (`C:\`, or `/` on Unix): rustic synthesises its node; like restic,
+            // volume roots get no metadata of their own.
+            return self.dir(original, None, true);
+        }
+        match self.shared.resolver.resolve(&original) {
+            Resolved::Read(read) => self.visit(original, &read, true),
+            Resolved::Blocked(_) | Resolved::Outside => self.dir(original, None, true),
+        }
+    }
+}
+
+impl<R: Resolver> Iterator for ShadowWalk<R> {
+    type Item = Item;
+
+    fn next(&mut self) -> Option<Item> {
+        loop {
+            if let Some(frame) = self.stack.last_mut() {
+                match frame.names.next() {
+                    Some(name) => {
+                        let original = frame.original.join(&name);
+                        let read = frame.read.join(&name);
+                        if let Some(item) = self.visit(original, &read, false) {
+                            return Some(item);
+                        }
+                    }
+                    None => {
+                        _ = self.stack.pop();
+                    }
+                }
+            } else {
+                let root = self.roots.pop_front()?;
+                if let Some(item) = self.root(root) {
+                    return Some(item);
+                }
+            }
+        }
+    }
+}

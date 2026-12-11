@@ -1,0 +1,49 @@
+//! Go `os.FileMode` encoding, as restic stores `mode` (docs/design.md §2 "Metadata filled").
+
+/// Go `os.ModeDir`.
+pub const MODE_DIR: u32 = 1 << 31;
+/// Go `os.ModeSymlink`.
+pub const MODE_SYMLINK: u32 = 1 << 27;
+/// Go `os.ModeNamedPipe`.
+pub const MODE_NAMED_PIPE: u32 = 1 << 25;
+/// Go `os.ModeSocket`.
+pub const MODE_SOCKET: u32 = 1 << 24;
+/// Go `os.ModeDevice`.
+pub const MODE_DEVICE: u32 = 1 << 26;
+/// Go `os.ModeCharDevice`.
+pub const MODE_CHAR_DEVICE: u32 = 1 << 21;
+
+/// `FILE_ATTRIBUTE_READONLY`.
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+
+/// What restic on Windows records: files `0o666` (`0o444` if read-only), directories
+/// `ModeDir | 0o777`, symlinks `ModeSymlink | 0o777` (Go's `syscall` Windows stat).
+#[must_use]
+pub fn windows_mode(kind: ModeKind, attributes: u32) -> u32 {
+    match kind {
+        ModeKind::Dir => MODE_DIR | 0o777,
+        ModeKind::Symlink => MODE_SYMLINK | 0o777,
+        ModeKind::File if attributes & FILE_ATTRIBUTE_READONLY != 0 => 0o444,
+        ModeKind::File => 0o666,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes() {
+        assert_eq!(windows_mode(ModeKind::File, 0x20), 0o666);
+        assert_eq!(windows_mode(ModeKind::File, 0x21), 0o444);
+        assert_eq!(windows_mode(ModeKind::Dir, 0x10), 0x8000_01ff);
+        assert_eq!(windows_mode(ModeKind::Symlink, 0x400), 0x0800_01ff);
+    }
+}

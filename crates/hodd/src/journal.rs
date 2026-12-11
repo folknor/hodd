@@ -1,0 +1,157 @@
+//! The run journal `runs.jsonl` (docs/design.md §6.2 steps 1-2): append-only, one JSON
+//! line per state change; the last line for a run id wins. This, not `status.json`, is
+//! the record of unresolved runs.
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    /// Written before anything else; a hard kill leaves it.
+    Started,
+    /// A snapshot with this run's tag exists.
+    Committed,
+    /// Definitely no snapshot.
+    Not,
+    /// Could not tell (timeout, lost reply); resolved by a later run.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quality {
+    Complete,
+    Partial,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub run_id: String,
+    pub state: State,
+    pub time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Quality>,
+    /// Set when the state was found by looking up the run tag after the fact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconciled: bool,
+}
+
+impl Entry {
+    pub fn new(run_id: &str, state: State) -> Self {
+        Self {
+            run_id: run_id.to_string(),
+            state,
+            time: rustic_core::jiff::Timestamp::now().to_string(),
+            snapshot_id: None,
+            quality: None,
+            reconciled: false,
+        }
+    }
+
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self.state, State::Started | State::Unknown)
+    }
+
+    pub fn is_good(&self) -> bool {
+        self.state == State::Committed && self.quality == Some(Quality::Complete)
+    }
+}
+
+pub struct Journal {
+    path: PathBuf,
+}
+
+impl Journal {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+
+    pub fn append(&self, e: &Entry) -> Result<()> {
+        let mut line = serde_json::to_string(e)?;
+        line.push('\n');
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&self.path)
+            .with_context(|| format!("opening journal {}", self.path.display()))?;
+        // After a torn write, start on a fresh line so only the torn entry is lost.
+        let len = f.metadata()?.len();
+        if len > 0 {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut last = [0u8; 1];
+            _ = f.seek(SeekFrom::Start(len - 1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
+        f.write_all(line.as_bytes())?;
+        f.sync_data()?;
+        Ok(())
+    }
+
+    /// Latest entry per run id, in order of first appearance. Unparseable lines (a torn
+    /// write from a crash) are skipped with a warning.
+    pub fn latest(&self) -> Result<Vec<Entry>> {
+        let f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).context("reading journal"),
+        };
+        let mut order = Vec::new();
+        let mut map: BTreeMap<String, Entry> = BTreeMap::new();
+        for (n, line) in BufReader::new(f).lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Entry>(&line) {
+                Ok(e) => {
+                    if !map.contains_key(&e.run_id) {
+                        order.push(e.run_id.clone());
+                    }
+                    _ = map.insert(e.run_id.clone(), e);
+                }
+                Err(err) => log::warn!("journal line {} unreadable: {err}", n + 1),
+            }
+        }
+        Ok(order.into_iter().filter_map(|id| map.remove(&id)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_line_wins_and_torn_lines_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("runs.jsonl");
+        let j = Journal::new(&p);
+        j.append(&Entry::new("a", State::Started)).unwrap();
+        j.append(&Entry::new("b", State::Started)).unwrap();
+        let mut done = Entry::new("a", State::Committed);
+        done.quality = Some(Quality::Complete);
+        done.snapshot_id = Some("s1".into());
+        j.append(&done).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"{\"run_id\":\"c\",\"sta").unwrap();
+        j.append(&Entry::new("d", State::Not)).unwrap();
+        let l = j.latest().unwrap();
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[2].run_id, "d");
+        assert!(l[0].is_good());
+        assert!(l[1].is_unresolved());
+    }
+}
