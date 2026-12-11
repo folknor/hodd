@@ -35,11 +35,6 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
   `hodd-run` tag, and the expected artifacts in the tree (`restic ls`). For
   `scripts/check.sh` in mgmt.
 - Add a `CLAUDE.md` containing `@AGENTS.md`.
-- `docs/design.md:351` still calls hodd's cache directory "the rustic cache"; reword it
-  to "the repository cache" (stale since the fork).
-- `docs/design.md:460` cites `archiver/parent.rs:177-182` for the inode/ctime parent
-  match; that range no longer holds it (the matcher is `Parent::is_parent`). Reword to
-  name the function and drop the line numbers.
 
 ## Later
 

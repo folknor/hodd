@@ -65,16 +65,12 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: carry the passed-over findings into operator-visible status (supervisor status protocol), so the owner learns before a restore that the key directory needs repair or a known-good hint.
 - Confidence: medium (needs a damaged or stray key file first).
 
-## UP11: chrono is unmaintained (RUSTSEC-2026-0543)
+## UP11: Remove the lockfile-only chrono dependency (RUSTSEC-2026-0543)
 
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/655, https://github.com/rustic-rs/rustic/issues/2000, advisory `crates/chrono/RUSTSEC-2026-0543.md` (informational, no patched version)
-- Code: `Cargo.lock` has `chrono 0.4.46`, reached only through `serde_with 3.25.0`; `crates/hodd-repo/Cargo.toml:44` is `serde_with = { version = "3.21.0", features = ["base64"] }`. No hodd crate uses chrono.
-- Wrong here: an unmaintained crate in the lockfile. Whether it is compiled at all is unverified; the lock lists optional dependencies of serde_with (time, jiff, schemars, bs58) that nothing here uses, so it may be a lockfile-only entry.
-- Fix: check with `cargo tree -i chrono` through brokkr. If compiled, set `default-features = false` with the features actually needed (`base64`, `macros`, `std`) and confirm chrono leaves `Cargo.lock`.
-- Confidence: low (informational advisory, feature path unverified).
-- Owner's ruling (2026-12-11): chrono is swapped for jiff. The goal is no chrono in the
-  build or in `Cargo.lock`; anything that needs date/time handling (serde_with
-  integration included) uses jiff.
+- Upstream: https://github.com/rustic-rs/rustic_core/issues/655, https://github.com/rustic-rs/rustic/issues/2000, advisory `crates/chrono/RUSTSEC-2026-0543.md` (informational, no patched version).
+- `Cargo.lock` resolves `chrono 0.4.46` through `serde_with 3.25.0` alone. The all-features inverse dependency tree is empty on both Linux and Windows MSVC. hodd and the repository timestamp adapters already use jiff.
+- Remaining work: remove chrono from the lockfile. Explicit `base64`, `macros` and `std` features with defaults disabled keep the same lockfile. `base64` itself requires `alloc`, which references chrono weakly. Dropping `alloc` would also require replacing the `Vec<DisplayFromStr>` adapter in `crates/hodd-repo/src/repofile/snapshotfile.rs`.
+- Owner's ruling (2026-12-11): keep chrono out of the build and remove it from `Cargo.lock`. Use jiff for date/time handling, including serialization adapters.
 
 ## UP27: Whole-file REST reads buffer whatever the server sends
 

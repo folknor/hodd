@@ -349,7 +349,7 @@ event-log = true
 - Keys beyond the example: `[repository] options` (backend options such as `timeout`,
   `retry`, `http-connect-timeout`), `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
-  and the rustic cache), `[status] file` defaults to `<state-dir>\status.json`.
+  and the repository cache), `[status] file` defaults to `<state-dir>\status.json`.
 
 ### 4.1 Presets (compiled in)
 
@@ -467,8 +467,8 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    parent if none was chosen. If the parent cannot be read then, the backup runs without
    one and the result carries a warning naming the parent and the reason; quality is
    unaffected. **Never** a restic-made snapshot: restic on Windows records
-   inode 0 and ctime = mtime, and rustic treats inode 0 as a wildcard
-   (`archiver/parent.rs:177-182`), which could reuse stale content. `skip_if_unchanged =
+   inode 0 and ctime = mtime, and hodd-repo's `Parent::is_parent`
+   treats inode 0 as a wildcard, which could reuse stale content. `skip_if_unchanged =
    false`, so every successful run publishes its run tag. hodd-repo's own parent
    selection (`ParentOptions`) is never used.
 6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`.
