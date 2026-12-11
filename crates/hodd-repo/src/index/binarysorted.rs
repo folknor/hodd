@@ -50,7 +50,8 @@ pub(crate) struct TypeIndexCollector {
 /// these lists, so a marked blob is never "in the index": `get_id` and `has`
 /// ignore it, and nothing may dedupe against it or treat it as proof that the
 /// repository holds a blob. It serves only as a read hint for parent trees
-/// ([`ReadIndex::get_parent_tree`]): a parent read from a marked pack still
+/// ([`ReadIndex::get_marked_trees`]), tried only after every live copy
+/// failed: a parent read from a marked pack still
 /// passes every reuse decision through the live index (`has_data` for file
 /// content, `has_tree` before a tree is skipped), so it saves re-reading
 /// source files without letting a snapshot rely on the marked pack. Data
@@ -81,19 +82,23 @@ impl MarkedTrees {
         }
     }
 
-    fn get(&self, id: &BlobId) -> Option<IndexEntry> {
-        self.entries
-            .binary_search_by_key(id, |e| e.id)
-            .ok()
-            .map(|i| {
-                let e = &self.entries[i];
-                IndexEntry {
-                    blob_type: BlobType::Tree,
-                    pack: self.packs[e.pack_idx as usize],
-                    location: e.location,
-                }
+    fn get_all(&self, id: &BlobId) -> Vec<IndexEntry> {
+        equal_range(&self.entries, id)
+            .iter()
+            .map(|e| IndexEntry {
+                blob_type: BlobType::Tree,
+                pack: self.packs[e.pack_idx as usize],
+                location: e.location,
             })
+            .collect()
     }
+}
+
+/// The entries for `id` in a slice sorted by id (duplicates are kept).
+fn equal_range<'e>(entries: &'e [SortedEntry], id: &BlobId) -> &'e [SortedEntry] {
+    let start = entries.partition_point(|e| e.id < *id);
+    let len = entries[start..].partition_point(|e| e.id == *id);
+    &entries[start..start + len]
 }
 
 #[derive(Default, Debug)]
@@ -177,7 +182,7 @@ impl IndexCollector {
 
     /// Collect the tree blobs of packs a pruner has marked for deletion or
     /// recovery. They are only ever returned by
-    /// [`ReadIndex::get_parent_tree`], never by `get_id` or `has`.
+    /// [`ReadIndex::get_marked_trees`], never by `get_id`, `get_ids` or `has`.
     pub fn extend_marked(&mut self, packs: impl IntoIterator<Item = IndexPack>) {
         self.marked_trees.extend(packs);
     }
@@ -238,6 +243,20 @@ impl ReadIndex for Index {
         })
     }
 
+    fn get_ids(&self, blob_type: BlobType, id: &BlobId) -> Vec<IndexEntry> {
+        let EntriesVariants::FullEntries(vec) = &self.types[blob_type].entries else {
+            return Vec::new();
+        };
+        equal_range(vec, id)
+            .iter()
+            .map(|be| IndexEntry {
+                blob_type,
+                pack: self.types[blob_type].packs[be.pack_idx as usize],
+                location: be.location,
+            })
+            .collect()
+    }
+
     fn total_size(&self, blob_type: BlobType) -> u64 {
         self.types[blob_type].total_size
     }
@@ -253,10 +272,8 @@ impl ReadIndex for Index {
         }
     }
 
-    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
-        let id = BlobId::from(**id);
-        self.get_id(BlobType::Tree, &id)
-            .or_else(|| self.marked_trees.get(&id))
+    fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {
+        self.marked_trees.get_all(&BlobId::from(**id))
     }
 }
 
@@ -389,9 +406,10 @@ mod tests {
             let tree_blob = BlobId::from(*tree);
             assert!(!index.has(BlobType::Tree, &tree_blob));
             assert!(index.get_id(BlobType::Tree, &tree_blob).is_none());
+            assert_eq!(index.get_ids(BlobType::Tree, &tree_blob).len(), 0);
             assert_eq!(
-                index.get_parent_tree(&tree),
-                Some(IndexEntry {
+                index.get_marked_trees(&tree),
+                vec![IndexEntry {
                     blob_type: BlobType::Tree,
                     pack: tree_pack.id,
                     location: BlobLocation {
@@ -399,7 +417,7 @@ mod tests {
                         length: 592,
                         uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
                     }
-                }),
+                }],
             );
 
             // Data of marked packs is neither deduped against nor readable.
@@ -418,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn live_tree_wins_over_marked_copy() -> RusticResult<()> {
+    fn live_and_marked_copies_are_listed_apart() -> RusticResult<()> {
         let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
         let mut marked = index_file.packs[2].clone();
         marked.id = "1111111111111111111111111111111111111111111111111111111111111111".parse()?;
@@ -429,10 +447,59 @@ mod tests {
 
         let tree: TreeId =
             "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+        let packs = |entries: Vec<IndexEntry>| entries.into_iter().map(|e| e.pack).collect();
+        let live: Vec<PackId> = packs(index.get_ids(BlobType::Tree, &BlobId::from(*tree)));
+        let marked: Vec<PackId> = packs(index.get_marked_trees(&tree));
         assert_eq!(
-            index.get_parent_tree(&tree).map(|e| e.pack),
-            Some("8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?),
+            live,
+            vec!["8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?],
         );
+        assert_eq!(
+            marked,
+            vec!["1111111111111111111111111111111111111111111111111111111111111111".parse()?],
+        );
+        Ok(())
+    }
+
+    /// A blob written again into a second pack keeps both entries, so a reader
+    /// can fall back to the second copy.
+    #[test]
+    fn duplicate_entries_are_all_returned() -> RusticResult<()> {
+        for it in [IndexType::DataIds, IndexType::Full] {
+            let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+            let mut copy = index_file.packs[2].clone();
+            copy.id = "2222222222222222222222222222222222222222222222222222222222222222".parse()?;
+            let mut collector = IndexCollector::new(it);
+            collector.extend(index_file.packs);
+            collector.extend([copy.clone()]);
+            let index = collector.into_index();
+
+            let tree: BlobId =
+                "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+            let mut packs: Vec<PackId> = index
+                .get_ids(BlobType::Tree, &tree)
+                .into_iter()
+                .map(|e| e.pack)
+                .collect();
+            packs.sort();
+            let mut expected: Vec<PackId> = vec![
+                "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?,
+                copy.id,
+            ];
+            expected.sort();
+            assert_eq!(packs, expected);
+            // Neighbouring ids are not swept in.
+            assert_eq!(
+                index
+                    .get_ids(
+                        BlobType::Tree,
+                        &"3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc"
+                            .parse()?
+                    )
+                    .len(),
+                2
+            );
+        }
         Ok(())
     }
 

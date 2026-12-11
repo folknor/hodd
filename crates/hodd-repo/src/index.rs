@@ -88,6 +88,14 @@ pub trait ReadIndex {
     /// The [`IndexEntry`] - If it exists otherwise `None`
     fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry>;
 
+    /// Get every [`IndexEntry`] the index holds for a blob.
+    ///
+    /// The index keeps duplicates (a blob written again into a second pack
+    /// keeps both entries), and [`get_id`](Self::get_id) returns an arbitrary
+    /// one of them. A reader that must survive one unreadable copy tries them
+    /// all, as restic does.
+    fn get_ids(&self, tpe: BlobType, id: &BlobId) -> Vec<IndexEntry>;
+
     /// Get the total size of all blobs of the given type
     ///
     /// # Arguments
@@ -103,19 +111,6 @@ pub trait ReadIndex {
     /// * `id` - The id of the blob
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool;
 
-    /// Get a tree from the index
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the tree
-    ///
-    /// # Returns
-    ///
-    /// The [`IndexEntry`] of the tree if it exists otherwise `None`
-    fn get_tree(&self, id: &TreeId) -> Option<IndexEntry> {
-        self.get_id(BlobType::Tree, &BlobId::from(**id))
-    }
-
     /// Check if the index contains the given tree
     ///
     /// # Arguments
@@ -129,18 +124,17 @@ pub trait ReadIndex {
         self.has(BlobType::Tree, &BlobId::from(**id))
     }
 
-    /// Locate a tree to read as a backup's parent.
+    /// Locations of a tree in packs a pruner has marked for deletion or
+    /// recovery, to read a backup's parent from when no live copy reads.
     ///
-    /// Like [`get_tree`](Self::get_tree), but when the live index lacks the
-    /// tree it may also answer from a pack a pruner has marked for deletion or
-    /// recovery. That is a read hint, never proof the repository holds the
-    /// tree: a pack marked for deletion may already be gone, and stock restic
-    /// does not see marked packs. Use it only where every decision taken from
-    /// the tree's content is checked against the live index again (parent
-    /// reuse checks `has_data`/`has_tree`), never for dedupe or for checking
-    /// a committed snapshot.
-    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
-        self.get_tree(id)
+    /// That is a read hint, never proof the repository holds the tree: a pack
+    /// marked for deletion may already be gone, and stock restic does not see
+    /// marked packs. Use it only where every decision taken from the tree's
+    /// content is checked against the live index again (parent reuse checks
+    /// `has_data`/`has_tree`), never for dedupe or for checking a committed
+    /// snapshot.
+    fn get_marked_trees(&self, _id: &TreeId) -> Vec<IndexEntry> {
+        Vec::new()
     }
 
     /// Check if the index contains the given data blob
@@ -163,27 +157,55 @@ pub trait ReadIndex {
     /// * `tpe` - The type of the blob
     /// * `id` - The id of the blob
     ///
+    /// Every indexed copy is tried in turn until one passes its id check.
+    ///
     /// # Errors
     ///
     /// * If the blob could not be found in the index
+    /// * If no indexed copy could be read (the last copy's error)
     fn blob_from_backend(
         &self,
         be: &impl DecryptReadBackend,
         tpe: BlobType,
         id: &BlobId,
     ) -> RusticResult<Bytes> {
-        self.get_id(tpe, id).map_or_else(
-            || {
-                Err(RusticError::new(
-                    ErrorKind::Internal,
-                    "Blob `{id}` with type `{type}` not found in index",
-                )
-                .attach_context("id", id.to_string())
-                .attach_context("type", tpe.to_string()))
-            },
-            |ie| ie.read_data(be, id),
-        )
+        read_first(be, &self.get_ids(tpe, id), id).unwrap_or_else(|| {
+            Err(RusticError::new(
+                ErrorKind::Internal,
+                "Blob `{id}` with type `{type}` not found in index",
+            )
+            .attach_context("id", id.to_string())
+            .attach_context("type", tpe.to_string()))
+        })
     }
+}
+
+/// Read `id` from the first of `entries` whose copy passes its id check.
+///
+/// Returns `None` when `entries` is empty, otherwise the first success or, if
+/// every copy failed, the last error (each failure is logged).
+pub(crate) fn read_first(
+    be: &impl DecryptReadBackend,
+    entries: &[IndexEntry],
+    id: &BlobId,
+) -> Option<RusticResult<Bytes>> {
+    let mut last = None;
+    for (n, entry) in entries.iter().enumerate() {
+        match entry.read_data(be, id) {
+            Ok(data) => return Some(Ok(data)),
+            Err(err) => {
+                if n + 1 < entries.len() {
+                    log::warn!(
+                        "cannot read blob {id} from pack {}, trying another copy: {}",
+                        entry.pack,
+                        err.display_log()
+                    );
+                }
+                last = Some(Err(err));
+            }
+        }
+    }
+    last
 }
 
 /// A trait for a global index
@@ -211,6 +233,10 @@ impl ReadIndex for GlobalIndex {
         self.index.get_id(tpe, id)
     }
 
+    fn get_ids(&self, tpe: BlobType, id: &BlobId) -> Vec<IndexEntry> {
+        self.index.get_ids(tpe, id)
+    }
+
     /// Get the total size of all blobs of the given type
     ///
     /// # Arguments
@@ -234,8 +260,8 @@ impl ReadIndex for GlobalIndex {
         self.index.has(tpe, id)
     }
 
-    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
-        self.index.get_parent_tree(id)
+    fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {
+        self.index.get_marked_trees(id)
     }
 }
 

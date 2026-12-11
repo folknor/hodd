@@ -96,7 +96,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         summary.backup_start = Zoned::now();
 
         let file_archiver = FileArchiver::new(be.clone(), index, indexer.clone(), config)?;
-        let tree_archiver = TreeArchiver::new(be.clone(), index, indexer.clone(), config, summary)?;
+        let tree_archiver = TreeArchiver::new(
+            be.clone(),
+            index,
+            indexer.clone(),
+            config,
+            summary,
+            parent.live_read_failures(),
+        )?;
 
         Ok(Self {
             file_archiver,
@@ -220,7 +227,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         })?;
 
         let stats = self.file_archiver.finalize()?;
-        let (id, mut summary) = self.tree_archiver.finalize(self.parent.tree_id())?;
+        let (id, mut summary, unrepaired) = self.tree_archiver.finalize(self.parent.tree_id())?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
         self.snap.tree = id;
@@ -233,6 +240,17 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         if !skip_identical_parent || Some(self.snap.tree) != self.parent.tree_id() {
             let id = self.be.save_file(&self.snap)?;
             self.snap.id = id.into();
+        }
+
+        if !unrepaired.is_empty() {
+            let sample: Vec<_> = unrepaired.iter().take(5).map(ToString::to_string).collect();
+            warn!(
+                "the backup's tree references {} tree(s) for which every live read failed \
+                 during this backup and no replacement was written (e.g. {}); run a \
+                 repository check",
+                unrepaired.len(),
+                sample.join(", ")
+            );
         }
 
         p.finish();

@@ -9,12 +9,20 @@ sweep, so there is no security-first section; the integrity items come first.
 
 Line numbers are as of the sweep; re-grep before editing.
 
-## UP15: Unchanged tree whose pack is unreadable is reused, not rewritten
+## UP16: `skip_if_unchanged` compares against the first parent root that loaded
 
-- Upstream: none (found while closing the "unchanged tree missing from the index" fix, rustic_core#631 first hunk).
-- Code: `crates/hodd-repo/src/archiver/parent.rs` `set_dir` (warns and skips a parent subtree that fails to load), `crates/hodd-repo/src/archiver/tree_archiver.rs` `backup_tree` (`!self.index.has_tree(&id)` guard).
-- Wrong here: if the index still lists a parent subtree but its pack is missing or unreadable, the read fails and is skipped, the rebuilt tree hashes to the same id, `has_tree` is true, and the new snapshot references the unreadable tree again.
-- Fix: open. The parent side would have to report "read failed" distinctly from "matched", and recovery must bypass index-based reuse and make later reads pick a usable pack (the index has one entry per blob).
+- Upstream: none (found while fixing unreadable parent trees).
+- Code: `crates/hodd-repo/src/archiver.rs` `archive` (`Some(self.snap.tree) != self.parent.tree_id()`), `crates/hodd-repo/src/archiver/parent.rs` `tree_id` (first successfully loaded root; failed roots are dropped).
+- Wrong here: with several parents, if the designated parent's root fails to load and the rebuilt root equals a later parent's root, the snapshot is skipped although it differs from the snapshot `snap.parent` names. hodd's worker does not set `skip_if_unchanged`, so it is latent.
+- Fix: compare against the selected primary snapshot's original root id, not the first loaded one.
+- Confidence: medium (static trace).
+
+## UP17: Live index files a mixed pack's blobs under its first blob's type
+
+- Upstream: inherited from rustic_core 0.14.0.
+- Code: `crates/hodd-repo/src/index/binarysorted.rs` `IndexCollector::extend` (`p.blob_type()` for every blob), unlike `MarkedTrees::extend`, which filters per blob.
+- Wrong here: a tree blob in a pack whose first blob is data is indexed as data, so `has_tree` and `get_ids` miss it (re-written, never read from there). Neither restic nor hodd writes mixed packs, so it only matters for foreign repositories.
+- Fix: classify each blob by its own type; keep pack-size accounting per pack.
 - Confidence: medium (static trace).
 
 ## UP5: Local backend listing swallows errors and returns a short or empty list

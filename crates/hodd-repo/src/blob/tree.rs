@@ -5,6 +5,7 @@ use std::{
     str::{self, Utf8Error},
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Deserializer};
 use serde_derive::Serialize;
 
@@ -17,7 +18,7 @@ use crate::{
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     impl_blobid,
-    index::ReadGlobalIndex,
+    index::{ReadGlobalIndex, read_first},
 };
 
 /// [`TreeErrorKind`] describes the errors that can come up dealing with Trees
@@ -44,6 +45,31 @@ pub struct Tree {
     ///
     /// This is usually sorted by `Node.name()`, i.e. by the node name as `OsString`
     pub nodes: Vec<Node>,
+}
+
+/// Whether the live index could serve a tree read by
+/// [`Tree::parent_from_backend`].
+#[derive(Debug)]
+pub(crate) enum LiveRead {
+    /// A live copy passed its id check.
+    Ok,
+    /// The live index lists no copy, so `has_tree` is false and a backup
+    /// writes the tree anyway.
+    NotListed,
+    /// The live index lists the tree, but no listed copy could be read. A
+    /// backup must not skip writing this id because `has_tree` says so.
+    /// `marked` holds the exact bytes if a marked-pack copy passed its id
+    /// check, so the tree can be written again even if the backup does not
+    /// rebuild it.
+    Failed { marked: Option<Bytes> },
+}
+
+fn not_in_index(id: TreeId) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::Internal,
+        "Tree ID `{tree_id}` not found in index",
+    )
+    .attach_context("tree_id", id.to_string())
 }
 
 /// Deserializes `Option<T>` as `T::default()` if the value is `null`
@@ -114,37 +140,45 @@ impl Tree {
         index: &impl ReadGlobalIndex,
         id: TreeId,
     ) -> RusticResult<Self> {
-        Self::from_entry(be, index.get_tree(&id), id)
+        let blob_id = BlobId::from(*id);
+        let data = read_first(be, &index.get_ids(BlobType::Tree, &blob_id), &blob_id)
+            .unwrap_or_else(|| Err(not_in_index(id)))?;
+        Self::from_json(&data)
     }
 
-    /// Like [`Tree::from_backend`], but locates the tree with
-    /// [`ReadIndex::get_parent_tree`](crate::index::ReadIndex::get_parent_tree),
-    /// so a parent tree held only by a pack a pruner marked can still be read.
-    /// For loading backup parents only.
+    /// Read a tree to use as a backup's parent.
+    ///
+    /// Tries every live copy, then copies in packs a pruner marked
+    /// ([`ReadIndex::get_marked_trees`](crate::index::ReadIndex::get_marked_trees)).
+    /// The returned [`LiveRead`] says whether the live index could serve the
+    /// tree, which a backup must know before it skips writing that id again.
     pub(crate) fn parent_from_backend(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         id: TreeId,
-    ) -> RusticResult<Self> {
-        Self::from_entry(be, index.get_parent_tree(&id), id)
+    ) -> (RusticResult<Self>, LiveRead) {
+        let blob_id = BlobId::from(*id);
+        let (data, live) = match read_first(be, &index.get_ids(BlobType::Tree, &blob_id), &blob_id)
+        {
+            Some(Ok(data)) => (Ok(data), LiveRead::Ok),
+            live_err => {
+                let marked = read_first(be, &index.get_marked_trees(&id), &blob_id);
+                let live = if live_err.is_some() {
+                    LiveRead::Failed {
+                        marked: marked.as_ref().and_then(|m| m.as_ref().ok()).cloned(),
+                    }
+                } else {
+                    LiveRead::NotListed
+                };
+                let data = marked.or(live_err).unwrap_or_else(|| Err(not_in_index(id)));
+                (data, live)
+            }
+        };
+        (data.and_then(|data| Self::from_json(&data)), live)
     }
 
-    fn from_entry(
-        be: &impl DecryptReadBackend,
-        entry: Option<crate::index::IndexEntry>,
-        id: TreeId,
-    ) -> RusticResult<Self> {
-        let data = entry
-            .ok_or_else(|| {
-                RusticError::new(
-                    ErrorKind::Internal,
-                    "Tree ID `{tree_id}` not found in index",
-                )
-                .attach_context("tree_id", id.to_string())
-            })?
-            .read_data(be, &BlobId::from(*id))?;
-
-        let tree = serde_json::from_slice(&data).map_err(|err| {
+    fn from_json(data: &[u8]) -> RusticResult<Self> {
+        let tree = serde_json::from_slice(data).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
                 "Failed to deserialize tree from JSON.",

@@ -47,7 +47,18 @@ in this directory, copied from upstream). hodd's changes are under the same term
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
-  (`ReadIndex::get_parent_tree`), so a pack rustic prune marked does not force a full
-  re-read below it. `get_id` and `has` stay live-only, so nothing dedupes against or
-  verifies a snapshot through a marked pack. Unlike upstream, marked data blobs are not
-  loaded. The unused `PackIndexes` iterator is removed.
+  (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
+  prune marked does not force a full re-read below it. `get_id`, `get_ids` and `has` stay
+  live-only, so nothing dedupes against or verifies a snapshot through a marked pack.
+  Unlike upstream, marked data blobs are not loaded. The unused `PackIndexes` iterator is
+  removed.
+- Indexed reads try every copy the index lists (`ReadIndex::get_ids`) until one passes its
+  id check, as restic does, instead of one arbitrary entry. `ReadIndex::get_tree` is gone.
+- A parent-matched directory is no longer assumed present: `backup_tree` still writes the
+  rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
+  parent tree, each later emission of that id is written again regardless of `has_tree`.
+  An emission skipped before the failure was seen is written at the end from a
+  marked-pack copy's bytes if one read; otherwise the backup warns that its tree still
+  references the id. Trees never read during the backup are trusted to the index, like
+  data blobs; finding those is a repository check's job. A matched directory node
+  without a subtree counts as new instead of panicking.

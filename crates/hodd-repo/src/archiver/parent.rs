@@ -1,14 +1,18 @@
 use std::{
     cmp::Ordering,
+    collections::HashMap,
     ffi::{OsStr, OsString},
+    sync::{Arc, Mutex},
 };
+
+use bytes::Bytes;
 
 use log::warn;
 
 use crate::{
     archiver::{TreeStackEmptyError, tree::TreeType},
     backend::{decrypt::DecryptReadBackend, node::Node},
-    blob::tree::{Tree, TreeId},
+    blob::tree::{LiveRead, Tree, TreeId},
     index::ReadGlobalIndex,
 };
 
@@ -32,6 +36,67 @@ pub struct Parent {
     ignore_ctime: bool,
     /// Ignore inode number when comparing nodes.
     ignore_inode: bool,
+    /// Parent trees no live copy of which could be read.
+    failures: LiveReadFailures,
+}
+
+/// Tree ids the live index lists but whose every listed copy failed to read
+/// during this backup, with the exact bytes of a marked-pack copy if one read.
+///
+/// `has_tree` cannot be trusted for these ids: skipping the write would make
+/// the new snapshot reference an unreadable blob again. The tree archiver
+/// writes every such id it emits, and at the end writes the marked bytes of
+/// any it did not.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveReadFailures(Arc<Mutex<HashMap<TreeId, Option<Bytes>>>>);
+
+impl LiveReadFailures {
+    pub(crate) fn record(&self, id: TreeId, marked: Option<Bytes>) {
+        // Marked bytes once read stay for the run: a later lookup that reads
+        // nothing must not discard what an earlier skip needs for repair.
+        let mut map = self.0.lock().unwrap();
+        let slot = map.entry(id).or_default();
+        if slot.is_none() {
+            *slot = marked;
+        }
+        drop(map);
+    }
+
+    /// Whether every live copy of `id` failed to read.
+    pub(crate) fn contains(&self, id: &TreeId) -> bool {
+        self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// Take every recorded failure.
+    pub(crate) fn take(&self) -> HashMap<TreeId, Option<Bytes>> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+/// Load a parent tree, recording in `failures` if no live copy could be read.
+/// A tree that cannot be read at all is skipped with a warning: the backup
+/// carries on without that parent and re-reads the files beneath it.
+fn load_parent_tree(
+    be: &impl DecryptReadBackend,
+    index: &impl ReadGlobalIndex,
+    failures: &LiveReadFailures,
+    tree_id: TreeId,
+) -> Option<Tree> {
+    let (tree, live) = Tree::parent_from_backend(be, index, tree_id);
+    if let LiveRead::Failed { marked } = live {
+        warn!("no live copy of parent tree {tree_id} could be read; this backup will not reuse it");
+        failures.record(tree_id, marked);
+    }
+    match tree {
+        Ok(tree) => Some(tree),
+        Err(err) => {
+            warn!(
+                "ignoring error when loading parent tree {tree_id}: {}",
+                err.display_log()
+            );
+            None
+        }
+    }
 }
 
 /// The result of a parent search.
@@ -92,21 +157,13 @@ impl Parent {
         ignore_ctime: bool,
         ignore_inode: bool,
     ) -> Self {
+        let failures = LiveReadFailures::default();
         // if tree_id is given, try to load tree from backend.
         let (trees, tree_ids) = tree_id
             .into_iter()
-            .filter_map(
-                |tree_id| match Tree::parent_from_backend(be, index, tree_id) {
-                    Ok(tree) => Some(((tree, 0), tree_id)),
-                    Err(err) => {
-                        warn!(
-                            "ignoring error when loading parent tree {tree_id:?}: {}",
-                            err.display_log()
-                        );
-                        None
-                    }
-                },
-            )
+            .filter_map(|tree_id| {
+                load_parent_tree(be, index, &failures, tree_id).map(|tree| ((tree, 0), tree_id))
+            })
             .unzip();
 
         Self {
@@ -115,7 +172,14 @@ impl Parent {
             stack: Vec::new(),
             ignore_ctime,
             ignore_inode,
+            failures,
         }
+    }
+
+    /// The trees this parent could not read from any live copy, shared with
+    /// the tree archiver so it writes them again.
+    pub(crate) fn live_read_failures(&self) -> LiveReadFailures {
+        self.failures.clone()
     }
 
     /// Returns the parent node with the given name.
@@ -222,20 +286,10 @@ impl Parent {
         new_ids.sort();
         new_ids.dedup();
 
+        let failures = &self.failures;
         let new_tree = new_ids
             .into_iter()
-            .filter_map(
-                |tree_id| match Tree::parent_from_backend(be, index, tree_id) {
-                    Ok(tree) => Some((tree, 0)),
-                    Err(err) => {
-                        warn!(
-                            "ignoring error when loading parent tree {tree_id}: {}",
-                            err.display_log()
-                        );
-                        None
-                    }
-                },
-            )
+            .filter_map(|tree_id| load_parent_tree(be, index, failures, tree_id).map(|t| (t, 0)))
             .collect();
         let old_tree = std::mem::replace(&mut self.trees, new_tree);
         self.stack.push(old_tree);
@@ -281,9 +335,15 @@ impl Parent {
     ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
-                let parent_result = self
-                    .is_parent(&node, &tree)
-                    .map(|node| node.subtree.unwrap());
+                // A matched directory node without a subtree is a damaged
+                // parent; treat the directory as new rather than panic.
+                let parent_result = match self.is_parent(&node, &tree) {
+                    ParentResult::Matched(p_node) => p_node
+                        .subtree
+                        .map_or(ParentResult::NotFound, ParentResult::Matched),
+                    ParentResult::NotFound => ParentResult::NotFound,
+                    ParentResult::NotMatched => ParentResult::NotMatched,
+                };
                 self.set_dir(be, index, &tree);
                 TreeType::NewTree((path, node, parent_result))
             }
@@ -346,6 +406,7 @@ mod tests {
             stack: Vec::new(),
             ignore_ctime: false,
             ignore_inode,
+            failures: LiveReadFailures::default(),
         };
 
         let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
