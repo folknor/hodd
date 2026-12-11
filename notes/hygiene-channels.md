@@ -23,9 +23,8 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
 ## CHN-002 - The worker protocol shares stdout with every linked crate
 
 Any `println!` in hodd-repo, hodd-source or a dependency corrupts the channel, and the
-supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicated pipe
-(an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
-`print!`/`println!` in the worker-linked crates. (hodd-run)
+supervisor's response is to `warn!` the whole line back. Proposed fix: `disallowed-macros`
+on `print!`/`println!` in the worker-linked crates. (hodd-run)
 
 ## CHN-028 - design.md does not describe the cache-initialisation warning
 

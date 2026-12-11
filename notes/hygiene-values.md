@@ -46,10 +46,9 @@ no injection point:
   retry tests must wait), `complete()`'s phase budget, the volume buffers, and the test's
   60 × 1 s poll.
 
-`check-config` prints neither the durations nor `vss`, `vss-writers`, `tags`,
-`no-start-after`, `event-log` or the URL. Proposed fix: a tunables struct per crate
-(`run::Tuning`, `RepoTunables`, `DataPathTuning`, `SnapshotOptions` extended), handed down,
-and `check-config --json` dumping the validated `Config` via `Serialize`. **Enforce:**
+Proposed fix: a tunables struct per crate
+(`run::Tuning`, `RepoTunables`, `DataPathTuning`, `SnapshotOptions` extended), handed down.
+**Enforce:**
 partly; a text rule that `Duration`/size `const`s and `Duration::from_*` live only in those
 modules. The hunters differ on whether that is too noisy (hodd-run says it is, repo-storage
 and vss-tooling propose it). (all six scopes)
@@ -85,10 +84,3 @@ Still open, waiting on the owner:
   Check which is current.
 
 (vss-tooling, hodd-source, wave-2 docs pass)
-
-## VAL-043 - The lint package lists are manual because brokkr cannot exclude a package
-
-`brokkr.toml` now says why both Windows lint sweeps list their packages by hand: brokkr's
-`[[lint_sweep]]` schema has no workspace-minus-exclusions form. A new Windows-bearing crate is
-not linted until someone adds it. This is blocked on that brokkr capability (filed in bz); when
-it lands, switch to the workspace selection with `vss-bindgen` excluded. (vss-tooling)

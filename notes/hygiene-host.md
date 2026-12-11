@@ -22,11 +22,13 @@ are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
 
 ## HOST-001 - `brokkr.toml` hard-codes one checkout's absolute path
 
-`AR_x86_64_pc_windows_msvc` is still an absolute path into one checkout. A comment in
-`brokkr.toml` now records why, along with the `CC=true` PATH assumption: brokkr passes
-`lint_sweep.env` values literally and has no project-root variable or config-relative path
-resolution. This is blocked on that brokkr capability; once brokkr has it, switch to a
-relative path. (vss-tooling, hodd-operator, repo-storage)
+`AR_x86_64_pc_windows_msvc` is still an absolute path into one checkout, so another clone
+fails in the cc-rs build scripts or silently runs the first checkout's stub. Verified: brokkr
+expands `{root}` only in fixture_lint env (tried in the lint sweep, cc-rs got the literal
+text); AR cannot be `true` (cc-rs needs the archive file); a relative path fails because build
+scripts run in the dependency's directory. A cargo `[env]` relative variable fed through
+`sh -c` would work but is a workaround of brokkr, rejected. Blocked on brokkr#253; once it
+lands, switch to `{root}`-relative. (vss-tooling, hodd-operator, repo-storage)
 
 ## HOST-003 - Tree blobs depend on the host time zone
 

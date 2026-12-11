@@ -57,6 +57,12 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
   `EventLog\Application\hodd` registry key, because an unregistered source fails silently
   ("description cannot be found").
 
+- `check-config` prints neither the durations nor `vss`, `vss-writers`, `tags`,
+  `no-start-after`, `event-log` or the URL. A `check-config --json` dumping the validated
+  `Config` via `Serialize` would show them.
+- Move the worker protocol off stdout onto a dedicated pipe (an inherited handle or fd 3), so
+  that no linked crate's output can reach the channel.
+
 ## Open questions for the owner
 
 - Alternate data streams: restic's format has no place for them.
