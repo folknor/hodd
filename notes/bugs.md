@@ -81,15 +81,30 @@ it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow a
 it is not a reparse point and has the discovered file id), not more resolver logic.
 (vss-tooling)
 
-## BUG-142 - A freshly created state directory is never made durable
+## BUG-145 - The registered task limit goes stale when `max-runtime` grows
 
-`lock::acquire` (lock.rs) creates the state directory and any missing ancestors with
-`create_dir_all` and syncs none of them. Every journal durability step (the binding's
-replace, `Journal::confirm_binding`) syncs only the state directory itself, and
-`hodd_repo::durable` states that its guarantee assumes the containing directory's own
-entry is already durable. A crash soon after the first run on a new host can therefore
-lose the whole state directory, binding and committed entries with it, though every sync
-inside it succeeded. Fix on Unix: sync each created directory's parent up to an existing
-ancestor (also on a retry, when an earlier creation may be visible but unsynced). Windows
-documents no directory flush, so there the durable state directory stays a stated
-prerequisite (or is created by a staging-name, write-through rename). (hodd-run)
+`ps/register-task.ps1` sets `ExecutionTimeLimit` once, but `backup` rereads the config on
+every run. Design §6.5, the script and the human `check-config` report now tell the
+operator to re-register after raising `max-runtime`; nothing enforces it, so a forgotten
+re-registration still lets Task Scheduler kill a run the config permits, with no status.
+Fix (needs the run-start path in `commands.rs`/`supervisor.rs`): the script puts the limit
+on the task's command line (e.g. `backup --config X --task-time-limit-minutes N`, both from
+one `check-config` value), and `backup`, after the run lock and early exits but before
+hooks, repository, VSS or worker, refuses with a fatal status when
+`report::task_time_limit_minutes(max-runtime)` exceeds N, naming both values and the
+re-registration step. Refuse, not clamp: a clamp would need `cleanup-budget` revalidated
+and both deadlines recomputed. The refusal must not run `always-after` hooks, which
+`finish()` currently runs on fatal exits. Manual runs without the flag are unchecked.
+(hodd-operator)
+
+## BUG-155 - The 30-minute task margin is not a guaranteed shutdown bound
+
+The registered task's `ExecutionTimeLimit` is `max-runtime` plus 30 minutes, which reads as
+the slack for a run to shut down after its soft deadline. It is not a bound: the VSS release
+waits after the deadline are capped by `vss-cleanup-timeout` and the close grace, not by the
+run deadline or the task limit, so a run can still be killed by Task Scheduler mid-release with
+no status written. Raised by the codex partner while narrowing the registered-task-limit
+entry; not verified against the code. Sites: the release path in `crates/hodd/src/vss.rs` and
+`supervisor.rs`, `report::task_time_limit_minutes`, design §6.2 and §6.5. Fix: either bound the
+post-deadline cleanup waits so they always fit inside the margin, or state in the design that
+the margin is best effort and what is lost when it runs out. (hodd-run)
