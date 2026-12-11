@@ -202,6 +202,61 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
         .collect()
 }
 
+/// Hook directories kept under `<state-dir>/runs`, the current run's included.
+pub const KEPT_RUN_DIRS: usize = 30;
+
+/// Keeps the [`KEPT_RUN_DIRS`] hook directories with the newest modification time, always
+/// including `current`'s, and removes the rest (design §4: their logs and manifests are
+/// disposable). Only real directories named by a run id are touched; a `runs` that is
+/// itself a link or junction is left alone. Best effort: failures are logged.
+pub fn prune_run_dirs(runs: &Path, current: &str) {
+    match std::fs::symlink_metadata(runs) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            log::warn!("not pruning {}: not a plain directory", runs.display());
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log::warn!("not pruning {}: {e}", runs.display());
+            return;
+        }
+    }
+    let entries = match std::fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("not pruning {}: {e}", runs.display());
+            return;
+        }
+    };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            name != OsStr::new(current)
+                && name
+                    .to_str()
+                    .is_some_and(|n| uuid::Uuid::try_parse(n).is_ok())
+        })
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            // `DirEntry::metadata` does not follow links: links and junctions are skipped.
+            meta.is_dir()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    let keep = KEPT_RUN_DIRS.saturating_sub(1);
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    for (_, path) in dirs.drain(keep..) {
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            log::warn!("removing old hook directory {}: {e}", path.display());
+        }
+    }
+}
+
 /// Runs one hook within its timeout and the remaining run budget, plus a bounded wait
 /// for its exit after a kill. `roots` are the configured backup roots, which bound the
 /// manifest's artifact paths. `None` when an interrupt came before the hook's process
@@ -242,6 +297,10 @@ pub fn run(
                 }
             }
         }
+        // The hook writes its log directly, with no byte cap: a cap needs a pipe and a
+        // copier whose end of file waits on every descendant holding the handle, a new
+        // way to hang, for output of a program the operator configured. Old logs go with
+        // their run directory (`prune_run_dirs`).
         let log = std::fs::File::create(&log_path).context("creating hook output file")?;
         let stdout = log.try_clone().context("duplicating hook output file")?;
         let mut cmd = Command::new(program);
@@ -372,6 +431,37 @@ mod tests {
             timeout: Duration::from_secs(timeout),
             on_failure: OnFailure::Abort,
             manifest,
+        }
+    }
+
+    #[test]
+    fn old_run_dirs_are_pruned_keeping_the_current_one() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = d.path().join("runs");
+        let current = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(runs.join(&current)).unwrap();
+        let file = std::fs::File::open(runs.join(&current)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..KEPT_RUN_DIRS + 3 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = runs.join(&id);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("h.log"), b"x").unwrap();
+            let age = std::time::Duration::from_secs(1000 - n as u64);
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            ids.push(id);
+        }
+        std::fs::create_dir(runs.join("not-a-run")).unwrap();
+        prune_run_dirs(&runs, &current);
+        assert!(runs.join(&current).is_dir());
+        assert!(runs.join("not-a-run").is_dir());
+        // The oldest four go; the newest KEPT_RUN_DIRS - 1 stay beside the current run.
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }
     }
 

@@ -52,6 +52,12 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     rewritten: HashSet<TreeId>,
     /// Trees skipped because the index lists them, with rebuilt bytes where
     /// the retention budget allowed.
+    ///
+    /// Backup-sized state on purpose: one entry per distinct skipped tree, the
+    /// same order as the tree entries the index already holds. No subset can be
+    /// dropped early, since a tree can enter `failures` after its skip (another
+    /// directory with the same content is archived first). Bounding it would
+    /// mean spilling membership and repair bytes to disk, not forgetting them.
     skipped: HashMap<TreeId, Option<Bytes>>,
     skipped_bytes: usize,
 }

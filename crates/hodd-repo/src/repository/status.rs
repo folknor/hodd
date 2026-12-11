@@ -1,5 +1,8 @@
 use crate::{
-    Id, backend::decrypt::DecryptBackend, crypto::aespoly1305::Key, index::GlobalIndex,
+    Id,
+    backend::{cache::Cache, decrypt::DecryptBackend},
+    crypto::aespoly1305::Key,
+    index::GlobalIndex,
     repofile::ConfigFile,
 };
 
@@ -35,6 +38,8 @@ pub struct OpenStatus {
     pub(super) config: ConfigFile,
     /// Key files the password open passed over, with why (`Repository::passed_over_keys`)
     pub(super) passed_over: Vec<(Id, String)>,
+    /// The disk cache in use, for evicting packs no index names (`Repository::to_indexed_ids`)
+    pub(super) cache: Option<Cache>,
 }
 
 impl Open for OpenStatus {

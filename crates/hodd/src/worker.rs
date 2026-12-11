@@ -55,6 +55,9 @@ impl RusticProgress for Errors {
             Some(i) => format!("{during} {i}: {message}"),
             None => format!("{during}: {message}"),
         };
+        // Every error is logged, beyond the sample status keeps: the log is the only
+        // full record of which files this backup missed. It is a stream to the
+        // inherited stderr, not state hodd keeps; retention belongs to its sink.
         log::warn!("{line}");
         self.0
             .lock()

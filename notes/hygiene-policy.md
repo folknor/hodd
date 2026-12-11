@@ -51,25 +51,24 @@ repo-datapath, vss-tooling, hodd-source)
 
 ## POL-020 - State that grows without bound
 
-- `runs.jsonl` is append-only, and `latest()` parses all of it every run. Compact it.
-- `<state>/runs/<id>/` is never pruned, and hook logs have no size cap. Add retention.
+- Compacted `runs.jsonl` still keeps every committed-complete entry, one line per good run:
+  entries name no repository, so none can be proven stale (the bugs document has the
+  repository-identity gap).
 - `.status.json.tmp-<uuid>` files a crash leaves between creation and rename are never
-  swept (failed writes remove theirs).
-- The supervisor's `warnings` is uncapped, and `status.json` grows with it.
-- `sql-backup.ps1` keeps the `.bak` of every database ever seen. Stale ones are backed up
-  nightly and are not in the manifest.
-- The cache never evicts packs (only snapshot and index files are purged), not even after a
-  prune, and never removes other repository-id directories. Proposed fix: purge packs
-  against `list(Pack)`.
-- `TreeArchiver::skipped` holds every unchanged tree id (possibly millions) for a rare
-  repair. `LiveReadFailures` holds whole tree `Bytes` per failure.
-- Worker per-file errors are logged at warn even beyond the 20 kept, which can be 10^6 lines.
-- Supervisor stdout reader: `lines()` has no length cap, and the mpsc channel is unbounded.
-- Open directory handles: every `BackupFile` holds its parent's `Arc` handle, bounded only by
-  hodd-repo's read-ahead. Directory listings are held whole per stack level.
-- In-flight chunk memory is about `chunk_max` times the pariter windows, now fixed caps in
-  hodd-repo `parallelism.rs` rather than core-count-sized; nothing bounds the chunk size
-  itself beyond the repository's chunker settings.
+  swept. No sweep is safe: a status file's writers are tied to one run lock only by a
+  config comment, so another writer's live temp cannot be told from a leftover, and an age
+  cut-off can still hit a suspended writer. Needs a reserved temp namespace and a lock on
+  the status directory.
+- `sql-backup.ps1` leaves a run-id-named `<db>.<run>.bak.partial` for every failed or killed
+  attempt, so a database that keeps failing grows the stage per run. Removing one needs
+  evidence from SQL Server that its BACKUP has stopped.
+- Supervisor stdout reader: a protocol line has no length cap, the mpsc channel is
+  unbounded, and `drain()` empties the queue before the clock and interrupt are checked.
+  `WorkerResult.artifacts` has one reply per manifest artifact. A bounded frame and queue
+  would need a truncated frame to mark the report incomplete, and a full queue must not
+  deadlock the reader join.
+- Journal warnings (one per unreadable line) and preflight repository warnings are
+  buffered whole before `Diagnostics` caps them.
 
-(hodd-operator, hodd-run, repo-storage, repo-datapath, hodd-source)
+(hodd-run, hodd-operator)
 

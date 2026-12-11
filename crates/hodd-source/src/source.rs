@@ -241,6 +241,12 @@ fn io_error(original: &Path, during: &str, e: io::Error) -> Box<RusticError> {
         .attach_context("during", during.to_string())
 }
 
+/// One open directory of the walk. Every active ancestor keeps its handle and its whole
+/// sorted listing, so handles grow with depth and listing memory with the active frames'
+/// sizes; one wide directory, or several wide ancestors at once, can dominate. Sorted
+/// traversal needs ordered entries, and an in-memory listing per level is this walker's
+/// choice for that. Handles pinned by files queued to the archiver (each `BackupFile`
+/// holds its parent's `Dir`) are bounded by hodd-repo's fixed read-ahead window.
 struct Frame {
     original: PathBuf,
     read: PathBuf,

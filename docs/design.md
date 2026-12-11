@@ -473,7 +473,11 @@ event-log = true
   unknown key, a key of the other backend or a bad value is a load error naming
   `[repository.options]` and the key. `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
-  and the repository cache), `[status] file` defaults to `<state-dir>\status.json`. Status
+  and the repository cache). Hook directories are disposable: at the
+  end of each run hodd keeps the 30 run-id directories with the newest modification time
+  (the current run's always among them) and removes the rest, so a hook must not keep
+  anything it needs later in its working directory. A hook log has no size cap.
+  `[status] file` defaults to `<state-dir>\status.json`. Status
   writes are serialised by the run lock in the state directory, so two configs that set
   the same explicit `[status] file` must share one state directory; configs with
   different state directories must not share a status file.
@@ -652,7 +656,13 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    (state `started`) **before** anything else. This journal, not `status.json`, is the
    record of unresolved runs. The journal is read straight after that append, so every
    status the run writes, including one for a run that fails before it reaches the
-   repository, carries `last_success` and `unresolved_runs` from it.
+   repository, carries `last_success` and `unresolved_runs` from it. After publishing
+   status, a run whose history read and appends all succeeded compacts the journal once
+   enough lines are droppable: a fresh read is rewritten (synced temp, durable replace)
+   with the latest entry of every unresolved and every committed-complete run, in
+   first-appearance order; superseded lines, runs resolved `not` or partial, and
+   unreadable lines go. Committed-complete entries are all kept, since entries name no
+   repository and one state directory may serve several.
 2. Reconcile: every journal entry still in `started` or `unknown` (a hard kill leaves
    `started`) is looked up by its exact `hodd-run=<id>` tag. A match is recorded as
    commit evidence only (`committed`, quality read from that snapshot's `summary`). No
@@ -759,7 +769,8 @@ As built (M1):
 - Journal damage (a malformed line, such as a torn write, or one that is not UTF-8) is a
   status warning naming the line number; the readable entries are still used for
   reconciliation, parent selection and the status history fields. Only a journal that
-  cannot be read at all skips all three, with a warning.
+  cannot be read at all skips all three, with a warning. The next compaction drops the
+  damaged lines, so the warning does not repeat after it.
 - Walk notes (blocked mount folders, metadata-only entries, unreadable security
   descriptors or EAs, omitted timestamps, ...) are reported per kind: one status warning
   each, with the full count and a few sample paths. The dropped-SACL note is run-level
@@ -878,6 +889,10 @@ fields defined as optional or defaulted.
 `errors` lists all run-level diagnostics first, followed by up to 20 worker scan/read
 messages. If any worker messages were omitted, the final entry is
 `N more file errors not shown`. The array may therefore contain more than 20 entries.
+
+`warnings` keeps the first 50 run warnings (all are logged); if more were recorded, the
+next entry is `N more warnings not shown. See the log for details.`, followed by the
+cache-write and REST-retry count lines when nonzero.
 
 VSS adds `vss_release` (`completed` | `aborted` | `unfinished` | `left` |
 `failed`, omitted when there is no release outcome to report), `writers` entries with
@@ -1072,7 +1087,10 @@ holds), and only indexes, snapshots and tree packs fill the cache; data packs, k
 the config never do. A buffered whole-pack read carries no blob type, so it reuses a
 cached copy only after verifying its id and never admits a new one. Streaming whole
 reads and unchecked range reads bypass the cache, and a removal evicts any copy the
-cache may hold. A cache miss on a tree pack streams the whole pack
+cache may hold. As in restic, a successful index load evicts every pack that was cached
+before the load and that no index file names (live or prune-marked), so packs a prune
+deleted do not stay forever; it is best effort and only costs cache hits. Directories of
+other repository ids under the cache root are never removed. A cache miss on a tree pack streams the whole pack
 through its hash into a temporary cache file and keeps only the requested range in
 memory, so a fill costs the range, not the pack; whole files that are returned
 (indexes, snapshots, keys, config) are still held whole. The readback after `write_new` compares

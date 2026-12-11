@@ -96,6 +96,12 @@ foreach ($db in $Databases) {
 }
 $conn.Close()
 
+# Do not remove final <db>.bak files of databases not backed up this run. A dropped,
+# renamed or offline database's last verified .bak may be the newest copy of it, and
+# deleting it here loses it once snapshot retention expires. An unchanged file costs hodd a
+# metadata match per night; the stage grows per database ever backed up, an operator
+# action, not per run. Remove them by hand when they are no longer wanted.
+#
 # Do not sweep partials from earlier runs. A killed hook may leave SQL Server writing one;
 # deleting it can discard a still-running backup, and even a sharing violation would fail
 # this hook before its manifest is written. Remove leftovers manually after confirming that

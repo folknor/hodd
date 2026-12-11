@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use bytes::Bytes;
 
 use crate::{
-    RepositoryWarning,
+    Id, RepositoryWarning,
     backend::{
         BackendFile,
         decrypt::{DecryptReadBackend, ListedFile},
@@ -224,6 +224,7 @@ impl GlobalIndex {
         be: &impl DecryptReadBackend,
         p: &Progress,
         mut collector: IndexCollector,
+        unreferenced: &mut HashSet<Id>,
     ) -> RusticResult<Self> {
         p.set_title("reading index...");
         for index in be.stream_all::<IndexFile>(p)? {
@@ -232,6 +233,14 @@ impl GlobalIndex {
                 // Missing index entries can change which blobs are trusted for backup.
                 ListedFile::Unreadable(_, err) => return Err(err),
             };
+            for pack in index
+                .packs
+                .iter()
+                .chain(&index.packs_to_delete)
+                .chain(&index.packs_to_recover)
+            {
+                _ = unreferenced.remove(&*pack.id);
+            }
             collector.extend(index.packs);
             // Packs a pruner (rustic) marked stay out of the index proper;
             // their trees are kept only as parent read hints.
@@ -255,7 +264,17 @@ impl GlobalIndex {
     ///
     /// * If the index could not be read
     pub fn only_full_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new())
+        Self::new_from_collector(be, p, IndexCollector::new(), &mut HashSet::new())
+    }
+
+    /// [`GlobalIndex::only_full_trees`], also removing from `unreferenced` every pack id
+    /// an index file names (live, delete-marked or recover-marked).
+    pub(crate) fn only_full_trees_with_unreferenced(
+        be: &impl DecryptReadBackend,
+        p: &Progress,
+        unreferenced: &mut HashSet<Id>,
+    ) -> RusticResult<Self> {
+        Self::new_from_collector(be, p, IndexCollector::new(), unreferenced)
     }
 }
 

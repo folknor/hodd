@@ -18,7 +18,33 @@ pub(crate) enum ChunkerParams {
     FixedSize(NonZeroUsize),
 }
 
+/// Largest data chunk a backup will produce. Restic's chunker stops at 8 MiB; rustic lets a
+/// repository config choose its own sizes, and every file reader and compressor holds a
+/// chunk in flight (`parallelism.rs`), so an unchecked value set by mistake can exhaust
+/// memory. This bounds the length of one emitted chunk, not total backup memory.
+pub(crate) const MAX_BACKUP_CHUNK: usize = 64 * crate::units::MIB_USIZE;
+
 impl ChunkerParams {
+    /// [`ChunkerParams::from_config`], refusing chunk sizes above [`MAX_BACKUP_CHUNK`].
+    /// Only writing new data needs the ceiling: listing and reading such a repository
+    /// stay possible.
+    pub(crate) fn for_backup(config: &ConfigFile) -> RusticResult<Self> {
+        let params = Self::from_config(config)?;
+        let max = match &params {
+            Self::Rabin { sizes, .. } => sizes.max_size(),
+            Self::FixedSize(size) => size.get(),
+        };
+        if max > MAX_BACKUP_CHUNK {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "The repository's maximum chunk size {max} exceeds the {limit} bytes hodd backs up with.",
+            )
+            .attach_context("max", max.to_string())
+            .attach_context("limit", MAX_BACKUP_CHUNK.to_string()));
+        }
+        Ok(params)
+    }
+
     pub(crate) fn from_config(config: &ConfigFile) -> RusticResult<Self> {
         match config.chunker() {
             Chunker::Rabin => RabinParams::new(

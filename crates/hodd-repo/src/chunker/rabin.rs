@@ -27,6 +27,11 @@ pub(crate) struct RabinParams {
 }
 
 impl RabinParams {
+    /// The largest chunk this chunker emits.
+    pub(super) fn max_size(&self) -> usize {
+        self.max_size
+    }
+
     pub(super) fn new(
         chunk_size: usize,
         chunk_min_size: usize,

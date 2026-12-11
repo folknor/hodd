@@ -143,7 +143,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         parent: Parent,
         mut snap: SnapshotFile,
     ) -> RusticResult<Self> {
-        let chunker = ChunkerParams::from_config(config)?;
+        let chunker = ChunkerParams::for_backup(config)?;
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = ZonedDateTime::now();

@@ -80,3 +80,15 @@ then followed by the OS in the snapshot to wherever the new reparse point leads.
 it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow and check
 it is not a reparse point and has the discovered file id), not more resolver logic.
 (vss-tooling)
+
+## BUG-124 - Journal entries name no repository, but a state directory can serve several
+
+Nothing binds a state directory to one repository: configs that share a status file must
+share a state directory (config.rs `StatusConfig::file`), and each config names its own
+repository. `runs.jsonl` entries carry no repository identity, so a run against repository B
+reconciles A's `started`/`unknown` runs against B's complete listing and records them `not`
+(supervisor.rs `reconcile`); B's good runs satisfy A's `last_success` freshness; and parent
+selection mixes both. The same gap is why journal compaction must keep every good entry
+forever (one line per successful run). Fix: either bind the state directory to one repository
+id and refuse another, or record the repository id on every entry once the repository is open
+(a `started` entry predates the open, so it needs an "identity unknown" form). (hodd-run)

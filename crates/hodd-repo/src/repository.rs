@@ -5,11 +5,12 @@ pub(crate) mod status;
 pub use status::*;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use log::info;
+use log::{info, warn};
 
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
@@ -390,6 +391,7 @@ impl<S> Repository<S> {
             dbe,
             config,
             passed_over: Vec::new(),
+            cache,
         };
 
         Ok(Repository {
@@ -473,8 +475,47 @@ impl<S: Open> Repository<S> {
     ///
     /// This saves only the `Id`s for data blobs. Therefore, not all operations are possible on the repository.
     /// However, operations which add data are fully functional.
+    ///
+    /// With a disk cache, a successful load also evicts cached packs that no index file
+    /// names, as restic does after loading its index: the cache admits tree packs and
+    /// nothing else ever removes them, so packs a prune deleted would stay forever.
+    /// Candidates are the packs cached before the load, so a pack another process fills
+    /// meanwhile is not a candidate. Eviction is best effort and only costs cache hits;
+    /// a copy another process refills between the load and the removal can still go.
     pub fn to_indexed_ids(self) -> RusticResult<Repository<IndexedIdsStatus>> {
-        let index = GlobalIndex::only_full_trees(self.dbe(), &self.progress_counter(""))?;
+        let cache = self.status.open_status().cache.clone();
+        let mut unreferenced: HashSet<Id> = cache
+            .as_ref()
+            .and_then(|cache| {
+                cache
+                    .list_with_size(FileType::Pack)
+                    .inspect_err(|err| {
+                        warn!(
+                            "cache: cannot list cached packs, none evicted: {}",
+                            err.display_log()
+                        );
+                    })
+                    .ok()
+            })
+            .map_or_else(HashSet::new, |list| list.into_keys().collect());
+        let index = GlobalIndex::only_full_trees_with_unreferenced(
+            self.dbe(),
+            &self.progress_counter(""),
+            &mut unreferenced,
+        )?;
+        if let Some(cache) = &cache {
+            for id in &unreferenced {
+                if let Err(err) = cache.remove(FileType::Pack, id) {
+                    warn!(
+                        "cache: cannot evict unindexed pack {id}: {}",
+                        err.display_log()
+                    );
+                }
+            }
+            if !unreferenced.is_empty() {
+                info!("cache: evicted {} packs no index names", unreferenced.len());
+            }
+        }
         Ok(self.into_indexed_ids_with_index(index))
     }
 
@@ -595,6 +636,35 @@ mod tests {
         repo.be
             .write_new(FileType::Config, &hash(&stored), stored.into())?;
         Ok(repo.open(&credentials).unwrap_err().display_log())
+    }
+
+    #[test]
+    fn index_load_evicts_cached_packs_no_index_names() -> RusticResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
+        let backends = RepositoryBackends::new(Arc::new(backend));
+        let opts = RepositoryOptions::default().cache_dir(cache_root.path());
+        let repo = Repository::new(&opts, &backends)?;
+        let key = Key::new();
+        let credentials = Credentials::master_key(&key.bytes());
+        repo.be.create()?;
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY);
+        let stored = key.encrypt_data(&serde_json::to_vec(&config).unwrap())?;
+        repo.be
+            .write_new(FileType::Config, &hash(&stored), stored.into())?;
+        let repo = repo.open(&credentials)?;
+        let cache = repo.status.open_status().cache.clone().unwrap();
+        let stale = Id::random();
+        cache.write_bytes(
+            FileType::Pack,
+            &stale,
+            &bytes::Bytes::from_static(b"pack").into(),
+        )?;
+        assert!(cache.path(FileType::Pack, &stale).exists());
+        let _indexed = repo.to_indexed_ids()?;
+        assert!(!cache.path(FileType::Pack, &stale).exists());
+        Ok(())
     }
 
     #[test]

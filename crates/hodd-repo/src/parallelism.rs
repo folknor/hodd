@@ -26,6 +26,10 @@
 //! Each pariter map gets a window (its `buffer_size`) equal to its thread count, so a map
 //! holds at most that many items between being submitted and yielded, in place of
 //! pariter's default of twice the thread count.
+//!
+//! Data chunks in flight scale with these windows times the repository's maximum chunk
+//! size, which a backup refuses above `chunker::MAX_BACKUP_CHUNK`. Trees and pack
+//! assembly have their own sizing.
 
 use std::{num::NonZeroUsize, sync::OnceLock, thread::available_parallelism};
 

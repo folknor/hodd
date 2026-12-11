@@ -64,6 +64,8 @@ struct Run<'a> {
     hooks: Vec<crate::status::HookStatus>,
     artifacts: Vec<Artifact>,
     entries: Vec<Entry>,
+    /// The history read and every append of this run succeeded, so compaction may run.
+    journal_intact: bool,
     /// The live snapshot set, from step 4 until step 8.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
@@ -238,7 +240,9 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // writes keeps `last_success` and `unresolved_runs`: a repository that cannot be
     // reached says nothing about earlier runs. Reconciliation and parent selection
     // still wait for a usable snapshot listing.
-    let (entries, journal_warnings) = match journal.latest() {
+    let history = journal.latest();
+    let journal_intact = history.is_ok();
+    let (entries, journal_warnings) = match history {
         Ok(read) => (read.entries, read.warnings),
         Err(e) => (
             Vec::new(),
@@ -266,6 +270,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         hooks: Vec::new(),
         artifacts: Vec::new(),
         entries,
+        journal_intact,
         vss_set: None,
         vss_release: None,
         writers: Vec::new(),
@@ -731,6 +736,7 @@ impl Run<'_> {
             };
             e.reconciled = true;
             if let Err(err) = self.journal.append(&e) {
+                self.journal_intact = false;
                 self.diagnostics
                     .warn(format!("recording reconciliation for run {id}: {err:#}"));
                 continue;
@@ -1146,6 +1152,7 @@ impl Run<'_> {
         e.snapshot_id.clone_from(&self.snapshot_id);
         e.quality = self.quality;
         if let Err(err) = self.journal.append(&e) {
+            self.journal_intact = false;
             self.diagnostics.error(format!("journal: {err:#}"));
         }
         if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == self.run_id) {
@@ -1225,6 +1232,14 @@ impl Run<'_> {
                 }
             }
         }
+        // Housekeeping after the outcome is published: it may be slow or fail, and
+        // neither changes how the run ended.
+        if self.journal_intact
+            && let Err(err) = self.journal.compact()
+        {
+            log::warn!("run {}: compacting the journal: {err:#}", self.run_id);
+        }
+        hooks::prune_run_dirs(&self.cfg.runs_dir(), &self.run_id);
         log::info!(
             "run {} finished: exit {}, commit {}, quality {}",
             self.run_id,
@@ -1295,10 +1310,15 @@ mod diagnostics {
 
     use crate::status::Status;
 
+    /// Warnings kept for `status.json`; every one is still logged. The count bounds the
+    /// stored list, not the length of each message.
+    pub(super) const MAX_WARNINGS: usize = 50;
+
     #[derive(Default)]
     pub(super) struct Diagnostics {
         errors: Vec<String>,
         warnings: Vec<String>,
+        omitted_warnings: u64,
         cache_write_failures: u64,
         rest_retries: u64,
     }
@@ -1317,7 +1337,11 @@ mod diagnostics {
 
         pub(super) fn warn(&mut self, message: String) {
             log::warn!("{message}");
-            self.warnings.push(message);
+            if self.warnings.len() < MAX_WARNINGS {
+                self.warnings.push(message);
+            } else {
+                self.omitted_warnings += 1;
+            }
         }
 
         pub(super) fn repository_warning(&mut self, warning: RepositoryWarning) {
@@ -1343,6 +1367,12 @@ mod diagnostics {
                 log::error!("{message}");
                 status.errors.push(message);
             }
+            if self.omitted_warnings > 0 {
+                self.warnings.push(format!(
+                    "{} more warnings not shown. See the log for details.",
+                    self.omitted_warnings
+                ));
+            }
             if self.cache_write_failures > 0 {
                 self.warnings.push(format!(
                     "Repository cache write failures: {}. See the log for details.",
@@ -1363,6 +1393,30 @@ mod diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_warnings_are_capped_with_an_omitted_count() {
+        let mut d = diagnostics::Diagnostics::default();
+        for n in 0..diagnostics::MAX_WARNINGS + 7 {
+            d.warn(format!("w{n}"));
+        }
+        d.repository_warning(hodd_repo::RepositoryWarning::RestRetry);
+        let mut st = Status::new(
+            "h".into(),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            0,
+            Commit::Not,
+        );
+        d.write_status(&mut st, Vec::new(), 0);
+        assert_eq!(st.warnings.len(), diagnostics::MAX_WARNINGS + 2);
+        assert_eq!(
+            st.warnings[diagnostics::MAX_WARNINGS],
+            "7 more warnings not shown. See the log for details."
+        );
+        assert!(st.warnings[diagnostics::MAX_WARNINGS + 1].starts_with("Repository REST retries"));
+    }
 
     /// A worker that exited on its own and was read to the end.
     fn exited() -> WorkerOutcome {

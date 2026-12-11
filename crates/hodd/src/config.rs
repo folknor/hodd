@@ -465,8 +465,12 @@ impl Config {
         })
     }
 
+    pub fn runs_dir(&self) -> PathBuf {
+        self.state_dir.join("runs")
+    }
+
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
-        self.state_dir.join("runs").join(run_id)
+        self.runs_dir().join(run_id)
     }
 
     pub fn cache_dir(&self) -> PathBuf {

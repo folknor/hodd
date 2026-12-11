@@ -501,6 +501,11 @@ impl Cache {
             .attach_context("id", id.to_string())
         })?;
 
+        // Directories of other repository ids are never removed. One cache root can serve
+        // several live repositories (configs may share a state directory), `hodd
+        // snapshots` opens the cache without the run lock, and with no lease an age stamp
+        // shows only when a directory was last used, not that nobody is using it now.
+        // They grow per repository ever opened here, not per run.
         path.push(id.to_hex());
 
         fs::create_dir_all(&path).map_err(|err| {

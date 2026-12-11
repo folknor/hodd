@@ -57,6 +57,11 @@ pub struct Parent {
 /// the new snapshot reference an unreadable blob again. The tree archiver
 /// writes every such id it emits, and at the end writes the marked bytes of
 /// any it did not.
+///
+/// The marked bytes are kept whole and uncapped: they exist only for trees
+/// whose every live copy failed (a damaged repository or a failing store),
+/// bounded by the parent's tree count, and dropping them would turn a
+/// possible repair into an unrepaired tree.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveReadFailures(Arc<Mutex<HashMap<TreeId, Option<Bytes>>>>);
 
