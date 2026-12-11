@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{
     backend::{
-        BytesList, FileType, ReadBackend, WriteBackend,
+        BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
     },
     error::RusticResult,
@@ -45,8 +45,8 @@ impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
     /// # Errors
     ///
     /// * See the wrapped backend's `read_encrypted_full`.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_encrypted_full(tpe, id)
+    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        self.be.read_encrypted_full(tpe, id, limit)
     }
 }
 
@@ -76,6 +76,23 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
 
     fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
         self.be.read_full_verified(tpe, id)
+    }
+
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        self.be.read_full_at_most(tpe, id, limit)
+    }
+
+    fn read_full_verified_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Bytes> {
+        self.be.read_full_verified_at_most(tpe, id, limit)
+    }
+
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        self.be.read_full_into(tpe, id, sink)
     }
 
     fn read_partial_checked(

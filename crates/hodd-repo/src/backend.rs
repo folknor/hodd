@@ -82,7 +82,7 @@ pub(crate) fn verify_file_id_list(tpe: FileType, id: &Id, data: &BytesList) -> R
     check_id(tpe, id, hasher.finalize())
 }
 
-fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
+pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
     if actual == *id {
         return Ok(());
     }
@@ -133,22 +133,8 @@ pub(crate) fn write_atomically(
     length: Option<u64>,
     replace: bool,
 ) -> RusticResult<bool> {
-    let io_err = |what: &'static str, path: &Path, err: std::io::Error| {
-        RusticError::with_source(ErrorKind::InputOutput, what, err)
-            .attach_context("path", path.display().to_string())
-    };
-    let prefix = format!("{stem}-tmp-");
-    let mut builder = tempfile::Builder::new();
-    _ = builder.prefix(&prefix);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // tempfile passes the mode to open(2), so the umask still applies
-        _ = builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut tmp = builder
-        .tempfile_in(dir)
-        .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))?;
+    let mut file = AtomicFile::new(dir, stem)?;
+    let tmp = &mut file.tmp;
     if let Some(length) = length {
         tmp.as_file()
             .set_len(length)
@@ -156,48 +142,125 @@ pub(crate) fn write_atomically(
     }
     _ = std::io::copy(&mut reader, tmp.as_file_mut())
         .map_err(|err| io_err("Failed to write to `{path}`.", tmp.path(), err))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
-    // On error the temporary file is removed when `tmp` (or `err.file`) is dropped.
-    let persisted = if replace {
-        tmp.persist(target)
-    } else {
-        tmp.persist_noclobber(target)
-    };
-    match persisted {
-        Ok(_) => Ok(true),
-        Err(err) if !replace && err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(RusticError::with_source(
-            ErrorKind::InputOutput,
-            "Failed to move `{path_tmp}` to `{path}`",
-            err.error,
-        )
-        .attach_context("path_tmp", err.file.path().display().to_string())
-        .attach_context("path", target.display().to_string())
-        .ask_report()),
-    }
+    file.commit(target, replace)
 }
 
-/// Returns `data[offset..offset + length]`, or an error if the range is not inside `data`.
+/// Refuses a file of `len` bytes that is longer than `limit` (see
+/// [`ReadBackend::read_full_at_most`]).
 ///
 /// # Errors
 ///
-/// * If the range ends past the end of `data`.
-pub(crate) fn slice_range(data: &Bytes, offset: u32, length: u32) -> RusticResult<Bytes> {
-    let start = offset as usize;
-    let end = u64::from(offset) + u64::from(length);
-    if end > data.len() as u64 {
-        return Err(RusticError::new(
-            ErrorKind::Backend,
-            "Range {offset}+{length} is outside of the file of length {file_length}.",
-        )
-        .attach_context("offset", offset.to_string())
-        .attach_context("length", length.to_string())
-        .attach_context("file_length", data.len().to_string()));
+/// * If `len` is above `limit`.
+pub fn check_at_most(tpe: FileType, id: &Id, len: u64, limit: u32) -> RusticResult<()> {
+    if len <= u64::from(limit) {
+        return Ok(());
     }
-    #[allow(clippy::cast_possible_truncation)] // end <= data.len()
-    Ok(data.slice(start..end as usize))
+    Err(RusticError::new(
+        ErrorKind::Backend,
+        "Repository file {tpe}:{id} is {len} bytes, more than the {limit} expected of it.",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_string())
+    .attach_context("len", len.to_string())
+    .attach_context("limit", limit.to_string()))
+}
+
+/// Receives a file read by [`ReadBackend::read_full_into`] in pieces.
+pub trait FileSink {
+    /// Starts an attempt to read the file over: forgets everything written so far.
+    ///
+    /// # Errors
+    ///
+    /// * If the sink cannot start over; the read ends.
+    fn restart(&mut self) -> RusticResult<()>;
+
+    /// Takes the next piece of the file.
+    ///
+    /// # Errors
+    ///
+    /// * If the sink fails; the read ends.
+    fn write(&mut self, data: &[u8]) -> RusticResult<()>;
+}
+
+/// A temporary file in the directory of its target, published by
+/// [`AtomicFile::commit`] (see [`write_atomically`]); dropping it removes it.
+#[derive(Debug)]
+pub(crate) struct AtomicFile {
+    tmp: tempfile::NamedTempFile,
+}
+
+fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
+    RusticError::with_source(ErrorKind::InputOutput, what, err)
+        .attach_context("path", path.display().to_string())
+}
+
+impl AtomicFile {
+    /// Creates the temporary file `<stem>-tmp-<random>` in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be created.
+    pub(crate) fn new(dir: &Path, stem: &str) -> RusticResult<Self> {
+        let prefix = format!("{stem}-tmp-");
+        let mut builder = tempfile::Builder::new();
+        _ = builder.prefix(&prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // tempfile passes the mode to open(2), so the umask still applies
+            _ = builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let tmp = builder
+            .tempfile_in(dir)
+            .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))?;
+        Ok(Self { tmp })
+    }
+
+    /// Appends `data`.
+    ///
+    /// # Errors
+    ///
+    /// * If the write failed.
+    pub(crate) fn write(&mut self, data: &[u8]) -> RusticResult<()> {
+        use std::io::Write;
+        self.tmp
+            .as_file_mut()
+            .write_all(data)
+            .map_err(|err| io_err("Failed to write to `{path}`.", self.tmp.path(), err))
+    }
+
+    /// Syncs the file and renames it to `target`; see [`write_atomically`] for `replace`
+    /// and the result. On error the temporary file is removed.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be synced or renamed.
+    pub(crate) fn commit(self, target: &Path, replace: bool) -> RusticResult<bool> {
+        let tmp = self.tmp;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
+        // On error the temporary file is removed when `tmp` (or `err.file`) is dropped.
+        let persisted = if replace {
+            tmp.persist(target)
+        } else {
+            tmp.persist_noclobber(target)
+        };
+        match persisted {
+            Ok(_) => Ok(true),
+            Err(err) if !replace && err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(false)
+            }
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to move `{path_tmp}` to `{path}`",
+                err.error,
+            )
+            .attach_context("path_tmp", err.file.path().display().to_string())
+            .attach_context("path", target.display().to_string())
+            .ask_report()),
+        }
+    }
 }
 
 /// All repository file types.
@@ -330,9 +393,61 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// * If the file could not be read.
     /// * If the data does not match the id.
     fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.read_full_verified_at_most(tpe, id, u32::MAX)
+    }
+
+    /// Reads full data of the given file, refusing a file longer than `limit` bytes.
+    ///
+    /// `limit` is a ceiling, not the expected size: a shorter file is returned. A backend
+    /// that can learn the length before reading the body (REST) refuses a longer file
+    /// without buffering it; the default reads the file and then checks its length.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    /// * If it is longer than `limit`.
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         let data = self.read_full(tpe, id)?;
+        check_at_most(tpe, id, data.len() as u64, limit)?;
+        Ok(data)
+    }
+
+    /// [`ReadBackend::read_full_verified`] with the ceiling of
+    /// [`ReadBackend::read_full_at_most`].
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read or is longer than `limit`.
+    /// * If the data does not match the id.
+    fn read_full_verified_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Bytes> {
+        let data = self.read_full_at_most(tpe, id, limit)?;
         verify_file_id(tpe, id, &data)?;
         Ok(data)
+    }
+
+    /// Reads full data of the given file into `sink`, in pieces as it arrives.
+    ///
+    /// [`FileSink::restart`] is called before each attempt hands over its first byte, so a
+    /// backend that retries a broken transfer gives the sink a clean start; the sink holds
+    /// only what the last attempt delivered once this returns `Ok`. An attempt that fails
+    /// before its body (a refused reply, a transport error) may leave the sink as the
+    /// previous attempt left it. The default reads the whole
+    /// file and hands it over in one piece; a backend that can stream (REST) does not
+    /// hold the file.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    /// * If `sink` fails; that ends the read without a retry.
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        let data = self.read_full(tpe, id)?;
+        sink.restart()?;
+        sink.write(&data)
     }
 
     /// Reads partial data of the given file and passes it through `check`.
@@ -632,6 +747,20 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     }
     fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
         self.deref().read_full_verified(tpe, id)
+    }
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        self.deref().read_full_at_most(tpe, id, limit)
+    }
+    fn read_full_verified_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Bytes> {
+        self.deref().read_full_verified_at_most(tpe, id, limit)
+    }
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        self.deref().read_full_into(tpe, id, sink)
     }
     fn read_partial_checked(
         &self,

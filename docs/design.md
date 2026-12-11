@@ -733,8 +733,15 @@ takes only a `206` whose `Content-Range` is the requested range, with no content
 and reads at most one byte past the range: a server or proxy that ignores `Range` fails
 the read instead of sending the whole pack. A whole-file read takes only a `200` with no
 content coding whose body matches its `Content-Length`, reading at most one byte past
-that length or past 4 GiB without one (the largest file a repository's `u32` sizes can
-address; callers pass no expected size yet). The readback after `write_new` compares
+that length or past a ceiling without one. The ceiling is the size the file's listing
+gave where one preceded the read (loading all indexes or snapshots), and a
+`Content-Length` above it is refused unread; elsewhere it is 4 GiB, the largest file a
+repository's `u32` sizes can address. A listed size is a ceiling, not an expected size,
+and comes from the same server, so it catches a reply inconsistent with the listing, not
+a server that lies consistently. A cache miss on a tree pack streams the whole pack
+through its hash into a temporary cache file and keeps only the requested range in
+memory, so a fill costs the range, not the pack; whole files that are returned
+(indexes, snapshots, keys, config) are still held whole. The readback after `write_new` compares
 the body with what was written as it arrives instead of buffering it. A directory
 listing takes the same reply rules and the same 4 GiB ceiling, and is parsed as it
 arrives, so memory follows the entries kept rather than the body; strings over 4 KiB and

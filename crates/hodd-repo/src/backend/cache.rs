@@ -13,10 +13,12 @@ use log::{trace, warn};
 
 use crate::{
     backend::{
-        BytesList, FileType, ReadBackend, WriteBackend,
+        AtomicFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
+        check_id,
         layout::{STALE_TEMP_AGE, list_files, remove_stale_cache_temps},
-        slice_range, verify_file_id, verify_file_id_list, write_atomically,
+        verify_file_id, verify_file_id_list, write_atomically,
     },
+    crypto::hasher::Hasher,
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::configfile::RepositoryId,
@@ -106,12 +108,20 @@ impl ReadBackend for CachedBackend {
     ///
     /// The data read.
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.read_full_at_most(tpe, id, u32::MAX)
+    }
+
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         if tpe.is_cacheable() {
             // Never serve or cache unverified data under a content id.
-            self.read_full_verified(tpe, id)
+            self.read_full_verified_at_most(tpe, id, limit)
         } else {
-            self.be.read_full(tpe, id)
+            self.be.read_full_at_most(tpe, id, limit)
         }
+    }
+
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        self.be.read_full_into(tpe, id, sink)
     }
 
     /// Reads partial data of the given file, bypassing the cache.
@@ -136,11 +146,18 @@ impl ReadBackend for CachedBackend {
     /// read from the store, and only if that copy verifies does it replace the cached one.
     /// Nothing is deleted, so concurrent readers, in this or another process, can never
     /// remove a good copy another reader just published.
-    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+    ///
+    /// A cached copy longer than `limit` is unusable like a damaged one.
+    fn read_full_verified_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Bytes> {
         if !tpe.is_cacheable() {
-            return self.be.read_full_verified(tpe, id);
+            return self.be.read_full_verified_at_most(tpe, id, limit);
         }
-        let from_cache = || match self.cache.read_full(tpe, id) {
+        let from_cache = || match self.cache.read_full_at_most(tpe, id, limit) {
             Ok(Some(data)) => verify_file_id(tpe, id, &data).map(|()| Some(data)),
             Ok(None) => Ok(None),
             Err(err) => Err(err),
@@ -164,7 +181,7 @@ impl ReadBackend for CachedBackend {
         }
         let data = self
             .be
-            .read_full(tpe, id)
+            .read_full_at_most(tpe, id, limit)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         verify_file_id(tpe, id, &data)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
@@ -214,23 +231,117 @@ impl ReadBackend for CachedBackend {
                 err.display_log()
             );
         }
-        let data = self
-            .be
-            .read_full(tpe, id)
+        // The whole file streams through a hasher into a temporary cache file, keeping only
+        // the requested range in memory.
+        let mut fill = Fill {
+            cache: &self.cache,
+            tpe,
+            id,
+            file: None,
+            hasher: Hasher::new(),
+            len: 0,
+            start: u64::from(offset),
+            end: u64::from(offset) + u64::from(length),
+            range: Vec::new(),
+        };
+        self.be
+            .read_full_into(tpe, id, &mut fill)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         // A store copy that fails its id is refused as a whole, even if the requested
         // range would pass `check`: the caller's check is not required to prove anything.
-        verify_file_id(tpe, id, &data)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        self.publish(tpe, id, &data);
-        slice_range(&data, offset, length)
-            .map_err(|err| {
-                err.attach_context("tpe", tpe.to_string())
-                    .attach_context("id", id.to_string())
-                    .prepend_guidance_line(format!("Reading {tpe}:{id} failed."))
-            })
-            .and_then(check)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
+        // The temporary file is dropped, and so removed, unpublished.
+        // (the config has a fixed name and is exempt, as in `verify_file_id`)
+        if tpe != FileType::Config {
+            check_id(tpe, id, fill.hasher.finalize())
+                .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+        }
+        if let Some(file) = fill.file.take()
+            && let Err(err) = self.cache.commit(tpe, id, file)
+        {
+            warn!(
+                "Error in cache backend writing {tpe:?},{id}: {}",
+                err.display_log()
+            );
+        }
+        if fill.end > fill.len {
+            let err = RusticError::new(
+                ErrorKind::Backend,
+                "Range {offset}+{length} is outside of the file of length {file_length}.",
+            )
+            .attach_context("offset", offset.to_string())
+            .attach_context("length", length.to_string())
+            .attach_context("file_length", fill.len.to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .prepend_guidance_line(format!("Reading {tpe}:{id} failed."));
+            return Err(with_cached_failure(err, cached_failure.as_deref()));
+        }
+        check(fill.range.into()).map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
+    }
+}
+
+/// The sink of a cache fill: hashes the file, writes it to a temporary cache file and
+/// keeps the bytes in `start..end`. A failing cache file is given up (and removed) without
+/// failing the read; the hash and the range do not depend on it.
+struct Fill<'a> {
+    cache: &'a Cache,
+    tpe: FileType,
+    id: &'a Id,
+    file: Option<AtomicFile>,
+    hasher: Hasher,
+    len: u64,
+    start: u64,
+    end: u64,
+    range: Vec<u8>,
+}
+
+impl FileSink for Fill<'_> {
+    fn restart(&mut self) -> RusticResult<()> {
+        // a fresh temporary file: the old one, with whatever a broken attempt left in it,
+        // is removed when dropped
+        self.file = None;
+        self.file = match self.cache.begin_write(self.tpe, self.id) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                warn!(
+                    "Error in cache backend writing {:?},{}: {}",
+                    self.tpe,
+                    self.id,
+                    err.display_log()
+                );
+                None
+            }
+        };
+        self.hasher = Hasher::new();
+        self.len = 0;
+        self.range = Vec::new();
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> RusticResult<()> {
+        self.hasher.update(data);
+        let from = self.len;
+        let to = from + data.len() as u64;
+        // the overlap of this piece with the requested range, grown only as bytes arrive
+        let (lo, hi) = (from.max(self.start), to.min(self.end));
+        if lo < hi {
+            #[allow(clippy::cast_possible_truncation)] // within data.len()
+            self.range
+                .extend_from_slice(&data[(lo - from) as usize..(hi - from) as usize]);
+        }
+        self.len = to;
+        if let Some(file) = &mut self.file
+            && let Err(err) = file.write(data)
+        {
+            warn!(
+                "Error in cache backend writing {:?},{}: {}",
+                self.tpe,
+                self.id,
+                err.display_log()
+            );
+            self.file = None;
+        }
+        Ok(())
     }
 }
 
@@ -496,16 +607,47 @@ impl Cache {
     /// # Errors
     ///
     /// * If the file could not be read.
+    #[cfg(test)]
     pub fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Option<Bytes>> {
+        self.read_full_at_most(tpe, id, u32::MAX)
+    }
+
+    /// [`Cache::read_full`] of a file of at most `limit` bytes: a longer cached file is
+    /// refused before it is read (and reading stops one byte past `limit` should it grow).
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read or is longer than `limit`.
+    pub fn read_full_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Option<Bytes>> {
         trace!("cache reading tpe: {tpe:?}, id: {id}");
 
         let path = self.path(tpe, id);
+        let read = || -> io::Result<Result<Vec<u8>, u64>> {
+            let file = File::open(&path)?;
+            let len = file.metadata()?.len();
+            if len > u64::from(limit) {
+                return Ok(Err(len));
+            }
+            #[allow(clippy::cast_possible_truncation)] // at most u32::MAX
+            let mut data = Vec::with_capacity(len as usize);
+            _ = file.take(u64::from(limit) + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > u64::from(limit) {
+                return Ok(Err(data.len() as u64));
+            }
+            Ok(Ok(data))
+        };
 
-        match fs::read(&path) {
-            Ok(data) => {
+        match read() {
+            Ok(Ok(data)) => {
                 trace!("cache hit!");
                 Ok(Some(data.into()))
             }
+            Ok(Err(len)) => check_at_most(tpe, id, len, limit).map(|()| None),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -628,21 +770,7 @@ impl Cache {
     /// * If the file could not be written.
     pub fn write_bytes(&self, tpe: FileType, id: &Id, content: &BytesList) -> RusticResult<()> {
         trace!("cache writing tpe: {tpe:?}, id: {id}");
-
-        let dir = self.dir(tpe, id);
-
-        // create parent directory if it does not exist
-        fs::create_dir_all(&dir).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to create directories at `{path}`",
-                err,
-            )
-            .attach_context("path", dir.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-        })?;
-
+        let dir = self.create_dir(tpe, id)?;
         let filename = self.path(tpe, id);
         write_atomically(
             &dir,
@@ -653,6 +781,41 @@ impl Cache {
             true,
         )
         .map(|_| ())
+    }
+
+    /// Creates the directory of the given file if it does not exist, and returns it.
+    fn create_dir(&self, tpe: FileType, id: &Id) -> RusticResult<PathBuf> {
+        let dir = self.dir(tpe, id);
+        fs::create_dir_all(&dir).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to create directories at `{path}`",
+                err,
+            )
+            .attach_context("path", dir.display().to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+        })?;
+        Ok(dir)
+    }
+
+    /// Starts writing the given file as it arrives: the returned temporary file becomes
+    /// the cached copy only through [`Cache::commit`], and is removed if dropped.
+    ///
+    /// # Errors
+    ///
+    /// * If the temporary file could not be created.
+    fn begin_write(&self, tpe: FileType, id: &Id) -> RusticResult<AtomicFile> {
+        AtomicFile::new(&self.create_dir(tpe, id)?, id.to_hex().as_str())
+    }
+
+    /// Publishes a file started with [`Cache::begin_write`], replacing any cached copy.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be synced or renamed.
+    fn commit(&self, tpe: FileType, id: &Id, file: AtomicFile) -> RusticResult<()> {
+        file.commit(&self.path(tpe, id), true).map(|_| ())
     }
 
     /// Removes the given file.
@@ -776,6 +939,42 @@ mod tests {
             .read_partial_checked(FileType::Pack, &id, true, 10, 10, &check)
             .unwrap();
         assert_eq!(got, wanted);
+    }
+
+    #[test]
+    fn a_fill_keeps_only_the_range_of_its_last_attempt() {
+        let (_dir, cache) = cache();
+        let pack: Vec<u8> = (0..100_u8).collect();
+        let id = hash(&pack);
+        let mut fill = Fill {
+            cache: &cache,
+            tpe: FileType::Pack,
+            id: &id,
+            file: None,
+            hasher: Hasher::new(),
+            len: 0,
+            start: 25,
+            end: 35,
+            range: Vec::new(),
+        };
+        // a broken attempt that delivered more than the good one will
+        fill.restart().unwrap();
+        fill.write(&[7; 120]).unwrap();
+        // the good attempt, in pieces straddling the range
+        fill.restart().unwrap();
+        for piece in [&pack[..20], &pack[20..30], &pack[30..31], &pack[31..]] {
+            fill.write(piece).unwrap();
+        }
+        assert_eq!(fill.len, 100);
+        assert_eq!(fill.range, &pack[25..35]);
+        check_id(FileType::Pack, &id, fill.hasher.finalize()).unwrap();
+        cache
+            .commit(FileType::Pack, &id, fill.file.take().unwrap())
+            .unwrap();
+        assert_eq!(
+            cache.read_full(FileType::Pack, &id).unwrap(),
+            Some(Bytes::from(pack))
+        );
     }
 
     #[test]

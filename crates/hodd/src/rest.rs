@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hodd_repo::{
-    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
-    check_existing,
+    BytesList, ErrorKind, FileSink, FileType, Id, ReadBackend, RusticError, RusticResult,
+    WriteBackend, check_at_most, check_existing,
 };
 use log::{trace, warn};
 use reqwest::StatusCode;
@@ -352,22 +352,39 @@ fn check_deadline(start: Instant, timeout: Duration) -> Result<(), Attempt> {
     Ok(())
 }
 
-/// Reads a whole-file body of at most `declared` bytes (or [`MAX_FILE`] without a
-/// Content-Length), seeing one byte past it to refuse a longer body. The limit is checked
-/// before a chunk is kept, so an overrun allocates nothing. A body that ends short of
-/// `declared` broke off and is retried. The whole body must arrive within `timeout`, as
-/// in [`read_body`].
+/// Checks a whole-file reply against the caller's ceiling `limit` (see
+/// [`ReadBackend::read_full_at_most`]) and returns the most body bytes to accept: its
+/// Content-Length, or `limit` without one. A Content-Length above `limit` is refused
+/// before any of the body is read.
+fn check_file_limit(
+    reply: &Response,
+    tpe: FileType,
+    id: &Id,
+    limit: u32,
+) -> Result<(u64, bool), Attempt> {
+    let declared = check_file_reply(reply).map_err(Attempt::Refused)?;
+    if let Some(declared) = declared {
+        check_at_most(tpe, id, declared, limit).map_err(Attempt::Refused)?;
+    }
+    Ok((declared.unwrap_or(u64::from(limit)), declared.is_some()))
+}
+
+/// Reads a whole-file body of at most `max` bytes into `sink`, seeing one byte past it to
+/// refuse a longer body. The limit is checked before a chunk is handed on, so an overrun
+/// passes nothing on. With `exact` (`max` is the Content-Length) a body that ends short of
+/// it broke off and is retried. The whole body must arrive within `timeout`, as in
+/// [`read_body`]. A failing `sink` ends the read without a retry.
 fn read_file_body(
     reply: &mut Response,
-    declared: Option<u64>,
+    max: u64,
+    exact: bool,
     timeout: Duration,
-) -> Result<Bytes, Attempt> {
-    const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
+    sink: &mut dyn FnMut(&[u8]) -> RusticResult<()>,
+) -> Result<(), Attempt> {
     let start = Instant::now();
-    let limit = declared.unwrap_or(MAX_FILE);
-    let mut body = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);
-    let mut limited = reply.take(limit + 1);
+    let mut limited = reply.take(max + 1);
     let mut chunk = vec![0; 64 * 1024];
+    let mut len = 0_u64;
     loop {
         let n = match limited.read(&mut chunk) {
             Ok(n) => n,
@@ -377,23 +394,22 @@ fn read_file_body(
         if n == 0 {
             break;
         }
-        if body.len() as u64 + n as u64 > limit {
+        if len + n as u64 > max {
             return Err(Attempt::Refused(refused_file(&format!(
-                "a body of more than {limit} bytes"
+                "a body of more than {max} bytes"
             ))));
         }
-        body.extend_from_slice(&chunk[..n]);
+        sink(&chunk[..n]).map_err(Attempt::Refused)?;
+        len += n as u64;
         check_deadline(start, timeout)?;
     }
-    if let Some(declared) = declared
-        && body.len() as u64 != declared
-    {
+    if exact && len != max {
         return Err(Attempt::Body(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("body of {} bytes ended short of {declared}", body.len()),
+            format!("body of {len} bytes ended short of {max}"),
         )));
     }
-    Ok(body.into())
+    Ok(())
 }
 
 /// A listing reply that is not a listing hodd accepts; not retried.
@@ -901,18 +917,51 @@ impl ReadBackend for RestBackend {
         })
     }
 
-    /// Succeeds only with a complete `200` reply in no coding whose body matches its
-    /// Content-Length, and reads no more than that length, or [`MAX_FILE`] without one,
-    /// plus one byte. That bounds what a server can make hodd buffer only by the largest
-    /// file a repository can hold, not by the file's real size, which callers do not
-    /// pass. Transport and body errors are retried; a reply that breaks these rules is not.
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.read_full_at_most(tpe, id, u32::MAX)
+    }
+
+    /// Succeeds only with a complete `200` reply in no coding whose body matches its
+    /// Content-Length, and reads no more than that length, or `limit` without one, plus
+    /// one byte; a Content-Length above `limit` is refused unread. Where the caller knows
+    /// no size, `limit` is the largest file a repository can hold. Transport and body
+    /// errors are retried; a reply that breaks these rules is not.
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
         trace!("reading {tpe:?} {id}");
+        let url = self.url(tpe, id)?;
+        self.retry(|| -> Result<Bytes, Attempt> {
+            let mut reply = self.client.get(url.clone()).send()?.error_for_status()?;
+            let (max, exact) = check_file_limit(&reply, tpe, id, limit)?;
+            #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
+            let mut body = Vec::with_capacity(max.min(MAX_INITIAL_CAPACITY) as usize);
+            read_file_body(&mut reply, max, exact, self.timeout, &mut |data| {
+                body.extend_from_slice(data);
+                Ok(())
+            })?;
+            Ok(Bytes::from(body))
+        })
+        .map_err(|failure| {
+            failure
+                .into_error()
+                .attach_context("tpe", format!("{tpe:?}"))
+                .attach_context("id", id.to_string())
+        })
+    }
+
+    /// [`Self::read_full`] handing the body to `sink` as it arrives instead of buffering
+    /// it. Each attempt whose reply passes the whole-file checks calls
+    /// [`FileSink::restart`] before handing over its first byte.
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        trace!("reading {tpe:?} {id} into a sink");
         let url = self.url(tpe, id)?;
         self.retry(|| {
             let mut reply = self.client.get(url.clone()).send()?.error_for_status()?;
-            let declared = check_file_reply(&reply).map_err(Attempt::Refused)?;
-            read_file_body(&mut reply, declared, self.timeout)
+            let (max, exact) = check_file_limit(&reply, tpe, id, u32::MAX)?;
+            sink.restart().map_err(Attempt::Refused)?;
+            read_file_body(&mut reply, max, exact, self.timeout, &mut |data| {
+                sink.write(data)
+            })
         })
         .map_err(|failure| {
             failure
@@ -1261,15 +1310,88 @@ mod tests {
     /// Reads a whole file from a server sending `reply`; returns the result and the number
     /// of requests made.
     fn read_file(reply: &str) -> (RusticResult<Bytes>, usize) {
+        read_file_with(reply, |be| be.read_full(FileType::Pack, &Id::default()))
+    }
+
+    /// Runs `read` against a server sending `reply`; returns the result and the number of
+    /// requests made.
+    fn read_file_with<T>(reply: &str, read: impl FnOnce(&RestBackend) -> T) -> (T, usize) {
         let (url, rx) = serve(reply.to_string());
         let opts = BTreeMap::from([
             ("retry".to_string(), "2".to_string()),
             ("timeout".to_string(), "5s".to_string()),
         ]);
         let be = RestBackend::new(&url, &opts).unwrap();
-        let read = be.read_full(FileType::Pack, &Id::default());
+        let read = read(&be);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
+    }
+
+    #[test]
+    fn read_full_at_most_refuses_a_longer_file_unread() {
+        let at_most = |reply: &str, limit| {
+            read_file_with(reply, |be| {
+                be.read_full_at_most(FileType::Pack, &Id::default(), limit)
+            })
+        };
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd";
+        // a ceiling, not an expected size: a shorter file is fine
+        assert_eq!(at_most(ok, 4).0.unwrap(), Bytes::from_static(b"abcd"));
+        assert_eq!(at_most(ok, 10).0.unwrap(), Bytes::from_static(b"abcd"));
+        // a longer Content-Length is refused, not retried
+        let (read, reqs) = at_most(ok, 3);
+        assert!(read.is_err());
+        assert_eq!(reqs, 1);
+        // without a Content-Length the ceiling bounds the body
+        let (read, reqs) = at_most("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcd", 3);
+        assert!(read.is_err());
+        assert_eq!(reqs, 1);
+    }
+
+    /// Records what [`ReadBackend::read_full_into`] hands it.
+    #[derive(Default)]
+    struct Recorder {
+        restarts: usize,
+        data: Vec<u8>,
+    }
+
+    impl FileSink for Recorder {
+        fn restart(&mut self) -> RusticResult<()> {
+            self.restarts += 1;
+            self.data.clear();
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> RusticResult<()> {
+            self.data.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_full_into_streams_with_a_restart_per_attempt() {
+        let into = |reply: &str| {
+            let mut sink = Recorder::default();
+            let (read, reqs) = read_file_with(reply, |be| {
+                be.read_full_into(FileType::Pack, &Id::default(), &mut sink)
+            });
+            (read, reqs, sink)
+        };
+        let (read, reqs, sink) =
+            into("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd");
+        read.unwrap();
+        assert_eq!((reqs, sink.restarts, &sink.data[..]), (1, 1, &b"abcd"[..]));
+        // a broken-off body is retried, each attempt starting the sink over
+        let (read, reqs, sink) =
+            into("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nabcd");
+        assert!(read.is_err());
+        assert_eq!((reqs, sink.restarts), (3, 3));
+        // a reply that is not the file never reaches the sink
+        let (read, _, sink) = into(
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 4\r\n\
+             connection: close\r\n\r\nabcd",
+        );
+        assert!(read.is_err());
+        assert_eq!(sink.restarts, 0);
     }
 
     #[test]

@@ -10,7 +10,8 @@ pub use zstd::compression_level_range;
 use crate::{
     BytesList, Progress,
     backend::{
-        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileType, ReadBackend, WriteBackend,
+        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType, ReadBackend,
+        WriteBackend,
     },
     blob::BlobLocation,
     crypto::{CryptoKey, hasher::hash},
@@ -94,11 +95,13 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
+    /// * `limit` - The most stored bytes the file may have (see
+    ///   [`ReadBackend::read_full_at_most`]); `u32::MAX` where nothing tells its size.
     ///
     /// # Errors
     ///
-    /// * If the file could not be read.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes>;
+    /// * If the file could not be read or is longer than `limit`.
+    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes>;
 
     /// Reads the given file from partial data.
     ///
@@ -225,10 +228,20 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// * If the file could not be read.
     /// * If it could not be decrypted, decompressed or parsed (code [`FILE_UNDECODABLE`]).
     fn get_file<F: RepoFile>(&self, id: &F::Id) -> RusticResult<F> {
+        self.get_file_at_most(id, u32::MAX)
+    }
+
+    /// [`DecryptReadBackend::get_file`] of a file of at most `limit` stored bytes (see
+    /// [`ReadBackend::read_full_at_most`]).
+    ///
+    /// # Errors
+    ///
+    /// * See [`DecryptReadBackend::get_file`]; also if the file is longer than `limit`.
+    fn get_file_at_most<F: RepoFile>(&self, id: &F::Id, limit: u32) -> RusticResult<F> {
         let data = if F::ENCRYPTED {
-            self.read_encrypted_full(F::TYPE, id)?
+            self.read_encrypted_full(F::TYPE, id, limit)?
         } else {
-            self.read_full(F::TYPE, id)?
+            self.read_full_at_most(F::TYPE, id, limit)?
         };
         serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(
@@ -274,10 +287,53 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// # Errors
     ///
     /// If the files could not be read.
+    ///
+    /// Each file is read with the size its listing gave as a ceiling, so a reply that
+    /// claims more than the listing did is refused before it is buffered. The listing comes
+    /// from the same server, so this catches a reply inconsistent with it, not a server
+    /// that lies consistently.
     fn stream_all<F: RepoFile>(&self, p: &Progress) -> StreamResult<F::Id, F> {
-        let list = self.list(F::TYPE)?;
-        let list: Vec<_> = list.into_iter().map(F::Id::from).collect();
-        self.stream_list(list, p)
+        let list = self.list_with_size(F::TYPE)?;
+        let list: Vec<_> = list
+            .into_iter()
+            // a config listing gives no size, only that the file exists
+            .map(|(id, size)| {
+                let limit = if F::TYPE == FileType::Config {
+                    u32::MAX
+                } else {
+                    size
+                };
+                (F::Id::from(id), limit)
+            })
+            .collect();
+        self.stream_sized(list, p)
+    }
+
+    /// [`DecryptReadBackend::stream_list`] with a size ceiling per file (see
+    /// [`ReadBackend::read_full_at_most`]).
+    ///
+    /// # Errors
+    ///
+    /// If the files could not be read.
+    fn stream_sized<F: RepoFile>(
+        &self,
+        list: Vec<(F::Id, u32)>,
+        p: &Progress,
+    ) -> StreamResult<F::Id, F> {
+        p.set_length(list.len() as u64);
+        // we use a zero-capacity channel; the loading is typically the bottleneck, not the processing.
+        let (tx, rx) = bounded(0);
+        let be = self.clone();
+        let p = p.clone();
+
+        spawn(move || {
+            _ = list.into_par_iter().try_for_each(|(id, limit)| {
+                let file = be.get_file_at_most::<F>(&id, limit).map(|file| (id, file));
+                p.inc(1);
+                tx.send(file).ok() // abort as soon as possible if sending fails, i.e. if the receiver is dropped
+            });
+        });
+        Ok(rx)
     }
 
     /// Streams a list of files.
@@ -293,20 +349,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// If the files could not be read.
     fn stream_list<F: RepoFile>(&self, list: Vec<F::Id>, p: &Progress) -> StreamResult<F::Id, F> {
-        p.set_length(list.len() as u64);
-        // we use a zero-capacity channel; the loading is typically the bottleneck, not the processing.
-        let (tx, rx) = bounded(0);
-        let be = self.clone();
-        let p = p.clone();
-
-        spawn(move || {
-            _ = list.into_par_iter().try_for_each(|id| {
-                let file = be.get_file::<F>(&id).map(|file| (id, file));
-                p.inc(1);
-                tx.send(file).ok() // abort as soon as possible if sending fails, i.e. if the receiver is dropped
-            });
-        });
-        Ok(rx)
+        self.stream_sized(list.into_iter().map(|id| (id, u32::MAX)).collect(), p)
     }
 }
 
@@ -674,8 +717,8 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
     /// * If the stored data does not hash to `id` (except for the config).
     /// * If the backend does not support decryption.
     /// * If the data could not be decoded.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.decrypt_file(&self.be.read_full_verified(tpe, id)?)
+    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        self.decrypt_file(&self.be.read_full_verified_at_most(tpe, id, limit)?)
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Cryptography,
@@ -720,6 +763,23 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
 
     fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
         self.be.read_full_verified(tpe, id)
+    }
+
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+        self.be.read_full_at_most(tpe, id, limit)
+    }
+
+    fn read_full_verified_at_most(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+    ) -> RusticResult<Bytes> {
+        self.be.read_full_verified_at_most(tpe, id, limit)
+    }
+
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        self.be.read_full_into(tpe, id, sink)
     }
 
     fn read_partial_checked(
@@ -838,16 +898,26 @@ mod tests {
         };
         let id = hash(&stored);
 
-        assert_eq!(&*be.read_encrypted_full(FileType::Snapshot, &id)?, data);
+        assert_eq!(
+            &*be.read_encrypted_full(FileType::Snapshot, &id, u32::MAX)?,
+            data
+        );
         let other = Id::random();
         for tpe in [FileType::Snapshot, FileType::Index] {
-            let err = be.read_encrypted_full(tpe, &other).unwrap_err();
+            let err = be.read_encrypted_full(tpe, &other, u32::MAX).unwrap_err();
             assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         }
         // the config has a fixed name and is not checked
         assert_eq!(
-            &*be.read_encrypted_full(FileType::Config, &Id::default())?,
+            &*be.read_encrypted_full(FileType::Config, &Id::default(), u32::MAX)?,
             data
+        );
+        // a file longer than its ceiling is refused
+        #[allow(clippy::cast_possible_truncation)]
+        let short = stored.len() as u32 - 1;
+        assert!(
+            be.read_encrypted_full(FileType::Snapshot, &id, short)
+                .is_err()
         );
         Ok(())
     }
