@@ -70,7 +70,7 @@ use super::{
 };
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
-use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, ReparseClass, classify, parse_link};
+use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, Link, ReparseClass, classify, parse_link};
 use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -268,7 +268,7 @@ fn info_ex<T: Default>(f: &File, class: i32) -> io::Result<T> {
     Ok(out)
 }
 
-fn link_target(f: &File) -> io::Result<PathBuf> {
+fn read_link(f: &File) -> io::Result<Link> {
     let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
     let mut returned = 0u32;
     // SAFETY: output buffer of the stated size; no overlapped I/O.
@@ -288,8 +288,7 @@ fn link_target(f: &File) -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     buf.truncate(returned as usize);
-    let link = parse_link(&buf).ok_or_else(|| io::Error::other("unparseable reparse buffer"))?;
-    Ok(PathBuf::from(OsString::from_wide(&link)))
+    parse_link(&buf).ok_or_else(|| io::Error::other("unparseable reparse buffer"))
 }
 
 fn stat_handle(f: &File) -> io::Result<Stat> {
@@ -310,8 +309,23 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
     let (kind, mode_kind) = match classify(attrs, tag) {
         ReparseClass::None if is_dir => (Kind::Dir, ModeKind::Dir),
         ReparseClass::None => (Kind::File, ModeKind::File),
-        ReparseClass::Symlink => (Kind::Symlink(link_target(f)?), ModeKind::Symlink),
-        ReparseClass::MountPoint => (Kind::MountPoint(link_target(f)?), ModeKind::Symlink),
+        ReparseClass::Symlink => {
+            let link = read_link(f)?;
+            (
+                Kind::Symlink(PathBuf::from(OsString::from_wide(&link.target))),
+                ModeKind::Symlink,
+            )
+        }
+        ReparseClass::MountPoint => {
+            let link = read_link(f)?;
+            (
+                Kind::MountPoint {
+                    target: PathBuf::from(OsString::from_wide(&link.target)),
+                    is_volume_mount: link.is_volume_mount,
+                },
+                ModeKind::Symlink,
+            )
+        }
         ReparseClass::Placeholder => (
             Kind::MetadataOnly("cloud placeholder (not hydrated)".into()),
             ModeKind::File,

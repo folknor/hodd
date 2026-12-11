@@ -486,18 +486,24 @@ impl<R: Resolver> ShadowWalk<R> {
             }
             Kind::Symlink(target) => (NodeType::from_link(target), None),
             #[cfg(any(windows, test))]
-            Kind::MountPoint(target) => {
+            Kind::MountPoint {
+                target,
+                is_volume_mount,
+            } => {
+                // A verified mount can be blocked if its shadow entry became a junction.
                 if !is_root
                     && let Some(resolved) =
                         crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
                 {
                     return self.mount(original, st, resolved);
                 }
-                self.shared.notes.warn(
-                    WalkNoteKind::BlockedMount,
-                    Some(&original),
-                    "recorded as a link; target contents not read",
-                );
+                if *is_volume_mount {
+                    self.shared.notes.warn(
+                        WalkNoteKind::BlockedMount,
+                        Some(&original),
+                        "recorded as a link; target contents not read",
+                    );
+                }
                 (NodeType::from_link(target), None)
             }
             Kind::MetadataOnly(why) => {
@@ -639,25 +645,44 @@ mod tests {
         std::fs::write(shadow.join("file"), b"shadow data").unwrap();
         let link = PathBuf::from("must-not-open-this-target");
         std::os::unix::fs::symlink(&link, &mount).unwrap();
-        let mut st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
-        st.kind = Kind::MountPoint(link.clone());
+        let st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
         let original = PathBuf::from("/original/mount");
 
-        for (resolution, expected, crosses, note) in [
+        for (is_volume_mount, resolution, expected, crosses, note) in [
             (
+                true,
                 Resolved::Read(mount.clone()),
                 NodeType::from_link(&link),
                 false,
                 Some("recorded as a link; target contents not read"),
             ),
             (
+                false,
+                Resolved::Read(mount.clone()),
+                NodeType::from_link(&link),
+                false,
+                None,
+            ),
+            (
+                false,
                 Resolved::Blocked("policy".into()),
                 NodeType::Dir,
                 false,
                 Some("not read (policy)"),
             ),
-            (Resolved::Read(shadow.clone()), NodeType::Dir, true, None),
+            (
+                true,
+                Resolved::Read(shadow.clone()),
+                NodeType::Dir,
+                true,
+                None,
+            ),
         ] {
+            let mut st = st.clone();
+            st.kind = Kind::MountPoint {
+                target: link.clone(),
+                is_volume_mount,
+            };
             let source = ShadowSource::new(
                 Vec::new(),
                 MountResolver(resolution),
@@ -665,7 +690,7 @@ mod tests {
             );
             let mut walk = source.entries();
             let entry = walk
-                .visit_stat(original.clone(), &mount, None, false, st.clone())
+                .visit_stat(original.clone(), &mount, None, false, st)
                 .unwrap()
                 .unwrap();
             assert_eq!(entry.path, original);

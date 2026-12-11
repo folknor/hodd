@@ -355,6 +355,11 @@ mod tests {
                 },
             },
             Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::CacheInitFailed {
+                    message: "could not initialize cache: permission denied".into(),
+                },
+            },
+            Msg::RepositoryWarning {
                 warning: hodd_repo::RepositoryWarning::CacheWriteFailed,
             },
             Msg::RepositoryWarning {

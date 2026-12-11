@@ -89,8 +89,9 @@ A mount point below a root is crossed only through the resolver: when the verifi
 mapping redirects its path, the walker stats the mapped shadow directory (it must be a
 directory) and descends there, keeping the original path. The walker never opens the
 reparse point's own target. A mount the mapping blocks is recorded as an empty directory
-(its reparse attribute cleared) with a warning; a junction the mapping does not redirect
-is recorded as a link.
+with its reparse attribute cleared and a status warning. On link fallback, a volume mount
+folder gets a status warning that its contents were skipped. An ordinary junction falls
+back to a link without a mount warning.
 
 The walker accepts only local drive-absolute roots: a root with a device-namespace,
 verbatim (`\\?\`) or UNC prefix is refused before it reaches the resolver, and a
@@ -152,11 +153,12 @@ Consequences:
 metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
 
 - `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
-- `IO_REPARSE_TAG_MOUNT_POINT` → a mount folder hodd-vss verified (crossed or `Blocked`
-  per the resolver, as above), otherwise a junction, recorded as a symlink to its target.
-  How restic represents junctions has to be checked against a restic-made fixture before
-  M3. With live reads (no hodd-vss mount data) the resolver redirects nothing, so every
-  mount point is recorded as a symlink and mount folders are not crossed;
+- `IO_REPARSE_TAG_MOUNT_POINT` → the resolver controls crossing and blocking as above.
+  On link fallback, the walker classifies a substitute name that names a volume GUID
+  root as a volume mount folder and emits the warning. Both volume mount folders and
+  ordinary junctions use the print name as the symlink target when available. Live reads
+  always take the link fallback. How restic represents junctions has to be checked
+  against a restic-made fixture before M3;
 - cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
   `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
   independent of the `onedrive` preset. "Metadata only" is a file node with empty content

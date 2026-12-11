@@ -1123,7 +1123,8 @@ mod diagnostics {
 
         pub(super) fn repository_warning(&mut self, warning: RepositoryWarning) {
             match warning {
-                RepositoryWarning::RecoveredRead { message } => self.warn(message),
+                RepositoryWarning::RecoveredRead { message }
+                | RepositoryWarning::CacheInitFailed { message } => self.warn(message),
                 RepositoryWarning::CacheWriteFailed => self.cache_write_failures += 1,
                 RepositoryWarning::RestRetry => self.rest_retries += 1,
             }

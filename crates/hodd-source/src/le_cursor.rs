@@ -80,7 +80,9 @@ mod tests {
             link.extend_from_slice(&wide_bytes.to_le_bytes()); // Empty print name at end.
             link.extend_from_slice(&0u16.to_le_bytes());
             link.extend(name.iter().flat_map(|c| c.to_le_bytes()));
-            assert_eq!(reparse::parse_link(&link), Some(name.clone()));
+            let parsed = reparse::parse_link(&link).unwrap();
+            assert_eq!(parsed.target, name);
+            assert!(!parsed.is_volume_mount);
             for end in 0..link.len() {
                 assert!(reparse::parse_link(&link[..end]).is_none());
             }

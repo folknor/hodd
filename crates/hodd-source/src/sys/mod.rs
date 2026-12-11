@@ -112,7 +112,10 @@ pub enum Kind {
     Symlink(PathBuf),
     /// A Windows junction or mount folder. The resolver decides whether to cross it.
     #[cfg(any(windows, test))]
-    MountPoint(PathBuf),
+    MountPoint {
+        target: PathBuf,
+        is_volume_mount: bool,
+    },
     /// Metadata only, content never opened. The string says why (for warnings).
     MetadataOnly(String),
     /// Unix special files (only seen in Linux runs).

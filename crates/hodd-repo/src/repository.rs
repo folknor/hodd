@@ -44,6 +44,11 @@ pub enum RepositoryWarning {
         /// Identifies the failed copy and the recovery.
         message: String,
     },
+    /// A configured cache could not be initialized and the open proceeded without it.
+    CacheInitFailed {
+        /// Identifies the cache path and the cause.
+        message: String,
+    },
     /// A best-effort cache write failed. Details are already in the log.
     CacheWriteFailed,
     /// A REST retry was scheduled. Details are already in the log.
@@ -53,10 +58,12 @@ pub enum RepositoryWarning {
 /// Receives repository warnings, possibly concurrently on repository threads.
 pub type ReadWarningSink = Arc<dyn Fn(RepositoryWarning) + Send + Sync>;
 
-/// Logs recovered reads. Producers log the details of other events directly.
+/// Logs warnings with details. Producers log the details of countable events directly.
 #[allow(clippy::needless_pass_by_value)] // must match `ReadWarningSink`'s callback
 pub fn log_read_warning(warning: RepositoryWarning) {
-    if let RepositoryWarning::RecoveredRead { message } = warning {
+    if let RepositoryWarning::RecoveredRead { message }
+    | RepositoryWarning::CacheInitFailed { message } = warning
+    {
         log::warn!("{message}");
     }
 }
@@ -365,7 +372,17 @@ impl<S> Repository<S> {
 
         let cache = match &self.opts.cache {
             CacheChoice::Off => None,
-            CacheChoice::At(path) => Cache::new(config.id, path.clone()).ok(),
+            CacheChoice::At(path) => Cache::new(config.id, path.clone())
+                .inspect_err(|err| {
+                    read_warnings(RepositoryWarning::CacheInitFailed {
+                        message: format!(
+                            "Could not initialize repository cache at {}; using no cache. {}",
+                            path.display(),
+                            err.display_log()
+                        ),
+                    });
+                })
+                .ok(),
         };
 
         if let Some(cache) = &cache {

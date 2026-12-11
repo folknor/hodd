@@ -65,15 +65,19 @@ pub fn classify(attributes: u32, tag: Option<u32>) -> ReparseClass {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Link {
+    pub target: Vec<u16>,
+    pub is_volume_mount: bool,
+}
+
 /// Parses the target from a symlink or mount point returned by `FSCTL_GET_REPARSE_POINT`.
 /// Uses the print name if present, otherwise the substitute name with a leading
 /// `\??\` removed.
 #[must_use]
-pub fn parse_link(buf: &[u8]) -> Option<Vec<u16>> {
+pub fn parse_link(buf: &[u8]) -> Option<Link> {
     let link = parse_reparse_link(buf)?;
-    if !link.print_name.is_empty() {
-        return Some(link.print_name);
-    }
+    let is_volume_mount = link.symlink_flags.is_none() && is_volume_root(&link.substitute_name);
     let sub = link.substitute_name;
     let prefix = [
         u16::from(b'\\'),
@@ -81,10 +85,40 @@ pub fn parse_link(buf: &[u8]) -> Option<Vec<u16>> {
         u16::from(b'?'),
         u16::from(b'\\'),
     ];
-    match sub.strip_prefix(&prefix) {
-        Some(target) => Some(target.to_vec()),
-        None => Some(sub),
-    }
+    let target = if link.print_name.is_empty() {
+        match sub.strip_prefix(&prefix) {
+            Some(target) => target.to_vec(),
+            None => sub,
+        }
+    } else {
+        link.print_name
+    };
+    Some(Link {
+        target,
+        is_volume_mount,
+    })
+}
+
+fn is_volume_root(substitute: &[u16]) -> bool {
+    const PREFIX: &str = r"\??\Volume{";
+    let Ok(name) = String::from_utf16(substitute) else {
+        return false;
+    };
+    let Some((prefix, rest)) = name.split_at_checked(PREFIX.len()) else {
+        return false;
+    };
+    let Some((guid, suffix)) = rest.as_bytes().split_at_checked(36) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(PREFIX)
+        && matches!(suffix, b"}" | b"}\\")
+        && guid.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 #[cfg(test)]
@@ -130,7 +164,8 @@ mod tests {
             Some(0),
         );
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t), r"C:\target");
+        assert_eq!(s(&t.target), r"C:\target");
+        assert!(!t.is_volume_mount);
     }
 
     #[test]
@@ -138,14 +173,41 @@ mod tests {
         let b = buf(IO_REPARSE_TAG_SYMLINK, r"..\x", r"..\x", Some(1));
         assert_eq!(parse_reparse_link(&b).unwrap().symlink_flags, Some(1));
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t), r"..\x");
+        assert_eq!(s(&t.target), r"..\x");
     }
 
     #[test]
     fn junction_without_print_name() {
         let b = buf(IO_REPARSE_TAG_MOUNT_POINT, r"\??\D:\data", "", None);
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t), r"D:\data");
+        assert_eq!(s(&t.target), r"D:\data");
+        assert!(!t.is_volume_mount);
+    }
+
+    #[test]
+    fn volume_mount_uses_the_substitute_name() {
+        let root = r"\??\vOlUmE{01234567-89ab-CDEF-0123-456789abcdef}";
+        for (tag, substitute, flags, expected) in [
+            (IO_REPARSE_TAG_MOUNT_POINT, format!(r"{root}\"), None, true),
+            (IO_REPARSE_TAG_MOUNT_POINT, root.to_owned(), None, true),
+            (
+                IO_REPARSE_TAG_MOUNT_POINT,
+                format!(r"{root}\data"),
+                None,
+                false,
+            ),
+            (
+                IO_REPARSE_TAG_MOUNT_POINT,
+                root.replace("89ab", "89az"),
+                None,
+                false,
+            ),
+            (IO_REPARSE_TAG_SYMLINK, format!(r"{root}\"), Some(0), false),
+        ] {
+            let link = parse_link(&buf(tag, &substitute, r"D:\display", flags)).unwrap();
+            assert_eq!(link.is_volume_mount, expected, "{substitute}");
+            assert_eq!(s(&link.target), r"D:\display");
+        }
     }
 
     #[test]

@@ -356,7 +356,7 @@ fn execute(job: &Job) -> Exit {
 /// One status warning for a kind of walk note: its full count and the retained samples.
 fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
     let what = match kind {
-        WalkNoteKind::BlockedMount => "mount points not read",
+        WalkNoteKind::BlockedMount => "volume mount folders not read",
         WalkNoteKind::MetadataOnly => "entries backed up as metadata only",
         WalkNoteKind::SecurityDescriptor => "security descriptors not read",
         WalkNoteKind::ExtendedAttributes => "extended attributes not read",
