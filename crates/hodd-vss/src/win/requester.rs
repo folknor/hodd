@@ -193,6 +193,17 @@ fn steps(
         PlanError::MountCycle { volume } => Error::new(ErrorKind::MountCycle {
             volume: lossy(&volume),
         }),
+        PlanError::OverlappingMounts {
+            volume,
+            outer,
+            inner,
+        } => Error::new(ErrorKind::OverlappingMounts {
+            volume: lossy(&volume),
+            folders: Box::new((
+                lossy(&outer.join(&crate::path::BACKSLASH)),
+                lossy(&inner.join(&crate::path::BACKSLASH)),
+            )),
+        }),
     })?;
     let volumes = plan.snapshot_volumes();
     if volumes.is_empty() {

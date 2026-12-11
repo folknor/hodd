@@ -536,7 +536,9 @@ impl ShadowMap {
 impl ShadowMap {
     /// Checks the internal consistency a map built by this crate always has: every volume
     /// index in range, drive letters upper-case ASCII, devices ending in one `\`, mount
-    /// folders non-empty. Deserialisation runs it.
+    /// folders non-empty and, per volume, prefix-free (no folder equal to or an ancestor of
+    /// another, so [`ShadowMap::resolve`] has at most one edge to take per hop). Deserialisation
+    /// runs it.
     pub fn validate(&self) -> Result<(), String> {
         let n = self.volumes.len();
         for (i, r) in self.roots.iter().enumerate() {
@@ -562,6 +564,13 @@ impl ShadowMap {
                 }
                 if e.folder.is_empty() || e.folder.iter().any(Vec::is_empty) {
                     return Err(format!("volume {i} mount {j}: empty folder"));
+                }
+                if let Some(k) = v.mounts[..j].iter().position(|o| {
+                    o.folder.starts_with(&e.folder) || e.folder.starts_with(&o.folder)
+                }) {
+                    return Err(format!(
+                        "volume {i} mounts {k} and {j}: overlapping folders"
+                    ));
                 }
             }
         }
@@ -613,11 +622,13 @@ impl ShadowMap {
         let mut consumed = 0usize; // components of the original rem consumed by crossings
         loop {
             let v = &self.volumes[vol];
+            // A volume's folders are prefix-free (planning and `validate` reject overlap), so
+            // at most one edge matches. From the same root, a stateless lookup therefore takes
+            // the edge the walk crossed; there is no longest-key choice to get wrong.
             let hit = v
                 .mounts
                 .iter()
-                .filter(|e| !e.folder.is_empty() && rem[consumed..].starts_with(&e.folder))
-                .max_by_key(|e| e.folder.len());
+                .find(|e| !e.folder.is_empty() && rem[consumed..].starts_with(&e.folder));
             let Some(edge) = hit else { break };
             consumed += edge.folder.len();
             let mount = spelling(consumed.saturating_sub(rel_len));
@@ -1024,9 +1035,25 @@ mod tests {
         let mut bad = m.clone();
         bad.volumes[0].device = Some(w(r"\\?\GLOBALROOT\Device\X"));
         assert!(bad.validate().is_err());
-        let mut bad = m;
+        let mut bad = m.clone();
         bad.roots[0].drive = u16::from(b'c');
         assert!(bad.validate().is_err());
+        // Overlapping folders on one volume: a duplicate, then a descendant.
+        let mut bad = m.clone();
+        let dup = bad.volumes[0].mounts[0].clone();
+        bad.volumes[0].mounts.push(dup);
+        assert!(bad.validate().is_err());
+        let mut bad = m.clone();
+        let mut inner = bad.volumes[0].mounts[0].clone();
+        inner.folder.push(w("J"));
+        bad.volumes[0].mounts.insert(0, inner);
+        assert!(bad.validate().is_err());
+        // A sibling that merely shares a string prefix is fine.
+        let mut ok = m;
+        let mut sib = ok.volumes[0].mounts[0].clone();
+        sib.folder = vec![w("Data"), w("m10")];
+        ok.volumes[0].mounts.push(sib);
+        assert_eq!(ok.validate(), Ok(()));
     }
 
     #[cfg(feature = "serde")]

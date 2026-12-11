@@ -354,7 +354,11 @@ on its volume (volume-relative mount folders; `ERROR_NO_MORE_FILES` = end, other
 fail). Open each enumerated folder without following its final reparse point and query the
 handle's normalized volume GUID path. Strip the trailing separator before opening and require
 the normalized path to name a folder on the parent volume. An open or normalization error
-fails planning. Keep the normalized folders under the scope's `rel` using exact component
+fails planning. A volume's normalized folders must be prefix-free: a repeated folder is
+coalesced, and a folder strictly below another one fails planning with
+`ErrorKind::OverlappingMounts`. A stable NTFS topology cannot produce that (a mount reparse
+point needs an empty directory, and a folder below a mount lies on the child volume); the
+likely cause is the topology changing under enumeration. Keep the normalized folders under the scope's `rel` using exact component
 matching so a case-sensitive sibling stays distinct. Each kept folder is an *edge*. Resolve its
 target with `GetVolumeNameForVolumeMountPointW(volume + folder)`. If the edge is crossable
 (below), the child volume is probed with `IsVolumeSupported` *before* expanding it, and a
@@ -444,6 +448,10 @@ Rules:
   it enumerated, so no folding is needed and case-sensitive directories stay correct).
 - Shadow path = `device` (owned, one trailing `\`) + root `rel` + suffix; on crossing a
   mount folder within `rel`+suffix, continue in the child volume (or return `Blocked`).
+  A volume's mount folders are prefix-free (planning and `validate`, which deserialisation
+  runs, reject overlap), so each hop has at most one matching edge: from the same starting
+  root, a stateless lookup takes the edge the walk crossed. (Roots may overlap in a map, and
+  the longest one wins; the walker's own roots never overlap.)
 - No reverse translation: the caller keeps the original path alongside the translated one
   for backup identity. (Reverse mapping through "the first alias" loses the spelling.)
 - Device paths expire with the set; documented on `Resolution::Shadow`.
@@ -559,6 +567,7 @@ pub enum ErrorKind {
     RootIsReparsePoint { root: PathBuf },
     NotLocal { root: PathBuf },
     MountCycle { volume: String },
+    OverlappingMounts { volume: String, folders: Box<(String, String)> }, // outer, inner
     Win32 { op: &'static str, path: Option<PathBuf>, source: io::Error },
     VolumeNotSupported { volume: String },
     Com { op: &'static str, hr: HResult },
@@ -634,7 +643,7 @@ Linux (`brokkr check`):
   exact non-drive components, trailing separator, mount crossing, `Blocked`, `Outside`,
   nested two-hop mount, skipped source root → `Blocked`, junction/mount root spelled with
   and without trailing `\` (parse level), every rejected spelling (`/`, `:` stream, `CON`).
-  Planning (scope worklist, edge states, cycle → `MountCycle`) is a pure function over a
+  Planning (scope worklist, edge states, cycle → `MountCycle`, overlapping folders → `OverlappingMounts`) is a pure function over a
   fake mount table and is tested here too.
 - `writer::decide`: per-phase healthy states, required missing at inventory, required
   missing from one phase's status, multi-instance class, `others: Fail/Warn`, unknown status.

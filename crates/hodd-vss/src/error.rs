@@ -79,6 +79,15 @@ pub enum ErrorKind {
     NotLocal { root: PathBuf },
     #[error("mount cycle through volume {volume}")]
     MountCycle { volume: String },
+    #[error(
+        "mount folders {} and {} on volume {volume} overlap (did the mount topology change during planning?)",
+        folders.0, folders.1
+    )]
+    OverlappingMounts {
+        volume: String,
+        /// The outer folder and the one below it, boxed to keep `ErrorKind` small.
+        folders: Box<(String, String)>,
+    },
     #[error("{op} failed{}: {source}", path.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default())]
     Win32 {
         op: &'static str,

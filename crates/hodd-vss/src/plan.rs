@@ -28,8 +28,18 @@ pub(crate) trait Topology {
 #[derive(Debug)]
 pub(crate) enum PlanError<E> {
     Topology(E),
-    Unsupported { volume: Vec<u16> },
-    MountCycle { volume: Vec<u16> },
+    Unsupported {
+        volume: Vec<u16>,
+    },
+    MountCycle {
+        volume: Vec<u16>,
+    },
+    /// Two normalized mount folders on one volume where one is an ancestor of the other.
+    OverlappingMounts {
+        volume: Vec<u16>,
+        outer: Vec<Vec<u16>>,
+        inner: Vec<Vec<u16>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -144,10 +154,27 @@ impl<T: Topology> Planner<'_, T> {
             return Ok(f.clone());
         }
         let name = self.plan.volumes[vol].name.clone();
-        let f = self
+        let mut f = self
             .topo
             .mount_folders(&name)
             .map_err(PlanError::Topology)?;
+        // The folders of one volume must be prefix-free, so `ShadowMap::resolve` has at most
+        // one candidate per hop and a fresh lookup picks the edge the walk crossed. A stable
+        // NTFS topology cannot break this: a mount reparse point needs an empty directory, and
+        // a folder below a mount belongs to the child volume (normalization would fail). The
+        // likely cause is a topology changing under enumeration; no plan is trustworthy then.
+        // Components compare exactly, so case-sensitive siblings stay distinct. A repeated
+        // folder is the same directory enumerated twice and is coalesced.
+        // Sorted by components, a folder's descendants directly follow it.
+        f.sort();
+        f.dedup();
+        if let Some(pair) = f.windows(2).find(|p| p[1].starts_with(&p[0])) {
+            return Err(PlanError::OverlappingMounts {
+                volume: name,
+                outer: pair[0].clone(),
+                inner: pair[1].clone(),
+            });
+        }
         self.plan.volumes[vol].folders = Some(f.clone());
         Ok(f)
     }
@@ -430,6 +457,40 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, PlanError::MountCycle { volume } if volume == w(V1)));
+    }
+
+    #[test]
+    fn overlapping_folders_fail_and_duplicates_coalesce() {
+        let mut t = FakeTopo::default();
+        t.mount(V1, r"M\", V2);
+        t.mount(V1, r"M\J\", V3);
+        let e = plan_for(
+            &mut t,
+            &[(r"C:\", V1, "")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            e,
+            PlanError::OverlappingMounts { volume, outer, inner }
+                if volume == w(V1) && outer == vec![w("M")] && inner == vec![w("M"), w("J")]
+        ));
+        // A sibling sharing a string prefix, or differing only in case, is not an overlap;
+        // the same folder enumerated twice is one edge.
+        let mut t2 = FakeTopo::default();
+        t2.mount(V1, r"M\", V2);
+        t2.mount(V1, r"M\", V2);
+        t2.mount(V1, r"MJ\", V3);
+        t2.mount(V1, r"m\", V3);
+        let p = plan_for(
+            &mut t2,
+            &[(r"C:\", V1, "")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        )
+        .unwrap();
+        assert_eq!(p.volumes[0].edges.len(), 3);
     }
 
     #[test]
