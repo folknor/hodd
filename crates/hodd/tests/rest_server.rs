@@ -1,10 +1,6 @@
 //! Interop against a real `rest-server --append-only` with stock `restic` (docs/design.md
-//! §12). Ignored: needs `rest-server` and `restic` on PATH (or `HODD_REST_SERVER` /
-//! `HODD_RESTIC` pointing at them). Run with
-//!
-//! ```text
-//! brokkr check -- --test rest_server -- --ignored
-//! ```
+//! §12). Runs on every check against the release binaries in `research/bin/`; a missing
+//! binary fails the test. Fetch them with `scripts/fetch-interop-bins.sh`.
 #![cfg(unix)]
 
 use std::fs;
@@ -19,8 +15,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-fn tool(env: &str, name: &str) -> PathBuf {
-    std::env::var_os(env).map_or_else(|| PathBuf::from(name), PathBuf::from)
+/// The pinned release binaries, relative to `research/bin/`. Keep in step with
+/// `scripts/fetch-interop-bins.sh`.
+const RESTIC: &str = "restic_0.20.0_linux_amd64";
+const REST_SERVER: &str = "rest-server_0.15.0_linux_amd64/rest-server";
+
+fn tool(rel: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../research/bin")
+        .join(rel);
+    assert!(
+        path.is_file(),
+        "{} missing: run scripts/fetch-interop-bins.sh",
+        path.display()
+    );
+    path
 }
 
 struct Server(Child);
@@ -38,13 +47,13 @@ fn start_server(data: &Path) -> (Server, String) {
         .local_addr()
         .unwrap()
         .port();
-    let child = Command::new(tool("HODD_REST_SERVER", "rest-server"))
+    let child = Command::new(tool(REST_SERVER))
         .args(["--append-only", "--no-auth", "--listen"])
         .arg(format!("127.0.0.1:{port}"))
         .arg("--path")
         .arg(data)
         .spawn()
-        .expect("rest-server not found (set HODD_REST_SERVER)");
+        .expect("spawn rest-server");
     let server = Server(child);
     let t = Instant::now();
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -58,14 +67,14 @@ fn start_server(data: &Path) -> (Server, String) {
 }
 
 fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
-    let out = Command::new(tool("HODD_RESTIC", "restic"))
+    let out = Command::new(tool(RESTIC))
         .arg("-r")
         .arg(repo)
         .arg("--password-file")
         .arg(pw)
         .args(args)
         .output()
-        .expect("restic not found (set HODD_RESTIC)");
+        .expect("spawn restic");
     assert!(
         out.status.success(),
         "restic {args:?}: {}",
@@ -154,7 +163,6 @@ const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
 /// append-only server, the run fails with `commit = unknown` (exit 1), and the next run
 /// finds the run tag and reconciles it as committed (design §7, §12).
 #[test]
-#[ignore = "needs rest-server and restic"]
 fn lost_snapshot_reply_is_reconciled() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -250,7 +258,6 @@ vss = "off"
 }
 
 #[test]
-#[ignore = "needs rest-server and restic"]
 fn restic_reads_what_hodd_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

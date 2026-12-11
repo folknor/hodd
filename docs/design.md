@@ -795,8 +795,8 @@ Restore: restic (or rustic) until M6.
    parent selection, hooks with manifest check, status, exit codes, run lock, DPAPI,
    privileges, job object, own REST backend), `hooks/sql-backup.ps1`. Tested on Linux
    end to end against a local repository (`crates/hodd/tests/e2e.rs`); the rest-server +
-   restic interop and lost-reply tests are `crates/hodd/tests/rest_server.rs`, ignored
-   unless both tools are installed. Also built: Ctrl-C handling (exit 130),
+   restic interop and lost-reply tests are `crates/hodd/tests/rest_server.rs`, run in
+   every check against the release binaries in `research/bin/`. Also built: Ctrl-C handling (exit 130),
    `FilesNotToBackup`, the run-time root alias check, `ps/register-task.ps1`. Everything
    under `cfg(windows)` is unproven until run on the scratch VM.
 2. **M2: VSS and event log.** hodd-vss wired in (`required|preferred|off`, writer policy,

@@ -1,7 +1,7 @@
 //! End-to-end on Linux: the real `hodd` binary (supervisor + worker child) against a local
 //! repository. Covers exit codes, status, journal reconciliation, parent selection and the
 //! hook manifest check (docs/design.md §12). The rest-server/restic interop test is in
-//! `rest_server.rs` (ignored; needs the tools installed).
+//! `rest_server.rs`.
 #![cfg(unix)]
 
 use std::fs;
