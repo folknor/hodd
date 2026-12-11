@@ -4,3 +4,13 @@ disallowed-methods = [
     # the local zone (the maintenance window) uses `TimeZone::try_system` with a fallback.
     { path = "jiff::tz::TimeZone::system", reason = "host-dependent; write UTC, or use try_system where the local zone is the point" },
 ]
+
+disallowed-macros = [
+    # The worker speaks newline-delimited JSON to the supervisor on stdout, and every crate it
+    # links shares that stdout, so a stray print corrupts the protocol. Operator output goes
+    # through `commands/report.rs`. This does not catch direct `io::stdout()` writes or anything
+    # a dependency prints; only moving the protocol off stdout closes those. A build script's
+    # `cargo::` lines are the legitimate exception and take a scoped allow.
+    { path = "std::print", reason = "stdout carries the worker protocol; operator output goes through commands/report.rs" },
+    { path = "std::println", reason = "stdout carries the worker protocol; operator output goes through commands/report.rs" },
+]
