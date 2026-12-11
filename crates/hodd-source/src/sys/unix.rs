@@ -16,6 +16,7 @@ use super::{FileId, Kind, Names, Stat};
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
 };
+use crate::winattrs::WinMeta;
 
 /// An opened directory (here: its path).
 #[derive(Debug, Clone)]
@@ -114,6 +115,8 @@ pub fn stat(path: &Path) -> io::Result<Stat> {
         uid: Some(m.uid()),
         gid: Some(m.gid()),
         links: m.nlink(),
+        // Unix nodes carry no generic attributes; xattrs are not collected.
+        win: WinMeta::default(),
     })
 }
 

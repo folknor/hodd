@@ -1062,12 +1062,14 @@ dependencies = [
 name = "hodd-source"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "globset",
  "hodd-vss",
  "log",
  "rustic_backend",
  "rustic_core",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "windows-sys 0.101.0",
@@ -2081,8 +2083,6 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 [[package]]
 name = "rustic_core"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51e447f0f0a43c7ad87be4c0bcf3390ad7169a0152f4ae523d23f3a0be360c00"
 dependencies = [
  "aes256ctr_poly1305aes",
  "backon",

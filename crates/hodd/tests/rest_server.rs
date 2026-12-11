@@ -321,6 +321,27 @@ vss = "off"
         .collect();
     assert!(tags.contains(&format!("hodd-run={}", status["run_id"].as_str().unwrap()).as_str()));
 
+    // restic parses every tree hodd wrote (rustic_core patched with generic_attributes);
+    // on Linux nodes carry no generic attributes.
+    let ls = restic(&restic_url, &d.join("pw"), &["ls", "--json", id]);
+    let lines: Vec<Value> = String::from_utf8(ls.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|n| n["name"] == "b.bin" && n["type"] == "file"),
+        "{lines:?}"
+    );
+    let tree_ref = format!("{id}:{}", d.join("data").display());
+    let tree = restic(&restic_url, &d.join("pw"), &["cat", "tree", &tree_ref]);
+    let tree: Value = serde_json::from_slice(&tree.stdout).unwrap();
+    let nodes = tree["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{tree}");
+    assert!(nodes.iter().all(|n| n.get("generic_attributes").is_none()));
+
     let target = d.join("restore");
     restic(
         &restic_url,

@@ -217,9 +217,19 @@ fn timestamp(t: Option<SystemTime>) -> Option<Timestamp> {
     t.and_then(|t| Timestamp::try_from(t).ok())
 }
 
-fn node(original: &Path, st: &Stat, node_type: NodeType) -> Node {
+fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node {
+    for note in &st.win.notes {
+        notes.warn(format!("{}: {note}", original.display()));
+    }
     let name = original.file_name().unwrap_or(original.as_os_str());
+    let extended_attributes = if st.win.eas.is_empty() {
+        Vec::new()
+    } else {
+        // Can't fail: the JSON is built from strings in the field's own shape.
+        serde_json::from_value(st.win.extended_attributes_json()).unwrap_or_default()
+    };
     let meta = Metadata {
+        extended_attributes,
         mode: Some(st.mode),
         mtime: timestamp(st.mtime),
         atime: timestamp(st.atime),
@@ -232,7 +242,10 @@ fn node(original: &Path, st: &Stat, node_type: NodeType) -> Node {
         links: st.links,
         ..Metadata::default()
     };
-    Node::new_node(name, node_type, meta)
+    let mut node = Node::new_node(name, node_type, meta);
+    // restic's Windows metadata (design §3); empty on Unix.
+    node.generic_attributes = st.win.attrs.to_generic();
+    node
 }
 
 impl<R: Resolver> ShadowWalk<R> {
@@ -275,11 +288,12 @@ impl<R: Resolver> ShadowWalk<R> {
         is_root: bool,
         at: Option<(&sys::Dir, &std::ffi::OsStr, &Path)>,
     ) -> Option<Item> {
+        let notes = self.shared.notes.clone();
         let emit = |n: Option<&Stat>| {
             n.map(|st| {
                 Ok(ReadSourceEntry {
                     path: original.clone(),
-                    node: node(&original, st, NodeType::Dir),
+                    node: node(&original, st, NodeType::Dir, &notes),
                     open: None,
                 })
             })
@@ -380,7 +394,7 @@ impl<R: Resolver> ShadowWalk<R> {
             Kind::Special(t) => (t.clone(), None),
         };
         Some(Ok(ReadSourceEntry {
-            node: node(&original, &st, node_type),
+            node: node(&original, &st, node_type, &self.shared.notes),
             path: original,
             open,
         }))

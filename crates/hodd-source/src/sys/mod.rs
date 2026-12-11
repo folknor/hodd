@@ -60,6 +60,9 @@ pub struct Stat {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub links: u64,
+    /// Windows generic attributes, EAs and collection warnings (empty on Unix and for
+    /// handles opened only to check a directory's identity).
+    pub win: crate::winattrs::WinMeta,
 }
 
 /// Names in a directory, without `.` and `..`, unsorted.

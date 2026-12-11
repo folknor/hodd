@@ -246,6 +246,38 @@ with restic's fallback (counted in status, since a SACL-less backup should be vi
 `FILE_BASIC_INFO`, EAs via `NtQueryEaFile` (port of restic's `ea_windows.go`, BSD-2,
 attributed).
 
+**As built (M3):**
+
+- Core patch (`patches/rustic_core-generic-attributes.patch`): the field above, placed
+  between `meta` and `content`, which is where restic writes it, so a restic file or dir
+  node re-encodes byte for byte (symlinks don't: rustic writes `linktarget` right after
+  `type`, as before). Manual `PartialEq/Eq/PartialOrd/Ord` in field order. The insta
+  snapshots of `archiver/tree.rs` gain the field; `serde_json` gets `raw_value`.
+- Codec: `hodd_source::winattrs` (`WindowsAttributes::{to_generic, from_generic}` as
+  sketched; `from_generic` errors only on a malformed known key, `null` counts as absent),
+  plus `parse_full_ea` for the `NtQueryEaFile` buffer. rustic_core does not export its
+  `ExtendedAttribute` type, so EAs are put into `Metadata::extended_attributes` by
+  deserialising the restic JSON shape.
+- Collection: in `hodd-source/src/sys/windows.rs`, not a separate `win::meta`. The stat
+  handle itself (path open or `NtCreateFile` relative to the parent, both with backup
+  intent) is opened with `FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL |
+  ACCESS_SYSTEM_SECURITY`. `ERROR_PRIVILEGE_NOT_HELD` drops `ACCESS_SYSTEM_SECURITY` for
+  the rest of the process (one status warning); `ERROR_ACCESS_DENIED` retries without it
+  for that entry only (restic's removable-media workaround); a second access denial falls
+  back to `FILE_READ_ATTRIBUTES` with a warning and no SD/EAs. `GetSecurityInfo` on that
+  handle uses restic's high flag set, or the low set without the SACL. Creation time and
+  attributes come from the `FILE_BASIC_INFO` the stat already reads. SD and EAs are taken
+  for files, dirs and metadata-only entries (file nodes), not for links, as restic.
+- Deviation from restic: an SD or EA read failure is a status warning and the node is
+  stored without it. restic fails the entry instead.
+- The handles that open a directory for listing are opened for identity only and carry
+  no metadata; the node's metadata comes from the stat handle.
+- On Unix, nodes carry no generic attributes and no xattrs.
+- Tests: codec and EA parser (unit, Linux); `hodd-source/tests/restic_windows_node.rs`
+  decodes a restic-format tree fixture built from restic's own test SDs and re-encodes
+  it byte for byte (times compared as instants: rustic writes them in the local zone);
+  the interop test checks that restic 0.20 lists and `cat tree`s hodd's trees.
+
 **Restore** of these attributes: restic (`nodeRestoreGenericAttributes`,
 `node_windows.go:191`) works as soon as the trees carry them. M3's acceptance gate is a
 restic restore on Windows that reproduces DACL/SACL/owner, attributes, creation time and
@@ -687,10 +719,14 @@ archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a 
 sweep never links. A real Windows build uses MSVC.
 
 From M3: at the workspace root,
-`[patch.crates-io] rustic_core = { git = "https://github.com/<owner>/rustic_core", rev = "<sha>" }`.
+`[patch.crates-io] rustic_core = { path = "research/rustic_core-0.14.0-patched" }`
+(as built; a git fork is the alternative once there is one to point at). The tree is
+the published 0.14.0 source plus `patches/rustic_core-generic-attributes.patch`
+(committed); `research/` is gitignored and excluded from the workspace, and AGENTS.md
+says how to recreate it.
 rustic_backend 0.8.0 depends on `rustic_core = "0"`, so the patch applies to both and
 they share one set of types. After each lock update, check that the resolved graph has a
-single `rustic_core` from the fork (`cargo tree -i rustic_core`, run through brokkr).
+single `rustic_core`, the patched one (in `Cargo.lock` its entry has no `source` line).
 Each core change (generic_attributes, locks) is its own upstream PR on the same patch
 line. The patch goes away when they land in a release.
 
@@ -746,7 +782,8 @@ Restore: restic (or rustic) until M6.
 3. **M3: Windows metadata.** rustic_core `generic_attributes` patch (upstream PR), the
    winattrs codec, SD/attributes/creation time/EA collection. Acceptance gate: `restic
    restore` on Windows reproduces owner, DACL, SACL, attributes, creation time and EAs on
-   the deny-ACL and attribute fixtures.
+   the deny-ACL and attribute fixtures. Built (§3 "As built"), with the patch kept in the
+   repo rather than a fork, no upstream PR yet; the Windows acceptance run is still open.
 4. **M4: locks.** restic-compatible locks in rustic_core (upstream PR). The maintenance
    window stays as defence in depth.
 5. **M5: rollout.** Production repository per host, db → hsv-db → DCs (system state hook)

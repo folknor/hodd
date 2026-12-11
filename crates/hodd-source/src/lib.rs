@@ -17,6 +17,7 @@ pub mod resolve;
 pub mod roots;
 pub mod source;
 pub mod sys;
+pub mod winattrs;
 
 pub use excludes::{ExcludeError, ExcludeRules, ExcludeSet};
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
