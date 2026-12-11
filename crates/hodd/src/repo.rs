@@ -191,7 +191,7 @@ fn classify(e: &RusticError) -> Exit {
 pub fn open<P: ProgressBars>(
     url: &str,
     options: &BackendOptions,
-    password: &[u8],
+    credentials: &Credentials,
     cache_dir: Option<PathBuf>,
     pb: P,
     read_warnings: ReadWarningSink,
@@ -203,7 +203,7 @@ pub fn open<P: ProgressBars>(
         })
         .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
-        .and_then(|r| r.open_with_read_warnings(&Credentials::password(password), read_warnings))
+        .and_then(|r| r.open_with_read_warnings(credentials, read_warnings))
         .map_err(|e| (classify(&e), e.display_log()))
 }
 

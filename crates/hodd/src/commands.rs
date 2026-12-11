@@ -143,7 +143,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
     let repo = match crate::repo::open(
         &cfg.repository.url,
         &cfg.repository.options,
-        &pw,
+        &hodd_repo::Credentials::password(&*pw),
         Some(cfg.cache_dir()),
         hodd_repo::NoProgressBars,
         std::sync::Arc::new(hodd_repo::log_read_warning),

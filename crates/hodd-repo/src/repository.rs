@@ -16,7 +16,7 @@ use crate::{
     backend::{
         FileType, MAX_STORED_CONFIG, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
-        decrypt::{DecryptBackend, decrypt_file},
+        decrypt::{DecryptBackend, DecryptWriteBackend, decrypt_file},
         node::Node,
     },
     blob::tree::TreeId,
@@ -287,7 +287,7 @@ impl<S> Repository<S> {
                 (found.key, found.passed_over)
             }
             Credentials::Masterkey(key) => (
-                key.key().map_err(|problem| {
+                Key::from_bytes_checked(&key.0).map_err(|problem| {
                     RusticError::new(ErrorKind::Credentials, "The master key {problem}.")
                         .attach_context("problem", problem)
                 })?,
@@ -424,6 +424,15 @@ impl<S: Open> Repository<S> {
     /// password opens, so a listed file may break an unhinted restic open.
     pub fn passed_over_keys(&self) -> &[(Id, String)] {
         &self.status.open_status().passed_over
+    }
+
+    /// The master key this repository is open with, in a buffer wiped on drop, for
+    /// [`Credentials::master_key`]: another process can open the repository with it
+    /// without a key file or a KDF. It is the repository's whole secret; a leaked copy
+    /// stays valid whatever is done to the key files.
+    #[must_use]
+    pub fn master_key(&self) -> zeroize::Zeroizing<[u8; 64]> {
+        self.dbe().key().bytes()
     }
 
     /// Reads the snapshot with exactly this id and a ceiling on its stored size.
@@ -566,7 +575,7 @@ mod tests {
         Id,
         backends::{LocalBackend, LocalHooks},
         crypto::{CryptoKey, hasher::hash},
-        repofile::{MasterKey, configfile::RepositoryId},
+        repofile::configfile::RepositoryId,
     };
 
     /// An irreducible polynomial of degree 53, as init draws.
@@ -578,11 +587,11 @@ mod tests {
         let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
-        let master = MasterKey::new();
-        let credentials = Credentials::Masterkey(master.clone());
+        let key = Key::new();
+        let credentials = Credentials::master_key(&key.bytes());
         repo.be.create()?;
         let plain = serde_json::to_vec(config).unwrap();
-        let stored = master.key().unwrap().encrypt_data(&plain)?;
+        let stored = key.encrypt_data(&plain)?;
         repo.be
             .write_new(FileType::Config, &hash(&stored), stored.into())?;
         Ok(repo.open(&credentials).unwrap_err().display_log())

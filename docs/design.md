@@ -558,7 +558,7 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
 `SnapshotSet`, the deadline and the single status writer. The archive runs in a
 **worker** child (`hodd worker`, same exe, hidden subcommand):
 
-- Job on the worker's stdin (JSON): repository url, password, roots as
+- Job on the worker's stdin (JSON): repository url, master key, roots as
   original roots plus the serialised resolver state (the snapshot devices and mount
   edges from `SnapshotSet::map()`, or "live"), serialisable exclude rules (compiled in
   the worker),
@@ -567,11 +567,22 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   refuses a job whose version or release differs from its own, and unknown or missing
   fields fail parsing (`crates/hodd/src/protocol.rs`). The worker owns its privilege list
   (§6.5); it is not in the job.
-  The password goes through the anonymous pipe, never argv or env. It travels as bytes
-  (a JSON array, so a non-UTF-8 password survives), is redacted in the job's debug
-  output, and the job is not `Clone`; the supervisor's serialised job, the worker's read
-  buffer and the job's password are wiped when dropped (`zeroize`; copies a growing
-  buffer leaves behind are not). A job that fails to parse is reported by error category
+  The supervisor's open with the password is the run's only one: it recovers the
+  repository master key, and the job carries that key instead of the password, so every key
+  derivation of a run (one per candidate key file the search tries) happens in that
+  open, the worker never sees the password, and passed-over key
+  files are reported once (to status). The worker opens with the key: no key files, no
+  KDF; it still reads and authenticates the config. The supervisor's open is the run's
+  password check: a key file removed or broken after it cannot stop the run. The key is
+  a stronger secret than the password (it needs no key file and survives key rotation),
+  so it gets the password's handling: it goes through the anonymous pipe, never argv or
+  env, as exactly 64 bytes (a JSON array), is redacted in the job's debug output, and the
+  job is not `Clone`; the supervisor's serialised job, the worker's read buffer and the
+  job's key are wiped when dropped (`zeroize`; copies a growing buffer leaves behind are
+  not, nor are hodd-repo's in-memory copies of the key). A worker never reports a wrong
+  password: a worker `fatal` ends the run as a plain failure (exit 1), or as
+  partial once a commit was recorded. A job that fails to parse
+  is reported by error category
   and position only, never with serde's text, which can quote the input. Repository
   options travel already typed and validated (the `BackendOptions` of §4), not as
   key/value strings. As built (M2): the
@@ -700,16 +711,17 @@ As built (M1):
   worker output read and decoded to its end without `started`. The worker writes
   `started` before the archive and stops if it cannot. Anything else is `commit = unknown`
   (the snapshot POST may have landed).
-- The manifest check reopens the repository in the worker: the index loaded before the
-  backup does not know the new trees.
+- The manifest check reloads the whole index on the worker's open repository: the index
+  loaded before the backup does not know the new trees, and the archive saved its index
+  files before the snapshot.
 - Reads that recover through another indexed pack copy or through the store after an
   unusable cache copy add a warning to status. The worker sends these as they happen,
   including during the manifest check. The supervisor also records recoveries from its
   own repository reads.
 - If a configured repository cache fails to initialise, the repository emits a
   `CacheInitFailed` warning with the cache path and cause and opens without a cache.
-  The supervisor records the warning in `status.json`. The supervisor and worker open
-  the repository independently, so the warning can appear more than once in a run.
+  The supervisor records the warning in `status.json`. The supervisor and worker each open
+  the repository, so the warning can appear more than once in a run.
   Backup quality is unaffected.
 - Best-effort repository cache write failures and scheduled REST retries each add one
   warning with a run-wide count when nonzero. The counts include the supervisor's
@@ -908,8 +920,8 @@ than leave hodd's events in that log.
   outside hodd.
 - Hook stdout and stderr go to the per-run hook log. Hook failures can report its
   path and an error chain. `check-config` prints each hook's program and the number
-  of arguments, never the argument values. Hodd passes its repository password to the
-  worker over stdin and does not pass it to hooks.
+  of arguments, never the argument values. Hodd passes the repository master key, not
+  the password, to the worker over stdin and passes neither to hooks.
 - Hodd snapshots record the same host label, backup roots and tree entry names,
   which can include user names. They leave snapshot-level username empty and store
   the hodd version string as the summary command. Hodd supplies these options

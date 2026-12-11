@@ -73,8 +73,3 @@ repo-datapath, vss-tooling, hodd-source)
 
 (hodd-operator, hodd-run, repo-storage, repo-datapath, hodd-source)
 
-## POL-021 - Three repository opens and three KDFs per run
-
-The supervisor, the worker and `check_artifacts` each open the repository, and each runs
-scrypt and logs `passed_over_keys_warning` its own way. Proposed fix: an index refresh on the
-existing repository. This is structure and cost, not correctness. (hodd-run)

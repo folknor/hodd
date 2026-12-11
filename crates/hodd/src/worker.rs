@@ -5,16 +5,14 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hodd_repo::{
-    BackupOptions, Id, Progress, ProgressBars, ProgressType, RusticProgress, SnapshotOptions,
-    repofile::SnapshotId,
+    BackupOptions, Id, IndexedIdsStatus, Progress, ProgressBars, ProgressType, Repository,
+    RusticProgress, SnapshotOptions, repofile::SnapshotId,
 };
 use hodd_source::source::{WalkNoteGroup, WalkNoteKind};
 use hodd_source::{LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
-use crate::protocol::{
-    self, ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult,
-};
+use crate::protocol::{self, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
 
 const MAX_FILE_ERRORS: usize = 20;
 
@@ -126,45 +124,39 @@ fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
 }
 
-fn fatal(kind: FatalKind, message: String) -> Exit {
+fn fatal(message: String) -> Exit {
     log::error!("{message}");
-    send(&Msg::Fatal { kind, message });
-    kind.into()
+    send(&Msg::Fatal { message });
+    Exit::Fatal
 }
 
 pub fn run() -> Exit {
-    // The job text holds the password: every buffer it passes through is wiped on drop.
+    // The job text holds the master key: every buffer it passes through is wiped on drop.
     let input = match read_job(&mut std::io::stdin().lock()) {
         Ok(input) => input,
-        Err(e) => return fatal(FatalKind::Other, format!("reading job: {e}")),
+        Err(e) => return fatal(format!("reading job: {e}")),
     };
     let job: Job = match serde_json::from_slice(&input) {
         Ok(j) => j,
         // serde_json's message can quote the input; report only its category and position.
         Err(e) => {
-            return fatal(
-                FatalKind::Other,
-                format!(
-                    "parsing job: {:?} error at line {} column {}",
-                    e.classify(),
-                    e.line(),
-                    e.column()
-                ),
-            );
+            return fatal(format!(
+                "parsing job: {:?} error at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ));
         }
     };
     drop(input);
     if job.protocol_version != protocol::VERSION || job.release != protocol::RELEASE {
-        return fatal(
-            FatalKind::Other,
-            format!(
-                "incompatible worker job: supervisor protocol {} and release {}, worker protocol {} and release {}",
-                job.protocol_version,
-                job.release,
-                protocol::VERSION,
-                protocol::RELEASE
-            ),
-        );
+        return fatal(format!(
+            "incompatible worker job: supervisor protocol {} and release {}, worker protocol {} and release {}",
+            job.protocol_version,
+            job.release,
+            protocol::VERSION,
+            protocol::RELEASE
+        ));
     }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
@@ -207,7 +199,9 @@ fn execute(job: &Job) -> Exit {
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
-        job.password.as_ref(),
+        // The supervisor's password open recovered the key: no key files, no KDF here,
+        // and no passed-over keys to report (the supervisor put those in status).
+        &hodd_repo::Credentials::master_key(job.master_key.bytes()),
         Some(job.cache_dir.clone()),
         errors.clone(),
         std::sync::Arc::new(send_read_warning),
@@ -215,15 +209,11 @@ fn execute(job: &Job) -> Exit {
         None,
     ) {
         Ok(r) => r,
-        Err((code, msg)) => return fatal(FatalKind::from_exit(code), msg),
+        Err((_, msg)) => return fatal(msg),
     };
-    // Log only: the supervisor's own open puts its findings in status.
-    if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
-        log::warn!("{warning}");
-    }
     let repo = match repo.to_indexed_ids() {
         Ok(r) => r,
-        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+        Err(e) => return fatal(e.display_log()),
     };
     // Decoding the job validated the rules and compiled the matcher.
     let excludes = job.excludes.clone().into_set();
@@ -247,12 +237,12 @@ fn execute(job: &Job) -> Exit {
     for t in &job.tags {
         snap_opts = match snap_opts.add_tags(t) {
             Ok(o) => o,
-            Err(e) => return fatal(FatalKind::Other, e.display_log()),
+            Err(e) => return fatal(e.display_log()),
         };
     }
     let mut snap = match snap_opts.to_snapshot() {
         Ok(s) => s,
-        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+        Err(e) => return fatal(e.display_log()),
     };
     snap.program_version = program_version;
     // Read the supervisor's chosen snapshot once (design §6.2 step 5).
@@ -263,7 +253,7 @@ fn execute(job: &Job) -> Exit {
         Some(id) => {
             let id = match id.parse::<Id>() {
                 Ok(id) => SnapshotId::from(id),
-                Err(e) => return fatal(FatalKind::Other, e.display_log()),
+                Err(e) => return fatal(e.display_log()),
             };
             match repo.get_snapshot(&id, MAX_STORED_PARENT_SNAPSHOT) {
                 Ok(parent) => Some(parent),
@@ -305,7 +295,7 @@ fn execute(job: &Job) -> Exit {
                 for message in parent_warning.into_iter().chain(notes) {
                     send(&Msg::Warning { message });
                 }
-                return fatal(FatalKind::Other, e.display_log());
+                return fatal(e.display_log());
             }
         };
     let unreadable_root = parent_outcome.unreadable_root();
@@ -324,11 +314,11 @@ fn execute(job: &Job) -> Exit {
     }
 
     // Manifest files must be regular files of the stated size in the committed tree
-    // (design §5). The index loaded above predates the backup, so reopen.
+    // (design §5). The index loaded above predates the backup, so it is reloaded.
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
         Vec::new()
     } else {
-        check_artifacts(job, &snap)
+        check_artifacts(job, repo, &snap)
     };
 
     let s = snap.summary.clone().unwrap_or_default();
@@ -416,7 +406,14 @@ fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
     format!("{what}: {} ({partial}{})", group.count, samples.join("; "))
 }
 
-fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<ArtifactCheck> {
+/// Looks the manifest files up in the committed tree. The archive saved its index files
+/// before the snapshot, so reloading the whole index on the same open repository (same
+/// key, backend, cache and warning sink) sees the new trees; no second open is needed.
+fn check_artifacts(
+    job: &Job,
+    repo: Repository<IndexedIdsStatus>,
+    snap: &hodd_repo::repofile::SnapshotFile,
+) -> Vec<ArtifactCheck> {
     let fail = |problem: String| -> Vec<ArtifactCheck> {
         job.artifacts
             .iter()
@@ -427,25 +424,14 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
             })
             .collect()
     };
-    let repo = match crate::repo::open(
-        &job.repository,
-        &job.repository_options,
-        job.password.as_ref(),
-        Some(job.cache_dir.clone()),
-        hodd_repo::NoProgressBars,
-        std::sync::Arc::new(send_read_warning),
-        None,
-    )
-    .map_err(|(_, m)| m)
-    .and_then(|r| {
-        // logged before indexing, so an indexing failure cannot drop it
-        if let Some(warning) = crate::repo::passed_over_keys_warning(&r) {
-            log::warn!("{warning}");
-        }
-        r.to_indexed_ids().map_err(|e| e.display_log())
-    }) {
+    let repo = match repo.to_indexed_ids() {
         Ok(r) => r,
-        Err(e) => return fail(format!("could not reopen repository: {e}")),
+        Err(e) => {
+            return fail(format!(
+                "could not reload the repository index: {}",
+                e.display_log()
+            ));
+        }
     };
     job.artifacts
         .iter()

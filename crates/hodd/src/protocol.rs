@@ -1,7 +1,7 @@
 //! Supervisor <-> worker protocol (docs/design.md §6.1).
 //!
-//! The job goes to the worker's stdin as one JSON document (the password travels here,
-//! never in argv or env). The worker answers with newline-delimited JSON [`Msg`]s on stdout.
+//! The job goes to the worker's stdin as one JSON document (the repository master key
+//! travels here, never in argv or env). The worker answers with newline-delimited JSON [`Msg`]s on stdout.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -10,11 +10,10 @@ use hodd_source::ValidatedExcludes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-use crate::exit::Exit;
 use crate::repo::BackendOptions;
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
@@ -34,66 +33,67 @@ pub(crate) mod tags {
     }
 }
 
-/// The repository password as bytes, wiped when dropped and redacted in debug output.
-/// On the wire it is a JSON array of byte values, so non-UTF-8 passwords survive.
-pub struct Password(Zeroizing<Vec<u8>>);
+/// The repository master key the supervisor's open recovered, wiped when dropped and
+/// redacted in debug output. The worker opens with it, so every key derivation from the
+/// password happens in the supervisor's one password open and the password never
+/// reaches the worker. It is a
+/// stronger secret than the password: it needs no key file and survives key rotation.
+/// On the wire it is a JSON array of exactly 64 byte values, decoded straight into the
+/// wiped buffer.
+pub struct MasterKey(Zeroizing<[u8; 64]>);
 
-impl Password {
-    pub fn new(bytes: Vec<u8>) -> Self {
-        Self(Zeroizing::new(bytes))
+impl MasterKey {
+    pub fn new(bytes: Zeroizing<[u8; 64]>) -> Self {
+        Self(bytes)
     }
-}
 
-impl AsRef<[u8]> for Password {
-    fn as_ref(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8; 64] {
         &self.0
     }
 }
 
-impl fmt::Debug for Password {
+impl fmt::Debug for MasterKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
     }
 }
 
-impl Serialize for Password {
+impl Serialize for MasterKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.as_slice().serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for Password {
+impl<'de> Deserialize<'de> for MasterKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(PasswordVisitor)
+        deserializer.deserialize_seq(MasterKeyVisitor)
     }
 }
 
-/// Collects the bytes so that every buffer outgrown on the way is wiped: growth copies
-/// into a new zeroizing buffer and drops the old one, instead of letting `Vec` reallocate.
-struct PasswordVisitor;
+struct MasterKeyVisitor;
 
-impl<'de> serde::de::Visitor<'de> for PasswordVisitor {
-    type Value = Password;
+impl<'de> serde::de::Visitor<'de> for MasterKeyVisitor {
+    type Value = MasterKey;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a sequence of password bytes")
+        f.write_str("a sequence of 64 master key bytes")
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Password, A::Error> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(seq.size_hint().unwrap_or(0).max(64)));
-        while let Some(byte) = seq.next_element::<u8>()? {
-            if bytes.len() == bytes.capacity() {
-                let mut grown = Zeroizing::new(Vec::with_capacity(bytes.capacity() * 2));
-                grown.extend_from_slice(&bytes);
-                bytes = grown;
-            }
-            bytes.push(byte);
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<MasterKey, A::Error> {
+        let mut bytes = Zeroizing::new([0u8; 64]);
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            *slot = seq
+                .next_element::<u8>()?
+                .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
         }
-        Ok(Password(bytes))
+        if seq.next_element::<u8>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(65, &self));
+        }
+        Ok(MasterKey(bytes))
     }
 }
 
-/// Deliberately not `Clone`: the password should exist once per process.
+/// Deliberately not `Clone`: the master key should exist once per process.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Job {
@@ -106,7 +106,7 @@ pub struct Job {
     pub repository: String,
     /// Typed and validated at config load (docs/design.md §4).
     pub repository_options: BackendOptions,
-    pub password: Password,
+    pub master_key: MasterKey,
     pub cache_dir: PathBuf,
     /// Original roots, sorted, validated.
     pub roots: Vec<PathBuf>,
@@ -176,43 +176,6 @@ const fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// Why the worker gave up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FatalKind {
-    WrongPassword,
-    RepoMissing,
-    Other,
-}
-
-impl From<FatalKind> for Exit {
-    fn from(kind: FatalKind) -> Self {
-        match kind {
-            FatalKind::WrongPassword => Self::WrongPassword,
-            FatalKind::RepoMissing => Self::RepoMissing,
-            FatalKind::Other => Self::Fatal,
-        }
-    }
-}
-
-impl FatalKind {
-    /// Project an open error onto the fatal reasons the worker can report.
-    pub fn from_exit(exit: Exit) -> Self {
-        match exit {
-            Exit::WrongPassword => Self::WrongPassword,
-            Exit::RepoMissing => Self::RepoMissing,
-            Exit::Fatal
-            | Exit::Ok
-            | Exit::Partial
-            | Exit::Locked
-            | Exit::Timeout
-            | Exit::HookAbort
-            | Exit::VssFailed
-            | Exit::Interrupted => Self::Other,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResult {
@@ -250,23 +213,12 @@ pub enum Msg {
     /// Final report.
     Result(WorkerResult),
     /// The worker failed before committing.
-    Fatal { kind: FatalKind, message: String },
+    Fatal { message: String },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fatal_kind_roundtrip() {
-        for kind in [
-            FatalKind::WrongPassword,
-            FatalKind::RepoMissing,
-            FatalKind::Other,
-        ] {
-            assert_eq!(FatalKind::from_exit(Exit::from(kind)), kind);
-        }
-    }
 
     #[test]
     fn resolver_specs_roundtrip() {
@@ -287,6 +239,15 @@ mod tests {
 
     #[test]
     fn job_roundtrip_and_required_fields() {
+        const KEY: [u8; 64] = {
+            let mut key = [0u8; 64];
+            let mut i = 0;
+            while i < 64 {
+                key[i] = i as u8 + 1;
+                i += 1;
+            }
+            key
+        };
         let job = Job {
             protocol_version: VERSION,
             release: RELEASE.into(),
@@ -294,7 +255,7 @@ mod tests {
             run_id: "run".into(),
             repository: "local-repo".into(),
             repository_options: BackendOptions::Rest(crate::rest::RestOptions::default()),
-            password: Password::new(b"exa\xffmple".to_vec()),
+            master_key: MasterKey::new(Zeroizing::new(KEY)),
             cache_dir: "cache".into(),
             roots: vec!["root".into()],
             resolver: ResolverSpec::Live,
@@ -306,10 +267,10 @@ mod tests {
             dry_run: false,
         };
         let debug = format!("{job:?}");
-        assert!(debug.contains("password: [redacted]"), "{debug}");
+        assert!(debug.contains("master_key: [redacted]"), "{debug}");
         let value = serde_json::to_value(&job).unwrap();
         let decoded: Job = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(decoded.password.as_ref(), b"exa\xffmple");
+        assert_eq!(decoded.master_key.bytes(), &KEY);
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
 
         let mut local = value.clone();
@@ -325,9 +286,16 @@ mod tests {
         let mut untyped = value.clone();
         untyped["repository-options"] = serde_json::json!({ "timeout": "10s" });
         assert!(serde_json::from_value::<Job>(untyped).is_err());
-        let mut string_password = value.clone();
-        string_password["password"] = serde_json::json!("example");
-        assert!(serde_json::from_value::<Job>(string_password).is_err());
+        // Only exactly 64 bytes decode: not a string, not one byte short or over.
+        for bad in [
+            serde_json::json!("example"),
+            serde_json::json!(&KEY[..63]),
+            serde_json::json!([KEY.as_slice(), &[1]].concat()),
+        ] {
+            let mut bad_key = value.clone();
+            bad_key["master-key"] = bad;
+            assert!(serde_json::from_value::<Job>(bad_key).is_err());
+        }
 
         for field in value.as_object().unwrap().keys() {
             let mut incomplete = value.clone();
@@ -370,7 +338,6 @@ mod tests {
             },
             Msg::Result(WorkerResult::default()),
             Msg::Fatal {
-                kind: FatalKind::WrongPassword,
                 message: "x".into(),
             },
         ] {

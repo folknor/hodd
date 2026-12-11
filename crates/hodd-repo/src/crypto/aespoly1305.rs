@@ -78,6 +78,30 @@ impl Key {
         Self(Secret(key))
     }
 
+    /// The 64 key bytes in a buffer wiped on drop.
+    #[must_use]
+    pub(crate) fn bytes(&self) -> zeroize::Zeroizing<[u8; 64]> {
+        let mut out = zeroize::Zeroizing::new([0u8; 64]);
+        out.copy_from_slice(self.0.0.as_slice());
+        out
+    }
+
+    /// The key from its 64 bytes, or why they are not a valid key: none of the AES key,
+    /// MAC `k` or MAC `r` may be all zero (restic's validity rule, as for key files).
+    pub(crate) fn from_bytes_checked(bytes: &[u8; 64]) -> Result<Self, String> {
+        let parts = [
+            ("encryption key", &bytes[0..32]),
+            ("MAC k", &bytes[32..48]),
+            ("MAC r", &bytes[48..64]),
+        ];
+        for (name, part) in parts {
+            if part.iter().all(|b| *b == 0) {
+                return Err(format!("has an all-zero {name}"));
+            }
+        }
+        Ok(Self::from_slice(bytes))
+    }
+
     /// Returns the AES key and numbers `k`and `r` for `Poly1305AES`.
     #[must_use]
     pub fn to_keys(self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

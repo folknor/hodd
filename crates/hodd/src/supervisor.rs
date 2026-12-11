@@ -25,7 +25,7 @@ use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconfirmed};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
-use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
+use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Cutoff, Release, ShadowSet, Start};
 
@@ -106,7 +106,8 @@ struct WorkerOutcome {
     committed: bool,
     /// The worker's whole output was read and decoded up to end of file.
     report_complete: bool,
-    fatal: Option<FatalKind>,
+    /// A `fatal` message was received.
+    fatal: bool,
     has_result: bool,
 }
 
@@ -148,11 +149,11 @@ fn settle(o: &WorkerOutcome) -> Settled {
         .or((o.interrupted && !o.has_result).then_some(Stop::Interrupt));
     let (ending, partial) = if let Some(stop) = stop {
         (Ending::Stopped(stop), false)
-    } else if let Some(kind) = o.fatal {
+    } else if o.fatal {
         if committed {
             (Ending::Failed(Exit::Partial), true)
         } else {
-            (Ending::Failed(kind.into()), false)
+            (Ending::Failed(Exit::Fatal), false)
         }
     } else if !o.has_result {
         if committed {
@@ -343,7 +344,7 @@ impl Run<'_> {
             &cfg.repository.password_file,
             cfg.repository.password_format,
         ) {
-            Ok(p) => protocol::Password::new(p),
+            Ok(p) => zeroize::Zeroizing::new(p),
             Err(e) => {
                 self.diagnostics.error(format!("{e:#}"));
                 return Exit::Fatal;
@@ -372,10 +373,13 @@ impl Run<'_> {
         }
 
         // Step 2: reconcile unresolved runs; step 5 (parent) needs the same listing.
+        // This is the run's only password open: the worker opens with the master key it
+        // recovers, so every key derivation of the run happens here (one per candidate key
+        // file the search tries) and passed-over keys are reported once.
         let listed = crate::repo::open(
             &cfg.repository.url,
             &cfg.repository.options,
-            password.as_ref(),
+            &hodd_repo::Credentials::password(&*password),
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
             read_warnings,
@@ -386,38 +390,43 @@ impl Run<'_> {
             if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
                 self.diagnostics.warn(warning);
             }
-            repo.get_all_snapshots()
+            // Taken before the listing, so a failed listing still runs without a parent.
+            (repo.master_key(), repo.get_all_snapshots())
         });
+        drop(password);
         for warning in read_warnings_rx.try_iter() {
             self.diagnostics.repository_warning(warning);
         }
         // Checked before the outcome: a listing cut short by the budget is not evidence.
         let cut = match &listed {
             Err((_, msg)) => msg.clone(),
-            Ok(Err(e)) => e.display_log(),
-            Ok(Ok(_)) => String::new(),
+            Ok((_, Err(e))) => e.display_log(),
+            Ok((_, Ok(_))) => String::new(),
         };
         if let Some(exit) = self.preflight_stopped(&budget, "the snapshot listing", &cut) {
             return exit;
         }
-        let snaps = match listed {
-            Ok(listing) => match listing {
-                Ok(s) => {
-                    for (id, e) in &s.unreadable {
-                        self.diagnostics.warn(format!(
-                            "snapshot file {} is unreadable, left out of the listing: {}",
-                            id.to_hex().as_str(),
-                            e.display_log()
-                        ));
+        let (master_key, snaps) = match listed {
+            Ok((master_key, listing)) => (
+                master_key,
+                match listing {
+                    Ok(s) => {
+                        for (id, e) in &s.unreadable {
+                            self.diagnostics.warn(format!(
+                                "snapshot file {} is unreadable, left out of the listing: {}",
+                                id.to_hex().as_str(),
+                                e.display_log()
+                            ));
+                        }
+                        Some(s)
                     }
-                    Some(s)
-                }
-                Err(e) => {
-                    self.diagnostics
-                        .warn(format!("listing snapshots failed: {}", e.display_log()));
-                    None
-                }
-            },
+                    Err(e) => {
+                        self.diagnostics
+                            .warn(format!("listing snapshots failed: {}", e.display_log()));
+                        None
+                    }
+                },
+            ),
             Err((code, msg)) => {
                 self.diagnostics.error(msg);
                 return code;
@@ -471,7 +480,7 @@ impl Run<'_> {
             run_id: self.run_id.clone(),
             repository: cfg.repository.url.clone(),
             repository_options: cfg.repository.options.clone(),
-            password,
+            master_key: protocol::MasterKey::new(master_key),
             cache_dir: cfg.cache_dir(),
             roots: self.roots.clone(),
             resolver,
@@ -804,7 +813,7 @@ impl Run<'_> {
 
     /// On failure, also says whether a worker process may still be running.
     fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker)> {
-        // The serialized job holds the password; wipe it once written to the worker.
+        // The serialized job holds the master key; wipe it once written to the worker.
         let text = zeroize::Zeroizing::new(
             serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), Worker::NotSpawned))?,
         );
@@ -890,7 +899,7 @@ impl Run<'_> {
         });
 
         let mut started = false;
-        let mut fatal: Option<(FatalKind, String)> = None;
+        let mut fatal: Option<String> = None;
         let now = Instant::now();
         let limit = self.soft_deadline().saturating_duration_since(now);
         // Supervision kills the worker's process group (anything left in it) before it
@@ -960,7 +969,7 @@ impl Run<'_> {
             started,
             committed: self.commit == Commit::Committed,
             report_complete,
-            fatal: fatal.as_ref().map(|(kind, _)| *kind),
+            fatal: fatal.is_some(),
             has_result: self.result.is_some(),
         });
         self.commit = settled.commit;
@@ -980,7 +989,7 @@ impl Run<'_> {
             }
             Ending::Stopped(Stop::Interrupt) => return self.interrupted(),
             Ending::Failed(exit) => {
-                let (_, msg) = fatal.expect("settled as failed");
+                let msg = fatal.expect("settled as failed");
                 self.diagnostics.error(msg);
                 return exit;
             }
@@ -1046,12 +1055,7 @@ impl Run<'_> {
         if partial { Exit::Partial } else { Exit::Ok }
     }
 
-    fn drain(
-        &mut self,
-        rx: &Receiver<Msg>,
-        started: &mut bool,
-        fatal: &mut Option<(FatalKind, String)>,
-    ) {
+    fn drain(&mut self, rx: &Receiver<Msg>, started: &mut bool, fatal: &mut Option<String>) {
         while let Ok(m) = rx.try_recv() {
             match m {
                 Msg::Started {} => *started = true,
@@ -1073,7 +1077,7 @@ impl Run<'_> {
                     }
                     self.result = Some(r);
                 }
-                Msg::Fatal { kind, message } => *fatal = Some((kind, message)),
+                Msg::Fatal { message } => *fatal = Some(message),
             }
         }
     }
@@ -1338,17 +1342,17 @@ mod tests {
     #[test]
     fn not_needs_a_complete_report_without_started() {
         let s = settle(&WorkerOutcome {
-            fatal: Some(FatalKind::WrongPassword),
+            fatal: true,
             ..exited()
         });
         assert_eq!(s.commit, Commit::Not);
-        assert_eq!(s.ending, Ending::Failed(Exit::WrongPassword));
+        assert_eq!(s.ending, Ending::Failed(Exit::Fatal));
 
         // Unconfirmed exit, a read error or an undecodable line: `started` may be unread.
         for o in [
             WorkerOutcome::default(),
             WorkerOutcome {
-                fatal: Some(FatalKind::Other),
+                fatal: true,
                 ..WorkerOutcome::default()
             },
             WorkerOutcome {
@@ -1376,7 +1380,7 @@ mod tests {
                 ..exited()
             },
             WorkerOutcome {
-                fatal: Some(FatalKind::Other),
+                fatal: true,
                 ..exited()
             },
             exited(),
@@ -1411,7 +1415,7 @@ mod tests {
             (Commit::Committed, Ending::NoReport(Exit::Partial), true)
         );
         let s = settle(&WorkerOutcome {
-            fatal: Some(FatalKind::Other),
+            fatal: true,
             ..committed
         });
         assert_eq!(
@@ -1434,7 +1438,7 @@ mod tests {
         assert_eq!(
             settle(&WorkerOutcome {
                 stop: Some(Stop::Interrupt),
-                fatal: Some(FatalKind::Other),
+                fatal: true,
                 ..exited()
             })
             .ending,
