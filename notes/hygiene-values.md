@@ -25,35 +25,6 @@ targets, so adding that config is the cheapest enforcement available.
    inline instead.
 ```
 
-## VAL-015 - The set of tunables has no home in any crate
-
-Every scope reported fixed policy values defined where first needed, with no inventory and
-no injection point:
-- **hodd:** `REAP_TIMEOUT` 120 s (design §6.2 copies it as "2 min"), `POLL`, the
-  interrupt handler's 4 s/50 ms, `DEFAULT_RETRY`, `DEFAULT_TIMEOUT`, the backoff of 1 s
-  capped at 60 s, `64 * 1024` four times, `MAX_INITIAL_CAPACITY` defined twice with
-  different types, `MAX_LISTING*`, the registry buffer sizes, `MAX_MESSAGE` 31,000, the
-  hodd_repo log floor, and the +30 min backstop.
-- **hodd-repo storage:** the blob cache capacity (with a TODO), indexer
-  `MAX_COUNT`/`MAX_AGE`, `STALE_TEMP_AGE`, `MAX_DECODED_FILE`, the scrypt ceilings and the
-  `bounded(0)` stream, each in its own private `mod constants` beside format constants.
-- **hodd-repo data path:** packer `MAX_COUNT`/`MAX_AGE`/`MAX_SIZE`, the writer queue `1`
-  literal, `bounded(0)`, rabin `BUF_SIZE` ("TODO: optimal size"), `RAND_POLY_MAX_TRIES`, the
-  4096 `is_zero` block, the `take(5)` sample size, and the stage caps in `parallelism.rs` (already one struct,
-  logged once, but not configurable).
-- **hodd-source:** `MAX_NOTES`, the 64 KiB enumeration buffer and the EA buffer
-  1 KiB → 1 MiB.
-- **hodd-vss:** the 5-15 s jitter backoff (not in `SnapshotOptions`, not injectable, so the
-  retry tests must wait), `complete()`'s phase budget, the volume buffers, and the test's
-  60 × 1 s poll.
-
-Proposed fix: a tunables struct per crate
-(`run::Tuning`, `RepoTunables`, `DataPathTuning`, `SnapshotOptions` extended), handed down.
-**Enforce:**
-partly; a text rule that `Duration`/size `const`s and `Duration::from_*` live only in those
-modules. The hunters differ on whether that is too noisy (hodd-run says it is, repo-storage
-and vss-tooling propose it). (all six scopes)
-
 ## VAL-042 - Design docs: intent questions the code cannot answer
 
 Still open, waiting on the owner:

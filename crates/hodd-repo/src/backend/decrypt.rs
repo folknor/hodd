@@ -62,6 +62,8 @@ fn stored_file_limit(tpe: FileType) -> u32 {
 /// extra byte, not to `limit`, still makes an exact-length stream prove it ends cleanly
 /// (no truncated frame or trailing garbage).
 fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
+    // Bounds only the decoder's first output allocation. It equals hodd's REST body
+    // reservation by coincidence, not by contract: the two may be tuned apart.
     const MAX_INITIAL_CAPACITY: u64 = crate::units::MIB_U64;
     #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
     let mut out = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);

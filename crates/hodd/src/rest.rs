@@ -873,6 +873,15 @@ fn check_range_reply(
     Ok(())
 }
 
+/// The buffer to reserve up front for a body whose read bound is `bound`: the bound
+/// comes from the server or the caller, so at most 1 MiB is reserved before bytes arrive
+/// and the rest grows as they do. The read bound itself is enforced by the reader.
+#[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
+fn initial_capacity(bound: u64) -> usize {
+    const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
+    bound.min(MAX_INITIAL_CAPACITY) as usize
+}
+
 /// Reads at most `length + 1` bytes of `reply`'s body and requires exactly `length`.
 ///
 /// The client's timeout applies to each read of a blocking body, not to the whole of it
@@ -880,8 +889,7 @@ fn check_range_reply(
 /// `timeout` of the first read (one read may still block up to `timeout` past it before
 /// the overrun is seen). A body proven too long is refused even when that proof came late.
 fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Bytes, Attempt> {
-    const MAX_INITIAL_CAPACITY: u32 = 1 << 20;
-    let mut bytes = Vec::with_capacity(length.min(MAX_INITIAL_CAPACITY) as usize);
+    let mut bytes = Vec::with_capacity(initial_capacity(u64::from(length)));
     let mut body = BoundedBody::new(reply, u64::from(length), timeout);
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
@@ -1114,7 +1122,6 @@ impl ReadBackend for RestBackend {
     /// no size, `limit` is the largest file a repository can hold. Transport and body
     /// errors are retried; a reply that breaks these rules is not.
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
         trace!("reading {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         self.retry(|| -> Result<Bytes, Attempt> {
@@ -1124,8 +1131,7 @@ impl ReadBackend for RestBackend {
                 .send()?
                 .error_for_status()?;
             let (max, exact) = check_file_limit(&reply, tpe, id, limit)?;
-            #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
-            let mut body = Vec::with_capacity(max.min(MAX_INITIAL_CAPACITY) as usize);
+            let mut body = Vec::with_capacity(initial_capacity(max));
             read_file_body(&mut reply, max, exact, self.timeout(), &mut |data| {
                 body.extend_from_slice(data);
                 Ok(())
