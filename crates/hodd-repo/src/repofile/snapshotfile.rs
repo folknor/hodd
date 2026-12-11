@@ -13,6 +13,7 @@ use gethostname::gethostname;
 use itertools::Itertools;
 use jiff::{Span, Unit, Zoned};
 use log::{info, warn};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -38,6 +39,33 @@ pub enum SnapshotFileErrorKind {
 }
 
 pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
+
+/// Every snapshot file in a repository, read.
+///
+/// A file whose bytes were read but are bad (they do not hash to the id, or cannot be
+/// decrypted, decompressed or parsed) is listed in `unreadable` instead of failing the
+/// listing, so one damaged file does not hide the others. A file that could not be read
+/// at all fails the listing: a failing backend says nothing about the file, and reading
+/// on through it would only spend the time of every remaining read.
+///
+/// A listing with unreadable files is incomplete: a snapshot missing from `snapshots`
+/// may be one of them, so its absence proves nothing.
+#[derive(Debug, Default)]
+pub struct SnapshotListing {
+    /// The snapshots read, in no particular order.
+    pub snapshots: Vec<SnapshotFile>,
+    /// The files read and found bad, with the reason.
+    pub unreadable: Vec<(SnapshotId, Box<RusticError>)>,
+}
+
+impl SnapshotListing {
+    /// Whether every snapshot file the backend listed was read, so a snapshot not in
+    /// `snapshots` was not in the repository when it was listed.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.unreadable.is_empty()
+    }
+}
 
 /// Options for creating a new [`SnapshotFile`] structure for a new backup snapshot.
 ///
@@ -868,19 +896,44 @@ impl SnapshotFile {
             .filter(filter))
     }
 
-    // TODO: add documentation!
-    pub(crate) fn update_from_backend<B, F>(
+    /// Reads every snapshot file in the repository. See [`SnapshotListing`].
+    ///
+    /// # Errors
+    ///
+    /// * If the snapshot files could not be listed.
+    /// * If a snapshot file could not be read (as opposed to read and found bad). Reads
+    ///   not yet started are then skipped.
+    pub(crate) fn list_all<B: DecryptReadBackend>(
         be: &B,
-        current: Vec<Self>,
-        filter: F,
         p: &Progress,
-    ) -> RusticResult<Vec<Self>>
-    where
-        B: DecryptReadBackend,
-        F: FnMut(&Self) -> bool,
-    {
+    ) -> RusticResult<SnapshotListing> {
         let ids = be.list(FileType::Snapshot)?;
-        Self::fill_missing(be, current, &ids, filter, p)
+        p.set_length(ids.len() as u64);
+        // Synchronous, so every listed id has an outcome (a panic in a read propagates).
+        let outcomes = ids
+            .into_par_iter()
+            .map(|id| {
+                let id = SnapshotId::from(id);
+                let res = be.get_file_checked::<Self>(&id);
+                p.inc(1);
+                res.map(|file| (id, file)).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Backend,
+                        "Could not read snapshot file {id}.",
+                        err,
+                    )
+                    .attach_context("id", id.to_hex().as_str())
+                })
+            })
+            .collect::<RusticResult<Vec<_>>>()?;
+        let mut listing = SnapshotListing::default();
+        for (id, file) in outcomes {
+            match file {
+                Ok(snap) => listing.snapshots.push(Self::set_id((id, snap))),
+                Err(err) => listing.unreadable.push((id, err)),
+            }
+        }
+        Ok(listing)
     }
 
     /// Add tag lists to snapshot.
@@ -1228,6 +1281,92 @@ mod tests {
         be.set_zstd(None);
 
         (be, [id1, id2, id3])
+    }
+
+    /// A backend holding `files` (listed in map order); reading `unreachable` fails.
+    fn listing_backend(
+        key: Key,
+        files: HashMap<Id, Bytes>,
+        unreachable: Option<Id>,
+    ) -> DecryptBackend<Key> {
+        let mut back = MockBackend::new();
+        let ids: Vec<_> = files.keys().map(|id| (*id, 0)).collect();
+        let _ = back
+            .expect_list_with_size()
+            .returning(move |_| Ok(ids.clone()));
+        let _ = back.expect_read_full().returning(move |_tpe, id| {
+            if Some(*id) == unreachable {
+                return Err(RusticError::new(ErrorKind::Backend, "unreachable"));
+            }
+            Ok(files.get(id).unwrap().clone())
+        });
+        let mut be = DecryptBackend::new(Arc::new(back), key);
+        be.set_zstd(None);
+        be
+    }
+
+    #[test]
+    fn list_all_reports_bad_files_and_keeps_the_rest() {
+        let key = Key::new();
+        let time = Timestamp::from_second(1_752_483_600)
+            .unwrap()
+            .to_zoned(TimeZone::UTC);
+        let (mut files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
+        // Stored under a name its bytes do not hash to.
+        let misplaced = Id::random();
+        let _ = files.insert(misplaced, files[&ids[1]].clone());
+        // Hashes to its name, but is not an encrypted file.
+        let garbage = Bytes::from_static(&[0; 64]);
+        let undecodable = hash(&garbage);
+        let _ = files.insert(undecodable, garbage);
+        // Decrypts, but is not a snapshot.
+        let not_json = Bytes::from(key.encrypt_data(b"{\"x\": ").unwrap());
+        let unparsable = hash(&not_json);
+        let _ = files.insert(unparsable, not_json);
+
+        let be = listing_backend(key, files, None);
+        let listing = SnapshotFile::list_all(&be, &Progress::new(NoProgress)).unwrap();
+
+        let mut read: Vec<_> = listing.snapshots.iter().map(|s| *s.id).collect();
+        read.sort();
+        let mut expected = ids;
+        expected.sort();
+        assert_eq!(read, expected);
+        assert!(!listing.is_complete());
+        let mut bad: Vec<_> = listing.unreadable.iter().map(|(id, _)| **id).collect();
+        bad.sort();
+        let mut expected = vec![misplaced, undecodable, unparsable];
+        expected.sort();
+        assert_eq!(bad, expected);
+        for (id, err) in &listing.unreadable {
+            let code = if **id == misplaced {
+                crate::backend::FILE_ID_MISMATCH
+            } else {
+                crate::backend::FILE_UNDECODABLE
+            };
+            assert!(err.is_code(code), "{err}");
+        }
+        let (_, err) = listing
+            .unreadable
+            .iter()
+            .find(|(id, _)| **id == unparsable)
+            .unwrap();
+        assert!(
+            err.display_log().contains(unparsable.to_hex().as_str()),
+            "{}",
+            err.display_log()
+        );
+    }
+
+    #[test]
+    fn list_all_fails_when_a_file_cannot_be_read() {
+        let key = Key::new();
+        let time = Timestamp::from_second(1_752_483_600)
+            .unwrap()
+            .to_zoned(TimeZone::UTC);
+        let (files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
+        let be = listing_backend(key, files, Some(ids[0]));
+        assert!(SnapshotFile::list_all(&be, &Progress::new(NoProgress)).is_err());
     }
 
     #[rstest]

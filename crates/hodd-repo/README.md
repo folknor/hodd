@@ -38,6 +38,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
   carries no default upstream documentation or issue destination.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
+  A whole encrypted file (`get_file`, `read_encrypted_full`) that was read but cannot be
+  decrypted, decompressed or parsed is C009, and its errors name the file.
+- `get_all_snapshots` returns a `SnapshotListing`: snapshot files read but bad (C004,
+  C009) are reported in `unreadable` with their errors instead of failing the listing,
+  while a file the backend cannot deliver still fails it. Lookups by id stay strict. The
+  filtered and incremental listing variants (`get_matching_snapshots`,
+  `update_all_snapshots`, `update_matching_snapshots`) are removed.
 - `init` takes a password only (no master-key-only init, which wrote no key file) and
   writes like restic: everything is built and checked first, the repository must hold
   no config, key or snapshot files, and the config is published before the key. Both go

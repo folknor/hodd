@@ -149,9 +149,10 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
             return Ok(code);
         }
     };
-    let mut snaps = repo
+    let listing = repo
         .get_all_snapshots()
         .map_err(|e| anyhow!(e.display_log()))?;
+    let mut snaps = listing.snapshots;
     snaps.sort_by_key(|s| s.time.timestamp());
     if json {
         println!("{}", serde_json::to_string_pretty(&snaps)?);
@@ -169,7 +170,19 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
             );
         }
     }
-    Ok(Exit::Ok)
+    // The readable ones are printed; the damaged ones are named and fail the command.
+    for (id, e) in &listing.unreadable {
+        log::error!(
+            "snapshot file {} is unreadable: {}",
+            id.to_hex().as_str(),
+            e.display_log()
+        );
+    }
+    Ok(if listing.unreadable.is_empty() {
+        Exit::Ok
+    } else {
+        Exit::Fatal
+    })
 }
 
 /// Creates a snapshot set for the configured roots with the configured writer policy,

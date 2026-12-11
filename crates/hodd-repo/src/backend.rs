@@ -34,6 +34,9 @@ pub const FILE_ID_MISMATCH: &str = "C004";
 pub const BLOB_ID_MISMATCH: &str = "C005";
 /// Error code of [`WriteBackend::write_new`] finding a different file under the name.
 pub const FILE_EXISTS: &str = "C008";
+/// Error code of a repository file that was read but cannot be decrypted, decompressed or
+/// parsed.
+pub const FILE_UNDECODABLE: &str = "C009";
 
 /// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
 ///

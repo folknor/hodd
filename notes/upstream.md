@@ -25,13 +25,13 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: classify each blob by its own type; keep pack-size accounting per pack.
 - Confidence: medium (static trace).
 
-## UP6: One unreadable snapshot file fails the whole snapshot listing
+## UP21: An unreadable explicit parent silently becomes a full read
 
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/641, https://github.com/rustic-rs/rustic_core/pull/651, https://github.com/rustic-rs/rustic/issues/1154, https://github.com/rustic-rs/rustic/issues/1401
-- Code: `crates/hodd-repo/src/repofile/snapshotfile.rs:836-837` (`fill_missing`: `let (id, snap) = res?;`), via `update_from_backend` (:872) and `Repository::get_all_snapshots` (`crates/hodd-repo/src/repository.rs:561`). Callers: `crates/hodd/src/supervisor.rs:184` (error becomes a warning and the whole list is dropped), `crates/hodd/src/commands.rs:160`. `iter_all_from_backend` (:853-869) already warns and skips.
-- Wrong here: one damaged snapshot file hides every snapshot from status and retention views. Decrypt errors already carry tpe and id (`decrypt.rs:568-580`), but the JSON error in `get_file` (`crates/hodd-repo/src/backend/decrypt.rs:151-157`) names no file.
-- Fix: in `fill_missing`, skip and report undecryptable snapshot files (return the skipped ids so callers can warn), as restic does. Attach `tpe` and `id` context to the JSON error in `get_file`. Decide whether backup parent lookup should stay strict (a silently missing snapshot also has a cost); keep that path strict if so.
-- Confidence: high that the behaviour exists; medium on which policy hodd wants.
+- Upstream: none (found while making the snapshot listing tolerate damaged files).
+- Code: `crates/hodd-repo/src/commands/backup.rs` `ParentOptions::get_parent` (`SnapshotFile::from_strs(..).unwrap_or_default()`, and `SnapshotFile::latest(..).ok()`), reached from `crates/hodd/src/worker.rs` with the parent the supervisor chose.
+- Wrong here: if the chosen parent's snapshot file cannot be read when the worker opens it (damaged or unreachable since the supervisor's listing), the error itself is dropped and every file is re-read; the worker logs only that the parent was unusable (`worker.rs`), and nothing reaches status.
+- Fix: return the error, so the worker's result carries "parent unreadable, full read" and the reason into status.
+- Confidence: medium (static trace).
 
 ## UP20: A backup whose pack write failed reads the rest of its source anyway
 

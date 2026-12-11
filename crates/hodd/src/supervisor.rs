@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hodd_repo::SnapshotListing;
 use hodd_repo::jiff::{Timestamp, Zoned};
 use hodd_repo::repofile::SnapshotFile;
 
@@ -182,7 +183,16 @@ impl Run<'_> {
             hodd_repo::NoProgressBars,
         ) {
             Ok(repo) => match repo.get_all_snapshots() {
-                Ok(s) => Some(s),
+                Ok(s) => {
+                    for (id, e) in &s.unreadable {
+                        self.warnings.push(format!(
+                            "snapshot file {} is unreadable, left out of the listing: {}",
+                            id.to_hex().as_str(),
+                            e.display_log()
+                        ));
+                    }
+                    Some(s)
+                }
                 Err(e) => {
                     self.warnings
                         .push(format!("listing snapshots failed: {}", e.display_log()));
@@ -201,7 +211,9 @@ impl Run<'_> {
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
         }
-        let parent = snaps.as_deref().and_then(|s| self.select_parent(s));
+        let parent = snaps
+            .as_ref()
+            .and_then(|s| self.select_parent(&s.snapshots));
         match &parent {
             Some(p) => log::info!("parent snapshot {p}"),
             None => log::info!("no hodd parent: reading all files"),
@@ -376,7 +388,10 @@ impl Run<'_> {
     }
 
     /// Design §6.2 step 2: every `started`/`unknown` run is looked up by its run tag.
-    fn reconcile(&mut self, snaps: &[SnapshotFile]) {
+    /// A run not found is `not` only if the listing is complete; otherwise its snapshot
+    /// may be one of the unreadable files, and it stays unresolved.
+    fn reconcile(&mut self, listing: &SnapshotListing) {
+        let snaps = &listing.snapshots;
         let open: Vec<String> = self
             .entries
             .iter()
@@ -396,7 +411,11 @@ impl Run<'_> {
                     });
                     e
                 }
-                None => Entry::new(&id, State::Not),
+                None if listing.is_complete() => Entry::new(&id, State::Not),
+                None => {
+                    log::info!("run {id} left unresolved: the snapshot listing is incomplete");
+                    continue;
+                }
             };
             e.reconciled = true;
             log::info!("run {id} reconciled as {:?}", e.state);

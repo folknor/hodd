@@ -447,7 +447,12 @@ adds no error and rustic_core would save a snapshot that looks complete.
    `started`) is looked up by its exact `hodd-run=<id>` tag. A match is recorded as
    commit evidence only (`committed`, quality read from that snapshot's `summary`). No
    match with a successful lookup → `not`. Lookup failure → stays unresolved for the next
-   run. Resolved entries feed `last_success`.
+   run. A snapshot file that is read but damaged (fails its id check, decryption or
+   parsing) is left out of the listing with a status warning naming it, and makes the
+   lookup incomplete: matches still resolve, but no run becomes `not`, since its snapshot
+   may be the damaged file. Parent selection (step 5) uses the readable snapshots. A file
+   that cannot be read at all fails the whole listing. Resolved entries feed
+   `last_success`.
 3. `before-snapshot` hooks, each with its own timeout.
 4. VSS: `SnapshotSet::for_paths(paths, opts)` (`vss = required` → failure is exit 22;
    `preferred` → live reads, `vss: "fallback"` in status).

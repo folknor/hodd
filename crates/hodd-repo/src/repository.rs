@@ -36,6 +36,7 @@ use crate::{
         ConfigFile, KeyId, RepoFile, RepoId, SnapshotFile, Tree,
         configfile::ConfigId,
         keyfile::{MasterKey, check_config_framing, find_key},
+        snapshotfile::SnapshotListing,
     },
     repository::credentials::Credentials,
 };
@@ -542,72 +543,17 @@ impl<S: Open> Repository<S> {
         result
     }
 
-    /// Get all snapshots from the repository
+    /// Reads every snapshot file in the repository.
+    ///
+    /// A snapshot file whose bytes are bad is reported in the listing's `unreadable`
+    /// rather than failing the whole listing; see [`SnapshotListing`].
     ///
     /// # Errors
     ///
-    // TODO: Document errors
-    pub fn get_all_snapshots(&self) -> RusticResult<Vec<SnapshotFile>> {
-        self.get_matching_snapshots(|_| true)
-    }
-
-    /// Update existing snapshots to all from the repository
-    ///
-    /// # Arguments
-    ///
-    /// * `current` - The existing snapshots
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn update_all_snapshots(
-        &self,
-        current: Vec<SnapshotFile>,
-    ) -> RusticResult<Vec<SnapshotFile>> {
-        self.update_matching_snapshots(current, |_| true)
-    }
-
-    /// Get all snapshots from the repository respecting the given `filter`
-    ///
-    /// # Arguments
-    ///
-    /// * `filter` - The filter to use
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Note
-    ///
-    /// The result is not sorted and may come in random order!
-    pub fn get_matching_snapshots(
-        &self,
-        filter: impl FnMut(&SnapshotFile) -> bool,
-    ) -> RusticResult<Vec<SnapshotFile>> {
-        self.update_matching_snapshots(Vec::new(), filter)
-    }
-
-    /// Update existing snapshots to all from the repository respecting the given `filter`
-    ///
-    /// # Arguments
-    ///
-    /// * `current` - The existing snapshots
-    /// * `filter` - The filter to use
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Note
-    ///
-    /// The result is not sorted and may come in random order!
-    pub fn update_matching_snapshots(
-        &self,
-        current: Vec<SnapshotFile>,
-        filter: impl FnMut(&SnapshotFile) -> bool,
-    ) -> RusticResult<Vec<SnapshotFile>> {
+    /// * If the snapshot files could not be listed, or one could not be read at all.
+    pub fn get_all_snapshots(&self) -> RusticResult<SnapshotListing> {
         let p = self.progress_counter("getting snapshots...");
-        let result = SnapshotFile::update_from_backend(self.dbe(), current, filter, &p);
+        let result = SnapshotFile::list_all(self.dbe(), &p);
         p.finish();
         result
     }

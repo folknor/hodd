@@ -9,7 +9,9 @@ pub use zstd::compression_level_range;
 
 use crate::{
     BytesList, Progress,
-    backend::{BLOB_ID_MISMATCH, FileType, ReadBackend, WriteBackend},
+    backend::{
+        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileType, ReadBackend, WriteBackend,
+    },
     blob::BlobLocation,
     crypto::{CryptoKey, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
@@ -186,21 +188,44 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// # Errors
     ///
     /// * If the file could not be read.
+    /// * If it could not be decrypted, decompressed or parsed (code [`FILE_UNDECODABLE`]).
     fn get_file<F: RepoFile>(&self, id: &F::Id) -> RusticResult<F> {
         let data = if F::ENCRYPTED {
             self.read_encrypted_full(F::TYPE, id)?
         } else {
             self.read_full(F::TYPE, id)?
         };
-        let deserialized = serde_json::from_slice(&data).map_err(|err| {
+        serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
-                "Failed to deserialize file from JSON.",
+                "Failed to deserialize {tpe}:{id} from JSON.",
                 err,
             )
-        })?;
+            .attach_context("tpe", F::TYPE.to_string())
+            .attach_context("id", id.to_hex().as_str())
+            .attach_error_code(FILE_UNDECODABLE)
+        })
+    }
 
-        Ok(deserialized)
+    /// Gets the given file, keeping apart the two ways that can fail.
+    ///
+    /// The outer error is a read that did not return the file's bytes (the backend failed
+    /// or is unreachable); it says nothing about the file. The inner error is bytes that
+    /// were read and are bad: they do not hash to `id` ([`FILE_ID_MISMATCH`]) or cannot be
+    /// decrypted, decompressed or parsed ([`FILE_UNDECODABLE`]). A caching backend has
+    /// already retried such bytes from the store, so the inner error describes the stored
+    /// copy (or a response that was well framed but wrong).
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    fn get_file_checked<F: RepoFile>(&self, id: &F::Id) -> RusticResult<RusticResult<F>> {
+        match self.get_file(id) {
+            Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
+                Ok(Err(err))
+            }
+            res => res.map(Ok),
+        }
     }
 
     /// Streams all files.
@@ -620,6 +645,7 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
                 )
                 .attach_context("tpe", tpe.to_string())
                 .attach_context("id", id.to_string())
+                .attach_error_code(FILE_UNDECODABLE)
             })
             .map(Into::into)
     }
@@ -743,7 +769,7 @@ mod tests {
         let other = Id::random();
         for tpe in [FileType::Snapshot, FileType::Index] {
             let err = be.read_encrypted_full(tpe, &other).unwrap_err();
-            assert!(err.is_code(crate::backend::FILE_ID_MISMATCH), "{err}");
+            assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         }
         // the config has a fixed name and is not checked
         assert_eq!(

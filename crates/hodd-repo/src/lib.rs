@@ -39,7 +39,8 @@ let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backen
     .unwrap()
     .init("password", &KeyOptions::default(), &ConfigOptions::default())
     .unwrap();
-assert!(repo.get_all_snapshots().unwrap().is_empty());
+let listing = repo.get_all_snapshots().unwrap();
+assert!(listing.snapshots.is_empty() && listing.is_complete());
 ```
 */
 
@@ -85,7 +86,7 @@ pub use crate::{
         RusticProgress,
     },
     repofile::snapshotfile::{
-        SnapshotOptions, StringList,
+        SnapshotListing, SnapshotOptions, StringList,
         grouping::{SnapshotGroup, SnapshotGroupCriterion},
     },
     repository::{
