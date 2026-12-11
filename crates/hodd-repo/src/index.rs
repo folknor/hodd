@@ -129,6 +129,20 @@ pub trait ReadIndex {
         self.has(BlobType::Tree, &BlobId::from(**id))
     }
 
+    /// Locate a tree to read as a backup's parent.
+    ///
+    /// Like [`get_tree`](Self::get_tree), but when the live index lacks the
+    /// tree it may also answer from a pack a pruner has marked for deletion or
+    /// recovery. That is a read hint, never proof the repository holds the
+    /// tree: a pack marked for deletion may already be gone, and stock restic
+    /// does not see marked packs. Use it only where every decision taken from
+    /// the tree's content is checked against the live index again (parent
+    /// reuse checks `has_data`/`has_tree`), never for dedupe or for checking
+    /// a committed snapshot.
+    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
+        self.get_tree(id)
+    }
+
     /// Check if the index contains the given data blob
     ///
     /// # Arguments
@@ -219,6 +233,10 @@ impl ReadIndex for GlobalIndex {
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.index.has(tpe, id)
     }
+
+    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
+        self.index.get_parent_tree(id)
+    }
 }
 
 impl GlobalIndex {
@@ -256,7 +274,12 @@ impl GlobalIndex {
     ) -> RusticResult<Self> {
         p.set_title("reading index...");
         for index in be.stream_all::<IndexFile>(p)? {
-            collector.extend(index?.1.packs);
+            let index = index?.1;
+            collector.extend(index.packs);
+            // Packs a pruner (rustic) marked stay out of the index proper;
+            // their trees are kept only as parent read hints.
+            collector.extend_marked(index.packs_to_delete);
+            collector.extend_marked(index.packs_to_recover);
         }
 
         p.finish();

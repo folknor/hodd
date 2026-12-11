@@ -45,3 +45,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   bypass the cache.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
+- Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
+  apart from the index and serve only to read a backup's parent trees
+  (`ReadIndex::get_parent_tree`), so a pack rustic prune marked does not force a full
+  re-read below it. `get_id` and `has` stay live-only, so nothing dedupes against or
+  verifies a snapshot through a marked pack. Unlike upstream, marked data blobs are not
+  loaded. The unused `PackIndexes` iterator is removed.

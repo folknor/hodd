@@ -114,8 +114,27 @@ impl Tree {
         index: &impl ReadGlobalIndex,
         id: TreeId,
     ) -> RusticResult<Self> {
-        let data = index
-            .get_tree(&id)
+        Self::from_entry(be, index.get_tree(&id), id)
+    }
+
+    /// Like [`Tree::from_backend`], but locates the tree with
+    /// [`ReadIndex::get_parent_tree`](crate::index::ReadIndex::get_parent_tree),
+    /// so a parent tree held only by a pack a pruner marked can still be read.
+    /// For loading backup parents only.
+    pub(crate) fn parent_from_backend(
+        be: &impl DecryptReadBackend,
+        index: &impl ReadGlobalIndex,
+        id: TreeId,
+    ) -> RusticResult<Self> {
+        Self::from_entry(be, index.get_parent_tree(&id), id)
+    }
+
+    fn from_entry(
+        be: &impl DecryptReadBackend,
+        entry: Option<crate::index::IndexEntry>,
+        id: TreeId,
+    ) -> RusticResult<Self> {
+        let data = entry
             .ok_or_else(|| {
                 RusticError::new(
                     ErrorKind::Internal,

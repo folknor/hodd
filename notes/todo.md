@@ -37,6 +37,9 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
 - Add a `CLAUDE.md` containing `@AGENTS.md`.
 - `docs/design.md:351` still calls hodd's cache directory "the rustic cache"; reword it
   to "the repository cache" (stale since the fork).
+- `crates/hodd-repo/README.md` (the changelog against upstream) does not record the UP1
+  change (a parent-matched tree is no longer assumed present; `backup_tree` falls through
+  to the index check). Add a line; bundle with the next code change.
 
 ## Later
 

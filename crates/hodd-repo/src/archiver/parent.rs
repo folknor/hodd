@@ -95,16 +95,18 @@ impl Parent {
         // if tree_id is given, try to load tree from backend.
         let (trees, tree_ids) = tree_id
             .into_iter()
-            .filter_map(|tree_id| match Tree::from_backend(be, index, tree_id) {
-                Ok(tree) => Some(((tree, 0), tree_id)),
-                Err(err) => {
-                    warn!(
-                        "ignoring error when loading parent tree {tree_id:?}: {}",
-                        err.display_log()
-                    );
-                    None
-                }
-            })
+            .filter_map(
+                |tree_id| match Tree::parent_from_backend(be, index, tree_id) {
+                    Ok(tree) => Some(((tree, 0), tree_id)),
+                    Err(err) => {
+                        warn!(
+                            "ignoring error when loading parent tree {tree_id:?}: {}",
+                            err.display_log()
+                        );
+                        None
+                    }
+                },
+            )
             .unzip();
 
         Self {
@@ -222,16 +224,18 @@ impl Parent {
 
         let new_tree = new_ids
             .into_iter()
-            .filter_map(|tree_id| match Tree::from_backend(be, index, tree_id) {
-                Ok(tree) => Some((tree, 0)),
-                Err(err) => {
-                    warn!(
-                        "ignoring error when loading parent tree {tree_id}: {}",
-                        err.display_log()
-                    );
-                    None
-                }
-            })
+            .filter_map(
+                |tree_id| match Tree::parent_from_backend(be, index, tree_id) {
+                    Ok(tree) => Some((tree, 0)),
+                    Err(err) => {
+                        warn!(
+                            "ignoring error when loading parent tree {tree_id}: {}",
+                            err.display_log()
+                        );
+                        None
+                    }
+                },
+            )
             .collect();
         let old_tree = std::mem::replace(&mut self.trees, new_tree);
         self.stack.push(old_tree);

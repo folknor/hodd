@@ -74,14 +74,6 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: check with `cargo tree -i chrono` through brokkr. If compiled, set `default-features = false` with the features actually needed (`base64`, `macros`, `std`) and confirm chrono leaves `Cargo.lock`.
 - Confidence: low (informational advisory, feature path unverified).
 
-## UP12: Blobs held only by packs marked for deletion are invisible to the index
-
-- Upstream: https://github.com/rustic-rs/rustic_core/pull/673 (merged; closes https://github.com/rustic-rs/rustic_core/issues/659)
-- Code: `crates/hodd-repo/src/index.rs:257-259` (`GlobalIndex::new_from_collector` extends the collector with `packs` only; `packs_to_delete` at `repofile/indexfile.rs:31` is ignored), `get_id` at :195.
-- Wrong here: if a rustic prune marks a pack while a backup holds the earlier index, the backup can reference blobs of that pack, and the index later loaded cannot find them (`Blob ID ... not found in index`) until a prune recovers the pack. Matters only if the repository is also pruned by rustic (restic and hodd write no marks); parent-tree reads (`Tree::from_backend`) go through `get_id`.
-- Fix: port #673: keep a second optional index built from `packs_to_delete`, consulted by `get_id` only after the live one; leave `has` unchanged (no dedupe against marked packs); `into_index` returns the live index only. Touches `index.rs` and `index/binarysorted.rs`.
-- Confidence: high that the code matches the pre-fix upstream; low on relevance (needs rustic prune on the same repo).
-
 ## UP13: Blob reads allocate and decompress to sizes taken from the index unchecked
 
 - Upstream: none (found while adding the read-path id checks).

@@ -1,12 +1,10 @@
 use rayon::prelude::*;
 
 use crate::{
+    blob::tree::TreeId,
     blob::{BlobId, BlobLocation, BlobType, BlobTypeMap},
     index::{IndexEntry, ReadIndex},
-    repofile::{
-        indexfile::{IndexBlob, IndexPack},
-        packfile::PackId,
-    },
+    repofile::{indexfile::IndexPack, packfile::PackId},
 };
 
 /// A sorted entry in the index. This has a size of 48 bytes (32 bytes for the id, 4 bytes for the pack index and 12 bytes for the location)
@@ -45,14 +43,63 @@ pub(crate) struct TypeIndexCollector {
     total_size: u64,
 }
 
+/// Tree blobs of packs a pruner has marked (`packs_to_delete` or
+/// `packs_to_recover` in an index file).
+///
+/// Such a pack may vanish at the next prune and stock restic does not load
+/// these lists, so a marked blob is never "in the index": `get_id` and `has`
+/// ignore it, and nothing may dedupe against it or treat it as proof that the
+/// repository holds a blob. It serves only as a read hint for parent trees
+/// ([`ReadIndex::get_parent_tree`]): a parent read from a marked pack still
+/// passes every reuse decision through the live index (`has_data` for file
+/// content, `has_tree` before a tree is skipped), so it saves re-reading
+/// source files without letting a snapshot rely on the marked pack. Data
+/// blobs of marked packs are not kept, since no reader may use them.
 #[derive(Default, Debug)]
-pub struct IndexCollector(BlobTypeMap<TypeIndexCollector>);
+pub(crate) struct MarkedTrees {
+    packs: Vec<PackId>,
+    entries: Vec<SortedEntry>,
+}
 
-#[derive(Debug)]
-pub struct PackIndexes {
-    c: Index,
-    tpe: BlobType,
-    idx: BlobTypeMap<(u32, usize)>,
+impl MarkedTrees {
+    fn extend(&mut self, packs: impl IntoIterator<Item = IndexPack>) {
+        for p in packs {
+            // A pack's type is not taken from `IndexPack::blob_type` (its
+            // first blob): filter per blob so a mixed pack loses no tree.
+            let mut idx = None;
+            for blob in p.blobs.iter().filter(|b| b.tpe == BlobType::Tree) {
+                let pack_idx = *idx.get_or_insert_with(|| {
+                    self.packs.push(p.id);
+                    u32::try_from(self.packs.len() - 1).expect("pack count doesn't fit into u32")
+                });
+                self.entries.push(SortedEntry {
+                    id: blob.id,
+                    pack_idx,
+                    location: blob.location,
+                });
+            }
+        }
+    }
+
+    fn get(&self, id: &BlobId) -> Option<IndexEntry> {
+        self.entries
+            .binary_search_by_key(id, |e| e.id)
+            .ok()
+            .map(|i| {
+                let e = &self.entries[i];
+                IndexEntry {
+                    blob_type: BlobType::Tree,
+                    pack: self.packs[e.pack_idx as usize],
+                    location: e.location,
+                }
+            })
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct IndexCollector {
+    types: BlobTypeMap<TypeIndexCollector>,
+    marked_trees: MarkedTrees,
 }
 
 #[derive(Debug)]
@@ -63,22 +110,28 @@ pub(crate) struct TypeIndex {
 }
 
 #[derive(Debug)]
-pub struct Index(BlobTypeMap<TypeIndex>);
+pub struct Index {
+    types: BlobTypeMap<TypeIndex>,
+    marked_trees: MarkedTrees,
+}
 
 impl Index {
     /// drop all index entries related to data blobs
     pub(crate) fn drop_data(self) -> Self {
-        Self(self.0.map(|blob_type, i| {
-            if blob_type == BlobType::Data {
-                TypeIndex {
-                    packs: Vec::new(),
-                    entries: EntriesVariants::None,
-                    total_size: 0,
+        Self {
+            types: self.types.map(|blob_type, i| {
+                if blob_type == BlobType::Data {
+                    TypeIndex {
+                        packs: Vec::new(),
+                        entries: EntriesVariants::None,
+                        total_size: 0,
+                    }
+                } else {
+                    i
                 }
-            } else {
-                i
-            }
-        }))
+            }),
+            marked_trees: self.marked_trees,
+        }
     }
 }
 
@@ -87,8 +140,8 @@ impl IndexCollector {
     pub fn new(tpe: IndexType) -> Self {
         let mut collector = Self::default();
 
-        collector.0[BlobType::Tree].entries = EntriesVariants::FullEntries(Vec::new());
-        collector.0[BlobType::Data].entries = match tpe {
+        collector.types[BlobType::Tree].entries = EntriesVariants::FullEntries(Vec::new());
+        collector.types[BlobType::Data].entries = match tpe {
             IndexType::DataIds => EntriesVariants::Ids(Vec::new()),
             IndexType::Full => EntriesVariants::FullEntries(Vec::new()),
         };
@@ -99,20 +152,34 @@ impl IndexCollector {
     // Turns Collector into an index by sorting the entries by ID.
     #[must_use]
     pub fn into_index(self) -> Index {
-        Index(self.0.map(|_, mut tc| {
-            match &mut tc.entries {
-                EntriesVariants::None => {}
-                EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
-                EntriesVariants::FullEntries(entries) => entries.par_sort_unstable_by_key(|e| e.id),
-            }
+        let mut marked_trees = self.marked_trees;
+        marked_trees.entries.par_sort_unstable_by_key(|e| e.id);
+        Index {
+            types: self.types.map(|_, mut tc| {
+                match &mut tc.entries {
+                    EntriesVariants::None => {}
+                    EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
+                    EntriesVariants::FullEntries(entries) => {
+                        entries.par_sort_unstable_by_key(|e| e.id);
+                    }
+                }
 
-            let packs = tc.packs.into_iter().map(|(id, _)| id).collect();
-            TypeIndex {
-                packs,
-                entries: tc.entries,
-                total_size: tc.total_size,
-            }
-        }))
+                let packs = tc.packs.into_iter().map(|(id, _)| id).collect();
+                TypeIndex {
+                    packs,
+                    entries: tc.entries,
+                    total_size: tc.total_size,
+                }
+            }),
+            marked_trees,
+        }
+    }
+
+    /// Collect the tree blobs of packs a pruner has marked for deletion or
+    /// recovery. They are only ever returned by
+    /// [`ReadIndex::get_parent_tree`], never by `get_id` or `has`.
+    pub fn extend_marked(&mut self, packs: impl IntoIterator<Item = IndexPack>) {
+        self.marked_trees.extend(packs);
     }
 }
 
@@ -126,13 +193,13 @@ impl Extend<IndexPack> for IndexCollector {
             let blob_type = p.blob_type();
             let size = p.pack_size();
 
-            let idx = u32::try_from(self.0[blob_type].packs.len())
+            let idx = u32::try_from(self.types[blob_type].packs.len())
                 .expect("pack count doesn't fit into u32");
-            self.0[blob_type].packs.push((p.id, size));
+            self.types[blob_type].packs.push((p.id, size));
 
-            self.0[blob_type].total_size += u64::from(size);
+            self.types[blob_type].total_size += u64::from(size);
 
-            match &mut self.0[blob_type].entries {
+            match &mut self.types[blob_type].entries {
                 EntriesVariants::None => {}
                 EntriesVariants::Ids(idents) => idents.reserve(len),
                 EntriesVariants::FullEntries(entries) => entries.reserve(len),
@@ -144,7 +211,7 @@ impl Extend<IndexPack> for IndexCollector {
                     pack_idx: idx,
                     location: blob.location,
                 };
-                match &mut self.0[blob_type].entries {
+                match &mut self.types[blob_type].entries {
                     EntriesVariants::None => {}
                     EntriesVariants::Ids(idents) => idents.push(blob.id),
                     EntriesVariants::FullEntries(entries) => entries.push(be),
@@ -154,74 +221,9 @@ impl Extend<IndexPack> for IndexCollector {
     }
 }
 
-impl Iterator for PackIndexes {
-    type Item = IndexPack;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (pack_idx, idx) = loop {
-            let (pack_idx, idx) = &mut self.idx[self.tpe];
-            let pack_count = u32::try_from(self.c.0[self.tpe].packs.len())
-                .expect("pack count should fit into u32");
-            if *pack_idx >= pack_count {
-                if self.tpe == BlobType::Data {
-                    return None;
-                }
-                self.tpe = BlobType::Data;
-            } else {
-                break (pack_idx, idx);
-            }
-        };
-
-        let mut pack = IndexPack {
-            id: self.c.0[self.tpe].packs[*pack_idx as usize],
-            ..Default::default()
-        };
-
-        if let EntriesVariants::FullEntries(entries) = &self.c.0[self.tpe].entries {
-            while *idx < entries.len() && entries[*idx].pack_idx == *pack_idx {
-                let entry = &entries[*idx];
-                pack.blobs.push(IndexBlob {
-                    id: entry.id,
-                    tpe: self.tpe,
-                    location: entry.location,
-                });
-                *idx += 1;
-            }
-        }
-        *pack_idx += 1;
-
-        Some(pack)
-    }
-}
-
-impl IntoIterator for Index {
-    type Item = IndexPack;
-    type IntoIter = PackIndexes;
-
-    // Turns Collector into an iterator yielding PackIndex by sorting the entries by pack.
-    fn into_iter(mut self) -> Self::IntoIter {
-        for tc in self.0.values_mut() {
-            if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-            }
-        }
-        PackIndexes {
-            c: Self(self.0.map(|_, mut tc| {
-                if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                    entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-                }
-
-                tc
-            })),
-            tpe: BlobType::Tree,
-            idx: BlobTypeMap::default(),
-        }
-    }
-}
-
 impl ReadIndex for Index {
     fn get_id(&self, blob_type: BlobType, id: &BlobId) -> Option<IndexEntry> {
-        let EntriesVariants::FullEntries(vec) = &self.0[blob_type].entries else {
+        let EntriesVariants::FullEntries(vec) = &self.types[blob_type].entries else {
             // get_id() only gives results if index contains full entries
             return None;
         };
@@ -230,18 +232,18 @@ impl ReadIndex for Index {
             let be = &vec[index];
             IndexEntry {
                 blob_type,
-                pack: self.0[blob_type].packs[be.pack_idx as usize],
+                pack: self.types[blob_type].packs[be.pack_idx as usize],
                 location: be.location,
             }
         })
     }
 
     fn total_size(&self, blob_type: BlobType) -> u64 {
-        self.0[blob_type].total_size
+        self.types[blob_type].total_size
     }
 
     fn has(&self, blob_type: BlobType, id: &BlobId) -> bool {
-        match &self.0[blob_type].entries {
+        match &self.types[blob_type].entries {
             EntriesVariants::FullEntries(entries) => {
                 entries.binary_search_by_key(id, |e| e.id).is_ok()
             }
@@ -249,6 +251,12 @@ impl ReadIndex for Index {
             // has() only gives results if index contains full entries or ids
             EntriesVariants::None => false,
         }
+    }
+
+    fn get_parent_tree(&self, id: &TreeId) -> Option<IndexEntry> {
+        let id = BlobId::from(**id);
+        self.get_id(BlobType::Tree, &id)
+            .or_else(|| self.marked_trees.get(&id))
     }
 }
 
@@ -355,6 +363,76 @@ mod tests {
                 }),
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_trees_are_parent_hints_only() -> RusticResult<()> {
+        for it in [IndexType::DataIds, IndexType::Full] {
+            let mut index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+            // Mark the tree pack, with a data blob put first (a mixed pack must
+            // not lose its trees), and the second data pack.
+            let mut marked = index_file.packs.split_off(1);
+            let tree_pack = marked.pop().unwrap();
+            let mut mixed = marked[0].blobs[..1].to_vec();
+            mixed.extend(tree_pack.blobs.iter().copied());
+            let mut mixed_pack = tree_pack.clone();
+            mixed_pack.blobs = mixed;
+            let mut collector = IndexCollector::new(it);
+            collector.extend(index_file.packs);
+            collector.extend_marked(marked);
+            collector.extend_marked([mixed_pack]);
+            let index = collector.into_index();
+
+            let tree: TreeId =
+                "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+            let tree_blob = BlobId::from(*tree);
+            assert!(!index.has(BlobType::Tree, &tree_blob));
+            assert!(index.get_id(BlobType::Tree, &tree_blob).is_none());
+            assert_eq!(
+                index.get_parent_tree(&tree),
+                Some(IndexEntry {
+                    blob_type: BlobType::Tree,
+                    pack: tree_pack.id,
+                    location: BlobLocation {
+                        offset: 794,
+                        length: 592,
+                        uncompressed_length: Some(NonZeroU32::new(1912).unwrap()),
+                    }
+                }),
+            );
+
+            // Data of marked packs is neither deduped against nor readable.
+            let data =
+                "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
+            assert!(!index.has(BlobType::Data, &data));
+            assert!(index.get_id(BlobType::Data, &data).is_none());
+            // Live data stays.
+            let data =
+                "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
+            assert!(index.has(BlobType::Data, &data));
+            // Only live packs count towards pack sizing.
+            assert_eq!(index.total_size(BlobType::Tree), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_tree_wins_over_marked_copy() -> RusticResult<()> {
+        let index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+        let mut marked = index_file.packs[2].clone();
+        marked.id = "1111111111111111111111111111111111111111111111111111111111111111".parse()?;
+        let mut collector = IndexCollector::new(IndexType::DataIds);
+        collector.extend(index_file.packs);
+        collector.extend_marked([marked]);
+        let index = collector.into_index();
+
+        let tree: TreeId =
+            "2ef8decbd2a17d9bfb1b35cfbdcd368175ea86d05dd93a4751fdacbe5213e611".parse()?;
+        assert_eq!(
+            index.get_parent_tree(&tree).map(|e| e.pack),
+            Some("8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?),
+        );
         Ok(())
     }
 
