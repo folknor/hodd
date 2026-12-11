@@ -15,7 +15,10 @@
 #   the maintenance window;
 # - ExecutionTimeLimit = max-runtime + 30 min: the outer backstop. Task Scheduler then ends
 #   hodd without notice; the job object takes the worker with it and the next run
-#   reconciles the journal;
+#   reconciles the journal. The limit is fixed at registration, while `backup` rereads the
+#   config every run: after raising max-runtime, re-run this script unless the registered
+#   limit still covers the new value plus 30 min (`hodd check-config` shows the limit
+#   needed). Lowering max-runtime leaves the old, looser backstop in place;
 # - battery conditions off.
 #
 # Unproven until run on Windows.
@@ -99,6 +102,7 @@ $settings.StartWhenAvailable = $false
 Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `
     -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limit"
+Write-Host 'the limit does not follow config edits: re-run this script after raising max-runtime'
 
 # Event source for `[status] event-log = true`. New-EventLog registers
 # EventLogMessages.dll as the message file, whose text for every event id is the

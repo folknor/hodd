@@ -92,11 +92,25 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
-    // Task Scheduler's outer backstop (design §6.5), rounded up to whole minutes.
+/// Task Scheduler's outer backstop for a run of `max_runtime` (design §6.5), in whole
+/// minutes rounded up.
+///
+/// The registered task holds this value from the moment it was registered; `backup`
+/// rereads the config every run and never sees the task's setting. Raising `max-runtime`
+/// past what the registered limit covers lets Task Scheduler kill runs the config allows,
+/// so the operator re-registers (design §6.5). A run-start check against a limit passed
+/// on the task's command line would enforce this; it does not exist yet.
+fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
-    let minutes = max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES;
-    writeln!(io::stdout().lock(), "{minutes}")
+    max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
+}
+
+pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        task_time_limit_minutes(max_runtime)
+    )
 }
 
 pub(super) fn event_source() -> io::Result<()> {
@@ -129,6 +143,13 @@ pub(super) fn check_config(
         "{:<CONFIG_LABEL_WIDTH$} {}",
         "status",
         cfg.status_file.display()
+    )?;
+    // What the scheduled task needs, not what it has: check-config never reads the task.
+    writeln!(
+        out,
+        "{:<CONFIG_LABEL_WIDTH$} at least {} min (re-run register-task.ps1 if the task's is lower)",
+        "task limit",
+        task_time_limit_minutes(cfg.max_runtime)
     )?;
     // As recorded in `snapshot.paths`: the on-disk casing a run would use.
     for r in &hodd_source::canonical_roots(&cfg.roots) {
