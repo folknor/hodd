@@ -22,32 +22,28 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
 
 ## POL-014 - Ambient clock, randomness, environment and process identity
 
-- **hodd:** `Uuid::new_v4`, `Timestamp::now` (supervisor twice, `Entry::new`,
-  `commands::status`), `ZonedDateTime::now`, `Instant::now`, `std::env::var` for FNTB,
-  `current_exe`, `vss::system()`, `interrupt::requested()` read inside `hooks::run`, and
-  `process::id()` in temp names. `config::default_host` reads `COMPUTERNAME` or
-  `/proc/sys/kernel/hostname` inside `Config::parse`. The NetBIOS name is truncated to 15
-  characters, and an empty value silently becomes `"unknown"`, which starts a fresh parent
-  chain. Proposed fix there: resolve in `main`, use `GetComputerNameExW(DnsHostname)`, and
-  refuse `"unknown"`.
-- **hodd-repo:** `ZonedDateTime::now` in `SnapshotFile::default`, `SnapshotSummary::default`
-  (twice, so start and end differ by construction), `finalize`, `from_options` and
-  `KeyFile::generate`. Wall-clock `SystemTime::now` for ages in `Indexer` and the packer (a
-  backwards step gives an error, which is warned). `Timestamp::now` for pack time.
-  `gethostname()`/`args_os()` when unset. `rand::rng` in `random_poly`, and `Id::random` and
-  `Key::new` in `init`. (Nonces and salts should stay on the OS RNG; `random_from_rng`
-  exists but is unused.)
-- **hodd-vss:** `Instant::now` in budgets, `RandomState` jitter, `thread::sleep`.
-  Injecting `Clock`/`Sleep` would let the retry logic move to a portable, Linux-tested module
-  like `plan` and `writer`. That logic is currently untested anywhere.
-- **hodd-source:** `LiveResolver::verbatim` chooses shape with `cfg!(windows)`, which a pure
-  function would avoid. No clock, rng or cwd use.
+The snapshot host, the repository library's host/argv defaults and its system-zone clock
+are settled, and the root `clippy.toml` bans the wall clock (`Timestamp::now`,
+`ZonedDateTime::now`, `SystemTime::now`), `Uuid::new_v4` and process argv, each remaining
+read carrying an `#[expect]` that says why. What is left is injection, which the lint only
+makes visible:
 
-Proposed fix: a `RunContext`/`Clock`/`Rng` handed in. **Enforce:** extend the root
-`clippy.toml` `disallowed-methods` (it already bans `TimeZone::system`) with
-`ZonedDateTime::now`, `Timestamp::now`, `SystemTime::now`, `Uuid::new_v4`, `rand::rng`,
-`dirs::cache_dir`, `gethostname` and `env::args_os`, with per-site allows. (hodd-operator, hodd-run, repo-storage,
-repo-datapath, vss-tooling, hodd-source)
+- **hodd:** the supervisor mints its run id and reads the wall clock and `Instant::now`
+  itself, and reads `current_exe`, the FNTB environment, `vss::system()` and the global
+  `interrupt::requested()` (also inside `hooks::run`), so its decisions are testable only
+  through the e2e binary. A context handed in (clock, run id, env lookup, worker command,
+  VSS provider, cancel token) is the shape.
+- **hodd-repo:** the wall clock (`now_utc`) and `Instant` ages cannot be injected, so the
+  pack/index age flush and `init` are not golden-testable; the summary durations are
+  wall-clock differences and go wrong across a clock step. Randomness stays on the OS
+  CSPRNG (`rng()` for keys, nonces, salts, ids and `random_poly`); not a target.
+- **hodd-vss:** `Instant::now` in budgets, `RandomState` jitter, `thread::sleep`.
+  Injecting `Clock`/`Sleep` would let the retry decision move to a portable, Linux-tested
+  module like `plan` and `writer`. That logic is currently untested anywhere.
+- **hodd-source:** `LiveResolver::verbatim` (`resolve.rs`) and `roots.rs` choose path shape
+  with `cfg!(windows)`, which a pure function would avoid.
+
+(hodd-operator, hodd-run, repo-storage, repo-datapath, vss-tooling, hodd-source)
 
 ## POL-020 - State that grows without bound
 

@@ -81,14 +81,15 @@ it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow a
 it is not a reparse point and has the discovered file id), not more resolver logic.
 (vss-tooling)
 
-## BUG-137 - A journal binding whose directory sync failed is trusted by later runs
+## BUG-142 - A freshly created state directory is never made durable
 
-`Journal::bind` (journal.rs) writes the repository binding as the journal's first line by a
-durable replace, and fails the run when `replace_file` reports `NotDurable`. The renamed
-file is visible all the same, so the next run reads the binding and accepts it
-(supervisor.rs `check_binding`) without syncing the state directory; its own appends sync
-only the file. A power loss that then rolls back the rename restores the unbound journal,
-which a later run may bind to another repository while this run's committed entry is
-gone. Fix: sync the state directory once when a run first trusts a binding (or on every
-bind check). That needs a directory-sync helper next to `replace_file` in
-`hodd_repo::durable`, whose Windows side is flushing a directory handle. (hodd-run)
+`lock::acquire` (lock.rs) creates the state directory and any missing ancestors with
+`create_dir_all` and syncs none of them. Every journal durability step (the binding's
+replace, `Journal::confirm_binding`) syncs only the state directory itself, and
+`hodd_repo::durable` states that its guarantee assumes the containing directory's own
+entry is already durable. A crash soon after the first run on a new host can therefore
+lose the whole state directory, binding and committed entries with it, though every sync
+inside it succeeded. Fix on Unix: sync each created directory's parent up to an existing
+ancestor (also on a retry, when an earlier creation may be visible but unsynced). Windows
+documents no directory flush, so there the durable state directory stays a stated
+prerequisite (or is created by a staging-name, write-through rename). (hodd-run)
