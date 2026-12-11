@@ -284,6 +284,12 @@ impl KeyFile {
     ///
     /// The [`KeyFile`] read from the backend
     fn from_backend<B: ReadBackend>(be: &B, id: &KeyId) -> RusticResult<Self> {
+        // Not yet checked against its id (`read_full_verified`), unlike every other
+        // repository file except the config. Stock restic checks key files too, and a
+        // key's MAC covers only the encrypted master key, not the file name. Checking here
+        // needs a decision in `find_key_in_backend` first: today the scan skips only
+        // wrong-key errors (C001), so a misnamed key would abort the scan instead of
+        // being skipped and reported.
         let data = be.read_full(FileType::Key, id)?;
 
         serde_json::from_slice(&data).map_err(|err| {

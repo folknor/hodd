@@ -11,7 +11,7 @@ use bytes::Bytes;
 use log::{debug, error, trace, warn};
 use walkdir::WalkDir;
 
-use crate::repository::command_input::CommandInput;
+use crate::{backend::write_atomically, repository::command_input::CommandInput};
 
 use crate::{
     ALL_FILE_TYPES, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
@@ -468,54 +468,6 @@ impl WriteBackend for LocalBackend {
         _cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        fn write_local_file(
-            filename: &Path,
-            mut reader: impl Read,
-            length: u64,
-        ) -> RusticResult<()> {
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(filename)
-                .map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to open the file `{path}`. Please check the file and try again.",
-                        err,
-                    )
-                    .attach_context("path", filename.to_string_lossy())
-                })?;
-
-            file.set_len(length)
-                .map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to set the length of the file `{path}`. Please check the file and try again.",
-                        err,
-                    )
-                    .attach_context("path", filename.to_string_lossy())
-            })?;
-
-            _ = std::io::copy(&mut reader, &mut file).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to write to the buffer: `{path}`. Please check the file and try again.",
-                    err,
-                )
-                .attach_context("path", filename.to_string_lossy())
-            })?;
-            file.sync_all().map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to sync OS Metadata to disk: `{path}`. Please check the file and try again.",
-                    err,
-                )
-                .attach_context("path", filename.to_string_lossy())
-            })?;
-            Ok(())
-        }
-
         trace!("writing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
         let replaces_existing_config =
@@ -535,33 +487,14 @@ impl WriteBackend for LocalBackend {
             .ask_report()
         })?;
 
-        // Write to temporary file
-        let filename_tmp = parent.join(Self::filename(tpe, id) + "-tmp-");
         let size = content.size();
-        let reader = content.reader();
-        match write_local_file(
-            &filename_tmp,
-            reader,
-            size.try_into().expect("size too large for u64"), // should not happen
-        ) {
-            Ok(file) => file,
-            Err(err) => {
-                // Clean-up in case of error
-                _ = fs::remove_file(&filename_tmp);
-                return Err(err);
-            }
-        }
-        // rename temporary file to real file
-        fs::rename(&filename_tmp, &filename).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to move `{path_tmp}` to `{path}`",
-                err,
-            )
-            .attach_context("path_tmp", filename_tmp.display().to_string())
-            .attach_context("path", filename.display().to_string())
-            .ask_report()
-        })?;
+        write_atomically(
+            &parent,
+            &Self::filename(tpe, id),
+            &filename,
+            content.reader(),
+            Some(size.try_into().expect("size too large for u64")), // should not happen
+        )?;
 
         // Replacing the config bypasses `remove`, so invoke its hook explicitly.
         if replaces_existing_config

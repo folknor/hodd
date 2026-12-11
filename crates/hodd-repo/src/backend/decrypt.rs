@@ -9,7 +9,7 @@ pub use zstd::compression_level_range;
 
 use crate::{
     BytesList, Progress,
-    backend::{FileType, ReadBackend, WriteBackend},
+    backend::{BLOB_ID_MISMATCH, FileType, ReadBackend, WriteBackend},
     blob::BlobLocation,
     crypto::{CryptoKey, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
@@ -96,41 +96,85 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         Ok(data.into())
     }
 
-    /// Reads the given file with the given offset and length.
+    /// Reads the blob `blob_id` stored in file `tpe`/`id` at `location`, decrypts it and
+    /// checks that its plaintext hashes to `blob_id`.
+    ///
+    /// A cached copy that fails any step is replaced by a read from the store (see
+    /// [`ReadBackend::read_partial_checked`]).
     ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
     /// * `cacheable` - Whether the file should be cached.
-    /// * `offset` - The offset to read from.
-    /// * `length` - The length to read.
-    /// * `uncompressed_length` - The length of the uncompressed data.
+    /// * `location` - Where the blob is in the file.
+    /// * `blob_id` - The id of the blob.
     ///
     /// # Errors
     ///
+    /// * If the location is shorter than the encryption overhead.
     /// * If the file could not be read.
+    /// * If the blob could not be decrypted or decompressed.
+    /// * If the plaintext does not hash to `blob_id` (code [`BLOB_ID_MISMATCH`]).
     fn read_encrypted_partial(
         &self,
         tpe: FileType,
         id: &Id,
         cacheable: bool,
         location: BlobLocation,
+        blob_id: &Id,
     ) -> RusticResult<Bytes> {
-        self.read_encrypted_from_partial(
-            &self.read_partial(tpe, id, cacheable, location.offset, location.length)?,
-            location.uncompressed_length,
-        )
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Cryptography,
-                "error processing {tpe}:{id} at {location}",
-                err,
+        // nonce and MAC; anything shorter is a corrupt index entry
+        if location.length < 32 {
+            return Err(RusticError::new(
+                ErrorKind::Verification,
+                "Blob {blob_id} in {tpe}:{id} at {location} is shorter than the encryption overhead. The index is damaged.",
             )
+            .attach_context("blob_id", blob_id.to_string())
             .attach_context("tpe", tpe.to_string())
             .attach_context("id", id.to_string())
-            .attach_context("location", format!("{location:?}"))
-        })
+            .attach_context("location", format!("{location:?}")));
+        }
+        let check = |data: Bytes| -> RusticResult<Bytes> {
+            if data.len() != location.length as usize {
+                return Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "Read {actual} bytes of {tpe}:{id} at {location}, expected {length}.",
+                )
+                .attach_context("actual", data.len().to_string())
+                .attach_context("length", location.length.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())
+                .attach_context("location", format!("{location:?}")));
+            }
+            let plain = self
+                .read_encrypted_from_partial(&data, location.uncompressed_length)
+                .map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Cryptography,
+                        "error processing {tpe}:{id} at {location}",
+                        err,
+                    )
+                    .attach_context("tpe", tpe.to_string())
+                    .attach_context("id", id.to_string())
+                    .attach_context("location", format!("{location:?}"))
+                })?;
+            let actual = hash(&plain);
+            if actual != *blob_id {
+                return Err(RusticError::new(
+                    ErrorKind::Verification,
+                    "Blob {blob_id} in {tpe}:{id} at {location} does not match its id: its plaintext hashes to {actual}.",
+                )
+                .attach_context("blob_id", blob_id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())
+                .attach_context("location", format!("{location:?}"))
+                .attach_context("actual", actual.to_string())
+                .attach_error_code(BLOB_ID_MISMATCH));
+            }
+            Ok(plain)
+        };
+        self.read_partial_checked(tpe, id, cacheable, location.offset, location.length, &check)
     }
 
     /// Gets the given file.
@@ -563,10 +607,11 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
     ///
     /// # Errors
     ///
+    /// * If the stored data does not hash to `id` (except for the config).
     /// * If the backend does not support decryption.
     /// * If the data could not be decoded.
     fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.decrypt_file(&self.read_full(tpe, id)?)
+        self.decrypt_file(&self.be.read_full_verified(tpe, id)?)
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Cryptography,
@@ -607,6 +652,23 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
     }
+
+    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.be.read_full_verified(tpe, id)
+    }
+
+    fn read_partial_checked(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+        check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+    ) -> RusticResult<Bytes> {
+        self.be
+            .read_partial_checked(tpe, id, cacheable, offset, length, check)
+    }
 }
 
 impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
@@ -643,6 +705,83 @@ mod tests {
         be.set_zstd(Some(0));
         let data = b"{test}"; // Note we use braces as this should be detected as valid json
         (be, data)
+    }
+
+    /// A decrypt backend whose store serves `stored` for every full and partial read.
+    fn serving(stored: &[u8]) -> DecryptBackend<Key> {
+        let mut mock = MockBackend::new();
+        let full = Bytes::copy_from_slice(stored);
+        let partial = full.clone();
+        _ = mock
+            .expect_read_full()
+            .returning(move |_, _| Ok(full.clone()));
+        _ = mock
+            .expect_read_partial()
+            .returning(move |_, _, _, offset, length| {
+                Ok(partial.slice(offset as usize..(offset + length) as usize))
+            });
+        let mut be = DecryptBackend::new(Arc::new(mock), Key::new());
+        be.set_zstd(Some(0));
+        be
+    }
+
+    #[test]
+    fn read_encrypted_full_checks_the_file_id() -> Result<()> {
+        let (be, data) = init();
+        let stored = be.encrypt_file(data)?;
+        let be = DecryptBackend {
+            key: be.key,
+            ..serving(&stored)
+        };
+        let id = hash(&stored);
+
+        assert_eq!(&*be.read_encrypted_full(FileType::Snapshot, &id)?, data);
+        let other = Id::random();
+        for tpe in [FileType::Snapshot, FileType::Index] {
+            let err = be.read_encrypted_full(tpe, &other).unwrap_err();
+            assert!(err.is_code(crate::backend::FILE_ID_MISMATCH), "{err}");
+        }
+        // the config has a fixed name and is not checked
+        assert_eq!(
+            &*be.read_encrypted_full(FileType::Config, &Id::default())?,
+            data
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_encrypted_partial_checks_the_blob_id() -> Result<()> {
+        let (be, data) = init();
+        let (stored, _, uncompressed_length) = be.encrypt_data(data)?;
+        let be = DecryptBackend {
+            key: be.key,
+            ..serving(&stored)
+        };
+        let location = BlobLocation {
+            offset: 0,
+            length: stored.len().try_into()?,
+            uncompressed_length,
+        };
+        let pack = Id::random();
+
+        let blob =
+            be.read_encrypted_partial(FileType::Pack, &pack, false, location, &hash(data))?;
+        assert_eq!(&*blob, data);
+
+        let err = be
+            .read_encrypted_partial(FileType::Pack, &pack, false, location, &Id::random())
+            .unwrap_err();
+        assert!(err.is_code(BLOB_ID_MISMATCH), "{err}");
+
+        let short = BlobLocation {
+            length: 31,
+            ..location
+        };
+        assert!(
+            be.read_encrypted_partial(FileType::Pack, &pack, false, short, &hash(data))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

@@ -49,19 +49,20 @@ impl IndexEntry {
     /// # Arguments
     ///
     /// * `be` - The backend to read from
+    /// * `id` - The id of the blob, checked against the hash of its plaintext
     ///
     /// # Errors
     ///
-    // TODO:  add error! This function will return an error if the blob is not found in the backend.
-    pub fn read_data<B: DecryptReadBackend>(&self, be: &B) -> RusticResult<Bytes> {
-        let data = be.read_encrypted_partial(
+    /// * If the pack could not be read or the blob could not be decrypted.
+    /// * If the plaintext does not hash to `id`.
+    pub fn read_data<B: DecryptReadBackend>(&self, be: &B, id: &BlobId) -> RusticResult<Bytes> {
+        be.read_encrypted_partial(
             FileType::Pack,
             &self.pack,
             self.blob_type.is_cacheable(),
             self.location,
-        )?;
-
-        Ok(data)
+            id,
+        )
     }
 
     /// Get the length of the data described by the [`IndexEntry`]
@@ -166,7 +167,7 @@ pub trait ReadIndex {
                 .attach_context("id", id.to_string())
                 .attach_context("type", tpe.to_string()))
             },
-            |ie| ie.read_data(be),
+            |ie| ie.read_data(be, id),
         )
     }
 }

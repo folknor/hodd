@@ -36,3 +36,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
+- Reads are checked against ids, as restic does: every repository file except the config
+  and key files must hash to its id (error code C004), and every blob's plaintext to the
+  blob id (C005). Key files are not checked yet.
+- The cache serves a copy only if it passes that check; a failing copy is replaced by a
+  checked read from the store, never deleted. Only checked data enters the cache, and a
+  written file is cached only after the store write succeeded. Unchecked partial reads
+  bypass the cache.
+- The local backend and the cache write through a uniquely named, synced temporary file
+  (`tempfile`), so concurrent writers of one file no longer share a temporary name.

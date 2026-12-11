@@ -1,12 +1,11 @@
 use bytes::Bytes;
-use zstd::decode_all;
 
 use crate::{
     backend::{
         BytesList, FileType, ReadBackend, WriteBackend,
         decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
     },
-    error::{ErrorKind, RusticError, RusticResult},
+    error::RusticResult,
     id::Id,
 };
 
@@ -40,43 +39,14 @@ impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
         self.be.decrypt(data)
     }
 
-    /// Reads encrypted data of the given file.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
+    /// Reads encrypted data of the given file through the wrapped backend, so reads in a
+    /// dry run are verified the same way as in a real one.
     ///
     /// # Errors
     ///
-    /// * If the backend does not support decryption.
-    /// * If decoding the zstd compressed data failed.
-    ///
-    /// # Returns
-    ///
-    /// The data read.
+    /// * See the wrapped backend's `read_encrypted_full`.
     fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        let decrypted = self.decrypt(&self.read_full(tpe, id)?)?;
-        Ok(match decrypted.first() {
-            Some(b'{' | b'[') => decrypted, // not compressed
-            Some(2) => decode_all(&decrypted[1..])
-                .map_err(|err|
-                    RusticError::with_source(
-                        ErrorKind::Internal,
-                        "Decoding zstd compressed data failed. This can happen if the data is corrupted. Please check the backend for corruption and try again. You can also run `restic check` to check for corruption.",
-                        err
-                        )
-                )
-                ?, // 2 indicates compressed data following
-            _ => {
-                return Err(
-                    RusticError::new(
-                        ErrorKind::Unsupported,
-                        "Decryption not supported. The data is not in a supported format.",
-                ));
-            }
-        }
-        .into())
+        self.be.read_encrypted_full(tpe, id)
     }
 }
 
@@ -102,6 +72,23 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         length: u32,
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.be.read_full_verified(tpe, id)
+    }
+
+    fn read_partial_checked(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+        check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+    ) -> RusticResult<Bytes> {
+        self.be
+            .read_partial_checked(tpe, id, cacheable, offset, length, check)
     }
 }
 

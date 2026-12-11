@@ -4,7 +4,12 @@ pub(crate) mod decrypt;
 pub(crate) mod dry_run;
 pub(crate) mod node;
 
-use std::{io::Read, ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    io::Read,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use bytes::{Buf, Bytes, buf::Reader};
 use enum_map::Enum;
@@ -15,7 +20,141 @@ use mockall::mock;
 
 use serde_derive::{Deserialize, Serialize};
 
-use crate::{backend::node::Node, error::RusticResult, id::Id};
+use crate::{
+    backend::node::Node,
+    crypto::hasher::{Hasher, hash},
+    error::{ErrorKind, RusticError, RusticResult},
+    id::Id,
+};
+
+/// Error code of a repository file whose stored bytes do not hash to its id.
+pub const FILE_ID_MISMATCH: &str = "C004";
+/// Error code of a blob whose plaintext does not hash to its id.
+pub const BLOB_ID_MISMATCH: &str = "C005";
+
+/// Checks that `data` is the repository file `tpe`/`id`.
+///
+/// Every repository file except the config is stored under the SHA-256 of its stored
+/// (encrypted) bytes, so a file that is misplaced, swapped or damaged is detected here
+/// before it is decrypted. The config has a fixed name and is exempt.
+///
+/// # Errors
+///
+/// * If the hash of `data` is not `id` (code [`FILE_ID_MISMATCH`]).
+pub fn verify_file_id(tpe: FileType, id: &Id, data: &[u8]) -> RusticResult<()> {
+    if tpe == FileType::Config {
+        return Ok(());
+    }
+    check_id(tpe, id, hash(data))
+}
+
+/// Like [`verify_file_id`], for data held as a [`BytesList`].
+pub(crate) fn verify_file_id_list(tpe: FileType, id: &Id, data: &BytesList) -> RusticResult<()> {
+    if tpe == FileType::Config {
+        return Ok(());
+    }
+    let mut hasher = Hasher::new();
+    data.slice().iter().for_each(|b| hasher.update(b));
+    check_id(tpe, id, hasher.finalize())
+}
+
+fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
+    if actual == *id {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Verification,
+        "Repository file {tpe}:{id} does not match its id: its content hashes to {actual}. The file is damaged or misplaced.",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_string())
+    .attach_context("actual", actual.to_string())
+    .attach_error_code(FILE_ID_MISMATCH))
+}
+
+/// Writes `target` atomically: the content goes to a uniquely named temporary file
+/// `<stem>-tmp-<random>` in `dir` (the directory of `target`), is synced to disk and then
+/// renamed over `target`.
+///
+/// The unique name keeps concurrent writers of the same file, in this or another process,
+/// from writing into one temporary file and publishing it half written. A writer that is
+/// killed leaves its temporary file behind; it never has the name of a repository file.
+///
+/// On Unix the file gets mode 0666 less the umask, as a plain file creation would (and not
+/// tempfile's owner-only default), so files stay readable for the other accounts the
+/// umask allows, e.g. a group sharing a local repository.
+///
+/// # Errors
+///
+/// * If the temporary file could not be created, written, sized or synced.
+/// * If it could not be renamed to `target`.
+pub(crate) fn write_atomically(
+    dir: &Path,
+    stem: &str,
+    target: &Path,
+    mut reader: impl Read,
+    length: Option<u64>,
+) -> RusticResult<()> {
+    let io_err = |what: &'static str, path: &Path, err: std::io::Error| {
+        RusticError::with_source(ErrorKind::InputOutput, what, err)
+            .attach_context("path", path.display().to_string())
+    };
+    let prefix = format!("{stem}-tmp-");
+    let mut builder = tempfile::Builder::new();
+    _ = builder.prefix(&prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // tempfile passes the mode to open(2), so the umask still applies
+        _ = builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder
+        .tempfile_in(dir)
+        .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))?;
+    if let Some(length) = length {
+        tmp.as_file()
+            .set_len(length)
+            .map_err(|err| io_err("Failed to set the length of `{path}`.", tmp.path(), err))?;
+    }
+    _ = std::io::copy(&mut reader, tmp.as_file_mut())
+        .map_err(|err| io_err("Failed to write to `{path}`.", tmp.path(), err))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
+    // On error the temporary file is removed when `tmp` (or `err.file`) is dropped.
+    _ = tmp.persist(target).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Failed to move `{path_tmp}` to `{path}`",
+            err.error,
+        )
+        .attach_context("path_tmp", err.file.path().display().to_string())
+        .attach_context("path", target.display().to_string())
+        .ask_report()
+    })?;
+    Ok(())
+}
+
+/// Returns `data[offset..offset + length]`, or an error if the range is not inside `data`.
+///
+/// # Errors
+///
+/// * If the range ends past the end of `data`.
+pub(crate) fn slice_range(data: &Bytes, offset: u32, length: u32) -> RusticResult<Bytes> {
+    let start = offset as usize;
+    let end = u64::from(offset) + u64::from(length);
+    if end > data.len() as u64 {
+        return Err(RusticError::new(
+            ErrorKind::Backend,
+            "Range {offset}+{length} is outside of the file of length {file_length}.",
+        )
+        .attach_context("offset", offset.to_string())
+        .attach_context("length", length.to_string())
+        .attach_context("file_length", data.len().to_string()));
+    }
+    #[allow(clippy::cast_possible_truncation)] // end <= data.len()
+    Ok(data.slice(start..end as usize))
+}
 
 /// All repository file types.
 pub const ALL_FILE_TYPES: [FileType; 4] = [
@@ -135,6 +274,47 @@ pub trait ReadBackend: Send + Sync + 'static {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes>;
+
+    /// Reads full data of the given file and checks it against its id (see
+    /// [`verify_file_id`]).
+    ///
+    /// A caching backend serves a cached copy only if it passes the check, falls back to
+    /// the store otherwise, and caches only data that passed.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    /// * If the data does not match the id.
+    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        let data = self.read_full(tpe, id)?;
+        verify_file_id(tpe, id, &data)?;
+        Ok(data)
+    }
+
+    /// Reads partial data of the given file and passes it through `check`.
+    ///
+    /// `check` gets the stored bytes of the range and returns what the caller wants from
+    /// them (e.g. the decrypted blob after checking it against the blob id). It may run
+    /// more than once: a caching backend runs it on the cached range (again under its lock
+    /// if the first try failed) and, if that fails, reads the file from the store, checks
+    /// the whole file against its id and runs it on the range again. It must therefore not
+    /// depend on where the data came from.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be read.
+    /// * If `check` fails.
+    fn read_partial_checked(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+        check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+    ) -> RusticResult<Bytes> {
+        check(self.read_partial(tpe, id, cacheable, offset, length)?)
+    }
 }
 
 /// Trait for Searching in a backend.
@@ -403,6 +583,21 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     ) -> RusticResult<Bytes> {
         self.deref()
             .read_partial(tpe, id, cacheable, offset, length)
+    }
+    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.deref().read_full_verified(tpe, id)
+    }
+    fn read_partial_checked(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+        check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+    ) -> RusticResult<Bytes> {
+        self.deref()
+            .read_partial_checked(tpe, id, cacheable, offset, length, check)
     }
 }
 
