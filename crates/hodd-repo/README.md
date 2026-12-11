@@ -70,6 +70,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   nonzero size, and the Rabin iterator takes validated sizes and their derived split mask.
   Repository chunker parameters are validated once at archive setup, and cancellation
   checks before source and chunk reads are shared.
+- Backups refuse repository maximum chunk sizes above 64 MiB (`MAX_BACKUP_CHUNK`).
+  Opening and listing those repositories still work. The limit bounds each data chunk
+  held by the file readers and compressors. Trees and pack assembly have separate sizing.
 - Windows names and symlink targets containing unpaired UTF-16 surrogates are preserved
   using restic's WTF-8 representation. Backup trees are written in decoded name byte
   order and duplicate names are rejected.
@@ -223,6 +226,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   the pass, so one undeletable cache file does not prevent later evictions. Atomic cache
   temp-file writing and stale-temp recognition share the same infix and id-hex length;
   the recognizer test uses a filename produced by `AtomicFile`.
+- After a successful index load, `Repository::to_indexed_ids` evicts packs cached before
+  the load that no index file names, as restic does. Live, delete-marked and recover-marked
+  references all preserve cache entries. `OpenStatus` retains the disk cache for this
+  best-effort eviction. Cache directories for other repository IDs are kept because
+  several repositories can share a cache root and may be in use concurrently.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
@@ -254,6 +262,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   still references them. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
+- `TreeArchiver::skipped` tracks every distinct skipped tree for the backup, since a
+  live read can fail after the tree was skipped. `LiveReadFailures` keeps whole marked
+  tree payloads without a byte cap so they remain available for repair when every live
+  copy fails.
 - Backups record the number of distinct unrepaired tree references in
   `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`; the
   count is omitted when zero; affected snapshots are saved even when the tree matches the

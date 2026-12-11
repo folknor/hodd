@@ -645,9 +645,9 @@ impl<R: Resolver> ShadowWalk<R> {
         // A root that is itself a mount folder never needs its own stat before resolving:
         // VSS discovery refuses a root that is a reparse point, and the live resolver leaves
         // the path as is, so the stat below sees the mount point and `visit_stat`'s recall
-        // veto applies to it as to a child. What stays open is the resolver's: under VSS an
-        // exact root can still be redirected through a mount edge another scope planned for
-        // a folder that became a mount after discovery.
+        // veto applies to it as to a child. Under VSS, `resolve` reports `Blocked(MountChanged)`
+        // at the root if another scope planned a mount edge on the root's volume at or above
+        // its handle-derived location.
         let resolved = self.shared.resolver.resolve(&original);
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
