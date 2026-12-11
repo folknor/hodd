@@ -23,6 +23,9 @@
 //! to it, e.g. `map_err(|e| e.attach_context("key", "value"))`, so we don't lose the original error. We can also change the error
 //! kind with `map_err(|e| e.overwrite_kind(ErrorKind::NewKind))`. If we want to pre- or append to the guidance, we can use
 //! `map_err(|e| e.append_guidance_line("new line"))` or `map_err(|e| e.prepend_guidance_line("new line"))`.
+//! Guidance is a template. Use literal templates and pass interpolated values through
+//! `attach_context` so braces in those values are displayed verbatim. Attach a matching
+//! context entry for each placeholder in the template.
 //!
 //! ### Conversion and Nested Results
 //!

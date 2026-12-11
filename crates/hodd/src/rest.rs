@@ -30,7 +30,7 @@ const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Installs ring as the process-wide rustls provider (reqwest's `rustls-no-provider`).
-pub fn install_tls_provider() {
+fn install_tls_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange; acceptable
@@ -969,11 +969,7 @@ impl ReadBackend for RestBackend {
             let declared = check_whole_reply(&reply, refused_listing).map_err(Attempt::Refused)?;
             read_listing(&mut reply, declared, self.timeout, tpe)
         })
-        .map_err(|failure| {
-            failure
-                .into_error()
-                .attach_context("tpe", format!("{tpe:?}"))
-        })
+        .map_err(|failure| failure.into_error().attach_context("tpe", tpe.to_string()))
     }
 
     /// Succeeds only with a complete `200` reply in no coding whose body matches its
@@ -1003,8 +999,8 @@ impl ReadBackend for RestBackend {
         .map_err(|failure| {
             failure
                 .into_error()
-                .attach_context("tpe", format!("{tpe:?}"))
-                .attach_context("id", id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())
         })
     }
 
@@ -1029,8 +1025,8 @@ impl ReadBackend for RestBackend {
         .map_err(|failure| {
             failure
                 .into_error()
-                .attach_context("tpe", format!("{tpe:?}"))
-                .attach_context("id", id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())
         })
     }
 
@@ -1053,8 +1049,8 @@ impl ReadBackend for RestBackend {
                 ErrorKind::InvalidInput,
                 "Reading an empty range of {tpe}:{id} is not a request.",
             )
-            .attach_context("tpe", format!("{tpe:?}"))
-            .attach_context("id", id.to_string()));
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_hex().to_string()));
         }
         let url = self.url(tpe, id)?;
         let end = u64::from(offset) + u64::from(length) - 1;
@@ -1072,8 +1068,8 @@ impl ReadBackend for RestBackend {
         .map_err(|failure| {
             failure
                 .into_error()
-                .attach_context("tpe", format!("{tpe:?}"))
-                .attach_context("id", id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())
                 .attach_context("range", range.clone())
         })
     }
@@ -1162,8 +1158,8 @@ impl WriteBackend for RestBackend {
                     ErrorKind::Backend,
                     "Publishing {tpe}:{id} answered HTTP {status}; the upload is not acknowledged.",
                 )
-                .attach_context("tpe", format!("{tpe:?}"))
-                .attach_context("id", id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())
                 .attach_context("status", status.to_string()));
             }
             posted => posted.map(|_| ()).map_err(backoff_error),
@@ -1176,12 +1172,14 @@ impl WriteBackend for RestBackend {
                     ErrorKind::Backend,
                     "{tpe}:{id} was acknowledged but is not there.",
                 )
-                .attach_context("tpe", format!("{tpe:?}"))
-                .attach_context("id", id.to_string())),
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())),
                 ReadBack::Other(err) => Err(err),
                 ReadBack::Unknown(err) => {
                     warn!(
-                        "{tpe:?} {id} was acknowledged but could not be read back: {}",
+                        "repository {}: {tpe} {} was acknowledged but could not be read back: {}",
+                        redact(self.endpoint.url.as_str()),
+                        id.to_hex().as_str(),
                         err.display_log()
                     );
                     Ok(())
@@ -1190,8 +1188,9 @@ impl WriteBackend for RestBackend {
             Err(err) => {
                 if let Some(status) = server_error {
                     return Err(err.prepend_guidance_line(format!(
-                        "An attempt to publish {tpe:?} {id} answered HTTP {status}: the server \
-                         may have stored it without making it durable."
+                        "An attempt to publish {tpe} {} answered HTTP {status}: the server \
+                         may have stored it without making it durable.",
+                        id.to_hex().as_str()
                     )));
                 }
                 match self.read_back(tpe, id, &url, &content) {
@@ -1199,7 +1198,8 @@ impl WriteBackend for RestBackend {
                     ReadBack::Missing => Err(err),
                     ReadBack::Other(readback) | ReadBack::Unknown(readback) => Err(err
                         .prepend_guidance_line(format!(
-                            "Reading {tpe:?} {id} back: {}",
+                            "Reading {tpe} {} back: {}",
+                            id.to_hex().as_str(),
                             readback.display_log()
                         ))),
                 }

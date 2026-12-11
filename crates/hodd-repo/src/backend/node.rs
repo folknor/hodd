@@ -1,11 +1,16 @@
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, ffi::OsStr, fmt::Debug, path::Path};
-
-#[cfg(not(windows))]
-use std::fmt::Write;
-#[cfg(not(windows))]
-use std::num::ParseIntError;
 #[cfg(not(windows))]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::BTreeMap,
+    ffi::OsStr,
+    fmt::{Debug, Write},
+    num::ParseIntError,
+    path::Path,
+};
 
 use jiff::Timestamp;
 use serde_aux::prelude::*;
@@ -16,31 +21,26 @@ use serde_with::{DefaultOnNull, serde_as, skip_serializing_none};
 use crate::blob::{DataId, tree::TreeId};
 use crate::repofile::{Base64, RusticTime};
 
-#[cfg(not(windows))]
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum NodeErrorKind<'a> {
     /// Unexpected EOF while parsing filename: `{file_name}`
-    #[cfg(not(windows))]
     UnexpectedEOF {
         /// The filename
         file_name: String,
     },
     /// Invalid unicode while parsing filename: `{file_name}`
-    #[cfg(not(windows))]
     InvalidUnicode {
         /// The filename
         file_name: String,
     },
     /// Unrecognized Escape while parsing filename: `{file_name}`
-    #[cfg(not(windows))]
     UnrecognizedEscape {
         /// The filename
         file_name: String,
     },
     /// Parsing hex chars {chars:?} failed for `{hex}` in filename: `{file_name}` : `{source}`
-    #[cfg(not(windows))]
     ParsingHexFailed {
         /// The filename
         file_name: String,
@@ -52,7 +52,6 @@ pub enum NodeErrorKind<'a> {
         source: ParseIntError,
     },
     /// Parsing unicode chars {chars:?} failed for `{target}` in filename: `{file_name}` : `{source}`
-    #[cfg(not(windows))]
     ParsingUnicodeFailed {
         /// The filename
         file_name: String,
@@ -65,7 +64,6 @@ pub enum NodeErrorKind<'a> {
     },
 }
 
-#[cfg(not(windows))]
 pub(crate) type NodeResult<'a, T> = Result<T, NodeErrorKind<'a>>;
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
@@ -217,56 +215,60 @@ impl NodeType {
         }
     }
 
+    /// Get a [`NodeType`] from a linktarget path.
     #[cfg(windows)]
-    // Windows doesn't support non-unicode link targets, so we assume unicode here.
-    // TODO: Test and check this!
-    /// Get a [`NodeType`] from a linktarget path
     #[must_use]
     pub fn from_link(target: &Path) -> Self {
-        Self::Symlink {
-            linktarget: target.as_os_str().to_string_lossy().to_string(),
-            linktarget_raw: None,
+        let raw = windows_path_bytes(target.as_os_str().encode_wide());
+        match String::from_utf8(raw) {
+            Ok(linktarget) => Self::Symlink {
+                linktarget,
+                linktarget_raw: None,
+            },
+            Err(err) => {
+                let raw = err.into_bytes();
+                Self::Symlink {
+                    linktarget: String::from_utf8_lossy(&raw).into_owned(),
+                    linktarget_raw: Some(raw),
+                }
+            }
         }
     }
 
-    // Must be only called on NodeType::Symlink!
-    /// Get the link path from a `NodeType::Symlink`.
-    ///
-    /// # Panics
-    ///
-    /// * If called on a non-symlink node
+    /// The link path of a [`NodeType::Symlink`], or `None` for any other node type.
     #[cfg(not(windows))]
     #[must_use]
-    pub fn to_link(&self) -> &Path {
+    pub fn to_link(&self) -> Option<&Path> {
         match self {
             Self::Symlink {
                 linktarget,
                 linktarget_raw,
-            } => linktarget_raw.as_ref().map_or_else(
+            } => Some(linktarget_raw.as_ref().map_or_else(
                 || Path::new(linktarget),
                 |t| Path::new(OsStr::from_bytes(t)),
-            ),
-            _ => panic!("called method to_link on non-symlink!"),
+            )),
+            _ => None,
         }
     }
 
-    /// Convert a `NodeType::Symlink` to a `Path`.
-    ///
-    /// # Warning
-    ///
-    /// * Must be only called on `NodeType::Symlink`!
-    ///
-    /// # Panics
-    ///
-    /// * If called on a non-symlink node
-    /// * If the link target is not valid unicode
-    // TODO: Implement non-unicode link targets correctly for windows
+    /// The link path of a [`NodeType::Symlink`], or `None` for any other node type.
     #[cfg(windows)]
     #[must_use]
-    pub fn to_link(&self) -> &Path {
+    pub fn to_link(&self) -> Option<Cow<'_, Path>> {
         match self {
-            Self::Symlink { linktarget, .. } => Path::new(linktarget),
-            _ => panic!("called method to_link on non-symlink!"),
+            Self::Symlink {
+                linktarget,
+                linktarget_raw,
+            } => Some(
+                linktarget_raw
+                    .as_deref()
+                    .and_then(windows_path_from_bytes)
+                    .map_or_else(
+                        || Cow::Borrowed(Path::new(linktarget)),
+                        |path| Cow::Owned(path.into()),
+                    ),
+            ),
+            _ => None,
         }
     }
 }
@@ -385,42 +387,83 @@ impl Node {
     ///
     /// A name that does not unescape is returned as stored.
     pub fn name(&self) -> Cow<'_, OsStr> {
-        unescape_filename(&self.name).unwrap_or_else(|_| Cow::Borrowed(OsStr::new(&self.name)))
+        match self.name_bytes() {
+            Cow::Borrowed(_) => Cow::Borrowed(OsStr::new(&self.name)),
+            #[cfg(not(windows))]
+            Cow::Owned(bytes) => Cow::Owned(OsStr::from_bytes(&bytes).to_os_string()),
+            #[cfg(windows)]
+            Cow::Owned(bytes) => windows_path_from_bytes(&bytes)
+                .map_or_else(|| Cow::Borrowed(OsStr::new(&self.name)), Cow::Owned),
+        }
+    }
+
+    /// Decoded name bytes, the key used by restic to order a tree.
+    pub(crate) fn name_bytes(&self) -> Cow<'_, [u8]> {
+        unescape_filename_bytes(&self.name).unwrap_or(Cow::Borrowed(self.name.as_bytes()))
     }
 }
 
-// TODO: Should be probably called `_lossy`
-// TODO(Windows): This is not able to handle non-unicode filenames and
-// doesn't treat filenames which need and escape (like `\`, `"`, ...) correctly
-#[cfg(windows)]
-fn escape_filename(name: &OsStr) -> String {
-    name.to_string_lossy().to_string()
+// Go's Windows filesystem APIs encode UTF-16 as WTF-8. Valid pairs become a
+// single UTF-8 character, and lone surrogates retain their three-byte encoding.
+#[cfg(any(windows, test))]
+fn windows_path_bytes(wide: impl Iterator<Item = u16>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in char::decode_utf16(wide) {
+        match unit {
+            Ok(c) => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            Err(err) => {
+                let surrogate = err.unpaired_surrogate();
+                bytes.extend_from_slice(&[
+                    0xed,
+                    0x80 | ((surrogate >> 6) & 0x3f) as u8,
+                    0x80 | (surrogate & 0x3f) as u8,
+                ]);
+            }
+        }
+    }
+    bytes
 }
 
-/// Unescape a filename
-///
-/// # Arguments
-///
-/// * `s` - The escaped filename
 #[cfg(windows)]
-#[allow(clippy::unnecessary_wraps)] // same signature as the Unix version
-fn unescape_filename(s: &str) -> Result<Cow<'_, OsStr>, core::convert::Infallible> {
-    Ok(Cow::Borrowed(OsStr::new(s)))
+fn windows_path_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    windows_wide_from_bytes(bytes).map(|wide| std::ffi::OsString::from_wide(&wide))
+}
+
+#[cfg(any(windows, test))]
+fn windows_wide_from_bytes(mut bytes: &[u8]) -> Option<Vec<u16>> {
+    let mut wide = Vec::new();
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                wide.extend(valid.encode_utf16());
+                return Some(wide);
+            }
+            Err(err) => {
+                let (valid, invalid) = bytes.split_at(err.valid_up_to());
+                wide.extend(std::str::from_utf8(valid).ok()?.encode_utf16());
+                let [0xed, middle @ 0xa0..=0xbf, low @ 0x80..=0xbf, rest @ ..] = invalid else {
+                    return None;
+                };
+                wide.push(0xd000 | (u16::from(middle & 0x3f) << 6) | u16::from(low & 0x3f));
+                bytes = rest;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn escape_filename(name: &OsStr) -> String {
+    escape_filename_bytes(&windows_path_bytes(name.encode_wide()))
 }
 
 #[cfg(not(windows))]
-/// Escape a filename
-///
-/// # Arguments
-///
-/// * `name` - The filename to escape
-// This escapes the filename in a way that *should* be compatible to golangs
-// stconv.Quote, see https://pkg.go.dev/strconv#Quote
-// However, so far there was no specification what Quote really does, so this
-// is some kind of try-and-error and maybe does not cover every case.
 fn escape_filename(name: &OsStr) -> String {
-    let mut input = name.as_bytes();
-    let mut s = String::with_capacity(name.len());
+    escape_filename_bytes(name.as_bytes())
+}
+
+// Quote raw filename bytes for restic's name field.
+fn escape_filename_bytes(mut input: &[u8]) -> String {
+    let mut s = String::with_capacity(input.len());
 
     let push = |s: &mut String, p: &str| {
         for c in p.chars() {
@@ -466,16 +509,15 @@ fn escape_filename(name: &OsStr) -> String {
     s
 }
 
-#[cfg(not(windows))]
 /// Unescape a filename
 ///
 /// # Arguments
 ///
 /// * `s` - The escaped filename
 // inspired by the enquote crate
-fn unescape_filename(s: &str) -> NodeResult<'_, Cow<'_, OsStr>> {
+fn unescape_filename_bytes(s: &str) -> NodeResult<'_, Cow<'_, [u8]>> {
     if !s.contains('\\') {
-        return Ok(Cow::Borrowed(OsStr::new(s)));
+        return Ok(Cow::Borrowed(s.as_bytes()));
     }
 
     let mut chars = s.chars();
@@ -568,10 +610,9 @@ fn unescape_filename(s: &str) -> NodeResult<'_, Cow<'_, OsStr>> {
         }
     }
 
-    Ok(Cow::Owned(OsStr::from_bytes(&u).to_os_string()))
+    Ok(Cow::Owned(u))
 }
 
-#[cfg(not(windows))]
 #[inline]
 // Iterator#take cannot be used because it consumes the iterator
 fn take<I: Iterator<Item = char>>(iterator: &mut I, n: usize) -> String {
@@ -586,6 +627,13 @@ fn take<I: Iterator<Item = char>>(iterator: &mut I, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unescape_filename(s: &str) -> NodeResult<'_, Cow<'_, OsStr>> {
+        unescape_filename_bytes(s).map(|bytes| match bytes {
+            Cow::Borrowed(bytes) => Cow::Borrowed(OsStr::from_bytes(bytes)),
+            Cow::Owned(bytes) => Cow::Owned(OsStr::from_bytes(&bytes).to_os_string()),
+        })
+    }
 
     use proptest::prelude::*;
     use rstest::rstest;
@@ -651,7 +699,7 @@ mod tests {
         fn from_link_to_link_is_identity(bytes in prop::collection::vec(prop::num::u8::ANY, 0..65536)) {
             let path = Path::new(OsStr::from_bytes(&bytes));
             let node = NodeType::from_link(path);
-            prop_assert_eq!(path, node.to_link());
+            prop_assert_eq!(Some(path), node.to_link());
     }
     }
 }
@@ -716,4 +764,27 @@ mod generic_attributes_tests {
         b.generic_attributes = a.generic_attributes.clone();
         assert_eq!(a.cmp(&b), Ordering::Equal);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_names_keep_lone_surrogates_and_encode_pairs_as_utf8() {
+    let wide = [0xd800, 0x0061, 0xdc00, 0xd83d, 0xde00];
+    let bytes = windows_path_bytes(wide.into_iter());
+    let escaped = escape_filename_bytes(&bytes);
+    assert_eq!(escaped, "\\xed\\xa0\\x80a\\xed\\xb0\\x80\u{1F600}");
+    assert_eq!(
+        &*unescape_filename_bytes(&escaped).unwrap(),
+        bytes.as_slice()
+    );
+    assert_eq!(windows_wide_from_bytes(&bytes).unwrap(), wide);
+    assert_eq!(windows_wide_from_bytes(b"\xff"), None);
+    assert_eq!(
+        escape_filename_bytes(&windows_path_bytes("Data-\u{1F600}".encode_utf16())),
+        "Data-\u{1F600}",
+    );
+    assert_ne!(
+        escaped,
+        escape_filename_bytes(&windows_path_bytes("�a�\u{1F600}".encode_utf16())),
+    );
 }

@@ -155,6 +155,18 @@ fn roots_are_exempt_from_excludes_but_children_are_not() {
 #[test]
 fn archive_records_original_paths() {
     let fix = fixture();
+    // Unix treats the Windows prefix as a filename component.
+    #[allow(clippy::join_absolute_paths)]
+    let shadow = fix.path().join(r"\\?\GLOBALROOT");
+    fs::create_dir(&shadow).unwrap();
+    for name in ["data", "other.txt"] {
+        fs::rename(fix.path().join(name), shadow.join(name)).unwrap();
+    }
+    let src = source(&shadow);
+    for entry in src.entries() {
+        let entry = entry.unwrap();
+        assert!(entry.path.starts_with("/orig"), "{}", entry.path.display());
+    }
     let repo_dir = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(
         repo_dir.path().to_str().unwrap(),
@@ -172,9 +184,7 @@ fn archive_records_original_paths() {
     let roots: Vec<PathBuf> = parse_roots(&["/orig/data", "/orig/other.txt"]).unwrap();
     let snap = SnapshotOptions::default().to_snapshot().unwrap();
     let opts = BackupOptions::default();
-    let snap = repo
-        .archive(&opts, None, &source(fix.path()), snap, &roots)
-        .unwrap();
+    let snap = repo.archive(&opts, None, &src, snap, &roots).unwrap();
     assert_eq!(snap.summary.as_ref().unwrap().error_count, 0);
     let paths: Vec<_> = snap.paths.iter().cloned().collect();
     assert_eq!(
@@ -223,7 +233,7 @@ fn archive_records_original_paths() {
     let parent = repo.get_snapshot(&snap.id, 1 << 20).unwrap();
     let snap2 = SnapshotOptions::default().to_snapshot().unwrap();
     let snap2 = repo
-        .archive(&opts, Some(&parent), &source(fix.path()), snap2, &roots)
+        .archive(&opts, Some(&parent), &src, snap2, &roots)
         .unwrap();
     assert_eq!(snap2.parent, Some(snap.id));
     let s = snap2.summary.unwrap();

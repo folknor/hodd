@@ -31,7 +31,7 @@ use crate::{
 pub const FILE_ID_MISMATCH: ErrorCode = ErrorCode::FileIdMismatch;
 /// Error code of a blob whose plaintext does not hash to its id.
 pub const BLOB_ID_MISMATCH: ErrorCode = ErrorCode::BlobIdMismatch;
-/// Error code of [`WriteBackend::write_new`] finding a different file under the name.
+/// Error code of a no-replace write finding a different file under the name.
 pub const FILE_EXISTS: ErrorCode = ErrorCode::FileExists;
 /// Error code of a repository file that was read but cannot be decrypted, decompressed or
 /// parsed.
@@ -42,6 +42,9 @@ pub const FILE_TOO_LARGE: ErrorCode = ErrorCode::FileTooLarge;
 /// Maximum stored size of the repository config, including encryption overhead.
 /// Config holds settings and no variable-sized collections.
 pub(crate) const MAX_STORED_CONFIG: u32 = 1 << 20;
+
+/// Memory ceiling for backends that implement full reads through a buffer only.
+const MAX_BUFFERED_STREAM_FALLBACK: u32 = 64 << 20;
 
 const TEMP_INFIX: &str = "-tmp-";
 
@@ -284,6 +287,8 @@ impl AtomicFile {
         let persisted = if replace {
             tmp.persist(target)
         } else {
+            // The hard-link fallback can fail on FAT/exFAT. An overwrite fallback
+            // would lose the no-replace guarantee.
             tmp.persist_noclobber(target)
         };
         match persisted {
@@ -451,16 +456,16 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// backend that retries a broken transfer gives the sink a clean start; the sink holds
     /// only what the last attempt delivered once this returns `Ok`. An attempt that fails
     /// before its body (a refused reply, a transport error) may leave the sink as the
-    /// previous attempt left it. The default reads the whole
-    /// file and hands it over in one piece; a backend that can stream (REST) does not
-    /// hold the file.
+    /// previous attempt left it. The default reads at most 64 MiB and hands it over in
+    /// one piece. Backends that stream can deliver larger files without buffering them.
     ///
     /// # Errors
     ///
     /// * If the file could not be read.
+    /// * If the buffered fallback exceeds its ceiling (code [`FILE_TOO_LARGE`]).
     /// * If `sink` fails; that ends the read without a retry.
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
-        let data = self.read_full_at_most(tpe, id, u32::MAX)?;
+        let data = self.read_full_at_most(tpe, id, MAX_BUFFERED_STREAM_FALLBACK)?;
         sink.restart()?;
         sink.write(&data)
     }

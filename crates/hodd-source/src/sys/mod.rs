@@ -107,8 +107,11 @@ fn verify(
 pub enum Kind {
     File,
     Dir,
-    /// Symlink, or (M1, live) a junction / mount folder recorded as a symlink.
+    /// A symbolic link.
     Symlink(PathBuf),
+    /// A Windows junction or mount folder. The resolver decides whether to cross it.
+    #[cfg(any(windows, test))]
+    MountPoint(PathBuf),
     /// Metadata only, content never opened. The string says why (for warnings).
     MetadataOnly(String),
     /// Unix special files (only seen in Linux runs).
@@ -132,6 +135,19 @@ pub struct Stat {
     /// Windows generic attributes, EAs and collection warnings (empty on Unix and for
     /// handles opened only to check a directory's identity).
     pub win: crate::winattrs::WinMeta,
+}
+
+#[cfg(any(windows, test))]
+impl Stat {
+    /// Metadata for a mount recorded as an empty directory.
+    pub fn blocked_mount(mut self) -> Self {
+        self.kind = Kind::Dir;
+        self.mode = crate::mode::windows_mode(crate::mode::ModeKind::Dir, 0);
+        if let Some(attrs) = &mut self.win.attrs.file_attributes {
+            *attrs &= !crate::reparse::FILE_ATTRIBUTE_REPARSE_POINT;
+        }
+        self
+    }
 }
 
 /// Names in a directory, without `.` and `..`, unsorted.

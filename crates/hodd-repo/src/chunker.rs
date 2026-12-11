@@ -49,15 +49,6 @@ pub(crate) enum ChunkIter<R: Read + Send> {
 }
 
 impl<R: Read + Send> ChunkIter<R> {
-    pub(crate) fn from_config(
-        config: &ConfigFile,
-        reader: R,
-        size_hint: usize,
-    ) -> RusticResult<Self> {
-        let params = ChunkerParams::from_config(config)?;
-        Ok(Self::new(params, reader, size_hint))
-    }
-
     pub(crate) fn new(params: ChunkerParams, reader: R, size_hint: usize) -> Self {
         match params {
             ChunkerParams::Rabin { poly, sizes } => Self::Rabin(Box::new(RabinChunkIter::new(

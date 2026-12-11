@@ -39,7 +39,7 @@ pub struct Tree {
     #[serde(deserialize_with = "deserialize_null_default")]
     /// The nodes contained in the tree.
     ///
-    /// This is usually sorted by `Node.name()`, i.e. by the node name as `OsString`
+    /// New backups write these in restic order, by decoded name bytes.
     pub nodes: Vec<Node>,
 }
 

@@ -4,8 +4,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use log::warn;
-
 use crate::{
     backend::decrypt::DecryptWriteBackend,
     blob::BlobId,
@@ -18,6 +16,8 @@ pub(super) mod constants {
 
     /// The maximum number of blobs to index before saving the index.
     pub(super) const MAX_COUNT: usize = 50_000;
+    // This bounds how long written packs wait for an index save.
+    // The packer's age limit applies to blobs still waiting for a pack write.
     /// The maximum age of an index before saving the index.
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
@@ -140,11 +140,8 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
 
         self.file.add(pack);
 
-        // check if IndexFile needs to be saved
-        let elapsed = self.created.elapsed().unwrap_or_else(|err| {
-            warn!("couldn't get elapsed time from system time: {err:?}");
-            Duration::ZERO
-        });
+        // After a backward clock adjustment, the count limit still applies.
+        let elapsed = self.created.elapsed().unwrap_or(Duration::ZERO);
         if self.count >= constants::MAX_COUNT || elapsed >= constants::MAX_AGE {
             self.save()?;
             self.reset();

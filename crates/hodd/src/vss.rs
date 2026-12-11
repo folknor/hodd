@@ -25,6 +25,8 @@ use crate::status::WriterStatus;
 /// What a created set offers the run.
 #[derive(Debug, Clone)]
 pub struct Created {
+    /// Windows snapshot-set id. The fake provider has no VSS set.
+    pub set_id: Option<Guid>,
     /// Sent to the worker in the job.
     pub resolver: ResolverSpec,
     /// Writer statuses after Prepare and Snapshot.
@@ -33,6 +35,15 @@ pub struct Created {
     pub findings: Vec<String>,
     /// Other warnings (retried attempts, skipped volumes, COM security).
     pub warnings: Vec<String>,
+}
+
+impl Created {
+    pub fn label(&self) -> String {
+        match self.set_id {
+            Some(id) => format!("VSS snapshot set {id}"),
+            None => "VSS snapshot set".into(),
+        }
+    }
 }
 
 /// Outcome of `complete()` / `abort()`.
@@ -150,6 +161,7 @@ pub enum Release {
     Unfinished {
         completing: bool,
     },
+    SpawnFailed(std::io::Error),
 }
 
 /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`, on a
@@ -175,11 +187,8 @@ pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> R
         .name("vss-release".into())
         .spawn(work)
     {
-        // Cannot happen in practice; without a thread there is no bound either.
-        log::error!("cannot start the VSS release thread: {e}");
-        return Release::Unfinished {
-            completing: committed,
-        };
+        // Dropping the closure drops the set, signalling abort without waiting for it.
+        return Release::SpawnFailed(e);
     }
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(f) if committed => Release::Completed(f),
@@ -283,6 +292,8 @@ mod win {
                 .with_timeout_cap(opts.timeout);
             let set = SnapshotSet::for_paths(roots, &o).map_err(|e| Failure::from_error(&e))?;
             let mut warnings: Vec<String> = set.warnings().to_vec();
+            // The requester logs retries at debug level only; these warnings are where
+            // their causes are reported.
             warnings.extend(
                 set.prior_failures()
                     .iter()
@@ -294,6 +305,7 @@ mod win {
                     .map(|(v, r)| format!("volume {v} not snapshotted: {r}")),
             );
             let created = Created {
+                set_id: Some(set.set_id()),
                 resolver: ResolverSpec::Shadow {
                     map: set.map().clone(),
                 },
@@ -312,7 +324,8 @@ mod win {
             };
             for s in set.snapshots() {
                 log::info!(
-                    "shadow copy {} of {} at {}",
+                    "{}: shadow copy {} of {} at {}",
+                    created.label(),
                     s.snapshot_id,
                     s.volume,
                     s.device.display()
@@ -472,6 +485,7 @@ mod fake {
                 hang: matches!(mode, Mode::Hang),
                 log: self.log.clone(),
                 created: Created {
+                    set_id: None,
                     resolver: ResolverSpec::Prefix { maps },
                     writers: vec![WriterStatus {
                         name: "Fake Writer".into(),
@@ -579,6 +593,7 @@ mod tests {
 
     fn created() -> Created {
         Created {
+            set_id: None,
             resolver: ResolverSpec::Live,
             writers: Vec::new(),
             findings: Vec::new(),

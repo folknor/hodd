@@ -235,7 +235,9 @@ pub(crate) fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> 
     } else if status == VSS_S_ASYNC_PENDING {
         // SAFETY: live interface.
         let c = unsafe { a.Cancel() };
-        log::warn!("{op}: timed out; Cancel returned {}", hres(c));
+        // Debug only: the timeout and the Cancel result are returned and reported by
+        // the caller.
+        log::debug!("{op}: timed out; Cancel returned {}", hres(c));
         if c == VSS_S_ASYNC_FINISHED {
             return WaitOutcome::Finished;
         }

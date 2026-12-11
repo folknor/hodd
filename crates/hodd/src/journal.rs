@@ -26,11 +26,31 @@ pub enum State {
     Unknown,
 }
 
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Started => "started",
+            Self::Committed => "committed",
+            Self::Not => "not",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Quality {
     Complete,
     Partial,
+}
+
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +114,13 @@ impl<'a> Journal<'a> {
     }
 
     pub fn append(&mut self, e: &Entry) -> Result<()> {
-        let mut line = serde_json::to_string(e)?;
+        let mut line = serde_json::to_string(e).with_context(|| {
+            format!(
+                "serializing run {} for journal {}",
+                e.run_id,
+                self.path.display()
+            )
+        })?;
         line.push('\n');
         let mut f = OpenOptions::new()
             .create(true)
@@ -103,18 +129,31 @@ impl<'a> Journal<'a> {
             .open(&self.path)
             .with_context(|| format!("opening journal {}", self.path.display()))?;
         // After a torn write, start on a fresh line so only the torn entry is lost.
-        let len = f.metadata()?.len();
+        let len = f
+            .metadata()
+            .with_context(|| format!("reading metadata for journal {}", self.path.display()))?
+            .len();
         if len > 0 {
             use std::io::{Read, Seek, SeekFrom};
             let mut last = [0u8; 1];
-            _ = f.seek(SeekFrom::Start(len - 1))?;
-            f.read_exact(&mut last)?;
+            f.seek(SeekFrom::Start(len - 1))
+                .and_then(|_| f.read_exact(&mut last))
+                .with_context(|| {
+                    format!("checking last byte of journal {}", self.path.display())
+                })?;
             if last[0] != b'\n' {
                 line.insert(0, '\n');
             }
         }
-        f.write_all(line.as_bytes())?;
-        f.sync_data()?;
+        f.write_all(line.as_bytes()).with_context(|| {
+            format!(
+                "appending run {} to journal {}",
+                e.run_id,
+                self.path.display()
+            )
+        })?;
+        f.sync_data()
+            .with_context(|| format!("syncing journal {}", self.path.display()))?;
         Ok(())
     }
 
@@ -124,17 +163,25 @@ impl<'a> Journal<'a> {
         let f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JournalRead::default()),
-            Err(e) => return Err(e).context("reading journal"),
+            Err(e) => {
+                return Err(e).with_context(|| format!("opening journal {}", self.path.display()));
+            }
         };
         let mut order = Vec::new();
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
         let mut warnings = Vec::new();
         for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
-            let line = line.context("reading journal")?;
+            let line = line.with_context(|| {
+                format!("reading line {} of journal {}", n + 1, self.path.display())
+            })?;
             let text = match std::str::from_utf8(&line) {
                 Ok(text) => text,
                 Err(err) => {
-                    warnings.push(format!("journal line {} unreadable: {err}", n + 1));
+                    warnings.push(format!(
+                        "journal line {} unreadable: {err} ({})",
+                        n + 1,
+                        self.path.display()
+                    ));
                     continue;
                 }
             };
@@ -148,7 +195,11 @@ impl<'a> Journal<'a> {
                     }
                     _ = map.insert(e.run_id.clone(), e);
                 }
-                Err(err) => warnings.push(format!("journal line {} unreadable: {err}", n + 1)),
+                Err(err) => warnings.push(format!(
+                    "journal line {} unreadable: {err} ({})",
+                    n + 1,
+                    self.path.display()
+                )),
             }
         }
         Ok(JournalRead {

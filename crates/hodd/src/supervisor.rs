@@ -12,8 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hodd_repo::SnapshotListing;
-use hodd_repo::jiff::{Timestamp, ZonedDateTime};
+use hodd_repo::jiff::{Timestamp, tz::TimeZone};
 use hodd_repo::repofile::SnapshotFile;
+use hodd_source::ValidatedExcludes;
 
 use crate::config::{Config, HookWhen, OnFailure, VssMode};
 use crate::exit::Exit;
@@ -96,20 +97,33 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     };
+    let run_id = uuid::Uuid::new_v4().to_string();
     if let Some(w) = cfg.no_start_after {
-        let now = ZonedDateTime::now();
+        let zone = match TimeZone::try_system() {
+            Ok(zone) => zone,
+            Err(e) => {
+                log::warn!(
+                    "run {run_id}: no-start-after is using UTC because the system time zone could not be determined: {e}"
+                );
+                TimeZone::UTC
+            }
+        };
+        // The zoned timestamp shows the local time, UTC offset and zone used for the check.
+        let now = Timestamp::now().to_zoned_datetime(zone);
+        log::info!("run {run_id}: evaluating no-start-after at {now}");
         if w.contains(
             u32::from(now.hour().unsigned_abs()),
             u32::from(now.minute().unsigned_abs()),
         ) {
-            log::error!("refusing to start inside the maintenance window (no-start-after)");
+            log::error!(
+                "run {run_id}: refusing to start inside the maintenance window (no-start-after) at {now}"
+            );
             return Exit::Fatal;
         }
     }
-    let run_id = uuid::Uuid::new_v4().to_string();
     let mut journal = Journal::new(&mut lock);
     if let Err(e) = journal.append(&Entry::new(&run_id, State::Started)) {
-        log::error!("cannot write the run journal: {e:#}");
+        log::error!("run {run_id}: cannot write the run journal: {e:#}");
         return Exit::Fatal;
     }
     log::info!("run {run_id} started");
@@ -153,14 +167,19 @@ impl Run<'_> {
     }
 
     fn deadline_before(&mut self, step: &str) -> Exit {
-        self.diagnostics
-            .error(format!("deadline: expired before {step}"));
+        self.diagnostics.stopped(format!(
+            "run {}: worker deadline expired before {step} ({}s max-runtime with {}s reserved for cleanup)",
+            self.run_id,
+            self.cfg.max_runtime.as_secs(),
+            self.cfg.cleanup_budget.as_secs()
+        ));
         Exit::Timeout
     }
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
         // Aliases the lexical check at config time could not see (design §2).
+        // Keep incomplete identity checks visible even if no overlap could be proven.
         match hodd_source::check_aliases(&cfg.roots) {
             Ok(skipped) => {
                 for root in skipped {
@@ -251,7 +270,10 @@ impl Run<'_> {
         if interrupt::requested() {
             return self.interrupted();
         }
-        let excludes = self.excludes();
+        let excludes = match self.excludes() {
+            Ok(excludes) => excludes,
+            Err(exit) => return exit,
+        };
 
         // Step 3: before-snapshot hooks.
         // Keep HODD_RESULT set to an empty string for before-snapshot hook scripts.
@@ -297,15 +319,17 @@ impl Run<'_> {
     }
 
     fn interrupted(&mut self) -> Exit {
-        self.diagnostics.error("interrupted".into());
+        self.diagnostics
+            .stopped(format!("run {}: interrupted", self.run_id));
         Exit::Interrupted
     }
 
     /// The job's exclude rules: the config's, plus (with the `windows-system` preset, on
     /// Windows) the host's `FilesNotToBackup` entries (design §4.1). Unusable entries are
-    /// skipped with a warning.
-    fn excludes(&mut self) -> hodd_source::ExcludeRules {
-        let mut rules = self.cfg.excludes.clone();
+    /// skipped with a warning. The full job rules are validated here, before handoff; a
+    /// failure stops the run.
+    fn excludes(&mut self) -> Result<ValidatedExcludes, Exit> {
+        let mut rules = self.cfg.excludes.rules().clone();
         rules.host_paths = crate::platform::exclude_host_paths();
         // Off Windows there are no host directories and nothing to warn about.
         if cfg!(windows) {
@@ -313,19 +337,27 @@ impl Run<'_> {
                 self.diagnostics.warn(warning);
             }
         }
-        if !rules
+        if rules
             .presets
             .iter()
             .any(|p| p == hodd_source::WINDOWS_SYSTEM_PRESET)
         {
-            return rules;
+            self.add_files_not_to_backup(&mut rules);
         }
+        ValidatedExcludes::try_from(rules).map_err(|e| {
+            self.diagnostics
+                .error(format!("run {}: job exclusions: {e}", self.run_id));
+            Exit::Fatal
+        })
+    }
+
+    fn add_files_not_to_backup(&mut self, rules: &mut hodd_source::ExcludeRules) {
         let values = match crate::platform::files_not_to_backup() {
             Ok(v) => v,
             Err(e) => {
                 self.diagnostics
                     .warn(format!("reading FilesNotToBackup failed: {e}"));
-                return rules;
+                return;
             }
         };
         let (globs, skipped) = hodd_source::fntb::to_globs(&values, &rules.host_paths, |name| {
@@ -333,6 +365,14 @@ impl Run<'_> {
         });
         for warning in skipped {
             self.diagnostics.warn(warning);
+        }
+        // Normal path: the whole set compiles together. Otherwise check each entry so the
+        // unusable ones are skipped with a warning and the rest are kept.
+        let mut combined = rules.clone();
+        combined.system_globs.extend(globs.iter().cloned());
+        if hodd_source::ExcludeSet::compile(&combined).is_ok() {
+            *rules = combined;
+            return;
         }
         for g in globs {
             let one = hodd_source::ExcludeRules {
@@ -344,7 +384,6 @@ impl Run<'_> {
                 Err(e) => self.diagnostics.warn(format!("FilesNotToBackup: {e}")),
             }
         }
-        rules
     }
 
     /// Step 4. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
@@ -372,15 +411,19 @@ impl Run<'_> {
             Start::Fallback(f) => {
                 self.vss = Vss::Fallback;
                 self.writer_findings.extend(f.findings);
-                self.diagnostics
-                    .warn(format!("VSS failed, reading live files: {}", f.message));
+                self.diagnostics.warn(format!(
+                    "run {}: VSS snapshot set failed, reading live files: {}",
+                    self.run_id, f.message
+                ));
                 Ok(ResolverSpec::Live)
             }
             Start::Failed(f) => {
                 self.vss_release = Some(VssRelease::Failed);
                 self.writer_findings.extend(f.findings);
-                self.diagnostics
-                    .error(format!("VSS snapshot set failed: {}", f.message));
+                self.diagnostics.error(format!(
+                    "run {}: VSS snapshot set failed: {}",
+                    self.run_id, f.message
+                ));
                 Err(Exit::VssFailed)
             }
             Start::Shadow(set) => {
@@ -388,11 +431,12 @@ impl Run<'_> {
                 self.vss = Vss::Used;
                 self.writers.extend(c.writers.iter().cloned());
                 self.writer_findings.extend(c.findings.iter().cloned());
+                let label = c.label();
                 for warning in &c.warnings {
-                    self.diagnostics.warn(warning.clone());
+                    self.diagnostics.warn(format!("{label}: {warning}"));
                 }
                 let resolver = c.resolver.clone();
-                log::info!("VSS snapshot set created");
+                log::info!("run {}: {label} created", self.run_id);
                 self.vss_set = Some(set);
                 Ok(resolver)
             }
@@ -405,13 +449,14 @@ impl Run<'_> {
         let Some(set) = self.vss_set.take() else {
             return;
         };
+        let label = set.created().label();
         if self.worker_stuck {
             // Not released: closing the job handle at process exit kills the worker, and the
             // non-persistent set goes with the last reference (design-vss.md §3.4).
             std::mem::forget(set);
             self.vss_release = Some(VssRelease::Left);
             self.diagnostics
-                .warn("VSS set not released: the worker did not exit".into());
+                .warn(format!("{label} not released: the worker did not exit"));
             return;
         }
         let committed = self.commit == Commit::Committed;
@@ -426,15 +471,24 @@ impl Run<'_> {
                 if !f.ok {
                     self.cleanup = self.cleanup.max(Cleanup::Warnings);
                     for message in f.messages {
-                        self.diagnostics.warn(format!("VSS: {message}"));
+                        self.diagnostics.warn(format!("{label}: {message}"));
                     }
                 }
+            }
+            Release::SpawnFailed(err) => {
+                // Use the existing status value for an unconfirmed release. Dropping the
+                // set signals abort, but we could not confirm that it finished.
+                self.vss_release = Some(VssRelease::Unfinished);
+                self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
+                self.diagnostics.warn(format!(
+                    "{label}: could not start the release thread; abort was signalled without waiting: {err}"
+                ));
             }
             Release::Unfinished { completing } => {
                 self.vss_release = Some(VssRelease::Unfinished);
                 self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
                 self.diagnostics.warn(format!(
-                    "VSS {} did not return within {}s; process exit releases the set",
+                    "{label}: {} did not return within {}s; process exit releases the set",
                     if completing { "complete" } else { "abort" },
                     self.cfg.vss_cleanup_timeout.as_secs()
                 ));
@@ -486,7 +540,7 @@ impl Run<'_> {
                     .warn(format!("recording reconciliation for run {id}: {err:#}"));
                 continue;
             }
-            log::info!("run {id} reconciled as {:?}", e.state);
+            log::info!("run {id} reconciled as {}", e.state);
             if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == id) {
                 *slot = e;
             }
@@ -594,7 +648,8 @@ impl Run<'_> {
         let (mut child, guard) = match Self::spawn_worker(job) {
             Ok(c) => c,
             Err((e, gone)) => {
-                self.diagnostics.error(format!("starting worker: {e}"));
+                self.diagnostics
+                    .error(format!("run {}: starting worker: {e}", self.run_id));
                 if !gone {
                     // No VSS release while it may still read (design §6.2 step 7).
                     self.diagnostics
@@ -608,15 +663,38 @@ impl Run<'_> {
         let stdout = child.stdout.take().expect("piped");
         let (tx, rx) = mpsc::channel();
         let reader = thread::spawn(move || {
+            // Longest prefix of an unreadable line echoed to the log.
+            const ECHO: usize = 200;
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let line = match line {
+                    Ok(line) => line,
+                    Err(e) => {
+                        // Reaches status as a worker warning; the run outcome still
+                        // depends on what the worker reported before this.
+                        _ = tx.send(Msg::Warning {
+                            message: format!("reading worker output failed: {e}"),
+                        });
+                        break;
+                    }
+                };
                 match serde_json::from_str::<Msg>(&line) {
                     Ok(m) => {
                         if tx.send(m).is_err() {
                             break;
                         }
                     }
-                    Err(e) => log::warn!("worker said something unreadable ({e}): {line}"),
+                    Err(e) => {
+                        let end = line
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .nth(ECHO)
+                            .unwrap_or(line.len());
+                        let more = if end < line.len() { " ..." } else { "" };
+                        log::warn!(
+                            "worker said something unreadable ({e}): {}{more}",
+                            &line[..end]
+                        );
+                    }
                 }
             }
         });
@@ -632,31 +710,36 @@ impl Run<'_> {
             crate::platform::supervise_child(&mut child, guard, now, limit, REAP_TIMEOUT, || {
                 self.drain(&rx, &mut started, &mut fatal)
             });
+        let mut exit_status = None;
         let stuck = match outcome {
-            ChildOutcome::Exited(_) => false,
+            ChildOutcome::Exited(status) => {
+                exit_status = Some(status);
+                false
+            }
             ChildOutcome::Stopped { reason, reaped } => {
                 match reason {
                     ChildStop::Deadline => stopped = Some(Stop::Deadline),
                     ChildStop::Interrupt => stopped = Some(Stop::Interrupt),
                     ChildStop::WaitFailed(e) => {
-                        self.diagnostics.error(format!("waiting for worker: {e}"));
+                        self.diagnostics
+                            .error(format!("run {}: waiting for worker: {e}", self.run_id));
                     }
-                }
-                if let Some(stop) = stopped {
-                    log::error!("{stop:?}: stopped the worker");
                 }
                 match reaped {
                     Ok(true) => false,
                     Ok(false) => {
                         self.diagnostics.error(format!(
-                            "worker exit unconfirmed after {}s",
+                            "run {}: worker exit unconfirmed after {}s",
+                            self.run_id,
                             REAP_TIMEOUT.as_secs()
                         ));
                         true
                     }
                     Err(e) => {
-                        self.diagnostics
-                            .error(format!("could not confirm worker exit: {e}"));
+                        self.diagnostics.error(format!(
+                            "run {}: could not confirm worker exit: {e}",
+                            self.run_id
+                        ));
                         true
                     }
                 }
@@ -690,9 +773,12 @@ impl Run<'_> {
             }
             return match stop {
                 Stop::Deadline => {
-                    self.diagnostics.error(format!(
-                        "deadline: worker stopped after {}s",
-                        self.start.elapsed().as_secs()
+                    self.diagnostics.stopped(format!(
+                        "run {}: worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
+                        self.run_id,
+                        self.start.elapsed().as_secs(),
+                        self.cfg.max_runtime.as_secs(),
+                        self.cfg.cleanup_budget.as_secs()
                     ));
                     Exit::Timeout
                 }
@@ -715,9 +801,15 @@ impl Run<'_> {
             return kind.into();
         }
         let Some(r) = self.result.as_ref() else {
+            let outcome = match exit_status {
+                Some(status) => status.to_string(),
+                None => "no exit status available".into(),
+            };
             if self.commit == Commit::Committed {
-                self.diagnostics
-                    .error("worker ended after commit without a report".into());
+                self.diagnostics.error(format!(
+                    "run {}: worker ended after commit without a report ({outcome})",
+                    self.run_id
+                ));
                 self.quality = Some(Quality::Partial);
                 return Exit::Partial;
             }
@@ -726,8 +818,10 @@ impl Run<'_> {
             } else {
                 Commit::Not
             };
-            self.diagnostics
-                .error("worker ended without a report".into());
+            self.diagnostics.error(format!(
+                "run {}: worker ended without a report ({outcome})",
+                self.run_id
+            ));
             return Exit::Fatal;
         };
         self.parent_id.clone_from(&r.parent_id);
@@ -872,53 +966,95 @@ impl Run<'_> {
         st.artifacts = result.artifacts;
         st.unresolved_runs = unresolved_runs;
         st.last_success = last_success;
-        if let Err(err) = status::write(&self.cfg.status_file, &st) {
-            log::error!("writing status: {err:#}");
-            if exit == Exit::Ok {
-                exit = Exit::Fatal;
+        let json = match status::write(&self.cfg.status_file, &st) {
+            Ok(json) => self.cfg.event_log.then_some(Ok(json)),
+            Err(err) => {
+                let message = format!("run {}: writing status: {err:#}", self.run_id);
+                log::error!("{message}");
+                if exit == Exit::Ok {
+                    exit = Exit::Fatal;
+                }
+                // After hooks already saw the earlier result. Serialize the updated
+                // status so the event agrees with the final process exit.
+                st.exit_code = exit.code();
+                st.errors.push(message);
+                self.cfg
+                    .event_log
+                    .then(|| serde_json::to_string_pretty(&st))
             }
-            // The event log is now the only record of this run: make its payload agree
-            // with the process exit. After hooks already ran and saw the earlier result.
-            st.exit_code = exit.code();
-            st.errors.push(format!("writing status: {err:#}"));
-        }
-        if self.cfg.event_log {
-            let json = serde_json::to_string(&st).unwrap_or_default();
-            if let Err(err) = crate::eventlog::write(exit, &json) {
-                log::error!("writing the event log entry: {err}");
+        };
+        if let Some(json) = json {
+            match json {
+                Ok(json) => {
+                    if let Err(err) = crate::eventlog::write(exit, &json) {
+                        log::error!("run {}: writing the event log entry: {err}", self.run_id);
+                    }
+                }
+                Err(err) => {
+                    log::error!(
+                        "run {}: serializing status for the event log: {err}",
+                        self.run_id
+                    );
+                }
             }
         }
         log::info!(
-            "run {} finished: exit {}, commit {:?}, quality {:?}",
+            "run {} finished: exit {}, commit {}, quality {}",
             self.run_id,
             exit.code(),
             self.commit,
             self.quality
+                .map_or_else(|| "-".into(), |quality| quality.to_string())
         );
         exit
     }
 }
 
-/// One warning per selected preset that loses host-rooted patterns because its host
-/// directory (system root, profiles directory) is unavailable in `rules.host_paths`.
+/// One warning per selected preset that loses host-rooted patterns because a host
+/// directory it depends on (system root, default profiles directory) is unavailable in
+/// `rules.host_paths`. Availability is checked directly, so patterns anchored at extra
+/// `ProfileImagePath` entries cannot hide the loss of the default directory.
 pub(crate) fn lost_host_patterns(rules: &hodd_source::ExcludeRules) -> Vec<String> {
+    use hodd_source::ExcludeHostPaths;
     use hodd_source::excludes::preset;
     // Stand-in directories that make every host-rooted pattern of a preset appear.
-    let complete = hodd_source::ExcludeHostPaths {
+    let complete = ExcludeHostPaths {
         system_root: Some(r"C:\Windows".into()),
         profiles_directory: Some(r"C:\Users".into()),
+        profile_image_paths: Vec::new(),
     };
+    let host = &rules.host_paths;
+    let missing = [
+        (
+            host.system_root().is_none(),
+            ExcludeHostPaths {
+                system_root: None,
+                ..complete.clone()
+            },
+        ),
+        (
+            host.profiles_directory().is_none(),
+            ExcludeHostPaths {
+                profiles_directory: None,
+                ..complete.clone()
+            },
+        ),
+    ];
     rules
         .presets
         .iter()
         .filter_map(|name| {
-            let have = preset(name, &rules.host_paths)?.len();
             let full = preset(name, &complete)?.len();
-            (have < full).then(|| {
+            let lost: usize = missing
+                .iter()
+                .filter(|(unavailable, _)| *unavailable)
+                .filter_map(|(_, without)| preset(name, without))
+                .map(|kept| full.saturating_sub(kept.len()))
+                .sum();
+            (lost > 0).then(|| {
                 format!(
-                    "exclude preset `{name}`: {} host-rooted patterns omitted because the \
-                     host directory they depend on is unavailable",
-                    full - have
+                    "exclude preset `{name}`: {lost} host-rooted patterns omitted because the \
+                     host directory they depend on is unavailable"
                 )
             })
         })
@@ -939,6 +1075,12 @@ mod diagnostics {
     impl Diagnostics {
         pub(super) fn error(&mut self, message: String) {
             log::error!("{message}");
+            self.errors.push(message);
+        }
+
+        /// A controlled stop is a warning in the log and a failure in run status.
+        pub(super) fn stopped(&mut self, message: String) {
+            log::warn!("{message}");
             self.errors.push(message);
         }
 

@@ -11,7 +11,7 @@ use crate::{
     BytesList, Progress,
     backend::{
         BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
-        MAX_STORED_CONFIG, ReadBackend, WriteBackend,
+        MAX_STORED_CONFIG, ReadBackend, WriteBackend, check_at_most,
     },
     blob::BlobLocation,
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
@@ -34,6 +34,17 @@ pub fn max_compression_level() -> i32 {
 /// than an allocation until the process dies; it does not keep a reader with less memory
 /// than this from running out first. hodd refuses to write a compressed file over it.
 pub(crate) const MAX_DECODED_FILE: u64 = 16 << 30;
+
+/// Per-file ceiling for stored metadata read during repository enumeration.
+const MAX_STORED_METADATA: u32 = 256 << 20;
+
+fn stored_file_limit(tpe: FileType) -> u32 {
+    match tpe {
+        FileType::Config => MAX_STORED_CONFIG,
+        FileType::Pack => u32::MAX,
+        FileType::Index | FileType::Key | FileType::Snapshot => MAX_STORED_METADATA,
+    }
+}
 
 /// Decodes zstd `data` that may inflate to at most `limit` bytes.
 ///
@@ -278,6 +289,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         id: F::Id,
         limit: u32,
     ) -> RusticResult<ListedFile<F::Id, F>> {
+        let limit = limit.min(stored_file_limit(F::TYPE));
         match self.get_file_at_most::<F>(&id, limit) {
             Ok(file) => Ok(ListedFile::Read(id, file)),
             Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
@@ -301,10 +313,9 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// through the receiver.
     ///
     /// Each file is read with the size its listing gave as a ceiling, so a reply that
-    /// claims more than the listing did is refused before it is buffered. Config listings
-    /// can omit the size, so config uses the repository config ceiling. The listing comes
-    /// from the same server, so this catches a reply inconsistent with it, not a server
-    /// that lies consistently.
+    /// claims more than the listing did is refused before it is buffered. Metadata also
+    /// has a fixed stored-size ceiling independent of the listing. Config listings can
+    /// omit the size, so config uses only the repository config ceiling.
     fn stream_all<F: RepoFile>(&self, p: &Progress) -> StreamResult<F::Id, F> {
         let list = self.list_with_size(F::TYPE)?;
         let list: Vec<_> = list
@@ -406,7 +417,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
             self.hash_write_full(F::TYPE, &data)
         } else {
             let id = hash(&data);
-
+            check_at_most(F::TYPE, &id, data.len() as u64, stored_file_limit(F::TYPE))?;
             self.write_bytes(F::TYPE, &id, false, data.into())?;
             Ok(id)
         }
@@ -599,9 +610,14 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
     fn hash_write_full(&self, tpe: FileType, data: &[u8]) -> RusticResult<Id> {
         let data_encrypted = self.encrypt_file(data)?;
 
-        self.very_file(&data_encrypted, data)?;
-
         let id = hash(&data_encrypted);
+        check_at_most(
+            tpe,
+            &id,
+            data_encrypted.len() as u64,
+            stored_file_limit(tpe),
+        )?;
+        self.very_file(&data_encrypted, data)?;
 
         self.write_bytes(tpe, &id, false, data_encrypted.into())?;
         Ok(id)
@@ -763,7 +779,7 @@ mod tests {
         _ = mock
             .expect_read_full_at_most()
             .returning(move |tpe, id, limit| {
-                crate::check_at_most(tpe, id, full.len() as u64, limit)?;
+                check_at_most(tpe, id, full.len() as u64, limit)?;
                 Ok(full.clone())
             });
         _ = mock
@@ -772,6 +788,28 @@ mod tests {
                 Ok(partial.slice(offset as usize..(offset + length) as usize))
             });
         DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), Some(0), false)
+    }
+
+    #[test]
+    fn listed_index_reads_clamp_the_advertised_size() {
+        use crate::{FILE_TOO_LARGE, repofile::indexfile::IndexFile};
+
+        let mut mock = MockBackend::new();
+        _ = mock
+            .expect_read_full_at_most()
+            .once()
+            .returning(|tpe, id, limit| {
+                assert_eq!(tpe, FileType::Index);
+                assert_eq!(limit, MAX_STORED_METADATA);
+                check_at_most(tpe, id, u64::from(limit) + 1, limit)?;
+                Ok(Bytes::new())
+            });
+        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
+        let err = be
+            .read_listed::<IndexFile>(Id::random().into(), u32::MAX)
+            .err()
+            .unwrap();
+        assert!(err.is_code(FILE_TOO_LARGE));
     }
 
     #[test]

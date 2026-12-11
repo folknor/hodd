@@ -102,6 +102,15 @@ fn load_parent_tree(
     if let LiveRead::Failed { marked } = live {
         failures.record(tree_id, marked);
     }
+    // The parent cursor follows the source's native sibling order. Repository
+    // order is defined separately by restic's decoded name bytes.
+    let tree = tree.map(|mut tree| {
+        if !tree.nodes.is_sorted_by(|a, b| a.name() <= b.name()) {
+            tree.nodes
+                .sort_by_cached_key(|node| node.name().into_owned());
+        }
+        tree
+    });
     (tree, degraded)
 }
 

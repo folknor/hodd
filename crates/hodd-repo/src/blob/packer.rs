@@ -14,7 +14,7 @@ use bytes::Bytes;
 use crossbeam_channel::{Sender, bounded};
 use integer_sqrt::IntegerSquareRoot;
 use jiff::Timestamp;
-use log::{debug, warn};
+use log::debug;
 use pariter::IteratorExt;
 
 use crate::{
@@ -37,6 +37,8 @@ pub(super) mod constants {
 
     /// The maximum number of blobs in a pack
     pub(super) const MAX_COUNT: u32 = 10_000;
+    // Pending blobs and already-written packs wait for separate writes,
+    // so the packer sets its own age limit.
     /// The maximum age of a pack
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
@@ -717,11 +719,8 @@ impl BasicPacker {
     pub fn should_save(&self) -> bool {
         let size_limit = self.pack_sizer.pack_size();
 
-        // check if PackFile needs to be saved
-        let elapsed = self.created.elapsed().unwrap_or_else(|err| {
-            warn!("couldn't get elapsed time from system time: {err:?}");
-            Duration::ZERO
-        });
+        // After a backward clock adjustment, the size and count limits still apply.
+        let elapsed = self.created.elapsed().unwrap_or(Duration::ZERO);
 
         self.count >= constants::MAX_COUNT
             || self.size >= size_limit

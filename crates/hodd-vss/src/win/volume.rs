@@ -12,7 +12,7 @@ use super::com::Budget;
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_mount_reparse,
+    BACKSLASH, BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_reparse_link,
     split_volume_path, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
@@ -277,9 +277,12 @@ pub(crate) fn verify_edges(
                     Ok(None) => "is not a mount point".to_string(),
                     Err(e) => format!("could not be read: {e}"),
                 };
+                // The operator's spelling of the folder; the shadow device path only when
+                // no source root leads to it.
+                let folder = edge.operator.as_deref().unwrap_or(&edge.shadow_folder);
                 warnings.push(format!(
                     "mount {} in the shadow {why}, expected {}; blocked",
-                    lossy(&edge.shadow_folder),
+                    lossy(folder),
                     lossy(&edge.child)
                 ));
                 map.block_edge(edge.volume, edge.edge, BlockReason::MountChanged);
@@ -315,8 +318,7 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
         .flat_map(|w| w.to_le_bytes())
         .take(returned as usize)
         .collect();
-    Ok(match parse_mount_reparse(&bytes) {
-        Some((tag, sub)) if tag == IO_REPARSE_TAG_MOUNT_POINT => Some(sub),
-        _ => None,
-    })
+    Ok(parse_reparse_link(&bytes)
+        .filter(|link| link.symlink_flags.is_none())
+        .map(|link| link.substitute_name))
 }

@@ -32,8 +32,12 @@ pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
     )?;
     writeln!(
         out,
-        "result     exit {} commit {:?} quality {:?} cleanup {}",
-        st.exit_code, st.commit, st.quality, st.cleanup
+        "result     exit {} commit {} quality {} cleanup {}",
+        st.exit_code,
+        st.commit,
+        st.quality
+            .map_or_else(|| "-".into(), |quality| quality.to_string()),
+        st.cleanup
     )?;
     writeln!(
         out,
@@ -71,7 +75,7 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
         writeln!(
             out,
             "{}  {}  {:<12} errors={:<3} {}  [{}]",
-            s.id,
+            s.id.to_hex().as_str(),
             s.time.timestamp(),
             s.hostname,
             errors,
@@ -132,13 +136,17 @@ pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> 
         writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {n} bytes", "larger-than")?;
     }
     for h in &cfg.hooks {
+        // Arguments may carry credentials and this output gets pasted into tickets: show
+        // the program and how many arguments follow, never their values.
+        let mut argv = h.command.argv();
+        let program = serde_json::to_string(&argv.next()).map_err(io::Error::other)?;
+        let args = argv.count();
         writeln!(
             out,
-            "{:<CONFIG_LABEL_WIDTH$} {} {} {:?} timeout {}s",
+            "{:<CONFIG_LABEL_WIDTH$} {} {} {program} ({args} arguments) timeout {}s",
             "hook",
             h.name,
             crate::hooks::phase(h.when),
-            h.command.argv().collect::<Vec<_>>(),
             h.timeout.as_secs()
         )?;
     }
@@ -161,15 +169,26 @@ pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> 
 
 pub(super) fn vss_created(c: &Created) -> io::Result<()> {
     let mut out = io::stdout().lock();
+    writeln!(out, "created     {}", c.label())?;
     match &c.resolver {
         ResolverSpec::Shadow { map } => {
             writeln!(
                 out,
                 "shadow map  {}",
-                serde_json::to_string(map).unwrap_or_default()
+                serde_json::to_string(map).map_err(io::Error::other)?
             )?;
         }
-        r => writeln!(out, "resolver    {r:?}")?,
+        ResolverSpec::Live => writeln!(out, "resolver    live files")?,
+        ResolverSpec::Prefix { maps } => {
+            for (root, mapped) in maps {
+                writeln!(
+                    out,
+                    "root        {} mapped to {}",
+                    root.display(),
+                    mapped.display()
+                )?;
+            }
+        }
     }
     for w in &c.writers {
         writeln!(
@@ -201,23 +220,31 @@ pub(super) fn vss_failure(failure: &Failure) {
     log::error!("VSS snapshot set failed: {}", failure.message);
 }
 
-pub(super) fn vss_release(release: Release, timeout: Duration) -> Result<Exit> {
+pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> Result<Exit> {
     let mut out = io::stdout().lock();
     match release {
         Release::Aborted(f) if f.ok => {
-            writeln!(out, "aborted     ok")?;
+            writeln!(out, "aborted     ok ({label})")?;
             Ok(Exit::Ok)
         }
         Release::Aborted(f) | Release::Completed(f) => {
             for message in &f.messages {
-                writeln!(out, "cleanup     {message}")?;
+                writeln!(out, "cleanup     {label}: {message}")?;
             }
+            Ok(Exit::Fatal)
+        }
+        Release::SpawnFailed(err) => {
+            writeln!(
+                out,
+                "cleanup     {label}: could not start the release thread; abort was \
+                 signalled without waiting: {err}"
+            )?;
             Ok(Exit::Fatal)
         }
         Release::Unfinished { .. } => {
             writeln!(
                 out,
-                "cleanup     abort did not return within {}s",
+                "cleanup     {label}: abort did not return within {}s",
                 timeout.as_secs()
             )?;
             Ok(Exit::Fatal)

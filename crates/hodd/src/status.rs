@@ -16,6 +16,16 @@ pub enum Commit {
     Unknown,
 }
 
+impl std::fmt::Display for Commit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Committed => "committed",
+            Self::Not => "not",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Vss {
@@ -102,8 +112,8 @@ pub struct Status {
     pub snapshot_id: Option<String>,
     pub parent_id: Option<String>,
     pub vss: Vss,
-    /// How the snapshot set ended: `completed` | `aborted` | `unfinished` (complete/abort
-    /// did not return within `vss-cleanup-timeout`) | `left` (worker stuck, set not
+    /// How the snapshot set ended: `completed` | `aborted` | `unfinished` (release could
+    /// not be confirmed) | `left` (worker stuck, set not
     /// released) | `failed` (`required` and creation failed); absent without a set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vss_release: Option<VssRelease>,
@@ -162,20 +172,22 @@ impl Status {
 }
 
 /// Temp file in the same directory, then rename over the old one (`MoveFileExW` with
-/// replace on Windows).
-pub fn write(path: &Path, status: &Status) -> Result<()> {
+/// replace on Windows). Returns the serialized status for the event log.
+pub fn write(path: &Path, status: &Status) -> Result<String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut text = serde_json::to_string_pretty(status)?;
-    text.push('\n');
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating status directory {}", dir.display()))?;
+    let text = serde_json::to_string_pretty(status)
+        .with_context(|| format!("serializing status for {}", path.display()))?;
     let tmp = dir.join(format!(".status.json.tmp-{}", uuid::Uuid::new_v4()));
     let mut file =
         std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let written = file
         .write_all(text.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all());
     drop(file);
     let published = written
@@ -196,7 +208,7 @@ pub fn write(path: &Path, status: &Status) -> Result<()> {
     std::fs::File::open(dir)
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("syncing status directory {}", dir.display()))?;
-    Ok(())
+    Ok(text)
 }
 
 pub fn read(path: &Path) -> Result<Status> {

@@ -32,12 +32,6 @@ deadline, stuck and interrupt-during-worker paths have no e2e coverage. A
 `Msg::Started` meaning carries the `Commit::Unknown` decision, and a comment at the `send`
 site would protect it. (hodd-run)
 
-## POL-009 - Stop checks spelled at seven sites by convention
-
-Cancellation is checked in the source iterator, the walk, `run` (four times), the file
-archiver, `Packer::add`, the packer loop and the Actor. Proposed fix: a `cancel.guard(iter)`
-adaptor so a stage cannot forget. (repo-datapath)
-
 ## POL-014 - Ambient clock, randomness, environment and process identity
 
 - **hodd:** `Uuid::new_v4`, `Timestamp::now` (supervisor twice, `Entry::new`,
@@ -94,14 +88,3 @@ repo-datapath, vss-tooling, hodd-source)
 The supervisor, the worker and `check_artifacts` each open the repository, and each runs
 scrypt and logs `passed_over_keys_warning` its own way. Proposed fix: an index refresh on the
 existing repository. This is structure and cost, not correctness. (hodd-run)
-
-## POL-005 - Some whole-file reads still trust a listed or maximal size
-
-Buffered whole-file reads and exact snapshot reads now take an explicit ceiling. The config is
-capped at 1 MiB and a parent snapshot at 64 MiB. Two paths still trust the server:
-- Listing-based reads use the size the backend listed as their ceiling, so a server that
-  misreports a size can still inflate the allocation.
-- The `read_full_into` fallback for backends without streaming still buffers up to `u32::MAX`.
-
-The 1 MiB config ceiling is a policy choice: a larger config is now refused even where another
-reader would accept it. (repo-storage)

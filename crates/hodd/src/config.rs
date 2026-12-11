@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use hodd_source::{ExcludeRules, ExcludeSet, parse_roots};
+use hodd_source::{ExcludeRules, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer};
 
 use crate::hooks::HookCommand;
@@ -28,14 +28,14 @@ pub fn default_path() -> PathBuf {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawConfig {
-    pub repository: RepositoryConfig<toml::Table>,
-    pub backup: BackupConfig,
+    repository: RepositoryConfig<toml::Table>,
+    backup: BackupConfig,
     #[serde(default)]
-    pub exclude: ExcludeConfig,
+    exclude: ExcludeConfig,
     #[serde(default, rename = "hook")]
-    pub hooks: Vec<HookConfig>,
+    hooks: Vec<HookConfig>,
     #[serde(default)]
-    pub status: StatusConfig,
+    status: StatusConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,7 +102,7 @@ pub enum PasswordFormat {
     /// DPAPI machine-scope blob (Windows).
     #[default]
     Dpapi,
-    /// Restic-style plain text (tests only). Trims surrounding whitespace and
+    /// Restic-style plain text, used by the integration tests. Trims surrounding whitespace and
     /// keeps interior newlines.
     Plain,
 }
@@ -266,7 +266,8 @@ pub struct Config {
     pub vss_cleanup_timeout: Duration,
     pub no_start_after: Option<TimeWindow>,
     pub tags: Vec<String>,
-    pub excludes: ExcludeRules,
+    /// The configured rules without host inputs; callers clone `rules()` to add them.
+    pub excludes: ValidatedExcludes,
     pub hooks: Vec<Hook>,
     pub state_dir: PathBuf,
     pub status_file: PathBuf,
@@ -328,7 +329,7 @@ impl Config {
             system_globs: Vec::new(),
             host_paths: Default::default(),
         };
-        ExcludeSet::compile(&excludes).context("[exclude]")?;
+        let excludes = ValidatedExcludes::try_from(excludes).context("[exclude]")?;
         for t in &raw.backup.tags {
             if t.contains(',') || run_id_of(t).is_some() {
                 bail!("tag `{t}`: no commas, and `{RUN_TAG_PREFIX}` is reserved");
@@ -542,7 +543,7 @@ max-runtime = "6h"
 cleanup-budget = "15m"
 vss-cleanup-timeout = "5m"
 no-start-after = "04:00-07:00"
-tags = ["hodd"]
+tags = ["site"]
 
 [exclude]
 presets = ["windows-system", "user-caches", "onedrive", "pst", "sql-data"]
@@ -620,7 +621,7 @@ event-log = true
         assert_eq!(c.host, "db");
         assert_eq!(c.roots.len(), 2);
         assert_eq!(c.max_runtime, Duration::from_secs(6 * 3600));
-        assert_eq!(c.excludes.larger_than, Some(50 << 30));
+        assert_eq!(c.excludes.rules().larger_than, Some(50 << 30));
         assert_eq!(c.hooks.len(), 1);
         assert!(c.hooks[0].manifest);
         assert_eq!(c.vss_writers, VssWriters::Named(WriterPreset::Strict));
@@ -695,7 +696,10 @@ file = "reports/status.json"
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "unknown key"
         );
-        let bad = EXAMPLE.replace(r#"tags = ["hodd"]"#, r#"tags = ["hodd-run=x"]"#);
+        let bad = EXAMPLE.replace(
+            r#"tags = ["site"]"#,
+            &format!(r#"tags = ["{RUN_TAG_PREFIX}x"]"#),
+        );
         assert!(
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "reserved tag"

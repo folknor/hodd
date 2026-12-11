@@ -100,7 +100,8 @@ pub fn contain(_child: &Child) -> std::io::Result<Containment> {
     Ok(Containment {})
 }
 
-/// Privileges are a Windows concept; on Linux every name "fails" silently.
+/// Privileges are a Windows concept. Off Windows there is nothing to enable, so no name
+/// is reported as failed.
 #[cfg(not(windows))]
 pub fn enable_privileges(names: &[String]) -> Vec<String> {
     let _ = names;
@@ -315,13 +316,73 @@ mod win {
         result.map(|()| out)
     }
 
-    /// The machine Windows directory and the default profiles directory (the expanded
-    /// `ProfileList\ProfilesDirectory` value). Either is `None` when it cannot be read.
+    /// The machine Windows directory, the default profiles directory (the expanded
+    /// `ProfileList\ProfilesDirectory` value) and the expanded `ProfileImagePath` of every
+    /// registered SID entry under `ProfileList`. A value that cannot be read is left out;
+    /// hodd-source keeps only local drive-absolute directories.
     pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
         hodd_source::ExcludeHostPaths {
             system_root: system_windows_directory(),
-            profiles_directory: profiles_directory(),
+            profiles_directory: profile_list_value(PROFILE_LIST, "ProfilesDirectory"),
+            profile_image_paths: profile_image_paths(),
         }
+    }
+
+    const PROFILE_LIST: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+
+    /// `ProfileImagePath` of each subkey of `ProfileList`. An unreadable key is no entries.
+    fn profile_image_paths() -> Vec<String> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+        };
+
+        let path: Vec<u16> = PROFILE_LIST.encode_utf16().chain([0]).collect();
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: NUL-terminated subkey, valid out-pointer.
+        let r =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &raw mut key) };
+        if r != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut sids = Vec::new();
+        for index in 0u32.. {
+            // Key names are at most 255 characters.
+            let mut name = [0u16; 256];
+            let mut len: u32 = 256;
+            // SAFETY: buffer of `len` characters; open key; optional outputs null.
+            let r = unsafe {
+                RegEnumKeyExW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &raw mut len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            // ERROR_NO_MORE_ITEMS ends the list; another error ends it early.
+            if r != ERROR_SUCCESS {
+                break;
+            }
+            if let Ok(sid) = String::from_utf16(&name[..(len as usize).min(name.len())]) {
+                sids.push(sid);
+            }
+        }
+        // SAFETY: key opened above, closed once.
+        unsafe { RegCloseKey(key) };
+        let mut out = Vec::new();
+        for sid in sids {
+            let subkey = format!("{PROFILE_LIST}\\{sid}");
+            if let Some(path) = profile_list_value(&subkey, "ProfileImagePath")
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+        }
+        out
     }
 
     fn system_windows_directory() -> Option<String> {
@@ -343,16 +404,15 @@ mod win {
         }
     }
 
-    fn profiles_directory() -> Option<String> {
+    /// A string value under `HKLM\<subkey>`, with `REG_EXPAND_SZ` expanded.
+    fn profile_list_value(subkey: &str, value: &str) -> Option<String> {
         use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
         };
 
-        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\0"
-            .encode_utf16()
-            .collect();
-        let value: Vec<u16> = "ProfilesDirectory\0".encode_utf16().collect();
+        let key: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
         let mut buf = vec![0u16; 512];
         loop {
             let mut bytes = u32::try_from(buf.len() * 2).ok()?;
@@ -393,7 +453,7 @@ mod password_os {
 
     use anyhow::{Result, bail};
 
-    pub fn unprotect(_blob: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(_blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
     }
 
@@ -476,6 +536,7 @@ mod password_os {
         CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
         SetConsoleMode,
     };
+    use zeroize::{Zeroize, Zeroizing};
 
     /// SYSTEM and Administrators full control, protected (no inheritance).
     const SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
@@ -534,12 +595,17 @@ mod password_os {
         })
     }
 
-    fn take(out: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    fn take(out: &CRYPT_INTEGER_BLOB, wipe: bool) -> Vec<u8> {
         let v = if out.cbData == 0 {
             Vec::new()
         } else {
             // SAFETY: DPAPI returned a nonempty buffer of `cbData` bytes.
-            unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec()
+            let bytes = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
+            let copy = bytes.to_vec();
+            if wipe {
+                bytes.zeroize();
+            }
+            copy
         };
         // SAFETY: allocated by DPAPI with LocalAlloc.
         unsafe { LocalFree(out.pbData.cast::<c_void>()) };
@@ -567,10 +633,10 @@ mod password_os {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(take(&out))
+        Ok(take(&out, false))
     }
 
-    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let input = blob(data)?;
         let mut out = CRYPT_INTEGER_BLOB {
             cbData: 0,
@@ -591,7 +657,7 @@ mod password_os {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(take(&out))
+        Ok(Zeroizing::new(take(&out, true)))
     }
 
     /// Creates `path` (must not exist) with the SYSTEM/Administrators-only DACL already in

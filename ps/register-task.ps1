@@ -9,8 +9,7 @@
 # logs command lines). The repository password stays in the DPAPI blob named by the config.
 #
 # Settings, per design 6.5:
-# - principal SYSTEM (ServiceAccount logon; RunLevel is meaningless for SYSTEM and is not
-#   relied on);
+# - principal SYSTEM (ServiceAccount logon);
 # - MultipleInstancesPolicy IgnoreNew: a run still going is never doubled;
 # - StartWhenAvailable off: a missed start is not caught up later, where it could land in
 #   the maintenance window;
@@ -88,7 +87,7 @@ $limit = New-TimeSpan -Minutes $limitMinutes
 $configArgument = Quote-WindowsCommandLineArgument $Config
 $action = New-ScheduledTaskAction -Execute $Exe -Argument "backup --config $configArgument"
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount
 $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit $limit `

@@ -88,18 +88,30 @@ impl RepoLocation {
                             redact(url.as_str())
                         ),
                     )),
-                    Probe::Denied(s) => {
-                        Err((Exit::Fatal, format!("repository access denied (HTTP {s})")))
-                    }
-                    Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
+                    Probe::Denied(s) => Err((
+                        Exit::Fatal,
+                        format!(
+                            "repository {} access denied (HTTP {s})",
+                            redact(url.as_str())
+                        ),
+                    )),
+                    Probe::Other(e) => Err((
+                        Exit::Fatal,
+                        format!("repository {} probe failed: {e}", redact(url.as_str())),
+                    )),
                 }
             }
             (Self::Local(path), BackendOptions::Local(options)) => {
-                let backend =
-                    local_backend(path, options).map_err(|e| (Exit::Fatal, e.to_string()))?;
+                let failed = |cause| {
+                    (
+                        Exit::Fatal,
+                        format!("repository {} probe failed: {cause}", path.display()),
+                    )
+                };
+                let backend = local_backend(path, options).map_err(|e| failed(format!("{e:#}")))?;
                 let configs = backend
                     .list(FileType::Config)
-                    .map_err(|e| (Exit::Fatal, e.display_log()))?;
+                    .map_err(|e| failed(e.display_log()))?;
                 if configs.is_empty() {
                     return Err((
                         Exit::RepoMissing,
@@ -155,7 +167,7 @@ pub fn options(cache_dir: Option<PathBuf>) -> RepositoryOptions {
 }
 
 /// Maps an open error to an exit code.
-pub fn classify(e: &RusticError) -> Exit {
+fn classify(e: &RusticError) -> Exit {
     if e.is_incorrect_password() {
         Exit::WrongPassword
     } else {

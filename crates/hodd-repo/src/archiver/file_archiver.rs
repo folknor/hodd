@@ -5,6 +5,7 @@ use crate::{
         parent::{ItemWithParent, ParentResult},
         tree::TreeType,
         tree_archiver::TreeItem,
+        until_cancelled,
     },
     backend::{
         ReadSourceOpen,
@@ -15,7 +16,7 @@ use crate::{
         BlobId, BlobType, DataId,
         packer::{Cancel, Cancelled, PackSizer, Packer, PackerStats},
     },
-    chunker::{ChunkIter, chunk_len_zeroes},
+    chunker::{ChunkIter, ChunkerParams, chunk_len_zeroes},
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
@@ -64,7 +65,7 @@ pub(crate) struct FileArchiver<'a, I: ReadGlobalIndex> {
     data_packer: Packer,
     /// The backup's stop signal, checked before each file and each chunk.
     cancel: Cancel,
-    config: ConfigFile,
+    chunker: ChunkerParams,
     /// Length and id of the chunks the chunker cuts from a run of zeros.
     zero_chunk: (usize, DataId),
 }
@@ -83,12 +84,14 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `index` - The index to read from.
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
+    /// * `chunker` - The checked repository chunker parameters.
     /// * `cancel` - The backup's stop signal.
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
         indexer: SharedIndexer<BE>,
         config: &ConfigFile,
+        chunker: ChunkerParams,
         cancel: Cancel,
     ) -> Self {
         let pack_sizer =
@@ -105,7 +108,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
             index,
             data_packer,
             cancel,
-            config: config.clone(),
+            chunker,
             zero_chunk,
         }
     }
@@ -185,17 +188,13 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         node: Node,
         p: &Progress,
     ) -> Result<(Node, u64), FileError> {
-        let mut iter = ChunkIter::from_config(
-            &self.config,
+        let iter = ChunkIter::new(
+            self.chunker,
             r,
             usize::try_from(node.meta.size).unwrap_or(usize::MAX),
-        )?;
+        );
         let mut chunks = Vec::new();
-        // checked before every read, whether or not the chunk needs packing
-        while !self.cancel.is_set() {
-            let Some(chunk) = iter.next() else {
-                break;
-            };
+        for chunk in until_cancelled(&self.cancel, iter) {
             let chunk = chunk?;
             // Checking for zeros is much faster than hashing, which speeds up sparse files and
             // disk images.

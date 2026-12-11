@@ -106,22 +106,28 @@ impl LocalBackend {
             .ask_report()
         })?;
 
-        let replace_with = &[filename.to_str().unwrap(), tpe.dirname(), id.as_str()];
+        let filename = filename.to_str().ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::ExternalCommand,
+                "The local backend hook path `{path}` is not valid UTF-8.",
+            )
+            .attach_context("path", filename.display().to_string())
+        })?;
+        let replace_with = &[filename, tpe.dirname(), id.as_str()];
 
-        let actual_command = ac.replace_all(command, replace_with);
-
-        debug!("calling {actual_command}...");
-
-        let command: CommandInput = actual_command.parse().map_err(|err| {
+        // Split the configured template first and substitute within each word, so spaces
+        // or quotes in the repository path cannot change the argument boundaries.
+        let template: CommandInput = command.parse().map_err(|err| {
             RusticError::with_source(
-                ErrorKind::Internal,
+                ErrorKind::ExternalCommand,
                 "Failed to parse command input: `{command}` is not a valid command.",
                 err,
             )
-            .attach_context("command", actual_command)
-            .attach_context("replacement", replace_with.join(", "))
-            .ask_report()
+            .attach_context("command", command.to_string())
         })?;
+        let command = template.map_words(|word| ac.replace_all(word, replace_with));
+
+        debug!("calling {command}...");
 
         let status = Command::new(command.command())
             .args(command.args())
@@ -191,11 +197,22 @@ impl LocalBackend {
 }
 
 /// Compares an existing file to the proposed content without buffering a second copy.
-fn check_existing_file(path: &Path, tpe: FileType, id: &Id, expected: &[u8]) -> RusticResult<()> {
+fn check_existing_file(
+    path: &Path,
+    tpe: FileType,
+    id: &Id,
+    expected: &BytesList,
+) -> RusticResult<()> {
+    const CHUNK_SIZE: usize = 8192;
+
     let read_error = |err| io_err("Failed to read the existing file `{path}`.", path, err);
     let mut file = File::open(path).map_err(read_error)?;
-    let mut buffer = [0; 8192];
-    for chunk in expected.chunks(buffer.len()) {
+    let mut buffer = [0; CHUNK_SIZE];
+    for chunk in expected
+        .slice()
+        .iter()
+        .flat_map(|bytes| bytes.chunks(CHUNK_SIZE))
+    {
         let bytes = &mut buffer[..chunk.len()];
         match file.read_exact(bytes) {
             Ok(()) if &*bytes == chunk => {}
@@ -346,20 +363,18 @@ impl ReadBackend for LocalBackend {
 }
 
 impl LocalBackend {
-    /// Writes a file atomically; with `new_only` (the content) it must not exist yet.
+    /// Publishes a file atomically, allowing config replacement when requested.
     fn write_file(
         &self,
         tpe: FileType,
         id: &Id,
-        content: BytesList,
-        new_only: Option<&Bytes>,
+        content: &BytesList,
+        replace: bool,
     ) -> RusticResult<()> {
         trace!("writing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
-        let replaces_existing_config = new_only.is_none()
-            && tpe == FileType::Config
-            && self.post_delete_command.is_some()
-            && filename.exists();
+        let replaces_existing_config =
+            replace && self.post_delete_command.is_some() && filename.exists();
         let parent = RepoLayout::Local.file_dir(&self.path, tpe, id);
 
         // Create the type (and for packs the shard) directory if it is missing, but never
@@ -390,13 +405,11 @@ impl LocalBackend {
             &parent,
             &basename,
             &filename,
-            content.reader(),
+            content.clone().reader(),
             Some(size.try_into().expect("size too large for u64")), // should not happen
-            new_only.is_none(),
+            replace,
         )?;
-        if let Some(expected) = new_only
-            && !published
-        {
+        if !published {
             // The name is taken. Accept it only as the file listing would see it (a regular
             // file, not a link, under exactly this spelling) holding exactly our bytes; it
             // still gets the sync below, so a retry after a failed sync does not skip it.
@@ -414,7 +427,7 @@ impl LocalBackend {
                 .attach_context("path", filename.display().to_string())
                 .attach_error_code(FILE_EXISTS));
             }
-            check_existing_file(&filename, tpe, id, expected)?;
+            check_existing_file(&filename, tpe, id, content)?;
         }
 
         // Make the rename durable: sync the file's directory and each one above it up to
@@ -502,6 +515,7 @@ impl WriteBackend for LocalBackend {
             )
             .attach_context("path", self.path.display().to_string())
         })?;
+        // Windows skips directory syncs, so verbatim drive roots need no special handling.
         for dir in root.ancestors() {
             sync_dir(dir)?;
         }
@@ -509,6 +523,9 @@ impl WriteBackend for LocalBackend {
     }
 
     /// Write the given bytes to the given file.
+    ///
+    /// The config can be replaced. For content-addressed files, a duplicate succeeds
+    /// only if the existing file holds identical bytes.
     ///
     /// # Arguments
     ///
@@ -535,7 +552,7 @@ impl WriteBackend for LocalBackend {
         _cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        self.write_file(tpe, id, content, None)
+        self.write_file(tpe, id, &content, tpe == FileType::Config)
     }
 
     /// Publishes a file that must not exist yet: a no-replace rename, and on a taken name
@@ -545,7 +562,7 @@ impl WriteBackend for LocalBackend {
     ///
     /// * See [`WriteBackend::write_new`].
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
-        self.write_file(tpe, id, BytesList::from(content.clone()), Some(&content))
+        self.write_file(tpe, id, &content.into(), false)
     }
 
     /// Remove the given file.
@@ -579,35 +596,24 @@ impl WriteBackend for LocalBackend {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::{
-        env, fs, process,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    use crate::{FileType, Id, ReadBackend, WriteBackend};
+    use crate::{BytesList, FILE_EXISTS, FileType, Id, ReadBackend, WriteBackend};
     use bytes::Bytes;
 
     use super::{LocalBackend, LocalHooks};
 
+    #[cfg(unix)]
     #[test]
     fn replacing_config_runs_delete_hook_before_create_hook() {
-        let repo = env::temp_dir().join(format!(
-            "rustic-local-backend-test-{}-{}",
-            process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&repo).unwrap();
-        let marker = repo.join("hooks-ran");
+        let repo = tempfile::tempdir().unwrap();
+        let marker = repo.path().join("hooks-ran");
+        let marker_arg = shell_words::quote(marker.to_str().unwrap());
         let hooks = LocalHooks {
-            post_create_command: Some(format!("sh -c 'printf create >> {}'", marker.display())),
-            post_delete_command: Some(format!("sh -c 'printf delete >> {}'", marker.display())),
+            post_create_command: Some(format!("sh -c 'printf create >> \"$1\"' sh {marker_arg}")),
+            post_delete_command: Some(format!("sh -c 'printf delete >> \"$1\"' sh {marker_arg}")),
         };
-        let backend = LocalBackend::new(repo.to_string_lossy(), hooks).unwrap();
+        let backend = LocalBackend::new(repo.path().to_str().unwrap(), hooks).unwrap();
         backend.create().unwrap();
 
         backend
@@ -627,23 +633,46 @@ mod tests {
             )
             .unwrap();
 
-        let hooks_ran = fs::read_to_string(marker).unwrap();
-        fs::remove_dir_all(repo).unwrap();
+        let hooks_ran = std::fs::read_to_string(marker).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
     }
 
     #[test]
+    fn content_addressed_writes_preserve_an_occupied_path() {
+        let repo = tempfile::tempdir().unwrap();
+        let backend =
+            LocalBackend::new(repo.path().to_str().unwrap(), LocalHooks::default()).unwrap();
+        backend.create().unwrap();
+        let id = Id::random();
+        let mut content = BytesList::from(Bytes::from_static(b"first"));
+        content.add(Bytes::from_static(b"second"));
+        backend
+            .write_bytes(FileType::Pack, &id, false, content.clone())
+            .unwrap();
+        backend
+            .write_bytes(FileType::Pack, &id, false, content)
+            .unwrap();
+
+        let err = backend
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                false,
+                Bytes::from_static(b"first").into(),
+            )
+            .unwrap_err();
+        assert!(err.is_code(FILE_EXISTS));
+        assert_eq!(
+            &*backend.read_full_at_most(FileType::Pack, &id, 11).unwrap(),
+            b"firstsecond"
+        );
+    }
+
+    #[test]
     fn a_partial_read_past_the_end_of_the_file_is_refused() {
-        let repo = env::temp_dir().join(format!(
-            "rustic-local-backend-range-test-{}-{}",
-            process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&repo).unwrap();
-        let backend = LocalBackend::new(repo.to_string_lossy(), LocalHooks::default()).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let backend =
+            LocalBackend::new(repo.path().to_str().unwrap(), LocalHooks::default()).unwrap();
         backend.create().unwrap();
         let id = Id::random();
         backend
@@ -661,7 +690,6 @@ mod tests {
         // a damaged index length must not be allocated before the range is checked
         let huge = backend.read_partial(FileType::Pack, &id, false, 4, u32::MAX);
         let past = backend.read_partial(FileType::Pack, &id, false, 4, 7);
-        fs::remove_dir_all(repo).unwrap();
         assert_eq!(&*full.unwrap(), b"0123456789");
         assert!(over_ceiling.unwrap_err().is_code(crate::FILE_TOO_LARGE));
         assert_eq!(&*exact.unwrap(), b"456789");

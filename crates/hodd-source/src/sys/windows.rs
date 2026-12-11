@@ -293,9 +293,8 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
     let (kind, mode_kind) = match classify(attrs, tag) {
         ReparseClass::None if is_dir => (Kind::Dir, ModeKind::Dir),
         ReparseClass::None => (Kind::File, ModeKind::File),
-        ReparseClass::Symlink | ReparseClass::MountPoint => {
-            (Kind::Symlink(link_target(f)?), ModeKind::Symlink)
-        }
+        ReparseClass::Symlink => (Kind::Symlink(link_target(f)?), ModeKind::Symlink),
+        ReparseClass::MountPoint => (Kind::MountPoint(link_target(f)?), ModeKind::Symlink),
         ReparseClass::Placeholder => (
             Kind::MetadataOnly("cloud placeholder (not hydrated)".into()),
             ModeKind::File,

@@ -379,6 +379,11 @@ FILE_FLAG_OPEN_REPARSE_POINT`, `DeviceIoControl(FSCTL_GET_REPARSE_POINT)`, requi
 before any descendant can be opened. `resolve` at or below a crossable edge returns the
 child device path, so the walker never needs to open the parent-shadow entry.
 
+The portable decoder in `hodd-vss::path` bounds both name ranges by the declared
+`ReparseDataLength` and returns raw UTF-16 names and any symbolic-link flags.
+VSS compares the raw substitute name for mount verification. The source walker uses
+the same decoder and prefers the print name when it records a link.
+
 Remaining caller contract (crate docs): reparse points *other* than verified mount edges
 are stored as links and never followed in the shadow.
 

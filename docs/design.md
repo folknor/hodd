@@ -85,9 +85,25 @@ from hodd-vss (`MountPolicy::{Include, Block}`, design-vss.md §6.2). When the r
 a warning to status. A `Blocked` root is an error that counts towards exit 3. `Outside`
 can't happen for paths under a root and is treated as a bug.
 
+A mount point below a root is crossed only through the resolver: when the verified shadow
+mapping redirects its path, the walker stats the mapped shadow directory (it must be a
+directory) and descends there, keeping the original path. The walker never opens the
+reparse point's own target. A mount the mapping blocks is recorded as an empty directory
+(its reparse attribute cleared) with a warning; a junction the mapping does not redirect
+is recorded as a link.
+
+The walker accepts only local drive-absolute roots: a root with a device-namespace,
+verbatim (`\\?\`) or UNC prefix is refused before it reaches the resolver, and a
+directory entry that is not a single file-name component is an error. The archiver in
+hodd-repo applies the same prefix guard to backup roots before they enter snapshot
+metadata and to every source entry.
+
 **Iterator contract** (from `archiver/tree.rs:83-119` and `archiver/parent.rs`):
 depth-first, each subtree contiguous, a directory before its descendants, logical paths
 unique, siblings ordered by the same `OsStr`/`Path` comparison the parent cursor uses.
+Traversal and parent lookup use this native sibling order; serialized trees are written
+ordered by decoded name bytes, as restic orders them, and duplicate names are rejected.
+Roots keep the spelling the configuration gives them, including letter case.
 Consequences:
 
 - Roots are parsed with hodd-vss's `path::parse` (rejects relative, UNC, ADS, DOS device
@@ -121,10 +137,10 @@ metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
 
 - `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
 - `IO_REPARSE_TAG_MOUNT_POINT` → a mount folder hodd-vss verified (crossed or `Blocked`
-  per the resolver), otherwise a junction, recorded as a symlink to its target. How restic
-  represents junctions has to be checked against a restic-made fixture before M3. In M1
-  (live reads, no hodd-vss mount data) every mount point is recorded as a symlink, so
-  mount folders are not crossed;
+  per the resolver, as above), otherwise a junction, recorded as a symlink to its target.
+  How restic represents junctions has to be checked against a restic-made fixture before
+  M3. With live reads (no hodd-vss mount data) the resolver redirects nothing, so every
+  mount point is recorded as a symlink and mount folders are not crossed;
 - cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
   `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
   independent of the `onedrive` preset. "Metadata only" is a file node with empty content
@@ -294,7 +310,7 @@ script. Keys are kebab-case like rustic.
 [repository]
 url = "rest:https://speilegg.<tailnet>.ts.net:8000/db/"
 password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
-password-format = "dpapi"          # dpapi (default) | plain (tests only)
+password-format = "dpapi"          # dpapi (default) | plain (restic text file; the tests use it)
 host = "db"                        # snapshot hostname; default: computer name, lower-case
 
 [backup]
@@ -353,7 +369,7 @@ event-log = true
   that is relative or that lies outside every configured backup root (compared
   component by component, case-insensitively on Windows; a path with `..` is refused).
   A stale manifest left from an earlier run is removed before the hook starts; if that
-  fails it is logged, and the leftover file still fails the `run_id` check.
+  fails, the hook is not started and counts as failed under its `on-failure` policy.
 - Only `before-snapshot` hooks may set `manifest = true`; on an after hook it is a load
   error. Artifacts are checked by the worker in the committed snapshot (§5), which no
   file written after the snapshot can be in.
@@ -361,7 +377,8 @@ event-log = true
   under the calling account (it reads the bytes but does not decrypt or use them), prints
   the compiled excludes and tests given paths against them. It resolves the host
   directories (§4.1) as a backup on the same host would, so the host-rooted preset
-  patterns it shows are the run's. `--task-time-limit [--task-max-runtime DURATION]`
+  patterns it shows are the run's. Hooks are listed by name, phase, program, argument
+  count and timeout; argument values are not printed. `--task-time-limit [--task-max-runtime DURATION]`
   instead prints the scheduled task's limit in whole minutes (§6.5), and
   `--event-source` prints the event log source name (§6.4); both print a single line for
   scripts.
@@ -393,11 +410,23 @@ event-log = true
 
 Some presets are **host-rooted**: their patterns hang off a directory of the host, which
 the supervisor resolves before sending the rules in the job (`host_paths`): the system
-root (the machine Windows directory) and the profiles directory (the expanded
-`ProfileList\ProfilesDirectory` value). When a directory is unavailable (and always off
-Windows) the patterns that depend on it are omitted, and on Windows the run warns, per
-preset, how many were dropped. The preset lists themselves live in
+root (the machine Windows directory), the default profiles directory (the expanded
+`ProfileList\ProfilesDirectory` value) and the expanded `ProfileImagePath` of every SID
+entry under `ProfileList`. Profile patterns are anchored one level below the default
+directory (`<profiles directory>\*\...`) and, for each relocated profile that does not
+sit directly in it, at that profile's own directory, literally. Only local
+drive-absolute directories are used; a profile path that is not one is ignored. When the
+system root or the default profiles directory is unavailable (and always off Windows) the
+patterns that depend on it are omitted, and on Windows the run warns, per preset, how
+many were dropped. That check looks at the directory itself, so anchors from relocated
+profiles cannot hide the loss. An unreadable `ProfileList` or `ProfileImagePath` value
+leaves the profile out without a warning of its own. The preset lists themselves live in
 `crates/hodd-source/src/excludes.rs`.
+
+The supervisor validates the job's complete exclusion rules (config rules plus host
+inputs) before handing them over, and the worker validates them again when it decodes
+the job, keeping the compiled matcher for the walk. A config whose rules do not compile
+is a load error; job rules that fail validation stop the run.
 
 - `windows-system`: the volume-level system entries (the paging, hibernation and swap
   files, the recycle bin and `System Volume Information`; the list is `WINDOWS_SYSTEM` in
@@ -412,16 +441,20 @@ preset, how many were dropped. The preset lists themselves live in
   the rest from the supervisor's environment; the list is in `fntb.rs`); a user-scope,
   unknown or unavailable variable skips the entry with a warning; `dir\* /s` and
   `dir\*.* /s` → `dir\**` (the directory itself stays, empty); `dir\*.x /s` →
-  `dir\**\*.x`; `*.*` → `*`; a driveless `\x` → `?:\x` (every volume);
-  `$UserProfile$\x` → `<profiles directory>\*\x` (skipped with a warning when the
-  profiles directory is unavailable); `[ ] { }` escaped. Wildcards (`*`, `?`) are
+  `dir\**\*.x`; `*.*` and a final component of stars only (`**`) → `*`, which matches
+  one level: a matched subdirectory is excluded whole (the walk prunes it), but nothing
+  matches deeper on its own. Only `/s` recurses. A driveless `\x` → `?:\x` (every
+  volume); `$UserProfile$\x` → `<profiles directory>\*\x` plus `<relocated profile>\x`
+  for each relocated profile above (skipped with a warning when there is no profile
+  anchor at all); `[ ] { }` escaped. Wildcards (`*`, `?`) are
   allowed only in the final component; an entry with one in a directory component is
-  skipped with a warning. An entry whose glob doesn't
+  skipped with a warning. The converted entries are first validated together; only if
+  that set fails is each entry checked on its own, and an entry whose glob doesn't
   compile is skipped with a warning in status. `hodd check-config` does not read the
   registry value, so these globs are not in its output.
-- `user-caches`: under the profiles directory, `*\AppData\Local\Temp`,
+- `user-caches`: under each profile anchor, `AppData\Local\Temp`,
   Chrome/Edge/Firefox cache dirs, `INetCache`, Office file cache.
-- `onedrive`: `*\OneDrive*` under the profiles directory.
+- `onedrive`: `OneDrive*` under each profile anchor.
 - `pst`: `**\*.pst`, `**\*.ost`.
 - `sql-data`: `**\*.mdf`, `**\*.ndf`, `**\*.ldf` (taken as native backups by the hook).
 
@@ -514,7 +547,10 @@ stop is safe because the recorded error, not the EOF, decides the result.)
 1. Acquire the run lock (`C:\ProgramData\hodd\run.lock`, exclusive open; held → exit
    11). Refuse to start inside the configured maintenance cutoff (`[backup]
    no-start-after`, a daily time window, checked for **every** entry point, manual runs
-   included). Generate the run id and append it to `C:\ProgramData\hodd\runs.jsonl`
+   included). The window is evaluated in the system time zone, and the log records the
+   zoned time used (local time, UTC offset and zone) under the run id. If the system zone
+   cannot be determined, the check uses UTC and logs a warning saying so. Generate the
+   run id and append it to `C:\ProgramData\hodd\runs.jsonl`
    (state `started`) **before** anything else. This journal, not `status.json`, is the
    record of unresolved runs.
 2. Reconcile: every journal entry still in `started` or `unknown` (a hard kill leaves
@@ -635,7 +671,9 @@ As built (M2):
   asynchronous waits end by then too (design-vss.md §4.2). `vss-cleanup-timeout` stays
   hodd's watchdog: synchronous COM calls can still outlast it. Expiry:
   `vss_release = "unfinished"`, `cleanup = "vss-unfinished"`, the exit code is unchanged
-  (a committed run stays 0/3). A stuck worker: the set is leaked on purpose
+  (a committed run stays 0/3). The same `unfinished` outcome covers a release whose
+  helper thread could not be started: dropping the set signals abort, but nothing
+  confirms that it finished, and a warning says so. A stuck worker: the set is leaked on purpose
   (`std::mem::forget`, so `SnapshotSet`'s `Drop` does not signal abort),
   `vss_release = "left"`.
 - Ctrl-C (exit 130): the supervisor installs `SetConsoleCtrlHandler` (Windows) or
@@ -731,7 +769,9 @@ on the host.
 
 Event log (M2): source `hodd`, Application log, one event per run (1000 ok, 1001 partial,
 1002 failed, 1003 timeout) with the status JSON as the message, collected by whistle.
-As built: written after `status.json` when `[status] event-log = true`, levels
+As built: written after `status.json` when `[status] event-log = true`, reusing the JSON
+text that status write serialized (it is serialized again only when that write failed
+and the payload had to change, below), levels
 information / warning / error, interrupted runs are 1002; runs that return before status
 (lock held, maintenance window) write no event either. The message is bounded in UTF-16
 code units, below `ReportEventW`'s per-string limit. An oversized status is shortened by
@@ -746,6 +786,30 @@ have already run by then and saw the earlier result. The source name is
 `New-EventLog`, whose default message file prints the insertion string for any id. A
 source of that name already registered under another log makes the script fail rather
 than leave hodd's events in that log.
+
+#### Personal data in backup reports
+
+- `status.json` reports the configured host label. Its default on Windows is the
+  lower-case computer name. Artifact checks include paths and problem text. Warnings
+  and errors can include sampled source paths, hook executable or log paths, and
+  operating system and repository error text. Names embedded in paths and messages
+  can identify users. The status has no separate account-name, hook argv, hook
+  output, or repository-password field.
+- When enabled, the Windows Application log receives the same fields subject to the
+  message size limit above. The event supplies no user SID. Treat the insertion string
+  as visible to Application log readers and to whistle where it collects hodd events.
+  The size limit does not redact paths or error text. Whistle's downstream handling is
+  outside hodd.
+- Hook stdout and stderr go to the per-run hook log. Hook failures can report its
+  path and an error chain. `check-config` prints each hook's program and the number
+  of arguments, never the argument values. Hodd passes its repository password to the
+  worker over stdin and does not pass it to hooks.
+- Hodd snapshots record the same host label, backup roots and tree entry names,
+  which can include user names. They leave snapshot-level username empty and store
+  the hodd version string as the summary command. Hodd supplies these options
+  explicitly, bypassing the repository library's hostname and process argv
+  defaults. Snapshot metadata does not copy hook argv, report diagnostics or the
+  repository password. Files included by the backup rules retain their contents.
 
 ### 6.5 Privileges and task
 
@@ -850,7 +914,13 @@ gave where one preceded the read (loading all indexes or snapshots), and a
 `Content-Length` above it is refused unread; elsewhere it is 4 GiB, the largest file a
 repository's `u32` sizes can address. A listed size is a ceiling, not an expected size,
 and comes from the same server, so it catches a reply inconsistent with the listing, not
-a server that lies consistently. A cache miss on a tree pack streams the whole pack
+a server that lies consistently. On top of that, hodd-repo bounds every buffered
+whole-file read itself: exact reads take the ceiling their caller passes (the config,
+the parent snapshot), index and snapshot enumeration caps each stored file at 256 MiB
+whatever its listed size, a key file has its own small ceiling, and metadata saves check
+the applicable ceiling before publishing. A backend without its own streaming whole-file
+read falls back to buffering, bounded at 64 MiB; the local and REST backends stream. A
+cache miss on a tree pack streams the whole pack
 through its hash into a temporary cache file and keeps only the requested range in
 memory, so a fill costs the range, not the pack; whole files that are returned
 (indexes, snapshots, keys, config) are still held whole. The readback after `write_new` compares

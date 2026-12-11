@@ -12,7 +12,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
 use serde::{Deserialize, Serialize};
 
-/// The serialisable form, as sent to the worker in the job (compiled there).
+/// Raw exclusion inputs. Use [`ValidatedExcludes`] at the job boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ExcludeRules {
@@ -42,6 +42,9 @@ pub struct ExcludeHostPaths {
     pub system_root: Option<String>,
     #[serde(default)]
     pub profiles_directory: Option<String>,
+    /// Expanded local profile directories from registered SID entries' ProfileImagePath.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_image_paths: Vec<String>,
 }
 
 impl ExcludeHostPaths {
@@ -55,6 +58,34 @@ impl ExcludeHostPaths {
     #[must_use]
     pub fn profiles_directory(&self) -> Option<&str> {
         local_directory(self.profiles_directory.as_deref()?)
+    }
+
+    /// Glob prefixes for individual profiles and the one-level default directory pattern.
+    pub(crate) fn profile_glob_roots(&self) -> Vec<String> {
+        let default = self.profiles_directory();
+        let mut roots = Vec::new();
+        if let Some(dir) = default {
+            roots.push(format!(r"{}\*", globset::escape(dir)));
+        }
+        for dir in self
+            .profile_image_paths
+            .iter()
+            .filter_map(|path| local_directory(path))
+        {
+            if dir.rsplit_once('\\').is_some_and(|(parent, _)| {
+                default.is_some_and(|default| parent.eq_ignore_ascii_case(default))
+            }) {
+                continue;
+            }
+            if hodd_vss::path::parse(&dir.encode_utf16().collect::<Vec<_>>()).is_err() {
+                continue;
+            }
+            let escaped = globset::escape(dir);
+            if !roots.contains(&escaped) {
+                roots.push(escaped);
+            }
+        }
+        roots
     }
 }
 
@@ -96,17 +127,17 @@ const WINDOWS_SYSTEM: &[&str] = &[
 ];
 
 const USER_CACHES: &[&str] = &[
-    r"*\AppData\Local\Temp",
-    r"*\AppData\Local\Microsoft\Windows\INetCache",
-    r"*\AppData\Local\Google\Chrome\User Data\*\Cache",
-    r"*\AppData\Local\Google\Chrome\User Data\*\Code Cache",
-    r"*\AppData\Local\Microsoft\Edge\User Data\*\Cache",
-    r"*\AppData\Local\Microsoft\Edge\User Data\*\Code Cache",
-    r"*\AppData\Local\Mozilla\Firefox\Profiles\*\cache2",
-    r"*\AppData\Local\Microsoft\Office\*\OfficeFileCache",
+    r"AppData\Local\Temp",
+    r"AppData\Local\Microsoft\Windows\INetCache",
+    r"AppData\Local\Google\Chrome\User Data\*\Cache",
+    r"AppData\Local\Google\Chrome\User Data\*\Code Cache",
+    r"AppData\Local\Microsoft\Edge\User Data\*\Cache",
+    r"AppData\Local\Microsoft\Edge\User Data\*\Code Cache",
+    r"AppData\Local\Mozilla\Firefox\Profiles\*\cache2",
+    r"AppData\Local\Microsoft\Office\*\OfficeFileCache",
 ];
 
-const ONEDRIVE: &[&str] = &[r"*\OneDrive*"];
+const ONEDRIVE: &[&str] = &["OneDrive*"];
 
 const PST: &[&str] = &[r"**\*.pst", r"**\*.ost"];
 
@@ -119,7 +150,7 @@ struct Preset {
     name: &'static str,
     globs: &'static [&'static str],
     under_host: &'static [&'static str],
-    host_dir: fn(&ExcludeHostPaths) -> Option<&str>,
+    host_roots: fn(&ExcludeHostPaths) -> Vec<String>,
 }
 
 const PRESETS: &[Preset] = &[
@@ -132,31 +163,36 @@ const PRESETS: &[Preset] = &[
             r"SoftwareDistribution\Download",
             "Temp",
         ],
-        host_dir: ExcludeHostPaths::system_root,
+        host_roots: |host| {
+            host.system_root()
+                .map(globset::escape)
+                .into_iter()
+                .collect()
+        },
     },
     Preset {
         name: "user-caches",
         globs: &[],
         under_host: USER_CACHES,
-        host_dir: ExcludeHostPaths::profiles_directory,
+        host_roots: ExcludeHostPaths::profile_glob_roots,
     },
     Preset {
         name: "onedrive",
         globs: &[],
         under_host: ONEDRIVE,
-        host_dir: ExcludeHostPaths::profiles_directory,
+        host_roots: ExcludeHostPaths::profile_glob_roots,
     },
     Preset {
         name: "pst",
         globs: PST,
         under_host: &[],
-        host_dir: |_| None,
+        host_roots: |_| Vec::new(),
     },
     Preset {
         name: "sql-data",
         globs: SQL_DATA,
         under_host: &[],
-        host_dir: |_| None,
+        host_roots: |_| Vec::new(),
     },
 ];
 
@@ -165,8 +201,7 @@ const PRESETS: &[Preset] = &[
 pub fn preset(name: &str, host_paths: &ExcludeHostPaths) -> Option<Vec<String>> {
     let preset = PRESETS.iter().find(|preset| preset.name == name)?;
     let mut globs: Vec<_> = preset.globs.iter().map(|&glob| glob.to_owned()).collect();
-    if let Some(dir) = (preset.host_dir)(host_paths) {
-        let dir = globset::escape(dir);
+    for dir in (preset.host_roots)(host_paths) {
         globs.extend(
             preset
                 .under_host
@@ -187,6 +222,44 @@ fn normalise(pattern: &str) -> String {
         p
     } else {
         format!("**/{p}")
+    }
+}
+
+/// Validated raw rules and their compiled matcher. The wire form carries the raw rules;
+/// decoding validates them and constructs the matcher for the receiving process.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct ValidatedExcludes {
+    rules: ExcludeRules,
+    #[serde(skip)]
+    set: ExcludeSet,
+}
+
+impl TryFrom<ExcludeRules> for ValidatedExcludes {
+    type Error = ExcludeError;
+
+    fn try_from(rules: ExcludeRules) -> Result<Self, Self::Error> {
+        let set = ExcludeSet::compile(&rules)?;
+        Ok(Self { rules, set })
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatedExcludes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rules = ExcludeRules::deserialize(deserializer)?;
+        Self::try_from(rules).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ValidatedExcludes {
+    #[must_use]
+    pub fn rules(&self) -> &ExcludeRules {
+        &self.rules
+    }
+
+    #[must_use]
+    pub fn into_set(self) -> ExcludeSet {
+        self.set
     }
 }
 
@@ -309,6 +382,7 @@ mod tests {
         ExcludeHostPaths {
             system_root: Some(r"E:\Win[Server]".into()),
             profiles_directory: Some(r"D:\Local Profiles".into()),
+            profile_image_paths: vec![r"X:\Staff\Europe\A[n]na\".into()],
         }
     }
 
@@ -361,6 +435,10 @@ mod tests {
             r"D:\Local Profiles\anna\AppData\Local\Google\Chrome\User Data\Default\Cache"
         ));
         assert!(hit(&s, r"D:\Local Profiles\anna\OneDrive - Firma"));
+        assert!(hit(&s, r"X:\Staff\Europe\A[n]na\AppData\Local\Temp"));
+        assert!(hit(&s, r"X:\Staff\Europe\A[n]na\OneDrive - Firma"));
+        assert!(!hit(&s, r"X:\Staff\Europe\Anna\OneDrive - Firma"));
+        assert!(!hit(&s, r"X:\Staff\Europe\A[n]na\x\OneDrive - Firma"));
         assert!(!hit(&s, r"D:\Local Profiles\anna\Documents"));
         assert!(!hit(&s, r"D:\Shares\Users\anna\AppData\Local\Temp"));
         assert!(!hit(&s, r"D:\Shares\Local Profiles\anna\OneDrive - Firma"));
@@ -380,6 +458,7 @@ mod tests {
                 host_paths: ExcludeHostPaths {
                     system_root: path.map(str::to_owned),
                     profiles_directory: path.map(str::to_owned),
+                    profile_image_paths: path.into_iter().map(str::to_owned).collect(),
                 },
                 ..ExcludeRules::default()
             })
@@ -410,6 +489,7 @@ mod tests {
                 host_paths: ExcludeHostPaths {
                     system_root: Some(r"E:\Windows".into()),
                     profiles_directory: Some(r"D:\Local Profiles".into()),
+                    ..ExcludeHostPaths::default()
                 },
                 ..ExcludeRules::default()
             })
@@ -456,6 +536,22 @@ mod tests {
             ..ExcludeRules::default()
         });
         assert!(matches!(r, Err(ExcludeError::UnknownPreset(_))));
+    }
+
+    #[test]
+    fn wire_excludes_validate_and_keep_the_matcher() {
+        let rules = ExcludeRules {
+            globs: vec!["*.tmp".into()],
+            ..ExcludeRules::default()
+        };
+        let validated = ValidatedExcludes::try_from(rules.clone()).unwrap();
+        let wire = serde_json::to_value(&validated).unwrap();
+        assert_eq!(wire, serde_json::to_value(&rules).unwrap());
+        let received: ValidatedExcludes = serde_json::from_value(wire).unwrap();
+        assert_eq!(received.rules(), &rules);
+        assert!(hit(&received.into_set(), r"D:\Shares\cache.tmp"));
+        assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"globs":["["]}"#).is_err());
+        assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"presets":["nope"]}"#).is_err());
     }
 
     #[test]

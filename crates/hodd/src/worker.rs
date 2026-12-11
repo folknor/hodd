@@ -9,7 +9,7 @@ use hodd_repo::{
     repofile::SnapshotId,
 };
 use hodd_source::source::{WalkNoteGroup, WalkNoteKind};
-use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
+use hodd_source::{LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
 use crate::protocol::{
@@ -108,12 +108,11 @@ fn fatal(kind: FatalKind, message: String) -> Exit {
 }
 
 pub fn run() -> Exit {
-    // The job text holds the password: wiped on drop. Bytes left behind by the buffer's
-    // growth while reading are not.
-    let mut input = zeroize::Zeroizing::new(Vec::new());
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        return fatal(FatalKind::Other, format!("reading job: {e}"));
-    }
+    // The job text holds the password: every buffer it passes through is wiped on drop.
+    let input = match read_job(&mut std::io::stdin().lock()) {
+        Ok(input) => input,
+        Err(e) => return fatal(FatalKind::Other, format!("reading job: {e}")),
+    };
     let job: Job = match serde_json::from_slice(&input) {
         Ok(j) => j,
         // serde_json's message can quote the input; report only its category and position.
@@ -147,6 +146,29 @@ pub fn run() -> Exit {
     execute(&job)
 }
 
+/// Reads all of `input` without leaving unwiped copies: growth copies into a new zeroizing
+/// buffer and drops the old one, instead of letting `Vec` reallocate.
+fn read_job(input: &mut impl Read) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(16 * 1024));
+    let mut chunk = zeroize::Zeroizing::new([0u8; 8 * 1024]);
+    loop {
+        let n = match input.read(&mut chunk[..]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if out.capacity() - out.len() < n {
+            let mut grown = zeroize::Zeroizing::new(Vec::with_capacity(
+                (out.capacity() * 2).max(out.len() + n),
+            ));
+            grown.extend_from_slice(&out);
+            out = grown;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
 fn execute(job: &Job) -> Exit {
     let privileges: [String; 2] = ["SeBackupPrivilege".into(), "SeSecurityPrivilege".into()];
     let failed = crate::platform::enable_privileges(&privileges);
@@ -175,10 +197,8 @@ fn execute(job: &Job) -> Exit {
         Ok(r) => r,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
-    let excludes = match ExcludeSet::compile(&job.excludes) {
-        Ok(x) => x,
-        Err(e) => return fatal(FatalKind::Other, e.to_string()),
-    };
+    // Decoding the job validated the rules and compiled the matcher.
+    let excludes = job.excludes.clone().into_set();
     let resolver = match &job.resolver {
         ResolverSpec::Live => AnyResolver::Live(LiveResolver),
         // Deserialising the job validated the map.

@@ -39,6 +39,11 @@ pub(super) mod constants {
 
     /// Salt length restic requires (and writes).
     pub(super) const SALT_LEN: usize = 64;
+
+    /// Ceiling on a key file read, independent of the size the backend lists. A key file
+    /// is a small JSON document (well under a KiB from restic or rustic); the margin covers
+    /// other writers' extra fields.
+    pub(super) const MAX_KEY_FILE_SIZE: u32 = 64 << 10;
 }
 
 impl_repoid!(KeyId, FileType::Key);
@@ -339,10 +344,10 @@ impl MasterKey {
 /// Every listed key file is considered, not only the first one the password opens: a
 /// stray key (left by an interrupted or losing `init` of an older version, or written by
 /// another tool) can hold another master key. Key files are read checked against their id
-/// (as restic does), with their listed size as a ceiling. Unusable files (misnamed, malformed,
-/// over the ceiling, with unsupported parameters or an invalid master key) are skipped and
-/// reported. Other backend errors end the search: a transient failure must not turn into a
-/// verdict about the password.
+/// (as restic does), with their listed size as a ceiling, itself capped by a fixed key-file
+/// ceiling. Unusable files (misnamed, malformed, over either ceiling, with unsupported
+/// parameters or an invalid master key) are skipped and reported. Other backend errors end
+/// the search: a transient failure must not turn into a verdict about the password.
 ///
 /// The key files passed over on the way are returned; `Repository::open` keeps them for
 /// its caller (`Repository::passed_over_keys`).
@@ -468,6 +473,13 @@ fn read_key_file<B: ReadBackend>(
     id: &Id,
     size: u32,
 ) -> RusticResult<Result<KeyFile, String>> {
+    // The listed size comes from the server; it bounds the read only below our own ceiling.
+    if size > constants::MAX_KEY_FILE_SIZE {
+        return Ok(Err(format!(
+            "it is listed at {size} bytes, over the {} byte ceiling for key files",
+            constants::MAX_KEY_FILE_SIZE
+        )));
+    }
     let data = match be.read_full_verified_at_most(FileType::Key, id, size) {
         Ok(data) => data,
         Err(err) if err.is_code(FILE_ID_MISMATCH) => {

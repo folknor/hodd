@@ -396,6 +396,9 @@ pub(crate) struct EdgeCheck {
     pub shadow_folder: Vec<u16>,
     /// Expected child volume name, `\\?\Volume{g}\`.
     pub child: Vec<u16>,
+    /// The mount folder as the operator spells it (`C:\Data\m1`), reached from a source
+    /// root; `None` when no root leads to it.
+    pub operator: Option<Vec<u16>>,
 }
 
 #[cfg(any(windows, test))]
@@ -439,6 +442,7 @@ impl ShadowMap {
     }
 
     pub(crate) fn crossable_edges(&self) -> Vec<EdgeCheck> {
+        let operator = self.edge_spellings();
         let mut out = Vec::new();
         for (vi, v) in self.volumes.iter().enumerate() {
             let Some(device) = &v.device else { continue };
@@ -453,6 +457,65 @@ impl ShadowMap {
                     edge: ei,
                     shadow_folder,
                     child: self.volumes[e.child].name.clone(),
+                    operator: operator.get(&(vi, ei)).cloned(),
+                });
+            }
+        }
+        out
+    }
+
+    /// The original-path spelling of every mount edge reachable from a source root, by
+    /// (volume, edge) index. Follows the same longest-root, folder-prefix walk as
+    /// [`ShadowMap::resolve`].
+    fn edge_spellings(&self) -> std::collections::BTreeMap<(usize, usize), Vec<u16>> {
+        struct Visit {
+            volume: usize,
+            /// Original components so far.
+            original: Vec<Vec<u16>>,
+            /// Their position within `volume`.
+            rel: Vec<Vec<u16>>,
+            drive: u16,
+            depth: usize,
+        }
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack: Vec<Visit> = self
+            .roots
+            .iter()
+            .map(|r| Visit {
+                volume: r.volume,
+                original: r.original.clone(),
+                rel: r.rel.clone(),
+                drive: r.drive,
+                depth: 0,
+            })
+            .collect();
+        while let Some(Visit {
+            volume: vol,
+            original,
+            rel,
+            drive,
+            depth,
+        }) = stack.pop()
+        {
+            // Mounts form a tree; the bound only guards against a malformed map.
+            if depth > self.volumes.len() {
+                continue;
+            }
+            for (ei, e) in self.volumes[vol].mounts.iter().enumerate() {
+                if e.folder.is_empty() || !e.folder.starts_with(&rel) {
+                    continue;
+                }
+                let mut comps = original.clone();
+                comps.extend_from_slice(&e.folder[rel.len()..]);
+                let mut spelling = vec![drive, COLON, BACKSLASH];
+                join_into(&mut spelling, &comps);
+                _ = out.entry((vol, ei)).or_insert(spelling);
+                stack.push(Visit {
+                    volume: e.child,
+                    original: comps,
+                    rel: Vec::new(),
+                    drive,
+                    depth: depth + 1,
                 });
             }
         }
@@ -604,23 +667,53 @@ mod win_path {
     }
 }
 
-/// Parses an `FSCTL_GET_REPARSE_POINT` output buffer into (tag, substitute name) for a
-/// mount-point reparse buffer. Returns `None` for truncated or malformed data.
-#[cfg(any(windows, test))]
-pub(crate) fn parse_mount_reparse(buf: &[u8]) -> Option<(u32, Vec<u16>)> {
-    let u16_at =
-        |o: usize| -> Option<u16> { Some(u16::from_le_bytes(buf.get(o..o + 2)?.try_into().ok()?)) };
-    let tag = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?);
-    let sub_off = usize::from(u16_at(8)?);
-    let sub_len = usize::from(u16_at(10)?);
-    let start = 16 + sub_off;
-    let bytes = buf.get(start..start + sub_len)?;
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let (pairs, _) = bytes.as_chunks::<2>();
-    let name = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
-    Some((tag, name))
+/// The mount-point reparse tag used by Windows.
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// The symbolic-link reparse tag used by Windows.
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// Raw names from a mount-point or symbolic-link reparse buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReparseLink {
+    pub substitute_name: Vec<u16>,
+    pub print_name: Vec<u16>,
+    /// Raw symbolic-link flags, or `None` for a mount point.
+    pub symlink_flags: Option<u32>,
+}
+
+/// Decodes both name ranges within the declared `ReparseDataLength`.
+/// The names are UTF-16 code units and retain their original spelling.
+#[must_use]
+pub fn parse_reparse_link(buf: &[u8]) -> Option<ReparseLink> {
+    let (header, data) = buf.split_at_checked(8)?;
+    let tag = u32::from_le_bytes(header[..4].try_into().ok()?);
+    let len = usize::from(u16::from_le_bytes(header[4..6].try_into().ok()?));
+    let data = data.get(..len)?;
+    let (names, rest) = data.split_at_checked(8)?;
+    let (symlink_flags, path) = match tag {
+        IO_REPARSE_TAG_MOUNT_POINT => (None, rest),
+        IO_REPARSE_TAG_SYMLINK => {
+            let (flags, path) = rest.split_at_checked(4)?;
+            (Some(u32::from_le_bytes(flags.try_into().ok()?)), path)
+        }
+        _ => return None,
+    };
+
+    let read_name = |offset: [u8; 2], len: [u8; 2]| {
+        let offset = usize::from(u16::from_le_bytes(offset));
+        let len = usize::from(u16::from_le_bytes(len));
+        if offset % 2 != 0 || len % 2 != 0 {
+            return None;
+        }
+        let bytes = path.get(offset..offset + len)?;
+        let (pairs, _) = bytes.as_chunks::<2>();
+        Some(pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect())
+    };
+    Some(ReparseLink {
+        substitute_name: read_name(names[..2].try_into().ok()?, names[2..4].try_into().ok()?)?,
+        print_name: read_name(names[4..6].try_into().ok()?, names[6..8].try_into().ok()?)?,
+        symlink_flags,
+    })
 }
 
 /// `\\?\Volume{g}\` → `\??\Volume{g}\`, the substitute-name spelling of a mount point.
@@ -794,7 +887,8 @@ mod tests {
         let name = w(r"\??\Volume{abc}\");
         let mut buf = Vec::new();
         buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes()); // data length (unused)
+        let data_len = u16::try_from(8 + name.len() * 2 + 2).unwrap();
+        buf.extend_from_slice(&data_len.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // sub offset
         buf.extend_from_slice(&((name.len() * 2) as u16).to_le_bytes());
@@ -804,8 +898,15 @@ mod tests {
             buf.extend_from_slice(&c.to_le_bytes());
         }
         buf.extend_from_slice(&[0, 0]);
-        assert_eq!(parse_mount_reparse(&buf), Some((0xA000_0003, name)));
-        assert_eq!(parse_mount_reparse(&buf[..20]), None);
+        let link = parse_reparse_link(&buf).unwrap();
+        assert_eq!(link.substitute_name, name);
+        assert!(link.print_name.is_empty());
+        assert_eq!(link.symlink_flags, None);
+        assert_eq!(parse_reparse_link(&buf[..20]), None);
+
+        // The physical buffer still contains both names, beyond the declared payload.
+        buf[4..6].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(parse_reparse_link(&buf), None);
         assert_eq!(
             nt_volume_name(&w(r"\\?\Volume{abc}\")),
             w(r"\??\Volume{abc}\")
@@ -986,6 +1087,7 @@ mod tests {
             w(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\m1")
         );
         assert_eq!(edges[0].child, w(V2));
+        assert_eq!(edges[0].operator, Some(w(r"C:\Data\m1")));
         m.block_edge(edges[0].volume, edges[0].edge, BlockReason::MountChanged);
         assert_eq!(
             res(&m, r"C:\Data\m1"),

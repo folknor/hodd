@@ -1,10 +1,8 @@
 //! Reparse point classification and `REPARSE_DATA_BUFFER` parsing (docs/design.md §2
 //! "Reparse points"). Pure code, tested on Linux.
 
-use crate::le_cursor::LeCursor;
+use hodd_vss::path::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, parse_reparse_link};
 
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
 const CLOUD_MASK: u32 = 0xFFFF_0FFF;
 const CLOUD_BASE: u32 = 0x9000_001A;
@@ -72,26 +70,11 @@ pub fn classify(attributes: u32, tag: Option<u32>) -> ReparseClass {
 /// `\??\` removed.
 #[must_use]
 pub fn parse_link(buf: &[u8]) -> Option<Vec<u16>> {
-    let mut header = LeCursor::new(buf);
-    let tag = header.u32()?;
-    let len = usize::from(header.u16()?);
-    header.take(2)?; // Reserved.
-    let payload = header.take(len)?;
-    let mut link = LeCursor::new(payload);
-    let sub_off = usize::from(link.u16()?);
-    let sub_len = usize::from(link.u16()?);
-    let print_off = usize::from(link.u16()?);
-    let print_len = usize::from(link.u16()?);
-    let path = match tag {
-        IO_REPARSE_TAG_SYMLINK => payload.get(12..)?,
-        IO_REPARSE_TAG_MOUNT_POINT => payload.get(8..)?,
-        _ => return None,
-    };
-    let print = LeCursor::new(path.get(print_off..)?).wide(print_len)?;
-    if !print.is_empty() {
-        return Some(print);
+    let link = parse_reparse_link(buf)?;
+    if !link.print_name.is_empty() {
+        return Some(link.print_name);
     }
-    let sub = LeCursor::new(path.get(sub_off..)?).wide(sub_len)?;
+    let sub = link.substitute_name;
     let prefix = [
         u16::from(b'\\'),
         u16::from(b'?'),
@@ -153,6 +136,7 @@ mod tests {
     #[test]
     fn relative_symlink() {
         let b = buf(IO_REPARSE_TAG_SYMLINK, r"..\x", r"..\x", Some(1));
+        assert_eq!(parse_reparse_link(&b).unwrap().symlink_flags, Some(1));
         let t = parse_link(&b).unwrap();
         assert_eq!(s(&t), r"..\x");
     }

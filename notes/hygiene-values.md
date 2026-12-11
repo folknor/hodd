@@ -54,12 +54,6 @@ partly; a text rule that `Duration`/size `const`s and `Duration::from_*` live on
 modules. The hunters differ on whether that is too noisy (hodd-run says it is, repo-storage
 and vss-tooling propose it). (all six scopes)
 
-## VAL-016 - Index and packer flush cadence have separate owners
-
-`index/indexer.rs:20-22` (50,000, 5 min) and `blob/packer.rs:57-59` (10,000, 5 min) share
-the "flush every 5 minutes" idea and agree by coincidence. Whether they should be tied is an
-intent question. (repo-storage, repo-datapath)
-
 ## VAL-031 - "Is this blob already stored?" has four owners with different staleness
 
 The owners are `index.has_data` (pre-backup), `indexer.has` (written and indexed), the
@@ -68,12 +62,6 @@ packer's `has` (the current pack), and the tree archiver's `has_tree` plus
 the `TODO: duplicate blobs` at `packer.rs:291`. Proposed fix: one admission owner with an
 in-flight set. **Enforce:** a test across a pack boundary with a slow writer.
 (repo-datapath)
-
-## VAL-039 - `ExcludeRules` compiled three times; the wire type is unvalidated
-
-Config load compiles and discards (`config.rs:253`), the supervisor compiles each FNTB glob
-alone (`supervisor.rs:298-307`), and the worker compiles again (`worker.rs:133`) and has to
-treat failure as fatal. **Enforce:** a `ValidatedExcludes` newtype. (hodd-source)
 
 ## VAL-040 - Two Win32 binding stacks for the same calls
 
@@ -84,13 +72,6 @@ windows-sys. That gives two `HANDLE`s and two constant types (`as u32` everywher
 unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner is chosen.
 (vss-tooling)
 
-## VAL-048 - The protocol check has no build identity
-
-`Job` now carries a protocol `VERSION` and the package `RELEASE`, and mismatches are refused.
-Two rebuilds with the same protocol and package versions but different code can still
-interoperate, because there is no embedded build id. The reason is noted at the constants in
-`protocol.rs`. (hodd-run)
-
 ## VAL-022 - Cache admission still rides on a loose `bool` hint
 
 One admission predicate now governs cache fills, buffered full reads reuse verified cached
@@ -98,37 +79,6 @@ packs, and pack listings evict stale copies. The backend traits still pass cache
 `bool` that most implementations ignore. New pack fills need a tree-pack hint, and streaming
 full reads and unchecked range reads bypass the cache. Carrying cacheability in the request
 type (`Pack(BlobType)`) would remove the loose flag. (repo-storage)
-
-## VAL-032 - Chunker parameters are still validated per file
-
-The chunker iterators now take checked `ChunkerParams` (with `NonZeroUsize` for fixed-size
-chunks). `FileArchiver::backup_reader` still calls the fallible config wrapper for every file,
-so a failure there is still classified as a per-file source error. Build the params once at
-archive setup and pass them down. (repo-datapath)
-
-## VAL-037 - Two reparse-buffer decoders, neither checking `ReparseDataLength`
-
-The constants are now compile-checked against `windows-sys`, and `ACCESS_SYSTEM_SECURITY` comes
-from it directly. `REPARSE_DATA_BUFFER` is still decoded twice: in hodd-source `reparse.rs`
-and in hodd-vss `path.rs`. Neither checks the declared `ReparseDataLength` against what it
-reads. Merging them needs a portable hodd-vss API that exposes the raw substitute name, the
-print name and the symlink flags. VSS uses the raw substitute name for mount verification,
-while the walker prefers the print name. (hodd-source, vss-tooling)
-
-## VAL-008 - The run-tag vocabulary has one owner, but no rule keeps it so
-
-`"hodd"` and `"hodd-run="` now live in `crates/hodd/src/protocol.rs`, and snapshot creation,
-reconciliation, parent selection and config validation use them. No textlint rule in
-`brokkr.toml` flags the literal elsewhere yet. The interop test in `rest_server.rs` keeps the
-literal on purpose, as a compatibility assertion, so the rule needs that exception. (hodd-run)
-
-## VAL-043 - The lint package lists are restated because brokkr cannot exclude a package
-
-vss-bindgen now formats with the workspace rustfmt config. `brokkr.toml`'s `[[lint_sweep]]`
-entries still list every member except `vss-bindgen` by hand, because brokkr's lint-sweep schema
-has no package-exclusion key. A new Windows-bearing crate is not linted until someone adds it.
-That needs a brokkr capability (a workspace-minus-exclusions form), or a comment in
-`brokkr.toml` saying the list is manual. (vss-tooling)
 
 ## VAL-042 - Design docs: intent questions the code cannot answer
 
@@ -144,9 +94,9 @@ Still open, waiting on the owner:
 
 (vss-tooling, hodd-source, wave-2 docs pass)
 
-## VAL-057 - Two pack-size tolerance fields are stored but never read
+## VAL-043 - The lint package lists are manual because brokkr cannot exclude a package
 
-`min_packsize_tolerate_percent` and `max_packsize_tolerate_percent` are kept in the config
-JSON (`repofile/configfile.rs` around line 127), but nothing in the workspace reads them. They
-must stay in the format for restic compatibility. Either honour them in pack sizing or say in
-the hodd-repo README that they are preserved and ignored. (wave-5 lateral finding)
+`brokkr.toml` now says why both Windows lint sweeps list their packages by hand: brokkr's
+`[[lint_sweep]]` schema has no workspace-minus-exclusions form. A new Windows-bearing crate is
+not linted until someone adds it. This is blocked on that brokkr capability (filed in bz); when
+it lands, switch to the workspace selection with `vss-bindgen` excluded. (vss-tooling)

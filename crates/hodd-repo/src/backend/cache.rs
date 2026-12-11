@@ -3,7 +3,7 @@ use std::{
     fmt::{self, Display},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -482,6 +482,7 @@ impl Cache {
     ///
     /// * If the cache directory could not be created.
     pub fn new(id: RepositoryId, mut path: PathBuf) -> RusticResult<Self> {
+        // Inherited directory ACLs are acceptable for the encrypted cache files.
         fs::create_dir_all(&path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -522,14 +523,9 @@ impl Cache {
     }
 
     /// Returns the path to the location of this [`Cache`].
-    ///
-    /// # Panics
-    ///
-    /// * Panics if the path is not valid unicode.
-    // TODO: Does this need to panic? Result?
     #[must_use]
-    pub fn location(&self) -> &str {
-        self.path.to_str().unwrap()
+    pub fn location(&self) -> &Path {
+        &self.path
     }
 
     /// Returns the path to the directory of the given type.
@@ -1075,7 +1071,7 @@ mod tests {
         cache
             .write_bytes(FileType::Index, &id, &content.into())
             .unwrap();
-        let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
         let plain = dir.path().join("plain");
         _ = File::create(&plain).unwrap();
         assert_eq!(mode(&cache.path(FileType::Index, &id)), mode(&plain));

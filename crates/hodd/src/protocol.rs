@@ -6,7 +6,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use hodd_source::ExcludeRules;
+use hodd_source::ValidatedExcludes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -14,7 +14,7 @@ use crate::exit::Exit;
 use crate::repo::BackendOptions;
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
@@ -64,7 +64,32 @@ impl Serialize for Password {
 
 impl<'de> Deserialize<'de> for Password {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<u8>::deserialize(deserializer).map(Self::new)
+        deserializer.deserialize_seq(PasswordVisitor)
+    }
+}
+
+/// Collects the bytes so that every buffer outgrown on the way is wiped: growth copies
+/// into a new zeroizing buffer and drops the old one, instead of letting `Vec` reallocate.
+struct PasswordVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PasswordVisitor {
+    type Value = Password;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of password bytes")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Password, A::Error> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(seq.size_hint().unwrap_or(0).max(64)));
+        while let Some(byte) = seq.next_element::<u8>()? {
+            if bytes.len() == bytes.capacity() {
+                let mut grown = Zeroizing::new(Vec::with_capacity(bytes.capacity() * 2));
+                grown.extend_from_slice(&bytes);
+                bytes = grown;
+            }
+            bytes.push(byte);
+        }
+        Ok(Password(bytes))
     }
 }
 
@@ -86,7 +111,8 @@ pub struct Job {
     /// Original roots, sorted, validated.
     pub roots: Vec<PathBuf>,
     pub resolver: ResolverSpec,
-    pub excludes: ExcludeRules,
+    /// Validated when the job is decoded; the worker keeps the compiled matcher.
+    pub excludes: ValidatedExcludes,
     pub host: String,
     /// Includes `hodd` and `hodd-run=<id>`.
     pub tags: Vec<String>,
@@ -268,9 +294,9 @@ mod tests {
             cache_dir: "cache".into(),
             roots: vec!["root".into()],
             resolver: ResolverSpec::Live,
-            excludes: ExcludeRules::default(),
+            excludes: ValidatedExcludes::try_from(hodd_source::ExcludeRules::default()).unwrap(),
             host: "host".into(),
-            tags: vec!["hodd".into()],
+            tags: vec![tags::HODD_TAG.into()],
             parent: None,
             artifacts: Vec::new(),
             dry_run: false,

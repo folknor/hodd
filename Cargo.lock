@@ -953,6 +953,7 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror",
+ "zeroize",
  "zstd",
 ]
 

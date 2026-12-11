@@ -14,6 +14,15 @@ impl CommandInput {
     pub(crate) fn args(&self) -> &[String] {
         &self.args
     }
+
+    /// Applies `f` to every already split word, so substituted text cannot change the
+    /// argument boundaries.
+    pub(crate) fn map_words(&self, mut f: impl FnMut(&str) -> String) -> Self {
+        Self {
+            command: f(&self.command),
+            args: self.args.iter().map(|arg| f(arg)).collect(),
+        }
+    }
 }
 
 impl FromStr for CommandInput {

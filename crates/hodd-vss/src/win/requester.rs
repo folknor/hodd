@@ -71,7 +71,9 @@ pub(crate) fn create(
                 if e.kind.is_retryable() && attempts <= opts.retries() {
                     let backoff = jitter_backoff();
                     if backoff < budget.remaining() {
-                        log::warn!("VSS attempt {attempts} failed ({e}); retrying in {backoff:?}");
+                        // Debug only: the failure is returned in `prior_failures` and the
+                        // caller reports it, so it is logged once.
+                        log::debug!("VSS attempt {attempts} failed ({e}); retrying in {backoff:?}");
                         std::thread::sleep(backoff);
                         prior.push(e);
                         continue;

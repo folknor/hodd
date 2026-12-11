@@ -208,17 +208,19 @@ fn vss_test_inner(cfg: &Config) -> Result<Exit> {
             return Ok(Exit::VssFailed);
         }
     };
+    let label = set.created().label();
     if crate::interrupt::requested() {
         // Skip the report; the set is still released.
         return report::vss_release(
             crate::vss::release(set, false, cfg.vss_cleanup_timeout),
+            &label,
             cfg.vss_cleanup_timeout,
         );
     }
     let output = report::vss_created(set.created());
     let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout);
     output?;
-    report::vss_release(release, cfg.vss_cleanup_timeout)
+    report::vss_release(release, &label, cfg.vss_cleanup_timeout)
 }
 
 /// What `check-config` prints after validating.
@@ -256,7 +258,7 @@ fn check_config(
 
     // Resolve host-rooted preset patterns as a backup on this host would, so the
     // exclude report matches the real run.
-    let mut rules = cfg.excludes.clone();
+    let mut rules = cfg.excludes.rules().clone();
     rules.host_paths = crate::platform::exclude_host_paths();
     if cfg!(windows) && !machine_output {
         for warning in crate::supervisor::lost_host_patterns(&rules) {

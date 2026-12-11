@@ -40,24 +40,3 @@ deleting, or keep it on purpose and say so in the README. (repo-storage)
 free), `Index::drop_data`, `get_tree`, and `node_from_path` on both `Repository` and `Tree`.
 hodd uses `node_from_snapshot_and_path`. Repo-datapath asks to verify against the artifacts
 path before deleting. Same M6 caveat. (repo-storage, repo-datapath)
-
-## DEAD-007 - Local-backend hooks: a second hook system
-
-`post-create-command`, `post-delete-command`, `CommandInput`, and the `aho-corasick` and
-`shell-words` dependencies. A hook is shell-parsed on every write, a malformed command is
-found only at first use, and a failure is only a warning while the write still succeeds.
-Nothing in hodd documents or tests the hooks, and they bypass `hooks.rs`'s timeout, logging
-and status. This is an intent question: strip them in the fork and have typed options refuse
-the keys, or parse them once at construction and fail hard. (repo-storage, hodd-run)
-
-## DEAD-011 - hodd switches with one value
-
-`Job.privileges` (always the same two names) and `Job.cache_dir: Option` (always `Some`).
-`cfg!(windows)` in `worker::execute` is redundant, because the non-Windows
-`enable_privileges` returns no failures, and its doc contradicts the code. `pub`
-`rest::install_tls_provider` and `repo::classify` are used only in their own modules.
-`vss::Options` is `allow(dead_code)` off Windows, so the propagation of the deadline into VSS
-create is untested; the fake could log `opts.timeout`. `RawConfig`'s public fields.
-`PasswordFormat::Plain` is "tests only" but ungated in production config. `register-task.ps1`
-sets `-RunLevel Highest` while its comment says it is meaningless for SYSTEM.
-`/etc/hodd/hodd.toml` is a second install layout nobody uses. (hodd-run, hodd-operator)

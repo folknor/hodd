@@ -215,30 +215,34 @@ pub fn run(
 ) -> Outcome {
     let start = Instant::now();
     let limit = hook.timeout.min(budget);
+    let mut log_path = run_dir.join(format!("{}.log", hook.name));
     let r = (|| -> Result<Vec<Artifact>> {
         if limit.is_zero() {
             bail!("no time left to start hook");
         }
         let (program, args) = (hook.command.program(), hook.command.args());
-        let run_dir = std::path::absolute(run_dir)?;
+        let run_dir = std::path::absolute(run_dir)
+            .with_context(|| format!("resolving hook directory {}", run_dir.display()))?;
+        log_path = run_dir.join(format!("{}.log", hook.name));
         let manifest_path: Option<PathBuf> = hook
             .manifest
             .then(|| run_dir.join(format!("{}.manifest.json", hook.name)));
-        std::fs::create_dir_all(&run_dir)?;
+        std::fs::create_dir_all(&run_dir)
+            .with_context(|| format!("creating hook directory {}", run_dir.display()))?;
         if let Some(m) = &manifest_path {
-            // A stale manifest must not count. One left behind still names another run,
-            // so the run_id check refuses it; log the failure to remove it.
+            // Require a clean manifest path so a successful hook cannot hand us a
+            // leftover file. The manifest's run id alone cannot prove who wrote it.
             match std::fs::remove_file(m) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!(
-                    "hook {}: removing stale manifest {}: {e}",
-                    hook.name,
-                    m.display()
-                ),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("removing stale manifest {}", m.display()));
+                }
             }
         }
-        let log = std::fs::File::create(run_dir.join(format!("{}.log", hook.name)))?;
+        let log = std::fs::File::create(&log_path).context("creating hook output file")?;
+        let stdout = log.try_clone().context("duplicating hook output file")?;
         let mut cmd = Command::new(program);
         cmd.env_clear();
         for (name, value) in std::env::vars_os() {
@@ -249,7 +253,7 @@ pub fn run(
         cmd.args(args)
             .current_dir(&run_dir)
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
+            .stdout(stdout)
             .stderr(log)
             .env(ENV_HODD_RUN_ID, run_id)
             .env(ENV_HODD_PHASE, phase(hook.when))
@@ -300,7 +304,8 @@ pub fn run(
             bail!("exited with {status}");
         }
         match &manifest_path {
-            Some(m) => read_manifest(m, run_id, roots),
+            Some(m) => read_manifest(m, run_id, roots)
+                .with_context(|| format!("checking manifest {}", m.display())),
             None => Ok(Vec::new()),
         }
     })();
@@ -321,7 +326,11 @@ pub fn run(
                 name: hook.name.clone(),
                 ok: false,
                 secs,
-                error: Some(format!("{e:#}")),
+                // Keep the log path in the existing diagnostic string for status v1.
+                error: Some(format!(
+                    "{e:#} (run {run_id}, hook log {})",
+                    log_path.display()
+                )),
             },
             artifacts: Vec::new(),
         },

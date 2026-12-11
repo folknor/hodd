@@ -457,7 +457,14 @@ on-failure = "warn"
     let s = e.status();
     assert_eq!(s["commit"], "not");
     assert_eq!(s["hooks"][0]["ok"], false, "{s}");
-    assert_eq!(s["errors"][0], "deadline: expired before VSS", "{s}");
+    let error = s["errors"][0].as_str().unwrap();
+    assert!(
+        error.starts_with(&format!(
+            "run {}: worker deadline expired before VSS (",
+            s["run_id"].as_str().unwrap()
+        )),
+        "{s}"
+    );
     let warning = s["warnings"][0].as_str().unwrap();
     assert!(warning.starts_with("hook slow: timed out"), "{s}");
     assert!(log.contains(&format!("warn: {warning}")), "{log}");

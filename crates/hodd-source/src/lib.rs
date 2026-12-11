@@ -24,7 +24,8 @@ mod sys;
 pub mod winattrs;
 
 pub use excludes::{
-    ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, WINDOWS_SYSTEM_PRESET,
+    ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, ValidatedExcludes,
+    WINDOWS_SYSTEM_PRESET,
 };
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
 pub use roots::{RootError, check_aliases, parse_roots};

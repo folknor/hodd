@@ -64,23 +64,6 @@ terminated mid-release and status is never written. Proposed fix: the handler re
 event class, and a pure "budget for stop reason" function shortens or skips the release.
 (hodd-run)
 
-## BUG-032 - On Windows, names with unpaired surrogates collapse to the same node name
-
-`escape_filename` under `cfg(windows)` is a lossy identity: an unpaired UTF-16 surrogate
-becomes U+FFFD, so two such names in one directory produce the same node name.
-`NodeType::from_link` is lossy the same way (`node.rs:220-230`). The Windows path has no
-test, because the test module is `cfg(not(windows))`, while Linux tests exercise escaping
-that production never runs. Proposed fix: decide the Windows encoding deliberately (match
-restic's Windows client), and make it a portable, tested function. (repo-storage)
-
-## BUG-043 - Mount folders inside a root are never crossed, even under VSS
-
-`ReparseClass::MountPoint` and the `Kind::Symlink` docs say M2 lets the resolver cross
-verified mount folders. The walker stats a child mount point as `Symlink` and records it,
-and never asks the resolver about it, so under `MountPolicy::Include` a mount folder inside a
-root is always a symlink node. Either the doc claim is stale or crossing is not wired. The
-hunter did not check this against `ShadowMap`. (hodd-source)
-
 ## BUG-014 - Hook containment beyond the direct child is unproven or partial
 
 On Windows, hooks now run in a kill-on-close job, with a bounded reap after termination. Three
@@ -93,33 +76,23 @@ gaps remain:
 Job assignment under Task Scheduler, descendant termination and pending-I/O behaviour are
 unproven until run on Windows. (hodd-operator)
 
-## BUG-003 - Profile presets assume every profile sits directly under the profiles directory
-
-The `user-caches` and `onedrive` presets and the FNTB `$UserProfile$` mapping now anchor to the
-resolved `ProfilesDirectory`, which supersedes the old `Users\*` match at any depth. They still
-assume one directory per profile directly beneath that root, so a profile relocated
-individually through `ProfileList\<SID>\ProfileImagePath` is not matched. (hodd-source)
-
 ## BUG-037 - `status.json` replacement has no directory-durability step on Windows
 
 Status writes now use a unique temporary file, clean it up on failure, and fsync the parent
 directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
 directory entry. (hodd-operator)
 
-## BUG-055 - A literal final `**` in a FilesNotToBackup entry becomes a recursive glob without `/s`
+## BUG-057 - `ShadowMap` matches mount-folder components case-sensitively
 
-`crates/hodd-source/src/fntb.rs`: wildcards in directory components are now refused. A final
-component that is literally `**` still turns into a recursive glob, which matches a whole
-subtree even though the entry carries no `/s` flag. Windows' own backup would treat it as a
-single-level wildcard. (wave-5 lateral finding)
+`crates/hodd-vss/src/path.rs` (mount lookup, around line 544) compares mount-folder path
+components exactly. If topology discovery and directory enumeration spell a mount folder with
+different case, which NTFS allows, the edge is missed. The walker then records the mount as an
+unmapped junction instead of crossing it. Compare components case-insensitively, as the volume
+GUID names already are. (wave-6 lateral finding)
 
-## BUG-056 - The local backend can replace an occupied path for content-addressed writes
+## BUG-058 - FNTB registry values are decoded lossily
 
-The local backend's hash-addressed `write_bytes` (`backends/local.rs` around line 542) can
-replace a file already present at the target path. Pack writes and the encrypted index and
-snapshot saves share that path (`blob/packer.rs`, `backend/decrypt.rs`). Config and key files go
-through the no-replace `write_new` instead. For a content-addressed name the bytes should be
-identical, but a replace loses the guarantee that an existing good file is never touched, for
-example after a corrupt partial write elsewhere. The hodd-repo README now says the local backend
-can replace an occupied path, so decide whether that is acceptable or should become no-replace
-with an "already present" success. (wave-5 lateral finding)
+`crates/hodd-source/src/fntb.rs` (around line 53) decodes FilesNotToBackup values with
+`String::from_utf16_lossy`. An unpaired surrogate becomes U+FFFD, so the exclusion can match a
+different file whose name really contains U+FFFD, and miss the intended one. Skip such entries
+with a warning, or carry them as WTF-8 the way node names now are. (wave-6 lateral finding)

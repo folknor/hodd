@@ -328,7 +328,7 @@ impl<S> Repository<S> {
 
         if let Some(cache) = &cache {
             self.be = CachedBackend::new_cache(self.be.clone(), cache.clone());
-            info!("using cache at {}", cache.location());
+            info!("using cache at {}", cache.location().display());
         } else {
             info!("using no cache");
         }

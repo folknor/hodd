@@ -280,7 +280,8 @@ fn list_flat(
 /// Syncs `dir` itself, so the directory entries created or renamed in it survive a crash.
 ///
 /// On Windows this does nothing: a directory cannot be opened as a `File` there, and the
-/// rename is not made durable by any call here (unverified platform limitation).
+/// rename is not made durable by any call here. A Windows-specific flush would need
+/// verification on Windows before replacing the no-op.
 ///
 /// # Errors
 ///
@@ -325,7 +326,8 @@ fn is_cache_temp_name(name: &str) -> bool {
 /// type folder only.
 ///
 /// Writers are not coordinated with: a writer that has not touched its temporary file for
-/// `max_age` loses it, and its rename (the cache fill) fails; the store copy is unaffected.
+/// `max_age` loses it, and its rename (the cache fill) fails. A forward wall-clock step
+/// can trigger that early. The store copy is unaffected, so eviction remains best-effort.
 /// Type and shard folders that are symbolic links are skipped and links are never removed;
 /// `root` itself is taken as given, and a folder swapped for a link between the check and
 /// the descent is not guarded against. Errors other than a vanished entry only warn.

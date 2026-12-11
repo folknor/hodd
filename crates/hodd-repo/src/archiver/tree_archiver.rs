@@ -181,6 +181,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// The id of the tree.
     fn backup_tree(&mut self, path: &Path, parent: &ParentResult<TreeId>) -> RusticResult<TreeId> {
+        sort_tree_nodes(&mut self.tree, path)?;
         let (chunk, id) = self.tree.serialize().map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
@@ -305,6 +306,32 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     }
 }
 
+/// Restic requires strictly increasing decoded names in each tree.
+fn sort_tree_nodes(tree: &mut Tree, path: &Path) -> RusticResult<()> {
+    if tree
+        .nodes
+        .is_sorted_by(|a, b| a.name_bytes() < b.name_bytes())
+    {
+        return Ok(());
+    }
+
+    tree.nodes
+        .sort_by_cached_key(|node| node.name_bytes().into_owned());
+    if let Some(pair) = tree
+        .nodes
+        .windows(2)
+        .find(|pair| pair[0].name_bytes() == pair[1].name_bytes())
+    {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "Source directory `{path}` contains duplicate tree node name `{name}`.",
+        )
+        .attach_context("path", path.display().to_string())
+        .attach_context("name", pair[0].name.as_str()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -317,6 +344,27 @@ mod tests {
         index::ReadIndex,
         index::indexer::Indexer,
     };
+
+    #[test]
+    fn tree_order_uses_decoded_name_bytes() -> RusticResult<()> {
+        let mut tree = Tree::new();
+        for name in ["\u{1F600}", r"\xed\xa0\x80", "a", "A", r"\x20"] {
+            tree.add(Node {
+                name: name.into(),
+                ..Node::default()
+            });
+        }
+        sort_tree_nodes(&mut tree, Path::new("root"))?;
+        let names: Vec<_> = tree.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, [r"\x20", "A", "a", r"\xed\xa0\x80", "\u{1F600}"]);
+
+        tree.add(Node {
+            name: " ".into(),
+            ..Node::default()
+        });
+        assert!(sort_tree_nodes(&mut tree, Path::new("root")).is_err());
+        Ok(())
+    }
 
     /// A parent-matched tree whose blob the index lacks is written, not assumed present.
     #[test]

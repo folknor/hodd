@@ -10,13 +10,13 @@ use crate::{
     },
 };
 
-/// A sorted entry in the index. This has a size of 48 bytes (32 bytes for the id, 4 bytes for the pack index and 12 bytes for the location)
+/// A sorted entry in the index. Pack indices use the same width as vector indices.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SortedEntry {
     /// The ID of the entry.
     id: BlobId,
     /// The index of the pack containing the entry.
-    pack_idx: u32,
+    pack_idx: usize,
     /// The location of the entry in the pack.
     location: BlobLocation,
 }
@@ -74,7 +74,7 @@ impl MarkedTrees {
             for blob in p.blobs.iter().filter(|b| b.tpe == BlobType::Tree) {
                 let pack_idx = *idx.get_or_insert_with(|| {
                     self.packs.push(p.id);
-                    u32::try_from(self.packs.len() - 1).expect("pack count doesn't fit into u32")
+                    self.packs.len() - 1
                 });
                 self.entries.push(SortedEntry {
                     id: blob.id,
@@ -90,7 +90,7 @@ impl MarkedTrees {
             .iter()
             .map(|e| IndexEntry {
                 blob_type: BlobType::Tree,
-                pack: self.packs[e.pack_idx as usize],
+                pack: self.packs[e.pack_idx],
                 location: e.location,
             })
             .collect()
@@ -209,7 +209,7 @@ impl Extend<IndexPack> for IndexCollector {
         // do not depend on blob order. A pack split over several index
         // records is counted per record.
         for p in iter {
-            let mut slot: BlobTypeMap<Option<u32>> = BlobTypeMap::default();
+            let mut slot: BlobTypeMap<Option<usize>> = BlobTypeMap::default();
             let mut bytes: BlobTypeMap<u64> = BlobTypeMap::default();
             for blob in &p.blobs {
                 let tc = &mut self.types[blob.tpe];
@@ -220,8 +220,7 @@ impl Extend<IndexPack> for IndexCollector {
                     EntriesVariants::FullEntries(entries) => {
                         let pack_idx = *slot[blob.tpe].get_or_insert_with(|| {
                             tc.packs.push(p.id);
-                            u32::try_from(tc.packs.len() - 1)
-                                .expect("pack count doesn't fit into u32")
+                            tc.packs.len() - 1
                         });
                         entries.push(SortedEntry {
                             id: blob.id,
@@ -256,7 +255,7 @@ impl ReadIndex for Index {
             let be = &vec[index];
             IndexEntry {
                 blob_type,
-                pack: self.types[blob_type].packs[be.pack_idx as usize],
+                pack: self.types[blob_type].packs[be.pack_idx],
                 location: be.location,
             }
         })
@@ -270,7 +269,7 @@ impl ReadIndex for Index {
             .iter()
             .map(|be| IndexEntry {
                 blob_type,
-                pack: self.types[blob_type].packs[be.pack_idx as usize],
+                pack: self.types[blob_type].packs[be.pack_idx],
                 location: be.location,
             })
             .collect()

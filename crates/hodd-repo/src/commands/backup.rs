@@ -165,6 +165,11 @@ where
         ));
     }
 
+    // The same guard applies to every source entry in the archiver.
+    for path in backup_paths {
+        crate::archiver::check_path_prefix(path)?;
+    }
+
     let index = repo.index();
     snap.paths.set_paths(backup_paths).map_err(|err| {
         RusticError::with_source(
@@ -199,18 +204,16 @@ where
             info!("using no parent");
             ParentOutcome::NoParent
         }
-        Some(parent) => {
-            tree.root_error.take().map_or_else(
-                || {
-                    info!("using parent {}", parent.id);
-                    ParentOutcome::Used
-                },
-                |error| ParentOutcome::RootUnreadable {
-                    snapshot_id: parent.id,
-                    error,
-                },
-            )
-        }
+        Some(parent) => tree.root_error.take().map_or_else(
+            || {
+                info!("using parent {}", parent.id);
+                ParentOutcome::Used
+            },
+            |error| ParentOutcome::RootUnreadable {
+                snapshot_id: parent.id,
+                error,
+            },
+        ),
     };
     snap.parent = lineage.map(|parent| parent.id);
     snap.parents = snap.parent.into_iter().collect();
@@ -218,7 +221,7 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap);
+    let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
     let p = repo.progress_bytes("backing up...");
 
     let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;

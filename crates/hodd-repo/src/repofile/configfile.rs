@@ -124,14 +124,12 @@ pub struct ConfigFile {
     /// maximum targeted data pack size.
     pub(crate) datapack_size_limit: Option<u32>,
 
-    /// Tolerate pack sizes which are larger than given percentage of targeted pack size
-    ///
-    /// If not set, defaults to `30`
+    /// Minimum pack-size tolerance preserved in repository JSON for compatibility.
+    /// hodd does not use it for pack sizing.
     pub min_packsize_tolerate_percent: Option<u32>,
 
-    /// Tolerate pack sizes which are smaller than given percentage of targeted pack size
-    ///
-    /// If not set or set to `0` this is unlimited.
+    /// Maximum pack-size tolerance preserved in repository JSON for compatibility.
+    /// hodd does not use it for pack sizing.
     pub max_packsize_tolerate_percent: Option<u32>,
 
     /// Do an extra verification by decompressing/decrypting all data before uploading to the repository

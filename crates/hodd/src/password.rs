@@ -4,25 +4,33 @@
 //! a restic-compatible password file. Writing goes through a temp file that already
 //! has the restrictive ACL (Windows) or mode 0600 (Unix) and is then renamed into place.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use zeroize::Zeroizing;
 
 use crate::config::PasswordFormat;
 use crate::platform;
 
+/// Callers must take ownership of the returned bytes in a zeroizing wrapper.
 pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
     let bytes =
-        std::fs::read(path).with_context(|| format!("reading password file {}", path.display()))?;
+        read_file(path).with_context(|| format!("reading password file {}", path.display()))?;
     let password = match format {
         PasswordFormat::Plain => {
-            let decoded = decode_plain(&bytes)?;
-            trim_plain(&decoded).to_vec()
+            if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
+                trim_plain(decode_utf16(bytes, true)?.as_bytes()).to_vec()
+            } else if let Some(bytes) = bytes.strip_prefix(b"\xfe\xff") {
+                trim_plain(decode_utf16(bytes, false)?.as_bytes()).to_vec()
+            } else {
+                trim_plain(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).to_vec()
+            }
         }
         PasswordFormat::Dpapi => {
             let text = platform::unprotect(&bytes)
                 .with_context(|| format!("decrypting password file {}", path.display()))?;
-            String::from_utf8(text)
+            std::str::from_utf8(&text)
                 .context("password is not UTF-8")?
                 .lines()
                 .next()
@@ -37,18 +45,27 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
     Ok(password)
 }
 
-/// Strip the UTF-8 BOM or decode BOM-marked UTF-16. Unmarked bytes pass through.
-fn decode_plain(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
-    if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        return Ok(bytes.into());
+fn read_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    let mut bytes = Zeroizing::new(Vec::new());
+    loop {
+        let count = match file.read(&mut chunk[..]) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if count > bytes.capacity() - bytes.len() {
+            // Replace the allocation so the old buffer is wiped before it is freed.
+            let mut grown = Zeroizing::new(Vec::with_capacity(
+                (bytes.len() + count).max(bytes.capacity().saturating_mul(2)),
+            ));
+            grown.extend_from_slice(&bytes);
+            bytes = grown;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
     }
-    if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
-        return Ok(decode_utf16(bytes, true)?.into_bytes().into());
-    }
-    if let Some(bytes) = bytes.strip_prefix(b"\xfe\xff") {
-        return Ok(decode_utf16(bytes, false)?.into_bytes().into());
-    }
-    Ok(bytes.into())
 }
 
 /// Match Go's strings.TrimSpace: invalid UTF-8 stops trimming at either end.
@@ -68,24 +85,24 @@ fn trim_plain(bytes: &[u8]) -> &[u8] {
     &bytes[..bytes.len() - trailing]
 }
 
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<Zeroizing<String>> {
     if bytes.len() % 2 != 0 {
         bail!("password file has an incomplete UTF-16 code unit");
     }
     let (pairs, _) = bytes.as_chunks::<2>();
-    let units = pairs
-        .iter()
-        .map(|&pair| {
-            if little_endian {
-                u16::from_le_bytes(pair)
-            } else {
-                u16::from_be_bytes(pair)
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(std::char::decode_utf16(units)
-        .map(|decoded| decoded.unwrap_or(std::char::REPLACEMENT_CHARACTER))
-        .collect())
+    let units = pairs.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    // A single code unit produces at most three UTF-8 bytes.
+    let mut text = Zeroizing::new(String::with_capacity(pairs.len() * 3));
+    for decoded in std::char::decode_utf16(units) {
+        text.push(decoded.unwrap_or(std::char::REPLACEMENT_CHARACTER));
+    }
+    Ok(text)
 }
 
 pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> {
@@ -93,8 +110,13 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
         bail!("empty password");
     }
     let data = match format {
-        PasswordFormat::Plain => format!("{password}\n").into_bytes(),
-        PasswordFormat::Dpapi => platform::protect(password.as_bytes())?,
+        PasswordFormat::Plain => {
+            let mut data = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+            data.extend_from_slice(password.as_bytes());
+            data.push(b'\n');
+            data
+        }
+        PasswordFormat::Dpapi => Zeroizing::new(platform::protect(password.as_bytes())?),
     };
     let dir = path
         .parent()
@@ -124,8 +146,8 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
 }
 
 /// Reads one line from stdin, hiding input when stdin is a console or terminal.
-pub fn read_new() -> Result<String> {
-    use std::io::{BufRead, IsTerminal, Write};
+pub fn read_new() -> Result<Zeroizing<String>> {
+    use std::io::{IsTerminal, Write};
     let stdin = std::io::stdin();
     let tty = stdin.is_terminal();
     let guard = if tty {
@@ -140,8 +162,7 @@ pub fn read_new() -> Result<String> {
     } else {
         None
     };
-    let mut line = String::new();
-    let r = stdin.lock().read_line(&mut line);
+    let r = read_line_zeroizing(&mut stdin.lock());
     // Restore terminal echo before ending the interactive stderr prompt. The newline
     // belongs to the prompt, so a log prefix here would interrupt the terminal interaction.
     #[allow(clippy::drop_non_drop)]
@@ -149,12 +170,53 @@ pub fn read_new() -> Result<String> {
     if tty {
         _ = writeln!(std::io::stderr().lock());
     }
-    r.context("reading password")?;
-    let p = line.trim_end_matches(['\r', '\n']).to_string();
-    if p.is_empty() {
+    let mut line = r.context("reading password")?;
+    while line.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
+        line.pop();
+    }
+    if line.is_empty() {
         bail!("empty password");
     }
-    Ok(p)
+    // `from_utf8` takes over the allocation; the error path hands it back to be wiped.
+    match String::from_utf8(std::mem::take(&mut *line)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            bail!("password is not UTF-8")
+        }
+    }
+}
+
+/// Reads up to and including the first newline. Growth copies into a new zeroizing
+/// buffer and drops the old one, so no unwiped copy is left behind.
+fn read_line_zeroizing(input: &mut impl std::io::BufRead) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(256));
+    loop {
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(line);
+        }
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if line.capacity() - line.len() < take {
+            let mut grown = Zeroizing::new(Vec::with_capacity(
+                (line.capacity() * 2).max(line.len() + take),
+            ));
+            grown.extend_from_slice(&line);
+            line = grown;
+        }
+        line.extend_from_slice(&available[..take]);
+        input.consume(take);
+        if done {
+            return Ok(line);
+        }
+    }
 }
 
 #[cfg(test)]

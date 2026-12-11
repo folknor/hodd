@@ -34,9 +34,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   resulting command directly.
 - Passwords are bytes: `Credentials::password` and `Repository::init` take
   `AsRef<[u8]>`, so plain password files preserve non-UTF-8 password bytes after
-  restic-style trimming and BOM handling (done by hodd). Repository credentials and key
-  material redact secret bytes in debug output, including `DecryptBackend` whatever its
-  key type. The AES key type has no all-zero default.
+  restic-style trimming and BOM handling (done by hodd). Repository password credentials
+  preserve the supplied bytes, redact them in Debug output, and zeroize each owned
+  password buffer on drop. Key material is redacted in debug output too, including
+  `DecryptBackend` whatever its key type. The AES key type has no all-zero default.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
 - `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
@@ -49,8 +50,21 @@ in this directory, copied from upstream). hodd's changes are under the same term
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
 - Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
   definitions there and import the constant matching the byte count's integer type.
+- hodd preserves `min_packsize_tolerate_percent` and `max_packsize_tolerate_percent` in
+  repository config JSON for compatibility. Pack sizing ignores both fields.
 - Both chunker iterators take checked sizes. The fixed-size iterator requires a
   nonzero size, and the Rabin iterator takes validated sizes and their derived split mask.
+  Repository chunker parameters are validated once at archive setup, and cancellation
+  checks before source and chunk reads are shared.
+- Windows names and symlink targets containing unpaired UTF-16 surrogates are preserved
+  using restic's WTF-8 representation. Backup trees are written in decoded name byte
+  order and duplicate names are rejected.
+- The archiver refuses Windows paths with a verbatim, device-namespace or UNC prefix, both
+  for backup roots before they enter snapshot metadata and for source entries.
+- `NodeType::to_link` returns `None` for a node that is not a symlink instead of
+  panicking. Local backend hooks split the configured command into shell words before
+  substituting `%file`, `%type` and `%id`, so a repository path with spaces or quotes
+  stays one argument.
 - Config size options share a checked conversion with field-specific diagnostics.
   Packed blob statistics widen the stored length already checked for the index.
 - The hodd worker sets the snapshot's producer version from the executable package version.
@@ -122,8 +136,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   limits. `ConfigOptions` is a typed init API; the on-disk config keeps its JSON format.
   hodd preserves the `append_only` config field as metadata and ignores it when deciding
   which writes to allow; append-only protection depends on the backend (for example
-  rest-server with `--append-only`). Backup writes are content-addressed, and the local
-  backend can replace an occupied path.
+  rest-server with `--append-only`). Local content-addressed writes publish without
+  replacing existing files: an identical regular file under the expected name makes a
+  retry succeed, a conflicting occupant returns FILE_EXISTS; explicit config updates
+  still support replacement.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads
@@ -132,9 +148,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   only the requested range in memory with the local and REST backends. The file is
   published only if the pack hashes to its id. Buffered full reads require a stored-size
   ceiling. Opening the config uses a 1 MiB ceiling, exact snapshot reads take their
-  ceiling from the caller, and listings and the password key search use listed sizes
-  for files with a reported size. The key search reports keys that exceed the ceiling
-  through the same path as other unusable keys.
+  ceiling from the caller, and index and snapshot enumeration applies a 256 MiB ceiling
+  per stored file; metadata saves enforce the applicable ceiling before publishing. The
+  password key search uses each key file's listed size, capped by a fixed key-file
+  ceiling, and reports keys over either through the same path as other unusable keys.
+  The default `read_full_into` buffers at most 64 MiB; local and REST stream directly.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - Centralized local repository and cache paths (`backend::layout::RepoLayout`) while

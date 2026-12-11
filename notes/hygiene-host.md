@@ -37,13 +37,6 @@ change, which costs dedupe. This is restic-compatible. hodd-source's
 write UTC (restic parses either). **Enforce:** `disallowed-methods` on
 `TimeZone::system`. (repo-storage, hodd-source)
 
-## HOST-004 - Maintenance window uses the system zone silently
-
-`no-start-after` uses `ZonedDateTime::now()`. If jiff cannot determine the zone it falls back
-to UTC silently. A wrong or changed host zone shifts the window, and DST skips or doubles a
-`02:00-03:00` window once a year. `New-ScheduledTaskTrigger -At` is also local time. Proposed
-fix: log the zone used, or let the config name it. (hodd-operator, hodd-run)
-
 ## HOST-005 - Parallelism sized by the core count, three times over
 
 The rayon global pool drives `stream_sized` and `list_all`, so the number of concurrent NAS
@@ -52,29 +45,6 @@ rest-server). pariter's default threads are used in the archiver and in both pac
 64-core box that is three pools of 64, each holding up to 8 MiB chunks. Nothing caps this or
 logs it. Proposed fix: values in the tunables structs, logged once at start. The hunter could
 not open pariter's source to confirm its default. (repo-storage, repo-datapath)
-
-## HOST-007 - Root and name case on case-insensitive NTFS
-
-- `Parent::p_node` compares names byte-wise, and hodd-source upper-cases only the drive
-  letter, so changing `C:\Data` to `C:\data` in the config silently re-reads everything.
-  Proposed fix: canonical case from `GetFinalPathNameByHandle`, or log "parent had no entry
-  for root X".
-- Tree node sort order (`OsStr`/WTF-8 byte order) is a cross-crate invariant with no owner.
-  `Tree::add` just pushes, and a mismatch silently breaks parent matching and fails restic
-  `check`. Proposed fix: assert or sort in `TreeArchiver`, with a test over case variants
-  and non-BMP names.
-- `open_relative` passes `Attributes = 0`, but `obcaseinsensitive` (default 1) makes lookup
-  case-insensitive anyway. In a case-sensitive directory, `stat_at` (no id check) can stat
-  the wrong sibling. Which way it goes needs a Windows run.
-
-(repo-datapath, hodd-source)
-
-## HOST-008 - Archiver tree-name mapping trusts hodd-source to strip prefixes
-
-`comp_to_osstr` maps `\\server\share` to `share` and `\\?\GLOBALROOT\...` to `GLOBALROOT`. That
-is unreachable today, because roots reject UNC and shadow paths are mapped, but nothing pins
-it. Proposed fix: a test that the archiver never sees `\\?\`. Synthesised directories get
-Unix `0o755` with no mtime, which matches restic. (repo-datapath)
 
 ## HOST-014 - Windows platform assumptions in hodd and hodd-source
 
@@ -93,20 +63,26 @@ Unix `0o755` with no mtime, which matches restic. (repo-datapath)
 
 (hodd-run, hodd-source, vss-tooling)
 
-## HOST-015 - Directory durability and link-based renames
+## HOST-007 - Configured root casing is used as-is
 
-`sync_dir` is a no-op on Windows (documented as unverified). `create()` canonicalises to `\\?\`
-paths, whose `ancestors()` would include `\\?\C:\` once Windows sync is implemented. On
-non-Linux, non-Windows hosts `persist_noclobber` is link+unlink, which fails on FAT/exFAT. The
-cache's mtime-based stale-temp eviction can drop a live temp after a clock step (documented).
-The cache inherits the directory ACL, which is acceptable because it holds only encrypted
-data. (repo-storage)
+Tree serialization order, duplicate rejection and native-order parent lookup are now settled,
+and design §2 says roots keep their configured spelling, letter case included. Changing a
+root's case in the config therefore starts a new parent lineage, which means one full read, and
+nothing says so. Canonicalising has to be owned by the supervisor, because parent selection
+compares snapshot `paths` with `cfg.root_strings()`. The steps:
+- Read each component's on-disk name once, before VSS and parent selection, with `FindFirstFileW`
+  on `\\?\<prefix>\<component>`. That does not follow a junction at the component.
+- Keep the configured spelling from the first component that fails the lookup or differs by
+  more than case.
+- Use the one canonical list for `Job.roots`, VSS `for_paths`, the hooks' root check and
+  `root_strings()`.
 
-## HOST-016 - Tests writing outside locations they own
+Switching to canonical roots starts a new parent lineage, but there are no live hosts, so that
+is acceptable (AGENTS.md). `open_relative` with `Attributes = 0` and a `stat_at` without a file-id check
+also need a Windows run with case-distinct siblings. (repo-datapath, hodd-source)
 
-`backends/local.rs:660-667,707-714` create `rustic-local-backend-test-...` directly under
-`env::temp_dir()` and leak them when a test fails. Every other test uses `tempfile`. They
-also need `sh`. **Enforce:** a text rule against `env::temp_dir()` in `src/`. Repo-datapath
-and hodd-source note that `tempfile::tempdir()` uses the system temp directory and suggest
-`CARGO_TARGET_TMPDIR`, which `hodd-vss/tests/windows.rs` already uses. (repo-storage,
-repo-datapath, hodd-source, vss-tooling)
+## HOST-016 - No rule keeps tests out of the system temp directory
+
+The tests that wrote under `env::temp_dir()` now own RAII temporary directories, and no
+`env::temp_dir()` call remains under `crates/`. No brokkr textlint rule keeps it so. One
+local-backend test still needs `sh`. (repo-storage)

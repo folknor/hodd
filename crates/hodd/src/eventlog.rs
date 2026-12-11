@@ -33,11 +33,12 @@ const MAX_MESSAGE: usize = 31_000;
 
 #[cfg(any(windows, test))]
 fn message(json: &str) -> serde_json::Result<String> {
-    let mut status: serde_json::Value = serde_json::from_str(json)?;
+    // The supervisor passes serialized status. Parse only if it needs shortening.
     if json.encode_utf16().count() <= MAX_MESSAGE {
         return Ok(json.to_owned());
     }
 
+    let mut status: serde_json::Value = serde_json::from_str(json)?;
     let compact = serde_json::to_string(&status)?;
     let mut units = compact.encode_utf16().count();
     if units <= MAX_MESSAGE {

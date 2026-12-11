@@ -22,6 +22,7 @@ use crate::{
         BlobType,
         packer::{Cancel, Cancelled},
     },
+    chunker::ChunkerParams,
     error::{ErrorKind, RusticError, RusticResult},
     index::{
         ReadGlobalIndex,
@@ -39,6 +40,41 @@ use crate::{
 fn report_source_error(p: &Progress, errors: &AtomicU64, during: &'static str, err: &RusticError) {
     _ = errors.fetch_add(1, Ordering::Relaxed);
     p.error(err.context_value("path"), during, &err.display_log());
+}
+
+/// Rejects Windows paths whose prefix is not a plain drive letter (`C:`): verbatim
+/// (`\\?\`), device namespace (`\\.\`, `\\?\GLOBALROOT\...`) and UNC prefixes. Snapshot
+/// paths and tree positions must be the logical drive-absolute paths restic restores to;
+/// a shadow-copy device or share path would otherwise be recorded as if it were one.
+/// Paths off Windows have no prefixes and always pass.
+///
+/// # Errors
+///
+/// * If `path` starts with an unsupported Windows prefix.
+#[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
+pub(crate) fn check_path_prefix(path: &std::path::Path) -> RusticResult<()> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "Path `{path}` has an unsupported Windows prefix; only drive-letter paths can be archived.",
+        )
+        .attach_context("path", path.display().to_string()));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+/// Stops pulling from a stage when the backup has been cancelled.
+fn until_cancelled<I: Iterator>(
+    cancel: &Cancel,
+    mut iter: I,
+) -> impl Iterator<Item = I::Item> + use<I> {
+    let cancel = cancel.clone();
+    std::iter::from_fn(move || if cancel.is_set() { None } else { iter.next() })
 }
 
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
@@ -90,20 +126,31 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `config` - The config file.
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
+    ///
+    /// # Errors
+    ///
+    /// * If the repository chunker parameters are unsupported.
     pub fn new(
         be: BE,
         index: &'a I,
         config: &ConfigFile,
         parent: Parent,
         mut snap: SnapshotFile,
-    ) -> Self {
+    ) -> RusticResult<Self> {
+        let chunker = ChunkerParams::from_config(config)?;
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = ZonedDateTime::now();
 
         let cancel = Cancel::default();
-        let file_archiver =
-            FileArchiver::new(be.clone(), index, indexer.clone(), config, cancel.clone());
+        let file_archiver = FileArchiver::new(
+            be.clone(),
+            index,
+            indexer.clone(),
+            config,
+            chunker,
+            cancel.clone(),
+        );
         let tree_archiver = TreeArchiver::new(
             be.clone(),
             index,
@@ -114,7 +161,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             cancel.clone(),
         );
 
-        Self {
+        Ok(Self {
             file_archiver,
             tree_archiver,
             parent,
@@ -123,7 +170,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             index,
             snap,
             cancel,
-        }
+        })
     }
 
     /// Archives the given source.
@@ -175,16 +222,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         scope(|s| -> Result<(), Cancelled> {
-            // no entry is read once the backup is stopped
-            let mut entries = src.entries();
-            let source_cancel = cancel.clone();
-            let entries = std::iter::from_fn(move || {
-                if source_cancel.is_set() {
-                    None
-                } else {
-                    entries.next()
-                }
-            });
+            let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
             let iter = entries.filter_map(move |item| match item {
                 Err(err) => {
@@ -192,6 +230,10 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     None
                 }
                 Ok(ReadSourceEntry { path, node, open }) => {
+                    if let Err(err) = check_path_prefix(&path) {
+                        report_source_error(p, error_count, "scan", &err);
+                        return None;
+                    }
                     let directory = if node.is_dir() {
                         path
                     } else if let Some(parent) = path.parent() {

@@ -15,8 +15,8 @@
 //! - `dir\*.tmp /s` → `dir\**\*.tmp`;
 //! - `dir\*.tmp` → `dir\*.tmp` (`*` does not cross a separator); `*.*` → `*`;
 //! - `\x` → `?:\x` (any drive);
-//! - hodd's `$UserProfile$\x` mapping uses `<ProfilesDirectory>\*\x` under the resolved local
-//!   profiles directory;
+//! - hodd's `$UserProfile$\x` mapping uses `<ProfilesDirectory>\*\x` and a literal anchor
+//!   for each additional local profile directory;
 //! - glob metacharacters that are literal in Windows names (`[ ] { }`) are escaped as
 //!   character classes; `?` and `*` keep their wildcard meaning.
 
@@ -102,12 +102,12 @@ fn escape(component: &str) -> String {
     out
 }
 
-/// Converts one entry into a glob. `Err` names why it was skipped.
-fn entry_to_glob(
+/// Converts one entry into one or more globs. `Err` names why it was skipped.
+fn entry_to_globs(
     entry: &str,
     host_paths: &ExcludeHostPaths,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let mut e = entry.trim();
     let mut recursive = false;
     // Compared as bytes: a multibyte character may end the entry. Two ASCII bytes
@@ -121,15 +121,16 @@ fn entry_to_glob(
     }
     let e = expand_env(e, |name| machine_variable(name, host_paths, &lookup))
         .ok_or_else(|| format!("unsupported or unavailable machine variable in `{entry}`"))?;
-    let (prefix, path) = if let Some(rest) = strip_prefix_ci(&e, r"$UserProfile$\") {
-        let directory = host_paths
-            .profiles_directory()
-            .ok_or_else(|| format!("profiles directory unavailable for `{entry}`"))?;
-        (format!(r"{}\*", globset::escape(directory)), rest)
+    let (prefixes, path) = if let Some(rest) = strip_prefix_ci(&e, r"$UserProfile$\") {
+        let roots = host_paths.profile_glob_roots();
+        if roots.is_empty() {
+            return Err(format!("profiles directory unavailable for `{entry}`"));
+        }
+        (roots, rest)
     } else if e.starts_with('\\') && !e.starts_with("\\\\") {
-        ("?:".to_string(), e.as_str())
+        (vec!["?:".to_string()], e.as_str())
     } else if is_drive_absolute(e.as_bytes()) {
-        (e[..2].to_string(), &e[2..])
+        (vec![e[..2].to_string()], &e[2..])
     } else {
         return Err(format!("not an absolute path: `{entry}`"));
     };
@@ -152,23 +153,25 @@ fn entry_to_glob(
     {
         return Err(format!("wildcard in directory component of `{entry}`"));
     }
-    let last = if last == "*.*" { "*".to_string() } else { last };
+    // A run of stars alone is one filename wildcard. Only /s introduces globset recursion.
+    let last = if last == "*.*" || last.bytes().all(|b| b == b'*') {
+        "*".to_string()
+    } else {
+        last
+    };
     if recursive {
-        if last == "*" {
-            comps.push("**".into());
-        } else {
-            comps.push("**".into());
+        comps.push("**".into());
+        if last != "*" {
             comps.push(last);
         }
     } else {
         comps.push(last);
     }
-    let mut out = prefix;
-    for c in comps {
-        out.push('\\');
-        out.push_str(&c);
-    }
-    Ok(out)
+    let suffix = comps.join("\\");
+    Ok(prefixes
+        .into_iter()
+        .map(|prefix| format!(r"{prefix}\{suffix}"))
+        .collect())
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -190,10 +193,12 @@ pub fn to_globs(
     let mut skipped = Vec::new();
     for v in values {
         for entry in parse_multi_sz(v) {
-            match entry_to_glob(&entry, host_paths, &lookup) {
-                Ok(g) => {
-                    if !globs.contains(&g) {
-                        globs.push(g);
+            match entry_to_globs(&entry, host_paths, &lookup) {
+                Ok(entries) => {
+                    for glob in entries {
+                        if !globs.contains(&glob) {
+                            globs.push(glob);
+                        }
                     }
                 }
                 Err(e) => skipped.push(format!("FilesNotToBackup: {e}")),
@@ -220,11 +225,15 @@ mod tests {
         ExcludeHostPaths {
             system_root: Some(r"C:\Windows".into()),
             profiles_directory: Some(r"E:\Profiles[Local]".into()),
+            ..ExcludeHostPaths::default()
         }
     }
 
     fn g(e: &str) -> Result<String, String> {
-        entry_to_glob(e, &host_paths(), env)
+        entry_to_globs(e, &host_paths(), env).map(|mut globs| {
+            assert_eq!(globs.len(), 1);
+            globs.remove(0)
+        })
     }
 
     fn multi(entries: &[&str]) -> Vec<u16> {
@@ -271,6 +280,8 @@ mod tests {
         assert_eq!(g(r"\Pagefile.sys").unwrap(), r"?:\Pagefile.sys");
         assert_eq!(g(r"C:\x\*.tmp /s").unwrap(), r"C:\x\**\*.tmp");
         assert_eq!(g(r"C:\x\*.tmp").unwrap(), r"C:\x\*.tmp");
+        assert_eq!(g(r"C:\x\**").unwrap(), r"C:\x\*");
+        assert_eq!(g(r"C:\x\** /s").unwrap(), r"C:\x\**");
         assert_eq!(g(r"%windir%\memory.dmp").unwrap(), r"C:\Windows\memory.dmp");
         assert_eq!(
             g(r"$UserProfile$\AppData\Local\Microsoft\Windows\INetCache\* /s").unwrap(),
@@ -331,7 +342,12 @@ mod tests {
     fn globs_match_as_intended() {
         let (globs, skipped) = to_globs(
             &[
-                multi(&[r"%SystemRoot%\Temp\* /s", r"\Pagefile.sys", r"%TEMP%\x"]),
+                multi(&[
+                    r"%SystemRoot%\Temp\* /s",
+                    r"\Pagefile.sys",
+                    r"%TEMP%\x",
+                    r"C:\Scratch\**",
+                ]),
                 multi(&[
                     r"C:\Logs\*.log /s",
                     r"%ProgramData%\{guid}\cache.bin",
@@ -360,10 +376,33 @@ mod tests {
         assert!(hit(r"C:\Logs\a.log"));
         assert!(hit(r"C:\Logs\deep\b.LOG"));
         assert!(!hit(r"C:\Logs\a.txt"));
+        assert!(hit(r"C:\Scratch\a.txt"));
+        assert!(!hit(r"C:\Scratch\deep\a.txt"));
         assert!(hit(r"C:\ProgramData\{guid}\cache.bin"));
         assert!(!hit(r"C:\ProgramData\guid\cache.bin"));
         assert!(hit(r"E:\Profiles[Local]\anna\AppData\Local\Temp\x"));
         assert!(!hit(r"E:\Shares\Users\anna\AppData\Local\Temp\x"));
         assert!(!hit(r"E:\Profiles[Local]\anna\x\AppData\Local\Temp\x"));
+    }
+
+    #[test]
+    fn relocated_profile_without_default_directory() {
+        let host_paths = ExcludeHostPaths {
+            profile_image_paths: vec![
+                r"D:\Staff\Europe\Anna[1]\".into(),
+                r"D:\Staff\Europe\Anna[1]".into(),
+                r"D:\".into(),
+                r"D:\Staff\..".into(),
+                r"\\host\share\Anna".into(),
+            ],
+            ..ExcludeHostPaths::default()
+        };
+        let (globs, skipped) = to_globs(
+            &[multi(&[r"$UserProfile$\AppData\Local\Temp\**"])],
+            &host_paths,
+            env,
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(globs, [r"D:\Staff\Europe\Anna[[]1[]]\AppData\Local\Temp\*"]);
     }
 }

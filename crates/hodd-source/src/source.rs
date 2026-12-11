@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -399,11 +399,7 @@ impl<R: Resolver> ShadowWalk<R> {
         }
     }
 
-    fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
-        // Selected roots are explicit backup targets; exclusions apply to entries below them.
-        if !is_root && self.shared.excludes.is_excluded(&original) {
-            return None;
-        }
+    fn stat(&self, original: &Path, read: &Path, at: At<'_>) -> RusticResult<Stat> {
         let st = match at {
             Some((d, n)) => sys::stat_at(d, n, &self.sd),
             None => sys::stat(read, &self.sd),
@@ -413,12 +409,31 @@ impl<R: Resolver> ShadowWalk<R> {
         if self.sd.take_sacl_dropped() {
             self.shared
                 .notes
-                .windows_metadata(&original, &WindowsMetadataNote::SaclDropped);
+                .windows_metadata(original, &WindowsMetadataNote::SaclDropped);
         }
-        let st = match st {
+        st.map_err(|e| io_error(original, "stat", e))
+    }
+
+    fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
+        // Selected roots are explicit backup targets; exclusions apply to entries below them.
+        if !is_root && self.shared.excludes.is_excluded(&original) {
+            return None;
+        }
+        let st = match self.stat(&original, read, at) {
             Ok(st) => st,
-            Err(e) => return Some(Err(io_error(&original, "stat", e))),
+            Err(e) => return Some(Err(e)),
         };
+        self.visit_stat(original, read, at, is_root, st)
+    }
+
+    fn visit_stat(
+        &mut self,
+        original: PathBuf,
+        read: &Path,
+        at: At<'_>,
+        is_root: bool,
+        st: Stat,
+    ) -> Option<Item> {
         let (node_type, open) = match &st.kind {
             Kind::Dir => {
                 let resolved = if is_root {
@@ -458,6 +473,16 @@ impl<R: Resolver> ShadowWalk<R> {
                 )
             }
             Kind::Symlink(target) => (NodeType::from_link(target), None),
+            #[cfg(any(windows, test))]
+            Kind::MountPoint(target) => {
+                if !is_root
+                    && let Some(resolved) =
+                        crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
+                {
+                    return self.mount(original, st, resolved);
+                }
+                (NodeType::from_link(target), None)
+            }
             Kind::MetadataOnly(why) => {
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
@@ -476,7 +501,41 @@ impl<R: Resolver> ShadowWalk<R> {
         }))
     }
 
+    #[cfg(any(windows, test))]
+    fn mount(&mut self, original: PathBuf, st: Stat, resolved: Resolved) -> Option<Item> {
+        let st = match &resolved {
+            Resolved::Read(read) => match self.stat(&original, read, None) {
+                Ok(st) if st.kind == Kind::Dir => st,
+                Ok(_) => {
+                    return Some(Err(io_error(
+                        &original,
+                        "stat mount target",
+                        io::Error::other("expected a directory on the mapped shadow"),
+                    )));
+                }
+                Err(e) => return Some(Err(e)),
+            },
+            Resolved::Blocked(_) => st.blocked_mount(),
+            Resolved::Outside => st,
+        };
+        self.dir(original, Some(&st), resolved, false, None)
+    }
+
     fn root(&mut self, original: PathBuf) -> Option<Item> {
+        #[cfg(windows)]
+        if !original.is_absolute()
+            || !matches!(
+                original.components().next(),
+                Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            )
+        {
+            return Some(Err(io_error(
+                &original,
+                "validate archive path",
+                io::Error::other("expected an unprefixed local drive-absolute path"),
+            )));
+        }
         let resolved = self.shared.resolver.resolve(&original);
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
@@ -498,6 +557,16 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
             if let Some(frame) = self.stack.last_mut() {
                 match frame.names.next() {
                     Some(name) => {
+                        if !matches!(
+                            Path::new(&name).components().next(),
+                            Some(Component::Normal(component)) if component == name.as_os_str()
+                        ) {
+                            return Some(Err(io_error(
+                                &frame.original,
+                                "validate directory entry",
+                                io::Error::other("expected a single filename component"),
+                            )));
+                        }
                         let original = frame.original.join(&name);
                         let read = frame.read.join(&name);
                         let parent = frame.dir.clone();
@@ -524,6 +593,103 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_points_use_the_mapping_and_keep_their_original_paths() {
+        #[derive(Debug)]
+        struct MountResolver(Resolved);
+
+        impl Resolver for MountResolver {
+            fn resolve(&self, _: &Path) -> Resolved {
+                self.0.clone()
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let mount = fixture.path().join("mount");
+        let shadow = fixture.path().join("shadow");
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::write(shadow.join("file"), b"shadow data").unwrap();
+        let link = PathBuf::from("must-not-open-this-target");
+        std::os::unix::fs::symlink(&link, &mount).unwrap();
+        let mut st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
+        st.kind = Kind::MountPoint(link.clone());
+        let original = PathBuf::from("/original/mount");
+
+        for (resolution, expected, crosses, blocked) in [
+            (
+                Resolved::Read(mount.clone()),
+                NodeType::from_link(&link),
+                false,
+                false,
+            ),
+            (
+                Resolved::Blocked("policy".into()),
+                NodeType::Dir,
+                false,
+                true,
+            ),
+            (Resolved::Read(shadow.clone()), NodeType::Dir, true, false),
+        ] {
+            let source = ShadowSource::new(
+                Vec::new(),
+                MountResolver(resolution),
+                ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+            );
+            let mut walk = source.entries();
+            let entry = walk
+                .visit_stat(original.clone(), &mount, None, false, st.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.path, original);
+            assert_eq!(entry.node.node_type, expected);
+            if crosses {
+                let child = walk.next().unwrap().unwrap();
+                assert_eq!(child.path, original.join("file"));
+                let mut reader = child.open.unwrap().open().unwrap();
+                let mut content = String::new();
+                io::Read::read_to_string(&mut reader, &mut content).unwrap();
+                assert_eq!(content, "shadow data");
+            }
+            assert!(walk.next().is_none());
+            assert_eq!(
+                source
+                    .notes()
+                    .groups()
+                    .contains_key(&WalkNoteKind::BlockedMount),
+                blocked
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_nonlogical_windows_roots_before_resolution() {
+        #[derive(Debug)]
+        struct MustNotResolve;
+
+        impl Resolver for MustNotResolve {
+            fn resolve(&self, _: &Path) -> Resolved {
+                panic!("invalid logical root reached the resolver");
+            }
+        }
+
+        let source = ShadowSource::new(
+            [
+                r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\dir",
+                r"\\?\C:\dir",
+                r"\\server\share\dir",
+            ]
+            .map(PathBuf::from)
+            .into(),
+            MustNotResolve,
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+        );
+        let entries: Vec<_> = source.entries().collect();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(Result::is_err));
+    }
 
     #[test]
     fn noisy_metadata_warnings_preserve_other_groups_and_the_run_warning() {

@@ -21,6 +21,16 @@ pub trait Resolver: Send + Sync + std::fmt::Debug + 'static {
     fn resolve(&self, original: &Path) -> Resolved;
 }
 
+/// An unchanged read path has no mount mapping. A redirected path comes from the
+/// resolver's topology, never from the reparse point's link target.
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_mount(resolved: Resolved, read: &Path) -> Option<Resolved> {
+    match &resolved {
+        Resolved::Read(mapped) if mapped == read => None,
+        _ => Some(resolved),
+    }
+}
+
 /// Live reads (M1, and `vss = "preferred"` fallback): the original path itself, `\\?\`
 /// prefixed on Windows so long paths work.
 #[derive(Debug, Clone, Copy, Default)]

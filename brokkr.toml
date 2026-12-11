@@ -11,6 +11,8 @@ project = "hodd"
 # (docs/design.md §9).
 # `CC=true` relies on the host's POSIX utility. brokkr passes lint-sweep env values literally
 # and has no project-root path expansion, so keep AR absolute until it supports one.
+# Maintain both package lists by hand when adding workspace members. brokkr cannot select
+# the workspace minus vss-bindgen, which is a host-side generator.
 [[lint_sweep]]
 name = "windows-msvc"
 packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
@@ -47,6 +49,9 @@ except = [
     '^/// Live reads .*the original path itself, \x60\x5c{2}\?\x5c\x60$',
     '^        // Not canonicalize: on Windows that yields a .* verbatim path, under which$',
     '^    const V[1-3]: &str = r"\x5c{2}\?\x5cVolume\{[1-3]\}\x5c";$',
+    '^/// \(`\x5c{2}\?\x5c`\), device namespace ',
+    '^                r"\x5c{2}\?\x5c(?:GLOBALROOT\x5cDevice\x5cHarddiskVolumeShadowCopy1\x5cdir|C:\x5cdir)",$',
+    '^    let shadow = fix\.path\(\)\.join\(r"\x5c{2}\?\x5cGLOBALROOT"\);$',
 ]
 pattern = '\x5c{2,4}\?\x5c'
 require_live_paths = true
@@ -72,3 +77,35 @@ pattern = '"(?:config|data|index|keys|snapshots)"'
 region = "string"
 require_live_paths = true
 message = "use FileType::CONFIG_NAME, FileType::dirname(), or RepoLayout for repository paths"
+
+[[textlint]]
+name = "run-tag-owner"
+paths = ["crates/hodd/**/*.rs"]
+exclude = ["crates/hodd/src/protocol.rs"]
+# The CLI and event source names are unrelated to tags. The integration tests
+# assert the literal wire values independently of the producer.
+except = [
+    '^#\[command\(name = "hodd", version, about = "Backup to a restic-format repository"\)\]$',
+    '^pub const SOURCE: &str = "hodd";$',
+    '^\s*assert!\(tags\.contains\(&"hodd"\)\);$',
+    '^\s*let expected_run_tag = format!\("hodd-run=\{\}", status\["run_id"\]\.as_str\(\)\.unwrap\(\)\);$',
+    '^\s*assert!\(tags\.contains\(&format!\("hodd-run=\{\}", status\["run_id"\]\.as_str\(\)\.unwrap\(\)\)\.as_str\(\)\)\);$',
+]
+pattern = '"(?:hodd"|hodd-run=)'
+region = "string"
+require_live_paths = true
+message = "use the tag constants or helpers in crate::protocol::tags"
+
+[[textlint]]
+name = "backup-write-warnings"
+paths = [
+    "crates/hodd-repo/src/archiver.rs",
+    "crates/hodd-repo/src/archiver/**/*.rs",
+    "crates/hodd-repo/src/blob/**/*.rs",
+    "crates/hodd-repo/src/index/indexer.rs",
+]
+pattern = '\bwarn\s*!'
+region = "code"
+multiline = true
+require_live_paths = true
+message = "report backup warnings through the backup diagnostics instead of calling warn!"
