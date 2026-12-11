@@ -107,7 +107,14 @@ fn verify(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     File,
+    /// A file whose content is read through a data-transparent filter (Data
+    /// Deduplication, WOF). The tag must still be on the handle that is read.
+    #[cfg(any(windows, test))]
+    FilterFile(u32),
     Dir,
+    /// A directory recorded with no children and never listed. The string says why.
+    #[cfg(any(windows, test))]
+    OpaqueDir(String),
     /// A symbolic link.
     Symlink(PathBuf),
     /// A Windows junction or mount folder. The resolver decides whether to cross it.
@@ -116,7 +123,7 @@ pub enum Kind {
         target: PathBuf,
         is_volume_mount: bool,
     },
-    /// Metadata only, content never opened. The string says why (for warnings).
+    /// A file recorded with empty content, never opened. The string says why.
     MetadataOnly(String),
     /// Unix special files (only seen in Linux runs).
     #[cfg(not(windows))]

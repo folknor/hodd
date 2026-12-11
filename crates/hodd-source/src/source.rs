@@ -172,7 +172,16 @@ enum OpenFrom {
 #[derive(Debug, Clone)]
 pub struct BackupFile {
     original: PathBuf,
-    read: Option<(OpenFrom, FileId)>,
+    read: Option<Read>,
+}
+
+/// Where and what to open: the stat'ed identity and, for a file under a data-transparent
+/// filter, the tag the open must still find.
+#[derive(Debug, Clone)]
+struct Read {
+    from: OpenFrom,
+    expect: FileId,
+    filter: Option<u32>,
 }
 
 impl BackupFile {
@@ -212,9 +221,13 @@ impl ReadSourceOpen for BackupFile {
     fn open(self) -> RusticResult<Self::Reader> {
         match self.read {
             None => Ok(BackupReader::Empty),
-            Some((from, expect)) => match from {
-                OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect),
-                OpenFrom::Path(path) => sys::open(&path, expect),
+            Some(Read {
+                from,
+                expect,
+                filter,
+            }) => match from {
+                OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect, filter),
+                OpenFrom::Path(path) => sys::open(&path, expect, filter),
             }
             .map(BackupReader::File)
             .map_err(|e| io_error(&self.original, "open", e)),
@@ -461,28 +474,27 @@ impl<R: Resolver> ShadowWalk<R> {
                     at.map(|(d, n)| (d, n, read)),
                 );
             }
-            Kind::File => {
-                let exceeds_size_limit = self
-                    .shared
-                    .excludes
-                    .larger_than()
-                    .is_some_and(|max| st.size > max);
-                if !is_root && exceeds_size_limit {
-                    return None;
+            Kind::File => self.file(&original, read, at, is_root, &st, None)?,
+            #[cfg(any(windows, test))]
+            Kind::FilterFile(tag) => self.file(&original, read, at, is_root, &st, Some(*tag))?,
+            #[cfg(any(windows, test))]
+            Kind::OpaqueDir(why) => {
+                if is_root {
+                    // An explicit root that cannot be listed is not a backup of it.
+                    let e = RusticError::new(
+                        ErrorKind::InputOutput,
+                        "root `{path}` is not read: {reason}",
+                    )
+                    .attach_context("path", original.display().to_string())
+                    .attach_context("reason", why.clone());
+                    return Some(failed(&original, e));
                 }
-                (
-                    NodeType::File,
-                    Some(BackupFile {
-                        original: original.clone(),
-                        read: Some((
-                            match at {
-                                Some((d, n)) => OpenFrom::At(d.clone(), n.to_os_string()),
-                                None => OpenFrom::Path(read.to_path_buf()),
-                            },
-                            st.id,
-                        )),
-                    }),
-                )
+                self.shared.notes.warn(
+                    WalkNoteKind::MetadataOnly,
+                    Some(&original),
+                    &format!("directory recorded empty, children not read ({why})"),
+                );
+                (NodeType::Dir, None)
             }
             Kind::Symlink(target) => (NodeType::from_link(target), None),
             #[cfg(any(windows, test))]
@@ -522,6 +534,42 @@ impl<R: Resolver> ShadowWalk<R> {
             path: original,
             open,
         }))
+    }
+
+    /// A file whose content is read: `None` when the size exclusion drops it. `filter` is
+    /// the data-transparent tag the stat saw, which the open must still find.
+    fn file(
+        &self,
+        original: &Path,
+        read: &Path,
+        at: At<'_>,
+        is_root: bool,
+        st: &Stat,
+        filter: Option<u32>,
+    ) -> Option<(NodeType, Option<BackupFile>)> {
+        let exceeds_size_limit = self
+            .shared
+            .excludes
+            .larger_than()
+            .is_some_and(|max| st.size > max);
+        if !is_root && exceeds_size_limit {
+            return None;
+        }
+        let from = match at {
+            Some((d, n)) => OpenFrom::At(d.clone(), n.to_os_string()),
+            None => OpenFrom::Path(read.to_path_buf()),
+        };
+        Some((
+            NodeType::File,
+            Some(BackupFile {
+                original: original.to_path_buf(),
+                read: Some(Read {
+                    from,
+                    expect: st.id,
+                    filter,
+                }),
+            }),
+        ))
     }
 
     #[cfg(any(windows, test))]
@@ -716,6 +764,75 @@ mod tests {
                 assert!(group.is_none());
             }
         }
+    }
+
+    /// Unread entries keep their kind: a directory is a directory node with no children
+    /// (never listed, even when it has entries), a file is a file node with empty content,
+    /// and an unread directory as a root is an error, not an empty backup.
+    #[cfg(unix)]
+    #[test]
+    fn unread_entries_keep_their_kind() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("child"), b"must not be listed").unwrap();
+        let file = fixture.path().join("file");
+        std::fs::write(&file, b"file content").unwrap();
+        let source = ShadowSource::new(
+            Vec::new(),
+            crate::LiveResolver,
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+        );
+        let mut walk = source.entries();
+
+        let mut st = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        st.kind = Kind::OpaqueDir("cloud placeholder (not hydrated)".into());
+        let original = PathBuf::from("/original/dir");
+        let entry = walk
+            .visit_stat(original.clone(), &dir, None, false, st.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.node.node_type, NodeType::Dir);
+        assert!(entry.open.is_none());
+        assert!(walk.next().is_none());
+        assert!(
+            walk.visit_stat(original, &dir, None, true, st)
+                .unwrap()
+                .is_err()
+        );
+
+        // A filter-backed file is a file whose content is read (through the filter on
+        // Windows; the Unix layer has no filters).
+        let mut st = sys::stat(&file, &sys::SdPolicy::default()).unwrap();
+        st.kind = Kind::FilterFile(crate::reparse::IO_REPARSE_TAG_DEDUP);
+        let entry = walk
+            .visit_stat(PathBuf::from("/original/file"), &file, None, false, st)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.node.node_type, NodeType::File);
+        assert_eq!(entry.node.meta.size, 12);
+        let mut content = String::new();
+        io::Read::read_to_string(&mut entry.open.unwrap().open().unwrap(), &mut content).unwrap();
+        assert_eq!(content, "file content");
+
+        let mut st = sys::stat(&file, &sys::SdPolicy::default()).unwrap();
+        st.kind = Kind::MetadataOnly("unsupported reparse tag 0xc0000004".into());
+        let entry = walk
+            .visit_stat(PathBuf::from("/original/file"), &file, None, false, st)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.node.node_type, NodeType::File);
+        let mut content = String::new();
+        io::Read::read_to_string(&mut entry.open.unwrap().open().unwrap(), &mut content).unwrap();
+        assert_eq!(content, "");
+
+        let groups = source.notes().groups();
+        let group = &groups[&WalkNoteKind::MetadataOnly];
+        assert_eq!(group.count, 2);
+        assert_eq!(
+            group.samples[0].detail,
+            "directory recorded empty, children not read (cloud placeholder (not hydrated))"
+        );
     }
 
     #[cfg(windows)]

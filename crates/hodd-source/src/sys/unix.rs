@@ -56,8 +56,13 @@ pub fn stat_at(parent: &Dir, name: &OsStr, _policy: &SdPolicy) -> io::Result<Sta
     lstat(&parent.0.join(name))
 }
 
-pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
-    open(&parent.0.join(name), expect)
+pub fn open_at(
+    parent: &Dir,
+    name: &OsStr,
+    expect: FileId,
+    filter: Option<u32>,
+) -> io::Result<File> {
+    open(&parent.0.join(name), expect, filter)
 }
 
 /// Appends the root identity, then identities along the lexical and resolved paths.
@@ -147,8 +152,9 @@ fn lstat(path: &Path) -> io::Result<Stat> {
     })
 }
 
-/// Opens for reading and checks the opened file is the one that was enumerated.
-pub fn open(path: &Path, expect: FileId) -> io::Result<File> {
+/// Opens for reading and checks the opened file is the one that was enumerated. The Unix
+/// stat never reports a filter tag, so there is nothing to reopen.
+pub fn open(path: &Path, expect: FileId, _filter: Option<u32>) -> io::Result<File> {
     let f = File::open(path)?;
     let m = f.metadata()?;
     let got = FileId {

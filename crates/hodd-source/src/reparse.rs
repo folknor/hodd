@@ -7,11 +7,31 @@ use hodd_vss::path::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, parse_r
 const CLOUD_MASK: u32 = 0xFFFF_0FFF;
 const CLOUD_BASE: u32 = 0x9000_001A;
 
-#[cfg(windows)]
+/// Data Deduplication: the filter serves the file's logical bytes on a normal open.
+pub const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+/// Windows Overlay Filter (CompactOS, WIM backing): logical bytes on a normal open.
+pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+/// Same value as `FILE_ATTRIBUTE_EA`; Windows documents it as reported by enumeration only.
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+pub const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+const RECALL: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// Attributes that describe the source's reparse or storage-provider state rather than the
+/// object hodd records. Dropped from the recorded attributes of an entry recorded as a plain
+/// file or directory, because stock restic hands the recorded mask to `SetFileAttributes`
+/// on restore, where the restored object has no reparse payload and no provider.
+pub const PROVIDER_STATE: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+    | FILE_ATTRIBUTE_OFFLINE
+    | RECALL
+    | FILE_ATTRIBUTE_PINNED
+    | FILE_ATTRIBUTE_UNPINNED;
 
 #[cfg(windows)]
 const _: () = {
@@ -20,48 +40,73 @@ const _: () = {
 
     assert!(IO_REPARSE_TAG_MOUNT_POINT == sys::IO_REPARSE_TAG_MOUNT_POINT);
     assert!(IO_REPARSE_TAG_SYMLINK == sys::IO_REPARSE_TAG_SYMLINK);
+    assert!(IO_REPARSE_TAG_DEDUP == sys::IO_REPARSE_TAG_DEDUP);
+    assert!(IO_REPARSE_TAG_WOF == sys::IO_REPARSE_TAG_WOF);
     assert!(CLOUD_MASK == !sys::IO_REPARSE_TAG_CLOUD_MASK);
     assert!(CLOUD_BASE == sys::IO_REPARSE_TAG_CLOUD);
     assert!(FILE_ATTRIBUTE_DIRECTORY == fs::FILE_ATTRIBUTE_DIRECTORY);
     assert!(FILE_ATTRIBUTE_REPARSE_POINT == fs::FILE_ATTRIBUTE_REPARSE_POINT);
+    assert!(FILE_ATTRIBUTE_OFFLINE == fs::FILE_ATTRIBUTE_OFFLINE);
     assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN == fs::FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    assert!(FILE_ATTRIBUTE_PINNED == fs::FILE_ATTRIBUTE_PINNED);
+    assert!(FILE_ATTRIBUTE_UNPINNED == fs::FILE_ATTRIBUTE_UNPINNED);
     assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
 };
 
-/// How the walker treats an entry, from its attributes and reparse tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReparseClass {
-    /// No reparse point (and no cloud recall attribute).
-    None,
+/// How the walker treats an entry, from the attributes and reparse tag of its handle
+/// (docs/design.md §2 "Reparse points"). The caller reads link targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryClass {
+    /// No reparse point, no recall attribute: content read as is.
+    File,
+    /// A file under a data-transparent filter (Data Deduplication, WOF): its content is
+    /// read through the filter, from a handle opened without `FILE_OPEN_REPARSE_POINT`,
+    /// and the tag must still be this one on the handle that is read.
+    FilterFile(u32),
+    Dir,
     /// `IO_REPARSE_TAG_SYMLINK`: record as a symlink.
     Symlink,
-    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder. M1 (live) records every one as
-    /// a symlink to its target; M2 lets hodd-vss's resolver cross verified mount folders.
+    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder; the resolver decides.
     MountPoint,
-    /// Cloud placeholder: metadata only, content never opened (no hydration).
-    Placeholder,
-    /// Any other tag: metadata only, with a warning.
-    Other(u32),
+    /// A file recorded with empty content, never opened. The string says why.
+    MetadataOnly(String),
+    /// A directory recorded with no children, never listed: a cloud placeholder directory
+    /// (listing it can make the provider populate the namespace) or a directory under an
+    /// unknown tag. The string says why.
+    OpaqueDir(String),
 }
 
+/// Recall attributes never admit anything: they only veto reads and descent. A directory
+/// is never read through a filter tag.
 #[must_use]
-pub fn classify(attributes: u32, tag: Option<u32>) -> ReparseClass {
-    let recall =
-        attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return if recall != 0 {
-            ReparseClass::Placeholder
+pub fn classify(attributes: u32, tag: Option<u32>) -> EntryClass {
+    let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let recall = attributes & RECALL != 0;
+    let unread = |why: String| {
+        if is_dir {
+            EntryClass::OpaqueDir(why)
         } else {
-            ReparseClass::None
+            EntryClass::MetadataOnly(why)
+        }
+    };
+    let placeholder = || unread("cloud placeholder (not hydrated)".into());
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return match (recall, is_dir) {
+            (true, _) => placeholder(),
+            (false, true) => EntryClass::Dir,
+            (false, false) => EntryClass::File,
         };
     }
     match tag {
-        Some(IO_REPARSE_TAG_SYMLINK) => ReparseClass::Symlink,
-        Some(IO_REPARSE_TAG_MOUNT_POINT) => ReparseClass::MountPoint,
-        Some(t) if t & CLOUD_MASK == CLOUD_BASE => ReparseClass::Placeholder,
-        _ if recall != 0 => ReparseClass::Placeholder,
-        Some(t) => ReparseClass::Other(t),
-        None => ReparseClass::Other(0),
+        Some(IO_REPARSE_TAG_SYMLINK) => EntryClass::Symlink,
+        Some(IO_REPARSE_TAG_MOUNT_POINT) => EntryClass::MountPoint,
+        Some(t) if t & CLOUD_MASK == CLOUD_BASE => placeholder(),
+        _ if recall => placeholder(),
+        Some(t @ (IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)) if !is_dir => {
+            EntryClass::FilterFile(t)
+        }
+        Some(t) => unread(format!("unsupported reparse tag {t:#010x}")),
+        None => unread("unsupported reparse tag (none reported)".into()),
     }
 }
 
@@ -224,23 +269,73 @@ mod tests {
 
     #[test]
     fn classes() {
-        assert_eq!(classify(0x20, None), ReparseClass::None);
-        assert_eq!(
-            classify(0x400, Some(IO_REPARSE_TAG_SYMLINK)),
-            ReparseClass::Symlink
-        );
-        assert_eq!(
-            classify(0x410, Some(IO_REPARSE_TAG_MOUNT_POINT)),
-            ReparseClass::MountPoint
-        );
-        assert_eq!(
-            classify(0x400, Some(0x9000_601A)),
-            ReparseClass::Placeholder
-        );
-        assert_eq!(classify(0x0040_0000, None), ReparseClass::Placeholder);
-        assert_eq!(
-            classify(0x400, Some(0x8000_0013)),
-            ReparseClass::Other(0x8000_0013)
-        );
+        const R: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        const ROO: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN;
+        const CLOUD: u32 = 0x9000_601A;
+        const HSM: u32 = 0xC000_0004;
+        let file = || EntryClass::File;
+        let meta = |why: &str| EntryClass::MetadataOnly(why.into());
+        let opaque = |why: &str| EntryClass::OpaqueDir(why.into());
+        let cloud = "cloud placeholder (not hydrated)";
+        for (attributes, tag, expected) in [
+            (0x20, None, file()),
+            (D, None, EntryClass::Dir),
+            (R, Some(IO_REPARSE_TAG_SYMLINK), EntryClass::Symlink),
+            (R | D, Some(IO_REPARSE_TAG_SYMLINK), EntryClass::Symlink),
+            (
+                R | D,
+                Some(IO_REPARSE_TAG_MOUNT_POINT),
+                EntryClass::MountPoint,
+            ),
+            // Data-transparent filters: read through the filter.
+            (
+                R,
+                Some(IO_REPARSE_TAG_DEDUP),
+                EntryClass::FilterFile(IO_REPARSE_TAG_DEDUP),
+            ),
+            (
+                R | 0x200,
+                Some(IO_REPARSE_TAG_WOF),
+                EntryClass::FilterFile(IO_REPARSE_TAG_WOF),
+            ),
+            // ...but never with a recall attribute, and never a directory.
+            (R | ROD, Some(IO_REPARSE_TAG_DEDUP), meta(cloud)),
+            (
+                R | D,
+                Some(IO_REPARSE_TAG_DEDUP),
+                opaque("unsupported reparse tag 0x80000013"),
+            ),
+            // Cloud placeholders: files and directories alike are not read.
+            (R, Some(CLOUD), meta(cloud)),
+            (R | D, Some(CLOUD), opaque(cloud)),
+            (R | D | ROO, Some(CLOUD), opaque(cloud)),
+            (ROD, None, meta(cloud)),
+            (D | ROD, None, opaque(cloud)),
+            // Unknown tags, recall or not.
+            (R, Some(HSM), meta("unsupported reparse tag 0xc0000004")),
+            (
+                R | D,
+                Some(HSM),
+                opaque("unsupported reparse tag 0xc0000004"),
+            ),
+            (R | D | ROD, Some(HSM), opaque(cloud)),
+            (R, None, meta("unsupported reparse tag (none reported)")),
+        ] {
+            assert_eq!(
+                classify(attributes, tag),
+                expected,
+                "{attributes:#x} {tag:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_state_keeps_ordinary_attributes() {
+        // Read-only, hidden, system, directory, archive, sparse, compressed, encrypted.
+        let ordinary = 0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x200 | 0x800 | 0x4000;
+        assert_eq!(PROVIDER_STATE & ordinary, 0);
+        assert_eq!(PROVIDER_STATE, 0x005C_1400);
     }
 }

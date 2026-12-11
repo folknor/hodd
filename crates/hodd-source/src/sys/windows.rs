@@ -16,7 +16,9 @@
 //!   file id must equal the stat'ed one and it must not be a reparse point, so a directory
 //!   swapped for a junction after the stat is never descended;
 //! - file content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`), and
-//!   the opened file id must equal the enumerated one.
+//!   the opened file id must equal the enumerated one and the handle must classify as the
+//!   stat did; a file under a data-transparent filter (Data Deduplication, WOF) is then
+//!   reopened from that handle without the reparse flag so the filter serves its bytes.
 //!
 //! Path-based opens remain for roots and where the resolver moves to another volume.
 
@@ -53,13 +55,13 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
-    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FindClose, FindFirstFileW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
-    WIN32_FIND_DATAW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FindClose, FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, ReOpenFile,
+    SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -70,7 +72,10 @@ use super::{
 };
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
-use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, Link, ReparseClass, classify, parse_link};
+use crate::reparse::{
+    EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, Link, PROVIDER_STATE,
+    classify, parse_link,
+};
 use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -291,6 +296,14 @@ fn read_link(f: &File) -> io::Result<Link> {
     parse_link(&buf).ok_or_else(|| io::Error::other("unparseable reparse buffer"))
 }
 
+fn reparse_tag(f: &File, attrs: u32) -> io::Result<Option<u32>> {
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    let t: FILE_ATTRIBUTE_TAG_INFO = info_ex(f, FileAttributeTagInfo)?;
+    Ok(Some(t.ReparseTag))
+}
+
 fn stat_handle(f: &File) -> io::Result<Stat> {
     stat_basic(f).map(|(st, _)| st)
 }
@@ -299,24 +312,21 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
     let basic: FILE_BASIC_INFO = info_ex(f, FileBasicInfo)?;
     let bh = by_handle(f)?;
     let attrs = basic.FileAttributes;
-    let tag = if attrs & crate::reparse::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        let t: FILE_ATTRIBUTE_TAG_INFO = info_ex(f, FileAttributeTagInfo)?;
-        Some(t.ReparseTag)
-    } else {
-        None
-    };
-    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let tag = reparse_tag(f, attrs)?;
     let (kind, mode_kind) = match classify(attrs, tag) {
-        ReparseClass::None if is_dir => (Kind::Dir, ModeKind::Dir),
-        ReparseClass::None => (Kind::File, ModeKind::File),
-        ReparseClass::Symlink => {
+        EntryClass::Dir => (Kind::Dir, ModeKind::Dir),
+        EntryClass::File => (Kind::File, ModeKind::File),
+        EntryClass::FilterFile(t) => (Kind::FilterFile(t), ModeKind::File),
+        EntryClass::OpaqueDir(why) => (Kind::OpaqueDir(why), ModeKind::Dir),
+        EntryClass::MetadataOnly(why) => (Kind::MetadataOnly(why), ModeKind::File),
+        EntryClass::Symlink => {
             let link = read_link(f)?;
             (
                 Kind::Symlink(PathBuf::from(OsString::from_wide(&link.target))),
                 ModeKind::Symlink,
             )
         }
-        ReparseClass::MountPoint => {
+        EntryClass::MountPoint => {
             let link = read_link(f)?;
             (
                 Kind::MountPoint {
@@ -326,22 +336,14 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
                 ModeKind::Symlink,
             )
         }
-        ReparseClass::Placeholder => (
-            Kind::MetadataOnly("cloud placeholder (not hydrated)".into()),
-            ModeKind::File,
-        ),
-        ReparseClass::Other(t) => (
-            Kind::MetadataOnly(format!("unsupported reparse tag {t:#010x}")),
-            if is_dir {
-                ModeKind::Dir
-            } else {
-                ModeKind::File
-            },
-        ),
     };
     let size = (u64::from(bh.nFileSizeHigh) << 32) | u64::from(bh.nFileSizeLow);
     let st = Stat {
-        size: if kind == Kind::File { size } else { 0 },
+        size: if matches!(kind, Kind::File | Kind::FilterFile(_)) {
+            size
+        } else {
+            0
+        },
         kind,
         mtime: filetime_to_system_time(basic.LastWriteTime),
         atime: filetime_to_system_time(basic.LastAccessTime),
@@ -517,16 +519,27 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
 }
 
 /// Stat plus the Windows node metadata (creation time, attributes, SD, EAs). Like restic,
-/// SD and EAs only for files and directories (here also metadata-only entries, which
-/// become file nodes), not for links. Failures to read SD or EAs are warnings, not errors.
+/// SD and EAs only for files and directories (here also the entries recorded as plain
+/// file or directory nodes), not for links. Failures to read SD or EAs are warnings, not
+/// errors.
 fn stat_full(open: &dyn Fn(u32) -> io::Result<File>, policy: &SdPolicy) -> io::Result<Stat> {
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
     let (mut st, basic) = stat_basic(&f)?;
     let mut win = WinMeta::default();
     win.attrs.creation_time = u64::try_from(basic.CreationTime).ok();
-    win.attrs.file_attributes = Some(basic.FileAttributes);
-    let with_sd = matches!(st.kind, Kind::File | Kind::Dir | Kind::MetadataOnly(_));
+    // A filter-backed file restores as a plain file and an opaque directory as an empty
+    // ordinary one: neither may carry the source's reparse or provider state.
+    let recorded = if matches!(st.kind, Kind::FilterFile(_) | Kind::OpaqueDir(_)) {
+        basic.FileAttributes & !PROVIDER_STATE
+    } else {
+        basic.FileAttributes
+    };
+    win.attrs.file_attributes = Some(recorded);
+    let with_sd = matches!(
+        st.kind,
+        Kind::File | Kind::FilterFile(_) | Kind::Dir | Kind::OpaqueDir(_) | Kind::MetadataOnly(_)
+    );
     if with_sd && access != SdAccess::None {
         let info = if access == SdAccess::High {
             HIGH_SECURITY_INFO
@@ -555,29 +568,79 @@ pub fn stat_at(parent: &Dir, name: &OsStr, policy: &SdPolicy) -> io::Result<Stat
     stat_full(&|access| open_relative(parent, name, access, 0), policy)
 }
 
-fn check_file(f: File, expect: FileId) -> io::Result<File> {
-    let bh = by_handle(&f)?;
+/// Checks that an opened handle is still the stat'ed file and still classifies as it did:
+/// a plain file (no reparse point, no recall attribute) when `filter` is `None`, else a
+/// file under exactly that filter tag. A class change is an entry error, so content is
+/// never read from a raw reparse stream or a placeholder that appeared after the stat.
+fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
+    let bh = by_handle(f)?;
     verify(
         expect,
         file_id(&bh),
         bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
         IdentityChanged::File,
     )?;
-    Ok(f)
+    let class = classify(bh.dwFileAttributes, reparse_tag(f, bh.dwFileAttributes)?);
+    let expected = match filter {
+        None => EntryClass::File,
+        Some(tag) => EntryClass::FilterFile(tag),
+    };
+    if class == expected {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "file changed class between stat and open (now {class:?})"
+        )))
+    }
+}
+
+/// Checks the no-follow handle, then for a filter-backed file reopens that same object
+/// without `FILE_FLAG_OPEN_REPARSE_POINT`, so the filter serves the logical bytes, and
+/// checks the reopened handle again. `ReOpenFile` does no name lookup, so it cannot land on
+/// another object. A missing filter fails the reopen: a counted error, never a raw read.
+/// Whether Data Deduplication and WOF engage on this reopen is unproven until run on
+/// Windows (docs/design.md §2 "Reparse points").
+fn content(f: File, expect: FileId, filter: Option<u32>) -> io::Result<File> {
+    check_file(&f, expect, filter)?;
+    if filter.is_none() {
+        return Ok(f);
+    }
+    // SAFETY: `f` is a live handle for the call; the result is checked before use.
+    let handle = unsafe {
+        ReOpenFile(
+            f.as_raw_handle(),
+            FILE_GENERIC_READ,
+            SHARE_ALL,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile succeeded, so `handle` is an owned, open file handle.
+    let reopened = unsafe { File::from_raw_handle(handle) };
+    check_file(&reopened, expect, filter)?;
+    Ok(reopened)
 }
 
 /// Opens for reading by path and checks the opened file is the one that was enumerated.
-pub fn open(path: &Path, expect: FileId) -> io::Result<File> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
-    check_file(
+/// `filter` is the data-transparent tag the stat saw ([`Kind::FilterFile`]), if any.
+pub fn open(path: &Path, expect: FileId, filter: Option<u32>) -> io::Result<File> {
+    content(
         path_open(path, FILE_GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN)?,
         expect,
+        filter,
     )
 }
 
-/// Opens `name` relative to `parent` for reading; same identity check as [`open`].
-pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
-    check_file(
+/// Opens `name` relative to `parent` for reading; same checks as [`open`].
+pub fn open_at(
+    parent: &Dir,
+    name: &OsStr,
+    expect: FileId,
+    filter: Option<u32>,
+) -> io::Result<File> {
+    content(
         open_relative(
             parent,
             name,
@@ -585,6 +648,7 @@ pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
             FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY,
         )?,
         expect,
+        filter,
     )
 }
 
