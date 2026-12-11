@@ -112,6 +112,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   removed.
 - Indexed reads try every copy the index lists (`ReadIndex::get_ids`) until one passes its
   id check, as restic does, instead of one arbitrary entry. `ReadIndex::get_tree` is gone.
+- The live index files each blob under its own type, as restic does, not a whole pack under
+  its first blob's type, so a mixed pack from a foreign repository loses no tree and fakes
+  no data blob. The per-type sizes feeding the pack sizer come from the blob records (an
+  index `size` is ignored), with the fixed pack overhead charged to Data for a mixed or
+  empty pack. `IndexPack::blob_type` is removed.
 - A parent-matched directory is no longer assumed present: `backup_tree` still writes the
   rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
   parent tree, each later emission of that id is written again regardless of `has_tree`.

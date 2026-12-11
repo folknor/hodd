@@ -143,6 +143,20 @@ impl HeaderEntry {
     }
 }
 
+/// Bytes of a pack file that belong to no blob: the header's encryption
+/// overhead and the trailing header length field.
+pub(crate) const PACK_FIXED_OVERHEAD: u32 = constants::COMP_OVERHEAD + constants::LENGTH_LEN;
+
+/// Bytes `blob` takes in its pack file: its stored length plus its header entry.
+#[must_use]
+pub(crate) const fn blob_pack_bytes(blob: &IndexBlob) -> u32 {
+    blob.location.length
+        + match blob.location.uncompressed_length {
+            None => HeaderEntry::ENTRY_LEN,
+            Some(_) => HeaderEntry::ENTRY_LEN_COMPRESSED,
+        }
+}
+
 /// Pack header entries borrowed from an index pack.
 #[derive(Debug, Clone)]
 pub struct PackHeaderRef<'a>(pub &'a [IndexBlob]);
@@ -169,10 +183,9 @@ impl<'a> PackHeaderRef<'a> {
     /// Calculate the pack size from the contained blobs
     #[must_use]
     pub(crate) fn pack_size(&self) -> u32 {
-        self.0.iter().fold(
-            constants::COMP_OVERHEAD + constants::LENGTH_LEN,
-            |acc, blob| acc + blob.location.length + HeaderEntry::from_blob(blob).length(),
-        )
+        self.0
+            .iter()
+            .fold(PACK_FIXED_OVERHEAD, |acc, blob| acc + blob_pack_bytes(blob))
     }
 
     /// Generate the binary representation of the pack header

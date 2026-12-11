@@ -4,7 +4,10 @@ use crate::{
     blob::tree::TreeId,
     blob::{BlobId, BlobLocation, BlobType, BlobTypeMap},
     index::{IndexEntry, ReadIndex},
-    repofile::{indexfile::IndexPack, packfile::PackId},
+    repofile::{
+        indexfile::IndexPack,
+        packfile::{PACK_FIXED_OVERHEAD, PackId, blob_pack_bytes},
+    },
 };
 
 /// A sorted entry in the index. This has a size of 48 bytes (32 bytes for the id, 4 bytes for the pack index and 12 bytes for the location)
@@ -38,7 +41,7 @@ pub(crate) enum EntriesVariants {
 
 #[derive(Default, Debug)]
 pub(crate) struct TypeIndexCollector {
-    packs: Vec<(PackId, u32)>,
+    packs: Vec<PackId>,
     entries: EntriesVariants,
     total_size: u64,
 }
@@ -65,8 +68,8 @@ pub(crate) struct MarkedTrees {
 impl MarkedTrees {
     fn extend(&mut self, packs: impl IntoIterator<Item = IndexPack>) {
         for p in packs {
-            // A pack's type is not taken from `IndexPack::blob_type` (its
-            // first blob): filter per blob so a mixed pack loses no tree.
+            // Filter per blob, not by the pack's first blob: a mixed pack
+            // loses no tree.
             let mut idx = None;
             for blob in p.blobs.iter().filter(|b| b.tpe == BlobType::Tree) {
                 let pack_idx = *idx.get_or_insert_with(|| {
@@ -169,9 +172,8 @@ impl IndexCollector {
                     }
                 }
 
-                let packs = tc.packs.into_iter().map(|(id, _)| id).collect();
                 TypeIndex {
-                    packs,
+                    packs: tc.packs,
                     entries: tc.entries,
                     total_size: tc.total_size,
                 }
@@ -193,34 +195,50 @@ impl Extend<IndexPack> for IndexCollector {
     where
         T: IntoIterator<Item = IndexPack>,
     {
+        // Each blob is filed under its own type. A pack is not assumed to
+        // hold one type: restic writes pure packs, but it reads mixed ones
+        // (and so must we, for foreign repositories). A mixed pack gets a
+        // slot in each type's pack list that holds full entries for one of
+        // its blobs; every entry's `pack_idx` points into its own type's list.
+        //
+        // `total_size` only feeds the pack sizer, so it is a per-record
+        // estimate derived from the blob records (an index `size` override
+        // is ignored: it cannot be split by type). Each type gets the bytes
+        // of its own blobs; the fixed pack overhead goes to the sole type of
+        // a pure record and to Data for an empty or mixed one, so the totals
+        // do not depend on blob order. A pack split over several index
+        // records is counted per record.
         for p in iter {
-            let len = p.blobs.len();
-            let blob_type = p.blob_type();
-            let size = p.pack_size();
-
-            let idx = u32::try_from(self.types[blob_type].packs.len())
-                .expect("pack count doesn't fit into u32");
-            self.types[blob_type].packs.push((p.id, size));
-
-            self.types[blob_type].total_size += u64::from(size);
-
-            match &mut self.types[blob_type].entries {
-                EntriesVariants::None => {}
-                EntriesVariants::Ids(idents) => idents.reserve(len),
-                EntriesVariants::FullEntries(entries) => entries.reserve(len),
-            }
-
+            let mut slot: BlobTypeMap<Option<u32>> = BlobTypeMap::default();
+            let mut bytes: BlobTypeMap<u64> = BlobTypeMap::default();
             for blob in &p.blobs {
-                let be = SortedEntry {
-                    id: blob.id,
-                    pack_idx: idx,
-                    location: blob.location,
-                };
-                match &mut self.types[blob_type].entries {
+                let tc = &mut self.types[blob.tpe];
+                bytes[blob.tpe] += u64::from(blob_pack_bytes(blob));
+                match &mut tc.entries {
                     EntriesVariants::None => {}
                     EntriesVariants::Ids(idents) => idents.push(blob.id),
-                    EntriesVariants::FullEntries(entries) => entries.push(be),
+                    EntriesVariants::FullEntries(entries) => {
+                        let pack_idx = *slot[blob.tpe].get_or_insert_with(|| {
+                            tc.packs.push(p.id);
+                            u32::try_from(tc.packs.len() - 1)
+                                .expect("pack count doesn't fit into u32")
+                        });
+                        entries.push(SortedEntry {
+                            id: blob.id,
+                            pack_idx,
+                            location: blob.location,
+                        });
+                    }
                 }
+            }
+
+            let overhead_type = match p.blobs.first() {
+                Some(first) if p.blobs.iter().all(|b| b.tpe == first.tpe) => first.tpe,
+                _ => BlobType::Data,
+            };
+            bytes[overhead_type] += u64::from(PACK_FIXED_OVERHEAD);
+            for (tpe, b) in bytes {
+                self.types[tpe].total_size += b;
             }
         }
     }
@@ -500,6 +518,98 @@ mod tests {
                 2
             );
         }
+        Ok(())
+    }
+
+    /// A live pack holding both types (foreign repositories may have them)
+    /// files each blob under its own type, whatever the blob order.
+    #[test]
+    fn mixed_live_pack_files_blobs_by_their_own_type() -> RusticResult<()> {
+        const MIXED: &str = r#"
+{"packs":[{"id":"4444444444444444444444444444444444444444444444444444444444444444",
+           "blobs":[{"id":"5555555555555555555555555555555555555555555555555555555555555555",
+                     "type":"data","offset":0,"length":100},
+                    {"id":"5555555555555555555555555555555555555555555555555555555555555555",
+                     "type":"tree","offset":100,"length":50,"uncompressed_length":80},
+                    {"id":"6666666666666666666666666666666666666666666666666666666666666666",
+                     "type":"tree","offset":150,"length":30}]}]}"#;
+        let pack: PackId =
+            "4444444444444444444444444444444444444444444444444444444444444444".parse()?;
+        let shared: BlobId =
+            "5555555555555555555555555555555555555555555555555555555555555555".parse()?;
+        let tree: BlobId =
+            "6666666666666666666666666666666666666666666666666666666666666666".parse()?;
+        let data_loc = BlobLocation {
+            offset: 0,
+            length: 100,
+            uncompressed_length: None,
+        };
+        let tree_loc = BlobLocation {
+            offset: 100,
+            length: 50,
+            uncompressed_length: Some(NonZeroU32::new(80).unwrap()),
+        };
+        let entry = |blob_type, location| IndexEntry {
+            blob_type,
+            pack,
+            location,
+        };
+
+        let mut sizes = Vec::new();
+        for reverse in [false, true] {
+            for it in [IndexType::DataIds, IndexType::Full] {
+                let mut index_file: IndexFile = serde_json::from_str(MIXED).unwrap();
+                if reverse {
+                    index_file.packs[0].blobs.reverse();
+                }
+                // A second record of the same pack (a fragment in another
+                // index file) is kept, not merged away.
+                let mut fragment = index_file.packs[0].clone();
+                fragment.blobs.retain(|b| b.id == tree);
+                let mut collector = IndexCollector::new(it);
+                collector.extend(index_file.packs);
+                let index = collector.into_index();
+
+                assert!(index.has(BlobType::Data, &shared));
+                assert!(index.has(BlobType::Tree, &shared));
+                assert!(index.has(BlobType::Tree, &tree));
+                assert!(!index.has(BlobType::Data, &tree));
+                assert_eq!(
+                    index.get_id(BlobType::Tree, &shared),
+                    Some(entry(BlobType::Tree, tree_loc))
+                );
+                match it {
+                    IndexType::Full => assert_eq!(
+                        index.get_id(BlobType::Data, &shared),
+                        Some(entry(BlobType::Data, data_loc))
+                    ),
+                    IndexType::DataIds => {
+                        assert!(index.get_id(BlobType::Data, &shared).is_none());
+                    }
+                }
+                sizes.push((
+                    index.total_size(BlobType::Data),
+                    index.total_size(BlobType::Tree),
+                ));
+
+                let index = index.drop_data();
+                assert_eq!(
+                    index.get_ids(BlobType::Tree, &shared),
+                    vec![entry(BlobType::Tree, tree_loc)]
+                );
+                assert!(!index.has(BlobType::Data, &shared));
+
+                let mut collector = IndexCollector::new(it);
+                collector.extend(serde_json::from_str::<IndexFile>(MIXED).unwrap().packs);
+                collector.extend([fragment]);
+                assert_eq!(
+                    collector.into_index().get_ids(BlobType::Tree, &tree).len(),
+                    2
+                );
+            }
+        }
+        // Data: 100 + 37 + 36 fixed (mixed pack); tree: 50 + 41 + 30 + 37.
+        assert!(sizes.iter().all(|s| *s == (173, 158)));
         Ok(())
     }
 

@@ -115,21 +115,6 @@ impl IndexPack {
             .unwrap_or_else(|| PackHeaderRef::from_index_pack(self).pack_size())
     }
 
-    /// Returns the blob type of the pack.
-    ///
-    /// # Note
-    ///
-    /// Only packs with identical blob types are allowed.
-    #[must_use]
-    pub fn blob_type(&self) -> BlobType {
-        // TODO: This is a hack to support packs without blobs (e.g. when deleting unreferenced files)
-        if self.blobs.is_empty() {
-            BlobType::Data
-        } else {
-            self.blobs[0].tpe
-        }
-    }
-
     /// sets the time, but only if it is not already set
     pub fn set_time_if_unset(&mut self, time: Timestamp) {
         self.time = self.time.or(Some(time));
