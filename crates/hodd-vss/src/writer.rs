@@ -1,0 +1,361 @@
+//! Writer policy and its evaluation (§5). Portable and pure.
+
+use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
+
+/// Which writers matter. No default: the caller decides per host before the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterPolicy {
+    pub required: Vec<WriterSelector>,
+    pub others: OtherWriters,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriterSelector {
+    /// Writer class id (e.g. SQL Writer's).
+    Class(Guid),
+    /// Exact writer name (e.g. `"NTDS"`).
+    Name(String),
+}
+
+impl WriterSelector {
+    pub fn matches(&self, id: &WriterIdentity) -> bool {
+        match self {
+            WriterSelector::Class(g) => id.class_id == *g,
+            WriterSelector::Name(n) => id.name == *n,
+        }
+    }
+}
+
+/// Treatment of writers not named by any required selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherWriters {
+    Fail,
+    Warn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriterFinding {
+    /// A required selector matched no writer in the inventory.
+    MissingSelector(WriterSelector),
+    /// Inventoried, but absent from a phase's status.
+    MissingInstance {
+        identity: WriterIdentity,
+        phase: Phase,
+    },
+    /// Failed/unknown state or a failure HRESULT.
+    Failed(WriterStatus),
+    /// `GatherWriterStatus` (or reading its records) failed: health unknown.
+    StatusUnavailable { phase: Phase, error: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub fatal: Vec<WriterFinding>,
+    pub warnings: Vec<WriterFinding>,
+}
+
+impl Verdict {
+    /// Instance ids named by warnings: their statuses get `consistency_unverified`.
+    pub fn warned_instances(&self) -> Vec<Guid> {
+        self.warnings
+            .iter()
+            .filter_map(|f| match f {
+                WriterFinding::MissingInstance { identity, .. } => Some(identity.instance_id),
+                WriterFinding::Failed(s) => Some(s.identity.instance_id),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn healthy(phase: Phase, s: &WriterStatus) -> bool {
+    if s.failure.0 != 0 {
+        return false;
+    }
+    match s.state {
+        WriterState::Stable => true,
+        WriterState::WaitingForFreeze => phase == Phase::Prepare,
+        WriterState::WaitingForBackupComplete => {
+            matches!(phase, Phase::Snapshot | Phase::Complete)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates writer health for one phase. At `Phase::Inventory`, `statuses` is ignored and
+/// only the required selectors are checked against the inventory.
+pub fn decide(
+    policy: &WriterPolicy,
+    phase: Phase,
+    inventory: &[WriterIdentity],
+    statuses: &StatusReport,
+) -> Verdict {
+    let mut v = Verdict::default();
+    let mut required_ids: Vec<Guid> = Vec::new();
+    for sel in &policy.required {
+        let matched: Vec<_> = inventory.iter().filter(|i| sel.matches(i)).collect();
+        if matched.is_empty() {
+            v.fatal.push(WriterFinding::MissingSelector(sel.clone()));
+        }
+        required_ids.extend(matched.iter().map(|i| i.instance_id));
+    }
+    if phase == Phase::Inventory {
+        return v;
+    }
+    // After Complete the data is committed: everything is a warning.
+    let committed = phase == Phase::Complete;
+    let other_fatal = !committed && policy.others == OtherWriters::Fail;
+    let push = |v: &mut Verdict, required: bool, f: WriterFinding| {
+        if !committed && (required || other_fatal) {
+            v.fatal.push(f);
+        } else {
+            v.warnings.push(f);
+        }
+    };
+    let list = match statuses {
+        StatusReport::Collected(list) => list,
+        StatusReport::NotCollected => {
+            let f = WriterFinding::StatusUnavailable {
+                phase,
+                error: "not collected".into(),
+            };
+            push(&mut v, !required_ids.is_empty(), f);
+            return v;
+        }
+        StatusReport::Unavailable(e) => {
+            let f = WriterFinding::StatusUnavailable {
+                phase,
+                error: e.to_string(),
+            };
+            push(&mut v, !required_ids.is_empty(), f);
+            return v;
+        }
+    };
+    for id in inventory {
+        if !list
+            .iter()
+            .any(|s| s.identity.instance_id == id.instance_id)
+        {
+            let required = required_ids.contains(&id.instance_id);
+            push(
+                &mut v,
+                required,
+                WriterFinding::MissingInstance {
+                    identity: id.clone(),
+                    phase,
+                },
+            );
+        }
+    }
+    for s in list {
+        if !healthy(phase, s) {
+            let required = required_ids.contains(&s.identity.instance_id);
+            push(&mut v, required, WriterFinding::Failed(s.clone()));
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Error, ErrorKind, HResult};
+
+    fn g(n: u32) -> Guid {
+        Guid {
+            data1: n,
+            ..Guid::NIL
+        }
+    }
+
+    fn ident(inst: u32, class: u32, name: &str) -> WriterIdentity {
+        WriterIdentity {
+            instance_id: g(inst),
+            class_id: g(class),
+            name: name.into(),
+        }
+    }
+
+    fn status(id: &WriterIdentity, phase: Phase, state: WriterState, failure: i32) -> WriterStatus {
+        WriterStatus {
+            phase,
+            identity: id.clone(),
+            state,
+            raw_state: 0,
+            failure: HResult(failure),
+            consistency_unverified: false,
+        }
+    }
+
+    fn policy(required: Vec<WriterSelector>, others: OtherWriters) -> WriterPolicy {
+        WriterPolicy { required, others }
+    }
+
+    #[test]
+    fn healthy_states_per_phase() {
+        let a = ident(1, 10, "A");
+        let inv = vec![a.clone()];
+        let p = policy(vec![WriterSelector::Name("A".into())], OtherWriters::Fail);
+        let cases = [
+            (Phase::Prepare, WriterState::Stable, true),
+            (Phase::Prepare, WriterState::WaitingForFreeze, true),
+            (Phase::Prepare, WriterState::WaitingForBackupComplete, false),
+            (Phase::Snapshot, WriterState::WaitingForBackupComplete, true),
+            (Phase::Snapshot, WriterState::WaitingForFreeze, false),
+            (Phase::Snapshot, WriterState::Unknown, false),
+            (Phase::Snapshot, WriterState::FailedAtFreeze, false),
+        ];
+        for (phase, state, ok) in cases {
+            let r = StatusReport::Collected(vec![status(&a, phase, state, 0)]);
+            let v = decide(&p, phase, &inv, &r);
+            assert_eq!(v.fatal.is_empty(), ok, "{phase:?} {state:?}");
+        }
+        let r = StatusReport::Collected(vec![status(&a, Phase::Prepare, WriterState::Stable, 1)]);
+        assert_eq!(decide(&p, Phase::Prepare, &inv, &r).fatal.len(), 1);
+    }
+
+    #[test]
+    fn complete_phase_only_warns() {
+        let a = ident(1, 10, "A");
+        let p = policy(vec![WriterSelector::Name("A".into())], OtherWriters::Fail);
+        let r = StatusReport::Collected(vec![status(
+            &a,
+            Phase::Complete,
+            WriterState::FailedAtBackupComplete,
+            0,
+        )]);
+        let v = decide(&p, Phase::Complete, std::slice::from_ref(&a), &r);
+        assert!(v.fatal.is_empty());
+        assert_eq!(v.warnings.len(), 1);
+        let r = StatusReport::Collected(vec![status(
+            &a,
+            Phase::Complete,
+            WriterState::WaitingForBackupComplete,
+            0,
+        )]);
+        assert_eq!(decide(&p, Phase::Complete, &[a], &r), Verdict::default());
+    }
+
+    #[test]
+    fn required_missing_at_inventory() {
+        let p = policy(
+            vec![
+                WriterSelector::Name("NTDS".into()),
+                WriterSelector::Class(g(10)),
+            ],
+            OtherWriters::Warn,
+        );
+        let v = decide(
+            &p,
+            Phase::Inventory,
+            &[ident(1, 10, "SqlServerWriter")],
+            &StatusReport::NotCollected,
+        );
+        assert_eq!(
+            v.fatal,
+            vec![WriterFinding::MissingSelector(WriterSelector::Name(
+                "NTDS".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn required_missing_from_phase_status() {
+        let a = ident(1, 10, "A");
+        let b = ident(2, 20, "B");
+        let p = policy(vec![WriterSelector::Class(g(10))], OtherWriters::Warn);
+        let r = StatusReport::Collected(vec![status(&b, Phase::Prepare, WriterState::Stable, 0)]);
+        let v = decide(&p, Phase::Prepare, &[a.clone(), b], &r);
+        assert_eq!(
+            v.fatal,
+            vec![WriterFinding::MissingInstance {
+                identity: a,
+                phase: Phase::Prepare
+            }]
+        );
+    }
+
+    #[test]
+    fn multi_instance_class() {
+        let a1 = ident(1, 10, "SqlServerWriter");
+        let a2 = ident(2, 10, "SqlServerWriter");
+        let p = policy(vec![WriterSelector::Class(g(10))], OtherWriters::Warn);
+        let r = StatusReport::Collected(vec![
+            status(
+                &a1,
+                Phase::Snapshot,
+                WriterState::WaitingForBackupComplete,
+                0,
+            ),
+            status(&a2, Phase::Snapshot, WriterState::FailedAtFreeze, 0),
+        ]);
+        let v = decide(&p, Phase::Snapshot, &[a1, a2.clone()], &r);
+        assert_eq!(v.fatal.len(), 1);
+        assert!(matches!(&v.fatal[0], WriterFinding::Failed(s) if s.identity == a2));
+    }
+
+    #[test]
+    fn others_fail_vs_warn() {
+        let a = ident(1, 10, "A");
+        let r = StatusReport::Collected(vec![status(
+            &a,
+            Phase::Prepare,
+            WriterState::FailedAtPrepareBackup,
+            0,
+        )]);
+        let fail = decide(
+            &policy(vec![], OtherWriters::Fail),
+            Phase::Prepare,
+            std::slice::from_ref(&a),
+            &r,
+        );
+        assert_eq!(fail.fatal.len(), 1);
+        let warn = decide(
+            &policy(vec![], OtherWriters::Warn),
+            Phase::Prepare,
+            std::slice::from_ref(&a),
+            &r,
+        );
+        assert!(warn.fatal.is_empty());
+        assert_eq!(warn.warnings.len(), 1);
+        assert_eq!(warn.warned_instances(), vec![g(1)]);
+    }
+
+    #[test]
+    fn unknown_status() {
+        let a = ident(1, 10, "A");
+        let unavailable = || {
+            StatusReport::Unavailable(Error::new(ErrorKind::Com {
+                op: "GatherWriterStatus",
+                hr: HResult(0x8004_2409_u32 as i32),
+            }))
+        };
+        let req = policy(vec![WriterSelector::Name("A".into())], OtherWriters::Warn);
+        let v = decide(
+            &req,
+            Phase::Prepare,
+            std::slice::from_ref(&a),
+            &unavailable(),
+        );
+        assert_eq!(v.fatal.len(), 1);
+        assert!(matches!(
+            v.fatal[0],
+            WriterFinding::StatusUnavailable {
+                phase: Phase::Prepare,
+                ..
+            }
+        ));
+        let none_warn = policy(vec![], OtherWriters::Warn);
+        let v = decide(
+            &none_warn,
+            Phase::Prepare,
+            std::slice::from_ref(&a),
+            &unavailable(),
+        );
+        assert!(v.fatal.is_empty());
+        assert_eq!(v.warnings.len(), 1);
+        let none_fail = policy(vec![], OtherWriters::Fail);
+        let v = decide(&none_fail, Phase::Snapshot, &[a], &unavailable());
+        assert_eq!(v.fatal.len(), 1);
+    }
+}

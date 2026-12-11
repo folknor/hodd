@@ -1,0 +1,336 @@
+//! Source-root discovery, live mount topology, and mount verification in the shadow
+//! (§6.1, §6.2). Wide-string helpers.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+
+use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
+
+use super::sys::*;
+use crate::error::{Error, ErrorKind};
+use crate::path::{
+    BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_mount_reparse, wide_eq_ascii_ci,
+};
+use crate::plan::{SourceRoot, Topology};
+
+const BACKSLASH: u16 = b'\\' as u16;
+
+pub(crate) fn nul_terminated(s: &[u16]) -> Vec<u16> {
+    let mut v = s.to_vec();
+    v.push(0);
+    v
+}
+
+pub(crate) fn to_path(s: &[u16]) -> PathBuf {
+    PathBuf::from(OsString::from_wide(s))
+}
+
+pub(crate) fn lossy(s: &[u16]) -> String {
+    String::from_utf16_lossy(s)
+}
+
+/// Reads a NUL-terminated wide string.
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated UTF-16 string.
+pub(crate) unsafe fn from_pwstr(p: *const u16) -> Vec<u16> {
+    if p.is_null() {
+        return Vec::new();
+    }
+    let mut len = 0;
+    // SAFETY: caller guarantees NUL termination.
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(p, len).to_vec()
+    }
+}
+
+fn win32_err(op: &'static str, path: &[u16]) -> Error {
+    Error::new(ErrorKind::Win32 {
+        op,
+        path: Some(to_path(path)),
+        source: io::Error::last_os_error(),
+    })
+}
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: a valid handle we own.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Opens `path` without following a final reparse point, with no data access.
+fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
+    let z = nul_terminated(path);
+    // SAFETY: NUL-terminated path; null security attributes and template.
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(z.as_ptr()),
+            0,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32,
+            std::ptr::null_mut(),
+            OPEN_EXISTING as u32,
+            (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(win32_err("CreateFileW", path));
+    }
+    Ok(Handle(h))
+}
+
+/// §6.1: resolves one parsed root to its volume GUID path and volume-relative components.
+pub(crate) fn discover(root: &ParsedPath) -> Result<SourceRoot, Error> {
+    let original = root.original();
+    let drive = nul_terminated(&root.drive_root());
+    // SAFETY: NUL-terminated.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) };
+    if kind == DRIVE_REMOTE as u32 {
+        return Err(Error::new(ErrorKind::NotLocal {
+            root: to_path(&original),
+        }));
+    }
+    let h = open_no_follow(&root.verbatim())?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: buffer of the declared size for this information class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h.0,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if !ok.as_bool() {
+        return Err(win32_err("GetFileInformationByHandleEx", &original));
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT as u32 != 0 {
+        return Err(Error::new(ErrorKind::RootIsReparsePoint {
+            root: to_path(&original),
+        }));
+    }
+    let mut buf = vec![0u16; 512];
+    let final_path = loop {
+        // SAFETY: buffer length passed in characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                h.0,
+                PWSTR(buf.as_mut_ptr()),
+                buf.len() as u32,
+                VOLUME_NAME_GUID as u32,
+            )
+        } as usize;
+        if n == 0 {
+            return Err(win32_err("GetFinalPathNameByHandleW", &original));
+        }
+        if n < buf.len() {
+            break buf[..n].to_vec();
+        }
+        buf.resize(n + 1, 0);
+    };
+    let (volume, rel) = split_volume_path(&final_path).ok_or_else(|| {
+        Error::new(ErrorKind::Win32 {
+            op: "GetFinalPathNameByHandleW",
+            path: Some(to_path(&original)),
+            source: io::Error::new(io::ErrorKind::InvalidData, "not a volume GUID path"),
+        })
+    })?;
+    Ok(SourceRoot {
+        original: root.clone(),
+        volume,
+        rel,
+    })
+}
+
+/// `\\?\Volume{g}\a\b` → (`\\?\Volume{g}\`, [a, b]).
+fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
+    let close = p.iter().position(|&c| c == u16::from(b'}'))?;
+    let mut volume = p[..=close].to_vec();
+    volume.push(BACKSLASH);
+    let rest = p.get(close + 1..)?;
+    let rel = rest
+        .split(|&c| c == BACKSLASH)
+        .filter(|c| !c.is_empty())
+        .map(<[u16]>::to_vec)
+        .collect();
+    Some((volume, rel))
+}
+
+/// The live topology plus the requester's `IsVolumeSupported`.
+pub(crate) struct LiveTopology<'a> {
+    pub components: &'a IVssBackupComponents,
+}
+
+const MOUNT_BUF: usize = 32_768;
+
+impl Topology for LiveTopology<'_> {
+    type Error = Error;
+
+    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<u16>>, Error> {
+        let z = nul_terminated(volume);
+        let mut buf = vec![0u16; MOUNT_BUF];
+        // SAFETY: NUL-terminated root, buffer length in characters.
+        let h = unsafe {
+            FindFirstVolumeMountPointW(
+                PCWSTR(z.as_ptr()),
+                PWSTR(buf.as_mut_ptr()),
+                MOUNT_BUF as u32,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                return Ok(Vec::new());
+            }
+            return Err(Error::new(ErrorKind::Win32 {
+                op: "FindFirstVolumeMountPointW",
+                path: Some(to_path(volume)),
+                source: e,
+            }));
+        }
+        struct Find(HANDLE);
+        impl Drop for Find {
+            fn drop(&mut self) {
+                // SAFETY: a valid find handle we own.
+                let _ = unsafe { FindVolumeMountPointClose(self.0) };
+            }
+        }
+        let find = Find(h);
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: the API wrote a NUL-terminated string into `buf`.
+            out.push(unsafe { from_pwstr(buf.as_ptr()) });
+            // SAFETY: as above.
+            let ok = unsafe {
+                FindNextVolumeMountPointW(find.0, PWSTR(buf.as_mut_ptr()), MOUNT_BUF as u32)
+            };
+            if !ok.as_bool() {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                    return Ok(out);
+                }
+                return Err(Error::new(ErrorKind::Win32 {
+                    op: "FindNextVolumeMountPointW",
+                    path: Some(to_path(volume)),
+                    source: e,
+                }));
+            }
+        }
+    }
+
+    fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Error> {
+        let mut full = volume.to_vec();
+        full.extend_from_slice(folder);
+        if full.last() != Some(&BACKSLASH) {
+            full.push(BACKSLASH);
+        }
+        let z = nul_terminated(&full);
+        let mut buf = vec![0u16; 64];
+        // SAFETY: NUL-terminated input; buffer length in characters.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                PCWSTR(z.as_ptr()),
+                PWSTR(buf.as_mut_ptr()),
+                buf.len() as u32,
+            )
+        };
+        if !ok.as_bool() {
+            return Err(win32_err("GetVolumeNameForVolumeMountPointW", &full));
+        }
+        // SAFETY: NUL-terminated on success.
+        Ok(unsafe { from_pwstr(buf.as_ptr()) })
+    }
+
+    fn is_supported(&mut self, volume: &[u16]) -> Result<bool, Error> {
+        let mut z = nul_terminated(volume);
+        let mut supported = BOOL(0);
+        // SAFETY: NUL-terminated volume name; out pointer derived from a &mut.
+        let hr = unsafe {
+            self.components.IsVolumeSupported(
+                GUID::zeroed(),
+                z.as_mut_ptr(),
+                (&raw mut supported).cast_const(),
+            )
+        };
+        super::com::check("IsVolumeSupported", hr)?;
+        Ok(supported.as_bool())
+    }
+}
+
+/// §6.2: verifies every crossable edge in its parent shadow; mismatches become
+/// `Blocked(MountChanged)` with a warning.
+pub(crate) fn verify_edges(map: &mut ShadowMap, warnings: &mut Vec<String>) {
+    for edge in map.crossable_edges() {
+        match read_mount_target(&edge.shadow_folder) {
+            Ok(Some(sub)) if wide_eq_ascii_ci(&sub, &nt_volume_name(&edge.child)) => {}
+            outcome => {
+                let why = match outcome {
+                    Ok(Some(sub)) => format!("points to {}", lossy(&sub)),
+                    Ok(None) => "is not a mount point".to_string(),
+                    Err(e) => format!("could not be read: {e}"),
+                };
+                warnings.push(format!(
+                    "mount {} in the shadow {why}, expected {}; blocked",
+                    lossy(&edge.shadow_folder),
+                    lossy(&edge.child)
+                ));
+                map.block_edge(edge.volume, edge.edge, BlockReason::MountChanged);
+            }
+        }
+    }
+}
+
+/// `Ok(None)`: not a mount-point reparse point.
+fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
+    let h = open_no_follow(path)?;
+    let mut buf = vec![0u32; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / 4];
+    let mut returned = 0u32;
+    // SAFETY: output buffer of the given byte size; synchronous handle, no OVERLAPPED.
+    let ok = unsafe {
+        DeviceIoControl(
+            h.0,
+            FSCTL_GET_REPARSE_POINT as u32,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 4) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if !ok.as_bool() {
+        return Err(win32_err("DeviceIoControl(FSCTL_GET_REPARSE_POINT)", path));
+    }
+    let bytes: Vec<u8> = buf
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take(returned as usize)
+        .collect();
+    Ok(match parse_mount_reparse(&bytes) {
+        Some((tag, sub)) if tag == IO_REPARSE_TAG_MOUNT_POINT => Some(sub),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let (v, r) = split_volume_path(&w(r"\\?\Volume{abc}\a\b")).unwrap();
+        assert_eq!(v, w(r"\\?\Volume{abc}\"));
+        assert_eq!(r, vec![w("a"), w("b")]);
+        let (_, r) = split_volume_path(&w(r"\\?\Volume{abc}\")).unwrap();
+        assert!(r.is_empty());
+    }
+}

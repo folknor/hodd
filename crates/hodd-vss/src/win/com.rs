@@ -1,0 +1,238 @@
+//! COM apartment guard, process-wide security, and waiting on `IVssAsync` (§3, §4.3).
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows_core::HRESULT;
+
+use super::sys::*;
+use crate::error::{Error, ErrorKind, HResult};
+use crate::types::{CancelResult, ComSecurity};
+
+pub(crate) fn hres(hr: HRESULT) -> HResult {
+    HResult(hr.0)
+}
+
+pub(crate) fn com_err(op: &'static str, hr: HRESULT) -> Error {
+    Error::new(ErrorKind::Com { op, hr: hres(hr) })
+}
+
+/// Fails with `Com { op }` on a failure HRESULT.
+pub(crate) fn check(op: &'static str, hr: HRESULT) -> Result<(), Error> {
+    if hr.is_err() {
+        Err(com_err(op, hr))
+    } else {
+        Ok(())
+    }
+}
+
+/// Balances a successful `CoInitializeEx` (`S_OK` or `S_FALSE`). Must be dropped after every
+/// interface on this thread is released.
+pub(crate) struct ComGuard(());
+
+impl ComGuard {
+    pub fn init() -> Result<Self, Error> {
+        // SAFETY: plain FFI call on this thread; reserved pointer must be null.
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(ComGuard(()))
+        } else {
+            // RPC_E_CHANGED_MODE cannot happen on our fresh thread; any failure is an error.
+            Err(com_err("CoInitializeEx", hr))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful CoInitializeEx on this same thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+static SECURITY: OnceLock<i32> = OnceLock::new();
+
+/// Applies the COM security choice. Returns a warning to record, if any.
+pub(crate) fn security(choice: ComSecurity) -> Result<Option<String>, Error> {
+    match choice {
+        ComSecurity::HostManaged => Ok(None),
+        ComSecurity::LocalRequester => {
+            let hr = HRESULT(*SECURITY.get_or_init(|| {
+                // SAFETY: all pointer arguments are null/None as documented; -1 lets COM
+                // choose authentication services.
+                unsafe {
+                    CoInitializeSecurity(
+                        std::ptr::null_mut(),
+                        -1,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY as u32,
+                        RPC_C_IMP_LEVEL_IDENTIFY as u32,
+                        std::ptr::null(),
+                        EOAC_NONE as u32,
+                        std::ptr::null(),
+                    )
+                }
+                .0
+            }));
+            if hr == S_OK {
+                Ok(None)
+            } else if hr == RPC_E_TOO_LATE {
+                Ok(Some(
+                    "COM security already fixed by the process; policy unknown \
+                     (writer callbacks may fail with access-denied events)"
+                        .into(),
+                ))
+            } else {
+                Err(com_err("CoInitializeSecurity", hr))
+            }
+        }
+    }
+}
+
+/// Time budget: a whole-create deadline plus a per-phase limit (§4.1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Budget {
+    pub deadline: Instant,
+    pub phase: Duration,
+}
+
+impl Budget {
+    /// The deadline for the next async step, or `Timeout { cancel: None }` when the budget is
+    /// already gone (the step is then not started).
+    pub fn phase_deadline(&self, op: &'static str) -> Result<Instant, Error> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(Error::new(ErrorKind::Timeout { op, cancel: None }));
+        }
+        Ok((now + self.phase).min(self.deadline))
+    }
+
+    pub fn check(&self, op: &'static str) -> Result<(), Error> {
+        self.phase_deadline(op).map(|_| ())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Finished,
+    /// Definite operation failure.
+    Failed(HResult),
+    Cancelled,
+    TimedOut {
+        cancel: CancelResult,
+    },
+    Ambiguous {
+        call: &'static str,
+        hr: HResult,
+    },
+}
+
+impl WaitOutcome {
+    pub fn into_result(self, op: &'static str) -> Result<(), Error> {
+        let kind = match self {
+            WaitOutcome::Finished => return Ok(()),
+            WaitOutcome::Failed(hr) => ErrorKind::Async {
+                op,
+                call: "operation",
+                hr,
+            },
+            WaitOutcome::Cancelled => ErrorKind::Cancelled { op },
+            WaitOutcome::TimedOut { cancel } => ErrorKind::Timeout {
+                op,
+                cancel: Some(cancel),
+            },
+            WaitOutcome::Ambiguous { call, hr } => ErrorKind::Async { op, call, hr },
+        };
+        Err(Error::new(kind))
+    }
+}
+
+fn millis_until(deadline: Instant) -> u32 {
+    let ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    // INFINITE is u32::MAX: stay strictly below it.
+    u32::try_from(ms).unwrap_or(u32::MAX - 1).min(u32::MAX - 1)
+}
+
+/// Starts an async operation with `start` and waits for it within `budget`.
+pub(crate) fn run_async(
+    budget: &Budget,
+    op: &'static str,
+    start: impl FnOnce(*mut Option<IVssAsync>) -> HRESULT,
+) -> Result<WaitOutcome, Error> {
+    let phase_deadline = budget.phase_deadline(op)?;
+    let mut async_op: Option<IVssAsync> = None;
+    let hr = start(&mut async_op);
+    log::debug!("{op}: initiating call returned {}", hres(hr));
+    check(op, hr)?;
+    let async_op = async_op.ok_or_else(|| com_err(op, HRESULT(0x8000_4003_u32 as i32)))?;
+    Ok(wait(&async_op, op, phase_deadline))
+    // `async_op` is released here, on every path.
+}
+
+/// §4.3.
+pub(crate) fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> WaitOutcome {
+    // SAFETY: `a` is a live IVssAsync on this thread.
+    let hr = unsafe { a.Wait(millis_until(phase_deadline)) };
+    log::debug!("{op}: Wait returned {}", hres(hr));
+    if hr.is_err() {
+        return WaitOutcome::Ambiguous {
+            call: "Wait",
+            hr: hres(hr),
+        };
+    }
+    let mut status = HRESULT(0);
+    // SAFETY: valid out pointer; reserved argument may be null.
+    let hr = unsafe { a.QueryStatus(&mut status, None) };
+    log::debug!(
+        "{op}: QueryStatus returned {}, status {}",
+        hres(hr),
+        hres(status)
+    );
+    if hr.is_err() {
+        return WaitOutcome::Ambiguous {
+            call: "QueryStatus",
+            hr: hres(hr),
+        };
+    }
+    if status == VSS_S_ASYNC_FINISHED {
+        WaitOutcome::Finished
+    } else if status == VSS_S_ASYNC_CANCELLED {
+        WaitOutcome::Cancelled
+    } else if status.is_err() {
+        WaitOutcome::Failed(hres(status))
+    } else if status == VSS_S_ASYNC_PENDING {
+        // SAFETY: live interface.
+        let c = unsafe { a.Cancel() };
+        log::warn!("{op}: timed out; Cancel returned {}", hres(c));
+        if c == VSS_S_ASYNC_FINISHED {
+            return WaitOutcome::Finished;
+        }
+        let cancel = if c == S_OK {
+            CancelResult::Cancelled
+        } else if c == VSS_S_ASYNC_CANCELLED {
+            CancelResult::AlreadyCancelled
+        } else if c.is_err() && hres(c).is_vss_error() {
+            CancelResult::OperationFailed(hres(c))
+        } else {
+            CancelResult::Unknown(hres(c))
+        };
+        let mut after = HRESULT(0);
+        // SAFETY: as above. Logged only; never changes the outcome.
+        let q = unsafe { a.QueryStatus(&mut after, None) };
+        log::warn!(
+            "{op}: after Cancel, QueryStatus returned {}, status {}",
+            hres(q),
+            hres(after)
+        );
+        WaitOutcome::TimedOut { cancel }
+    } else {
+        // An unexpected success code: not a definite result.
+        WaitOutcome::Ambiguous {
+            call: "QueryStatus",
+            hr: hres(status),
+        }
+    }
+}

@@ -1,0 +1,344 @@
+//! §4.1 create steps and the §4.4 retry loop.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::time::{Duration, Instant};
+
+use windows_core::{BSTR, GUID, Interface};
+
+use super::com::{Budget, WaitOutcome, check, com_err, run_async};
+use super::status::{self, guid};
+use super::sys::*;
+use super::volume::{self, LiveTopology, from_pwstr, lossy, nul_terminated, to_path};
+use super::worker::{Creation, Session};
+use crate::error::{Error, ErrorKind};
+use crate::path::{BlockReason, ParsedPath, ShadowMap};
+use crate::plan::{self, PlanError, SourceRoot};
+use crate::types::{
+    CancelResult, Guid, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity,
+    WriterStatus, filetime_to_system_time,
+};
+use crate::writer::{WriterFinding, WriterPolicy, decide};
+
+/// Plain-data result of a successful create, handed to the caller's thread.
+#[derive(Debug)]
+pub(crate) struct Created {
+    pub set_id: Guid,
+    pub snapshots: Vec<Snapshot>,
+    pub skipped: Vec<(String, BlockReason)>,
+    pub map: ShadowMap,
+    pub inventory: Vec<WriterIdentity>,
+    pub writers: Vec<WriterStatus>,
+    pub writer_warnings: Vec<WriterFinding>,
+    pub warnings: Vec<String>,
+    pub attempts: u32,
+    pub prior_failures: Vec<Error>,
+}
+
+fn jitter_backoff() -> Duration {
+    let r = RandomState::new().build_hasher().finish();
+    Duration::from_millis(5_000 + r % 10_001)
+}
+
+/// Discovery, then attempts with retry, all within `opts.timeout`.
+pub(crate) fn create(
+    roots: &[ParsedPath],
+    opts: &SnapshotOptions,
+    mut warnings: Vec<String>,
+) -> Result<(Session, Created), Error> {
+    let budget = Budget {
+        deadline: Instant::now() + opts.timeout,
+        phase: opts.phase_timeout,
+    };
+    let sources = roots
+        .iter()
+        .map(volume::discover)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut prior = Vec::new();
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        // `attempt` has fully torn down its requester before returning an error.
+        match attempt(&sources, opts, &budget) {
+            Ok((session, mut created)) => {
+                warnings.append(&mut created.warnings);
+                created.warnings = warnings;
+                created.attempts = attempts;
+                created.prior_failures = prior;
+                return Ok((session, created));
+            }
+            Err(mut e) => {
+                if e.kind.is_retryable() && attempts <= opts.retries {
+                    let backoff = jitter_backoff();
+                    if Instant::now() + backoff < budget.deadline {
+                        log::warn!("VSS attempt {attempts} failed ({e}); retrying in {backoff:?}");
+                        std::thread::sleep(backoff);
+                        prior.push(e);
+                        continue;
+                    }
+                }
+                e.attempts = attempts;
+                e.prior_failures = prior;
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn attempt(
+    sources: &[SourceRoot],
+    opts: &SnapshotOptions,
+    budget: &Budget,
+) -> Result<(Session, Created), Error> {
+    budget.check("CreateVssBackupComponents")?;
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: valid out pointer.
+    let hr = unsafe { CreateVssBackupComponentsInternal(&mut raw) };
+    if hr == E_ACCESSDENIED {
+        return Err(Error::new(ErrorKind::AccessDenied));
+    }
+    check("CreateVssBackupComponents", hr)?;
+    if raw.is_null() {
+        return Err(com_err("CreateVssBackupComponents", hr));
+    }
+    // SAFETY: an owned, non-null IVssBackupComponents pointer from the constructor.
+    let components = unsafe { IVssBackupComponents::from_raw(raw) };
+    let mut session = Session::new(components);
+    match steps(&mut session, sources, opts, budget) {
+        Ok(created) => Ok((session, created)),
+        Err(mut e) => {
+            e.cleanup.extend(session.teardown());
+            Err(e)
+        }
+    }
+}
+
+fn apply_status(
+    policy: &WriterPolicy,
+    phase: Phase,
+    inventory: &[WriterIdentity],
+    report: StatusReport,
+    writers: &mut Vec<WriterStatus>,
+    warnings: &mut Vec<WriterFinding>,
+) -> Result<(), Error> {
+    let verdict = decide(policy, phase, inventory, &report);
+    if let StatusReport::Collected(list) = report {
+        writers.extend(list);
+    }
+    if !verdict.fatal.is_empty() {
+        return Err(Error::new(ErrorKind::Writers {
+            phase,
+            findings: verdict.fatal,
+        }));
+    }
+    warnings.extend(verdict.warnings);
+    Ok(())
+}
+
+fn steps(
+    session: &mut Session,
+    sources: &[SourceRoot],
+    opts: &SnapshotOptions,
+    budget: &Budget,
+) -> Result<Created, Error> {
+    let c = session.components();
+    // 2-4
+    budget.check("InitializeForBackup")?;
+    // SAFETY (all calls below): `c` is a live requester on its owning thread; out pointers are
+    // valid for the duration of each call.
+    check("InitializeForBackup", unsafe {
+        c.InitializeForBackup(&BSTR::new())
+    })?;
+    check("SetContext", unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
+    check("SetBackupState", unsafe {
+        c.SetBackupState(false, false, VSS_BT_COPY, false)
+    })?;
+
+    // 5-6
+    let inventory = status::inventory(&c, budget)?;
+    let verdict = decide(
+        &opts.writers,
+        Phase::Inventory,
+        &inventory,
+        &StatusReport::NotCollected,
+    );
+    if !verdict.fatal.is_empty() {
+        return Err(Error::new(ErrorKind::Writers {
+            phase: Phase::Inventory,
+            findings: verdict.fatal,
+        }));
+    }
+    let mut writer_warnings = verdict.warnings;
+
+    // 7-8: mount enumeration and support probing, per scope.
+    budget.check("IsVolumeSupported")?;
+    let plan = plan::plan(
+        sources,
+        opts.mounts,
+        opts.unsupported,
+        &mut LiveTopology { components: &c },
+    )
+    .map_err(|e| match e {
+        PlanError::Topology(e) => e,
+        PlanError::Unsupported { volume } => Error::new(ErrorKind::VolumeNotSupported {
+            volume: lossy(&volume),
+        }),
+        PlanError::MountCycle { volume } => Error::new(ErrorKind::MountCycle {
+            volume: lossy(&volume),
+        }),
+    })?;
+    let volumes = plan.snapshot_volumes();
+    if volumes.is_empty() {
+        return Err(Error::new(ErrorKind::NothingToSnapshot));
+    }
+
+    // 9
+    budget.check("StartSnapshotSet")?;
+    let mut set_id = GUID::zeroed();
+    check("StartSnapshotSet", unsafe {
+        c.StartSnapshotSet(&mut set_id)
+    })?;
+    session.set_id = set_id;
+
+    // 10
+    let mut snap_ids = Vec::with_capacity(volumes.len());
+    for &v in &volumes {
+        let mut name = nul_terminated(&plan.volumes[v].name);
+        let mut id = GUID::zeroed();
+        check("AddToSnapshotSet", unsafe {
+            c.AddToSnapshotSet(name.as_mut_ptr(), GUID::zeroed(), &mut id)
+        })?;
+        snap_ids.push((v, id));
+    }
+    #[cfg(feature = "fault-injection")]
+    {
+        let hold = crate::fault::hold_after_start();
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+    }
+
+    // 11-12
+    session.prepare_attempted = true;
+    run_async(budget, "PrepareForBackup", |p| unsafe {
+        c.PrepareForBackup(p)
+    })?
+    .into_result("PrepareForBackup")?;
+    #[cfg(feature = "fault-injection")]
+    if crate::fault::fail_after_prepare() {
+        return Err(com_err(
+            "fault-injection: after PrepareForBackup",
+            windows_core::HRESULT(0x8000_4005_u32 as i32),
+        ));
+    }
+    let mut writers = Vec::new();
+    let report = status::check_status(&c, budget, Phase::Prepare);
+    apply_status(
+        &opts.writers,
+        Phase::Prepare,
+        &inventory,
+        report,
+        &mut writers,
+        &mut writer_warnings,
+    )?;
+
+    // 13
+    budget.check("DoSnapshotSet")?;
+    session.creation = Creation::Unresolved;
+    let outcome = run_async(budget, "DoSnapshotSet", |p| unsafe { c.DoSnapshotSet(p) })?;
+    session.creation = match outcome {
+        WaitOutcome::Finished => Creation::Succeeded,
+        WaitOutcome::Failed(_)
+        | WaitOutcome::Cancelled
+        | WaitOutcome::TimedOut {
+            cancel: CancelResult::AlreadyCancelled | CancelResult::OperationFailed(_),
+        } => Creation::Failed,
+        _ => Creation::Unresolved,
+    };
+    outcome.into_result("DoSnapshotSet")?;
+
+    // 14
+    let report = status::check_status(&c, budget, Phase::Snapshot);
+    apply_status(
+        &opts.writers,
+        Phase::Snapshot,
+        &inventory,
+        report,
+        &mut writers,
+        &mut writer_warnings,
+    )?;
+
+    // 15
+    let mut snapshots = Vec::with_capacity(snap_ids.len());
+    let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
+    for (v, id) in snap_ids {
+        let (device, ticks) = snapshot_properties(&c, id)?;
+        let created = filetime_to_system_time(ticks).ok_or(ErrorKind::BadTimestamp { ticks })?;
+        snapshots.push(Snapshot {
+            volume: lossy(&plan.volumes[v].name),
+            snapshot_id: guid(&id),
+            device: to_path(&device),
+            created,
+        });
+        devices[v] = Some(device);
+    }
+    let mut map = ShadowMap::from_plan(&plan, |i| devices[i].clone());
+    let mut warnings = Vec::new();
+    volume::verify_edges(&mut map, &mut warnings);
+
+    let unverified: Vec<Guid> = crate::writer::Verdict {
+        fatal: Vec::new(),
+        warnings: writer_warnings.clone(),
+    }
+    .warned_instances();
+    for w in &mut writers {
+        w.consistency_unverified = unverified.contains(&w.identity.instance_id);
+    }
+    Ok(Created {
+        set_id: guid(&session.set_id),
+        snapshots,
+        skipped: plan
+            .skipped()
+            .into_iter()
+            .map(|(n, r)| (lossy(&n), r))
+            .collect(),
+        map,
+        inventory,
+        writers,
+        writer_warnings,
+        warnings,
+        attempts: 1,
+        prior_failures: Vec::new(),
+    })
+}
+
+/// (device path with one trailing `\`, creation timestamp ticks).
+fn snapshot_properties(c: &IVssBackupComponents, id: GUID) -> Result<(Vec<u16>, i64), Error> {
+    struct Free(*mut VSS_SNAPSHOT_PROP);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            // SAFETY: properties filled by a successful GetSnapshotProperties.
+            unsafe { VssFreeSnapshotPropertiesInternal(self.0) };
+        }
+    }
+    let mut prop = VSS_SNAPSHOT_PROP::default();
+    // SAFETY: valid out pointer.
+    check("GetSnapshotProperties", unsafe {
+        c.GetSnapshotProperties(id, &mut prop)
+    })?;
+    let free = Free(&raw mut prop);
+    // SAFETY: `free.0` points at the filled struct; fields are read by value (packed).
+    let (dev_ptr, ticks) = unsafe {
+        (
+            (*free.0).m_pwszSnapshotDeviceObject,
+            (*free.0).m_tsCreationTimestamp,
+        )
+    };
+    // SAFETY: VSS returns a NUL-terminated device name.
+    let mut device = unsafe { from_pwstr(dev_ptr) };
+    drop(free);
+    if device.last() != Some(&(b'\\' as u16)) {
+        device.push(u16::from(b'\\'));
+    }
+    Ok((device, ticks))
+}

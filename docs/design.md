@@ -1,0 +1,670 @@
+# hodd: design
+
+Backup tool for the Windows servers. Requirements: `~/Projects/mgmt/docs/backup-tool-research.md`
+§3, option B in §7, deployment in §8. The VSS requester is designed separately in
+[design-vss.md](design-vss.md) (`hodd-vss`); this document only uses its public API.
+
+Guiding goal: **repositories stay restic format so restic can restore them, and the work
+can go upstream to rustic.**
+
+Every substantive decision here was argued with codex (read-only reviewer) over three
+rounds; §13 records the disagreements and how they were resolved. File references point
+into `research/` (rustic_core 0.14.0, restic, rest-server).
+
+## 1. Shape: a binary on rustic_core as a library
+
+hodd is its own binary that depends on `rustic_core` and `rustic_backend` from crates.io.
+It is not a fork of rustic (the CLI), and not a shim that runs restic/rustic.
+
+The extension point, from the code:
+
+- `Repository::archive(&self, opts: &BackupOptions, src: &R, snap: SnapshotFile,
+  backup_paths: &[PathBuf])` (`rustic_core/crates/core/src/repository.rs:1711`) is public
+  and generic over `R: ReadSource` (`backend.rs:549`). Present since 0.12 ("make backup
+  generic over a ReadSource", #518).
+- `ReadSource` has two methods: `size()` and `entries()`, an iterator of
+  `RusticResult<ReadSourceEntry<Open>>`. `ReadSourceEntry { path, node, open }` has public
+  fields. The source decides the **path recorded in the snapshot** (tree placement), the
+  **`Node`** (name and metadata), and the **`ReadSourceOpen`** that yields a `Read`. So
+  hodd can read `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...` and record
+  `C:\...`, for any number of volumes. `--as-path` is not needed. It only supports one
+  path and does a prefix rewrite (`archiver.rs:169`).
+- `backup_paths` becomes `snapshot.paths` (used for parent grouping) and must be
+  non-empty (core indexes `[0]`). hodd keeps `backup_paths`, entry paths and node names
+  consistent.
+- `Node`, `NodeType` and `Metadata` are public via `rustic_core::repofile`
+  (`repofile.rs:157`).
+- Drive prefixes become a top-level `C` tree node (`blob/tree.rs:440` `comp_to_osstr`).
+  restic uses the same layout (`/C/Users/...`).
+- Per-entry scan/read errors are counted, not fatal: `SnapshotSummary.error_count`
+  (`archiver.rs:225`).
+- `Credentials::password(&str)` is public, so a password decrypted in-process never
+  touches argv, env or a plain file.
+
+Why not the alternatives:
+
+- **Shim:** restic already does VSS, Windows metadata and `--password-command`. That is
+  option A, which runs today. A shim around rustic would still lose ACLs. hodd earns its
+  maintenance cost through control of traversal, recorded paths, metadata, orchestration
+  and status, and none of that is available from outside a child process.
+- **Fork rustic (CLI):** we would carry its config/profile/TUI surface and rebase it
+  forever. Everything worth upstreaming (Windows source, generic attributes, locks) belongs
+  in rustic_core, and a CLI fork would need the same core work anyway. The only CLI piece
+  we want is hooks (`rustic/src/config/hooks.rs`, about 130 lines), and we reimplement it.
+- **Fork rustic_core:** not needed for M1/M2. M3 needs one small core change (§3). M4
+  needs locks (§7). Each is carried as a `[patch]` and offered upstream as its own PR (§9).
+
+## 2. Reading the source: `hodd-source`
+
+hodd implements its own `ReadSource` (`ShadowSource`) instead of wrapping `LocalSource`,
+because `LocalSource`:
+
+- opens with plain `File::open` (`backend/ignore.rs:237`), so SeBackupPrivilege does not
+  bypass DACLs;
+- fills no Windows metadata (`backend/ignore/mapper.rs:249-277`: `None`/0 everywhere);
+- matches excludes against the walked path (`ignore.rs:142`), which would be the shadow
+  path, not `C:\...`;
+- skips every depth-0 directory (`ignore.rs:311-314`), which loses the metadata of a
+  subdirectory root;
+- has an open type `OpenFile(PathBuf)` with a private field, so it can't be reused.
+
+```rust
+/// Where to read an original path from. Implemented for hodd_vss::path::ShadowMap
+/// (via ShadowMap::resolve, design-vss.md §6.3) and for LiveResolver (\\?\ + original).
+pub trait Resolver: Send + Sync {
+    fn resolve(&self, original: &Path) -> Resolved;
+}
+pub enum Resolved { Read(PathBuf), Blocked(String /* reason */), Outside }
+
+pub struct ShadowSource<R: Resolver> { roots: Vec<PathBuf /* original */>, resolver: R,
+                                       excludes: ExcludeSet, opts: SourceOptions }
+impl<R: Resolver> ReadSource for ShadowSource<R> { type Open = BackupFile; type Iter = ShadowWalk<R>; /* ... */ }
+pub struct BackupFile { read_path: PathBuf, expect: FileId }
+// open: FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+//       share READ|WRITE|DELETE (std OpenOptionsExt::custom_flags / share_mode)
+```
+
+The walker works in **original-path space**. It resolves each directory it is about to
+enumerate through the `Resolver`. Mount crossing, skipped volumes and `Blocked` edges come
+from hodd-vss (`MountPolicy::{Include, Block}`, design-vss.md §6.2). When the result is
+`Blocked`, hodd records the mount folder as an empty directory, does not descend, and adds
+a warning to status. A `Blocked` root is an error that counts towards exit 3. `Outside`
+can't happen for paths under a root and is treated as a bug.
+
+**Iterator contract** (from `archiver/tree.rs:83-119` and `archiver/parent.rs`):
+depth-first, each subtree contiguous, a directory before its descendants, logical paths
+unique, siblings ordered by the same `OsStr`/`Path` comparison the parent cursor uses.
+Consequences:
+
+- Roots are parsed with hodd-vss's `path::parse` (rejects relative, UNC, ADS, DOS device
+  names; drive letter case-folded, other components exact, so case-sensitive directories
+  stay correct). **Overlapping roots are rejected**. A lexical check catches the obvious
+  overlaps at config time. On Windows, at run time, the volume plus NTFS file id of every
+  root and of its ancestors is compared, which catches aliases (junctions, mount folders,
+  8.3 names) that string comparison can't see. Overlaps are never coalesced.
+- A subdirectory root (`D:\Shares\Timpex`) is emitted as a dir entry before its children,
+  so its ACL is kept. A drive root (`C:\`) is left to the synthesised `C` node. Test this
+  representation explicitly. Like restic, volume roots get no generic attributes.
+- Walk: an own recursive walker, not `ignore::WalkBuilder` (that walks one physical tree
+  and can't switch volumes mid-walk through the resolver). It enumerates a directory with
+  `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` on the resolved path,
+  collects the names, sorts them with `Path::cmp` order, and applies the exclusion matcher
+  to the **original** child path before descending or emitting.
+
+**Reparse points.** Never followed. The reparse tag comes from the enumeration data
+(`dwReserved0` when `FILE_ATTRIBUTE_REPARSE_POINT` is set):
+
+- `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
+- `IO_REPARSE_TAG_MOUNT_POINT` → a mount folder hodd-vss verified (crossed or `Blocked`
+  per the resolver), otherwise a junction, recorded as a symlink to its target. How restic
+  represents junctions has to be checked against a restic-made fixture before M3;
+- cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
+  `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
+  independent of the `onedrive` preset;
+- any other tag → metadata only, with a warning.
+
+**Live reads (no VSS) and races.** A shadow copy is immutable, so there is no TOCTOU
+there. On a live volume a directory could be swapped for a junction between enumeration
+and open. In M1 (live pilot) the protection is: the file open uses
+`FILE_FLAG_OPEN_REPARSE_POINT`, and the opened handle's file id must equal the enumerated
+one (`BackupFile.expect`), otherwise the entry is a counted error. The full fix, M2
+(before `vss = "preferred"` fallback is allowed in production), is handle-relative
+traversal: each directory is opened by `NtCreateFile` relative to its validated parent
+handle (`OBJECT_ATTRIBUTES.RootDirectory`, `FILE_OPEN_REPARSE_POINT`), its tag is checked
+before descent, and files are opened relative to that handle.
+
+**Metadata filled** (all from one handle, `GetFileInformationByHandleEx`):
+`mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = NTFS file id, `size`, `mode`. The
+mode is Go's `os.FileMode` encoding, as restic stores it: file `0o666` (`0o444` if
+read-only), directory `ModeDir` (`1<<31`) | `0o777`, symlink `ModeSymlink` (`1<<27`) |
+`0o777`. The node type (`dir`, `symlink`) is separate in rustic's `NodeType`. Check
+against a restic-made fixture. restic on
+Windows leaves inode 0 and sets ctime = mtime (`restic/internal/fs/stat_windows.go:21`);
+hodd collects the real values so its own parent matching is sound (§6.2).
+
+**Long paths:** all resolved read paths are `\\?\`-prefixed. Original paths are only names.
+
+**Not backed up:**
+
+- **Alternate data streams.** restic has no node format for them. Its metadata collectors
+  skip ADS paths (`restic/internal/fs/node_windows.go:95`, `:345`). Requirement §3.1 says
+  "ADS where needed". This is an **open requirements gap** (§12), not solved by format.
+- **Hard links.** Not detected. The node schema has `links`, but neither restic's Windows
+  stat path nor rustic's sets it.
+
+## 3. Windows metadata: restic generic attributes
+
+restic's node (`restic/internal/data/node.go:107-108`):
+
+```go
+ExtendedAttributes []ExtendedAttribute                      `json:"extended_attributes,omitempty"`
+GenericAttributes  map[GenericAttributeType]json.RawMessage `json:"generic_attributes,omitempty"`
+```
+
+Windows keys (`internal/data/node_windows.go:12-25`). Each value is `json.Marshal` of a
+non-nil field (`node.go:470-488`); absent attributes are omitted:
+
+| key | Go type | JSON value |
+|---|---|---|
+| `windows.creation_time` | `*syscall.Filetime` | `{"LowDateTime":u32,"HighDateTime":u32}`: low/high words of the 64-bit FILETIME (100 ns since 1601 UTC). `0x0123456789abcdef` → `{"LowDateTime":2309737967,"HighDateTime":19088743}` |
+| `windows.file_attributes` | `*uint32` | JSON number |
+| `windows.security_descriptor` | `*[]byte` | standard padded base64 of the binary self-relative SD |
+
+Collection rules (`internal/fs/node_windows.go:344-378`, `sd_windows.go:16-65`): nothing
+for volume roots; SD only for files and dirs. restic first tries the high flag set
+(owner, group, DACL, SACL, label, attribute, scope, backup, protected/unprotected
+DACL/SACL). On a privilege error it falls back to the low set (no SACL) once and for the
+rest of the process. Windows EAs go into
+the ordinary `extended_attributes` list (`ea_windows.go`) as name plus base64 value.
+
+**What rustic_core has:** `Metadata.extended_attributes` (`backend/node.rs:272`, same
+name/base64 shape), so **EAs need no core change**. `Node` (`node.rs:79`) has **no**
+`generic_attributes` and no catch-all. Serde drops the key on read and can't write it.
+
+**Why this can't be done from outside:** the archiver serialises a typed `Tree` of `Node`s
+before hashing and packing (`archiver/tree_archiver.rs:163-196`). The only external route
+would be to rebuild, hash, encrypt and repack trees and publish a second snapshot, which
+duplicates the storage pipeline. Rejected.
+
+**Core change (M3, upstream PR "node: preserve generic_attributes"):**
+
+```rust
+// rustic_core backend/node.rs, on Node (not Metadata)
+#[serde(default, deserialize_with = "deserialize_default_from_null",
+        skip_serializing_if = "BTreeMap::is_empty")]
+pub generic_attributes: BTreeMap<String, Box<serde_json::value::RawValue>>,
+```
+
+- `RawValue` keeps each value's tokens as restic wrote them (the enclosing map is
+  re-serialised). `serde_json::Value` would normalise unknown values. `RawValue` is not
+  `Eq`/`Ord`, so `Node`'s derived `PartialEq/Ord` become manual impls that compare the
+  map as `(key, raw str)` lexically. `null` and absent both mean empty.
+- Opaque to rustic_core: no Windows knowledge in core.
+- Upstream benefit: rustic today silently **drops** restic's Windows attributes in any
+  command that deserialises and re-serialises trees (rewrite, repair, merge). `copy`
+  copies tree blobs by id and is unaffected (`commands/copy.rs:118-168`).
+
+**hodd side** (`hodd-source::winattrs`, pure Rust, tested on Linux):
+
+```rust
+pub struct WindowsAttributes {
+    pub creation_time: Option<u64>,           // raw FILETIME
+    pub file_attributes: Option<u32>,
+    pub security_descriptor: Option<Vec<u8>>, // self-relative
+}
+impl WindowsAttributes {
+    pub fn to_generic(&self) -> BTreeMap<String, Box<RawValue>>;
+    pub fn from_generic(m: &BTreeMap<String, Box<RawValue>>) -> Result<(Self, Vec<String> /* unknown keys */)>;
+}
+```
+
+`hodd-source::win::meta` (cfg(windows)) collects them: a metadata handle opened with
+`READ_CONTROL | ACCESS_SYSTEM_SECURITY` (needs SeSecurityPrivilege) plus
+`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, `GetSecurityInfo` high-first
+with restic's fallback (counted in status, since a SACL-less backup should be visible), attributes and creation time from
+`FILE_BASIC_INFO`, EAs via `NtQueryEaFile` (port of restic's `ea_windows.go`, BSD-2,
+attributed).
+
+**Restore** of these attributes: restic (`nodeRestoreGenericAttributes`,
+`node_windows.go:191`) works as soon as the trees carry them. M3's acceptance gate is a
+restic restore on Windows that reproduces DACL/SACL/owner, attributes, creation time and
+EAs. A hodd restore that applies them is M6 and the natural upstream PR for rustic's
+`LocalDestination`.
+
+## 4. Configuration
+
+One TOML file, default `C:\ProgramData\hodd\hodd.toml`. The ACL on the file and the
+directory is SYSTEM + Administrators full control, inheritance off, set by the install
+script. Keys are kebab-case like rustic.
+
+```toml
+[repository]
+url = "rest:https://speilegg.<tailnet>.ts.net:8000/db/"
+password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
+password-format = "dpapi"          # dpapi (default) | plain (tests only)
+host = "db"                        # snapshot hostname; default: computer name, lower-case
+
+[backup]
+paths = ['C:\', 'D:\Shares\Timpex']
+vss = "required"                   # required | preferred | off
+vss-writers = "strict"             # strict | lenient | ["SqlServerWriter", ...]  -> hodd_vss::WriterPolicy
+max-runtime = "6h"                 # whole run, including hooks and cleanup
+cleanup-budget = "15m"             # reserved inside max-runtime
+vss-cleanup-timeout = "5m"         # bound on complete()/abort()
+no-start-after = "04:00-07:00"     # maintenance window on speilegg: refuse to start inside it (local time)
+tags = ["hodd"]                    # "hodd" and "hodd-run=<uuid>" are always added
+
+[exclude]
+presets = ["windows-system", "user-caches", "onedrive", "pst", "sql-data"]
+globs = ['D:\Timpex\Temp\**']
+if-present = [".nobackup"]
+larger-than = "50GiB"
+
+[[hook]]
+name = "sql-copy-only"
+when = "before-snapshot"           # before-snapshot | after-success | always-after
+command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
+           '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1']
+timeout = "1h"
+on-failure = "abort"               # abort | warn
+manifest = true                    # hook writes $HODD_MANIFEST: exact files it produced this run
+
+[status]
+file = 'C:\ProgramData\hodd\status.json'
+event-log = true
+```
+
+- Exclude globs are Windows paths. They are matched case-insensitively against the
+  original path with `globset` after normalising `\` → `/`. Matching is pure string code,
+  so it is tested on Linux.
+- Commands are argv arrays, never shell strings, and must hold no secrets (event 4688 logs
+  argv). Hooks get `HODD_RUN_ID`, `HODD_PHASE`, `HODD_RESULT` and `HODD_MANIFEST` in env,
+  never the password.
+- Manifest: a hook with `manifest = true` writes JSON `{"run_id": "...", "files":
+  [{"path": "C:\\HoddStage\\sql\\Timpex.bak", "size": 123, "kind": "sql", "db":
+  "Timpex"}]}` to `HODD_MANIFEST`. The hook knows which databases it was meant to back up,
+  so a missing database is the hook's failure, not something a glob would notice. A
+  missing or wrong-`run_id` manifest counts as a hook failure.
+- `hodd check-config` prints the compiled excludes and tests given paths against them.
+
+### 4.1 Presets (compiled in)
+
+- `windows-system`: `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `C:\Windows\Installer`,
+  `C:\Windows\WinSxS`, `C:\Windows\SoftwareDistribution\Download`, `C:\Windows\Temp`,
+  `*\$Recycle.Bin`, `*\System Volume Information`. On Windows also the entries of
+  `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read at run
+  time.
+- `user-caches`: `Users\*\AppData\Local\Temp`, Chrome/Edge/Firefox cache dirs,
+  `INetCache`, Office file cache.
+- `onedrive`: `Users\*\OneDrive*`.
+- `pst`: `**\*.pst`, `**\*.ost`.
+- `sql-data`: `**\*.mdf`, `**\*.ndf`, `**\*.ldf` (taken as native backups by the hook).
+
+## 5. Hooks: SQL and system state
+
+Hooks are scripts in `hooks/` (deployed to `C:\ProgramData\hodd\hooks\`), not built-in
+code. They differ per host, and the owner reviews PowerShell anyway (Sol review).
+
+- **SQL** (`sql-backup.ps1`): per database, `BACKUP DATABASE ... TO DISK =
+  '<stage>\<db>.<run_id>.bak.partial' WITH COPY_ONLY, CHECKSUM, INIT` (plus `COMPRESSION`
+  where the edition has it), then `RESTORE VERIFYONLY ... WITH CHECKSUM`, then rename to
+  `<db>.bak`, delete older ones, and write the manifest. A failed hook can't leave a stale
+  `.bak` that looks current: after commit, the worker looks up every manifest path in the
+  **committed snapshot tree** (`Repository::node_from_snapshot_and_path`,
+  `repository.rs:1536`) and requires a regular-file node with the manifest's size.
+  Otherwise the result is partial (exit 3). Verify
+  per instance that the hook's login (SYSTEM → `NT AUTHORITY\SYSTEM`) is sysadmin and that
+  the SQL service account can write the stage folder. Benchmark the daily full-copy churn
+  at about 100 Mbit/s (dedup helps less on compressed backups).
+- **System state** (DCs, `systemstate.ps1`): `wbadmin start systemstatebackup
+  -backupTarget:<vol>: -quiet`. Record the version id (`wbadmin get versions`) in hook
+  output. The whole `WindowsImageBackup` layout on the target is captured. Restore must be
+  proven: restore that folder to a scratch VM's volume, then `wbadmin get versions
+  -backupTarget` finds it and system-state recovery works (DSRM). Note: wbadmin refuses
+  some targets (critical volumes) without `AllowSSBToAnyVolume`; the target volume is
+  decided per DC.
+- Both hooks run **before** hodd's own VSS snapshot (they take their own consistency
+  points), serially, and never concurrently with option A's restic task during
+  coexistence (staggered schedules).
+
+## 6. Running
+
+### 6.1 Process model: supervisor + worker
+
+`hodd backup` is the **supervisor**. It owns the config, the run lock, hooks, the VSS
+`SnapshotSet`, the deadline and the single status writer. The archive runs in a
+**worker** child (`hodd worker`, same exe, hidden subcommand):
+
+- Job on the worker's stdin (JSON): repository url, password, roots as
+  original roots plus the serialised resolver state (the snapshot devices and mount
+  edges from `SnapshotSet::map()`, or "live"), serialisable exclude rules (compiled in
+  the worker),
+  tags incl. `hodd-run=<uuid>`, explicit parent id, privileges to enable.
+  The password goes through the anonymous pipe, never argv or env.
+- The worker writes newline-delimited JSON progress and a final result (snapshot id,
+  summary, errors) to stdout. The supervisor drains it concurrently.
+- The worker is put in a Job object at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job handle is not inheritable, and only the
+  stdio handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so the worker can't
+  outlive a crashed supervisor.
+- `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` is in the system-wide device
+  namespace. A same-token child can read it while the supervisor keeps the
+  `IVssBackupComponents` alive. To be verified in a real scheduled SYSTEM run (M2
+  acceptance).
+
+Why a child: on timeout the process that notifies VSS, runs always-after hooks and writes
+status has to survive the archive being stopped. rustic_core's archiver has no
+cancellation. Cancelling cooperatively by ending the iterator early is **rejected**: EOF
+adds no error and rustic_core would save a snapshot that looks complete.
+
+### 6.2 Run sequence
+
+1. Acquire the run lock (`C:\ProgramData\hodd\run.lock`, exclusive open; held → exit
+   11). Refuse to start inside the configured maintenance cutoff (`[backup]
+   no-start-after`, a daily time window, checked for **every** entry point, manual runs
+   included). Generate the run id and append it to `C:\ProgramData\hodd\runs.jsonl`
+   (state `started`) **before** anything else. This journal, not `status.json`, is the
+   record of unresolved runs.
+2. Reconcile: every journal entry still in `started` or `unknown` (a hard kill leaves
+   `started`) is looked up by its exact `hodd-run=<id>` tag. A match is recorded as
+   commit evidence only (`committed`, quality read from that snapshot's `summary`). No
+   match with a successful lookup → `not`. Lookup failure → stays unresolved for the next
+   run. Resolved entries feed `last_success`.
+3. `before-snapshot` hooks, each with its own timeout.
+4. VSS: `SnapshotSet::for_paths(paths, opts)` (`vss = required` → failure is exit 22;
+   `preferred` → live reads, `vss: "fallback"` in status).
+5. Parent selection: the newest snapshot with tag `hodd`, a `hodd-run=` tag that the
+   journal knows as committed-complete, the same host and the same `paths`, found by hodd
+   itself. The plain `hodd` tag alone is no provenance, since anyone can tag a restic
+   snapshot that way. `ParentOptions::default()` with `parents = vec![id.to_string()]`
+   (`Vec<String>`, `commands/backup.rs:58`), or `force = true` if none. **Never** a restic-made snapshot: restic on Windows records
+   inode 0 and ctime = mtime, and rustic treats inode 0 as a wildcard
+   (`archiver/parent.rs:177-182`), which could reuse stale content. `skip_if_unchanged =
+   false`, so every successful run publishes its run tag. Empty `parents` with
+   `force = false` would trigger rustic's own selection, so that combination is never
+   used.
+6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`.
+7. On the soft deadline: `TerminateProcess(worker)`, then wait (bounded, 2 min) for it to
+   exit. The worker may have published the snapshot and died before reporting, so
+   `commit = unknown`. If it still hasn't exited after 2 min (pending I/O), hodd does
+   **not** release VSS. It writes status `timeout` with `cleanup = "worker-stuck"`, skips
+   to step 10, and exits 20. Closing the job handle at process exit kills the worker, and
+   the non-persistent VSS set goes when the last reference is released (design-vss.md
+   §3.4 backstop).
+8. VSS: `complete()` if the worker reported a committed snapshot, else `abort()`. Both
+   join the VSS worker thread, which can hang in COM, so the supervisor calls them on a
+   helper thread and waits at most `vss-cleanup-timeout` (default 5 min). On expiry it
+   records `cleanup = "vss-unfinished"` and carries on. Process exit is the backstop.
+9. Worker-side, before reporting: verify the manifest files in the committed tree (§5).
+10. `after-success` hooks (if committed), then `always-after` hooks, inside the remaining
+    cleanup budget.
+11. Write status and the event log entry, then exit.
+
+The scheduled task's `ExecutionTimeLimit` = max-runtime + 30 min is the outer backstop
+(Task Scheduler kills the tree; the job object takes the worker with it).
+
+### 6.3 Exit codes
+
+restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-277`):
+
+| code | meaning |
+|---|---|
+| 0 | snapshot committed, complete |
+| 1 | fatal; `commit` = `not` or `unknown` (a snapshot POST can fail client-side after the server stored it) |
+| 3 | committed but partial: `error_count > 0`, a configured root missing or `Blocked`, a manifest file missing from the tree, or SD collection fell back to the low set |
+| 10 | repository does not exist: only on a definitive 404 for `config` from hodd's own probe (§7). rustic_backend maps any non-success to "missing" (`rustic_backend/src/rest.rs:235-249`) |
+| 11 | hodd's **local** run lock held (restic uses 11 for a repository lock) |
+| 12 | no key matches the password |
+| 20 | deadline hit; `commit` may be `unknown` |
+| 21 | a hook with `on-failure = "abort"` failed |
+| 22 | `vss = "required"` and the snapshot set failed |
+| 130 | interrupted (Ctrl-C / task stopped) |
+
+### 6.4 Status
+
+`status.json` is written atomically (temp in the same dir + `MoveFileEx` replace) by the
+supervisor only:
+
+```json
+{"version":1,"host":"db","run_id":"...","started":"...","finished":"...","exit_code":0,
+ "commit":"committed|not|unknown","quality":"complete|partial|null","cleanup":"ok|warnings",
+ "snapshot_id":"...","parent_id":"...","vss":"used|fallback|off",
+ "writers":[{"name":"SqlServerWriter","state":"stable"}],
+ "summary":{"files_new":0,"files_changed":0,"data_added":0,"error_count":0},
+ "errors":["first 20 messages"],
+ "hooks":[{"name":"sql-copy-only","ok":true,"secs":42}],
+ "artifacts":[{"path":"C:\\HoddStage\\sql\\Timpex.bak","in_snapshot":true}],
+ "unresolved_runs":[],
+ "last_success":{"time":"...","snapshot_id":"..."}}
+```
+
+`last_success` moves only for `commit = committed` and `quality = complete`. `hodd status
+--json [--max-age 24h]` prints the file and exits 0/1 for `scripts/check.sh` via `bin/win`.
+The **authoritative** freshness check runs on speilegg against the repository, because a
+compromised host can fake its own status file. `restic snapshots --json` drops rustic's
+`summary.error_count` (restic's `SnapshotSummary` has no such field,
+`restic/internal/data/snapshot.go:37`), so the check reads the **raw** snapshot file
+(`restic cat snapshot <id>`) and checks `summary.error_count == 0`, the `hodd-run` tag,
+and that the expected artifacts exist in the tree (`restic ls <id> <path>`). The
+expected-artifact list per host lives in the check's config on the management side, not
+on the host.
+
+Event log (M2): source `hodd`, Application log, one event per run (1000 ok, 1001 partial,
+1002 failed, 1003 timeout) with the status JSON as the message, collected by whistle.
+
+### 6.5 Privileges and task
+
+- Scheduled task as SYSTEM (`RunLevel` is meaningless for SYSTEM, so it isn't relied
+  on), created by a `ps/` script (Sol review), with explicit settings:
+  `MultipleInstancesPolicy = IgnoreNew`, `StartWhenAvailable = false` (no catch-up start
+  that could land in the maintenance window), `ExecutionTimeLimit` = max-runtime + 30 min,
+  `DisallowStartIfOnBatteries = false`. Lifetime guarantees come from the job object and
+  the `no-start-after` check (§6.2 step 1), not from task settings. The worker enables
+  SeBackupPrivilege and SeSecurityPrivilege (`AdjustTokenPrivileges`) before walking.
+- Acceptance: enumeration, metadata and reads under SYSTEM on a deny-ACL fixture
+  (Everyone: deny on a folder). The privileged open has to cover the directory walk too,
+  not just content reads.
+
+## 7. Repository, server and maintenance
+
+- One repository per host on speilegg's rest-server, `--append-only --private-repos`
+  (per-host user, so a host can't even read another host's repo; the URL alone is not
+  isolation). rest-server in append-only mode allows deletes only under `locks/`
+  (`rest-server/repo/repo.go:744`) and answers 403 to re-uploading an existing file.
+  rustic_backend's REST POST treats that 403 as an error (`rustic_backend/src/rest.rs:421`),
+  so a lost reply followed by a retry **surfaces as a failure**. For a pack or index that
+  fails the run (the next run re-uploads under new ids). For the snapshot file it means
+  `commit = unknown` and the run-tag reconciliation. The lost-reply test expects exactly
+  that. Teaching rustic_backend to treat 403-on-retry as success (after checking the
+  stored content matches) would be another upstream PR.
+- Repository-missing classification: rustic_backend's config probe throws the HTTP status
+  away (`rest.rs:235-249`). Before opening, hodd's supervisor makes its own `HEAD
+  <url>/config` with the same credentials and classifies 404 → exit 10, 401/403 → 1,
+  other → 1. The race between that probe and the open only matters if the repo is
+  deleted in between, which append-only rules out.
+- **rustic_core writes no lock files** (`backend.rs:50`: `FileType` has no lock variant).
+  So restic's prune can't see a hodd backup, and a backup that runs during prune can
+  dedup against blobs prune is deleting, which leaves a snapshot pointing at missing data.
+  Until M4:
+  - speilegg maintenance (`forget --prune`, `check --read-data-subset`) runs only in a
+    fixed window that starts after every host's latest possible deadline plus margin;
+  - the maintenance script stops rest-server gracefully (it drains on SIGTERM,
+    `rest-server/cmd/rest-server/main.go:228`), waits for it to exit, runs restic locally
+    on the dataset, then starts rest-server again. A client that survived the outage with
+    an index loaded before prune is the residual risk; max-runtime plus the task's
+    "do not start a new instance / don't run late" settings close it.
+- **M4:** restic-compatible locks in rustic_core (`FileType::Lock`, create/refresh/remove,
+  honour exclusive locks), as an upstream PR, so the window becomes defence in depth.
+- Prune/forget/check run on speilegg with restic (or rustic) and credentials that never
+  touch Windows.
+
+## 8. Passwords and keys
+
+- The repository password is a DPAPI blob (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE |
+  CRYPTPROTECT_UI_FORBIDDEN`, no entropy, since a constant entropy adds no secret) at
+  `password-file`.
+- `hodd password set` reads the password from stdin or a console prompt (never argv) and
+  writes the blob to a temp file that **already has** the SYSTEM/Administrators-only ACL,
+  then renames it into place.
+- Why machine scope: anyone who can read the blob can decrypt it, so the ACL is the
+  boundary. Only admins can read it, and an admin can become SYSTEM anyway, so
+  SYSTEM-user scope would add nothing and would make provisioning over SSH (an admin
+  user, not SYSTEM) awkward.
+- Protection against a compromised host comes from append-only + private repos + ZFS
+  snapshots, not from keeping the password secret. Each host has its own repository and
+  its own restic key (`key add`). The owner's key is never on a host. Separate keys
+  unlock the same master key, so they separate credentials, not data.
+
+## 9. Workspace and dependencies
+
+```
+hodd/
+  Cargo.toml                  # workspace, resolver 3, edition 2024
+  Cargo.lock                  # committed
+  crates/
+    hodd/                     # bin: cli, config, supervisor, worker, hooks, status, dpapi, eventlog, privileges
+    hodd-source/              # lib: ShadowSource, excludes+presets, path roots, winattrs (pure), win::meta (cfg(windows))
+    hodd-vss/                 # lib: VSS requester (design-vss.md)
+  tools/vss-bindgen/          # per design-vss.md
+  hooks/                      # sql-backup.ps1, systemstate.ps1
+  tests/                      # Linux integration: rest-server --append-only + restic
+```
+
+There are three crates on purpose. Excludes stay next to path translation, where the
+original-path semantics are defined. The pure `winattrs` codec is a module kept apart from
+the `cfg(windows)` collection. Pull it into its own crate only once a restore or an
+upstream consumer needs it.
+
+Versions are as found in `research/rustic_core` (0.14.0) and `research/rustic` (0.12.0)
+manifests:
+
+| crate | version | use |
+|---|---|---|
+| rustic_core | 0.14.0 | repository, archiver |
+| rustic_backend | 0.8.0, `default-features = false, features = ["rest"]` | REST backend (reqwest 0.13.2, rustls) |
+| clap | 4.5.57, `derive` | CLI |
+| serde / serde_json | 1.0.228 / 1.0.149 (`raw_value`) | config, status, job pipe, generic attrs |
+| toml | 1.0.3 | config |
+| globset | 0.4.18 | excludes |
+| jiff | 1 | times, durations |
+| anyhow / thiserror | 1.0.101 / 2.0.18 | errors |
+| log | 0.4.29 | logging |
+| windows / windows-core | 0.101.0 (as in design-vss.md) | DPAPI, privileges, SD/EA, job objects, event log |
+
+From M3: at the workspace root,
+`[patch.crates-io] rustic_core = { git = "https://github.com/<owner>/rustic_core", rev = "<sha>" }`.
+rustic_backend 0.8.0 depends on `rustic_core = "0"`, so the patch applies to both and
+they share one set of types. After each lock update, check that the resolved graph has a
+single `rustic_core` from the fork (`cargo tree -i rustic_core`, run through brokkr).
+Each core change (generic_attributes, locks) is its own upstream PR on the same patch
+line. The patch goes away when they land in a release.
+
+## 10. CLI
+
+```
+hodd backup        [--config PATH] [--dry-run] [--no-vss]     # the scheduled run (supervisor)
+hodd status        [--config PATH] [--json] [--max-age 24h]
+hodd password set  [--config PATH]                            # stdin/console -> DPAPI blob
+hodd init          [--config PATH]                            # owner only: init repo
+hodd snapshots     [--config PATH] [--json]                   # convenience listing
+hodd check-config  [--config PATH] [--test-path P ...]        # parse, show excludes, test paths
+hodd vss-test      [--config PATH]                            # create + abort a set, print writers
+hodd worker                                                   # hidden; job on stdin
+```
+
+Restore: restic (or rustic) until M6.
+
+## 11. Milestones (build order)
+
+1. **M1: live pilot on one host.** hodd-source with live reads (identity roots),
+   excludes and presets, DPAPI password, supervisor and worker, deadline, run lock, status
+   and exit codes, one SQL COPY_ONLY hook with its manifest checked in the committed
+   snapshot, parent selection. Runs as a SYSTEM task into a **disposable** append-only
+   repository next to option A. Acceptance: two runs (the second incremental); deny-ACL
+   fixture readable; `restic check`; `restic restore` of one file and of the `.bak`;
+   restore the `.bak` into a scratch SQL instance and run `DBCC CHECKDB`. Basic restic
+   interop is proven here, not later.
+2. **M2: VSS and event log.** hodd-vss wired in (`required|preferred|off`, writer policy,
+   writers in status), and handle-relative live traversal (§2) before `preferred`
+   fallback is allowed in production. Acceptance: open files read from the shadow copy in a real
+   scheduled SYSTEM worker child; Event Log entries seen by whistle.
+3. **M3: Windows metadata.** rustic_core `generic_attributes` patch (upstream PR), the
+   winattrs codec, SD/attributes/creation time/EA collection. Acceptance gate: `restic
+   restore` on Windows reproduces owner, DACL, SACL, attributes, creation time and EAs on
+   the deny-ACL and attribute fixtures.
+4. **M4: locks.** restic-compatible locks in rustic_core (upstream PR). The maintenance
+   window stays as defence in depth.
+5. **M5: rollout.** Production repository per host, db → hsv-db → DCs (system state hook)
+   → frafjord. Option A and Acronis stay until a whole-server restore from speilegg to a
+   scratch VM has succeeded.
+6. **M6: hodd restore** applying generic attributes (upstream to `LocalDestination`).
+
+## 12. Testable on Linux
+
+Linux's `PathBuf` doesn't parse drive prefixes (`C:` is a normal component there). So
+everything Windows-path-shaped is tested as strings/UTF-16 through hodd-vss's portable
+`path` module and hodd's own string matchers, and the supervisor's OS side (process
+spawn, job object, lock file) sits behind a small `Platform` trait with a Linux test
+implementation.
+
+- Config parsing, presets, exclude matching on Windows path strings.
+- Root parsing and lexical overlap rejection (expected: rejected); hodd-vss `ShadowMap`
+  (its own tests).
+- winattrs codec: golden JSON taken from a **restic-produced** Windows snapshot (one-time
+  fixture made on Windows with restic, then committed), plus round-trip and the FILETIME
+  example above.
+- ShadowSource with a test `Resolver` that maps `/orig/...` to a fixture dir: the snapshot
+  records the original paths; iterator ordering with empty dirs, odd names, a `Blocked`
+  subdirectory.
+- End-to-end: worker plus a supervisor using the Linux `Platform` against `rest-server
+  --append-only --private-repos` on localhost, then `restic check`, `restic ls`,
+  `restic restore`, `restic cat snapshot` (run tag, `error_count`), and a
+  parent/incremental run. Lost-reply test (a proxy that drops one response) expects a
+  surfaced failure and then a correct reconciliation.
+- Not on Linux, on a Windows Server 2022 scratch VM instead: the drive-tree layout (`/C/...`),
+  VSS, DPAPI, privileges, SD/EA collection, reparse handling, job objects, the production
+  supervisor, the event log, the SYSTEM task.
+
+## 13. Review record (codex)
+
+Round 1 (draft) → round 2 (resolutions) → round 3 (process model, parent, patch, layout).
+
+| # | codex objection | resolution |
+|---|---|---|
+| 1 | Shim dismissal overstated: restic already does VSS, metadata, password-command | Agreed; the justification is now control of traversal/paths/metadata/orchestration (§1) |
+| 2 | Iterator contract stricter than "sorted roots"; overlapping roots break it; skipping depth 0 loses root ACLs; `follow_links(false)` isn't a reparse policy | Overlaps rejected; subdirectory roots emitted; reparse policy and swap check (§2) |
+| 3 | `copy` doesn't drop generic attrs (copies blobs by id); RawValue needs explicit Eq/Ord and null handling | Claim corrected; manual Eq/Ord, null = empty (§3) |
+| 4 | `process::exit` watchdog skips cleanup, VSS completion, always-after hooks; commit can be ambiguous | Supervisor + worker child, cleanup budget, run-id tag reconciliation (§6) |
+| 5 | Aborting VSS while the worker still runs causes counted read errors → misleading partial snapshot | Worker is terminated and reaped **before** VSS release (§6.2 step 7-8) |
+| 6 | Exit 1 = "no snapshot" unsafe; 401/403 look like "repo missing" in rustic_backend; 11/12/130 semantics | `commit` field, own 404 classification, 11 documented as local lock (§6.3) |
+| 7 | rustic_core writes no locks: restic prune can't see hodd | Maintenance window + rest-server stopped during prune; M4 upstream locks (§7) |
+| 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent via `ParentOptions.parents`, `force` otherwise (§6.2) |
+| 9 | DPAPI machine scope: any reader decrypts; constant entropy is no secret | Kept machine scope (ACL is the boundary, admins can be SYSTEM anyway); entropy dropped; ACL set before rename (§8) |
+| 10 | M1 too big; interop proof belonged earlier; `.bak` must be in the **committed** snapshot; VERIFYONLY ≠ CHECKDB | M1 shrunk, interop + CHECKDB in M1 acceptance, event log to M2, ACL round-trip gates M3 (§11) |
+| 11 | `[patch]` must yield one rustic_core for both crates | Pin by rev, commit lock, check the tree (§9) |
+
+Round 4 (final pass over the rewritten doc) raised: lexical normalisation can't see
+aliases; ancestor-swap on live reads; use hodd-vss's `resolve`/`MountPolicy` names and
+bound `complete`/`abort`; Go mode bits and SD access rights; a glob + mtime can't prove
+fresh artifacts; restic's `snapshots --json` hides `error_count`; `running` status
+erases unknown commits; `hodd` tag isn't provenance; SYSTEM ignores RunLevel; rustic's
+REST backend treats a duplicate POST's 403 as an error; Linux `PathBuf` can't parse drive
+prefixes. All were adopted (§2, §3, §5, §6, §7, §12).
+
+Every recorded disagreement was resolved by adopting codex's point or by an argued
+compromise (#9). The round-4 additions were not argued further. They are **unverified
+design**, to be proven by their milestones' acceptance tests: handle-relative traversal,
+manifest checks, the run journal, junction/mode encoding against a restic fixture, and
+VSS cleanup bounds. The points left open are owner decisions (§14).
+
+## 14. Open questions (owner)
+
+- **ADS:** which data, if any, needs alternate data streams (requirement §3.1)? restic's
+  format has no place for them. Options: accept the loss, or store them as extra
+  `file:stream` nodes that restic would restore as odd-named files (breaks the "restic
+  restores it faithfully" goal).
+- SQL: full `COPY_ONLY` daily vs. adding differentials, given churn at about 100 Mbit/s.
+- wbadmin target volume per DC (critical-volume restriction).
+- The maintenance window's times versus each host's schedule and max-runtime.
+- Whether `hodd init` should exist at all, or repos are created only from plantasjen with
+  restic.

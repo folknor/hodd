@@ -1,0 +1,783 @@
+//! Original-path parsing and translation into shadow device paths (§6.3). Portable.
+//!
+//! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
+
+const BACKSLASH: u16 = b'\\' as u16;
+const SLASH: u16 = b'/' as u16;
+const COLON: u16 = b':' as u16;
+const DOT: u16 = b'.' as u16;
+const SPACE: u16 = b' ' as u16;
+
+/// Why a path was rejected by [`parse`]. After `parse`, a path has one meaning to both Win32
+/// and the mapper; everything ambiguous is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PathError {
+    #[error("path is empty")]
+    Empty,
+    #[error("path is relative")]
+    Relative,
+    #[error("drive-relative paths (`C:x`, `C:`) are not accepted")]
+    DriveRelative,
+    #[error("UNC paths are not accepted (remote sources are unsupported)")]
+    Unc,
+    #[error("device namespace paths (`\\\\.\\`) are not accepted")]
+    DeviceNamespace,
+    #[error("`\\\\?\\GLOBALROOT` paths are not accepted")]
+    GlobalRoot,
+    #[error("volume GUID paths are not accepted as source roots in v1")]
+    VolumeGuid,
+    #[error("`\\\\?\\` prefix not followed by a drive-absolute path")]
+    UnsupportedVerbatim,
+    #[error("path contains a NUL character")]
+    Nul,
+    #[error("forward slashes are not accepted; use `\\`")]
+    ForwardSlash,
+    #[error("`:` after the drive (alternate data stream) is not accepted")]
+    Stream,
+    #[error("component is a reserved DOS device name")]
+    ReservedName,
+    #[error("`.` and `..` components are not accepted")]
+    DotComponent,
+    #[error("empty path component")]
+    EmptyComponent,
+    #[error("component ends in `.` or space (Win32 would rewrite it)")]
+    TrailingDotOrSpace,
+    #[error("component contains a character Win32 does not allow in names")]
+    InvalidChar,
+}
+
+/// A validated drive-absolute path: `X:\c1\c2...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPath {
+    /// Upper-case ASCII drive letter.
+    drive: u16,
+    components: Vec<Vec<u16>>,
+}
+
+impl ParsedPath {
+    pub fn drive(&self) -> u16 {
+        self.drive
+    }
+
+    pub fn components(&self) -> &[Vec<u16>] {
+        &self.components
+    }
+
+    /// Caller spelling without a trailing separator (`C:\` for the drive root), with the
+    /// drive letter upper-cased.
+    pub fn original(&self) -> Vec<u16> {
+        let mut out = vec![self.drive, COLON, BACKSLASH];
+        join_into(&mut out, &self.components);
+        out
+    }
+
+    /// `\\?\` + [`ParsedPath::original`]: the spelling used for the no-follow open.
+    pub fn verbatim(&self) -> Vec<u16> {
+        let mut out: Vec<u16> = r"\\?\".encode_utf16().collect();
+        out.extend(self.original());
+        out
+    }
+
+    /// `X:\`, for `GetDriveTypeW`.
+    pub fn drive_root(&self) -> Vec<u16> {
+        vec![self.drive, COLON, BACKSLASH]
+    }
+}
+
+fn join_into(out: &mut Vec<u16>, comps: &[Vec<u16>]) {
+    for (i, c) in comps.iter().enumerate() {
+        if i > 0 {
+            out.push(BACKSLASH);
+        }
+        out.extend_from_slice(c);
+    }
+}
+
+fn starts_with_ascii_ci(s: &[u16], prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.iter()
+            .zip(prefix.bytes())
+            .all(|(&a, b)| u8::try_from(a).is_ok_and(|a| a.eq_ignore_ascii_case(&b)))
+}
+
+fn eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| ascii_upper(x) == ascii_upper(y))
+}
+
+fn ascii_upper(c: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+fn is_ascii_letter(c: u16) -> bool {
+    (u16::from(b'a')..=u16::from(b'z')).contains(&c)
+        || (u16::from(b'A')..=u16::from(b'Z')).contains(&c)
+}
+
+/// Parses a caller-supplied source root or walker path (§6.3).
+pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
+    if p.is_empty() {
+        return Err(PathError::Empty);
+    }
+    if p.contains(&0) {
+        return Err(PathError::Nul);
+    }
+    if p.contains(&SLASH) {
+        return Err(PathError::ForwardSlash);
+    }
+    let mut rest = p;
+    if rest.starts_with(&[BACKSLASH, BACKSLASH]) {
+        if starts_with_ascii_ci(rest, r"\\?\") {
+            let after = &rest[4..];
+            if starts_with_ascii_ci(after, r"UNC\") {
+                return Err(PathError::Unc);
+            }
+            if starts_with_ascii_ci(after, r"GLOBALROOT") {
+                return Err(PathError::GlobalRoot);
+            }
+            if starts_with_ascii_ci(after, "Volume{") {
+                return Err(PathError::VolumeGuid);
+            }
+            if after.len() >= 3
+                && is_ascii_letter(after[0])
+                && after[1] == COLON
+                && after[2] == BACKSLASH
+            {
+                rest = after;
+            } else {
+                return Err(PathError::UnsupportedVerbatim);
+            }
+        } else if starts_with_ascii_ci(rest, r"\\.\") {
+            return Err(PathError::DeviceNamespace);
+        } else {
+            return Err(PathError::Unc);
+        }
+    }
+    if rest.len() >= 2 && is_ascii_letter(rest[0]) && rest[1] == COLON {
+        if rest.len() == 2 || rest[2] != BACKSLASH {
+            return Err(PathError::DriveRelative);
+        }
+    } else {
+        return Err(PathError::Relative);
+    }
+    let drive = ascii_upper(rest[0]);
+    let tail = &rest[3..];
+    let mut components = Vec::new();
+    if !tail.is_empty() {
+        let parts: Vec<&[u16]> = tail.split(|&c| c == BACKSLASH).collect();
+        let last = parts.len() - 1;
+        for (i, part) in parts.into_iter().enumerate() {
+            if part.is_empty() {
+                if i == last && i > 0 {
+                    break; // one trailing separator
+                }
+                return Err(PathError::EmptyComponent);
+            }
+            check_component(part)?;
+            components.push(part.to_vec());
+        }
+    }
+    Ok(ParsedPath { drive, components })
+}
+
+const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+
+fn check_component(c: &[u16]) -> Result<(), PathError> {
+    if c == [DOT] || c == [DOT, DOT] {
+        return Err(PathError::DotComponent);
+    }
+    if c.contains(&COLON) {
+        return Err(PathError::Stream);
+    }
+    if c.iter()
+        .any(|&ch| ch < 0x20 || "<>\"|?*".encode_utf16().any(|x| x == ch))
+    {
+        return Err(PathError::InvalidChar);
+    }
+    if matches!(c.last(), Some(&DOT) | Some(&SPACE)) {
+        return Err(PathError::TrailingDotOrSpace);
+    }
+    let stem_end = c.iter().position(|&ch| ch == DOT).unwrap_or(c.len());
+    let stem = &c[..stem_end];
+    let stem_trimmed = {
+        let mut s = stem;
+        while let Some((&SPACE, head)) = s.split_last() {
+            s = head;
+        }
+        s
+    };
+    let reserved_plain = RESERVED.iter().any(|r| {
+        let r: Vec<u16> = r.encode_utf16().collect();
+        eq_ascii_ci(stem_trimmed, &r)
+    });
+    let reserved_numbered = stem_trimmed.len() == 4
+        && (starts_with_ascii_ci(stem_trimmed, "COM") || starts_with_ascii_ci(stem_trimmed, "LPT"))
+        && (u16::from(b'0')..=u16::from(b'9')).contains(&stem_trimmed[3]);
+    if reserved_plain || reserved_numbered {
+        return Err(PathError::ReservedName);
+    }
+    Ok(())
+}
+
+/// Why a subtree may not be read through the shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockReason {
+    /// `MountPolicy::Block`.
+    MountPolicy,
+    /// The source root's own volume was skipped (`UnsupportedVolume::Skip`).
+    VolumeSkipped,
+    /// A mounted child volume is unsupported by VSS and was skipped.
+    VolumeUnsupported,
+    /// The mount point in the parent shadow did not match the live topology.
+    MountChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeState {
+    Crossable,
+    Blocked(BlockReason),
+}
+
+/// The result of [`ShadowMap::resolve`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...`. Valid only while the
+    /// snapshot set lives: the device disappears when the set is completed or aborted.
+    Shadow(Vec<u16>),
+    /// The path is at or below a mount (or a skipped root) that must not be read: the
+    /// caller must not descend, and must not fall back to the live path.
+    Blocked {
+        mount: Vec<u16>,
+        reason: BlockReason,
+    },
+    /// Under no source root.
+    Outside,
+}
+
+#[derive(Debug, Clone)]
+struct RootEntry {
+    drive: u16,
+    original: Vec<Vec<u16>>,
+    volume: usize,
+    rel: Vec<Vec<u16>>,
+}
+
+#[derive(Debug, Clone)]
+struct VolumeEntry {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    name: Vec<u16>,
+    /// Device path with one trailing `\`; `None` = not snapshotted.
+    device: Option<Vec<u16>>,
+    skip_reason: BlockReason,
+    mounts: Vec<MountEdge>,
+}
+
+#[derive(Debug, Clone)]
+struct MountEdge {
+    folder: Vec<Vec<u16>>,
+    child: usize,
+    state: EdgeState,
+}
+
+/// Maps original paths under the source roots to shadow device paths.
+#[derive(Debug, Clone, Default)]
+pub struct ShadowMap {
+    roots: Vec<RootEntry>,
+    volumes: Vec<VolumeEntry>,
+}
+
+/// A crossable mount edge to be verified in the parent shadow (§6.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct EdgeCheck {
+    pub volume: usize,
+    pub edge: usize,
+    /// Parent device + folder, without a trailing separator.
+    pub shadow_folder: Vec<u16>,
+    /// Expected child volume name, `\\?\Volume{g}\`.
+    pub child: Vec<u16>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ShadowMap {
+    /// Builds the map from a plan; `device(i)` gives the shadow device of planned volume `i`
+    /// (with one trailing `\`), or `None` when it was not snapshotted.
+    pub(crate) fn from_plan(
+        plan: &crate::plan::Plan,
+        mut device: impl FnMut(usize) -> Option<Vec<u16>>,
+    ) -> Self {
+        let volumes = plan
+            .volumes
+            .iter()
+            .enumerate()
+            .map(|(i, v)| VolumeEntry {
+                name: v.name.clone(),
+                device: if v.snapshot { device(i) } else { None },
+                skip_reason: v.skip_reason.unwrap_or(BlockReason::VolumeSkipped),
+                mounts: v
+                    .edges
+                    .iter()
+                    .map(|e| MountEdge {
+                        folder: e.folder.clone(),
+                        child: e.child,
+                        state: e.state,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let roots = plan
+            .roots
+            .iter()
+            .map(|r| RootEntry {
+                drive: r.original.drive(),
+                original: r.original.components().to_vec(),
+                volume: r.volume,
+                rel: r.rel.clone(),
+            })
+            .collect();
+        ShadowMap { roots, volumes }
+    }
+
+    pub(crate) fn crossable_edges(&self) -> Vec<EdgeCheck> {
+        let mut out = Vec::new();
+        for (vi, v) in self.volumes.iter().enumerate() {
+            let Some(device) = &v.device else { continue };
+            for (ei, e) in v.mounts.iter().enumerate() {
+                if e.state != EdgeState::Crossable {
+                    continue;
+                }
+                let mut shadow_folder = device.clone();
+                join_into(&mut shadow_folder, &e.folder);
+                out.push(EdgeCheck {
+                    volume: vi,
+                    edge: ei,
+                    shadow_folder,
+                    child: self.volumes[e.child].name.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn block_edge(&mut self, volume: usize, edge: usize, reason: BlockReason) {
+        self.volumes[volume].mounts[edge].state = EdgeState::Blocked(reason);
+    }
+}
+
+impl ShadowMap {
+    /// Resolves an original path (spelled as the caller registered the root, plus names the
+    /// walker enumerated) into its shadow path.
+    pub fn resolve(&self, original: &[u16]) -> Result<Resolution, PathError> {
+        let p = parse(original)?;
+        let comps = p.components();
+        // Longest matching root: drive letter ASCII-folded (parse upper-cases it), other
+        // components exact.
+        let root = self
+            .roots
+            .iter()
+            .filter(|r| r.drive == p.drive() && comps.starts_with(&r.original))
+            .max_by_key(|r| r.original.len());
+        let Some(root) = root else {
+            return Ok(Resolution::Outside);
+        };
+        let suffix = &comps[root.original.len()..];
+        let spelling = |consumed_suffix: usize| {
+            let mut out = vec![root.drive, COLON, BACKSLASH];
+            let mut all = root.original.clone();
+            all.extend_from_slice(&suffix[..consumed_suffix.min(suffix.len())]);
+            join_into(&mut out, &all);
+            out
+        };
+        let mut vol = root.volume;
+        if self.volumes[vol].device.is_none() {
+            return Ok(Resolution::Blocked {
+                mount: spelling(0),
+                reason: self.volumes[vol].skip_reason,
+            });
+        }
+        let mut rem: Vec<Vec<u16>> = root.rel.clone();
+        rem.extend_from_slice(suffix);
+        // Number of components of `rem` that belong to the root's rel (not to the suffix).
+        let rel_len = root.rel.len();
+        let mut consumed = 0usize; // components of the original rem consumed by crossings
+        loop {
+            let v = &self.volumes[vol];
+            let hit = v
+                .mounts
+                .iter()
+                .filter(|e| !e.folder.is_empty() && rem[consumed..].starts_with(&e.folder))
+                .max_by_key(|e| e.folder.len());
+            let Some(edge) = hit else { break };
+            consumed += edge.folder.len();
+            let mount = spelling(consumed.saturating_sub(rel_len));
+            match edge.state {
+                EdgeState::Blocked(reason) => return Ok(Resolution::Blocked { mount, reason }),
+                EdgeState::Crossable => {
+                    vol = edge.child;
+                    if self.volumes[vol].device.is_none() {
+                        return Ok(Resolution::Blocked {
+                            mount,
+                            reason: self.volumes[vol].skip_reason,
+                        });
+                    }
+                }
+            }
+        }
+        let mut out = self.volumes[vol].device.clone().expect("checked above");
+        join_into(&mut out, &rem[consumed..]);
+        Ok(Resolution::Shadow(out))
+    }
+}
+
+#[cfg(windows)]
+pub use self::win_path::ResolvedPath;
+
+#[cfg(windows)]
+mod win_path {
+    use super::{BlockReason, PathError, Resolution, ShadowMap};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    /// [`Resolution`] with `PathBuf`s.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ResolvedPath {
+        /// Valid only while the snapshot set lives.
+        Shadow(PathBuf),
+        Blocked {
+            mount: PathBuf,
+            reason: BlockReason,
+        },
+        Outside,
+    }
+
+    fn to_path(w: Vec<u16>) -> PathBuf {
+        PathBuf::from(OsString::from_wide(&w))
+    }
+
+    impl ShadowMap {
+        pub fn resolve_path(&self, p: &Path) -> Result<ResolvedPath, PathError> {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            Ok(match self.resolve(&wide)? {
+                Resolution::Shadow(s) => ResolvedPath::Shadow(to_path(s)),
+                Resolution::Blocked { mount, reason } => ResolvedPath::Blocked {
+                    mount: to_path(mount),
+                    reason,
+                },
+                Resolution::Outside => ResolvedPath::Outside,
+            })
+        }
+    }
+}
+
+/// Parses an `FSCTL_GET_REPARSE_POINT` output buffer into (tag, substitute name) for a
+/// mount-point reparse buffer. Returns `None` for truncated or malformed data.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_mount_reparse(buf: &[u8]) -> Option<(u32, Vec<u16>)> {
+    let u16_at =
+        |o: usize| -> Option<u16> { Some(u16::from_le_bytes(buf.get(o..o + 2)?.try_into().ok()?)) };
+    let tag = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?);
+    let sub_off = usize::from(u16_at(8)?);
+    let sub_len = usize::from(u16_at(10)?);
+    let start = 16 + sub_off;
+    let bytes = buf.get(start..start + sub_len)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let name = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    Some((tag, name))
+}
+
+/// `\\?\Volume{g}\` → `\??\Volume{g}\`, the substitute-name spelling of a mount point.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
+    let mut out = win32.to_vec();
+    if out.len() >= 4 && starts_with_ascii_ci(&out, r"\\?\") {
+        out[1] = u16::from(b'?');
+        out[2] = u16::from(b'?');
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wide_eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
+    eq_ascii_ci(a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::tests::{FakeTopo, plan_for};
+    use crate::{MountPolicy, UnsupportedVolume};
+
+    pub(crate) fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn ok(s: &str) -> ParsedPath {
+        parse(&w(s)).unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn err(s: &str) -> PathError {
+        parse(&w(s)).expect_err(s)
+    }
+
+    #[test]
+    fn accepted_forms() {
+        assert_eq!(ok(r"C:\").original(), w(r"C:\"));
+        assert_eq!(ok(r"c:\Data\x").original(), w(r"C:\Data\x"));
+        assert_eq!(ok(r"\\?\C:\Data").original(), w(r"C:\Data"));
+        assert_eq!(ok(r"C:\Data\").original(), w(r"C:\Data"));
+        assert_eq!(ok(r"C:\Data\").verbatim(), w(r"\\?\C:\Data"));
+        assert_eq!(ok(r"C:\Data").verbatim(), w(r"\\?\C:\Data"));
+        assert_eq!(ok(r"C:\").verbatim(), w(r"\\?\C:\"));
+        assert_eq!(
+            ok(r"C:\a.b\cone.d\COM\LPTX\Comfort.txt").components().len(),
+            5
+        );
+        // ill-formed UTF-16 round-trips
+        let mut lone = w(r"C:\x");
+        lone.push(0xD800);
+        assert_eq!(parse(&lone).unwrap().original(), lone);
+    }
+
+    #[test]
+    fn rejected_forms() {
+        use PathError::*;
+        let cases: &[(&str, PathError)] = &[
+            ("", Empty),
+            (r"Data\x", Relative),
+            (r"\Data", Relative),
+            ("C:", DriveRelative),
+            ("C:x", DriveRelative),
+            (r"\\server\share\x", Unc),
+            (r"\\?\UNC\server\share", Unc),
+            (r"\\.\C:\x", DeviceNamespace),
+            (r"\\?\GLOBALROOT\Device\X", GlobalRoot),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\x",
+                VolumeGuid,
+            ),
+            (r"\\?\C:", UnsupportedVerbatim),
+            ("C:/Data", ForwardSlash),
+            (r"C:\Data/x", ForwardSlash),
+            (r"C:\file.txt:stream", Stream),
+            (r"C:\a:b\c", Stream),
+            (r"C:\CON", ReservedName),
+            (r"C:\x\con.txt", ReservedName),
+            (r"C:\nul", ReservedName),
+            (r"C:\Aux.tar.gz", ReservedName),
+            (r"C:\com1", ReservedName),
+            (r"C:\LPT9.log", ReservedName),
+            (r"C:\COM0", ReservedName),
+            (r"C:\a\.\b", DotComponent),
+            (r"C:\a\..\b", DotComponent),
+            (r"C:\a\\b", EmptyComponent),
+            (r"C:\\", EmptyComponent),
+            (r"C:\a\\", EmptyComponent),
+            (r"C:\a.", TrailingDotOrSpace),
+            (r"C:\a \b", TrailingDotOrSpace),
+            (r"C:\a?b", InvalidChar),
+            (r"C:\a*", InvalidChar),
+        ];
+        for (s, e) in cases {
+            assert_eq!(&err(s), e, "{s}");
+        }
+        assert_eq!(
+            parse(&[u16::from(b'C'), COLON, BACKSLASH, u16::from(b'a'), 0]),
+            Err(Nul)
+        );
+    }
+
+    #[test]
+    fn reparse_buffer_parsing() {
+        let name = w(r"\??\Volume{abc}\");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // data length (unused)
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // sub offset
+        buf.extend_from_slice(&((name.len() * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&((name.len() * 2 + 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        for c in &name {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0, 0]);
+        assert_eq!(parse_mount_reparse(&buf), Some((0xA000_0003, name)));
+        assert_eq!(parse_mount_reparse(&buf[..20]), None);
+        assert_eq!(
+            nt_volume_name(&w(r"\\?\Volume{abc}\")),
+            w(r"\??\Volume{abc}\")
+        );
+    }
+
+    const V1: &str = r"\\?\Volume{11111111-0000-0000-0000-000000000000}\";
+    const V2: &str = r"\\?\Volume{22222222-0000-0000-0000-000000000000}\";
+    const V3: &str = r"\\?\Volume{33333333-0000-0000-0000-000000000000}\";
+
+    fn dev(i: usize) -> Option<Vec<u16>> {
+        Some(w(&format!(
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy{}\",
+            i + 1
+        )))
+    }
+
+    fn shadow(s: &str) -> Resolution {
+        Resolution::Shadow(w(s))
+    }
+
+    fn map(
+        topo: &mut FakeTopo,
+        roots: &[(&str, &str, &str)],
+        mounts: MountPolicy,
+        unsupported: UnsupportedVolume,
+    ) -> ShadowMap {
+        let plan = plan_for(topo, roots, mounts, unsupported).expect("plan");
+        ShadowMap::from_plan(&plan, dev)
+    }
+
+    fn res(m: &ShadowMap, p: &str) -> Resolution {
+        m.resolve(&w(p)).unwrap()
+    }
+
+    #[test]
+    fn resolve_basic_longest_match_and_folding() {
+        let mut topo = FakeTopo::default();
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, r"Data"), (r"C:\Data\Deep", V2, r"")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        assert_eq!(
+            res(&m, r"C:\Data"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data")
+        );
+        assert_eq!(
+            res(&m, r"c:\Data\a\b.txt"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\a\b.txt")
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\Deep\x"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\x")
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\Deep\"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\")
+        );
+        // exact non-drive components
+        assert_eq!(res(&m, r"C:\data\x"), Resolution::Outside);
+        assert_eq!(res(&m, r"C:\DataX"), Resolution::Outside);
+        assert_eq!(res(&m, r"D:\Data"), Resolution::Outside);
+        assert_eq!(m.resolve(&w("C:/Data")), Err(PathError::ForwardSlash));
+    }
+
+    #[test]
+    fn resolve_mounts_two_hop_and_block() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        topo.mount(V2, r"inner\m2\", V3);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m1"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\")
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m1\f"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\f")
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m1\inner\m2\z"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\z")
+        );
+
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Block,
+            UnsupportedVolume::Fail,
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m1\f"),
+            Resolution::Blocked {
+                mount: w(r"C:\Data\m1"),
+                reason: BlockReason::MountPolicy
+            }
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\m")
+        );
+    }
+
+    #[test]
+    fn resolve_mount_changed_and_skipped() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        topo.unsupported(V3);
+        let mut m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data"), (r"E:\", V3, "")],
+            MountPolicy::Include,
+            UnsupportedVolume::Skip,
+        );
+        let edges = m.crossable_edges();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(
+            edges[0].shadow_folder,
+            w(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\m1")
+        );
+        assert_eq!(edges[0].child, w(V2));
+        m.block_edge(edges[0].volume, edges[0].edge, BlockReason::MountChanged);
+        assert_eq!(
+            res(&m, r"C:\Data\m1"),
+            Resolution::Blocked {
+                mount: w(r"C:\Data\m1"),
+                reason: BlockReason::MountChanged
+            }
+        );
+        assert_eq!(
+            res(&m, r"E:\x"),
+            Resolution::Blocked {
+                mount: w(r"E:\"),
+                reason: BlockReason::VolumeSkipped
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_unsupported_child_blocked() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        topo.unsupported(V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Skip,
+        );
+        assert_eq!(
+            res(&m, r"C:\Data\m1\q"),
+            Resolution::Blocked {
+                mount: w(r"C:\Data\m1"),
+                reason: BlockReason::VolumeUnsupported
+            }
+        );
+    }
+}

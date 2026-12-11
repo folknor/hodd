@@ -1,0 +1,106 @@
+//! Windows integration tests. Every test is `#[ignore]`: run explicitly with
+//! `-- --ignored` on an elevated test VM, never first on a production server.
+//! Fixtures (VHDX mounts, exclusive-open files, SQL host) are described in
+//! docs/design-vss.md §10; tests needing a fixture read its location from the environment and
+//! are skipped when it is unset.
+#![cfg(windows)]
+
+use std::path::PathBuf;
+
+use hodd_vss::path::ResolvedPath;
+use hodd_vss::{
+    ComSecurity, DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy,
+};
+
+fn opts() -> SnapshotOptions {
+    SnapshotOptions::new(
+        ComSecurity::LocalRequester,
+        WriterPolicy {
+            required: Vec::new(),
+            others: OtherWriters::Warn,
+        },
+    )
+}
+
+fn temp_root() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vss-fixture");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+#[ignore = "needs an elevated Windows VM"]
+fn exclusive_file_reads_frozen_content() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = temp_root();
+    let file = root.join("locked.txt");
+    std::fs::write(&file, b"frozen").unwrap();
+    let mut held = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let set = SnapshotSet::for_paths(&[&root], &opts()).expect("create");
+    held.write_all(b"-changed-after").unwrap();
+    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).unwrap() else {
+        panic!("not resolved into the shadow");
+    };
+    assert_eq!(std::fs::read(&shadow).unwrap(), b"frozen");
+    let n = set.snapshots().len() as i32;
+    let done = set.complete();
+    done.notify.expect("BackupComplete");
+    assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
+}
+
+#[test]
+#[ignore = "needs an elevated Windows VM"]
+fn drop_without_finish_cleans_up() {
+    let set = SnapshotSet::for_paths(&[temp_root()], &opts()).expect("create");
+    let device = set.snapshots()[0].device.clone();
+    drop(set);
+    // The worker cleans up on its own; give it time, then the device must be gone.
+    for _ in 0..60 {
+        if std::fs::metadata(&device).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    panic!("shadow device still present after drop");
+}
+
+#[test]
+#[ignore = "needs an elevated Windows VM"]
+fn inventory_contains_system_writer() {
+    // Fixture assertion for the configured VM, not a general truth.
+    let set = SnapshotSet::for_paths(&[temp_root()], &opts()).expect("create");
+    assert!(set.inventory().iter().any(|w| w.name == "System Writer"));
+    set.abort().expect("abort");
+}
+
+#[test]
+#[ignore = "needs an elevated Windows VM with the C -> V1 -> V2 VHDX fixture"]
+fn two_hop_mount_resolves_to_child_shadow() {
+    let Ok(dir) = std::env::var("HODD_VSS_MOUNT_FIXTURE") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let set = SnapshotSet::for_paths(&[&dir], &opts()).expect("create");
+    assert!(set.snapshots().len() >= 3);
+    let inner = dir.join("v1").join("v2").join("probe.txt");
+    match set.map().resolve_path(&inner).unwrap() {
+        ResolvedPath::Shadow(p) => assert!(std::fs::metadata(p).is_ok()),
+        other => panic!("{other:?}"),
+    }
+    set.abort().expect("abort");
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "needs an elevated Windows VM"]
+fn failure_after_prepare_aborts() {
+    hodd_vss::fault::set_fail_after_prepare(true);
+    let err = SnapshotSet::for_paths(&[temp_root()], &opts()).expect_err("injected");
+    hodd_vss::fault::set_fail_after_prepare(false);
+    assert!(err.cleanup.is_empty(), "{:?}", err.cleanup);
+}

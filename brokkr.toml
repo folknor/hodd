@@ -1,0 +1,9 @@
+project = "hodd"
+
+# Lint the Windows-only code of hodd-vss from Linux (clippy/rustdoc, no linking).
+# Needs `rustup target add x86_64-pc-windows-msvc`.
+[[lint_sweep]]
+name = "windows-msvc"
+packages = ["hodd-vss"]
+target = "x86_64-pc-windows-msvc"
+features = ["fault-injection"]

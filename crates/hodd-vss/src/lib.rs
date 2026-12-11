@@ -1,0 +1,47 @@
+//! Windows Volume Shadow Copy (VSS) requester.
+//!
+//! Creates a writer-coordinated (`VSS_CTX_BACKUP`, `VSS_BT_COPY`, non-component mode) shadow
+//! copy set of the volumes holding a list of source roots, resolves original paths to shadow
+//! paths, reports writer status, and tears the set down. It reads no file data itself.
+//!
+//! What it promises is a writer-coordinated *filesystem* snapshot: no component selection,
+//! so no VSS-based application restore.
+//!
+//! # Walker contract
+//!
+//! - Keep the original path alongside the translated one: there is no reverse translation.
+//! - Never read a [`path::Resolution::Blocked`] subtree, and never fall back to the live path.
+//! - Reparse points other than the verified mount edges the map crosses itself are stored as
+//!   links and never followed in the shadow.
+//! - Shadow device paths expire with the set: signal [`SnapshotSet::complete`] only after the
+//!   backup is committed to its destination.
+//! - Opening directories through the shadow needs `FILE_FLAG_BACKUP_SEMANTICS`; bypassing file
+//!   ACLs additionally needs `SeBackupPrivilege` enabled by the caller.
+//!
+//! The process must run as Administrator or Backup Operator, natively (not under WOW64).
+//!
+//! The requester API ([`SnapshotSet`]) exists only on Windows; paths, errors, options and the
+//! writer policy are portable.
+
+mod error;
+mod hresult_names;
+pub mod path;
+// Planning is driven by the Windows requester; on other targets only its tests use it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod plan;
+mod types;
+mod writer;
+
+#[cfg(feature = "fault-injection")]
+pub mod fault;
+
+#[cfg(windows)]
+mod win;
+
+pub use error::{CleanupIssue, Error, ErrorKind, HResult};
+pub use path::BlockReason;
+pub use types::*;
+pub use writer::{OtherWriters, Verdict, WriterFinding, WriterPolicy, WriterSelector, decide};
+
+#[cfg(windows)]
+pub use win::SnapshotSet;
