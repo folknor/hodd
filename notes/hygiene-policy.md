@@ -20,18 +20,6 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
    inline instead.
 ```
 
-## POL-002 - "Worker is gone" is a convention spread over five booleans
-
-`worker_stuck`, `stuck`, `stopped`, `started` and `fatal` decide the commit state, and the
-`Commit::Unknown if started else Not` rule is written three times in `run_worker`.
-`release_vss` trusts `worker_stuck`. Proposed fix: `run_worker` returns a `WorkerOutcome`,
-a pure function maps it to `(Commit, Quality, Exit)` (unit-testable without processes), and
-`release_vss` takes a `&WorkerGone` token that only a reaped child can produce. The
-deadline, stuck and interrupt-during-worker paths have no e2e coverage. A
-`HODD_FAKE_WORKER_HANG` and a configurable reap timeout would give them some. Related: the
-`Msg::Started` meaning carries the `Commit::Unknown` decision, and a comment at the `send`
-site would protect it. (hodd-run)
-
 ## POL-014 - Ambient clock, randomness, environment and process identity
 
 - **hodd:** `Uuid::new_v4`, `Timestamp::now` (supervisor twice, `Entry::new`,
@@ -79,8 +67,9 @@ repo-datapath, vss-tooling, hodd-source)
 - Supervisor stdout reader: `lines()` has no length cap, and the mpsc channel is unbounded.
 - Open directory handles: every `BackupFile` holds its parent's `Arc` handle, bounded only by
   hodd-repo's read-ahead. Directory listings are held whole per stack level.
-- In-flight chunk memory is about `chunk_max × workers × readahead` across three
-  core-count-sized pools (see the HOST entry on parallelism).
+- In-flight chunk memory is about `chunk_max` times the pariter windows, now fixed caps in
+  hodd-repo `parallelism.rs` rather than core-count-sized; nothing bounds the chunk size
+  itself beyond the repository's chunker settings.
 
 (hodd-operator, hodd-run, repo-storage, repo-datapath, hodd-source)
 

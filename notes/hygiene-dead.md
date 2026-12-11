@@ -25,18 +25,3 @@ existing lint report the rest. The evidence below is the hunters' repo-wide grep
    inline instead.
 ```
 
-## DEAD-001 - `IndexedFull` state and its blob cache
-
-`Repository::to_indexed`, `into_indexed_with_index`, `IndexedFull`, `IndexedFullStatus`,
-`BytesWeighter`, `get_blob_cached`, `get_index_entry`, the cache constants with their TODO,
-the `quick_cache` dependency, and `IndexType::Full`/`GlobalIndex::new`. hodd uses only
-`to_indexed_ids`. This is upstream restore support. Confirm against the M6 plan before
-deleting, or keep it on purpose and say so in the README. (repo-storage)
-
-## DEAD-002 - Index-state transitions and tree lookups
-
-`drop_index`, `drop_data_from_index`, `into_indexed_tree`, `IndexedTreesStatus`,
-`GlobalIndex::drop_data`/`into_index` (which sleeps 100 ms and then `expect`s the `Arc` is
-free), `Index::drop_data`, `get_tree`, and `node_from_path` on both `Repository` and `Tree`.
-hodd uses `node_from_snapshot_and_path`. Repo-datapath asks to verify against the artifacts
-path before deleting. Same M6 caveat. (repo-storage, repo-datapath)

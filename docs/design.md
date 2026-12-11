@@ -359,7 +359,8 @@ attributed).
 **Restore** of these attributes: restic (`nodeRestoreGenericAttributes`,
 `node_windows.go:191`) works as soon as the trees carry them. M3's acceptance gate is a
 restic restore on Windows that reproduces DACL/SACL/owner, attributes, creation time and
-EAs. A hodd restore that applies them is M6, on `hodd-repo`'s `LocalDestination`.
+EAs. A hodd restore that applies them is M6; `hodd-repo` carries no restore code, so M6
+builds it, including the full index of data blob locations a restore reads through.
 
 ## 4. Configuration
 
@@ -620,7 +621,9 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    cannot be determined, the check uses UTC and logs a warning saying so. Generate the
    run id and append it to `C:\ProgramData\hodd\runs.jsonl`
    (state `started`) **before** anything else. This journal, not `status.json`, is the
-   record of unresolved runs.
+   record of unresolved runs. The journal is read straight after that append, so every
+   status the run writes, including one for a run that fails before it reaches the
+   repository, carries `last_success` and `unresolved_runs` from it.
 2. Reconcile: every journal entry still in `started` or `unknown` (a hard kill leaves
    `started`) is looked up by its exact `hodd-run=<id>` tag. A match is recorded as
    commit evidence only (`committed`, quality read from that snapshot's `summary`). No
@@ -662,14 +665,16 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    path with exit 20.
 7. On the soft deadline: `TerminateProcess(worker)`, then wait (bounded, 2 min) for it to
    exit. The worker may have published the snapshot and died before reporting, so
-   `commit = unknown`. If it still hasn't exited after 2 min (pending I/O), hodd does
-   **not** release VSS. It writes status `timeout` with `cleanup = "worker-stuck"`, skips
+   `commit` follows the worker-ending rule in the M1 notes below (usually `unknown`).
+   If it still hasn't exited after 2 min (pending I/O), hodd does **not** release VSS. It writes status `timeout` with `cleanup = "worker-stuck"`, skips
    to step 10, and exits 20. The supervisor closes the worker's job handle before that
    wait, so the job's kill-on-close is already in effect, and the non-persistent VSS set
    goes when the last reference is released (design-vss.md §3.4 backstop). The same
    applies whenever the worker's exit cannot be confirmed: a failed wait, or a failed job
    assignment or job hand-off at start (the child is then killed and waited for with the
-   same bound).
+   same bound). The supervisor treats the worker as unconfirmed from the moment it tries
+   to spawn it until it holds proof of the direct child's exit; this is enough because the
+   worker reads every shadow path itself and starts no processes.
 8. VSS: `complete()` if the worker reported a committed snapshot, else `abort()`. Both
    join the VSS worker thread, which can hang in COM, so the supervisor calls them on a
    helper thread and waits at most `vss-cleanup-timeout` (default 5 min). On expiry it
@@ -689,9 +694,12 @@ As built (M1):
   journal entry and leave `status.json` untouched, since another run owns it or nothing
   ran. Every later failure writes status.
 - The worker sends `committed` the moment `archive` returns, before the manifest check,
-  so a crash afterwards still counts as committed (partial). A worker failure after the
-  walk started is `commit = unknown` (the snapshot POST may have landed), before it
-  `not`.
+  so a crash afterwards still counts as committed (partial); a final result naming the
+  snapshot counts too. Every worker ending (failure, no report, deadline, Ctrl-C) uses one
+  rule: `commit = not` needs proof that no snapshot can exist, which is a dry run or a
+  worker output read and decoded to its end without `started`. The worker writes
+  `started` before the archive and stops if it cannot. Anything else is `commit = unknown`
+  (the snapshot POST may have landed).
 - The manifest check reopens the repository in the worker: the index loaded before the
   backup does not know the new trees.
 - Reads that recover through another indexed pack copy or through the store after an
@@ -720,8 +728,8 @@ As built (M1):
   is the 8-character short form, which M1 recorded by mistake).
 - Journal damage (a malformed line, such as a torn write, or one that is not UTF-8) is a
   status warning naming the line number; the readable entries are still used for
-  reconciliation and parent selection. Only a journal that cannot be read at all skips
-  both, with a warning.
+  reconciliation, parent selection and the status history fields. Only a journal that
+  cannot be read at all skips all three, with a warning.
 - Walk notes (blocked mount folders, metadata-only entries, unreadable security
   descriptors or EAs, omitted timestamps, ...) are reported per kind: one status warning
   each, with the full count and a few sample paths. The dropped-SACL note is run-level
@@ -741,7 +749,9 @@ As built (M2):
   fake driven by `HODD_FAKE_VSS` (`ok` / `fail` / `hang`), `HODD_FAKE_VSS_SHADOW` and
   `HODD_FAKE_VSS_LOG`, not compiled on Windows. Without `HODD_FAKE_VSS` it reports "VSS is
   only available on Windows"; an empty or unknown value fails the create with a message
-  naming the accepted values.
+  naming the accepted values. Likewise test-only and not compiled on Windows:
+  `HODD_FAKE_WORKER_HANG` (`before-started` / `after-started`) makes the worker sleep at
+  that point until killed, creating the file `HODD_FAKE_WORKER_MARKER` names first.
 - `vss-writers`: `strict` = no named writer, every writer must be healthy
   (`others: Fail`); `lenient` = unhealthy writers are warnings (`others: Warn`); a list =
   those writers required (by name, or by class id when the entry is a GUID), others warn.
@@ -767,9 +777,9 @@ As built (M2):
   timeout is cut to what is left of it, and the run then exits 20) and while the worker
   runs (the worker is killed and reaped exactly as on the deadline). Then VSS is released
   as above, after hooks are skipped (a warning says so), status and the journal are
-  written, exit 130. `commit` is `unknown` if the worker had started the walk, or if its
-  exit or its whole report could not be confirmed. A request already in flight is not
-  interrupted: it runs to its (cut) timeout. A second Ctrl-C/SIGINT/SIGTERM is a hard
+  written, exit 130. `commit` follows the same worker-ending rule as the deadline
+  (M1 notes): `not` only for a dry run or a fully read report without `started`. A
+  request already in flight is not interrupted: it runs to its (cut) timeout. A second Ctrl-C/SIGINT/SIGTERM is a hard
   stop: `_exit(130)` on Unix, where on Linux the worker and hook leaders carry a
   parent-death `SIGKILL`; on Windows a second Ctrl-C/Break goes to the system's default
   handler, which ends the process with its own exit code. Either way the journal entry
@@ -1072,7 +1082,9 @@ summary on stderr (through the logger), so they stay together when stdout is red
 and still exits 22. `vss-test` honours interrupts like `hodd backup` (§6.2): it installs
 the handler before creating the set, so Ctrl-C does not end the process with the set
 held; the set is still released, the handler is removed on every exit path, and an
-interrupt is then reported with exit 130.
+interrupt is then reported with exit 130. On a console close the abort wait ends at the
+same close deadline as `hodd backup`'s release; a close while the shadow map is being
+printed to a stalled stdout can still end the process before the abort is signalled.
 
 Restore: restic (or rustic) until M6.
 
@@ -1115,7 +1127,7 @@ Restore: restic (or rustic) until M6.
 5. **M5: rollout.** Production repository per host, db → hsv-db → DCs (system state hook)
    → frafjord. Option A and Acronis stay until a whole-server restore from speilegg to a
    scratch VM has succeeded.
-6. **M6: hodd restore** applying generic attributes (in hodd-repo's `LocalDestination`).
+6. **M6: hodd restore** applying generic attributes (built new in `hodd-repo`).
 
 ## 12. Testable on Linux
 

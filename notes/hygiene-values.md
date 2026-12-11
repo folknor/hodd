@@ -39,7 +39,8 @@ no injection point:
   `bounded(0)` stream, each in its own private `mod constants` beside format constants.
 - **hodd-repo data path:** packer `MAX_COUNT`/`MAX_AGE`/`MAX_SIZE`, the writer queue `1`
   literal, `bounded(0)`, rabin `BUF_SIZE` ("TODO: optimal size"), `RAND_POLY_MAX_TRIES`, the
-  4096 `is_zero` block, the `take(5)` sample size, and pariter thread counts.
+  4096 `is_zero` block, the `take(5)` sample size, and the stage caps in `parallelism.rs` (already one struct,
+  logged once, but not configurable).
 - **hodd-source:** `MAX_NOTES`, the 64 KiB enumeration buffer and the EA buffer
   1 KiB → 1 MiB.
 - **hodd-vss:** the 5-15 s jitter backoff (not in `SnapshotOptions`, not injectable, so the

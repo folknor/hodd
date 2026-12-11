@@ -28,6 +28,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   command sources, hot/cold and warm-up support, and CLI-only features and dependencies.
   The archive path still writes the same format. It retains both chunkers, parent
   resolution, tree lookup, and the node attribute fields.
+- The repository has one indexed state, `IndexedIdsStatus`: trees with their locations,
+  data blobs by id alone. The upstream full-index state (`IndexedFull`, data blob
+  locations and a `quick_cache` blob cache) is gone with the `quick_cache` dependency, as
+  are the transitions that dropped data or the whole index (`IndexedTreesStatus`,
+  `drop_index`, `drop_data_from_index`, `GlobalIndex::into_index`, which slept and then
+  panicked if the index was still shared), `IndexType`, `ReadIndex::get_id`,
+  `ReadIndex::blob_from_backend` and `Repository::node_from_path`. A restore builds the
+  full index it needs when it is designed.
 - Removed the upstream backend selector. hodd chooses REST or local storage and passes
   the local hook commands to `LocalBackend::new` as a typed `LocalHooks` instead of an
   option list. The post-create and post-delete hooks still parse shell words and run the
@@ -277,6 +285,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
   fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`). (Upstream read, chunked and compressed every remaining file and
   reported a pack failure only at `finalize`; pariter's readahead keeps draining its
   input, so stopping the consumer alone did not stop the read.)
+- Every parallel stage has a fixed, host-independent cap (`parallelism.rs`), logged once
+  per process: two file readers, four data compressors and one tree compressor (each
+  pariter map with a window equal to its threads), and four concurrent reads per index
+  stream or snapshot listing. Those two enumerations run on their own threads instead of
+  rayon's global pool, so a paused index stream cannot starve a snapshot listing, and a
+  panicking read ends the index stream with an error rather than a silently short
+  stream. (Upstream sized every stage, and the repository reads, by the core count.)
 - No parent selection: the caller picks the parent. `Repository::archive` takes the
   parent snapshot (already read, e.g. by exact id with `Repository::get_snapshot`) or
   none. `ParentOptions` keeps only `skip_if_unchanged`, `ignore_ctime` and

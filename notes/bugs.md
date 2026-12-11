@@ -66,41 +66,43 @@ folder outside the scope that fails to open fails planning. Discovering mounts b
 from the scope roots would avoid that. A Windows run to confirm the normalization is still
 outstanding. (vss-tooling)
 
-## BUG-068 - A mount replaced by a directory before the snapshot is backed up empty
+## BUG-092 - Windows file identity uses the 64-bit file index
 
-If a planned mount folder is replaced by an ordinary directory before the snapshot,
-`verify_edges` blocks the edge as `MountChanged`. The walker still resolves ordinary
-directories through the map, so it records the directory as empty, with a warning. The
-directory's real contents in the parent shadow are never read. Fixing this would mean the
-walker reading a blocked edge that is no longer a mount point from the parent shadow.
+`sys::windows::file_id` builds `FileId` from `BY_HANDLE_FILE_INFORMATION`'s volume serial
+and `nFileIndexHigh/Low`. Microsoft documents that on ReFS the 64-bit index may not be
+unique; the 128-bit id comes from `FileIdInfo` (`FILE_ID_INFO`). Every identity check
+(`open_dir`, `open_dir_at`, `check_file`, the root alias chain) compares that index, so on
+ReFS a swapped entry could pass as the stat'ed one. Fix: take `FILE_ID_INFO` (with its
+64-bit volume serial) for `FileId`, falling back to the index where the query is not
+supported. Unproven until run on Windows. (hodd-source)
+
+## BUG-093 - An explicit root at a mount folder skips the mount's recall veto
+
+A recall attribute on a mount point vetoes crossing it when the walker meets it as a
+child (`visit_stat`, `Kind::MountPoint { recall }`). `ShadowWalk::root` resolves a
+selected root before any stat, so a root that is itself a mount folder is stat'ed and
+listed at the mapped target, and the source mount entry's tag and recall state are never
+seen. Fix: stat the source entry of a root that resolves across a mount and apply the
+same veto before reading the mapped target. (hodd-source)
+
+## BUG-088 - Overlapping shadow-map keys can select the wrong edge
+
+When the shadow map holds overlapping mount keys `M` and `M\J` and the walker has crossed
+`M`, a fresh lookup for a path under `M\J` can pick the longer key rather than the edge the
+walk actually took. Raised by the codex partner while fixing the replaced-mount walk; it
+is independent of that fix and not verified on Windows. Sites: the shadow-map lookup in
+`crates/hodd-vss/src/path.rs` (`ShadowMap::resolve`) and its caller in
+`crates/hodd-source/src/resolve.rs`. Fix: resolve against the edge the walk crossed (by
+volume and location) rather than a longest-prefix lookup, or prove the two cannot differ.
 (vss-tooling)
 
-## BUG-070 - A failed repository probe or open writes a status without run history
+## BUG-098 - An interrupt after the run's exit is chosen does not change it
 
-`supervisor.rs` `main()` returns on a failed `probe` or `repo::open` before it calls
-`journal.latest()`, so `self.entries` is still empty when `finish()` builds the status. The
-status then has no `last_success` and no `unresolved_runs`, though the journal still holds
-them: a NAS outage makes a host look as if it never backed up. Fix: load journal history
-before the REST preflight, and reconcile only with a valid listing. Any early return added
-for a preflight deadline or interrupt has the same defect. (spar on supervisor preflight)
-
-## BUG-066 - The cloud recall check reads `RECALL_ON_OPEN` from handle attributes
-
-`reparse::classify` treats `FILE_ATTRIBUTE_RECALL_ON_OPEN` (0x40000) as a placeholder
-veto, and `stat_basic` feeds it the attributes from `FileBasicInfo` on the entry's handle.
-Windows documents that attribute as reported by enumeration only, and the same value is
-`FILE_ATTRIBUTE_EA`. If a handle query reports 0x40000 for an EA-bearing entry, that entry
-is recorded metadata-only (file) or unread (directory). A recall hint that enumeration
-shows and the handle does not is missed. `dirinfo::parse_names` keeps only names, so
-the walker has no enumeration attributes to use. Fix: carry the enumeration attributes
-per child as a veto hint that can skip a read but never authorize one, and stop reading
-0x40000 from the handle. Needs a Windows run to see which query reports what. (hodd-source)
-
-## BUG-067 - Path-fallback directory opens drop the stat'ed file id
-
-`ShadowWalk::list` opens a directory with `open_dir_at(parent, name, expect)` only when
-the read path is "parent read path + name". Otherwise (roots, crossed mounts) it calls
-`sys::open_dir(read)`, which checks that the handle is a directory but not that it is the
-one stat'ed, even where `dir()` holds a `Stat` with an id. A directory swapped between stat
-and open on those paths is listed without an identity error. Fix: pass the expected id
-into the path open wherever a stat exists. (hodd-source)
+`supervisor::run` picks the exit in `main()`, then releases VSS and runs `finish(exit)`.
+A Ctrl-C or console close that arrives after `main()` returns (during the VSS release or
+the after hooks) is seen by the release wait and hook launch, but the exit stays what
+`main()` chose: a committed run reports exit 0 with `vss_release = "unfinished"` or
+killed after hooks, not 130. This holds whether or not the release then succeeds within
+the grace. Decide whether a late interrupt makes the run exit 130 (and skips after hooks
+it has not started), independent of the release outcome, and make design §6.2 say so.
+(hodd-run)

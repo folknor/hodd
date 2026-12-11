@@ -20,11 +20,3 @@ are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
    inline instead.
 ```
 
-## HOST-005 - Parallelism sized by the core count, three times over
-
-The rayon global pool drives `stream_sized` and `list_all`, so the number of concurrent NAS
-requests equals the number of logical cores (possibly 64 or more against a small
-rest-server). pariter's default threads are used in the archiver and in both packers, so on a
-64-core box that is three pools of 64, each holding up to 8 MiB chunks. Nothing caps this or
-logs it. Proposed fix: values in the tunables structs, logged once at start. The hunter could
-not open pariter's source to confirm its default. (repo-storage, repo-datapath)
