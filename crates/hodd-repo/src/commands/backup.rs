@@ -16,10 +16,7 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{
         SnapshotFile,
-        snapshotfile::{
-            SnapshotId,
-            grouping::{SnapshotGroup, SnapshotGroupCriterion},
-        },
+        snapshotfile::grouping::{SnapshotGroup, SnapshotGroupCriterion},
     },
     repository::{IndexedIds, IndexedTree, Repository},
 };
@@ -54,64 +51,63 @@ pub struct ParentOptions {
 }
 
 impl ParentOptions {
-    /// Get parent snapshot.
+    /// Selects the parent snapshots by the options.
     ///
-    /// # Type Parameters
+    /// `force` selects none. Each entry of `parents` is resolved on its own: an id or id
+    /// prefix names its snapshot whatever its group, `latest` / `latest~N` picks from
+    /// the snapshots in the group of `snap`. Without `parents`, the latest snapshot in
+    /// the group is the parent, and an empty group means no parent.
     ///
-    /// * `R` - The type of the indexed tree (repository).
+    /// # Errors
     ///
-    /// # Arguments
-    ///
-    /// * `repo` - The repository to use
-    /// * `snap` - The snapshot to use
-    ///
-    /// # Returns
-    ///
-    /// The parent snapshot ids and the parent object.
-    pub(crate) fn get_parent<R: IndexedTree>(
+    /// * If a named snapshot cannot be found or read, or a `latest` selector finds none.
+    /// * If the snapshots cannot be listed.
+    pub(crate) fn select<R: IndexedTree>(
         &self,
         repo: &Repository<R>,
         snap: &SnapshotFile,
-    ) -> (Vec<SnapshotId>, Parent) {
+    ) -> RusticResult<Vec<SnapshotFile>> {
         let group = SnapshotGroup::from_snapshot(snap, self.group_by.unwrap_or_default());
-        let parent = if self.force {
-            Vec::new()
+        let p = repo.progress_counter("");
+        if self.force {
+            Ok(Vec::new())
         } else if self.parents.is_empty() {
-            // get suitable snapshot group from snapshot and opts.group_by. This is used to filter snapshots for the parent detection
-            SnapshotFile::latest(
-                repo.dbe(),
-                |snap| group.matches(snap),
-                &repo.progress_counter(""),
-            )
-            .ok()
-            .into_iter()
-            .collect()
+            let candidates =
+                SnapshotFile::iter_all_from_backend(repo.dbe(), |snap| group.matches(snap), &p)?;
+            // an empty group: no parent
+            Ok(candidates
+                .max_by(|s1, s2| s1.time.cmp(&s2.time))
+                .into_iter()
+                .collect())
         } else {
-            SnapshotFile::from_strs(
-                repo.dbe(),
-                &self.parents,
-                |snap| group.matches(snap),
-                &repo.progress_counter(""),
-            )
-            .unwrap_or_default()
-        };
+            self.parents
+                .iter()
+                .map(|parent| {
+                    SnapshotFile::from_str(repo.dbe(), parent, |snap| group.matches(snap), &p)
+                })
+                .collect()
+        }
+    }
 
-        let (parent_trees, parent_ids): (Vec<_>, _) = parent
-            .into_iter()
-            .map(|parent| (parent.tree, parent.id))
-            .unzip();
-
-        (
-            parent_ids,
-            Parent::new(
-                repo.dbe(),
-                repo.index(),
-                parent_trees,
-                self.ignore_ctime,
-                self.ignore_inode,
-            ),
+    /// The [`Parent`] for archiving with the given parent snapshots.
+    fn parent<R: IndexedTree>(&self, repo: &Repository<R>, parents: &[&SnapshotFile]) -> Parent {
+        Parent::new(
+            repo.dbe(),
+            repo.index(),
+            parents.iter().map(|parent| parent.tree),
+            self.ignore_ctime,
+            self.ignore_inode,
         )
     }
+}
+
+/// Where [`archive`] takes its parent snapshots from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ParentChoice<'a> {
+    /// Selected by [`ParentOptions::select`].
+    Options,
+    /// Chosen by the caller: this snapshot, already read from the repository, or none.
+    Resolved(Option<&'a SnapshotFile>),
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize, Setters)]
@@ -147,14 +143,12 @@ pub struct BackupOptions {
 /// * `opts` - The backup options
 /// * `src` - The source to backup
 /// * `snap` - The snapshot with raw information
+/// * `choice` - Where the parent snapshots come from
 ///
 /// # Errors
 ///
-/// * If sending the message to the raw packer fails.
-/// * If converting the data length to u64 fails
-/// * If sending the message to the raw packer fails.
-/// * If the index file could not be serialized.
-/// * If the time is not in the range of `Local::now()`
+/// * If the parent snapshots cannot be selected ([`ParentOptions::select`]).
+/// * The first fatal error of the backup ([`Archiver::archive`]).
 ///
 /// # Returns
 ///
@@ -165,6 +159,7 @@ pub(crate) fn archive<S, R>(
     src: &S,
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    choice: ParentChoice<'_>,
 ) -> RusticResult<SnapshotFile>
 where
     R: IndexedIds,
@@ -210,14 +205,24 @@ where
         )
     })?;
 
-    let (parent_ids, parent) = opts.parent_opts.get_parent(repo, &snap);
+    let selected;
+    let parents: Vec<&SnapshotFile> = match choice {
+        ParentChoice::Options => {
+            selected = opts.parent_opts.select(repo, &snap)?;
+            selected.iter().collect()
+        }
+        ParentChoice::Resolved(parent) => parent.into_iter().collect(),
+    };
+    let parent = opts.parent_opts.parent(repo, &parents);
+    // the lineage of the archive that runs, whatever `snap` carried
+    let parent_ids: Vec<_> = parents.iter().map(|parent| parent.id).collect();
     if parent_ids.is_empty() {
         info!("using no parent");
     } else {
         info!("using parents {}", parent_ids.iter().join(", "));
-        snap.parent = Some(parent_ids[0]);
-        snap.parents = parent_ids;
     }
+    snap.parent = parent_ids.first().copied();
+    snap.parents = parent_ids;
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
@@ -232,4 +237,43 @@ where
         opts.no_scan,
         &p,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        ConfigOptions, Id, KeyOptions, RepositoryBackends, RepositoryOptions, SnapshotOptions,
+        backends::LocalBackend, repofile::snapshotfile::SnapshotId,
+    };
+
+    /// A named parent that cannot be read is an error, not a silent full read.
+    #[test]
+    fn an_unreadable_named_parent_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap();
+        let backends = RepositoryBackends::new(Arc::new(backend));
+        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+            .unwrap()
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
+        let snap = SnapshotOptions::default().to_snapshot().unwrap();
+        let missing = Id::default().to_hex().as_str().to_string();
+
+        let named = ParentOptions::default().parents(vec![missing]);
+        assert!(named.select(&repo, &snap).is_err());
+        assert!(repo.get_snapshot(&SnapshotId::from(Id::default())).is_err());
+        // an empty group is no parent, not an error
+        let default = ParentOptions::default().select(&repo, &snap).unwrap();
+        assert_eq!(default.len(), 0);
+        let forced = ParentOptions::default()
+            .force(true)
+            .select(&repo, &snap)
+            .unwrap();
+        assert_eq!(forced.len(), 0);
+    }
 }

@@ -13,7 +13,7 @@ use crate::{
     },
     blob::{
         BlobId, BlobType, DataId,
-        packer::{PackSizer, Packer, PackerStats},
+        packer::{Cancel, Cancelled, PackSizer, Packer, PackerStats},
     },
     chunker::{ChunkIter, chunk_len_zeroes},
     crypto::hasher::hash,
@@ -22,6 +22,36 @@ use crate::{
     progress::Progress,
     repofile::configfile::ConfigFile,
 };
+
+/// Why a file was not archived.
+pub(crate) enum FileError {
+    /// The backup was stopped; the cause is in its [`Cancel`], not in this file.
+    Cancelled,
+    /// The file could not be read: a source error, counted and reported.
+    Source(Box<RusticError>),
+}
+
+impl From<Cancelled> for FileError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl From<Box<RusticError>> for FileError {
+    fn from(err: Box<RusticError>) -> Self {
+        Self::Source(err)
+    }
+}
+
+impl FileError {
+    /// Applies `f` to a source error.
+    fn map_source(self, f: impl FnOnce(Box<RusticError>) -> Box<RusticError>) -> Self {
+        match self {
+            Self::Cancelled => Self::Cancelled,
+            Self::Source(err) => Self::Source(f(err)),
+        }
+    }
+}
 
 /// The `FileArchiver` is responsible for archiving files.
 /// It will read the file, chunk it, and write the chunks to the backend.
@@ -32,6 +62,8 @@ use crate::{
 pub(crate) struct FileArchiver<'a, I: ReadGlobalIndex> {
     index: &'a I,
     data_packer: Packer,
+    /// The backup's stop signal, checked before each file and each chunk.
+    cancel: Cancel,
     config: ConfigFile,
     /// Length and id of the chunks the chunker cuts from a run of zeros.
     zero_chunk: (usize, DataId),
@@ -51,6 +83,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `index` - The index to read from.
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
+    /// * `cancel` - The backup's stop signal.
     ///
     /// # Errors
     ///
@@ -61,10 +94,11 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         index: &'a I,
         indexer: SharedIndexer<BE>,
         config: &ConfigFile,
+        cancel: Cancel,
     ) -> RusticResult<Self> {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Data, index.total_size(BlobType::Data));
-        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer)?;
+        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer, cancel.clone())?;
 
         let chunk_len_zeroes = chunk_len_zeroes(config);
         let zero_chunk = (
@@ -75,6 +109,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         Ok(Self {
             index,
             data_packer,
+            cancel,
             config: config.clone(),
             zero_chunk,
         })
@@ -93,7 +128,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     ///
     /// # Errors
     ///
-    /// * If the item could not be unpacked.
+    /// * [`FileError::Source`] if the file could not be read.
+    /// * [`FileError::Cancelled`] if the backup was stopped, checked before the file is
+    ///   opened and before each chunk is read.
     ///
     /// # Returns
     ///
@@ -102,7 +139,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         &self,
         item: ItemWithParent<Option<O>>,
         p: &Progress,
-    ) -> RusticResult<TreeItem> {
+    ) -> Result<TreeItem, FileError> {
         Ok(match item {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
@@ -112,6 +149,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                     p.inc(size);
                     (node, size)
                 } else if node.node_type == NodeType::File {
+                    if self.cancel.is_set() {
+                        return Err(FileError::Cancelled);
+                    }
                     let r = open
                         .ok_or_else(
                             || RusticError::new(
@@ -130,8 +170,10 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         })?;
 
                     self.backup_reader(r, node, p).map_err(|err| {
-                        err.prepend_guidance_line("Error while backing up `{path}`")
-                            .attach_context("path", path.display().to_string())
+                        err.map_source(|err| {
+                            err.prepend_guidance_line("Error while backing up `{path}`")
+                                .attach_context("path", path.display().to_string())
+                        })
                     })?
                 } else {
                     (node, 0)
@@ -141,19 +183,24 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         })
     }
 
-    // TODO: add documentation!
+    /// Reads, chunks and packs one file.
     fn backup_reader(
         &self,
         r: impl Read + Send + 'static,
         node: Node,
         p: &Progress,
-    ) -> RusticResult<(Node, u64)> {
-        let chunks: Vec<_> = ChunkIter::from_config(
+    ) -> Result<(Node, u64), FileError> {
+        let mut iter = ChunkIter::from_config(
             &self.config,
             r,
             usize::try_from(node.meta.size).unwrap_or(usize::MAX),
-        )?
-        .map(|chunk| {
+        )?;
+        let mut chunks = Vec::new();
+        // checked before every read, whether or not the chunk needs packing
+        while !self.cancel.is_set() {
+            let Some(chunk) = iter.next() else {
+                break;
+            };
             let chunk = chunk?;
             // Checking for zeros is much faster than hashing, which speeds up sparse files and
             // disk images.
@@ -168,9 +215,11 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                 self.data_packer.add(chunk.into(), BlobId::from(id))?;
             }
             p.inc(size);
-            Ok((id, size))
-        })
-        .collect::<RusticResult<_>>()?;
+            chunks.push((id, size));
+        }
+        if self.cancel.is_set() {
+            return Err(FileError::Cancelled);
+        }
 
         let filesize = chunks.iter().map(|x| x.1).sum();
         let content = chunks.into_iter().map(|x| x.0).collect();

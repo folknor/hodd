@@ -25,20 +25,28 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: classify each blob by its own type; keep pack-size accounting per pack.
 - Confidence: medium (static trace).
 
-## UP21: An unreadable explicit parent silently becomes a full read
+## UP24: The default parent selection and `latest` skip unreadable snapshot files
 
-- Upstream: none (found while making the snapshot listing tolerate damaged files).
-- Code: `crates/hodd-repo/src/commands/backup.rs` `ParentOptions::get_parent` (`SnapshotFile::from_strs(..).unwrap_or_default()`, and `SnapshotFile::latest(..).ok()`), reached from `crates/hodd/src/worker.rs` with the parent the supervisor chose.
-- Wrong here: if the chosen parent's snapshot file cannot be read when the worker opens it (damaged or unreachable since the supervisor's listing), the error itself is dropped and every file is re-read; the worker logs only that the parent was unusable (`worker.rs`), and nothing reaches status.
-- Fix: return the error, so the worker's result carries "parent unreadable, full read" and the reason into status.
+- Upstream: inherited from rustic_core 0.14.0.
+- Code: `SnapshotFile::iter_all_from_backend` (`crates/hodd-repo/src/repofile/snapshotfile.rs`) logs and drops every snapshot file that fails to read, and `ParentOptions::select` (default selection) and `latest_n` build on it.
+- Wrong here: a snapshot file that cannot be read (not just a damaged one) is silently left out, so the default selection or `latest~N` can pick an older snapshot. hodd's worker never uses this path (it reads its parent by exact id), so it is latent for hodd.
+- Fix: distinguish read-but-bad files (skip, report) from read failures (error), as `SnapshotFile::list_all` already does.
 - Confidence: medium (static trace).
 
-## UP20: A backup whose pack write failed reads the rest of its source anyway
+## UP25: `get_snapshots_from_strs` can return a placeholder snapshot or panic
 
-- Upstream: none (found while fixing the packer's failure handling).
-- Code: `crates/hodd-repo/src/blob/packer.rs` `Packer::new` (the pariter readahead workers drain the blob channel until the sender closes, so `Packer::add` keeps succeeding after the pipeline failed), `crates/hodd-repo/src/archiver.rs` `archive` (errors from `FileArchiver::process` go to `report_source_error`).
-- Wrong here: no pack is written after a failed one, but the backup keeps reading, chunking and compressing every remaining file and reports the failure only at `finalize`. On a large source a dead NAS costs the whole read time.
-- Fix: let the packer publish its failure (a shared flag or error slot) and have the archiver check it and stop as a fatal error, separate from per-file source errors. Making `add` fail alone would count every later file as a source error.
+- Upstream: inherited from rustic_core 0.14.0.
+- Code: `SnapshotFile::from_strs` (`crates/hodd-repo/src/repofile/snapshotfile.rs`), `max_n_latest` branch, reached from `Repository::get_snapshots_from_strs`.
+- Wrong here: with a `latest` selector in the list, an id that is missing or outside the group leaves `SnapshotFile::default()` in its slot, and a repeated id can index past the deduplicated slot vector. Parent selection no longer uses this function; no hodd code calls it.
+- Fix: resolve each selector on its own (as `ParentOptions::select` now does) or fail on unfilled slots and deduplicate positions.
+- Confidence: medium (static trace).
+
+## UP26: A parent whose root tree cannot be loaded is recorded as the parent anyway
+
+- Upstream: inherited from rustic_core 0.14.0.
+- Code: `Parent::new` (`crates/hodd-repo/src/archiver/parent.rs`) drops a parent root it cannot load, while `commands/backup.rs` `archive` still records the snapshot in `snap.parent`; `Archiver::archive` also logs and drops `Parent::process` errors.
+- Wrong here: status shows a `parent_id` although no file was matched against it (everything re-read), with only a log line as the trace.
+- Fix: report a parent that was chosen but not usable into the result (a warning naming it), or clear the lineage when no root loaded.
 - Confidence: medium (static trace).
 
 ## UP18: `open` accepts a config stock restic rejects

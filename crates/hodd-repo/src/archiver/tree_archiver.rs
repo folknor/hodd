@@ -14,7 +14,7 @@ use crate::{
     backend::{decrypt::DecryptWriteBackend, node::Node},
     blob::{
         BlobType,
-        packer::{PackSizer, Packer},
+        packer::{Cancel, PackSizer, Packer},
         tree::{Tree, TreeId},
     },
     error::{ErrorKind, RusticError, RusticResult},
@@ -67,6 +67,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * `config` - The config file.
     /// * `summary` - The summary of the snapshot.
     /// * `failures` - Trees the parent could not read from any live copy.
+    /// * `cancel` - The backup's stop signal.
     ///
     /// # Errors
     ///
@@ -79,10 +80,11 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         config: &ConfigFile,
         summary: SnapshotSummary,
         failures: LiveReadFailures,
+        cancel: Cancel,
     ) -> RusticResult<Self> {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Tree, index.total_size(BlobType::Tree));
-        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer)?;
+        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel)?;
 
         Ok(Self {
             tree: Tree::new(),
@@ -217,12 +219,16 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         // snapshot would reference the unreadable blob.
         if self.failures.contains(&id) {
             if self.rewritten.insert(id) {
-                self.tree_packer.add(chunk.into(), id.into())?;
+                self.tree_packer
+                    .add(chunk.into(), id.into())
+                    .map_err(|_| Cancel::stopped())?;
             }
         } else if self.index.has_tree(&id) {
             _ = self.skipped.insert(id);
         } else {
-            self.tree_packer.add(chunk.into(), id.into())?;
+            self.tree_packer
+                .add(chunk.into(), id.into())
+                .map_err(|_| Cancel::stopped())?;
         }
         Ok(id)
     }
@@ -247,7 +253,9 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             }
             match marked {
                 Some(data) => {
-                    self.tree_packer.add(data, id.into())?;
+                    self.tree_packer
+                        .add(data, id.into())
+                        .map_err(|_| Cancel::stopped())?;
                     _ = self.rewritten.insert(id);
                 }
                 None => unrepaired.push(id),
@@ -326,6 +334,7 @@ mod tests {
             repo.config(),
             SnapshotSummary::default(),
             LiveReadFailures::default(),
+            Cancel::default(),
         )?;
         let (id, summary, _) = archiver.finalize(Some(root))?;
         indexer.write().unwrap().finalize()?;
@@ -372,6 +381,7 @@ mod tests {
             repo.config(),
             SnapshotSummary::default(),
             failures.clone(),
+            Cancel::default(),
         )?;
         let (id, _, unrepaired) = archiver.finalize(parent)?;
         assert_eq!(unrepaired, []);
@@ -439,6 +449,7 @@ mod tests {
             repo.config(),
             SnapshotSummary::default(),
             failures.clone(),
+            Cancel::default(),
         )?;
         // An empty subdirectory hashes to the listed empty tree and is skipped.
         let dir_node = Node::new_node(

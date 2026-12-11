@@ -2,7 +2,7 @@ use std::{
     num::NonZeroU32,
     panic::resume_unwind,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{JoinHandle, scope},
@@ -13,7 +13,7 @@ use bytes::Bytes;
 use crossbeam_channel::{Sender, bounded};
 use integer_sqrt::IntegerSquareRoot;
 use jiff::Timestamp;
-use log::warn;
+use log::{debug, warn};
 use pariter::IteratorExt;
 
 use crate::{
@@ -124,6 +124,81 @@ impl PackSizer {
     }
 }
 
+/// The stop signal of one backup, shared by its packers, its file archiver and its
+/// archive loop.
+///
+/// The first fatal error is recorded where it happens ([`Cancel::fail`]): in a pack
+/// writer, in a packer's compression stage, in the tree archiver. Recording sets the
+/// flag every stage checks, so the backup stops reading its source instead of reading it
+/// to the end, and errors that only follow from the stop carry no cause of their own (a
+/// stopped stage returns [`Cancelled`] or [`Cancel::stopped`]). The backup returns the
+/// recorded cause ([`Cancel::take_cause`]) once every stage has been joined.
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    /// Set once a cause is recorded.
+    flag: AtomicBool,
+    /// The first recorded error.
+    cause: Mutex<Option<Box<RusticError>>>,
+}
+
+/// The message of [`Cancel::stopped`].
+const STOPPED: &str = "The backup was stopped by an earlier error.";
+
+/// A stage stopped because the backup was cancelled; the cause is in its [`Cancel`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cancelled;
+
+impl Cancel {
+    /// Whether the backup has been stopped.
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Records `err` as the cause unless one is recorded already, and stops the backup.
+    pub(crate) fn fail(&self, err: Box<RusticError>) {
+        // a stage passing the stop on is not another error
+        if self.is_set() && err.to_string().contains(STOPPED) {
+            return;
+        }
+        let mut cause = self.0.cause.lock().unwrap_or_else(PoisonError::into_inner);
+        let secondary = if cause.is_none() {
+            *cause = Some(err);
+            None
+        } else {
+            Some(err)
+        };
+        drop(cause);
+        if let Some(err) = secondary {
+            debug!("error after the backup was stopped: {}", err.display_log());
+        }
+        // after the cause: whoever sees the flag finds the cause
+        self.0.flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Records `err` (see [`Cancel::fail`]) and returns the error a stopped stage returns.
+    pub(crate) fn record(&self, err: Box<RusticError>) -> Box<RusticError> {
+        self.fail(err);
+        Self::stopped()
+    }
+
+    /// Takes the recorded cause. Call it only once every stage that records is joined.
+    pub(crate) fn take_cause(&self) -> Option<Box<RusticError>> {
+        self.0
+            .cause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The error returned by a stage that stopped because of a recorded cause.
+    pub(crate) fn stopped() -> Box<RusticError> {
+        RusticError::new(ErrorKind::Internal, STOPPED)
+    }
+}
+
 /// The `Packer` is responsible for packing blobs into pack files.
 ///
 /// Only [`Packer::finalize`] saves the last, unfinished pack. A packer dropped without it
@@ -131,8 +206,11 @@ impl PackSizer {
 /// packs queued for writing are not written, and the drop waits for a pack write
 /// already in progress (and its index entry) before returning.
 ///
-/// After a pack write fails, no later pack is written; the failure is returned by
-/// [`Packer::finalize`]. [`Packer::add`] keeps accepting blobs until then.
+/// A failure in the packer (compression, a pack write, indexing a written pack) is
+/// recorded in its [`Cancel`] when it happens. From then on no pack write starts,
+/// [`Packer::add`] returns [`Cancelled`], and [`Packer::finalize`] returns
+/// [`Cancel::stopped`]; the cause is taken from the `Cancel`. The same holds when another
+/// stage of the backup records a failure.
 #[allow(missing_debug_implementations)]
 pub struct Packer {
     /// The sender to send blobs to the raw packer; `None` once closed.
@@ -141,6 +219,8 @@ pub struct Packer {
     thread: Option<JoinHandle<RusticResult<PackerStats>>>,
     /// Set when the packer is dropped without `finalize`.
     aborted: Arc<AtomicBool>,
+    /// The backup's stop signal.
+    cancel: Cancel,
 }
 
 impl Packer {
@@ -157,17 +237,19 @@ impl Packer {
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
     /// * `total_size` - The total size of the pack file.
+    /// * `cancel` - The backup's stop signal, where the packer records its failure.
     ///
     /// # Errors
     ///
     /// * If sending the message to the raw packer fails.
     /// * If converting the data length to u64 fails
     #[allow(clippy::unnecessary_wraps)]
-    pub fn new<BE: DecryptWriteBackend>(
+    pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         blob_type: BlobType,
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
+        cancel: Cancel,
     ) -> RusticResult<Self> {
         let aborted = Arc::new(AtomicBool::new(false));
         let raw_packer = RwLock::new(RawPacker::new(
@@ -176,12 +258,15 @@ impl Packer {
             indexer.clone(),
             pack_sizer,
             aborted.clone(),
+            cancel.clone(),
         ));
 
         let (tx, rx) = bounded(0);
         let thread_aborted = aborted.clone();
+        let thread_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
             let aborted = thread_aborted;
+            let cancel = thread_cancel;
             // The scope joins the readahead workers, which drain `rx` until the sender is
             // closed (by `finalize` or `drop`), even after `try_for_each` stopped on an error.
             let status = scope(|scope| {
@@ -192,7 +277,12 @@ impl Packer {
                     .filter(|(_, id)| !raw_packer.read().unwrap().has(id))
                     .readahead_scoped(scope)
                     .parallel_map_scoped(scope, |(data, id): (Bytes, BlobId)| {
-                        let (data, data_len, uncompressed_length) = be.process_data(&data)?;
+                        // recorded here, not downstream: later stages may discard the item
+                        let (data, data_len, uncompressed_length) =
+                            be.process_data(&data).map_err(|err| {
+                                cancel.fail(err);
+                                Cancelled
+                            })?;
                         Ok((data, id, u64::from(data_len), uncompressed_length))
                     })
                     .readahead_scoped(scope)
@@ -202,37 +292,50 @@ impl Packer {
                         !res.as_ref()
                             .is_ok_and(|(_, id, _, _)| indexer.read().unwrap().has(id))
                     })
-                    .try_for_each(|item: RusticResult<_>| -> RusticResult<()> {
+                    .try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline
                         if aborted.load(Ordering::SeqCst) {
                             return Ok(());
+                        }
+                        if cancel.is_set() {
+                            return Err(Cancelled);
                         }
                         let (data, id, data_len, ul) = item?;
                         raw_packer
                             .write()
                             .unwrap()
                             .add_raw(data.into(), &id, data_len, ul)
+                            .map_err(|err| {
+                                cancel.fail(err);
+                                Cancelled
+                            })
                     })
             });
             let mut raw_packer = raw_packer
                 .into_inner()
                 .expect("raw packer lock should not be poisoned");
-            match status {
-                Ok(()) if !aborted.load(Ordering::SeqCst) => raw_packer.finalize(),
+            if aborted.load(Ordering::SeqCst) {
                 // Dropped: the unfinished pack is not saved; dropping `raw_packer` stops
-                // and joins its writer.
-                Ok(()) => Ok(PackerStats::default()),
-                Err(err) => {
-                    raw_packer.collect_writer_after_error();
-                    Err(err)
-                }
+                // and joins its writer, which records its own failure.
+                return Ok(PackerStats::default());
             }
+            if status.is_err() || cancel.is_set() {
+                raw_packer.collect_writer();
+                return Err(Cancel::stopped());
+            }
+            let packed = raw_packer.finalize().map_err(|err| cancel.record(err))?;
+            // a stop during the final write may have discarded the last pack
+            if cancel.is_set() {
+                return Err(Cancel::stopped());
+            }
+            Ok(packed)
         });
 
         Ok(Self {
             sender: Some(tx),
             thread: Some(thread),
             aborted,
+            cancel,
         })
     }
 
@@ -245,29 +348,36 @@ impl Packer {
     ///
     /// # Errors
     ///
-    /// * If sending the message to the raw packer fails.
-    pub fn add(&self, data: Bytes, id: BlobId) -> RusticResult<()> {
+    /// * [`Cancelled`] once the backup is stopped, by this packer's failure or another's.
+    ///   A failed send is recorded as the cause first.
+    pub(crate) fn add(&self, data: Bytes, id: BlobId) -> Result<(), Cancelled> {
+        if self.cancel.is_set() {
+            return Err(Cancelled);
+        }
         let sender = self
             .sender
             .as_ref()
             .expect("the sender is only taken when the packer is consumed");
         sender.send((data, id)).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Sending crossbeam message failed: `id`: `{id}`",
-                err,
-            )
-            .ask_report()
-            .attach_context("id", id.to_hex().to_string())
-        })?;
-        Ok(())
+            self.cancel.fail(
+                RusticError::with_source(
+                    ErrorKind::Internal,
+                    "Sending crossbeam message failed: `id`: `{id}`",
+                    err,
+                )
+                .ask_report()
+                .attach_context("id", id.to_hex().to_string()),
+            );
+            Cancelled
+        })
     }
 
     /// Saves the unfinished pack, waits for every pack write and returns the stats.
     ///
     /// # Errors
     ///
-    /// * The first error of the packer pipeline or of a pack write.
+    /// * [`Cancel::stopped`] if the backup was stopped; the cause is in the [`Cancel`].
+    ///   An error of this packer is recorded there first.
     ///
     /// # Panics
     ///
@@ -287,11 +397,8 @@ impl Drop for Packer {
         self.aborted.store(true, Ordering::SeqCst);
         drop(self.sender.take());
         match thread.join() {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => warn!(
-                "error in a packer dropped without finalize: {}",
-                err.display_log()
-            ),
+            // an error of the packer is in its `Cancel`
+            Ok(_) => {}
             Err(panic) => {
                 if !std::thread::panicking() {
                     resume_unwind(panic);
@@ -356,6 +463,8 @@ pub(crate) struct RawPacker<BE: DecryptWriteBackend> {
     file_writer: Option<Actor>,
     /// Set when the owning packer is dropped without `finalize`.
     aborted: Arc<AtomicBool>,
+    /// The backup's stop signal.
+    cancel: Cancel,
 }
 
 impl<BE: DecryptWriteBackend> RawPacker<BE> {
@@ -378,6 +487,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
         aborted: Arc<AtomicBool>,
+        cancel: Cancel,
     ) -> Self {
         let file_writer = Some(Actor::new(
             FileWriterHandle {
@@ -387,6 +497,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             },
             1,
             aborted.clone(),
+            cancel.clone(),
         ));
 
         Self {
@@ -394,6 +505,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             be,
             file_writer,
             aborted,
+            cancel,
         }
     }
 
@@ -415,26 +527,21 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         Ok(self.basic.take_stats())
     }
 
-    /// Stops and joins the writer after the packing stage failed, logging a writer error
-    /// the packing error that is returned instead would hide.
-    fn collect_writer_after_error(&mut self) {
-        if let Some(writer) = self.file_writer.take()
-            && let Err(err) = writer.finalize()
-        {
-            warn!(
-                "pack writer error after a packer error: {}",
-                err.display_log()
-            );
+    /// Joins the writer after the backup was stopped. The writer admits no pack once the
+    /// backup is stopped and records its own failure.
+    fn collect_writer(&mut self) {
+        if let Some(writer) = self.file_writer.take() {
+            _ = writer.finalize();
         }
     }
 
     /// The error to return when the writer no longer accepts packs: its own error if it
-    /// failed, nothing if it stopped because the packer was dropped.
+    /// failed, nothing if it stopped because the packer was dropped or the backup stopped.
     fn writer_gone(&mut self) -> RusticResult<()> {
         let result = self.file_writer.take().map_or(Ok(()), Actor::finalize);
         match result {
             Err(err) => Err(err),
-            Ok(()) if self.aborted.load(Ordering::SeqCst) => Ok(()),
+            Ok(()) if self.aborted.load(Ordering::SeqCst) || self.cancel.is_set() => Ok(()),
             Ok(()) => Err(RusticError::new(
                 ErrorKind::Internal,
                 "The pack writer stopped without an error before the packer was finalized.",
@@ -791,10 +898,12 @@ impl Actor {
     /// * `fwh` - The file writer handle.
     /// * `queue_len` - The length of the queue.
     /// * `aborted` - Set when the owning packer is dropped without `finalize`.
+    /// * `cancel` - The backup's stop signal; a write or index failure is recorded there.
     fn new<BE: DecryptWriteBackend>(
         fwh: FileWriterHandle<BE>,
         queue_len: usize,
         aborted: Arc<AtomicBool>,
+        cancel: Cancel,
     ) -> Self {
         let (tx, rx) = bounded::<(BytesList, PackId, IndexPack)>(queue_len);
 
@@ -803,12 +912,16 @@ impl Actor {
         // send fails at once instead of queueing packs that would never be written.
         let thread = std::thread::spawn(move || -> RusticResult<()> {
             for load in rx {
-                // the admission point: a dropped packer finishes only the write in progress
-                if aborted.load(Ordering::SeqCst) {
+                // The admission point: a dropped packer or a stopped backup finishes only
+                // the write in progress, with its index entry.
+                if aborted.load(Ordering::SeqCst) || cancel.is_set() {
                     break;
                 }
-                let index = fwh.process(load)?;
-                fwh.index(index)?;
+                // recorded before the thread ends, so it is the cause even if the packer
+                // only notices later
+                fwh.process(load)
+                    .and_then(|index| fwh.index(index))
+                    .map_err(|err| cancel.record(err))?;
             }
             Ok(())
         });
@@ -830,7 +943,8 @@ impl Actor {
     ///
     /// # Errors
     ///
-    /// * The first error of a pack write or of indexing a written pack.
+    /// * [`Cancel::stopped`] if a pack write or indexing a written pack failed; the
+    ///   failure is recorded in the backup's [`Cancel`].
     ///
     /// # Panics
     ///
@@ -849,8 +963,8 @@ impl Drop for Actor {
         };
         drop(self.sender.take());
         match thread.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("pack writer error: {}", err.display_log()),
+            // a write error is in the backup's `Cancel`
+            Ok(_) => {}
             Err(panic) => {
                 if !std::thread::panicking() {
                     resume_unwind(panic);
@@ -952,7 +1066,7 @@ mod tests {
     type TestIndexer = SharedIndexer<DecryptBackend<Key>>;
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
-    fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer) {
+    fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer, Cancel) {
         let be = DecryptBackend::new(store.clone(), Key::new());
         let indexer = Indexer::new(be.clone()).into_shared();
         let sizer = PackSizer {
@@ -961,8 +1075,17 @@ mod tests {
             size_limit: 1000,
             current_size: 0,
         };
-        let packer = Packer::new(be, BlobType::Data, indexer.clone(), sizer).unwrap();
-        (packer, indexer)
+        let cancel = Cancel::default();
+        let packer =
+            Packer::new(be, BlobType::Data, indexer.clone(), sizer, cancel.clone()).unwrap();
+        (packer, indexer, cancel)
+    }
+
+    /// The recorded cause, asserted to be the store's write failure.
+    fn assert_write_failure(cancel: &Cancel) {
+        assert!(cancel.is_set());
+        let cause = cancel.take_cause().expect("a recorded cause");
+        assert!(cause.to_string().contains("pack write failed"), "{cause}");
     }
 
     /// A blob of `len` bytes; one of 2000 fills a pack on its own.
@@ -977,18 +1100,19 @@ mod tests {
     #[test]
     fn finalize_saves_the_unfinished_pack() {
         let store = Arc::new(PackStore::default());
-        let (packer, indexer) = packer(&store);
+        let (packer, indexer, cancel) = packer(&store);
         let (data, id) = blob(0, 100);
         packer.add(data, id).unwrap();
         _ = packer.finalize().unwrap();
         assert_eq!(store.done(), 1);
         assert!(indexer.read().unwrap().has(&id));
+        assert!(!cancel.is_set());
     }
 
     #[test]
     fn a_dropped_packer_saves_no_unfinished_pack() {
         let store = Arc::new(PackStore::default());
-        let (packer, _) = packer(&store);
+        let (packer, _, _) = packer(&store);
         let (data, id) = blob(0, 100);
         packer.add(data, id).unwrap();
         drop(packer);
@@ -996,34 +1120,84 @@ mod tests {
     }
 
     #[test]
-    fn no_pack_write_starts_after_a_failed_one() {
+    fn a_failed_pack_write_stops_the_packer() {
         let store = Arc::new(PackStore {
             fail: true,
             ..PackStore::default()
         });
-        let (packer, _) = packer(&store);
-        for i in 0..10 {
+        let (packer, _, cancel) = packer(&store);
+        // `add` refuses once the failure is recorded, which follows the first full pack
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut i = 0;
+        loop {
+            assert!(Instant::now() < deadline, "add kept accepting blobs");
             let (data, id) = blob(i, 2000);
-            packer.add(data, id).unwrap();
+            if packer.add(data, id).is_err() {
+                break;
+            }
+            i += 1;
+            sleep(Duration::from_millis(5));
         }
-        let err = packer.finalize().unwrap_err();
-        assert!(err.to_string().contains("pack write failed"), "{err}");
+        _ = packer.finalize().unwrap_err();
         assert_eq!(store.started(), 1);
+        assert_write_failure(&cancel);
     }
 
     #[test]
-    fn finalize_returns_the_failure_of_the_last_pack_write() {
+    fn finalize_fails_with_the_last_pack_write() {
         let store = Arc::new(PackStore {
             fail: true,
             ..PackStore::default()
         });
-        let (packer, _) = packer(&store);
+        let (packer, _, cancel) = packer(&store);
         let (data, id) = blob(0, 100);
         packer.add(data, id).unwrap();
         // the send of the last pack succeeds; only joining the writer reports the failure
-        let err = packer.finalize().unwrap_err();
-        assert!(err.to_string().contains("pack write failed"), "{err}");
+        _ = packer.finalize().unwrap_err();
         assert_eq!(store.started(), 1);
+        assert_write_failure(&cancel);
+    }
+
+    #[test]
+    fn a_dropped_packer_records_the_failure_of_its_last_write() {
+        let store = Arc::new(PackStore {
+            fail: true,
+            delay: Duration::from_millis(200),
+            ..PackStore::default()
+        });
+        let (packer, _, cancel) = packer(&store);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut i = 0;
+        while store.started() == 0 {
+            assert!(Instant::now() < deadline, "no pack write started");
+            let (data, id) = blob(i, 2000);
+            packer.add(data, id).unwrap();
+            i += 1;
+            sleep(Duration::from_millis(5));
+        }
+        drop(packer);
+        assert_write_failure(&cancel);
+    }
+
+    #[test]
+    fn another_stage_stopping_the_backup_stops_the_packer() {
+        let store = Arc::new(PackStore::default());
+        let (packer, _, cancel) = packer(&store);
+        let (data, id) = blob(0, 100);
+        packer.add(data, id).unwrap();
+        cancel.fail(RusticError::new(ErrorKind::Backend, "elsewhere"));
+        let (data, id) = blob(1, 100);
+        assert!(packer.add(data, id).is_err());
+        _ = packer.finalize().unwrap_err();
+        // the unfinished pack is not written after the stop
+        assert_eq!(store.started(), 0);
+        assert!(
+            cancel
+                .take_cause()
+                .unwrap()
+                .to_string()
+                .contains("elsewhere")
+        );
     }
 
     #[test]
@@ -1032,7 +1206,7 @@ mod tests {
             delay: Duration::from_secs(1),
             ..PackStore::default()
         });
-        let (packer, indexer) = packer(&store);
+        let (packer, indexer, _) = packer(&store);
         // The pipeline hands blobs on in batches, so keep adding full packs until a write
         // has started; the rest are queued for the writer or still in the pipeline. With
         // a one-second write, the first is still in progress when the packer is dropped.

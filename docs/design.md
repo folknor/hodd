@@ -40,7 +40,8 @@ The extension point, from the code:
 - Drive prefixes become a top-level `C` tree node (`blob/tree.rs:440` `comp_to_osstr`).
   restic uses the same layout (`/C/Users/...`).
 - Per-entry scan/read errors are counted, not fatal: `SnapshotSummary.error_count`
-  (`archiver.rs:225`).
+  (`report_source_error` in `archiver.rs`). Repository-side errors (a failed pack write)
+  are fatal and stop the backup.
 - `Credentials::password(&str)` is public, so a password decrypted in-process never
   touches argv, env or a plain file.
 
@@ -431,9 +432,11 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   acceptance).
 
 Why a child: on timeout the process that notifies VSS, runs always-after hooks and writes
-status has to survive the archive being stopped. rustic_core's archiver has no
-cancellation. Cancelling cooperatively by ending the iterator early is **rejected**: EOF
-adds no error and rustic_core would save a snapshot that looks complete.
+status has to survive the archive being stopped. The archiver stops itself only on its
+own fatal errors (a failed pack write, see `crates/hodd-repo/README.md`), never on
+request. Cancelling from outside by ending the iterator early is **rejected**: EOF adds no
+error and the archiver would save a snapshot that looks complete. (The archiver's own
+stop is safe because the recorded error, not the EOF, decides the result.)
 
 ### 6.2 Run sequence
 
@@ -459,13 +462,15 @@ adds no error and rustic_core would save a snapshot that looks complete.
 5. Parent selection: the newest snapshot with tag `hodd`, a `hodd-run=` tag that the
    journal knows as committed-complete, the same host and the same `paths`, found by hodd
    itself. The plain `hodd` tag alone is no provenance, since anyone can tag a restic
-   snapshot that way. `ParentOptions::default()` with `parents = vec![id.to_string()]`
-   (`Vec<String>`, `commands/backup.rs:58`), or `force = true` if none. **Never** a restic-made snapshot: restic on Windows records
+   snapshot that way. The worker reads that exact id (`Repository::get_snapshot`) before
+   it reports `started` and archives with `Repository::archive_with_parent`, or with no
+   parent if none was chosen. If the parent cannot be read then, the backup runs without
+   one and the result carries a warning naming the parent and the reason; quality is
+   unaffected. **Never** a restic-made snapshot: restic on Windows records
    inode 0 and ctime = mtime, and rustic treats inode 0 as a wildcard
    (`archiver/parent.rs:177-182`), which could reuse stale content. `skip_if_unchanged =
-   false`, so every successful run publishes its run tag. Empty `parents` with
-   `force = false` would trigger rustic's own selection, so that combination is never
-   used.
+   false`, so every successful run publishes its run tag. hodd-repo's own parent
+   selection (`ParentOptions`) is never used.
 6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`.
 7. On the soft deadline: `TerminateProcess(worker)`, then wait (bounded, 2 min) for it to
    exit. The worker may have published the snapshot and died before reporting, so
@@ -842,7 +847,7 @@ Round 1 (draft) → round 2 (resolutions) → round 3 (process model, parent, pa
 | 5 | Aborting VSS while the worker still runs causes counted read errors → misleading partial snapshot | Worker is terminated and reaped **before** VSS release (§6.2 step 7-8) |
 | 6 | Exit 1 = "no snapshot" unsafe; 401/403 look like "repo missing" in rustic_backend; 11/12/130 semantics | `commit` field, own 404 classification, 11 documented as local lock (§6.3) |
 | 7 | rustic_core writes no locks: restic prune can't see hodd | Maintenance window + rest-server stopped during prune; M4 upstream locks (§7) |
-| 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent via `ParentOptions.parents`, `force` otherwise (§6.2) |
+| 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent via `Repository::archive_with_parent`, none otherwise (§6.2) |
 | 9 | DPAPI machine scope: any reader decrypts; constant entropy is no secret | Kept machine scope (ACL is the boundary, admins can be SYSTEM anyway); entropy dropped; ACL set before rename (§8) |
 | 10 | M1 too big; interop proof belonged earlier; `.bak` must be in the **committed** snapshot; VERIFYONLY ≠ CHECKDB | M1 shrunk, interop + CHECKDB in M1 acceptance, event log to M2, ACL round-trip gates M3 (§11) |
 | 11 | `[patch]` must yield one rustic_core for both crates | Pin by rev, commit lock, check the tree; since superseded by the fork (§9) |

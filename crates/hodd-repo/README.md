@@ -119,10 +119,28 @@ in this directory, copied from upstream). hodd's changes are under the same term
   without a subtree counts as new instead of panicking.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
-  stages kept writing every queued pack); the packer then returns that error from
-  `finalize`. Only `Packer::finalize` saves the unfinished pack: a packer dropped without
+  stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without
   it (a backup failing elsewhere) discards the blobs still in its pipeline and the packs
   queued for writing, and waits for a write already in progress and its index entry.
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
   the packer thread, not the writer.
+- A fatal error stops the backup promptly instead of after the whole source was read.
+  One stop signal per archive (`Cancel`, `blob/packer.rs`) records the first fatal error
+  where it happens (a pack write or indexing a written pack, compression, building the
+  trees, the final index and snapshot writes) and is checked before every source entry
+  is pulled, before each file is opened and each chunk read, by `Packer::add`, and at
+  pack-write admission. Files stopped this way are not counted as source errors, and
+  `Archiver::archive` returns the recorded error once every stage is joined; it saves no
+  snapshot after a stop. Reads already under way finish, and an optional size scan
+  (`no_scan = false`; hodd's worker disables it) is not stopped. (Upstream read, chunked and compressed every remaining file and
+  reported a pack failure only at `finalize`; pariter's readahead keeps draining its
+  input, so stopping the consumer alone did not stop the read.)
+- Parent selection reports failures. `ParentOptions` resolves each `parents` entry on
+  its own and returns an error if one cannot be found or read (upstream dropped the error
+  and archived without a parent; a mixed list with `latest` could yield a placeholder
+  parent). An explicit id or prefix is used whatever its group; `latest`/`latest~N` and
+  the default selection pick from the group. `Repository::get_snapshot` reads one
+  snapshot by exact id, and `Repository::archive_with_parent` archives against a parent
+  the caller already read (or none), recording exactly that lineage. The default
+  selection still skips snapshot files it cannot read.

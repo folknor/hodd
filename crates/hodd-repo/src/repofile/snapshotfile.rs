@@ -621,7 +621,10 @@ impl SnapshotFile {
     ///
     /// * `be` - The backend to use
     /// * `id` - The id of the snapshot
-    fn from_backend<B: DecryptReadBackend>(be: &B, id: &SnapshotId) -> RusticResult<Self> {
+    pub(crate) fn from_backend<B: DecryptReadBackend>(
+        be: &B,
+        id: &SnapshotId,
+    ) -> RusticResult<Self> {
         Ok(Self::set_id((*id, be.get_file(id)?)))
     }
 
@@ -726,25 +729,6 @@ impl SnapshotFile {
                 Ok(requests.map_results(&latest, vec_ids_starts_with, vec_ids))
             }
         }
-    }
-
-    /// Get the latest [`SnapshotFile`] from the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `predicate` - A predicate to filter the snapshots
-    /// * `p` - A progress bar to use
-    ///
-    /// # Errors
-    ///
-    /// * If no snapshots are found
-    pub(crate) fn latest<B: DecryptReadBackend>(
-        be: &B,
-        predicate: impl FnMut(&Self) -> bool + Send + Sync,
-        p: &Progress,
-    ) -> RusticResult<Self> {
-        Self::latest_n(be, predicate, p, 0)
     }
 
     fn latest_n_from_iter(
@@ -1373,11 +1357,8 @@ mod tests {
     fn test_snapshot_file_latest() {
         let p = Progress::new(NoProgress);
         let (be, [id1, id2, id3]) = setup_mock_backend();
-        let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
-        assert_eq!(latest.id, SnapshotId(id3));
-
         let latest_n0 = SnapshotFile::latest_n(&be, |_sn| true, &p, 0).unwrap();
-        assert_eq!(latest_n0, latest);
+        assert_eq!(latest_n0.id, SnapshotId(id3));
 
         let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
         assert_eq!(latest_n1.id, SnapshotId(id2));

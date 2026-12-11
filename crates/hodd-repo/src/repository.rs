@@ -24,7 +24,7 @@ use crate::{
     blob::{BlobId, BlobType, PackedId, tree::TreeId},
     commands::{
         self,
-        backup::BackupOptions,
+        backup::{BackupOptions, ParentChoice},
         config::ConfigOptions,
         key::{KeyOptions, add_current_key_to_repo},
     },
@@ -36,7 +36,7 @@ use crate::{
         ConfigFile, KeyId, RepoFile, RepoId, SnapshotFile, Tree,
         configfile::ConfigId,
         keyfile::{MasterKey, check_config_framing, find_key},
-        snapshotfile::SnapshotListing,
+        snapshotfile::{SnapshotId, SnapshotListing},
     },
     repository::credentials::Credentials,
 };
@@ -517,6 +517,15 @@ impl<S: Open> Repository<S> {
         self.update_snapshots(Vec::new(), ids)
     }
 
+    /// Reads the snapshot with exactly this id: no prefix lookup, no listing.
+    ///
+    /// # Errors
+    ///
+    /// * If the snapshot file cannot be read or decoded.
+    pub fn get_snapshot(&self, id: &SnapshotId) -> RusticResult<SnapshotFile> {
+        SnapshotFile::from_backend(self.dbe(), id)
+    }
+
     /// Update the given snapshots.
     ///
     /// # Arguments
@@ -819,7 +828,42 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(self, opts, src, snap, backup_paths)
+        commands::backup::archive(self, opts, src, snap, backup_paths, ParentChoice::Options)
+    }
+
+    /// Run a backup of `source` with the parent the caller chose, ignoring the parent
+    /// selection of `opts` (`parents`, `force`, `group_by`); its other parent options
+    /// still apply.
+    ///
+    /// `parent` is trusted as a snapshot of this repository, already read (for example
+    /// with [`Repository::get_snapshot`]); `None` archives without a parent. The saved
+    /// snapshot's `parent` and `parents` record exactly this choice.
+    ///
+    /// # Errors
+    ///
+    /// * The first fatal error of the backup.
+    pub fn archive_with_parent<R>(
+        &self,
+        opts: &BackupOptions,
+        parent: Option<&SnapshotFile>,
+        src: &R,
+        snap: SnapshotFile,
+        backup_paths: &[PathBuf],
+    ) -> RusticResult<SnapshotFile>
+    where
+        S: IndexedIds,
+        R: ReadSource + 'static,
+        <R as ReadSource>::Open: Send,
+        <R as ReadSource>::Iter: Send,
+    {
+        commands::backup::archive(
+            self,
+            opts,
+            src,
+            snap,
+            backup_paths,
+            ParentChoice::Resolved(parent),
+        )
     }
 }
 

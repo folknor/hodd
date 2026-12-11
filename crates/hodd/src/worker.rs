@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hodd_repo::{
-    BackupOptions, ParentOptions, Progress, ProgressBars, ProgressType, RusticProgress,
-    SnapshotOptions,
+    BackupOptions, Id, Progress, ProgressBars, ProgressType, RusticProgress, SnapshotOptions,
+    repofile::SnapshotId,
 };
 use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
@@ -162,18 +162,36 @@ fn execute(job: &Job) -> Exit {
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
     snap.program_version = program_version;
-    // Never hodd-repo's own parent selection: explicit id or none (design §6.2 step 5).
-    let parent_opts = match &job.parent {
-        Some(id) => ParentOptions::default().parents(vec![id.clone()]),
-        None => ParentOptions::default().force(true),
+    // Never hodd-repo's own parent selection: the supervisor's exact id, read here once,
+    // or none (design §6.2 step 5). A parent that cannot be read is a warning, not a
+    // failure: the backup runs without one.
+    let mut parent_warning = None;
+    let parent = match &job.parent {
+        None => None,
+        Some(id) => {
+            let id = match id.parse::<Id>() {
+                Ok(id) => SnapshotId::from(id),
+                Err(e) => return fatal(FatalKind::Other, e.display_log()),
+            };
+            match repo.get_snapshot(&id) {
+                Ok(parent) => Some(parent),
+                Err(e) => {
+                    let warning = format!(
+                        "parent {} could not be read ({}); the backup ran without a parent",
+                        id.to_hex().as_str(),
+                        e.display_log()
+                    );
+                    log::warn!("{warning}");
+                    parent_warning = Some(warning);
+                    None
+                }
+            }
+        }
     };
-    let opts = BackupOptions::default()
-        .parent_opts(parent_opts)
-        .no_scan(true)
-        .dry_run(job.dry_run);
+    let opts = BackupOptions::default().no_scan(true).dry_run(job.dry_run);
 
     send(&Msg::Started);
-    let snap = match repo.archive(&opts, &src, snap, &job.roots) {
+    let snap = match repo.archive_with_parent(&opts, parent.as_ref(), &src, snap, &job.roots) {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
@@ -183,12 +201,6 @@ fn execute(job: &Job) -> Exit {
         send(&Msg::Committed {
             snapshot_id: id.clone(),
         });
-    }
-    if job.parent.is_some() && snap.parent.is_none() {
-        log::warn!(
-            "parent {:?} was not usable; all files were read",
-            job.parent
-        );
     }
 
     // Manifest files must be regular files of the stated size in the committed tree
@@ -200,7 +212,12 @@ fn execute(job: &Job) -> Exit {
     };
 
     let s = snap.summary.clone().unwrap_or_default();
-    let (warnings, warning_count) = notes.warnings();
+    let (mut warnings, mut warning_count) = notes.warnings();
+    if let Some(warning) = parent_warning {
+        // first, so the cap on the source's warnings cannot drop it
+        warnings.insert(0, warning);
+        warning_count += 1;
+    }
     let result = WorkerResult {
         snapshot_id,
         parent_id: snap.parent.map(|p| p.to_hex().as_str().to_string()),
