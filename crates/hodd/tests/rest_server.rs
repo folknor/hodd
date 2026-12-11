@@ -129,10 +129,12 @@ vss = "off"
 
     restic(&restic_url, &d.join("pw"), &["check", "--read-data"]);
 
-    // The raw snapshot file keeps rustic's summary.error_count and the run tag.
+    // The raw snapshot file keeps the run tag. rustic_core omits
+    // summary.error_count when it is zero, so a clean run has no such field.
     let raw = restic(&restic_url, &d.join("pw"), &["cat", "snapshot", id]);
     let snap: Value = serde_json::from_slice(&raw.stdout).unwrap();
-    assert_eq!(snap["summary"]["error_count"], 0);
+    assert!(snap["summary"].is_object(), "snapshot has a summary");
+    assert!(snap["summary"].get("error_count").is_none());
     let tags: Vec<&str> = snap["tags"]
         .as_array()
         .unwrap()

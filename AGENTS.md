@@ -11,4 +11,7 @@ Built on rustic_core as a library, plus our own VSS requester crate.
 - Build only through `brokkr` (`brokkr check`, `brokkr fmt`, `brokkr run`), never raw
   cargo. The `windows-msvc` lint sweep clippy-checks Windows code from Linux; it does not
   run it. Anything under `#[cfg(windows)]` is unproven until run on a Windows box.
-- Repositories must stay restorable by stock restic.
+- Repositories must stay restorable by stock restic. The interop test proves it against
+  release binaries kept in `research/bin/` (fetch with `gh release download` from
+  restic/restic and restic/rest-server):
+  `HODD_RESTIC=<restic> HODD_REST_SERVER=<rest-server> brokkr check -- --test rest_server -- --ignored`

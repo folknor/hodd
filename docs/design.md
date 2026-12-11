@@ -477,7 +477,9 @@ The **authoritative** freshness check runs on speilegg against the repository, b
 compromised host can fake its own status file. `restic snapshots --json` drops rustic's
 `summary.error_count` (restic's `SnapshotSummary` has no such field,
 `restic/internal/data/snapshot.go:37`), so the check reads the **raw** snapshot file
-(`restic cat snapshot <id>`) and checks `summary.error_count == 0`, the `hodd-run` tag,
+(`restic cat snapshot <id>`) and checks that `summary.error_count` is absent or 0
+(rustic_core omits it when zero, so a missing field means a clean run, but a missing
+`summary` does not), the `hodd-run` tag,
 and that the expected artifacts exist in the tree (`restic ls <id> <path>`). The
 expected-artifact list per host lives in the check's config on the management side, not
 on the host.
