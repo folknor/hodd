@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
-use crate::platform::{self, ChildOutcome, ChildStop};
+use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, Unconfirmed};
 use crate::protocol::Artifact;
 use crate::status::HookStatus;
 
@@ -273,22 +273,18 @@ pub fn run(
             Ok(child) => child,
             Err(e) => {
                 let error = anyhow!(e.error).context(format!("starting `{program}`"));
-                return Err(if e.gone {
-                    error
-                } else {
-                    stop_error(error, Ok(false))
-                });
+                return Err(stop_error(error, e.gone));
             }
         };
         let status = match child.supervise(start, limit, HOOK_REAP_TIMEOUT, || {}) {
-            ChildOutcome::Exited(status) => status,
-            ChildOutcome::Stopped { reason, reaped } => {
+            ChildOutcome::Exited(status, _) => status,
+            ChildOutcome::Stopped { reason, gone } => {
                 let error = match reason {
                     ChildStop::Deadline => anyhow!("timed out after {limit:?}"),
                     ChildStop::Interrupt => anyhow!("interrupted"),
                     ChildStop::WaitFailed(e) => anyhow!(e).context("waiting for hook process"),
                 };
-                return Err(stop_error(error, reaped));
+                return Err(stop_error(error, gone));
             }
         };
         if !status.success() {
@@ -328,11 +324,13 @@ pub fn run(
     }
 }
 
-fn stop_error(error: anyhow::Error, reaped: std::io::Result<bool>) -> anyhow::Error {
-    match reaped {
-        Ok(true) => error,
-        Ok(false) => error.context(format!("hook exit unconfirmed after {HOOK_REAP_TIMEOUT:?}")),
-        Err(e) => error.context(format!("could not confirm hook exit ({e})")),
+fn stop_error(error: anyhow::Error, gone: Result<ChildGone, Unconfirmed>) -> anyhow::Error {
+    match gone {
+        Ok(_) => error,
+        Err(Unconfirmed::TimedOut) => {
+            error.context(format!("hook exit unconfirmed after {HOOK_REAP_TIMEOUT:?}"))
+        }
+        Err(Unconfirmed::Failed(e)) => error.context(format!("could not confirm hook exit ({e})")),
     }
 }
 

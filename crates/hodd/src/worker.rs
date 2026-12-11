@@ -94,12 +94,33 @@ impl Resolver for AnyResolver {
 }
 
 fn send(m: &Msg) {
+    _ = send_checked(m);
+}
+
+fn send_checked(m: &Msg) -> std::io::Result<()> {
+    let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
     let mut out = std::io::stdout().lock();
-    if let Ok(line) = serde_json::to_string(m) {
-        _ = writeln!(out, "{line}");
-        _ = out.flush();
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+/// Test seam, not compiled on Windows: with `HODD_FAKE_WORKER_HANG` equal to `point`, the
+/// worker creates the file `HODD_FAKE_WORKER_MARKER` names (if set) and sleeps until killed,
+/// so the supervisor's deadline and Ctrl-C paths can be driven end to end.
+#[cfg(not(windows))]
+fn fake_hang(point: &str) {
+    if std::env::var_os("HODD_FAKE_WORKER_HANG").is_some_and(|v| v == point) {
+        if let Some(marker) = std::env::var_os("HODD_FAKE_WORKER_MARKER") {
+            _ = std::fs::write(marker, point);
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
     }
 }
+
+#[cfg(windows)]
+fn fake_hang(_point: &str) {}
 
 fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
@@ -260,7 +281,15 @@ fn execute(job: &Job) -> Exit {
     };
     let opts = BackupOptions::default().dry_run(job.dry_run);
 
-    send(&Msg::Started {});
+    fake_hang("before-started");
+    // `started` is the publication boundary: the supervisor records `commit = not` only
+    // for a run whose whole output it read without this line, so nothing that can POST a
+    // snapshot may come before it, and the archive must not run unless it was written.
+    if let Err(e) = send_checked(&Msg::Started {}) {
+        log::error!("reporting the start of the walk: {e}");
+        return Exit::Fatal;
+    }
+    fake_hang("after-started");
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.

@@ -653,6 +653,86 @@ fn interrupt_exits_130_with_status() {
     assert_eq!(j.last().unwrap()["state"], "not");
 }
 
+/// Design §6.2 step 7: a worker stopped on the soft deadline is reaped, the set released
+/// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
+#[test]
+fn worker_deadline_stop() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    e.write_config("required", "");
+    let cfg = fs::read_to_string(e.config())
+        .unwrap()
+        .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
+        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+    fs::write(e.config(), cfg).unwrap();
+    let log = e.path("vss.log");
+    for (point, commit) in [("before-started", "not"), ("after-started", "unknown")] {
+        _ = fs::remove_file(&log);
+        let marker = e.path(point);
+        let (code, err) = e.hodd_env(
+            &["backup"],
+            &[
+                ("HODD_FAKE_VSS", Path::new("ok")),
+                ("HODD_FAKE_VSS_LOG", &log),
+                ("HODD_FAKE_WORKER_HANG", Path::new(point)),
+                ("HODD_FAKE_WORKER_MARKER", &marker),
+            ],
+        );
+        assert_eq!(code, 20, "{point}: {err}");
+        assert!(
+            marker.exists(),
+            "{point}: the worker never reached it: {err}"
+        );
+        let s = e.status();
+        assert_eq!(s["commit"], commit, "{point}: {s}");
+        assert_eq!(s["vss_release"], "aborted", "{point}: {s}");
+        assert_eq!(s["cleanup"], "ok", "{point}: {s}");
+        assert_eq!(e.vss_log(), vec!["create", "abort"], "{point}");
+        assert_eq!(e.journal().last().unwrap()["state"], commit, "{point}");
+    }
+}
+
+/// SIGINT to the supervisor while the worker walks: killed, reaped, exit 130, `unknown`.
+#[test]
+fn interrupt_during_worker() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    e.write_config("off", "");
+    let marker = e.path("worker-hang");
+    let child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .env("HODD_FAKE_WORKER_HANG", "after-started")
+        .env("HODD_FAKE_WORKER_MARKER", &marker)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t = std::time::Instant::now();
+    while !marker.exists() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(30),
+            "worker never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(k.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = e.status();
+    assert_eq!(s["commit"], "unknown", "{s}");
+    assert_eq!(s["cleanup"], "ok", "{s}");
+    assert_eq!(e.journal().last().unwrap()["state"], "unknown");
+}
+
 #[test]
 fn root_alias_is_rejected_at_run_time() {
     let e = Env::new();

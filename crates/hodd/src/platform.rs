@@ -29,21 +29,35 @@ pub enum ChildStop {
     WaitFailed(io::Error),
 }
 
+/// Proof that the direct child of a spawn is not running: it never started, or its exit
+/// was observed. Only this module constructs it, so holding one is evidence, not a flag.
+/// It says nothing about descendants (on Unix they can leave the group), so a consumer
+/// that needs "no process of ours still reads" must also know the child starts none: the
+/// worker reads every shadow path itself and spawns nothing.
+#[derive(Debug)]
+pub struct ChildGone(());
+
+/// Why a stopped child's exit could not be confirmed.
+pub enum Unconfirmed {
+    /// The reap bound (or the console close grace) ran out.
+    TimedOut,
+    Failed(io::Error),
+}
+
 pub enum ChildOutcome {
-    Exited(ExitStatus),
+    Exited(ExitStatus, ChildGone),
     Stopped {
         reason: ChildStop,
-        /// True only when the direct child's exit was observed.
-        reaped: io::Result<bool>,
+        gone: Result<ChildGone, Unconfirmed>,
     },
 }
 
 /// A failed [`spawn_contained`].
 pub struct SpawnError {
     pub error: io::Error,
-    /// True when no process from this spawn can still be running: it never started, or
-    /// its exit was observed after the kill.
-    pub gone: bool,
+    /// Whether a process from this spawn can still be running: none ever started, or
+    /// its exit was observed after the kill, or neither could be confirmed.
+    pub gone: Result<ChildGone, Unconfirmed>,
 }
 
 /// A child and the group that holds it and its descendants. Owning both keeps the
@@ -61,13 +75,14 @@ pub fn spawn_contained(
     reap_timeout: Duration,
 ) -> Result<ContainedChild, SpawnError> {
     prepare(cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| SpawnError { error, gone: true })?;
+    let mut child = cmd.spawn().map_err(|error| SpawnError {
+        error,
+        gone: Ok(ChildGone(())),
+    })?;
     match Group::adopt(&child) {
         Ok(group) => Ok(ContainedChild { child, group }),
         Err(error) => {
-            let gone = matches!(terminate_and_reap(&mut child, reap_timeout), Ok(true));
+            let gone = terminate_and_reap(&mut child, reap_timeout);
             Err(SpawnError { error, gone })
         }
     }
@@ -83,7 +98,7 @@ impl ContainedChild {
     }
 
     /// Kills the group, then the direct child, and waits up to `reap_timeout` for its exit.
-    pub fn stop(mut self, reap_timeout: Duration) -> io::Result<bool> {
+    pub fn stop(mut self, reap_timeout: Duration) -> Result<ChildGone, Unconfirmed> {
         self.group.kill();
         terminate_and_reap(&mut self.child, reap_timeout)
     }
@@ -102,12 +117,13 @@ impl ContainedChild {
             match exited_unreaped(&mut self.child) {
                 Ok(true) => {
                     self.group.kill();
-                    // The exit was observed, so this returns at once.
+                    // The exit was observed, so this returns at once. A failed wait loses
+                    // the status, not the observation: the child is still known dead.
                     return match self.child.wait() {
-                        Ok(status) => ChildOutcome::Exited(status),
+                        Ok(status) => ChildOutcome::Exited(status, ChildGone(())),
                         Err(e) => ChildOutcome::Stopped {
                             reason: ChildStop::WaitFailed(e),
-                            reaped: Ok(false),
+                            gone: Ok(ChildGone(())),
                         },
                     };
                 }
@@ -130,27 +146,27 @@ impl ContainedChild {
         };
         ChildOutcome::Stopped {
             reason,
-            reaped: self.stop(reap_timeout),
+            gone: self.stop(reap_timeout),
         }
     }
 }
 
 /// Kills the direct child and waits up to `timeout` for its exit, or less once a console
 /// close leaves less time ([`interrupt_close_deadline`]); every stop path reaps here.
-fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bool> {
+fn terminate_and_reap(child: &mut Child, timeout: Duration) -> Result<ChildGone, Unconfirmed> {
     let start = Instant::now();
     // A concurrent exit can make kill fail. Confirm exit through try_wait.
     _ = child.kill();
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(true);
+        if child.try_wait().map_err(Unconfirmed::Failed)?.is_some() {
+            return Ok(ChildGone(()));
         }
         let mut remaining = timeout.saturating_sub(start.elapsed());
         if let Some(close) = interrupt_close_deadline() {
             remaining = remaining.min(close.saturating_duration_since(Instant::now()));
         }
         if remaining.is_zero() {
-            return Ok(false);
+            return Err(Unconfirmed::TimedOut);
         }
         sleep(CHILD_POLL.min(remaining));
     }

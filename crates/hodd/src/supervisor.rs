@@ -23,7 +23,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildOutcome, ChildStop, ContainedChild};
+use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconfirmed};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
@@ -31,7 +31,9 @@ use crate::vss::{self, Release, ShadowSet, Start};
 
 use diagnostics::Diagnostics;
 
-/// How long a killed worker may take to actually exit (design §6.2 step 7).
+/// How long a killed worker may take to actually exit (design §6.2 step 7). Not made
+/// configurable for tests: no test process can refuse a kill, so a shorter bound would
+/// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often the wait for the worker's output to end re-reads the console close deadline.
 const READER_POLL: Duration = Duration::from_millis(50);
@@ -67,8 +69,105 @@ struct Run<'a> {
     vss_release: Option<VssRelease>,
     writers: Vec<WriterStatus>,
     writer_findings: Vec<String>,
-    /// The killed worker did not exit: VSS must not be released (step 7).
-    worker_stuck: bool,
+    /// Whether a worker process may still read through the snapshot set (step 7).
+    worker: Worker,
+}
+
+/// The worker's liveness, as far as the set's release is concerned. It turns
+/// [`Worker::Unconfirmed`] before the spawn is attempted and leaves that state only with a
+/// [`ChildGone`] proof, so any path that returns without one leaves the set alone.
+#[derive(Debug)]
+enum Worker {
+    NotSpawned,
+    Gone(ChildGone),
+    Unconfirmed,
+}
+
+impl From<Result<ChildGone, Unconfirmed>> for Worker {
+    fn from(gone: Result<ChildGone, Unconfirmed>) -> Self {
+        match gone {
+            Ok(gone) => Self::Gone(gone),
+            Err(_) => Self::Unconfirmed,
+        }
+    }
+}
+
+/// What the supervisor knows once the worker is gone or given up on.
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkerOutcome {
+    /// The supervisor stopped it (deadline, Ctrl-C).
+    stop: Option<Stop>,
+    /// Ctrl-C was seen by the end of supervision.
+    interrupted: bool,
+    dry_run: bool,
+    /// `started` was received.
+    started: bool,
+    /// `committed` (or a result naming a snapshot) was received.
+    committed: bool,
+    /// The worker's whole output was read and decoded up to end of file.
+    report_complete: bool,
+    fatal: Option<FatalKind>,
+    has_result: bool,
+}
+
+/// How a run ends after the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Stopped(Stop),
+    Failed(Exit),
+    NoReport(Exit),
+    /// The final result decides quality and exit.
+    Reported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settled {
+    commit: Commit,
+    ending: Ending,
+    /// A committed snapshot whose report is missing or failed: quality is partial.
+    partial: bool,
+}
+
+/// The one commit rule (design §6.2 steps 7 and the M1 notes): a received snapshot id is
+/// `committed`; `not` needs proof that no snapshot can exist, which is a dry run, or a
+/// whole, decoded report without `started` (the worker sends it before the archive and
+/// stops if it cannot); everything else is `unknown`.
+fn settle(o: &WorkerOutcome) -> Settled {
+    let commit = if o.committed {
+        Commit::Committed
+    } else if o.dry_run || (!o.started && o.report_complete) {
+        Commit::Not
+    } else {
+        Commit::Unknown
+    };
+    let committed = commit == Commit::Committed;
+    // A worker killed by the same Ctrl-C (it shares the console) exits before supervision
+    // sees the flag; without a final report that is an interrupt too.
+    let stop = o
+        .stop
+        .or((o.interrupted && !o.has_result).then_some(Stop::Interrupt));
+    let (ending, partial) = if let Some(stop) = stop {
+        (Ending::Stopped(stop), false)
+    } else if let Some(kind) = o.fatal {
+        if committed {
+            (Ending::Failed(Exit::Partial), true)
+        } else {
+            (Ending::Failed(kind.into()), false)
+        }
+    } else if !o.has_result {
+        if committed {
+            (Ending::NoReport(Exit::Partial), true)
+        } else {
+            (Ending::NoReport(Exit::Fatal), false)
+        }
+    } else {
+        (Ending::Reported, false)
+    };
+    Settled {
+        commit,
+        ending,
+        partial,
+    }
 }
 
 /// Why the supervisor stopped the worker.
@@ -154,9 +253,12 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         vss_release: None,
         writers: Vec::new(),
         writer_findings: Vec::new(),
-        worker_stuck: false,
+        worker: Worker::NotSpawned,
     };
     let exit = run.main();
+    if matches!(run.worker, Worker::Unconfirmed) {
+        run.cleanup = run.cleanup.max(Cleanup::WorkerStuck);
+    }
     // Step 8, after the worker is gone (or known stuck), before the after hooks.
     run.release_vss();
     run.finish(exit)
@@ -510,7 +612,7 @@ impl Run<'_> {
             return;
         };
         let label = set.created().label();
-        if self.worker_stuck {
+        if let Worker::Unconfirmed = self.worker {
             // Not released: closing the job handle at process exit kills the worker, and the
             // non-persistent set goes with the last reference (design-vss.md §3.4).
             std::mem::forget(set);
@@ -696,13 +798,13 @@ impl Run<'_> {
         false
     }
 
-    /// On failure, also says whether no worker process can still be running.
-    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, bool)> {
+    /// On failure, also says whether a worker process may still be running.
+    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker)> {
         // The serialized job holds the password; wipe it once written to the worker.
         let text = zeroize::Zeroizing::new(
-            serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), true))?,
+            serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), Worker::NotSpawned))?,
         );
-        let exe = std::env::current_exe().map_err(|e| (e, true))?;
+        let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
         let mut command = Command::new(exe);
         command
             .arg("worker")
@@ -710,12 +812,11 @@ impl Run<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = crate::platform::spawn_contained(&mut command, REAP_TIMEOUT)
-            .map_err(|e| (e.error, e.gone))?;
+            .map_err(|e| (e.error, Worker::from(e.gone)))?;
         let mut stdin = child.take_stdin().expect("piped");
         if let Err(e) = stdin.write_all(&text) {
             drop(stdin);
-            let gone = child.stop(REAP_TIMEOUT);
-            return Err((e, matches!(gone, Ok(true))));
+            return Err((e, Worker::from(child.stop(REAP_TIMEOUT))));
         }
         drop(stdin);
         Ok(child)
@@ -725,26 +826,29 @@ impl Run<'_> {
         if Instant::now() >= self.soft_deadline() {
             return self.deadline_before("worker start");
         }
+        // Fail closed: only evidence moves this on (design §6.2 step 7).
+        self.worker = Worker::Unconfirmed;
         let mut child = match Self::spawn_worker(job) {
             Ok(c) => c,
-            Err((e, gone)) => {
+            Err((e, worker)) => {
                 self.diagnostics
                     .error(format!("run {}: starting worker: {e}", self.run_id));
-                if !gone {
-                    // No VSS release while it may still read (design §6.2 step 7).
+                if let Worker::Unconfirmed = worker {
                     self.diagnostics
                         .error("worker exit unconfirmed after a failed start".into());
-                    self.cleanup = self.cleanup.max(Cleanup::WorkerStuck);
-                    self.worker_stuck = true;
                 }
+                self.worker = worker;
                 return Exit::Fatal;
             }
         };
         let stdout = child.take_stdout().expect("piped");
         let (tx, rx) = mpsc::channel();
+        // Returns whether every line up to end of file was read and decoded: only then can
+        // the absence of `started` prove the worker never reached the archive.
         let reader = thread::spawn(move || {
             // Longest prefix of an unreadable line echoed to the log.
             const ECHO: usize = 200;
+            let mut clean = true;
             for line in BufReader::new(stdout).lines() {
                 let line = match line {
                     Ok(line) => line,
@@ -754,16 +858,17 @@ impl Run<'_> {
                         _ = tx.send(Msg::Warning {
                             message: format!("reading worker output failed: {e}"),
                         });
-                        break;
+                        return false;
                     }
                 };
                 match serde_json::from_str::<Msg>(&line) {
                     Ok(m) => {
                         if tx.send(m).is_err() {
-                            break;
+                            return false;
                         }
                     }
                     Err(e) => {
+                        clean = false;
                         let end = line
                             .char_indices()
                             .map(|(i, _)| i)
@@ -777,11 +882,11 @@ impl Run<'_> {
                     }
                 }
             }
+            clean
         });
 
         let mut started = false;
         let mut fatal: Option<(FatalKind, String)> = None;
-        let mut stopped: Option<Stop> = None;
         let now = Instant::now();
         let limit = self.soft_deadline().saturating_duration_since(now);
         // Supervision kills the worker's process group (anything left in it) before it
@@ -790,23 +895,24 @@ impl Run<'_> {
             self.drain(&rx, &mut started, &mut fatal)
         });
         let mut exit_status = None;
-        let stuck = match outcome {
-            ChildOutcome::Exited(status) => {
+        let mut stop = None;
+        let gone = match outcome {
+            ChildOutcome::Exited(status, gone) => {
                 exit_status = Some(status);
-                false
+                Ok(gone)
             }
-            ChildOutcome::Stopped { reason, reaped } => {
+            ChildOutcome::Stopped { reason, gone } => {
                 match reason {
-                    ChildStop::Deadline => stopped = Some(Stop::Deadline),
-                    ChildStop::Interrupt => stopped = Some(Stop::Interrupt),
+                    ChildStop::Deadline => stop = Some(Stop::Deadline),
+                    ChildStop::Interrupt => stop = Some(Stop::Interrupt),
                     ChildStop::WaitFailed(e) => {
                         self.diagnostics
                             .error(format!("run {}: waiting for worker: {e}", self.run_id));
                     }
                 }
-                match reaped {
-                    Ok(true) => false,
-                    Ok(false) => {
+                match &gone {
+                    Ok(_) => {}
+                    Err(Unconfirmed::TimedOut) => {
                         let bound = if interrupt::close_deadline().is_some() {
                             "within the console close grace".to_string()
                         } else {
@@ -816,108 +922,83 @@ impl Run<'_> {
                             "run {}: worker exit unconfirmed {bound}",
                             self.run_id
                         ));
-                        true
                     }
-                    Err(e) => {
+                    Err(Unconfirmed::Failed(e)) => {
                         self.diagnostics.error(format!(
                             "run {}: could not confirm worker exit: {e}",
                             self.run_id
                         ));
-                        true
                     }
                 }
+                gone
             }
         };
         // Joining the reader waits for the worker's stdout to close, so only after a
         // confirmed exit, and never past a console close's grace.
         let mut report_complete = false;
-        if !stuck {
+        if gone.is_ok() {
             while !reader.is_finished()
                 && interrupt::close_deadline().is_none_or(|c| Instant::now() < c)
             {
                 thread::sleep(READER_POLL);
             }
             if reader.is_finished() {
-                _ = reader.join();
-                report_complete = true;
+                report_complete = reader.join().unwrap_or(false);
             }
         }
         self.drain(&rx, &mut started, &mut fatal);
-        if stuck {
-            // No VSS release while it may still read (design §6.2 step 7).
-            self.cleanup = self.cleanup.max(Cleanup::WorkerStuck);
-            self.worker_stuck = true;
-        }
+        self.worker = Worker::from(gone);
 
-        // A worker killed by the same Ctrl-C (it shares the console / process group) exits
-        // before the loop sees the flag; without a final report that is an interrupt too.
-        if stopped.is_none() && interrupt::requested() && self.result.is_none() {
-            stopped = Some(Stop::Interrupt);
+        let settled = settle(&WorkerOutcome {
+            stop,
+            interrupted: interrupt::requested(),
+            dry_run: job.dry_run,
+            started,
+            committed: self.commit == Commit::Committed,
+            report_complete,
+            fatal: fatal.as_ref().map(|(kind, _)| *kind),
+            has_result: self.result.is_some(),
+        });
+        self.commit = settled.commit;
+        if settled.partial {
+            self.quality = Some(Quality::Partial);
         }
-        if let Some(stop) = stopped {
-            if self.commit != Commit::Committed {
-                // Before `started` the worker cannot have posted a snapshot; but without
-                // its whole output (exit unconfirmed, or reading cut short by a console
-                // close) a `started` may still be unread.
-                self.commit = if started || !report_complete {
-                    Commit::Unknown
-                } else {
-                    Commit::Not
+        match settled.ending {
+            Ending::Stopped(Stop::Deadline) => {
+                self.diagnostics.stopped(format!(
+                    "run {}: worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
+                    self.run_id,
+                    self.start.elapsed().as_secs(),
+                    self.cfg.max_runtime.as_secs(),
+                    self.cfg.cleanup_budget.as_secs()
+                ));
+                return Exit::Timeout;
+            }
+            Ending::Stopped(Stop::Interrupt) => return self.interrupted(),
+            Ending::Failed(exit) => {
+                let (_, msg) = fatal.expect("settled as failed");
+                self.diagnostics.error(msg);
+                return exit;
+            }
+            Ending::NoReport(exit) => {
+                let outcome = match exit_status {
+                    Some(status) => status.to_string(),
+                    None => "no exit status available".into(),
                 };
-            }
-            return match stop {
-                Stop::Deadline => {
-                    self.diagnostics.stopped(format!(
-                        "run {}: worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
-                        self.run_id,
-                        self.start.elapsed().as_secs(),
-                        self.cfg.max_runtime.as_secs(),
-                        self.cfg.cleanup_budget.as_secs()
-                    ));
-                    Exit::Timeout
-                }
-                Stop::Interrupt => self.interrupted(),
-            };
-        }
-        if let Some((kind, msg)) = fatal {
-            self.diagnostics.error(msg);
-            if self.commit == Commit::Committed {
-                self.quality = Some(Quality::Partial);
-                return Exit::Partial;
-            }
-            // A failure after the walk started may be a snapshot POST that the server
-            // stored before the reply was lost (design §6.3).
-            self.commit = if started {
-                Commit::Unknown
-            } else {
-                Commit::Not
-            };
-            return kind.into();
-        }
-        let Some(r) = self.result.as_ref() else {
-            let outcome = match exit_status {
-                Some(status) => status.to_string(),
-                None => "no exit status available".into(),
-            };
-            if self.commit == Commit::Committed {
+                let after = if settled.commit == Commit::Committed {
+                    " after commit"
+                } else {
+                    ""
+                };
                 self.diagnostics.error(format!(
-                    "run {}: worker ended after commit without a report ({outcome})",
+                    "run {}: worker ended{after} without a report ({outcome})",
                     self.run_id
                 ));
-                self.quality = Some(Quality::Partial);
-                return Exit::Partial;
+                return exit;
             }
-            self.commit = if started {
-                Commit::Unknown
-            } else {
-                Commit::Not
-            };
-            self.diagnostics.error(format!(
-                "run {}: worker ended without a report ({outcome})",
-                self.run_id
-            ));
-            return Exit::Fatal;
-        };
+            Ending::Reported => {}
+        }
+        let r = self.result.as_ref().expect("settled as reported");
         self.parent_id.clone_from(&r.parent_id);
         // The worker does not log the warnings it returns; recording them logs them.
         for warning in &r.warnings {
@@ -977,7 +1058,17 @@ impl Run<'_> {
                     self.commit = Commit::Committed;
                     self.snapshot_id = Some(snapshot_id);
                 }
-                Msg::Result(r) => self.result = Some(r),
+                Msg::Result(r) => {
+                    // The result names the published snapshot too, so a lost `committed`
+                    // line does not hide the commit.
+                    if let Some(id) = &r.snapshot_id
+                        && self.commit != Commit::Committed
+                    {
+                        self.commit = Commit::Committed;
+                        self.snapshot_id = Some(id.clone());
+                    }
+                    self.result = Some(r);
+                }
                 Msg::Fatal { kind, message } => *fatal = Some((kind, message)),
             }
         }
@@ -1225,5 +1316,143 @@ mod diagnostics {
             }
             status.warnings = self.warnings;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that exited on its own and was read to the end.
+    fn exited() -> WorkerOutcome {
+        WorkerOutcome {
+            report_complete: true,
+            ..WorkerOutcome::default()
+        }
+    }
+
+    #[test]
+    fn not_needs_a_complete_report_without_started() {
+        let s = settle(&WorkerOutcome {
+            fatal: Some(FatalKind::WrongPassword),
+            ..exited()
+        });
+        assert_eq!(s.commit, Commit::Not);
+        assert_eq!(s.ending, Ending::Failed(Exit::WrongPassword));
+
+        // Unconfirmed exit, a read error or an undecodable line: `started` may be unread.
+        for o in [
+            WorkerOutcome::default(),
+            WorkerOutcome {
+                fatal: Some(FatalKind::Other),
+                ..WorkerOutcome::default()
+            },
+            WorkerOutcome {
+                stop: Some(Stop::Deadline),
+                ..WorkerOutcome::default()
+            },
+        ] {
+            assert_eq!(settle(&o).commit, Commit::Unknown, "{o:?}");
+        }
+        assert_eq!(
+            settle(&WorkerOutcome {
+                stop: Some(Stop::Deadline),
+                ..exited()
+            })
+            .commit,
+            Commit::Not
+        );
+    }
+
+    #[test]
+    fn started_without_commit_is_unknown_on_every_ending() {
+        for o in [
+            WorkerOutcome {
+                stop: Some(Stop::Deadline),
+                ..exited()
+            },
+            WorkerOutcome {
+                fatal: Some(FatalKind::Other),
+                ..exited()
+            },
+            exited(),
+        ] {
+            let s = settle(&WorkerOutcome { started: true, ..o });
+            assert_eq!(s.commit, Commit::Unknown, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn dry_run_never_commits() {
+        let s = settle(&WorkerOutcome {
+            dry_run: true,
+            started: true,
+            stop: Some(Stop::Deadline),
+            ..WorkerOutcome::default()
+        });
+        assert_eq!(s.commit, Commit::Not);
+        assert_eq!(s.ending, Ending::Stopped(Stop::Deadline));
+    }
+
+    #[test]
+    fn committed_without_report_is_partial() {
+        let committed = WorkerOutcome {
+            started: true,
+            committed: true,
+            ..exited()
+        };
+        let s = settle(&committed);
+        assert_eq!(
+            (s.commit, s.ending, s.partial),
+            (Commit::Committed, Ending::NoReport(Exit::Partial), true)
+        );
+        let s = settle(&WorkerOutcome {
+            fatal: Some(FatalKind::Other),
+            ..committed
+        });
+        assert_eq!(
+            (s.commit, s.ending, s.partial),
+            (Commit::Committed, Ending::Failed(Exit::Partial), true)
+        );
+        // A stop keeps the commit and does not judge quality.
+        let s = settle(&WorkerOutcome {
+            stop: Some(Stop::Deadline),
+            ..committed
+        });
+        assert_eq!(
+            (s.commit, s.ending, s.partial),
+            (Commit::Committed, Ending::Stopped(Stop::Deadline), false)
+        );
+    }
+
+    #[test]
+    fn stops_and_interrupts() {
+        assert_eq!(
+            settle(&WorkerOutcome {
+                stop: Some(Stop::Interrupt),
+                fatal: Some(FatalKind::Other),
+                ..exited()
+            })
+            .ending,
+            Ending::Stopped(Stop::Interrupt)
+        );
+        // Ctrl-C reached the worker too: interrupt unless it finished its report.
+        let interrupted = WorkerOutcome {
+            interrupted: true,
+            ..exited()
+        };
+        assert_eq!(
+            settle(&interrupted).ending,
+            Ending::Stopped(Stop::Interrupt)
+        );
+        assert_eq!(
+            settle(&WorkerOutcome {
+                has_result: true,
+                ..interrupted
+            })
+            .ending,
+            Ending::Reported
+        );
+        assert_eq!(settle(&exited()).ending, Ending::NoReport(Exit::Fatal));
     }
 }
