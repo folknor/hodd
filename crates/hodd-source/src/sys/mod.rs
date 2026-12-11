@@ -1,5 +1,11 @@
 //! Per-OS file system calls used by the walker: enumerate, stat (no follow), open (no
 //! follow, identity-checked). All paths here are **read** paths (resolver output).
+//!
+//! Traversal is handle-relative where the OS allows it (design §2, "Live reads and
+//! races"): a [`Dir`] is an opened directory, and children are stat'ed and opened relative
+//! to it (`*_at`), never through a path that could have been swapped for a junction since
+//! the parent was validated. Path-based calls are used for roots and where the resolver
+//! moves to another volume (a crossed mount in a shadow copy).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,12 +16,16 @@ use rustic_core::repofile::NodeType;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use self::windows::{open, read_dir, stat};
+pub use self::windows::{
+    Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+};
 
 #[cfg(not(windows))]
 mod unix;
 #[cfg(not(windows))]
-pub use self::unix::{open, read_dir, stat};
+pub use self::unix::{
+    Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+};
 
 /// Identity of a file: volume serial / device and file id / inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

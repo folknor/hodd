@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hodd_source::{ExcludeSet, LiveResolver, ShadowSource};
+use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 use rustic_core::{
     BackupOptions, ParentOptions, Progress, ProgressBars, ProgressType, RusticProgress,
     SnapshotOptions,
@@ -43,6 +43,28 @@ impl RusticProgress for Errors {
 impl ProgressBars for Errors {
     fn progress(&self, _t: ProgressType, _prefix: &str) -> Progress {
         Progress::new(self.clone())
+    }
+}
+
+/// The resolver the job asks for (design §6.1).
+#[derive(Debug)]
+enum AnyResolver {
+    Live(LiveResolver),
+    Shadow(hodd_vss::path::ShadowMap),
+    Prefix(Vec<PrefixResolver>),
+}
+
+impl Resolver for AnyResolver {
+    fn resolve(&self, original: &std::path::Path) -> Resolved {
+        match self {
+            Self::Live(r) => r.resolve(original),
+            Self::Shadow(m) => Resolver::resolve(m, original),
+            Self::Prefix(list) => list
+                .iter()
+                .map(|r| r.resolve(original))
+                .find(|r| *r != Resolved::Outside)
+                .unwrap_or(Resolved::Outside),
+        }
     }
 }
 
@@ -108,9 +130,21 @@ fn execute(job: &Job) -> Exit {
         Ok(x) => x,
         Err(e) => return fatal(FatalKind::Other, e.to_string()),
     };
-    let src = match job.resolver {
-        ResolverSpec::Live => ShadowSource::new(job.roots.clone(), LiveResolver, excludes),
+    let resolver = match &job.resolver {
+        ResolverSpec::Live => AnyResolver::Live(LiveResolver),
+        ResolverSpec::Shadow { map } => {
+            if let Err(e) = map.validate() {
+                return fatal(FatalKind::Other, format!("invalid shadow map in job: {e}"));
+            }
+            AnyResolver::Shadow(map.clone())
+        }
+        ResolverSpec::Prefix { maps } => AnyResolver::Prefix(
+            maps.iter()
+                .map(|(from, to)| PrefixResolver::new(from, to))
+                .collect(),
+        ),
     };
+    let src = ShadowSource::new(job.roots.clone(), resolver, excludes);
     let notes = src.notes();
 
     let mut snap_opts = SnapshotOptions::default()
@@ -141,7 +175,8 @@ fn execute(job: &Job) -> Exit {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
-    let snapshot_id = (!job.dry_run).then(|| snap.id.to_string());
+    // Full ids: rustic's `Display` for ids is the 8-character short form.
+    let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
     if let Some(id) = &snapshot_id {
         send(&Msg::Committed {
             snapshot_id: id.clone(),
@@ -166,7 +201,7 @@ fn execute(job: &Job) -> Exit {
     let (warnings, warning_count) = notes.warnings();
     let result = WorkerResult {
         snapshot_id,
-        parent_id: snap.parent.map(|p| p.to_string()),
+        parent_id: snap.parent.map(|p| p.to_hex().as_str().to_string()),
         summary: Summary {
             files_new: s.files_new,
             files_changed: s.files_changed,

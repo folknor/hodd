@@ -228,6 +228,7 @@ fn check_component(c: &[u16]) -> Result<(), PathError> {
 
 /// Why a subtree may not be read through the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockReason {
     /// `MountPolicy::Block`.
     MountPolicy,
@@ -240,6 +241,7 @@ pub enum BlockReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EdgeState {
     Crossable,
     Blocked(BlockReason),
@@ -261,7 +263,8 @@ pub enum Resolution {
     Outside,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct RootEntry {
     drive: u16,
     original: Vec<Vec<u16>>,
@@ -269,7 +272,8 @@ struct RootEntry {
     rel: Vec<Vec<u16>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct VolumeEntry {
     #[cfg_attr(not(windows), allow(dead_code))]
     name: Vec<u16>,
@@ -279,7 +283,8 @@ struct VolumeEntry {
     mounts: Vec<MountEdge>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct MountEdge {
     folder: Vec<Vec<u16>>,
     child: usize,
@@ -287,7 +292,12 @@ struct MountEdge {
 }
 
 /// Maps original paths under the source roots to shadow device paths.
-#[derive(Debug, Clone, Default)]
+///
+/// With the `serde` feature the map can be serialised and handed to another process. A
+/// deserialised map must pass [`ShadowMap::validate`] before [`ShadowMap::resolve`] is used:
+/// `resolve` indexes its tables and would panic on inconsistent input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShadowMap {
     roots: Vec<RootEntry>,
     volumes: Vec<VolumeEntry>,
@@ -372,6 +382,40 @@ impl ShadowMap {
 }
 
 impl ShadowMap {
+    /// Checks the internal consistency a map built by this crate always has: every volume
+    /// index in range, drive letters upper-case ASCII, devices ending in one `\`, mount
+    /// folders non-empty. Needed for a map that came from outside (deserialised).
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.volumes.len();
+        for (i, r) in self.roots.iter().enumerate() {
+            if r.volume >= n {
+                return Err(format!("root {i}: volume index {} out of range", r.volume));
+            }
+            if !(u16::from(b'A')..=u16::from(b'Z')).contains(&r.drive) {
+                return Err(format!("root {i}: drive is not an upper-case letter"));
+            }
+            if r.original.iter().chain(&r.rel).any(Vec::is_empty) {
+                return Err(format!("root {i}: empty path component"));
+            }
+        }
+        for (i, v) in self.volumes.iter().enumerate() {
+            if let Some(d) = &v.device
+                && (d.last() != Some(&BACKSLASH) || d.ends_with(&[BACKSLASH, BACKSLASH]))
+            {
+                return Err(format!("volume {i}: device must end in exactly one `\\`"));
+            }
+            for (j, e) in v.mounts.iter().enumerate() {
+                if e.child >= n {
+                    return Err(format!("volume {i} mount {j}: child index out of range"));
+                }
+                if e.folder.is_empty() || e.folder.iter().any(Vec::is_empty) {
+                    return Err(format!("volume {i} mount {j}: empty folder"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves an original path (spelled as the caller registered the root, plus names the
     /// walker enumerated) into its shadow path.
     pub fn resolve(&self, original: &[u16]) -> Result<Resolution, PathError> {
@@ -647,6 +691,52 @@ mod tests {
 
     fn res(m: &ShadowMap, p: &str) -> Resolution {
         m.resolve(&w(p)).unwrap()
+    }
+
+    #[test]
+    fn built_maps_validate_and_broken_ones_do_not() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        assert_eq!(m.validate(), Ok(()));
+        assert_eq!(ShadowMap::default().validate(), Ok(()));
+        let mut bad = m.clone();
+        bad.roots[0].volume = 99;
+        assert!(bad.validate().is_err());
+        let mut bad = m.clone();
+        bad.volumes[0].mounts[0].child = 99;
+        assert!(bad.validate().is_err());
+        let mut bad = m.clone();
+        bad.volumes[0].device = Some(w(r"\\?\GLOBALROOT\Device\X"));
+        assert!(bad.validate().is_err());
+        let mut bad = m;
+        bad.roots[0].drive = u16::from(b'c');
+        assert!(bad.validate().is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_roundtrip_keeps_resolution() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Block,
+            UnsupportedVolume::Fail,
+        );
+        let text = serde_json::to_string(&m).unwrap();
+        let back: ShadowMap = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.validate(), Ok(()));
+        for p in [r"C:\Data\a", r"C:\Data\m1\x", r"D:\x"] {
+            assert_eq!(res(&back, p), res(&m, p), "{p}");
+        }
     }
 
     #[test]

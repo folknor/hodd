@@ -7,7 +7,7 @@ description = "Backup tool for Windows servers into restic-format repositories (
 
 [dependencies]
 hodd-source.workspace = true
-hodd-vss.workspace = true
+hodd-vss = { workspace = true, features = ["serde"] }
 rustic_core.workspace = true
 rustic_backend.workspace = true
 clap.workspace = true
@@ -21,6 +21,9 @@ reqwest.workspace = true
 rustls.workspace = true
 bytes.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -33,6 +36,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_EventLog",
+    "Win32_System_Registry",
 ] }
 
 [dev-dependencies]

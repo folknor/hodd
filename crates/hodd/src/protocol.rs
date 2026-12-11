@@ -41,9 +41,14 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ResolverSpec {
-    /// Live volume (M1, `vss = "off"` / `"preferred"` fallback).
+    /// Live volume (`vss = "off"` / `"preferred"` fallback).
     Live,
-    // M2: Shadow { the snapshot devices and mount edges from `SnapshotSet::map()` }.
+    /// Through the VSS shadow devices: `SnapshotSet::map()` of the supervisor's set. The
+    /// devices exist while the supervisor holds the set.
+    Shadow { map: hodd_vss::path::ShadowMap },
+    /// Each original root read from another directory (the Linux fake provider of the
+    /// end-to-end tests; never produced on Windows).
+    Prefix { maps: Vec<(PathBuf, PathBuf)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +117,23 @@ pub enum Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_specs_roundtrip() {
+        for r in [
+            ResolverSpec::Live,
+            ResolverSpec::Shadow {
+                map: hodd_vss::path::ShadowMap::default(),
+            },
+            ResolverSpec::Prefix {
+                maps: vec![("/a".into(), "/b".into())],
+            },
+        ] {
+            let text = serde_json::to_string(&r).unwrap();
+            let back: ResolverSpec = serde_json::from_str(&text).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{r:?}"));
+        }
+    }
 
     #[test]
     fn msg_lines_roundtrip() {

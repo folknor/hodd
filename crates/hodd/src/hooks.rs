@@ -97,6 +97,11 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
                 _ = child.wait();
                 bail!("timed out after {}s", limit.as_secs());
             }
+            if crate::interrupt::requested() {
+                _ = child.kill();
+                _ = child.wait();
+                bail!("interrupted");
+            }
             sleep(Duration::from_millis(100));
         };
         if !status.success() {

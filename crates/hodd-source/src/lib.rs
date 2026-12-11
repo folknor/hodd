@@ -8,7 +8,9 @@
 //! Portable parts (excludes, roots, reparse buffer parsing, the walk itself) are tested on
 //! Linux; [`sys`] holds the per-OS file system calls.
 
+pub mod dirinfo;
 pub mod excludes;
+pub mod fntb;
 pub mod mode;
 pub mod reparse;
 pub mod resolve;
@@ -18,5 +20,5 @@ pub mod sys;
 
 pub use excludes::{ExcludeError, ExcludeRules, ExcludeSet};
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
-pub use roots::{RootError, parse_roots};
+pub use roots::{RootError, check_aliases, parse_roots};
 pub use source::{BackupFile, BackupReader, Notes, ShadowSource, ShadowWalk};

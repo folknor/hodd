@@ -70,7 +70,7 @@ pub enum VssMode {
 }
 
 /// `strict` | `lenient` | `["SqlServerWriter", ...]`, mapped to `hodd_vss::WriterPolicy`
-/// in M2.
+/// by `vss::writer_policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum VssWriters {
@@ -173,7 +173,7 @@ fn d_hook_timeout() -> String {
 pub struct StatusConfig {
     /// Default: `<state-dir>/status.json`.
     pub file: Option<PathBuf>,
-    /// Windows event log entry per run (M2).
+    /// Windows event log entry per run.
     #[serde(default)]
     pub event_log: bool,
 }
@@ -197,11 +197,9 @@ pub struct Config {
     pub host: String,
     pub roots: Vec<PathBuf>,
     pub vss: VssMode,
-    #[allow(dead_code)] // M2
     pub vss_writers: VssWriters,
     pub max_runtime: Duration,
     pub cleanup_budget: Duration,
-    #[allow(dead_code)] // M2
     pub vss_cleanup_timeout: Duration,
     pub no_start_after: Option<TimeWindow>,
     pub tags: Vec<String>,
@@ -209,7 +207,6 @@ pub struct Config {
     pub hooks: Vec<Hook>,
     pub state_dir: PathBuf,
     pub status_file: PathBuf,
-    #[allow(dead_code)] // M2
     pub event_log: bool,
 }
 

@@ -10,9 +10,16 @@ description = "Windows Volume Shadow Copy (VSS) requester: writer-coordinated sn
 [features]
 # Test-only hooks for the Windows fault-injection integration tests (§10).
 fault-injection = []
+# Serialize/Deserialize for `path::ShadowMap`, so a host can hand the map to a reader
+# process (hodd's worker child).
+serde = ["dep:serde"]
 
 [dependencies]
 thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 log.workspace = true

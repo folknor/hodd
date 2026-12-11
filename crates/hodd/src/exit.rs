@@ -20,8 +20,7 @@ pub enum Exit {
     HookAbort,
     /// `vss = "required"` and the snapshot set failed.
     VssFailed,
-    /// Interrupted (Ctrl-C / task stopped). Not produced in M1.
-    #[allow(dead_code)]
+    /// Interrupted (Ctrl-C, console close, SIGINT/SIGTERM).
     Interrupted,
 }
 

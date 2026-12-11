@@ -71,7 +71,7 @@ pub enum Command {
         #[arg(long = "test-path")]
         test_paths: Vec<String>,
     },
-    /// Create and abort a VSS snapshot set and print writers (M2).
+    /// Create and abort a VSS snapshot set and print writers.
     VssTest {
         #[command(flatten)]
         config: ConfigArg,

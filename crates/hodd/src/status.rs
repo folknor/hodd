@@ -35,7 +35,18 @@ pub struct HookStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriterStatus {
     pub name: String,
+    /// `stable`, `waiting-for-backup-complete`, `failed-at-freeze`, ...
     pub state: String,
+    /// `prepare` | `snapshot` | `complete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// The writer's failure HRESULT, when not `S_OK`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// A finding about this writer was only a warning under the policy: its data may not be
+    /// application-consistent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consistency_unverified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +71,17 @@ pub struct Status {
     pub snapshot_id: Option<String>,
     pub parent_id: Option<String>,
     pub vss: Vss,
+    /// How the snapshot set ended: `completed` | `aborted` | `unfinished` (complete/abort
+    /// did not return within `vss-cleanup-timeout`) | `left` (worker stuck, set not
+    /// released) | `failed` (`required` and creation failed); absent without a set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vss_release: Option<String>,
+    /// Writer statuses after Prepare, Snapshot and (when completed) BackupComplete.
     pub writers: Vec<WriterStatus>,
+    /// Writer findings under the `vss-writers` policy: non-fatal ones of a used set, or
+    /// the fatal ones that failed the set.
+    #[serde(default)]
+    pub writer_findings: Vec<String>,
     pub summary: Summary,
     pub errors: Vec<String>,
     #[serde(default)]
@@ -122,7 +143,9 @@ mod tests {
             snapshot_id: Some("s".into()),
             parent_id: None,
             vss: Vss::Off,
+            vss_release: None,
             writers: vec![],
+            writer_findings: vec![],
             summary: Summary::default(),
             errors: vec!["e".into()],
             warnings: vec![],

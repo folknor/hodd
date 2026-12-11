@@ -31,8 +31,14 @@ pub fn enable_privileges(names: &[String]) -> Vec<String> {
     Vec::new()
 }
 
+/// The raw `REG_MULTI_SZ` values of `FilesNotToBackup` (design §4.1). None off Windows.
+#[cfg(not(windows))]
+pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
+    Ok(Vec::new())
+}
+
 #[cfg(windows)]
-pub use self::win::{contain, enable_privileges};
+pub use self::win::{contain, enable_privileges, files_not_to_backup};
 
 #[cfg(windows)]
 mod win {
@@ -150,5 +156,80 @@ mod win {
         // SAFETY: owned token handle.
         unsafe { CloseHandle(token) };
         failed
+    }
+
+    /// Every value under
+    /// `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup` whose type is
+    /// `REG_MULTI_SZ` (or `REG_SZ` / `REG_EXPAND_SZ`, read the same way), as raw UTF-16.
+    /// A missing key is no entries.
+    pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+        };
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey,
+            RegEnumValueW, RegOpenKeyExW,
+        };
+
+        let path: Vec<u16> =
+            "SYSTEM\\CurrentControlSet\\Control\\BackupRestore\\FilesNotToBackup\0"
+                .encode_utf16()
+                .collect();
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: NUL-terminated subkey, valid out-pointer.
+        let r =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &raw mut key) };
+        if r == ERROR_FILE_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if r != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(r as i32));
+        }
+        let mut out = Vec::new();
+        let mut result = Ok(());
+        for index in 0u32.. {
+            // Value names are at most 16,383 characters; data is read in a generous buffer
+            // and retried larger on ERROR_MORE_DATA.
+            let mut name = vec![0u16; 16_384];
+            let mut data = vec![0u8; 64 * 1024];
+            let r = loop {
+                let mut name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+                let mut data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                let mut kind = 0u32;
+                // SAFETY: buffers sized as passed; open key.
+                let r = unsafe {
+                    RegEnumValueW(
+                        key,
+                        index,
+                        name.as_mut_ptr(),
+                        &raw mut name_len,
+                        std::ptr::null(),
+                        &raw mut kind,
+                        data.as_mut_ptr(),
+                        &raw mut data_len,
+                    )
+                };
+                if r == windows_sys::Win32::Foundation::ERROR_MORE_DATA && data.len() < (16 << 20) {
+                    data.resize(data.len() * 4, 0);
+                    continue;
+                }
+                if r == ERROR_SUCCESS && matches!(kind, REG_MULTI_SZ | REG_SZ | REG_EXPAND_SZ) {
+                    let bytes = data.get(..data_len as usize).unwrap_or(&data);
+                    let (pairs, _) = bytes.as_chunks::<2>();
+                    out.push(pairs.iter().map(|&c| u16::from_le_bytes(c)).collect());
+                }
+                break r;
+            };
+            if r == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if r != ERROR_SUCCESS {
+                result = Err(std::io::Error::from_raw_os_error(r as i32));
+                break;
+            }
+        }
+        // SAFETY: key opened above, closed once.
+        unsafe { RegCloseKey(key) };
+        result.map(|()| out)
     }
 }

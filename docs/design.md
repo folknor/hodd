@@ -101,7 +101,11 @@ Consequences:
   stay correct). **Overlapping roots are rejected**. A lexical check catches the obvious
   overlaps at config time. On Windows, at run time, the volume plus NTFS file id of every
   root and of its ancestors is compared, which catches aliases (junctions, mount folders,
-  8.3 names) that string comparison can't see. Overlaps are never coalesced.
+  8.3 names) that string comparison can't see. Overlaps are never coalesced. As built:
+  `hodd_source::check_aliases`, run by the supervisor before anything else; the ids come
+  from opening each root and each ancestor with the OS resolving links (on Unix
+  `stat`, so the check also runs, and is tested, on Linux with symlinks). A root that
+  can't be opened is skipped there and reported by the walk. An alias is exit 1.
 - A subdirectory root (`D:\Shares\Timpex`) is emitted as a dir entry before its children,
   so its ACL is kept. A drive root (`C:\`) is left to the synthesised `C` node. Test this
   representation explicitly. Like restic, volume roots get no generic attributes.
@@ -135,6 +139,20 @@ one (`BackupFile.expect`), otherwise the entry is a counted error. The full fix,
 traversal: each directory is opened by `NtCreateFile` relative to its validated parent
 handle (`OBJECT_ATTRIBUTES.RootDirectory`, `FILE_OPEN_REPARSE_POINT`), its tag is checked
 before descent, and files are opened relative to that handle.
+
+As built (M2, `hodd-source/src/sys/windows.rs`): a walker frame holds its directory
+handle (`FILE_LIST_DIRECTORY`, no-follow). Enumeration is
+`GetFileInformationByHandleEx(FileFullDirectoryInfo)` on that handle (the buffer parser,
+`dirinfo.rs`, is portable and tested on Linux; the struct offsets are checked at compile
+time). Each child is stat'ed through its own `NtCreateFile` relative to the parent handle
+(`FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT`, case-sensitive name). A child
+directory is opened relative to the parent with `FILE_DIRECTORY_FILE` and must still have
+the stat'ed file id and no reparse attribute, else it is a counted error and is not
+descended. File content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`)
+and id-checked as before. Path opens remain for roots and wherever the resolver's read
+path is not "parent read path + name" (a crossed mount in a shadow copy). The same walk is
+used through the shadow, where it is merely cheaper. On Unix the `*_at` calls are
+path-joins (std has no `openat`); Linux only runs tests.
 
 **Metadata filled** (all from one handle, `GetFileInformationByHandleEx`):
 `mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = NTFS file id, `size`, `mode`. The
@@ -303,8 +321,14 @@ event-log = true
   `C:\Windows\WinSxS`, `C:\Windows\SoftwareDistribution\Download`, `C:\Windows\Temp`,
   `*\$Recycle.Bin`, `*\System Volume Information`. On Windows also the entries of
   `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read at run
-  time (not yet implemented: the job carries them as `system_globs`, but nothing fills
-  them in M1).
+  time by the supervisor and sent in the job as `system_globs`. Mapping
+  (`hodd-source/src/fntb.rs`, pure and tested on Linux): `%VAR%` expanded from the
+  supervisor's environment (an unknown variable skips the entry with a warning);
+  `dir\* /s` and `dir\*.* /s` → `dir\**` (the directory itself stays, empty);
+  `dir\*.x /s` → `dir\**\*.x`; `*.*` → `*`; a driveless `\x` → `?:\x` (every volume);
+  `$UserProfile$\x` → `Users\*\x` at any depth; `[ ] { }` escaped. An entry whose glob
+  doesn't compile is skipped with a warning in status. `hodd check-config` does not read
+  the registry, so these globs are not in its output.
 - `user-caches`: `Users\*\AppData\Local\Temp`, Chrome/Edge/Firefox cache dirs,
   `INetCache`, Office file cache.
 - `onedrive`: `Users\*\OneDrive*`.
@@ -351,7 +375,11 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   edges from `SnapshotSet::map()`, or "live"), serialisable exclude rules (compiled in
   the worker),
   tags incl. `hodd-run=<uuid>`, explicit parent id, privileges to enable.
-  The password goes through the anonymous pipe, never argv or env.
+  The password goes through the anonymous pipe, never argv or env. As built (M2): the
+  resolver is `{"kind":"live"}`, `{"kind":"shadow","map":...}` (the `ShadowMap` itself,
+  serialised through hodd-vss's optional `serde` feature; the worker calls
+  `ShadowMap::validate` before using a map that came over the pipe) or
+  `{"kind":"prefix",...}` (only the Linux test provider, §6.2).
 - The worker writes newline-delimited JSON progress and a final result (snapshot id,
   summary, errors) to stdout. The supervisor drains it concurrently.
 - The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
@@ -433,8 +461,40 @@ As built (M1):
   the artifact check of a hard-killed run is not repeated.
 - `after-success` / `always-after` hook failures only set `cleanup = "warnings"`; they
   cannot undo a commit, so `on-failure` matters only for `before-snapshot` hooks.
-- `vss = "required"` exits 22 until M2, `preferred` reads live with `vss: "fallback"`,
-  `--no-vss` forces `off`. M1 pilot configs use `vss = "off"`.
+- Snapshot ids in status and the journal are full 64-hex ids (rustic's `Id` `Display`
+  is the 8-character short form, which M1 recorded by mistake).
+
+As built (M2):
+
+- Step 4 and step 8 go through a small `Provider` / `ShadowSet` pair
+  (`crates/hodd/src/vss.rs`), so the mode semantics and the release are tested on Linux.
+  `off` (or `--no-vss`) never creates a set. `required`: a failed set is exit 22, status
+  `vss_release = "failed"` with the fatal writer findings. `preferred`: a failed set is a
+  warning, live reads, `vss: "fallback"`. The create budget is
+  `min(hodd-vss's 600 s, time left to the soft deadline)`. On Windows the provider is
+  `SnapshotSet::for_paths` with `ComSecurity::LocalRequester`; elsewhere it is a test
+  fake driven by `HODD_FAKE_VSS` (`ok` / `fail` / `hang`), `HODD_FAKE_VSS_SHADOW` and
+  `HODD_FAKE_VSS_LOG`, not compiled on Windows. Without `HODD_FAKE_VSS` it reports "VSS is
+  only available on Windows".
+- `vss-writers`: `strict` = no named writer, every writer must be healthy
+  (`others: Fail`); `lenient` = unhealthy writers are warnings (`others: Warn`); a list =
+  those writers required (by name, or by class id when the entry is a GUID), others warn.
+- The set is released after the worker has exited or been killed and reaped, for every
+  exit path after step 4 (worker failure, deadline, Ctrl-C), before the after hooks: `complete()` only if the worker reported `committed` (so never for a
+  dry run), else `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. Expiry:
+  `vss_release = "unfinished"`, `cleanup = "vss-unfinished"`, the exit code is unchanged
+  (a committed run stays 0/3). A stuck worker: the set is leaked on purpose
+  (`std::mem::forget`, so `SnapshotSet`'s `Drop` does not signal abort),
+  `vss_release = "left"`.
+- Ctrl-C (exit 130): `interrupt.rs` installs `SetConsoleCtrlHandler` (Windows) or
+  SIGINT/SIGTERM handlers (Unix) in the supervisor only; they set a flag. The supervisor
+  checks it between steps, while a hook runs (the hook is killed) and while the worker
+  runs (the worker is killed and reaped exactly as on the deadline). Then VSS is released
+  as above, after hooks are skipped (a warning says so), status and the journal are
+  written, exit 130. `commit` is `unknown` only if the worker had started the walk.
+  Console close/logoff/shutdown get up to 4 s for this. Task Scheduler's "End" and the
+  `ExecutionTimeLimit` kill the process without notice: that remains a hard kill (journal
+  `started`, reconciled next run; job object takes the worker; process exit releases VSS).
 
 ### 6.3 Exit codes
 
@@ -451,7 +511,7 @@ restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-27
 | 20 | deadline hit; `commit` may be `unknown` |
 | 21 | a hook with `on-failure = "abort"` failed |
 | 22 | `vss = "required"` and the snapshot set failed |
-| 130 | interrupted (Ctrl-C / task stopped); not produced yet, M1 has no console/stop handler |
+| 130 | interrupted (Ctrl-C, console close, SIGINT/SIGTERM); a task stopped by Task Scheduler is killed without notice and leaves no exit code of its own (§6.2 as built) |
 
 ### 6.4 Status
 
@@ -471,6 +531,14 @@ supervisor only:
  "last_success":{"time":"...","snapshot_id":"..."}}
 ```
 
+As built (M2), VSS adds: `vss_release` (`completed` | `aborted` | `unfinished` | `left` |
+`failed`, absent without a set), `writers` entries with `phase` (`prepare`, `snapshot`,
+`complete`), `failure` (HRESULT name when not `S_OK`) and `consistency_unverified`, and
+`writer_findings` (one line per finding: the non-fatal ones of a used set, or the fatal
+ones of a failed set). `cleanup` can also be `vss-unfinished`. Problems of `complete()` /
+`abort()` (failed `BackupComplete`, shadow copies left) are `warnings` with
+`cleanup = "warnings"`.
+
 `last_success` moves only for `commit = committed` and `quality = complete`. `hodd status
 --json [--max-age 24h]` prints the file and exits 0/1 for `scripts/check.sh` via `bin/win`.
 The **authoritative** freshness check runs on speilegg against the repository, because a
@@ -486,6 +554,12 @@ on the host.
 
 Event log (M2): source `hodd`, Application log, one event per run (1000 ok, 1001 partial,
 1002 failed, 1003 timeout) with the status JSON as the message, collected by whistle.
+As built: written after `status.json` when `[status] event-log = true`, levels
+information / warning / error, interrupted runs are 1002; runs that return before status
+(lock held, maintenance window) write no event either. The message is cut at 31,000
+characters (`ReportEventW`'s per-string limit is 31,839). The source is registered by
+`ps/register-task.ps1` with `New-EventLog`, whose default message file prints the
+insertion string for any id.
 
 ### 6.5 Privileges and task
 
@@ -496,6 +570,11 @@ Event log (M2): source `hodd`, Application log, one event per run (1000 ok, 1001
   `DisallowStartIfOnBatteries = false`. Lifetime guarantees come from the job object and
   the `no-start-after` check (§6.2 step 1), not from task settings. The worker enables
   SeBackupPrivilege and SeSecurityPrivilege (`AdjustTokenPrivileges`) before walking.
+  As built: `ps/register-task.ps1 -At 22:00 [-Exe ...] [-Config ...] [-MaxRuntime 6h]`
+  (Windows PowerShell 5.1, elevated). It reads `max-runtime` from the config's
+  `[backup]` table unless given, runs `hodd check-config` first, registers the task under
+  `\hodd\` with the settings above and `backup --config "<path>"` as the only arguments,
+  and registers the event source.
 - Acceptance: enumeration, metadata and reads under SYSTEM on a deny-ACL fixture
   (Everyone: deny on a folder). The privileged open has to cover the directory walk too,
   not just content reads.
@@ -562,6 +641,7 @@ hodd/
     hodd-vss/                 # lib: VSS requester (design-vss.md)
   tools/vss-bindgen/          # per design-vss.md
   hooks/                      # sql-backup.ps1, systemstate.ps1
+  ps/                         # register-task.ps1 (scheduled task, event source)
   tests/                      # Linux integration: rest-server --append-only + restic
 ```
 
@@ -589,6 +669,11 @@ manifests:
 | uuid | 1, `v4` | run ids |
 | windows-sys | 0.101.0 | Win32 calls in hodd and hodd-source (DPAPI, privileges, job objects, file walk) |
 | windows-core | 0.101.0 (as in design-vss.md) | hodd-vss COM |
+| libc | 0.2 (Unix only) | the supervisor's SIGINT/SIGTERM handler |
+
+hodd-vss gained an optional `serde` feature (Serialize/Deserialize on `ShadowMap` and
+`BlockReason`/`EdgeState`, plus `ShadowMap::validate`), which hodd enables to send the map
+to its worker. Without the feature hodd-vss's dependencies are unchanged.
 
 **Why hodd has its own REST backend.** rustic_backend's `rest` feature turns on reqwest's
 `rustls` feature, which in reqwest 0.13 selects aws-lc-rs. aws-lc-sys's build script
@@ -622,6 +707,11 @@ hodd vss-test      [--config PATH]                            # create + abort a
 hodd worker                                                   # hidden; job on stdin
 ```
 
+`vss-test` as built: uses the configured roots and `vss-writers` policy, prints the
+shadow map, writer statuses, findings and warnings, then aborts the set. Exit 0, 22 if
+creation failed, 1 if the abort reported problems or did not return within
+`vss-cleanup-timeout`.
+
 Restore: restic (or rustic) until M6.
 
 ## 11. Milestones (build order)
@@ -640,13 +730,19 @@ Restore: restic (or rustic) until M6.
    parent selection, hooks with manifest check, status, exit codes, run lock, DPAPI,
    privileges, job object, own REST backend), `hooks/sql-backup.ps1`. Tested on Linux
    end to end against a local repository (`crates/hodd/tests/e2e.rs`); the rest-server +
-   restic interop test is `crates/hodd/tests/rest_server.rs`, ignored unless both tools
-   are installed. Missing for M1: the scheduled-task `ps/` script, and everything under
-   `cfg(windows)` is unproven until run on the scratch VM.
+   restic interop and lost-reply tests are `crates/hodd/tests/rest_server.rs`, ignored
+   unless both tools are installed. Also built: Ctrl-C handling (exit 130),
+   `FilesNotToBackup`, the run-time root alias check, `ps/register-task.ps1`. Everything
+   under `cfg(windows)` is unproven until run on the scratch VM.
 2. **M2: VSS and event log.** hodd-vss wired in (`required|preferred|off`, writer policy,
    writers in status), and handle-relative live traversal (§2) before `preferred`
    fallback is allowed in production. Acceptance: open files read from the shadow copy in a real
    scheduled SYSTEM worker child; Event Log entries seen by whistle.
+
+   Built so far (unproven on Windows): the supervisor's VSS step and release (§6.2 as
+   built), the shadow resolver in the job, writers and findings in status, the event log,
+   handle-relative traversal (§2), `hodd vss-test`. The ordering, fallback and exit codes
+   are tested on Linux through the fake provider.
 3. **M3: Windows metadata.** rustic_core `generic_attributes` patch (upstream PR), the
    winattrs codec, SD/attributes/creation time/EA collection. Acceptance gate: `restic
    restore` on Windows reproduces owner, DACL, SACL, attributes, creation time and EAs on
@@ -681,7 +777,13 @@ the Linux tests spawn the real binary as supervisor and worker.
   --append-only --private-repos` on localhost, then `restic check`, `restic ls`,
   `restic restore`, `restic cat snapshot` (run tag, `error_count`), and a
   parent/incremental run. Lost-reply test (a proxy that drops one response) expects a
-  surfaced failure and then a correct reconciliation.
+  surfaced failure and then a correct reconciliation. As built: the proxy swallows the
+  reply to the first `POST /repo/snapshots/` and closes the connection; the retry gets
+  403 from `--append-only`, the run exits 1 with `commit = unknown`, and the next run
+  reconciles it as committed and uses it as parent (no `--private-repos` in the test).
+- Supervisor VSS behaviour (modes, `complete` only after commit, `abort` otherwise, the
+  bounded release, `vss-test`) through the Linux fake provider; Ctrl-C (SIGINT during a
+  hook → 130 with status); the root alias check with symlinks.
 - Not on Linux, on a Windows Server 2022 scratch VM instead: the drive-tree layout (`/C/...`),
   VSS, DPAPI, privileges, SD/EA collection, reparse handling, job objects, the production
   supervisor, the event log, the SYSTEM task.

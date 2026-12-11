@@ -129,11 +129,20 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
     }
 }
 
+/// Where a file's content is opened from.
+#[derive(Debug, Clone)]
+enum OpenFrom {
+    /// Relative to the (validated) parent directory handle.
+    At(sys::Dir, OsString),
+    /// By path (a root that is a file).
+    Path(PathBuf),
+}
+
 /// How to read one file's content.
 #[derive(Debug, Clone)]
 pub struct BackupFile {
     original: PathBuf,
-    read: Option<(PathBuf, FileId)>,
+    read: Option<(OpenFrom, FileId)>,
 }
 
 impl BackupFile {
@@ -168,9 +177,12 @@ impl ReadSourceOpen for BackupFile {
     fn open(self) -> RusticResult<Self::Reader> {
         match self.read {
             None => Ok(BackupReader::Empty),
-            Some((path, expect)) => sys::open(&path, expect)
-                .map(BackupReader::File)
-                .map_err(|e| io_error(&self.original, "open", e)),
+            Some((from, expect)) => match from {
+                OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect),
+                OpenFrom::Path(path) => sys::open(&path, expect),
+            }
+            .map(BackupReader::File)
+            .map_err(|e| io_error(&self.original, "open", e)),
         }
     }
 }
@@ -184,8 +196,13 @@ fn io_error(original: &Path, during: &str, e: io::Error) -> Box<RusticError> {
 struct Frame {
     original: PathBuf,
     read: PathBuf,
+    dir: sys::Dir,
     names: std::vec::IntoIter<OsString>,
 }
+
+/// A child being visited: its parent directory and name (handle-relative access), or
+/// nothing for a root (path access).
+type At<'a> = Option<(&'a sys::Dir, &'a std::ffi::OsStr)>;
 
 /// The iterator behind [`ShadowSource::entries`].
 pub struct ShadowWalk<R> {
@@ -219,13 +236,24 @@ fn node(original: &Path, st: &Stat, node_type: NodeType) -> Node {
 }
 
 impl<R: Resolver> ShadowWalk<R> {
-    /// Lists a directory to be descended into. `Ok(None)` = excluded by `if-present`.
+    /// Opens and lists a directory to be descended into. `Ok(None)` = excluded by
+    /// `if-present`. The directory is opened relative to its parent when the resolver
+    /// reads it where the parent's handle leads (`read == parent read + name`), by path
+    /// otherwise (roots, crossed mounts).
     fn list(
         &self,
         read: &Path,
         original: &Path,
-    ) -> Result<Option<Vec<OsString>>, Box<RusticError>> {
-        let mut names = sys::read_dir(read).map_err(|e| io_error(original, "list", e))?;
+        at: Option<(&sys::Dir, &std::ffi::OsStr, &Path, FileId)>,
+    ) -> Result<Option<(sys::Dir, Vec<OsString>)>, Box<RusticError>> {
+        let dir = match at {
+            Some((parent, name, joined, expect)) if joined == read => {
+                sys::open_dir_at(parent, name, expect)
+            }
+            _ => sys::open_dir(read),
+        }
+        .map_err(|e| io_error(original, "open directory", e))?;
+        let mut names = sys::read_dir(&dir).map_err(|e| io_error(original, "list", e))?;
         if self
             .shared
             .excludes
@@ -234,12 +262,19 @@ impl<R: Resolver> ShadowWalk<R> {
             return Ok(None);
         }
         names.sort();
-        Ok(Some(names))
+        Ok(Some((dir, names)))
     }
 
     /// Handles a directory: resolves, lists and pushes it, and returns its entry
-    /// (`emit = false` for a volume root, which rustic synthesises).
-    fn dir(&mut self, original: PathBuf, st: Option<&Stat>, is_root: bool) -> Option<Item> {
+    /// (`emit = false` for a volume root, which rustic synthesises). `at` is the parent
+    /// directory, the name and the read path the parent leads to.
+    fn dir(
+        &mut self,
+        original: PathBuf,
+        st: Option<&Stat>,
+        is_root: bool,
+        at: Option<(&sys::Dir, &std::ffi::OsStr, &Path)>,
+    ) -> Option<Item> {
         let emit = |n: Option<&Stat>| {
             n.map(|st| {
                 Ok(ReadSourceEntry {
@@ -250,19 +285,26 @@ impl<R: Resolver> ShadowWalk<R> {
             })
         };
         match self.shared.resolver.resolve(&original) {
-            Resolved::Read(read) => match self.list(&read, &original) {
-                Err(e) => Some(Err(e)),
-                Ok(None) => None,
-                Ok(Some(names)) => {
-                    let item = emit(st);
-                    self.stack.push(Frame {
-                        original: original.clone(),
-                        read,
-                        names: names.into_iter(),
-                    });
-                    item
+            Resolved::Read(read) => {
+                let at = match (at, st) {
+                    (Some((d, n, joined)), Some(st)) => Some((d, n, joined, st.id)),
+                    _ => None,
+                };
+                match self.list(&read, &original, at) {
+                    Err(e) => Some(Err(e)),
+                    Ok(None) => None,
+                    Ok(Some((dir, names))) => {
+                        let item = emit(st);
+                        self.stack.push(Frame {
+                            original: original.clone(),
+                            read,
+                            dir,
+                            names: names.into_iter(),
+                        });
+                        item
+                    }
                 }
-            },
+            }
             Resolved::Blocked(reason) => {
                 let msg = format!("{}: not read ({reason})", original.display());
                 if is_root {
@@ -289,16 +331,22 @@ impl<R: Resolver> ShadowWalk<R> {
         }
     }
 
-    fn visit(&mut self, original: PathBuf, read: &Path, is_root: bool) -> Option<Item> {
+    fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
         if !is_root && self.shared.excludes.is_excluded(&original) {
             return None;
         }
-        let st = match sys::stat(read) {
+        let st = match at {
+            Some((d, n)) => sys::stat_at(d, n),
+            None => sys::stat(read),
+        };
+        let st = match st {
             Ok(st) => st,
             Err(e) => return Some(Err(io_error(&original, "stat", e))),
         };
         let (node_type, open) = match &st.kind {
-            Kind::Dir => return self.dir(original, Some(&st), is_root),
+            Kind::Dir => {
+                return self.dir(original, Some(&st), is_root, at.map(|(d, n)| (d, n, read)));
+            }
             Kind::File => {
                 if self
                     .shared
@@ -312,7 +360,13 @@ impl<R: Resolver> ShadowWalk<R> {
                     NodeType::File,
                     Some(BackupFile {
                         original: original.clone(),
-                        read: Some((read.to_path_buf(), st.id)),
+                        read: Some((
+                            match at {
+                                Some((d, n)) => OpenFrom::At(d.clone(), n.to_os_string()),
+                                None => OpenFrom::Path(read.to_path_buf()),
+                            },
+                            st.id,
+                        )),
                     }),
                 )
             }
@@ -336,11 +390,11 @@ impl<R: Resolver> ShadowWalk<R> {
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): rustic synthesises its node; like restic,
             // volume roots get no metadata of their own.
-            return self.dir(original, None, true);
+            return self.dir(original, None, true, None);
         }
         match self.shared.resolver.resolve(&original) {
-            Resolved::Read(read) => self.visit(original, &read, true),
-            Resolved::Blocked(_) | Resolved::Outside => self.dir(original, None, true),
+            Resolved::Read(read) => self.visit(original, &read, None, true),
+            Resolved::Blocked(_) | Resolved::Outside => self.dir(original, None, true, None),
         }
     }
 }
@@ -355,7 +409,10 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                     Some(name) => {
                         let original = frame.original.join(&name);
                         let read = frame.read.join(&name);
-                        if let Some(item) = self.visit(original, &read, false) {
+                        let parent = frame.dir.clone();
+                        if let Some(item) =
+                            self.visit(original, &read, Some((&parent, &name)), false)
+                        {
                             return Some(item);
                         }
                     }

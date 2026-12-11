@@ -8,10 +8,13 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
-use std::thread::sleep;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -69,6 +72,181 @@ fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
         String::from_utf8_lossy(&out.stderr)
     );
     out
+}
+
+/// A TCP proxy in front of `upstream` that forwards everything, except that the reply to
+/// the first `POST /repo/snapshots/...` is swallowed and that connection closed: the server
+/// has stored the snapshot, the client never hears so (design §7, "lost reply").
+/// Returns the proxy port and a flag that is set once a reply was dropped.
+fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = dropped.clone();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { break };
+            let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                continue;
+            };
+            let armed = Arc::new(AtomicBool::new(false));
+            // client -> server, watching for the snapshot POST. HTTP/1.1 without
+            // pipelining: once a request is seen, the next server bytes answer it.
+            {
+                let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let (armed, flag) = (armed.clone(), flag.clone());
+                thread::spawn(move || {
+                    let mut window: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = match from.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        window.extend_from_slice(&buf[..n]);
+                        if !flag.load(Ordering::SeqCst)
+                            && window
+                                .windows(SNAPSHOT_POST.len())
+                                .any(|w| w == SNAPSHOT_POST)
+                        {
+                            armed.store(true, Ordering::SeqCst);
+                        }
+                        let keep = window.len().saturating_sub(SNAPSHOT_POST.len());
+                        window.drain(..keep);
+                        if to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    _ = to.shutdown(Shutdown::Write);
+                });
+            }
+            // server -> client, dropping the armed reply.
+            {
+                let (mut from, mut to) = (server, client);
+                let flag = flag.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = match from.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if armed.load(Ordering::SeqCst) && !flag.swap(true, Ordering::SeqCst) {
+                            _ = to.shutdown(Shutdown::Both);
+                            _ = from.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        if to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    (port, dropped)
+}
+
+const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
+
+/// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
+/// append-only server, the run fails with `commit = unknown` (exit 1), and the next run
+/// finds the run tag and reconciles it as committed (design §7, §12).
+#[test]
+#[ignore = "needs rest-server and restic"]
+fn lost_snapshot_reply_is_reconciled() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("server")).unwrap();
+    fs::create_dir_all(d.join("data")).unwrap();
+    fs::create_dir_all(d.join("state")).unwrap();
+    fs::write(d.join("data/a.txt"), b"alpha").unwrap();
+    fs::write(d.join("pw"), b"secret\n").unwrap();
+    let (_server, url) = start_server(&d.join("server"));
+    restic(&url, &d.join("pw"), &["init"]);
+    let upstream: u16 = url
+        .trim_start_matches("rest:http://127.0.0.1:")
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (proxy, dropped) = lossy_proxy(upstream);
+
+    let config = d.join("state/hodd.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[repository]
+url = "rest:http://127.0.0.1:{proxy}/repo/"
+password-file = "{pw}"
+password-format = "plain"
+host = "interop"
+
+[backup]
+paths = ["{data}"]
+vss = "off"
+"#,
+            pw = d.join("pw").display(),
+            data = d.join("data").display()
+        ),
+    )
+    .unwrap();
+    let hodd = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .args(["backup", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let status = || -> Value {
+        serde_json::from_str(&fs::read_to_string(d.join("state/status.json")).unwrap()).unwrap()
+    };
+
+    let (code, err) = hodd();
+    assert!(dropped.load(Ordering::SeqCst), "the proxy dropped a reply");
+    assert_eq!(code, Some(1), "{err}");
+    let s1 = status();
+    assert_eq!(s1["commit"], "unknown", "{s1}");
+    assert!(s1["snapshot_id"].is_null());
+    let run1 = s1["run_id"].as_str().unwrap().to_string();
+    assert_eq!(s1["unresolved_runs"].as_array().unwrap().len(), 0);
+
+    // The server has it anyway.
+    let snaps = restic(&url, &d.join("pw"), &["snapshots", "--json"]);
+    let snaps: Value = serde_json::from_slice(&snaps.stdout).unwrap();
+    assert_eq!(snaps.as_array().unwrap().len(), 1);
+    let stored = snaps[0]["id"].as_str().unwrap().to_string();
+
+    let (code, err) = hodd();
+    assert_eq!(code, Some(0), "{err}");
+    let s2 = status();
+    let journal: Vec<Value> = fs::read_to_string(d.join("state/runs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let rec = journal
+        .iter()
+        .rev()
+        .find(|j| j["run_id"] == run1.as_str())
+        .unwrap();
+    assert_eq!(rec["state"], "committed", "{rec}");
+    assert_eq!(rec["reconciled"], true);
+    assert_eq!(rec["snapshot_id"], stored.as_str());
+    assert_eq!(
+        s2["parent_id"],
+        stored.as_str(),
+        "the reconciled run is the parent"
+    );
+    assert_eq!(s2["unresolved_runs"].as_array().unwrap().len(), 0);
+    restic(&url, &d.join("pw"), &["check"]);
 }
 
 #[test]

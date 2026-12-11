@@ -6,12 +6,16 @@
 //! be tested on Linux; on Windows they are rejected by `parse`.
 //!
 //! Overlapping roots are rejected, never coalesced: the iterator contract needs each
-//! subtree exactly once. The run-time alias check (volume + file id of roots and their
-//! ancestors) is Windows-only and not part of M1.
+//! subtree exactly once. [`parse_roots`] catches lexical overlaps at config time;
+//! [`check_aliases`] runs at backup time and compares the volume + file id of every root
+//! with those of every other root and its ancestors, as the OS resolves them, which catches
+//! aliases (junctions, mount folders, 8.3 names, symlinks on Unix) that strings can't see.
 
 use std::path::{Component, Path, PathBuf};
 
 use hodd_vss::path::{PathError, parse};
+
+use crate::sys::{self, FileId};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RootError {
@@ -23,6 +27,51 @@ pub enum RootError {
     Dots(String),
     #[error("backup paths `{0}` and `{1}` overlap; overlapping roots are rejected")]
     Overlap(String, String),
+    #[error(
+        "backup paths `{0}` and `{1}` overlap on disk (one is reached through an alias of the \
+         other: junction, mount folder, link or short name); overlapping roots are rejected"
+    )]
+    Alias(String, String),
+}
+
+/// Pure part of [`check_aliases`]: `chains[i]` is root `i`'s own id followed by its
+/// ancestors' ids (`None` if the root could not be resolved, e.g. it is missing). Returns
+/// the first pair `(i, j)` where root `i` is root `j` or one of `j`'s ancestors.
+#[must_use]
+pub fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
+    for (i, a) in chains.iter().enumerate() {
+        let Some(own) = a.as_ref().and_then(|c| c.first()) else {
+            continue;
+        };
+        for (j, b) in chains.iter().enumerate() {
+            if i != j && b.as_ref().is_some_and(|c| c.contains(own)) {
+                return Some((i, j));
+            }
+        }
+    }
+    None
+}
+
+/// Run-time overlap check of parsed roots (design §2). A root that cannot be resolved
+/// (missing, access denied) is skipped here; the walk reports it.
+pub fn check_aliases(roots: &[PathBuf]) -> Result<(), RootError> {
+    let chains: Vec<Option<Vec<FileId>>> = roots
+        .iter()
+        .map(|r| match sys::identity_chain(r) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::debug!("alias check: {}: {e}", r.display());
+                None
+            }
+        })
+        .collect();
+    match find_alias(&chains) {
+        Some((i, j)) => Err(RootError::Alias(
+            roots[i].display().to_string(),
+            roots[j].display().to_string(),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Comparable identity of a root: drive (0 for Unix) and exact components.
@@ -138,6 +187,56 @@ mod tests {
             assert!(parse_roots(&[bad]).is_err(), "{bad}");
         }
         assert_eq!(parse_roots::<&str>(&[]), Err(RootError::Empty));
+    }
+
+    fn id(i: u64) -> FileId {
+        FileId {
+            volume: 1,
+            index: i,
+        }
+    }
+
+    #[test]
+    fn alias_detection_is_by_id() {
+        // C:\Data = 10 under C:\ = 1; D:\Alias\x = 11 whose parent resolves to 10.
+        let a = Some(vec![id(10), id(1)]);
+        let b = Some(vec![id(11), id(10), id(2)]);
+        assert_eq!(find_alias(&[a.clone(), b.clone()]), Some((0, 1)));
+        // Same root twice through different spellings.
+        assert_eq!(
+            find_alias(&[Some(vec![id(5), id(1)]), Some(vec![id(5), id(2)])]),
+            Some((0, 1))
+        );
+        // Siblings share ancestors only: fine. Same index on another volume: fine.
+        let c = Some(vec![id(12), id(1)]);
+        let other_volume = Some(vec![FileId {
+            volume: 2,
+            index: 10,
+        }]);
+        assert_eq!(find_alias(&[a.clone(), c, other_volume]), None);
+        // Unresolvable roots are skipped.
+        assert_eq!(find_alias(&[None, b, None]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_through_symlink_is_rejected_at_run_time() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(data.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&data, d.path().join("alias")).unwrap();
+        let roots = parse_roots(&[
+            data.to_str().unwrap(),
+            d.path().join("alias/sub").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
+        let ok = parse_roots(&[
+            data.join("sub").to_str().unwrap(),
+            d.path().join("missing").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(check_aliases(&ok), Ok(()));
     }
 
     #[cfg(not(windows))]

@@ -38,7 +38,7 @@ pub fn dispatch(cli: Cli) -> Exit {
         Command::Init { config } => init(&config.config),
         Command::Snapshots { config, json } => snapshots(&config.config, json),
         Command::CheckConfig { config, test_paths } => check_config(&config.config, &test_paths),
-        Command::VssTest { config: _ } => Err(anyhow!("vss-test arrives with VSS support in M2")),
+        Command::VssTest { config } => vss_test(&config.config),
     };
     match r {
         Ok(e) => e,
@@ -177,6 +177,49 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         }
     }
     Ok(Exit::Ok)
+}
+
+/// Creates a snapshot set for the configured roots with the configured writer policy,
+/// prints devices and writers, and aborts it. Exit 22 if creation fails.
+fn vss_test(path: &Path) -> Result<Exit> {
+    let cfg = Config::load(path)?;
+    let opts = crate::vss::Options {
+        writers: crate::vss::writer_policy(&cfg.vss_writers),
+        timeout: std::time::Duration::from_secs(600),
+    };
+    let provider = crate::vss::system();
+    let set = match provider.create(&cfg.roots, &opts) {
+        Ok(s) => s,
+        Err(f) => {
+            for x in &f.findings {
+                println!("finding     {x}");
+            }
+            log::error!("VSS snapshot set failed: {}", f.message);
+            return Ok(Exit::VssFailed);
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    crate::vss::print_created(set.created(), &mut out)?;
+    drop(out);
+    match crate::vss::release(set, false, cfg.vss_cleanup_timeout) {
+        crate::vss::Release::Aborted(f) if f.ok => {
+            println!("aborted     ok");
+            Ok(Exit::Ok)
+        }
+        crate::vss::Release::Aborted(f) | crate::vss::Release::Completed(f) => {
+            for m in &f.messages {
+                println!("cleanup     {m}");
+            }
+            Ok(Exit::Fatal)
+        }
+        crate::vss::Release::Unfinished { .. } => {
+            println!(
+                "cleanup     abort did not return within {}s",
+                cfg.vss_cleanup_timeout.as_secs()
+            );
+            Ok(Exit::Fatal)
+        }
+    }
 }
 
 fn check_config(path: &Path, tests: &[String]) -> Result<Exit> {

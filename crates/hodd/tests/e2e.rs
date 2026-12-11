@@ -39,6 +39,11 @@ impl Env {
     }
 
     fn write_config(&self, vss: &str, extra: &str) {
+        self.write_config_backup(vss, "", extra);
+    }
+
+    /// `backup_extra` goes into `[backup]`, `extra` after `[exclude]`.
+    fn write_config_backup(&self, vss: &str, backup_extra: &str, extra: &str) {
         let d = self.dir.path().display();
         let text = format!(
             r#"
@@ -53,6 +58,7 @@ paths = ["{d}/data"]
 vss = "{vss}"
 max-runtime = "10m"
 cleanup-budget = "1m"
+{backup_extra}
 
 [exclude]
 presets = ["pst"]
@@ -63,16 +69,31 @@ presets = ["pst"]
     }
 
     fn hodd(&self, args: &[&str]) -> (i32, String) {
+        self.hodd_env(args, &[])
+    }
+
+    /// With environment variables (the Linux fake VSS provider reads `HODD_FAKE_VSS*`).
+    fn hodd_env(&self, args: &[&str], env: &[(&str, &Path)]) -> (i32, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
             .args(args)
             .arg("--config")
             .arg(self.config())
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .output()
             .unwrap();
         (
             out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned()
+                + &String::from_utf8_lossy(&out.stdout),
         )
+    }
+
+    fn vss_log(&self) -> Vec<String> {
+        fs::read_to_string(self.path("vss.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     fn status(&self) -> Value {
@@ -266,6 +287,198 @@ fn unreadable_file_is_partial() {
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["summary"]["error_count"], 1);
     assert!(!s["errors"].as_array().unwrap().is_empty());
+}
+
+/// Design §6.2 steps 4 and 8 through the Linux fake provider: the worker reads through the
+/// set's resolver, `complete` only after commit, `abort` otherwise, required/preferred.
+#[test]
+fn vss_modes_and_release() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    let shadow = e.path("shadow");
+    fs::create_dir_all(&shadow).unwrap();
+    fs::write(shadow.join("frozen.txt"), b"frozen").unwrap();
+    let log = e.path("vss.log");
+    let ok: [(&str, &Path); 3] = [
+        ("HODD_FAKE_VSS", Path::new("ok")),
+        ("HODD_FAKE_VSS_SHADOW", &shadow),
+        ("HODD_FAKE_VSS_LOG", &log),
+    ];
+
+    // Used: the snapshot holds the "shadow" content under the original root.
+    e.write_config("required", "");
+    let (code, err) = e.hodd_env(&["backup"], &ok);
+    assert_eq!(code, 0, "{err}");
+    let s = e.status();
+    assert_eq!(s["vss"], "used", "{s}");
+    assert_eq!(s["vss_release"], "completed");
+    assert_eq!(s["writers"][0]["name"], "Fake Writer");
+    assert_eq!(s["summary"]["total_files_processed"], 1, "{s}");
+    assert_eq!(s["summary"]["total_bytes_processed"], 6, "{s}");
+    assert_eq!(e.vss_log(), vec!["create", "complete"]);
+
+    // Nothing committed (dry run) -> abort, never complete.
+    fs::remove_file(&log).unwrap();
+    let (code, err) = e.hodd_env(&["backup", "--dry-run"], &ok);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(e.status()["vss_release"], "aborted");
+    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+
+    // A failed before-snapshot hook: no set is ever created.
+    fs::remove_file(&log).unwrap();
+    e.write_config(
+        "required",
+        "[[hook]]\nname = \"f\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"exit 1\"]\n",
+    );
+    assert_eq!(e.hodd_env(&["backup"], &ok).0, 21);
+    assert!(e.vss_log().is_empty());
+
+    // required + failure -> 22 with the findings; preferred + failure -> live fallback.
+    let fail: [(&str, &Path); 2] = [
+        ("HODD_FAKE_VSS", Path::new("fail")),
+        ("HODD_FAKE_VSS_LOG", &log),
+    ];
+    e.write_config("required", "");
+    assert_eq!(e.hodd_env(&["backup"], &fail).0, 22);
+    let s = e.status();
+    assert_eq!(s["commit"], "not");
+    assert_eq!(s["vss_release"], "failed");
+    assert_eq!(s["writer_findings"].as_array().unwrap().len(), 1, "{s}");
+    e.write_config("preferred", "");
+    let (code, err) = e.hodd_env(&["backup"], &fail);
+    assert_eq!(code, 0, "{err}");
+    let s = e.status();
+    assert_eq!(s["vss"], "fallback");
+    assert!(s["vss_release"].is_null());
+    assert_eq!(s["summary"]["total_files_processed"], 2, "live files: {s}");
+    assert!(
+        s["warnings"].to_string().contains("reading live files"),
+        "{s}"
+    );
+
+    // off never touches VSS.
+    fs::remove_file(&log).unwrap();
+    e.write_config("off", "");
+    assert_eq!(e.hodd_env(&["backup"], &ok).0, 0);
+    assert_eq!(e.status()["vss"], "off");
+    assert!(e.vss_log().is_empty());
+}
+
+#[test]
+fn vss_release_is_bounded() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    e.write_config_backup("required", r#"vss-cleanup-timeout = "1s""#, "");
+    let log = e.path("vss.log");
+    let t = std::time::Instant::now();
+    let (code, err) = e.hodd_env(
+        &["backup"],
+        &[
+            ("HODD_FAKE_VSS", Path::new("hang")),
+            ("HODD_FAKE_VSS_LOG", &log),
+        ],
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
+    assert_eq!(
+        code, 0,
+        "committed; the hung release only costs cleanup: {err}"
+    );
+    let s = e.status();
+    assert_eq!(s["commit"], "committed");
+    assert_eq!(s["cleanup"], "vss-unfinished");
+    assert_eq!(s["vss_release"], "unfinished");
+    assert_eq!(e.vss_log(), vec!["create", "complete"]);
+}
+
+#[test]
+fn vss_test_command() {
+    let e = Env::new();
+    let log = e.path("vss.log");
+    let (code, out) = e.hodd_env(
+        &["vss-test"],
+        &[
+            ("HODD_FAKE_VSS", Path::new("ok")),
+            ("HODD_FAKE_VSS_LOG", &log),
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Fake Writer"), "{out}");
+    assert!(out.contains("aborted     ok"), "{out}");
+    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    assert_eq!(e.hodd(&["vss-test"]).0, 22, "no VSS on Linux");
+}
+
+/// SIGINT while a hook runs: the hook is killed, status is written, exit 130.
+#[test]
+fn interrupt_exits_130_with_status() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    e.write_config(
+        "off",
+        "[[hook]]\nname = \"slow\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"sleep 30\"]\n",
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_hodd"))
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the hook runs (its log file exists), then interrupt the supervisor only.
+    let t = std::time::Instant::now();
+    while !fs::read_dir(e.path("state/runs"))
+        .map(|mut d| {
+            d.next()
+                .is_some_and(|r| r.unwrap().path().join("slow.log").exists())
+        })
+        .unwrap_or(false)
+    {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(30),
+            "hook never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(k.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(25),
+        "hook was killed"
+    );
+    let s = e.status();
+    assert_eq!(s["exit_code"], 130);
+    assert_eq!(s["commit"], "not");
+    assert_eq!(s["hooks"][0]["ok"], false);
+    let j = e.journal();
+    assert_eq!(j.last().unwrap()["state"], "not");
+}
+
+#[test]
+fn root_alias_is_rejected_at_run_time() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    std::os::unix::fs::symlink(e.path("data"), e.path("alias")).unwrap();
+    let text = fs::read_to_string(e.config()).unwrap().replace(
+        &format!("paths = [\"{}\"]", e.path("data").display()),
+        &format!(
+            "paths = [\"{}\", \"{}\"]",
+            e.path("data").display(),
+            e.path("alias/sub").display()
+        ),
+    );
+    fs::write(e.config(), text).unwrap();
+    let (code, err) = e.hodd(&["backup"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(e.status()["errors"].to_string().contains("overlap on disk"));
 }
 
 #[test]

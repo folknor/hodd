@@ -6,8 +6,10 @@
 mod cli;
 mod commands;
 mod config;
+mod eventlog;
 mod exit;
 mod hooks;
+mod interrupt;
 mod journal;
 mod lock;
 mod logging;
@@ -19,6 +21,7 @@ mod rest;
 mod status;
 mod supervisor;
 mod units;
+mod vss;
 mod worker;
 
 use clap::Parser;

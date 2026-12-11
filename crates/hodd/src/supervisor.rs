@@ -17,9 +17,11 @@ use rustic_core::repofile::SnapshotFile;
 use crate::config::{Config, HookWhen, OnFailure, VssMode};
 use crate::exit::Exit;
 use crate::hooks;
+use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::protocol::{Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
-use crate::status::{self, Commit, LastSuccess, MAX_ERRORS, Status, Vss};
+use crate::status::{self, Commit, LastSuccess, MAX_ERRORS, Status, Vss, WriterStatus};
+use crate::vss::{self, Release, ShadowSet, Start};
 
 /// How long a killed worker may take to actually exit (design §6.2 step 7).
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -51,9 +53,30 @@ struct Run<'a> {
     hooks: Vec<crate::status::HookStatus>,
     artifacts: Vec<Artifact>,
     entries: Vec<Entry>,
+    /// The live snapshot set, from step 4 until step 8.
+    vss_set: Option<Box<dyn ShadowSet>>,
+    vss_release: Option<String>,
+    writers: Vec<WriterStatus>,
+    writer_findings: Vec<String>,
+    /// The killed worker did not exit: VSS must not be released (step 7).
+    worker_stuck: bool,
+}
+
+/// Why the supervisor stopped the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Deadline,
+    Interrupt,
 }
 
 pub fn backup(cfg: &Config, args: Args) -> Exit {
+    interrupt::install();
+    let exit = backup_inner(cfg, args);
+    interrupt::done();
+    exit
+}
+
+fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // Step 1: lock, maintenance window, journal entry before anything else.
     let _lock = match crate::lock::acquire(&cfg.lock_file()) {
         Ok(Some(l)) => l,
@@ -102,8 +125,15 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
         hooks: Vec::new(),
         artifacts: Vec::new(),
         entries: Vec::new(),
+        vss_set: None,
+        vss_release: None,
+        writers: Vec::new(),
+        writer_findings: Vec::new(),
+        worker_stuck: false,
     };
     let exit = run.main();
+    // Step 8, after the worker is gone (or known stuck), before the after hooks.
+    run.release_vss();
     run.finish(exit)
 }
 
@@ -123,6 +153,11 @@ impl Run<'_> {
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
+        // Aliases the lexical check at config time could not see (design §2).
+        if let Err(e) = hodd_source::check_aliases(&cfg.roots) {
+            self.error(e.to_string());
+            return Exit::Fatal;
+        }
         let password = match crate::password::load(
             &cfg.repository.password_file,
             cfg.repository.password_format,
@@ -172,31 +207,27 @@ impl Run<'_> {
             None => log::info!("no hodd parent: reading all files"),
         }
 
+        if interrupt::requested() {
+            return self.interrupted();
+        }
+        let excludes = self.excludes();
+
         // Step 3: before-snapshot hooks.
-        if self.run_hooks(HookWhen::BeforeSnapshot, "") {
+        let hook_abort = self.run_hooks(HookWhen::BeforeSnapshot, "");
+        if interrupt::requested() {
+            return self.interrupted();
+        }
+        if hook_abort {
             return Exit::HookAbort;
         }
 
-        // Step 4: VSS. M1 reads live; `required` cannot be met yet.
-        let mode = if self.args.no_vss {
-            VssMode::Off
-        } else {
-            cfg.vss
+        // Step 4: VSS.
+        let resolver = match self.start_vss() {
+            Ok(r) => r,
+            Err(exit) => return exit,
         };
-        match mode {
-            VssMode::Off => self.vss = Vss::Off,
-            VssMode::Preferred => {
-                self.vss = Vss::Fallback;
-                self.warnings
-                    .push("VSS is not implemented before M2: reading live files".into());
-            }
-            VssMode::Required => {
-                self.error(
-                    "vss = \"required\" but VSS support arrives in M2; use vss = \"off\" or --no-vss"
-                        .into(),
-                );
-                return Exit::VssFailed;
-            }
+        if interrupt::requested() {
+            return self.interrupted();
         }
 
         // Step 6-7: worker.
@@ -209,8 +240,8 @@ impl Run<'_> {
             password,
             cache_dir: Some(cfg.cache_dir()),
             roots: cfg.roots.clone(),
-            resolver: ResolverSpec::Live,
-            excludes: cfg.excludes.clone(),
+            resolver,
+            excludes,
             host: cfg.host.clone(),
             tags,
             parent,
@@ -219,6 +250,129 @@ impl Run<'_> {
             dry_run: self.args.dry_run,
         };
         self.run_worker(&job)
+    }
+
+    fn interrupted(&mut self) -> Exit {
+        self.error("interrupted".into());
+        Exit::Interrupted
+    }
+
+    /// The job's exclude rules: the config's, plus (with the `windows-system` preset, on
+    /// Windows) the host's `FilesNotToBackup` entries (design §4.1). Unusable entries are
+    /// skipped with a warning.
+    fn excludes(&mut self) -> hodd_source::ExcludeRules {
+        let mut rules = self.cfg.excludes.clone();
+        if !rules.presets.iter().any(|p| p == "windows-system") {
+            return rules;
+        }
+        let values = match crate::platform::files_not_to_backup() {
+            Ok(v) => v,
+            Err(e) => {
+                self.warnings
+                    .push(format!("reading FilesNotToBackup failed: {e}"));
+                return rules;
+            }
+        };
+        let (globs, skipped) =
+            hodd_source::fntb::to_globs(&values, |name| std::env::var(name).ok());
+        self.warnings.extend(skipped);
+        for g in globs {
+            let one = hodd_source::ExcludeRules {
+                system_globs: vec![g.clone()],
+                ..hodd_source::ExcludeRules::default()
+            };
+            match hodd_source::ExcludeSet::compile(&one) {
+                Ok(_) => rules.system_globs.push(g),
+                Err(e) => self.warnings.push(format!("FilesNotToBackup: {e}")),
+            }
+        }
+        rules
+    }
+
+    /// Step 4. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
+    fn start_vss(&mut self) -> Result<ResolverSpec, Exit> {
+        let cfg = self.cfg;
+        let mode = if self.args.no_vss {
+            VssMode::Off
+        } else {
+            cfg.vss
+        };
+        let opts = vss::Options {
+            writers: vss::writer_policy(&cfg.vss_writers),
+            timeout: self
+                .soft_deadline()
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_secs(1)),
+        };
+        let provider = vss::system();
+        match vss::start(mode, &*provider, &cfg.roots, &opts) {
+            Start::Off => {
+                self.vss = Vss::Off;
+                Ok(ResolverSpec::Live)
+            }
+            Start::Fallback(f) => {
+                self.vss = Vss::Fallback;
+                self.writer_findings.extend(f.findings);
+                self.warnings
+                    .push(format!("VSS failed, reading live files: {}", f.message));
+                Ok(ResolverSpec::Live)
+            }
+            Start::Failed(f) => {
+                self.vss_release = Some("failed".into());
+                self.writer_findings.extend(f.findings);
+                self.error(format!("VSS snapshot set failed: {}", f.message));
+                Err(Exit::VssFailed)
+            }
+            Start::Shadow(set) => {
+                let c = set.created();
+                self.vss = Vss::Used;
+                self.writers.extend(c.writers.iter().cloned());
+                self.writer_findings.extend(c.findings.iter().cloned());
+                self.warnings.extend(c.warnings.iter().cloned());
+                let resolver = c.resolver.clone();
+                log::info!("VSS snapshot set created");
+                self.vss_set = Some(set);
+                Ok(resolver)
+            }
+        }
+    }
+
+    /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`,
+    /// bounded by `vss-cleanup-timeout`. Never while the worker may still read (step 7).
+    fn release_vss(&mut self) {
+        let Some(set) = self.vss_set.take() else {
+            return;
+        };
+        if self.worker_stuck {
+            // Not released: closing the job handle at process exit kills the worker, and the
+            // non-persistent set goes with the last reference (design-vss.md §3.4).
+            std::mem::forget(set);
+            self.vss_release = Some("left".into());
+            self.warnings
+                .push("VSS set not released: the worker did not exit".into());
+            return;
+        }
+        let committed = self.commit == Commit::Committed;
+        match vss::release(set, committed, self.cfg.vss_cleanup_timeout) {
+            Release::Completed(f) | Release::Aborted(f) => {
+                self.vss_release = Some(if committed { "completed" } else { "aborted" }.into());
+                self.writers.extend(f.writers);
+                if !f.ok {
+                    self.cleanup.push("warnings");
+                    self.warnings
+                        .extend(f.messages.into_iter().map(|m| format!("VSS: {m}")));
+                }
+            }
+            Release::Unfinished { completing } => {
+                self.vss_release = Some("unfinished".into());
+                self.cleanup.push("vss-unfinished");
+                self.warnings.push(format!(
+                    "VSS {} did not return within {}s; process exit releases the set",
+                    if completing { "complete" } else { "abort" },
+                    self.cfg.vss_cleanup_timeout.as_secs()
+                ));
+            }
+        }
     }
 
     /// Design §6.2 step 2: every `started`/`unknown` run is looked up by its run tag.
@@ -235,7 +389,7 @@ impl Run<'_> {
             let mut e = match found {
                 Some(s) => {
                     let mut e = Entry::new(&id, State::Committed);
-                    e.snapshot_id = Some(s.id.to_string());
+                    e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
                     e.quality = Some(match &s.summary {
                         Some(sum) if sum.error_count == 0 => Quality::Complete,
                         _ => Quality::Partial,
@@ -278,7 +432,7 @@ impl Run<'_> {
             .filter(|s| s.hostname == self.cfg.host)
             .filter(|s| s.paths.iter().cloned().collect::<BTreeSet<_>>() == paths)
             .max_by_key(|s| s.time.timestamp())
-            .map(|s| s.id.to_string())
+            .map(|s| s.id.to_hex().as_str().to_string())
     }
 
     /// Runs the hooks of one phase. Returns true if an `abort` hook failed.
@@ -364,7 +518,7 @@ impl Run<'_> {
 
         let mut started = false;
         let mut fatal: Option<(FatalKind, String)> = None;
-        let mut timed_out = false;
+        let mut stopped: Option<Stop> = None;
         let mut stuck = false;
         loop {
             self.drain(&rx, &mut started, &mut fatal);
@@ -376,9 +530,16 @@ impl Run<'_> {
                     break;
                 }
             }
-            if Instant::now() >= self.soft_deadline() {
-                log::error!("soft deadline reached: stopping the worker");
-                timed_out = true;
+            let stop = if Instant::now() >= self.soft_deadline() {
+                Some(Stop::Deadline)
+            } else if interrupt::requested() {
+                Some(Stop::Interrupt)
+            } else {
+                None
+            };
+            if let Some(stop) = stop {
+                log::error!("{stop:?}: stopping the worker");
+                stopped = Some(stop);
                 _ = child.kill();
                 let t = Instant::now();
                 stuck = loop {
@@ -400,6 +561,7 @@ impl Run<'_> {
             // The job handle closes at process exit and takes the worker with it; no VSS
             // release while it may still read (design §6.2 step 7).
             self.cleanup.push("worker-stuck");
+            self.worker_stuck = true;
             #[allow(clippy::forget_non_drop)] // Drop only exists on Windows
             std::mem::forget(guard);
         } else {
@@ -407,15 +569,30 @@ impl Run<'_> {
             drop(guard);
         }
 
-        if timed_out {
+        // A worker killed by the same Ctrl-C (it shares the console / process group) exits
+        // before the loop sees the flag; without a final report that is an interrupt too.
+        if stopped.is_none() && interrupt::requested() && self.result.is_none() {
+            stopped = Some(Stop::Interrupt);
+        }
+        if let Some(stop) = stopped {
             if self.commit != Commit::Committed {
-                self.commit = Commit::Unknown;
+                // Before `started` the worker cannot have posted a snapshot.
+                self.commit = if started {
+                    Commit::Unknown
+                } else {
+                    Commit::Not
+                };
             }
-            self.error(format!(
-                "deadline: worker stopped after {}s",
-                self.start.elapsed().as_secs()
-            ));
-            return Exit::Timeout;
+            return match stop {
+                Stop::Deadline => {
+                    self.error(format!(
+                        "deadline: worker stopped after {}s",
+                        self.start.elapsed().as_secs()
+                    ));
+                    Exit::Timeout
+                }
+                Stop::Interrupt => self.interrupted(),
+            };
         }
         if let Some((kind, msg)) = fatal {
             self.error(msg);
@@ -521,10 +698,22 @@ impl Run<'_> {
             Exit::Timeout => "timeout",
             _ => "failed",
         };
-        if self.commit == Commit::Committed {
-            _ = self.run_hooks(HookWhen::AfterSuccess, result);
+        if exit == Exit::Interrupted {
+            if self
+                .cfg
+                .hooks
+                .iter()
+                .any(|h| h.when != HookWhen::BeforeSnapshot)
+            {
+                self.warnings
+                    .push("after hooks skipped: interrupted".into());
+            }
+        } else {
+            if self.commit == Commit::Committed {
+                _ = self.run_hooks(HookWhen::AfterSuccess, result);
+            }
+            _ = self.run_hooks(HookWhen::AlwaysAfter, result);
         }
-        _ = self.run_hooks(HookWhen::AlwaysAfter, result);
 
         let mut e = Entry::new(
             &self.run_id,
@@ -565,6 +754,8 @@ impl Run<'_> {
         self.cleanup.dedup();
         let cleanup = if self.cleanup.contains(&"worker-stuck") {
             "worker-stuck".to_string()
+        } else if self.cleanup.contains(&"vss-unfinished") {
+            "vss-unfinished".to_string()
         } else if self.cleanup.is_empty() {
             "ok".to_string()
         } else {
@@ -583,7 +774,9 @@ impl Run<'_> {
             snapshot_id: self.snapshot_id.clone(),
             parent_id: self.parent_id.clone(),
             vss: self.vss,
-            writers: Vec::new(),
+            vss_release: self.vss_release.clone(),
+            writers: self.writers.clone(),
+            writer_findings: self.writer_findings.clone(),
             summary: result.summary,
             errors: self.errors.clone(),
             warnings: self.warnings.clone(),
@@ -596,6 +789,12 @@ impl Run<'_> {
             log::error!("writing status: {err:#}");
             if exit == Exit::Ok {
                 exit = Exit::Fatal;
+            }
+        }
+        if self.cfg.event_log {
+            let json = serde_json::to_string(&st).unwrap_or_default();
+            if let Err(err) = crate::eventlog::write(exit, &json) {
+                log::error!("writing the event log entry: {err}");
             }
         }
         log::info!(
