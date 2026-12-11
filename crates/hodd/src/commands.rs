@@ -149,6 +149,9 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
             return Ok(code);
         }
     };
+    if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
+        log::warn!("{warning}");
+    }
     let listing = repo
         .get_all_snapshots()
         .map_err(|e| anyhow!(e.display_log()))?;

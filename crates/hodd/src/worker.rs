@@ -122,6 +122,10 @@ fn execute(job: &Job) -> Exit {
             return fatal(kind, msg);
         }
     };
+    // Log only: the supervisor's own open puts its findings in status.
+    if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
+        log::warn!("{warning}");
+    }
     let repo = match repo.to_indexed_ids() {
         Ok(r) => r,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
@@ -277,8 +281,13 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
         hodd_repo::NoProgressBars,
     )
     .map_err(|(_, m)| m)
-    .and_then(|r| r.to_indexed_ids().map_err(|e| e.display_log()))
-    {
+    .and_then(|r| {
+        // logged before indexing, so an indexing failure cannot drop it
+        if let Some(warning) = crate::repo::passed_over_keys_warning(&r) {
+            log::warn!("{warning}");
+        }
+        r.to_indexed_ids().map_err(|e| e.display_log())
+    }) {
         Ok(r) => r,
         Err(e) => return fail(format!("could not reopen repository: {e}")),
     };

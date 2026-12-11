@@ -14,7 +14,7 @@ use derive_setters::Setters;
 use log::info;
 
 use crate::{
-    ReadSource, RepositoryBackends, RusticError,
+    Id, ReadSource, RepositoryBackends, RusticError,
     backend::{
         FileType, FindInBackend, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
@@ -222,11 +222,11 @@ impl<S> Repository<S> {
         // Read once: every key is tried against these same bytes.
         let stored = self.be.read_full(FileType::Config, &config_id)?;
         check_config_framing(&stored)?;
-        let (key, key_id, found) = match credentials {
+        let (key, key_id, passed_over) = match credentials {
             Credentials::Password(password) => {
                 let found = find_key(&self.be, password, &stored)?;
                 info!("repository {}: password is correct.", self.name);
-                (found.key, Some(found.id), Some(found))
+                (found.key, Some(found.id), found.passed_over)
             }
             Credentials::Masterkey(key) => (
                 key.key().map_err(|problem| {
@@ -234,7 +234,7 @@ impl<S> Repository<S> {
                         .attach_context("problem", problem)
                 })?,
                 None,
-                None,
+                Vec::new(),
             ),
         };
         let dbe = DecryptBackend::new(self.be.clone(), key);
@@ -250,10 +250,8 @@ impl<S> Repository<S> {
                 })
             })
             .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
-        let open = self.open_raw(key, key_id, config)?;
-        if let Some(found) = &found {
-            found.warn_passed_over();
-        }
+        let mut open = self.open_raw(key, key_id, config)?;
+        open.status.passed_over = passed_over;
         Ok(open)
     }
 
@@ -327,6 +325,7 @@ impl<S> Repository<S> {
             dbe,
             config,
             key_id,
+            passed_over: Vec::new(),
         };
 
         Ok(Repository {
@@ -417,6 +416,19 @@ impl<S: Open> Repository<S> {
     /// Get the [`KeyId`] of the key used to open the repository
     pub fn key_id(&self) -> &Option<KeyId> {
         &self.status.open_status().key_id
+    }
+
+    /// Key files [`Repository::open`] passed over before the key that opened the
+    /// repository, each with why it could not be used (full id, reason). The library does
+    /// not log them; reporting is the caller's.
+    ///
+    /// These are observations of one successful password open, nothing more: files listed
+    /// after the key that opened are never examined, and a repository opened by `init` or
+    /// with a master key has none. An empty slice does not mean the key directory is clean.
+    /// Stock restic stops at a key file it cannot read or parse, and at the first key the
+    /// password opens, so a listed file may break an unhinted restic open.
+    pub fn passed_over_keys(&self) -> &[(Id, String)] {
+        &self.status.open_status().passed_over
     }
 
     /// Get the [`MasterKey`] used to open the repository

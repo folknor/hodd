@@ -182,23 +182,30 @@ impl Run<'_> {
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
         ) {
-            Ok(repo) => match repo.get_all_snapshots() {
-                Ok(s) => {
-                    for (id, e) in &s.unreadable {
-                        self.warnings.push(format!(
-                            "snapshot file {} is unreadable, left out of the listing: {}",
-                            id.to_hex().as_str(),
-                            e.display_log()
-                        ));
+            Ok(repo) => {
+                // Taken before anything else can fail, so it reaches status whatever follows.
+                if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
+                    log::warn!("{warning}");
+                    self.warnings.push(warning);
+                }
+                match repo.get_all_snapshots() {
+                    Ok(s) => {
+                        for (id, e) in &s.unreadable {
+                            self.warnings.push(format!(
+                                "snapshot file {} is unreadable, left out of the listing: {}",
+                                id.to_hex().as_str(),
+                                e.display_log()
+                            ));
+                        }
+                        Some(s)
                     }
-                    Some(s)
+                    Err(e) => {
+                        self.warnings
+                            .push(format!("listing snapshots failed: {}", e.display_log()));
+                        None
+                    }
                 }
-                Err(e) => {
-                    self.warnings
-                        .push(format!("listing snapshots failed: {}", e.display_log()));
-                    None
-                }
-            },
+            }
             Err((code, msg)) => {
                 self.error(msg);
                 return code;

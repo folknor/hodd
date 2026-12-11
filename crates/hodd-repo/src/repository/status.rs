@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use crate::{
-    BlobId, RusticResult,
+    BlobId, Id, RusticResult,
     backend::decrypt::DecryptBackend,
     crypto::aespoly1305::Key,
     index::GlobalIndex,
@@ -64,6 +64,8 @@ pub struct OpenStatus {
     pub(super) config: ConfigFile,
     /// The [`KeyId`] of the used key
     pub(super) key_id: Option<KeyId>,
+    /// Key files the password open passed over, with why (`Repository::passed_over_keys`)
+    pub(super) passed_over: Vec<(Id, String)>,
 }
 
 impl Open for OpenStatus {

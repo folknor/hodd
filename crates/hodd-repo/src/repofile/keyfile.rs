@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 
 use jiff::Zoned;
-use log::warn;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde_derive::{Deserialize, Serialize};
@@ -329,8 +328,8 @@ impl MasterKey {
 /// reported rather than ending the search. Backend errors end it: a transient failure must
 /// not turn into a verdict about the password.
 ///
-/// The key files passed over on the way are returned, for [`FoundKey::warn_passed_over`]
-/// once the repository has opened.
+/// The key files passed over on the way are returned; `Repository::open` keeps them for
+/// its caller (`Repository::passed_over_keys`).
 ///
 /// # Errors
 ///
@@ -420,26 +419,7 @@ pub(crate) struct FoundKey {
     /// The key file holding it.
     pub(crate) id: KeyId,
     /// Key files listed before it that could not be used, with why.
-    passed_over: Vec<(Id, String)>,
-}
-
-impl FoundKey {
-    /// Logs the key files passed over, with the full id of the key that worked: stock
-    /// restic stops at the first key the password opens, so it may need `--key-hint` with
-    /// that id. Call it only once the repository has opened with the key.
-    pub(crate) fn warn_passed_over(&self) {
-        if self.passed_over.is_empty() {
-            return;
-        }
-        let id = self.id.to_hex();
-        warn!(
-            "key {} opens the repository; key files passed over:{}\nStock restic may stop at \
-             one of them; use `--key-hint {}` there.",
-            id.as_str(),
-            list_findings(&self.passed_over),
-            id.as_str()
-        );
-    }
+    pub(crate) passed_over: Vec<(Id, String)>,
 }
 
 /// Checks that the stored config can be a ciphertext at all, before any key is tried.
@@ -568,6 +548,11 @@ mod tests {
         let found = find_key(&r.be, &"pw", &r.config).unwrap();
         assert_eq!(*found.id, good);
         assert!(found.key.decrypt_data(&r.config).is_ok());
+        // exactly the strays listed before the good key are reported
+        let listed = r.be.list(FileType::Key).unwrap();
+        let before: Vec<Id> = listed.into_iter().take_while(|id| *id != good).collect();
+        let passed: Vec<Id> = found.passed_over.iter().map(|(id, _)| *id).collect();
+        assert_eq!(passed, before);
     }
 
     #[test]

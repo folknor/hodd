@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
-    Credentials, OpenStatus, ProgressBars, Repository, RepositoryBackends, RepositoryOptions,
+    Credentials, Open, OpenStatus, ProgressBars, Repository, RepositoryBackends, RepositoryOptions,
     RusticError, WriteBackend,
 };
 
@@ -93,6 +93,28 @@ pub fn open<P: ProgressBars>(
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
         .and_then(|r| r.open(&Credentials::password(password)))
         .map_err(|e| (classify(&e), e.display_log()))
+}
+
+/// The warning for key files the open passed over, or `None` if it passed over none.
+///
+/// It names no key to hint: the key that opened is the host's, and the owner restores with
+/// a separate key (docs/design.md §8). It reports one open only; an empty list does not
+/// mean the key directory is clean.
+pub fn passed_over_keys_warning<S: Open>(repo: &Repository<S>) -> Option<String> {
+    let keys = repo.passed_over_keys();
+    if keys.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "opening the repository with this host's password skipped key files. Depending on \
+         which files restic reaches and which password is used, an unhinted restic restore \
+         can fail. Investigate the listed files; for an owner restore, use `--key-hint` with \
+         the full id of a key verified to open this repository with the owner's password.",
+    );
+    for (id, problem) in keys {
+        text.push_str(&format!("\n  key {}: {problem}", id.to_hex().as_str()));
+    }
+    Some(text)
 }
 
 #[cfg(test)]
