@@ -5,7 +5,7 @@ use log::warn;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde_derive::{Deserialize, Serialize};
-use serde_with::{base64::Base64, serde_as, skip_serializing_none};
+use serde_with::{serde_as, skip_serializing_none};
 
 use crate::{
     backend::{FILE_ID_MISMATCH, FileType, ReadBackend},
@@ -16,7 +16,7 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     impl_repoid,
-    repofile::{RepoFile, RusticTime},
+    repofile::{Base64, RepoFile, RusticTime},
 };
 
 /// Error code of a key search that found no usable key and key files it could not use
@@ -493,6 +493,20 @@ mod tests {
 
     use super::*;
     use crate::{backend::WriteBackend, backends::LocalBackend, crypto::hasher::hash};
+
+    /// Bytes are written as padded standard base64 and read with or without padding.
+    #[test]
+    fn base64_fields_are_padded_and_read_either_way() {
+        let mac = Mac {
+            k: vec![0xfb, 0xff],
+            r: vec![1, 2, 3],
+        };
+        let json = serde_json::to_string(&mac).unwrap();
+        assert_eq!(json, r#"{"k":"+/8=","r":"AQID"}"#);
+        let read: Mac = serde_json::from_str(r#"{"k":"+/8","r":"AQID"}"#).unwrap();
+        assert_eq!((read.k, read.r), (vec![0xfb, 0xff], vec![1, 2, 3]));
+        assert!(serde_json::from_str::<Mac>(r#"{"k":"-_8=","r":""}"#).is_err());
+    }
 
     /// A key file for `master` under `passwd`, with cheap scrypt parameters.
     fn keyfile(master: Key, passwd: &str) -> KeyFile {

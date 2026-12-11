@@ -392,22 +392,6 @@ pub trait FindInBackend: ReadBackend {
         Id::find_starts_with_from_iter(vec, self.list(tpe)?)
     }
 
-    /// Finds the id of the file starting with the given string.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The string to search for.
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    fn find_id(&self, tpe: FileType, id: &str) -> RusticResult<Id> {
-        Ok(self.find_ids(tpe, &[id.to_string()])?.remove(0))
-    }
-
     /// Finds the ids of the files starting with the given strings.
     ///
     /// # Type Parameters

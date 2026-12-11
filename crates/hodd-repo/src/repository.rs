@@ -24,7 +24,7 @@ use crate::{
     blob::{BlobId, BlobType, PackedId, tree::TreeId},
     commands::{
         self,
-        backup::{BackupOptions, ParentChoice},
+        backup::BackupOptions,
         config::ConfigOptions,
         key::{KeyOptions, add_current_key_to_repo},
     },
@@ -442,63 +442,6 @@ impl<S: Open> Repository<S> {
         self.dbe().remove(FileType::Key, id, false)
     }
 
-    /// Get a single snapshot
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the snapshot to get
-    /// * `filter` - The filter to use
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    ///
-    /// # Returns
-    ///
-    /// If `id` is (part of) an `Id`, return this snapshot.
-    /// If `id` is "latest" or "latest~N", return the latest (or Nth latest) snapshot respecting the giving filter.
-    pub fn get_snapshot_from_str(
-        &self,
-        id: &str,
-        filter: impl FnMut(&SnapshotFile) -> bool + Send + Sync,
-    ) -> RusticResult<SnapshotFile> {
-        let p = self.progress_counter("getting snapshot...");
-        let snap = SnapshotFile::from_str(self.dbe(), id, filter, &p)?;
-        p.finish();
-        Ok(snap)
-    }
-
-    /// Get a single snapshot
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The ids of the snapshot to get
-    ///   * each `id` can use an actual (short) id "01a2b3c4" or "latest" or "latest~N"
-    /// * `filter` - The filter to use
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    ///
-    /// # Returns
-    ///
-    /// If `id` is (part of) an `Id`, return this snapshot.
-    /// If `id` is "latest" or "latest~N", return the latest (or Nth latest) snapshot respecting the giving filter.
-    pub fn get_snapshots_from_strs<T: AsRef<str>>(
-        &self,
-        ids: &[T],
-        filter: impl FnMut(&SnapshotFile) -> bool + Send + Sync,
-    ) -> RusticResult<Vec<SnapshotFile>> {
-        let p = self.progress_counter("getting snapshots...");
-        let snaps = SnapshotFile::from_strs(self.dbe(), ids, filter, &p)?;
-        p.finish();
-        Ok(snaps)
-    }
-
     /// Get the given snapshots.
     ///
     /// # Arguments
@@ -508,7 +451,6 @@ impl<S: Open> Repository<S> {
     /// # Notes
     ///
     /// `ids` may contain part of snapshots id which will be resolved.
-    /// However, "latest" is not supported in this function.
     ///
     /// # Errors
     ///
@@ -536,7 +478,6 @@ impl<S: Open> Repository<S> {
     /// # Notes
     ///
     /// `ids` may contain part of snapshots id which will be resolved.
-    /// However, "latest" is not supported in this function.
     ///
     /// # Errors
     ///
@@ -798,51 +739,19 @@ impl<S: IndexedTree> Repository<S> {
 }
 
 impl<S: IndexedIds> Repository<S> {
-    /// Run a backup of `source` using a `ReadSource`.
-    ///
-    /// You have to give a preflled [`SnapshotFile`] which is modified and saved.
-    ///
-    /// # Arguments
-    ///
-    /// * `opts` - The options to use
-    /// * `src` - The source to backup
-    /// * `snap` - The snapshot to modify and save
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    ///
-    /// # Returns
-    ///  
-    /// The saved snapshot.
-    pub fn archive<R>(
-        &self,
-        opts: &BackupOptions,
-        src: &R,
-        snap: SnapshotFile,
-        backup_paths: &[PathBuf],
-    ) -> RusticResult<SnapshotFile>
-    where
-        S: IndexedIds,
-        R: ReadSource + 'static,
-        <R as ReadSource>::Open: Send,
-        <R as ReadSource>::Iter: Send,
-    {
-        commands::backup::archive(self, opts, src, snap, backup_paths, ParentChoice::Options)
-    }
-
-    /// Run a backup of `source` with the parent the caller chose, ignoring the parent
-    /// selection of `opts` (`parents`, `force`, `group_by`); its other parent options
-    /// still apply.
+    /// Run a backup of `src` into `snap` (prefilled, modified and saved) with the parent
+    /// the caller chose. There is no parent selection here: the caller picks the parent.
     ///
     /// `parent` is trusted as a snapshot of this repository, already read (for example
     /// with [`Repository::get_snapshot`]); `None` archives without a parent. The saved
-    /// snapshot's `parent` and `parents` record exactly this choice.
+    /// snapshot's `parent` and `parents` name `parent` if its root tree could be read,
+    /// and are empty otherwise: then nothing was compared against it, every file was
+    /// read, and a caller that passed a parent sees it missing from the result.
     ///
     /// # Errors
     ///
     /// * The first fatal error of the backup.
-    pub fn archive_with_parent<R>(
+    pub fn archive<R>(
         &self,
         opts: &BackupOptions,
         parent: Option<&SnapshotFile>,
@@ -856,14 +765,7 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(
-            self,
-            opts,
-            src,
-            snap,
-            backup_paths,
-            ParentChoice::Resolved(parent),
-        )
+        commands::backup::archive(self, opts, parent, src, snap, backup_paths)
     }
 }
 

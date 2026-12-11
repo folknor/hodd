@@ -9,7 +9,7 @@ use std::sync::Arc;
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::repofile::NodeType;
 use hodd_repo::{
-    BackupOptions, ConfigOptions, Credentials, KeyOptions, ParentOptions, ReadSource, Repository,
+    BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource, Repository,
     RepositoryBackends, RepositoryOptions, SnapshotOptions,
 };
 use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
@@ -132,11 +132,9 @@ fn archive_records_original_paths() {
         .unwrap();
     let roots: Vec<PathBuf> = parse_roots(&["/orig/data", "/orig/other.txt"]).unwrap();
     let snap = SnapshotOptions::default().to_snapshot().unwrap();
-    let opts = BackupOptions::default()
-        .parent_opts(ParentOptions::default().force(true))
-        .no_scan(true);
+    let opts = BackupOptions::default().no_scan(true);
     let snap = repo
-        .archive(&opts, &source(fix.path()), snap, &roots)
+        .archive(&opts, None, &source(fix.path()), snap, &roots)
         .unwrap();
     assert_eq!(snap.summary.as_ref().unwrap().error_count, 0);
     let paths: Vec<_> = snap.paths.iter().cloned().collect();
@@ -180,13 +178,12 @@ fn archive_records_original_paths() {
             .is_err()
     );
 
-    // Incremental run with an explicit parent reuses content.
+    // Incremental run with the first snapshot, read back by its exact id as the worker
+    // does, as the parent reuses content.
+    let parent = repo.get_snapshot(&snap.id).unwrap();
     let snap2 = SnapshotOptions::default().to_snapshot().unwrap();
-    let opts = BackupOptions::default()
-        .parent_opts(ParentOptions::default().parents(vec![snap.id.to_string()]))
-        .no_scan(true);
     let snap2 = repo
-        .archive(&opts, &source(fix.path()), snap2, &roots)
+        .archive(&opts, Some(&parent), &source(fix.path()), snap2, &roots)
         .unwrap();
     assert_eq!(snap2.parent, Some(snap.id));
     let s = snap2.summary.unwrap();

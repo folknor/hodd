@@ -413,18 +413,18 @@ mod tests {
 
         // The parent cannot read the root, so the archiver gets no parent,
         // rebuilds the same id, and must not trust `has_tree`.
-        let parent = Parent::new(repo.dbe(), repo.index(), [root], false, false);
-        assert_eq!(parent.tree_id(), None);
+        let parent = Parent::new(repo.dbe(), repo.index(), Some(root), false, false);
+        assert_eq!(parent.loaded_root(), None);
         assert!(parent.live_read_failures().contains(&root));
-        let id = archive_root(&repo, parent.tree_id(), &parent.live_read_failures())?;
+        let id = archive_root(&repo, parent.loaded_root(), &parent.live_read_failures())?;
         assert_eq!(id, root);
 
         let repo = reopen(&backends)?;
         assert_eq!(tree_ids_packs(&repo, &root).len(), 2);
         // Whichever copy the index tries first, the read succeeds.
         assert_eq!(repo.get_tree(&root)?.nodes.len(), 0);
-        let parent = Parent::new(repo.dbe(), repo.index(), [root], false, false);
-        assert_eq!(parent.tree_id(), Some(root));
+        let parent = Parent::new(repo.dbe(), repo.index(), Some(root), false, false);
+        assert_eq!(parent.loaded_root(), Some(root));
         assert!(!parent.live_read_failures().contains(&root));
         Ok(())
     }

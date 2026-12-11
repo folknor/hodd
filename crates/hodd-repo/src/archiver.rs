@@ -24,7 +24,7 @@ use crate::{
         BlobType,
         packer::{Cancel, Cancelled},
     },
-    error::{RusticError, RusticResult},
+    error::{ErrorKind, RusticError, RusticResult},
     index::{
         ReadGlobalIndex,
         indexer::{Indexer, SharedIndexer},
@@ -244,17 +244,20 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // handle beginning and ending of trees
             let iter = TreeIterator::new(iter);
 
-            // use parent snapshot
+            // use parent snapshot; a directory closed that was never opened breaks the
+            // walk's contract, so the backup stops rather than drop the entry
+            let parent_cancel = cancel.clone();
+            let (parent, be, index) = (&mut self.parent, &self.be, self.index);
             let walk = iter
-                .filter_map(
-                    |item| match self.parent.process(&self.be, self.index, item) {
-                        Ok(item) => Some(item),
-                        Err(err) => {
-                            warn!("ignoring error reading parent snapshot: {err:?}");
-                            None
-                        }
-                    },
-                )
+                .map_while(move |item| {
+                    parent.process(be, index, item).ok().or_else(|| {
+                        parent_cancel.fail(RusticError::new(
+                            ErrorKind::Internal,
+                            "The backup walk closed a directory it had not opened.",
+                        ));
+                        None
+                    })
+                })
                 // archive files in parallel
                 .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
                 .readahead_scoped(s)
@@ -322,7 +325,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         stopped()?;
         let (id, mut summary, unrepaired) = self
             .tree_archiver
-            .finalize(self.parent.tree_id())
+            .finalize(self.parent.loaded_root())
             .map_err(|err| cancel.record(err))?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
@@ -340,7 +343,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         summary.finalize(&self.snap.time);
         self.snap.summary = Some(summary);
 
-        if !skip_identical_parent || Some(self.snap.tree) != self.parent.tree_id() {
+        // Only against a root that was read: a parent whose root failed compared
+        // nothing, so an identical rebuilt root is still published.
+        if !skip_identical_parent || Some(self.snap.tree) != self.parent.loaded_root() {
             let id = self
                 .be
                 .save_file(&self.snap)
@@ -541,7 +546,7 @@ mod tests {
         let snap = SnapshotOptions::default().to_snapshot().unwrap();
         let opts = BackupOptions::default().no_scan(true);
         let err = repo
-            .archive(&opts, &src, snap, &[PathBuf::from("/src")])
+            .archive(&opts, None, &src, snap, &[PathBuf::from("/src")])
             .unwrap_err();
 
         assert!(err.to_string().contains("pack write failed"), "{err}");
@@ -563,5 +568,91 @@ mod tests {
     fn a_failed_last_pack_write_stops_the_backup() {
         // 400 distinct files fill a 1 MiB pack even though the generated data compresses
         assert_backup_stops(4096, 400);
+    }
+
+    /// A parent whose root tree cannot be read is not recorded as the parent, and an
+    /// unchanged source that rebuilds the same root is still published (with the root
+    /// written again) under `skip_if_unchanged`: nothing was compared against it.
+    #[test]
+    fn a_parent_whose_root_cannot_be_read_is_not_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let backends = RepositoryBackends::new(Arc::new(
+            LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap(),
+        ));
+        let options = RepositoryOptions::default().no_cache(true);
+        let open = || {
+            Repository::new(&options, &backends)
+                .unwrap()
+                .open(&crate::Credentials::password("test"))
+                .unwrap()
+                .to_indexed_ids()
+                .unwrap()
+        };
+        let repo = Repository::new(&options, &backends)
+            .unwrap()
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
+        let source = || CountingSource {
+            files: 2,
+            distinct: 2,
+            len: 1024,
+            pulled: Arc::new(AtomicUsize::new(0)),
+            failed: Arc::new(AtomicUsize::new(1)),
+        };
+        let paths = [PathBuf::from("/src")];
+        let opts = BackupOptions::default().no_scan(true);
+        let first = repo
+            .archive(
+                &opts,
+                None,
+                &source(),
+                SnapshotOptions::default().to_snapshot().unwrap(),
+                &paths,
+            )
+            .unwrap();
+
+        let repo = open();
+        let root_blob = crate::blob::BlobId::from(*first.tree);
+        let packs: Vec<_> =
+            crate::index::ReadIndex::get_ids(repo.index(), BlobType::Tree, &root_blob)
+                .into_iter()
+                .map(|e| e.pack.to_hex())
+                .collect();
+        assert_eq!(packs.len(), 1);
+        std::fs::remove_file(
+            dir.path()
+                .join("data")
+                .join(&packs[0][..2])
+                .join(&*packs[0]),
+        )
+        .unwrap();
+
+        let mut opts = opts;
+        opts.parent_opts.skip_if_unchanged = true;
+        let second = repo
+            .archive(
+                &opts,
+                Some(&first),
+                &source(),
+                SnapshotOptions::default().to_snapshot().unwrap(),
+                &paths,
+            )
+            .unwrap();
+        assert_eq!(second.tree, first.tree);
+        assert_eq!(second.parent, None);
+        assert_eq!(second.parents, []);
+        // saved, not skipped (a skipped snapshot keeps the null id)
+        assert_ne!(
+            second.id,
+            crate::repofile::snapshotfile::SnapshotId::default()
+        );
+
+        let repo = open();
+        let saved = repo.get_snapshot(&second.id).unwrap();
+        assert_eq!(saved.parent, None);
+        // the root (holding `src`) was written again and reads
+        assert_eq!(repo.get_tree(&first.tree).unwrap().nodes.len(), 1);
     }
 }

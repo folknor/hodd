@@ -11,15 +11,10 @@ use jiff::Timestamp;
 use serde_aux::prelude::*;
 use serde_derive::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use serde_with::{
-    DefaultOnNull,
-    base64::{Base64, Standard},
-    formats::Padded,
-    serde_as, skip_serializing_none,
-};
+use serde_with::{DefaultOnNull, serde_as, skip_serializing_none};
 
 use crate::blob::{DataId, tree::TreeId};
-use crate::repofile::RusticTime;
+use crate::repofile::{Base64, RusticTime};
 
 #[cfg(not(windows))]
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
@@ -173,7 +168,7 @@ pub enum NodeType {
         /// * This contains the target only if it is a valid unicode target.
         /// * Don't access this field directly, use the [`NodeType::to_link()`] method instead!
         linktarget: String,
-        #[serde_as(as = "DefaultOnNull<Option<Base64::<Standard,Padded>>>")]
+        #[serde_as(as = "DefaultOnNull<Option<Base64>>")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         /// The raw link target saved as bytes.
         ///
@@ -327,7 +322,7 @@ pub struct ExtendedAttribute {
     /// Name of the extended attribute
     pub name: String,
     /// Value of the extended attribute
-    #[serde_as(as = "DefaultOnNull<Option<Base64::<Standard,Padded>>>")]
+    #[serde_as(as = "DefaultOnNull<Option<Base64>>")]
     pub value: Option<Vec<u8>>,
 }
 

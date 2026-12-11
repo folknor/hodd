@@ -145,11 +145,22 @@ in this directory, copied from upstream). hodd's changes are under the same term
   (`no_scan = false`; hodd's worker disables it) is not stopped. (Upstream read, chunked and compressed every remaining file and
   reported a pack failure only at `finalize`; pariter's readahead keeps draining its
   input, so stopping the consumer alone did not stop the read.)
-- Parent selection reports failures. `ParentOptions` resolves each `parents` entry on
-  its own and returns an error if one cannot be found or read (upstream dropped the error
-  and archived without a parent; a mixed list with `latest` could yield a placeholder
-  parent). An explicit id or prefix is used whatever its group; `latest`/`latest~N` and
-  the default selection pick from the group. `Repository::get_snapshot` reads one
-  snapshot by exact id, and `Repository::archive_with_parent` archives against a parent
-  the caller already read (or none), recording exactly that lineage. The default
-  selection still skips snapshot files it cannot read.
+- No parent selection: the caller picks the parent. `Repository::archive` takes the
+  parent snapshot (already read, e.g. by exact id with `Repository::get_snapshot`) or
+  none. `ParentOptions` keeps only `skip_if_unchanged`, `ignore_ctime` and
+  `ignore_inode`; its `group_by`, `parents` and `force`, `Repository::archive_with_parent`,
+  `get_snapshot_from_str`, `get_snapshots_from_strs`, the `latest`/`latest~N` syntax and
+  `SnapshotGroup`/`SnapshotGroupCriterion` are removed. (Upstream's selection silently
+  skipped snapshot files it could not read, could return a placeholder snapshot or panic
+  for a mixed list with `latest`, and dropped a named parent it could not read.)
+- A backup has at most one parent, and records it in `parent`/`parents` only if its root
+  tree was read: a parent whose root fails to load compared nothing, so the snapshot
+  names no parent, every file is read, and `skip_if_unchanged` never skips it. (Upstream
+  recorded the chosen parents whatever loaded, and with several parents compared
+  `skip_if_unchanged` against the first root that loaded.) Directories without a parent
+  tree still take part in the walk's frame stack, and a walk that closes a directory it
+  never opened stops the backup with an internal error instead of dropping the entry.
+- `serde_with` is built with its macros only; base64 fields (key files, node link targets
+  and extended attributes) use our own adapter over `base64`, written padded and read with
+  or without padding as before. This keeps chrono, which `serde_with`'s `alloc` feature
+  names, out of `Cargo.lock`.

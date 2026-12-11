@@ -1,5 +1,3 @@
-pub mod grouping;
-
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +10,7 @@ use derive_setters::Setters;
 use gethostname::gethostname;
 use itertools::Itertools;
 use jiff::{Span, Unit, Zoned};
-use log::{info, warn};
+use log::warn;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
@@ -22,7 +20,6 @@ use crate::{
     backend::{FileType, FindInBackend, decrypt::DecryptReadBackend},
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
-    id::{FindUniqueMultiple, FindUniqueResults, constants::HEX_LEN},
     impl_repofile,
     progress::Progress,
     repofile::{RepoFile, RusticTime},
@@ -89,7 +86,7 @@ pub struct SnapshotOptions {
     pub label: Option<String>,
 
     /// Tags to add to snapshot (can be specified multiple times)
-    #[serde_as(as = "Vec<DisplayFromStr>")]
+    #[serde(with = "tag_lists")]
     pub tags: Vec<StringList>,
 
     /// Add description to snapshot
@@ -114,6 +111,32 @@ pub struct SnapshotOptions {
 
     /// Set the backup command manually
     pub command: Option<String>,
+}
+
+/// Tag lists as strings, each in the comma-separated form of [`StringList`]'s
+/// `Display` and `FromStr`.
+mod tag_lists {
+    use std::str::FromStr;
+
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use super::StringList;
+
+    pub(super) fn serialize<S: Serializer>(
+        lists: &[StringList],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(lists.iter().map(ToString::to_string))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<StringList>, D::Error> {
+        Vec::<String>::deserialize(deserializer)?
+            .iter()
+            .map(|s| StringList::from_str(s).map_err(de::Error::custom))
+            .collect()
+    }
 }
 
 impl SnapshotOptions {
@@ -430,98 +453,6 @@ impl Default for SnapshotFile {
     }
 }
 
-enum SnapshotRequest {
-    Latest(usize),
-    StartsWith(String),
-    Id(SnapshotId),
-}
-
-impl FromStr for SnapshotRequest {
-    type Err = Box<RusticError>;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = || {
-            RusticError::new(
-                    ErrorKind::InvalidInput,
-                    "Invalid snapshot identifier \"{input}\". Expected either a snapshot id: \"01a2b3c4\" or \"latest\" or \"latest~N\" (N >= 0).",
-                )
-                .attach_context("input", s)
-        };
-
-        let result = match s.strip_prefix("latest") {
-            Some(suffix) => {
-                if suffix.is_empty() {
-                    Self::Latest(0)
-                } else {
-                    let latest_index = suffix.strip_prefix("~").ok_or_else(err)?;
-                    let n = latest_index.parse::<usize>().map_err(|_| err())?;
-                    Self::Latest(n)
-                }
-            }
-            None => {
-                if s.len() < HEX_LEN {
-                    Self::StartsWith(s.to_string())
-                } else {
-                    Self::Id(s.parse()?)
-                }
-            }
-        };
-        Ok(result)
-    }
-}
-
-struct SnapshotRequests {
-    requests: Vec<SnapshotRequest>,
-    max_n_latest: Option<usize>,
-    starts_with: Vec<String>,
-    ids: Vec<SnapshotId>,
-}
-
-impl SnapshotRequests {
-    fn from_strs<S: AsRef<str>>(strings: &[S]) -> RusticResult<Self> {
-        let requests: Vec<SnapshotRequest> = strings
-            .iter()
-            .map(|s| s.as_ref().parse())
-            .collect::<RusticResult<_>>()?;
-
-        let mut max_n_latest: Option<usize> = None;
-        let mut starts_with = Vec::new();
-        let mut ids = Vec::new();
-        for r in &requests {
-            match r {
-                SnapshotRequest::Latest(n) => {
-                    max_n_latest = Some(max_n_latest.unwrap_or_default().max(*n));
-                }
-                SnapshotRequest::StartsWith(s) => starts_with.push(s.clone()),
-                SnapshotRequest::Id(id) => ids.push(*id),
-            }
-        }
-        Ok(Self {
-            requests,
-            max_n_latest,
-            starts_with,
-            ids,
-        })
-    }
-
-    fn map_results<T: Clone>(
-        self,
-        latest: &[T],
-        vec_ids_starts_with: Vec<T>,
-        vec_ids: Vec<T>,
-    ) -> Vec<T> {
-        let mut snaps_ids = vec_ids.into_iter();
-        let mut snaps_ids_start_with = vec_ids_starts_with.into_iter();
-        self.requests
-            .into_iter()
-            .map(|r| match r {
-                SnapshotRequest::Latest(n) => latest[n].clone(),
-                SnapshotRequest::StartsWith(..) => snaps_ids_start_with.next().unwrap(),
-                SnapshotRequest::Id(..) => snaps_ids.next().unwrap(),
-            })
-            .collect()
-    }
-}
-
 impl SnapshotFile {
     /// Create a [`SnapshotFile`] from [`SnapshotOptions`].
     ///
@@ -628,182 +559,6 @@ impl SnapshotFile {
         Ok(Self::set_id((*id, be.get_file(id)?)))
     }
 
-    /// Get a [`SnapshotFile`] from the backend by (part of the) Id
-    ///
-    /// Works with a snapshot `Id` or a `latest` indexed syntax: `latest` or `latest~N` with N >= 0
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `string` - The (part of the) id of the snapshot
-    /// * `predicate` - A predicate to filter the snapshots
-    /// * `p` - A progress bar to use
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    /// * If the `latest` syntax is "detected" but inexact
-    pub(crate) fn from_str<B: DecryptReadBackend>(
-        be: &B,
-        string: &str,
-        predicate: impl FnMut(&Self) -> bool + Send + Sync,
-        p: &Progress,
-    ) -> RusticResult<Self> {
-        match string.parse()? {
-            SnapshotRequest::Latest(n) => Self::latest_n(be, predicate, p, n),
-            SnapshotRequest::StartsWith(id) => Self::from_id(be, &id),
-            SnapshotRequest::Id(id) => Self::from_backend(be, &id),
-        }
-    }
-
-    /// Get a [`Vec<SnapshotFile>`] from the backend by (part of the) Ids
-    ///
-    /// Works with a snapshot `Id` or a `latest` indexed syntax: `latest` or `latest~N` with N >= 0
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `string` - The (part of the) id of the snapshot
-    /// * `predicate` - A predicate to filter the snapshots
-    /// * `p` - A progress bar to use
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    /// * If the `latest` syntax is "detected" but inexact
-    pub(crate) fn from_strs<B: DecryptReadBackend, S: AsRef<str>>(
-        be: &B,
-        strings: &[S],
-        predicate: impl FnMut(&Self) -> bool + Send + Sync,
-        p: &Progress,
-    ) -> RusticResult<Vec<Self>> {
-        let requests = SnapshotRequests::from_strs(strings)?;
-
-        match requests.max_n_latest {
-            None => {
-                //  specialize for only start_with and ids
-                let ids_starts_with = if requests.starts_with.is_empty() {
-                    Vec::new()
-                } else {
-                    be.list(FileType::Snapshot)?
-                        .into_iter()
-                        .find_unique_multiple(
-                            |id, v| id.to_hex().starts_with(v),
-                            &requests.starts_with,
-                        )
-                        .assert_found(&requests.starts_with)?
-                };
-
-                let ids: Vec<Id> = requests.ids.iter().map(|sn| **sn).collect();
-                let all_ids = requests.map_results(&[], ids_starts_with, ids);
-
-                Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
-            }
-            Some(max_n) => {
-                let ids: BTreeMap<_, _> = requests
-                    .ids
-                    .iter()
-                    .enumerate()
-                    .map(|(num, r)| (r, num))
-                    .collect();
-                let mut vec_ids = vec![Self::default(); ids.len()];
-                let mut ids_starts_with = FindUniqueResults::new(&requests.starts_with);
-
-                // search for id names while iterating snapshots to get latest ones
-                let iter = Self::iter_all_from_backend(be, predicate, p)?.inspect(|sn| {
-                    if let Some(idx) = ids.get(&sn.id) {
-                        vec_ids[*idx] = sn.clone();
-                    }
-                    ids_starts_with.add_item(
-                        sn.clone(),
-                        |sn, v| sn.id.to_hex().starts_with(v),
-                        &requests.starts_with,
-                    );
-                });
-                let latest = Self::latest_n_from_iter(max_n, iter)?;
-                let vec_ids_starts_with = ids_starts_with.assert_found(&requests.starts_with)?;
-                Ok(requests.map_results(&latest, vec_ids_starts_with, vec_ids))
-            }
-        }
-    }
-
-    fn latest_n_from_iter(
-        n: usize,
-        iter: impl IntoIterator<Item = Self>,
-    ) -> RusticResult<Vec<Self>> {
-        let latest: Vec<_> = iter
-            .into_iter()
-            // find n+1 smallest elements when sorting in decreasing time order
-            .k_smallest_by(n + 1, |s1, s2| s2.time.cmp(&s1.time))
-            .collect();
-
-        if latest.len() > n {
-            Ok(latest)
-        } else if n == 0 {
-            Err(RusticError::new(
-                ErrorKind::Repository,
-                "No snapshots found. Please make sure there are snapshots in the repository.",
-            ))
-        } else {
-            Err(RusticError::new(
-                ErrorKind::Repository,
-                "No snapshots found for latest~{n}. Please make sure there are more than {n} snapshots in the repository.",
-            ).attach_context("n", n.to_string()))
-        }
-    }
-
-    /// Get the latest [`SnapshotFile`] from the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `predicate` - A predicate to filter the snapshots
-    /// * `p` - A progress bar to use
-    /// * `n` - The n-latest index to go back for snapshot
-    ///
-    /// # Errors
-    ///
-    /// * If no snapshots are found
-    pub(crate) fn latest_n<B: DecryptReadBackend>(
-        be: &B,
-        predicate: impl FnMut(&Self) -> bool + Send + Sync,
-        p: &Progress,
-        n: usize,
-    ) -> RusticResult<Self> {
-        if n == 0 {
-            p.set_title("getting latest snapshot...");
-        } else {
-            p.set_title("getting latest~N snapshot...");
-        }
-        let mut snapshots =
-            Self::latest_n_from_iter(n, Self::iter_all_from_backend(be, predicate, p)?)?;
-
-        p.finish();
-        Ok(snapshots.pop().unwrap()) // we want the latest element if we found n+1 snapshots
-    }
-
-    /// Get a [`SnapshotFile`] from the backend by (part of the) id
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `id` - The (part of the) id of the snapshot
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    /// * If no id could be found.
-    /// * If the id is not unique.
-    pub(crate) fn from_id<B: DecryptReadBackend>(be: &B, id: &str) -> RusticResult<Self> {
-        info!("getting snapshot ...");
-        let id = be.find_id(FileType::Snapshot, id)?;
-        Self::from_backend(be, &SnapshotId::from(id))
-    }
-
     /// Update a list of [`SnapshotFile`]s from the backend by supplying a list of/parts of their Ids
     ///
     /// # Arguments
@@ -859,25 +614,6 @@ impl SnapshotFile {
                 snaps.get(&id).map(|sn| Self::set_id((id, sn.clone())))
             })
             .collect())
-    }
-
-    // TODO: add documentation!
-    pub(crate) fn iter_all_from_backend<B, F>(
-        be: &B,
-        filter: F,
-        p: &Progress,
-    ) -> RusticResult<impl Iterator<Item = Self>>
-    where
-        B: DecryptReadBackend,
-        F: FnMut(&Self) -> bool,
-    {
-        Ok(be
-            .stream_all::<Self>(p)?
-            .into_iter()
-            .map(|item| item.inspect_err(|err| warn!("Error reading snapshot: {err}")))
-            .filter_map(Result::ok)
-            .map(Self::set_id)
-            .filter(filter))
     }
 
     /// Reads every snapshot file in the repository. See [`SnapshotListing`].
@@ -1226,47 +962,6 @@ mod tests {
         (res, ids)
     }
 
-    /// Full hex id and a unique 12-character prefix of it.
-    fn full_and_prefix(id: Id) -> (String, String) {
-        let full = id.to_hex().to_string();
-        let prefix = full[..12].to_string();
-        (full, prefix)
-    }
-
-    fn setup_mock_backend() -> (DecryptBackend<Key>, [Id; 3]) {
-        let key = Key::new();
-
-        let (snapshot_files, ids) = fake_snapshot_files_with_time(
-            vec![
-                Timestamp::from_second(1_752_483_600)
-                    .unwrap()
-                    .to_zoned(TimeZone::UTC),
-                Timestamp::from_second(1_752_483_700)
-                    .unwrap()
-                    .to_zoned(TimeZone::UTC),
-                // this is the latest
-                Timestamp::from_second(1_752_483_800)
-                    .unwrap()
-                    .to_zoned(TimeZone::UTC),
-            ],
-            &key,
-        );
-        let [id1, id2, id3] = [ids[0], ids[1], ids[2]];
-        let mut back = MockBackend::new();
-        let _ = back.expect_list_with_size().returning(move |_| {
-            // unordered ids
-            Ok(vec![(id2, 0), (id3, 0), (id1, 0)])
-        });
-        let _ = back
-            .expect_read_full()
-            .returning(move |_tpe, id| Ok(snapshot_files.get(id).unwrap().clone()));
-
-        let mut be = DecryptBackend::new(Arc::new(back), key);
-        be.set_zstd(None);
-
-        (be, [id1, id2, id3])
-    }
-
     /// A backend holding `files` (listed in map order); reading `unreachable` fails.
     fn listing_backend(
         key: Key,
@@ -1353,132 +1048,13 @@ mod tests {
         assert!(SnapshotFile::list_all(&be, &Progress::new(NoProgress)).is_err());
     }
 
-    #[rstest]
-    fn test_snapshot_file_latest() {
-        let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
-        let latest_n0 = SnapshotFile::latest_n(&be, |_sn| true, &p, 0).unwrap();
-        assert_eq!(latest_n0.id, SnapshotId(id3));
-
-        let latest_n1 = SnapshotFile::latest_n(&be, |_sn| true, &p, 1).unwrap();
-        assert_eq!(latest_n1.id, SnapshotId(id2));
-
-        let latest_n2 = SnapshotFile::latest_n(&be, |_sn| true, &p, 2).unwrap();
-        assert_eq!(latest_n2.id, SnapshotId(id1));
-
-        let latest_n3 = SnapshotFile::latest_n(&be, |_sn| true, &p, 3);
-        let latest_n3_err = latest_n3.unwrap_err().to_string();
-        let expected = "No snapshots found for latest~3.";
-        assert!(
-            latest_n3_err.contains(expected),
-            "Err is: {latest_n3_err}\n\nShould contain: {expected}",
-        );
-    }
-
-    #[rstest]
-    fn test_snapshot_file_from_str() {
-        let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
-        let (full3, prefix3) = full_and_prefix(id3);
-
-        let latest = SnapshotFile::from_str(&be, "latest", |_sn| true, &p).unwrap();
-        assert_eq!(latest.id, SnapshotId(id3));
-
-        let latest_n0 = SnapshotFile::from_str(&be, "latest~0", |_sn| true, &p).unwrap();
-        assert_eq!(latest_n0, latest);
-
-        let snap_id3 = SnapshotFile::from_str(&be, &full3, |_sn| true, &p).unwrap();
-        assert_eq!(latest, snap_id3);
-
-        let snap_id3 = SnapshotFile::from_str(&be, &prefix3, |_sn| true, &p).unwrap();
-        assert_eq!(latest, snap_id3);
-
-        let latest_n1 = SnapshotFile::from_str(&be, "latest~1", |_sn| true, &p).unwrap();
-        assert_eq!(latest_n1.id, SnapshotId(id2));
-
-        let latest_n2 = SnapshotFile::from_str(&be, "latest~2", |_sn| true, &p).unwrap();
-        assert_eq!(latest_n2.id, SnapshotId(id1));
-
-        let latest_n3 = SnapshotFile::from_str(&be, "latest~3", |_sn| true, &p);
-        let latest_n3_err = latest_n3.unwrap_err().to_string();
-        let expected = "No snapshots found for latest~3.";
-        assert!(
-            latest_n3_err.contains(expected),
-            "Err is: {latest_n3_err}\n\nShould contain: {expected}",
-        );
-
-        let latest_syntax_err = SnapshotFile::from_str(&be, "laztet~1", |_sn| true, &p)
-            .unwrap_err()
-            .to_string();
-        let expected = "No suitable id found for `laztet~1`.";
-        assert!(
-            latest_syntax_err.contains(expected),
-            "Err is: {latest_syntax_err}\n\nShould contain: {expected}",
-        );
-    }
-
-    #[rstest]
-    fn test_snapshot_file_from_strs() {
-        let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
-        let (full1, prefix1) = full_and_prefix(id1);
-        let (full2, prefix2) = full_and_prefix(id2);
-        let (full3, prefix3) = full_and_prefix(id3);
-
-        // all kind of requests mixed
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &["latest~2", prefix2.as_str(), full3.as_str()],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
-        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
-        assert_eq!(ids, vec![id1, id2, id3]);
-
-        // all kind of requests mixed, with duplicates
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[full2.as_str(), "latest~1", prefix1.as_str()],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
-        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
-        assert_eq!(ids, vec![id2, id2, id1]);
-
-        // typical "last two" request
-        let snaps = SnapshotFile::from_strs(&be, &["latest", "latest~1"], |_sn| true, &p).unwrap();
-        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
-        assert_eq!(ids, vec![id3, id2]);
-
-        // not enough latest snapshots
-        let latest_n3 =
-            SnapshotFile::from_strs(&be, &[prefix3.as_str(), "latest~3"], |_sn| true, &p);
-        let latest_n3_err = latest_n3.unwrap_err().to_string();
-        let expected = "No snapshots found for latest~3.";
-        assert!(
-            latest_n3_err.contains(expected),
-            "Err is: {latest_n3_err}\n\nShould contain: {expected}",
-        );
-
-        // only (parts of) ids
-        let snaps =
-            SnapshotFile::from_strs(&be, &[full3.as_str(), prefix1.as_str()], |_sn| true, &p)
-                .unwrap();
-        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
-        assert_eq!(ids, vec![id3, id1]);
-
-        // only full ids
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[full3.as_str(), full1.as_str(), full3.as_str()],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
-        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
-        assert_eq!(ids, vec![id3, id1, id3]);
+    #[test]
+    fn option_tags_are_comma_separated_strings() {
+        let json = r#"{"tags":["a,b","c"]}"#;
+        let opts: SnapshotOptions = serde_json::from_str(json).unwrap();
+        assert_eq!(opts.tags.len(), 2);
+        let value = serde_json::to_value(&opts).unwrap();
+        assert_eq!(value["tags"], serde_json::json!(["a,b", "c"]));
     }
 
     #[test]

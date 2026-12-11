@@ -85,10 +85,7 @@ pub use crate::{
         HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,
         RusticProgress,
     },
-    repofile::snapshotfile::{
-        SnapshotListing, SnapshotOptions, StringList,
-        grouping::{SnapshotGroup, SnapshotGroupCriterion},
-    },
+    repofile::snapshotfile::{SnapshotListing, SnapshotOptions, StringList},
     repository::{
         IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
         IndexedTreesStatus, Open, OpenStatus, Repository, RepositoryOptions,

@@ -23,15 +23,17 @@ use crate::{
 /// * `O` - The type of the `TreeType`.
 pub(crate) type ItemWithParent<O> = TreeType<(O, ParentResult<()>), ParentResult<TreeId>>;
 
-/// The `Parent` is responsible for finding the parent tree of a given tree.
+/// The `Parent` follows the walk through the parent snapshot's trees and matches each
+/// entry against the parent's node of the same name.
 #[derive(Debug)]
 pub struct Parent {
-    /// The tree id of the parent tree.
-    tree_ids: Vec<TreeId>,
-    /// The parent tree.
-    trees: Vec<(Tree, usize)>,
-    /// The stack of parent trees.
-    stack: Vec<Vec<(Tree, usize)>>,
+    /// The id of the parent's root tree, if it was read.
+    root: Option<TreeId>,
+    /// The parent tree of the current directory with the cursor into its nodes, if
+    /// the directory has one.
+    current: Option<(Tree, usize)>,
+    /// The frames of the enclosing directories, one per directory entered.
+    stack: Vec<Option<(Tree, usize)>>,
     /// Ignore ctime when comparing nodes.
     ignore_ctime: bool,
     /// Ignore inode number when comparing nodes.
@@ -138,37 +140,26 @@ impl<T> ParentResult<T> {
 }
 
 impl Parent {
-    /// Creates a new `Parent`.
+    /// Creates the parent of a backup from the root tree of its parent snapshot, if any.
     ///
-    /// # Type Parameters
-    ///
-    /// * `BE` - The type of the backend.
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from.
-    /// * `tree_id` - The tree id of the parent tree.
-    /// * `ignore_ctime` - Ignore ctime when comparing nodes.
-    /// * `ignore_inode` - Ignore inode number when comparing nodes.
+    /// A root that cannot be read leaves the backup without a parent
+    /// ([`Parent::loaded_root`] is `None`); a failed live read of it is still recorded
+    /// in the [`LiveReadFailures`], so the tree archiver rewrites that tree if the
+    /// backup produces it again.
     pub(crate) fn new(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
-        tree_id: impl IntoIterator<Item = TreeId>,
+        root: Option<TreeId>,
         ignore_ctime: bool,
         ignore_inode: bool,
     ) -> Self {
         let failures = LiveReadFailures::default();
-        // if tree_id is given, try to load tree from backend.
-        let (trees, tree_ids) = tree_id
-            .into_iter()
-            .filter_map(|tree_id| {
-                load_parent_tree(be, index, &failures, tree_id).map(|tree| ((tree, 0), tree_id))
-            })
-            .unzip();
-
+        let loaded = root
+            .and_then(|id| load_parent_tree(be, index, &failures, id).map(|tree| (id, (tree, 0))));
+        let (root, current) = loaded.unzip();
         Self {
-            tree_ids,
-            trees,
+            root,
+            current,
             stack: Vec::new(),
             ignore_ctime,
             ignore_inode,
@@ -182,137 +173,85 @@ impl Parent {
         self.failures.clone()
     }
 
-    /// Returns the parent node with the given name.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name of the parent node.
-    ///
-    /// # Returns
-    ///
-    /// The parent node with the given name, or `None` if the parent node is not found.
-    fn p_node(&mut self, name: &OsStr) -> impl Iterator<Item = &Node> {
-        self.trees.iter_mut().filter_map(|(tree, idx)| {
-            let p_nodes = &tree.nodes;
-            loop {
-                match p_nodes.get(*idx) {
-                    None => break None,
-                    Some(p_node) => match (*p_node.name()).cmp(name) {
-                        Ordering::Less => *idx += 1,
-                        Ordering::Equal => {
-                            break Some(p_node);
-                        }
-                        Ordering::Greater => {
-                            break None;
-                        }
-                    },
-                }
-            }
-        })
+    /// The id of the parent's root tree, if it was read: the baseline this backup
+    /// compares against. `None` without a parent or when its root could not be read.
+    pub(crate) const fn loaded_root(&self) -> Option<TreeId> {
+        self.root
     }
 
-    /// Returns whether the given node is the parent of the given tree.
-    ///
-    /// # Arguments
-    ///
-    /// * `node` - The node to check.
-    /// * `name` - The name of the tree.
-    ///
-    /// # Returns
-    ///
-    /// Whether the given node is the parent of the given tree.
-    ///
-    /// # Note
-    ///
-    /// TODO: This function does not check whether the given node is a directory.
+    /// The node named `name` in the current parent directory, if any. Names in a
+    /// tree are sorted and entries arrive in order, so the cursor only moves forward.
+    fn p_node(&mut self, name: &OsStr) -> Option<&Node> {
+        let (tree, idx) = self.current.as_mut()?;
+        loop {
+            let p_node = tree.nodes.get(*idx)?;
+            match (*p_node.name()).cmp(name) {
+                Ordering::Less => *idx += 1,
+                Ordering::Equal => break Some(p_node),
+                Ordering::Greater => break None,
+            }
+        }
+    }
+
+    /// Whether the parent node named `name` matches `node` (type, size, mtime, and
+    /// ctime and inode unless ignored).
     fn is_parent(&mut self, node: &Node, name: &OsStr) -> ParentResult<&Node> {
-        // use new variables as the mutable borrow is used later
         let ignore_ctime = self.ignore_ctime;
         let ignore_inode = self.ignore_inode;
-
-        let mut p_node = self.p_node(name).peekable();
-        if p_node.peek().is_none() {
+        let Some(p_node) = self.p_node(name) else {
             return ParentResult::NotFound;
+        };
+        let p_meta = &p_node.meta;
+        let meta = &node.meta;
+        let match_ctime = ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
+        let match_inode =
+            ignore_inode || p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
+        if p_node.node_type == node.node_type
+            && p_meta.size == meta.size
+            && p_meta.mtime == meta.mtime
+            && match_ctime
+            && match_inode
+        {
+            ParentResult::Matched(p_node)
+        } else {
+            ParentResult::NotMatched
         }
-
-        p_node
-            .find(|p_node| {
-                let p_meta = &p_node.meta;
-                let meta = &node.meta;
-
-                let match_ctime =
-                    ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
-                let match_inode = ignore_inode
-                    || p_meta.inode == 0
-                    || meta.inode == 0
-                    || p_meta.inode == meta.inode;
-
-                p_node.node_type == node.node_type
-                    && p_meta.size == meta.size
-                    && p_meta.mtime == meta.mtime
-                    && match_ctime
-                    && match_inode
-            })
-            .map_or(ParentResult::NotMatched, ParentResult::Matched)
     }
 
-    // TODO: add documentation!
-    ///
-    /// # Type Parameters
-    ///
-    /// * `BE` - The type of the backend.
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from.
-    /// * `name` - The name of the parent node.
+    /// Enters the directory `name`: its parent tree is the subtree of the same-named
+    /// parent node, whether or not the directory's own metadata matched, so a changed
+    /// directory mtime does not make its unchanged files be read again. One frame is
+    /// pushed per directory entered, with or without a parent tree.
     fn set_dir(
         &mut self,
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         name: &OsStr,
     ) {
-        let mut new_ids: Vec<_> = self
-            .p_node(name)
-            .filter_map(|p_node| {
-                p_node.subtree.or_else(|| {
-                    warn!("ignoring parent node {}: is no tree!", p_node.name);
-                    None
-                })
+        let subtree = self.p_node(name).and_then(|p_node| {
+            p_node.subtree.or_else(|| {
+                warn!("ignoring parent node {}: is no tree!", p_node.name);
+                None
             })
-            .collect();
-
-        // remove potentially identical trees
-        new_ids.sort();
-        new_ids.dedup();
-
+        });
         let failures = &self.failures;
-        let new_tree = new_ids
-            .into_iter()
-            .filter_map(|tree_id| load_parent_tree(be, index, failures, tree_id).map(|t| (t, 0)))
-            .collect();
-        let old_tree = std::mem::replace(&mut self.trees, new_tree);
-        self.stack.push(old_tree);
+        let new = subtree.and_then(|id| load_parent_tree(be, index, failures, id).map(|t| (t, 0)));
+        let old = std::mem::replace(&mut self.current, new);
+        self.stack.push(old);
     }
 
-    // TODO: add documentation!
+    /// Leaves the current directory, back to the frame `set_dir` saved.
     ///
     /// # Errors
     ///
-    /// * If the tree stack is empty.
+    /// * If no directory was entered (the stack is empty).
     fn finish_dir(&mut self) -> Result<(), TreeStackEmptyError> {
-        let tree = self.stack.pop().ok_or(TreeStackEmptyError)?;
-        self.trees = tree;
-
+        self.current = self.stack.pop().ok_or(TreeStackEmptyError)?;
         Ok(())
     }
 
-    // TODO: add documentation!
-    pub(crate) fn tree_id(&self) -> Option<TreeId> {
-        self.tree_ids.first().copied()
-    }
-
-    // TODO: add documentation!
+    /// Pairs a walk item with its parent: the matched parent subtree for a directory,
+    /// whether a file matched (taking the parent's content if its blobs are indexed).
     ///
     /// # Type Parameters
     ///
@@ -400,17 +339,76 @@ mod tests {
         let parent_tree = Tree {
             nodes: vec![file_with_inode(1)],
         };
-        let mut parent = Parent {
-            tree_ids: Vec::new(),
-            trees: vec![(parent_tree, 0)],
-            stack: Vec::new(),
-            ignore_ctime: false,
-            ignore_inode,
-            failures: LiveReadFailures::default(),
-        };
+        let mut parent = parent_over(parent_tree, false, ignore_inode);
 
         let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
 
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
+    fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {
+        Parent {
+            root: None,
+            current: Some((tree, 0)),
+            stack: Vec::new(),
+            ignore_ctime,
+            ignore_inode,
+            failures: LiveReadFailures::default(),
+        }
+    }
+
+    /// A directory without a parent tree, and one nested in it, each get a frame:
+    /// leaving them restores the enclosing tree and its cursor, so a later sibling
+    /// still matches; one more exit than entries is an error.
+    #[test]
+    fn directories_without_parent_trees_keep_the_frames() {
+        let dir = Node::new_node(OsStr::new("a"), NodeType::Dir, Metadata::default());
+        let mut file = file_with_inode(1);
+        file.name = "b".into();
+        let mut parent = parent_over(
+            Tree {
+                nodes: vec![dir, file.clone()],
+            },
+            false,
+            false,
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap(), []).unwrap();
+        let backends = crate::RepositoryBackends::new(Arc::new(backend));
+        let repo = crate::Repository::new(
+            &crate::RepositoryOptions::default().no_cache(true),
+            &backends,
+        )
+        .unwrap()
+        .init(
+            "test",
+            &crate::KeyOptions::default(),
+            &crate::ConfigOptions::default(),
+        )
+        .unwrap()
+        .to_indexed_ids()
+        .unwrap();
+        let (be, index) = (repo.dbe(), repo.index());
+        let item = |name: &str| {
+            TreeType::NewTree((
+                std::path::PathBuf::from(name),
+                Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default()),
+                OsString::from(name),
+            ))
+        };
+
+        // `a` matches but has no subtree; `nested` has no parent node at all
+        for name in ["a", "nested"] {
+            let _ = parent.process::<()>(be, index, item(name)).unwrap();
+        }
+        assert!(parent.current.is_none());
+        for _ in 0..2 {
+            let _ = parent.process::<()>(be, index, TreeType::EndTree).unwrap();
+        }
+        assert!(matches!(
+            parent.is_parent(&file, OsStr::new("b")),
+            ParentResult::Matched(_)
+        ));
+        assert!(parent.process::<()>(be, index, TreeType::EndTree).is_err());
     }
 }

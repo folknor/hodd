@@ -191,10 +191,22 @@ fn execute(job: &Job) -> Exit {
     let opts = BackupOptions::default().no_scan(true).dry_run(job.dry_run);
 
     send(&Msg::Started);
-    let snap = match repo.archive_with_parent(&opts, parent.as_ref(), &src, snap, &job.roots) {
+    let snap = match repo.archive(&opts, parent.as_ref(), &src, snap, &job.roots) {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
+    // A parent read but whose root tree could not be: the archive leaves it out of the
+    // lineage (nothing was compared against it). The cause is in the log.
+    if let Some(parent) = &parent
+        && snap.parent.is_none()
+    {
+        let warning = format!(
+            "the tree of parent {} could not be read (see the log); the backup ran without a parent",
+            parent.id.to_hex().as_str()
+        );
+        log::warn!("{warning}");
+        parent_warning = Some(warning);
+    }
     // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
     if let Some(id) = &snapshot_id {

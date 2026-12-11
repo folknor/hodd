@@ -128,6 +128,40 @@ impl<'de> DeserializeAs<'de, Zoned> for RusticTime {
     }
 }
 
+/// `serde_as` adapter for bytes as a base64 string, as restic writes them (standard
+/// alphabet). Writes with padding; reads with or without it, as restic's Go decoder
+/// and the `serde_with` adapter this replaces do not insist on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Base64;
+
+/// Standard alphabet; padding written, optional when read.
+const BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+impl SerializeAs<Vec<u8>> for Base64 {
+    fn serialize_as<S>(source: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use base64::Engine as _;
+        serializer.serialize_str(&BASE64.encode(source))
+    }
+}
+
+impl<'de> DeserializeAs<'de, Vec<u8>> for Base64 {
+    fn deserialize_as<D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use base64::Engine as _;
+        let s = <Cow<'de, str>>::deserialize(deserializer)?;
+        BASE64.decode(s.as_bytes()).map_err(de::Error::custom)
+    }
+}
+
 impl SerializeAs<Timestamp> for RusticTime {
     fn serialize_as<S>(source: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
     where
