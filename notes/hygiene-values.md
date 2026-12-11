@@ -80,7 +80,5 @@ Still open, waiting on the owner:
   repository-probe text references `rustic_backend` (the probe is in `crates/hodd/src/repo.rs`
   and `rest.rs`).
 - The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
-- design.md §11 M1 mentions `interop-bin/` while AGENTS.md may still say `research/bin/`.
-  Check which is current.
 
 (vss-tooling, hodd-source, wave-2 docs pass)

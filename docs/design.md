@@ -651,6 +651,11 @@ As built (M1):
   unusable cache copy add a warning to status. The worker sends these as they happen,
   including during the manifest check. The supervisor also records recoveries from its
   own repository reads.
+- If a configured repository cache fails to initialise, the repository emits a
+  `CacheInitFailed` warning with the cache path and cause and opens without a cache.
+  The supervisor records the warning in `status.json`. The supervisor and worker open
+  the repository independently, so the warning can appear more than once in a run.
+  Backup quality is unaffected.
 - Best-effort repository cache write failures and scheduled REST retries each add one
   warning with a run-wide count when nonzero. The counts include the supervisor's
   repository probe and reads, the worker's backup and manifest check, and events

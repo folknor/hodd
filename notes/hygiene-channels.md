@@ -25,11 +25,3 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
 Any `println!` in hodd-repo, hodd-source or a dependency corrupts the channel, and the
 supervisor's response is to `warn!` the whole line back. Proposed fix: `disallowed-macros`
 on `print!`/`println!` in the worker-linked crates. (hodd-run)
-
-## CHN-028 - design.md does not describe the cache-initialisation warning
-
-A configured cache that fails to initialise now emits a `CacheInitFailed` repository warning
-with the path and cause, the repository opens without a cache, and the supervisor records it in
-status.json. The status section of `docs/design.md` (around line 648) should say so. It should
-also say that the warning can appear more than once in a run, because the supervisor and the
-worker open the repository independently, and that backup quality is unaffected. (wave-10)
