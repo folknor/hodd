@@ -156,19 +156,46 @@ pub fn start(mode: VssMode, provider: &dyn Provider, roots: &[PathBuf], opts: &O
 pub enum Release {
     Completed(Finished),
     Aborted(Finished),
-    /// `complete()`/`abort()` did not return within `vss-cleanup-timeout`; the helper
-    /// thread is left behind and process exit is the backstop.
+    /// `complete()`/`abort()` did not return before `cutoff`; the helper thread is left
+    /// behind and process exit is the backstop.
     Unfinished {
         completing: bool,
+        cutoff: Cutoff,
     },
     SpawnFailed(std::io::Error),
 }
 
+/// Which deadline ended an unfinished release wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cutoff {
+    /// `vss-cleanup-timeout`.
+    Timeout,
+    /// The console-close deadline (design §6.2), which leaves the rest of the close grace
+    /// for the journal and status writes.
+    ConsoleClose,
+}
+
+/// How often the release wait re-reads the console-close deadline, which a close can set
+/// while the wait is under way.
+const CLOSE_POLL: Duration = Duration::from_millis(100);
+
 /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`, on a
-/// helper thread, waiting at most `timeout`. The caller must have stopped and reaped the
+/// helper thread, waiting at most `timeout`, and no later than the console-close deadline
+/// once a close is recorded, even mid-wait. The caller must have stopped and reaped the
 /// worker first (step 7). One deadline, taken before the helper starts, bounds both the
-/// wait here and the completion's own asynchronous waits.
+/// wait here and the completion's own asynchronous waits; a close cuts only the wait, and
+/// the helper keeps what is left of the process's life.
 pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> Release {
+    release_until(set, committed, timeout, crate::interrupt::close_deadline)
+}
+
+/// [`release`] with the close deadline read through `close`, so tests can close.
+fn release_until(
+    set: Box<dyn ShadowSet>,
+    committed: bool,
+    timeout: Duration,
+    close: impl Fn() -> Option<Instant>,
+) -> Release {
     let now = Instant::now();
     // An unrepresentable instant (a `Duration::MAX`-like timeout) means "a year from now".
     let deadline = now
@@ -190,13 +217,34 @@ pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> R
         // Dropping the closure drops the set, signalling abort without waiting for it.
         return Release::SpawnFailed(e);
     }
-    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(f) if committed => Release::Completed(f),
-        Ok(f) => Release::Aborted(f),
-        Err(mpsc::RecvTimeoutError::Timeout) => Release::Unfinished {
+    let received = loop {
+        let now = Instant::now();
+        // The configured deadline wins a tie, so a close seen at the same moment does not
+        // relabel a wait the timeout already ended.
+        if now >= deadline {
+            break Err(Cutoff::Timeout);
+        }
+        let mut slice = deadline - now;
+        if let Some(c) = close() {
+            if now >= c {
+                break Err(Cutoff::ConsoleClose);
+            }
+            slice = slice.min(c - now);
+        }
+        match rx.recv_timeout(slice.min(CLOSE_POLL)) {
+            Ok(f) => break Ok(Some(f)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(None),
+        }
+    };
+    match received {
+        Ok(Some(f)) if committed => Release::Completed(f),
+        Ok(Some(f)) => Release::Aborted(f),
+        Err(cutoff) => Release::Unfinished {
             completing: committed,
+            cutoff,
         },
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Ok(None) => {
             let f = Finished {
                 ok: false,
                 writers: Vec::new(),
@@ -676,9 +724,34 @@ mod tests {
         let t = Instant::now();
         assert!(matches!(
             release(set(true), false, Duration::from_millis(200)),
-            Release::Unfinished { completing: false }
+            Release::Unfinished {
+                completing: false,
+                cutoff: Cutoff::Timeout
+            }
         ));
         assert!(t.elapsed() < Duration::from_secs(5), "bounded");
+    }
+
+    #[test]
+    fn release_wait_ends_at_a_close_recorded_mid_wait() {
+        let set = Box::new(TestSet {
+            log: Log::default(),
+            hang: true,
+            created: created(),
+        });
+        let t = Instant::now();
+        // The close lands 300 ms into a wait the timeout would hold for a minute.
+        let close = move || {
+            (t.elapsed() >= Duration::from_millis(300)).then(|| t + Duration::from_millis(500))
+        };
+        assert!(matches!(
+            release_until(set, true, Duration::from_secs(60), close),
+            Release::Unfinished {
+                completing: true,
+                cutoff: Cutoff::ConsoleClose
+            }
+        ));
+        assert!(t.elapsed() < Duration::from_secs(5), "ended at the close");
     }
 
     #[test]

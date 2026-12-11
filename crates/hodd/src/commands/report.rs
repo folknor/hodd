@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::exit::Exit;
 use crate::protocol::ResolverSpec;
 use crate::status::Status;
-use crate::vss::{Created, Failure, Release};
+use crate::vss::{Created, Cutoff, Failure, Release};
 
 fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
@@ -242,11 +242,14 @@ pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> R
             )?;
             Ok(Exit::Fatal)
         }
-        Release::Unfinished { .. } => {
+        Release::Unfinished { cutoff, .. } => {
+            let bound = match cutoff {
+                Cutoff::ConsoleClose => "the console close grace".to_string(),
+                Cutoff::Timeout => format!("{}s", timeout.as_secs()),
+            };
             writeln!(
                 out,
-                "cleanup     {label}: abort did not return within {}s",
-                timeout.as_secs()
+                "cleanup     {label}: abort did not return within {bound}"
             )?;
             Ok(Exit::Fatal)
         }

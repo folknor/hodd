@@ -27,7 +27,7 @@ use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconf
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
-use crate::vss::{self, Release, ShadowSet, Start};
+use crate::vss::{self, Cutoff, Release, ShadowSet, Start};
 
 use diagnostics::Diagnostics;
 
@@ -661,13 +661,12 @@ impl Run<'_> {
                     "{label}: could not start the release thread; abort was signalled without waiting: {err}"
                 ));
             }
-            Release::Unfinished { completing } => {
+            Release::Unfinished { completing, cutoff } => {
                 self.vss_release = Some(VssRelease::Unfinished);
                 self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
-                let bound = if interrupt::close_deadline().is_some() {
-                    "the console close grace".to_string()
-                } else {
-                    format!("{}s", self.cfg.vss_cleanup_timeout.as_secs())
+                let bound = match cutoff {
+                    Cutoff::ConsoleClose => "the console close grace".to_string(),
+                    Cutoff::Timeout => format!("{}s", self.cfg.vss_cleanup_timeout.as_secs()),
                 };
                 self.diagnostics.warn(format!(
                     "{label}: {} did not return within {bound}; process exit releases the set",

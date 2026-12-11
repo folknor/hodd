@@ -276,6 +276,9 @@ pub fn run(
                 return Err(stop_error(error, e.gone));
             }
         };
+        // A console close stops the hook here, and the reap behind `supervise` (as behind
+        // `spawn_contained`) clamps HOOK_REAP_TIMEOUT to the close deadline, the same path
+        // the worker takes; hooks need no close handling of their own.
         let status = match child.supervise(start, limit, HOOK_REAP_TIMEOUT, || {}) {
             ChildOutcome::Exited(status, _) => status,
             ChildOutcome::Stopped { reason, gone } => {
