@@ -185,29 +185,29 @@ pub trait ReadIndex {
 /// Read `id` from the first of `entries` whose copy passes its id check.
 ///
 /// Returns `None` when `entries` is empty, otherwise the first success or, if
-/// every copy failed, the last error (each failure is logged).
+/// every copy failed, the last error. A successful fallback reports the failed copies.
 pub(crate) fn read_first(
     be: &impl DecryptReadBackend,
     entries: &[IndexEntry],
     id: &BlobId,
 ) -> Option<RusticResult<Bytes>> {
-    let mut last = None;
-    for (n, entry) in entries.iter().enumerate() {
+    let mut failures: Vec<(PackId, Box<RusticError>)> = Vec::new();
+    for entry in entries {
         match entry.read_data(be, id) {
-            Ok(data) => return Some(Ok(data)),
-            Err(err) => {
-                if n + 1 < entries.len() {
-                    log::warn!(
-                        "cannot read blob {id} from pack {}, trying another copy: {}",
+            Ok(data) => {
+                for (pack, err) in failures {
+                    (be.read_warnings())(format!(
+                        "read blob {id} from pack {} after pack {pack} failed: {}",
                         entry.pack,
                         err.display_log()
-                    );
+                    ));
                 }
-                last = Some(Err(err));
+                return Some(Ok(data));
             }
+            Err(err) => failures.push((entry.pack, err)),
         }
     }
-    last
+    failures.pop().map(|(_, err)| Err(err))
 }
 
 /// A trait for a global index

@@ -1,6 +1,7 @@
 use bytes::Bytes;
 
 use crate::{
+    ReadWarningSink,
     backend::{
         BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
@@ -35,6 +36,10 @@ impl<BE: DecryptFullBackend> DryRunBackend<BE> {
 }
 
 impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
+    fn read_warnings(&self) -> &ReadWarningSink {
+        self.be.read_warnings()
+    }
+
     fn decrypt(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         self.be.decrypt(data)
     }

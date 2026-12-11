@@ -1,7 +1,7 @@
 //! Volume planning (§6.2): a scope worklist over a mount topology. Portable and pure over a
 //! [`Topology`]; the Windows layer supplies the real one.
 
-use crate::path::{BACKSLASH, BlockReason, EdgeState, ParsedPath, split_components};
+use crate::path::{BACKSLASH, BlockReason, EdgeState, ParsedPath};
 use crate::{MountPolicy, UnsupportedVolume};
 
 /// A source root after discovery (§6.1).
@@ -17,8 +17,8 @@ pub(crate) struct SourceRoot {
 /// Live mount topology and VSS support probe.
 pub(crate) trait Topology {
     type Error;
-    /// Volume-relative mount folders on `volume` (each ending in `\`).
-    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<u16>>, Self::Error>;
+    /// Mount folders on `volume`, as normalized volume-relative components.
+    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, Self::Error>;
     /// Volume name (`\\?\Volume{g}\`) mounted at `volume` + `folder`.
     fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Self::Error>;
     /// `IVssBackupComponents::IsVolumeSupported`.
@@ -144,11 +144,10 @@ impl<T: Topology> Planner<'_, T> {
             return Ok(f.clone());
         }
         let name = self.plan.volumes[vol].name.clone();
-        let raw = self
+        let f = self
             .topo
             .mount_folders(&name)
             .map_err(PlanError::Topology)?;
-        let f: Vec<_> = raw.iter().map(|r| split_components(r)).collect();
         self.plan.volumes[vol].folders = Some(f.clone());
         Ok(f)
     }
@@ -252,7 +251,7 @@ pub(crate) fn plan<T: Topology>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::path::parse;
+    use crate::path::{parse, split_components};
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -276,12 +275,12 @@ pub(crate) mod tests {
 
     impl Topology for FakeTopo {
         type Error = String;
-        fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<u16>>, String> {
+        fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, String> {
             Ok(self
                 .mounts
                 .iter()
                 .filter(|m| m.0 == volume)
-                .map(|m| m.1.clone())
+                .map(|m| split_components(&m.1))
                 .collect())
         }
         fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, String> {

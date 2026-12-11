@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use hodd_repo::backends::{LocalBackend, LocalHooks};
 use hodd_repo::{
-    Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, Repository,
-    RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
+    Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, ReadWarningSink,
+    Repository, RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -181,10 +181,11 @@ pub fn open<P: ProgressBars>(
     password: &[u8],
     cache_dir: Option<PathBuf>,
     pb: P,
+    read_warnings: ReadWarningSink,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
     let be = backends(url, options).map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
-        .and_then(|r| r.open(&Credentials::password(password)))
+        .and_then(|r| r.open_with_read_warnings(&Credentials::password(password), read_warnings))
         .map_err(|e| (classify(&e), e.display_log()))
 }
 

@@ -140,6 +140,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   replacing existing files: an identical regular file under the expected name makes a
   retry succeed, a conflicting occupant returns FILE_EXISTS; explicit config updates
   still support replacement.
+- `Repository::open_with_read_warnings` takes a per-open, thread-safe `ReadWarningSink`.
+  Successful fallback to another indexed pack copy or from an unusable cached copy to
+  the store sends a warning to that sink. The plain `open` uses the logger.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads

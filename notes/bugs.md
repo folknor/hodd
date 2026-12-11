@@ -82,14 +82,10 @@ Status writes now use a unique temporary file, clean it up on failure, and fsync
 directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
 directory entry. (hodd-operator)
 
-## BUG-057 - Mount-folder matching is exact while NTFS names are case-insensitive
+## BUG-057 - Mount-folder matching falls back to exact spelling
 
-`ShadowMap` (`crates/hodd-vss/src/path.rs`), the planner (`plan.rs`) and the warning-path
-reconstruction all compare mount-folder components exactly. If topology discovery and directory
-enumeration spell a mount folder differently, the edge is missed and the walker records an
-unmapped junction. Blanket case folding was refused in wave 7, because the walker also resolves
-ordinary directories through the map: folding could redirect a distinct case-sensitive sibling
-into the mounted volume's shadow. A fix has to fold only where the component is known to be the
-mount folder itself, for example by matching on the mount point's file id rather than its
-spelling. `split_volume_path` also accepts a path on the first `}` without validating the volume
-prefix. (vss-tooling)
+VSS topology now takes each mount folder's normalized name from a no-follow handle before it
+matches, so a mismatch is gone whenever Windows returns the spelling the walker enumerates.
+Matching by file id, for cases where the two spellings still differ, is still open, and so is a
+Windows run to confirm the normalization. Normalization also adds a planning failure path when
+an enumerated folder cannot be opened, even outside the requested scope. (vss-tooling)

@@ -12,6 +12,7 @@ use lockable::LockPool;
 use log::{trace, warn};
 
 use crate::{
+    ReadWarningSink,
     backend::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         check_at_most, check_id, check_range, io_err,
@@ -56,6 +57,8 @@ pub struct CachedBackend {
     /// we need some locking to prevent parallel write access on cache files
     #[debug(skip)]
     lock_pool: Arc<LockPool<Id>>,
+    #[debug(skip)]
+    read_warnings: ReadWarningSink,
 }
 
 impl CachedBackend {
@@ -64,12 +67,17 @@ impl CachedBackend {
     /// # Type Parameters
     ///
     /// * `BE` - The backend to cache.
-    pub fn new_cache(be: Arc<dyn WriteBackend>, cache: Cache) -> Arc<dyn WriteBackend> {
+    pub fn new_cache(
+        be: Arc<dyn WriteBackend>,
+        cache: Cache,
+        read_warnings: ReadWarningSink,
+    ) -> Arc<dyn WriteBackend> {
         let lock_pool = Arc::new(LockPool::new());
         Arc::new(Self {
             be,
             cache,
             lock_pool,
+            read_warnings,
         })
     }
 
@@ -101,30 +109,20 @@ impl CachedBackend {
             Ok(Some(data)) => return Ok(data),
             result if !BackendFile::from(tpe).admits_cache() => {
                 let cached_failure = result.err();
-                if let Some(err) = &cached_failure {
-                    warn!(
-                        "cached {tpe:?},{id} is unusable, reading it from the repository: {}",
-                        err.display_log()
-                    );
-                }
-                return from_store()
-                    .map_err(|err| with_cached_failure(err, cached_failure.as_deref()));
+                let data = from_store()
+                    .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+                self.report_recovered_read(tpe, id, cached_failure.as_deref());
+                return Ok(data);
             }
             _ => {}
         }
         // Under the lock, look again: another thread may have refilled it meanwhile.
-        let _guard = self.lock_pool.blocking_lock(*id);
+        let guard = self.lock_pool.blocking_lock(*id);
         let cached_failure = match from_cache() {
             Ok(Some(data)) => return Ok(data),
             Ok(None) => None,
             Err(err) => Some(err),
         };
-        if let Some(err) = &cached_failure {
-            warn!(
-                "cached {tpe:?},{id} is unusable, reading it from the repository: {}",
-                err.display_log()
-            );
-        }
         let data = self
             .be
             .read_full_at_most(tpe, id, limit)
@@ -132,7 +130,18 @@ impl CachedBackend {
         verify_file_id(tpe, id, &data)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         self.publish(tpe, id, &data);
+        drop(guard);
+        self.report_recovered_read(tpe, id, cached_failure.as_deref());
         Ok(data)
+    }
+
+    fn report_recovered_read(&self, tpe: FileType, id: &Id, cached_failure: Option<&RusticError>) {
+        if let Some(err) = cached_failure {
+            (self.read_warnings)(format!(
+                "read {tpe:?},{id} from the repository after the cached copy failed: {}",
+                err.display_log()
+            ));
+        }
     }
 }
 
@@ -254,18 +263,12 @@ impl ReadBackend for CachedBackend {
             return Ok(result);
         }
         // Under the lock, look again: another thread may have refilled it meanwhile.
-        let _guard = self.lock_pool.blocking_lock(*id);
+        let guard = self.lock_pool.blocking_lock(*id);
         let cached_failure = match from_cache() {
             Ok(Some(result)) => return Ok(result),
             Ok(None) => None,
             Err(err) => Some(err),
         };
-        if let Some(err) = &cached_failure {
-            warn!(
-                "cached range of {tpe:?},{id} is unusable, reading it from the repository: {}",
-                err.display_log()
-            );
-        }
         // The whole file streams through a hasher into a temporary cache file, keeping only
         // the requested range in memory.
         let mut sink = Fill {
@@ -297,7 +300,11 @@ impl ReadBackend for CachedBackend {
         }
         check_range(tpe, id, offset, length, sink.len)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        check(sink.range.into()).map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
+        let range = check(sink.range.into())
+            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+        drop(guard);
+        self.report_recovered_read(tpe, id, cached_failure.as_deref());
+        Ok(range)
     }
 }
 
@@ -847,7 +854,11 @@ mod tests {
                 check_at_most(tpe, id, stored.len() as u64, limit)?;
                 Ok(stored.clone())
             });
-        CachedBackend::new_cache(Arc::new(mock), cache.clone())
+        CachedBackend::new_cache(
+            Arc::new(mock),
+            cache.clone(),
+            Arc::new(crate::repository::log_read_warning),
+        )
     }
 
     #[test]
@@ -929,7 +940,11 @@ mod tests {
             .withf(|tpe| *tpe == FileType::Pack)
             .once()
             .returning(|_| Ok(Vec::new()));
-        let be = CachedBackend::new_cache(Arc::new(mock), cache.clone());
+        let be = CachedBackend::new_cache(
+            Arc::new(mock),
+            cache.clone(),
+            Arc::new(crate::repository::log_read_warning),
+        );
 
         assert_eq!(be.list_with_size(FileType::Pack).unwrap(), Vec::new());
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);

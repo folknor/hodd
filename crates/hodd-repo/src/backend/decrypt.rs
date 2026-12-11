@@ -8,7 +8,7 @@ use zstd::stream::{copy_encode, encode_all, read::Decoder};
 pub use zstd::compression_level_range;
 
 use crate::{
-    BackendFile, BytesList, Progress,
+    BackendFile, BytesList, Progress, ReadWarningSink,
     backend::{
         BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
         MAX_STORED_CONFIG, ReadBackend, WriteBackend, check_at_most,
@@ -115,6 +115,9 @@ pub enum ListedFile<Id, F> {
 type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<ListedFile<Id, F>>>>;
 
 pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
+    /// Reports a successful read that had to use another copy.
+    fn read_warnings(&self) -> &ReadWarningSink;
+
     /// Decrypts the given data.
     ///
     /// # Arguments
@@ -438,6 +441,7 @@ pub struct DecryptBackend<C: CryptoKey> {
     zstd: Option<i32>,
     /// Whether to do an extra verification by decompressing and decrypting the data
     extra_verify: bool,
+    read_warnings: ReadWarningSink,
 }
 
 /// Redacts the key whatever `C`'s own `Debug` prints.
@@ -448,6 +452,7 @@ impl<C: CryptoKey> fmt::Debug for DecryptBackend<C> {
             .field("key", &format_args!("[redacted]"))
             .field("zstd", &self.zstd)
             .field("extra_verify", &self.extra_verify)
+            .field("read_warnings", &format_args!("<sink>"))
             .finish()
     }
 }
@@ -458,12 +463,18 @@ impl<C: CryptoKey> DecryptBackend<C> {
     /// # Errors
     ///
     /// * If the repository's compression settings are invalid.
-    pub fn new(be: Arc<dyn WriteBackend>, key: C, config: &ConfigFile) -> RusticResult<Self> {
+    pub fn new(
+        be: Arc<dyn WriteBackend>,
+        key: C,
+        config: &ConfigFile,
+        read_warnings: ReadWarningSink,
+    ) -> RusticResult<Self> {
         Ok(Self {
             be,
             key,
             zstd: config.zstd()?,
             extra_verify: config.extra_verify(),
+            read_warnings,
         })
     }
 
@@ -479,6 +490,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
             key,
             zstd,
             extra_verify,
+            read_warnings: Arc::new(crate::repository::log_read_warning),
         }
     }
 
@@ -632,6 +644,10 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
 }
 
 impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
+    fn read_warnings(&self) -> &ReadWarningSink {
+        &self.read_warnings
+    }
+
     /// Decrypts the given data.
     ///
     /// # Arguments

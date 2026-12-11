@@ -12,8 +12,8 @@ use super::com::Budget;
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, BlockReason, ParsedPath, ShadowMap, is_extended_unc_path, nt_volume_name,
-    parse_reparse_link, split_volume_path, wide_eq_ascii_ci,
+    BACKSLASH, BlockReason, ParsedPath, ShadowMap, is_extended_unc_path, mount_folder_components,
+    nt_volume_name, parse_reparse_link, split_volume_path, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
 
@@ -182,12 +182,36 @@ pub(crate) struct LiveTopology<'a> {
     pub budget: &'a Budget,
 }
 
+/// Gets the mount directory's own normalized name. In particular, the final component
+/// must be opened without following the reparse point into the mounted volume.
+fn normalized_mount_folder(
+    volume: &[u16],
+    folder: &[u16],
+    budget: &Budget,
+) -> Result<Vec<Vec<u16>>, Error> {
+    let mut path = volume.to_vec();
+    path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
+    budget.check("CreateFileW")?;
+    let handle = open_no_follow(&path)?;
+    let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID as u32, budget)?;
+    mount_folder_components(volume, &final_path).ok_or_else(|| {
+        Error::new(ErrorKind::Win32 {
+            op: "GetFinalPathNameByHandleW",
+            path: Some(to_path(&path)),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mount folder did not resolve to a directory path on its parent volume",
+            ),
+        })
+    })
+}
+
 const MOUNT_BUF: usize = 32_768;
 
 impl Topology for LiveTopology<'_> {
     type Error = Error;
 
-    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<u16>>, Error> {
+    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, Error> {
         self.budget.check("FindFirstVolumeMountPointW")?;
         let z = nul_terminated(volume);
         let mut buf = vec![0u16; MOUNT_BUF];
@@ -221,7 +245,8 @@ impl Topology for LiveTopology<'_> {
         let mut out = Vec::new();
         loop {
             // SAFETY: the API wrote a NUL-terminated string into `buf`.
-            out.push(unsafe { from_pwstr(buf.as_ptr()) });
+            let folder = unsafe { from_pwstr(buf.as_ptr()) };
+            out.push(normalized_mount_folder(volume, &folder, self.budget)?);
             self.budget.check("FindNextVolumeMountPointW")?;
             // SAFETY: as above.
             let ok = unsafe {

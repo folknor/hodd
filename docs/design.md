@@ -644,6 +644,10 @@ As built (M1):
   `not`.
 - The manifest check reopens the repository in the worker: the index loaded before the
   backup does not know the new trees.
+- Reads that recover through another indexed pack copy or through the store after an
+  unusable cache copy add a warning to status. The worker sends these as they happen,
+  including during the manifest check. The supervisor also records recoveries from its
+  own repository reads. These warnings leave backup quality unchanged.
 - Reconciliation takes `quality` from the found snapshot alone: complete only if its
   `summary.error_count` and `summary.unrepaired_trees` are zero and it lacks the
   `hodd-unrepaired-trees` tag. The artifact check of a hard-killed run is not repeated.

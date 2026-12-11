@@ -210,36 +210,45 @@ impl Run<'_> {
         }
 
         // Step 2: reconcile unresolved runs; step 5 (parent) needs the same listing.
-        let snaps = match crate::repo::open(
+        let (read_warnings_tx, read_warnings_rx) = mpsc::channel();
+        let listed = crate::repo::open(
             &cfg.repository.url,
             &cfg.repository.options,
             password.as_ref(),
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
-        ) {
-            Ok(repo) => {
-                // Taken before anything else can fail, so it reaches status whatever follows.
-                if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
-                    self.diagnostics.warn(warning);
-                }
-                match repo.get_all_snapshots() {
-                    Ok(s) => {
-                        for (id, e) in &s.unreadable {
-                            self.diagnostics.warn(format!(
-                                "snapshot file {} is unreadable, left out of the listing: {}",
-                                id.to_hex().as_str(),
-                                e.display_log()
-                            ));
-                        }
-                        Some(s)
-                    }
-                    Err(e) => {
-                        self.diagnostics
-                            .warn(format!("listing snapshots failed: {}", e.display_log()));
-                        None
-                    }
-                }
+            std::sync::Arc::new(move |message: String| {
+                _ = read_warnings_tx.send(message);
+            }),
+        )
+        .map(|repo| {
+            // Taken before anything else can fail, so it reaches status whatever follows.
+            if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
+                self.diagnostics.warn(warning);
             }
+            repo.get_all_snapshots()
+        });
+        for warning in read_warnings_rx.try_iter() {
+            self.diagnostics.warn(warning);
+        }
+        let snaps = match listed {
+            Ok(listing) => match listing {
+                Ok(s) => {
+                    for (id, e) in &s.unreadable {
+                        self.diagnostics.warn(format!(
+                            "snapshot file {} is unreadable, left out of the listing: {}",
+                            id.to_hex().as_str(),
+                            e.display_log()
+                        ));
+                    }
+                    Some(s)
+                }
+                Err(e) => {
+                    self.diagnostics
+                        .warn(format!("listing snapshots failed: {}", e.display_log()));
+                    None
+                }
+            },
             Err((code, msg)) => {
                 self.diagnostics.error(msg);
                 return code;

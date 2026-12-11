@@ -35,6 +35,16 @@ use crate::{
     repository::credentials::Credentials,
 };
 
+/// Receives a warning after a repository read recovers through another copy.
+///
+/// The callback can run concurrently on repository reader threads.
+pub type ReadWarningSink = Arc<dyn Fn(String) + Send + Sync>;
+
+#[allow(clippy::needless_pass_by_value)] // must match `ReadWarningSink`'s `Fn(String)`
+pub(crate) fn log_read_warning(message: String) {
+    log::warn!("{message}");
+}
+
 mod constants {
     /// Estimated item capacity used for cache in [`FullIndex`](super::FullIndex)
     pub(super) const ESTIMATED_ITEM_CAPACITY: usize = 32;
@@ -219,9 +229,7 @@ impl<S> Repository<S> {
     ///
     /// This gets the decryption key and reads the config file
     ///
-    /// # Arguments
-    ///
-    /// * `password` - The password to use
+    /// Uses the logger for recovered-read warnings.
     ///
     /// # Errors
     ///
@@ -233,6 +241,19 @@ impl<S> Repository<S> {
     /// * If the config fails [`ConfigFile::validate`]: one stock restic refuses (version,
     ///   reducible chunker polynomial) or hodd cannot back up into
     pub fn open(self, credentials: &Credentials) -> RusticResult<Repository<OpenStatus>> {
+        self.open_with_read_warnings(credentials, Arc::new(log_read_warning))
+    }
+
+    /// Opens the repository and sends recovered-read warnings to the supplied sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_read_warnings(
+        self,
+        credentials: &Credentials,
+        read_warnings: ReadWarningSink,
+    ) -> RusticResult<Repository<OpenStatus>> {
         let config_id = self.config_id()?.ok_or_else(|| {
             RusticError::new(
                 ErrorKind::Configuration,
@@ -270,7 +291,7 @@ impl<S> Repository<S> {
                 })
             })
             .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
-        let mut open = self.open_raw(key, config)?;
+        let mut open = self.open_raw(key, config, read_warnings)?;
         open.status.passed_over = passed_over;
         Ok(open)
     }
@@ -301,7 +322,7 @@ impl<S> Repository<S> {
         config_opts: &ConfigOptions,
     ) -> RusticResult<Repository<OpenStatus>> {
         let (key, config) = commands::init::init(&self, password.as_ref(), key_opts, config_opts)?;
-        self.open_raw(key, config)
+        self.open_raw(key, config, Arc::new(log_read_warning))
     }
 
     /// Open the repository with given [`Key`] and [`ConfigFile`].
@@ -318,7 +339,12 @@ impl<S> Repository<S> {
     /// # Errors
     ///
     /// * If the config fails [`ConfigFile::validate`]
-    fn open_raw(mut self, key: Key, config: ConfigFile) -> RusticResult<Repository<OpenStatus>> {
+    fn open_raw(
+        mut self,
+        key: Key,
+        config: ConfigFile,
+        read_warnings: ReadWarningSink,
+    ) -> RusticResult<Repository<OpenStatus>> {
         config.validate()?;
 
         let cache = match &self.opts.cache {
@@ -327,13 +353,14 @@ impl<S> Repository<S> {
         };
 
         if let Some(cache) = &cache {
-            self.be = CachedBackend::new_cache(self.be.clone(), cache.clone());
+            self.be =
+                CachedBackend::new_cache(self.be.clone(), cache.clone(), read_warnings.clone());
             info!("using cache at {}", cache.location().display());
         } else {
             info!("using no cache");
         }
 
-        let dbe = DecryptBackend::new(self.be.clone(), key, &config)?;
+        let dbe = DecryptBackend::new(self.be.clone(), key, &config, read_warnings)?;
 
         let open = OpenStatus {
             dbe,

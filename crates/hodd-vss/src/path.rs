@@ -741,12 +741,37 @@ pub(crate) fn wide_eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
 /// `\\?\Volume{g}\a\b` → (`\\?\Volume{g}\`, [a, b]).
 #[cfg(any(windows, test))]
 pub(crate) fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
-    let close = p.iter().position(|&c| c == u16::from(b'}'))?;
+    const GUID_LEN: usize = 36;
+    let prefix = r"\\?\Volume{";
+    if !starts_with_ascii_ci(p, prefix) {
+        return None;
+    }
+    let close = prefix.len() + GUID_LEN;
+    let guid = p.get(prefix.len()..close)?;
+    let valid_guid = guid.iter().enumerate().all(|(i, &c)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            c == u16::from(b'-')
+        } else {
+            u8::try_from(c).is_ok_and(|c| c.is_ascii_hexdigit())
+        }
+    });
+    if !valid_guid || p.get(close) != Some(&u16::from(b'}')) {
+        return None;
+    }
+    let rest = &p[close + 1..];
+    if !rest.is_empty() && !rest.starts_with(&[BACKSLASH]) {
+        return None;
+    }
     let mut volume = p[..=close].to_vec();
     volume.push(BACKSLASH);
-    let rest = p.get(close + 1..)?;
-    let rel = split_components(rest);
-    Some((volume, rel))
+    Some((volume, split_components(rest)))
+}
+
+/// Extracts the normalized mount folder from a no-follow handle's final path.
+#[cfg(any(windows, test))]
+pub(crate) fn mount_folder_components(volume: &[u16], path: &[u16]) -> Option<Vec<Vec<u16>>> {
+    let (parent, rel) = split_volume_path(path)?;
+    (wide_eq_ascii_ci(&parent, volume) && !rel.is_empty()).then_some(rel)
 }
 
 #[cfg(test)]
@@ -790,11 +815,25 @@ mod tests {
 
     #[test]
     fn splits_volume_path() {
-        let (v, r) = split_volume_path(&w(r"\\?\Volume{abc}\a\b")).unwrap();
-        assert_eq!(v, w(r"\\?\Volume{abc}\"));
+        let (v, r) = split_volume_path(&w(&format!(r"{V1}a\b"))).unwrap();
+        assert_eq!(v, w(V1));
         assert_eq!(r, vec![w("a"), w("b")]);
-        let (_, r) = split_volume_path(&w(r"\\?\Volume{abc}\")).unwrap();
+        let (_, r) = split_volume_path(&w(&V1.to_ascii_lowercase())).unwrap();
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_volume_paths() {
+        for invalid in [
+            r"\\?\C:\folder}\a",
+            r"\\?\Volume{}\a",
+            r"\\?\Volume{abc}\a",
+            r"\\?\Volume{z1111111-0000-0000-0000-000000000000}\a",
+            r"\\?\Volume{11111111_0000-0000-0000-000000000000}\a",
+            r"\\?\Volume{11111111-0000-0000-0000-000000000000}a\b",
+        ] {
+            assert_eq!(split_volume_path(&w(invalid)), None, "{invalid}");
+        }
     }
 
     #[test]
@@ -1036,6 +1075,40 @@ mod tests {
         assert_eq!(res(&m, r"C:\DataX"), Resolution::Outside);
         assert_eq!(res(&m, r"D:\Data"), Resolution::Outside);
         assert_eq!(m.resolve(&w("C:/Data")), Err(PathError::ForwardSlash));
+    }
+
+    #[test]
+    fn normalized_mount_preserves_scope_and_case_sensitive_siblings() {
+        // The topology spelling was DATA\MOUNT. The no-follow handle reports Data\Mount.
+        let final_path = w(&format!(r"{V1}Data\Mount"));
+        let folder = mount_folder_components(&w(V1), &final_path).unwrap();
+        assert_eq!(folder, vec![w("Data"), w("Mount")]);
+        assert_eq!(mount_folder_components(&w(V2), &final_path), None);
+        assert_eq!(mount_folder_components(&w(V1), &w(V1)), None);
+
+        let mut folder_path = Vec::new();
+        join_into(&mut folder_path, &folder);
+        folder_path.push(BACKSLASH);
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, &String::from_utf16(&folder_path).unwrap(), V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\DATA", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        assert_eq!(
+            m.crossable_edges()[0].operator.as_deref(),
+            Some(w(r"C:\DATA\Mount").as_slice())
+        );
+        assert_eq!(
+            res(&m, r"C:\DATA\Mount\x"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\x")
+        );
+        assert_eq!(
+            res(&m, r"C:\DATA\mount\x"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\mount\x")
+        );
     }
 
     #[test]

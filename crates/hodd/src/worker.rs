@@ -101,6 +101,10 @@ fn send(m: &Msg) {
     }
 }
 
+fn send_read_warning(message: String) {
+    send(&Msg::Warning { message });
+}
+
 fn fatal(kind: FatalKind, message: String) -> Exit {
     log::error!("{message}");
     send(&Msg::Fatal { kind, message });
@@ -185,6 +189,7 @@ fn execute(job: &Job) -> Exit {
         job.password.as_ref(),
         Some(job.cache_dir.clone()),
         errors.clone(),
+        std::sync::Arc::new(send_read_warning),
     ) {
         Ok(r) => r,
         Err((code, msg)) => return fatal(FatalKind::from_exit(code), msg),
@@ -397,6 +402,7 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
         job.password.as_ref(),
         Some(job.cache_dir.clone()),
         hodd_repo::NoProgressBars,
+        std::sync::Arc::new(send_read_warning),
     )
     .map_err(|(_, m)| m)
     .and_then(|r| {

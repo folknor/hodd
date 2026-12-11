@@ -351,8 +351,12 @@ spellings reach it.
 Planning is a worklist of *scopes* `(volume, rel)`: initially one per source root
 (`(root.volume, root.rel)`). For each scope, enumerate `FindFirstVolumeMountPointW`/`Next`
 on its volume (volume-relative mount folders; `ERROR_NO_MORE_FILES` = end, other errors
-fail), and keep the folders under the scope's `rel`. Each kept folder is an *edge*; resolve
-it with `GetVolumeNameForVolumeMountPointW(volume + folder)`. If the edge is crossable
+fail). Open each enumerated folder without following its final reparse point and query the
+handle's normalized volume GUID path. Strip the trailing separator before opening and require
+the normalized path to name a folder on the parent volume. An open or normalization error
+fails planning. Keep the normalized folders under the scope's `rel` using exact component
+matching so a case-sensitive sibling stays distinct. Each kept folder is an *edge*. Resolve its
+target with `GetVolumeNameForVolumeMountPointW(volume + folder)`. If the edge is crossable
 (below), the child volume is probed with `IsVolumeSupported` *before* expanding it, and a
 supported child adds the scope `(child, "")` (its whole root) to the worklist. So two-hop
 mounts are found through the child's own scope, and volumes reachable only through a
@@ -383,7 +387,8 @@ FILE_FLAG_OPEN_REPARSE_POINT`, `DeviceIoControl(FSCTL_GET_REPARSE_POINT)`, requi
 `\??\Volume{g}\`. Missing, changed or unrecognised → the edge becomes
 `Blocked(MountChanged)` (warning). Verification is complete before `create` returns, i.e.
 before any descendant can be opened. `resolve` at or below a crossable edge returns the
-child device path, so the walker never needs to open the parent-shadow entry.
+child device path. The walker opens the parent-shadow entry without following the reparse
+point to classify it before it descends into the mapped child device.
 
 The portable decoder in `hodd-vss::path` bounds both name ranges by the declared
 `ReparseDataLength` and returns raw UTF-16 names and any symbolic-link flags.

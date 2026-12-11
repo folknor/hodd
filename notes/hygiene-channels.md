@@ -27,14 +27,17 @@ supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicat
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
 
-## CHN-005 - Recovered-read warnings in hodd-repo bypass run diagnostics
+## CHN-024 - Best-effort cache writes and REST retries are log-only
 
-The data-path write warnings are gone, and a textlint rule keeps them out. Scan failures now
-carry a required logical path. Two recovered-event warnings still go straight to `log::warn!`
-and never reach status.json:
-- `index.rs::read_first`: another pack copy served the blob.
-- `backend/cache.rs`: the store served what the cache could not.
+Recovered reads now reach status.json through `ReadWarningSink`. Two classes of event still only
+`log::warn!`: a best-effort cache-write failure (`backend/cache.rs` around line 291) and each
+REST retry (`crates/hodd/src/rest.rs` around line 854). A run that limped through many retries
+shows nothing in status. Decide which of these belong in status, for example a retry count, and
+route them through the same sink. (wave-8 lateral finding)
 
-The results are correct, and the lines reach the task's stderr. Routing them into run
-diagnostics needs a diagnostics sink threaded through `DecryptReadBackend`/`CachedBackend`.
-That is a trait change, not wiring. (repo-datapath)
+## CHN-025 - An unmapped mount is recorded as a link with no walk note
+
+When the resolver has no mapping for a mount folder, the walker emits a link node
+(`crates/hodd-source/src/source.rs` around line 489) and says nothing. The operator cannot tell
+from status that a mounted volume's contents were not backed up. Emit a typed walk note for it.
+(wave-8 lateral finding)
