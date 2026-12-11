@@ -45,6 +45,31 @@ in this directory, copied from upstream). hodd's changes are under the same term
   bypass the cache.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
+- The local backend and the cache list strictly (`backend::layout::list_files`): a type
+  folder that is missing lists empty, but one that cannot be read, a shard that is not a
+  directory, a file in the wrong shard, or a size that cannot be read or does not fit `u32`
+  is an error, never a short list or a size of 0. Only files under their canonical name
+  (lowercase hex id) in their own shard are listed, the path they are read from. A type
+  folder may be a symbolic link (it is followed); a shard or file that is a link is not
+  (a shard link is an error, as is a shard spelled in uppercase; a file link is ignored),
+  and a local write or `create`
+  refuses a shard that is not a real directory. The config must be a regular file (or a
+  link to one); a dangling link counts as no config, any other error is an error. The walk
+  no longer uses `walkdir`.
+- On Unix a local write syncs its directory and each one above it up to the repository
+  root after the rename, and `create` syncs the new layout and the root's ancestors. So a
+  written file survives a power loss provided the repository root's own entry is durable,
+  as it is after `create`. A local write no longer creates the
+  repository root, only a missing type or shard directory. On Windows nothing syncs a
+  directory (unverified limitation). The cache does not sync directories: a lost cache
+  file is fetched again.
+- Opening the cache evicts, best effort, temporary files of killed writers older than a
+  day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
+  symbolic links and never removing a link). It does not coordinate with writers: one
+  idle on its temporary file that long loses that cache fill. This is eviction of
+  unpublished temporaries, distinct from the rule above that a failed check never deletes
+  a cache entry. Temporary files of killed writers in a local repository are not removed
+  by hodd.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic

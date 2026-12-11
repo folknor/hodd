@@ -1,17 +1,21 @@
 use std::{
-    fmt::Debug,
-    fs::{self, File, Metadata},
-    io::{Read, Seek, SeekFrom},
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Command,
 };
 
 use aho_corasick::AhoCorasick;
 use bytes::Bytes;
-use log::{debug, error, trace, warn};
-use walkdir::WalkDir;
+use log::{debug, trace, warn};
 
-use crate::{backend::write_atomically, repository::command_input::CommandInput};
+use crate::{
+    backend::{
+        layout::{ensure_shard_dir, list_files, sync_dir},
+        write_atomically,
+    },
+    repository::command_input::CommandInput,
+};
 
 use crate::{
     ALL_FILE_TYPES, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
@@ -193,6 +197,51 @@ impl LocalBackend {
         }
         Ok(())
     }
+
+    /// Lists the files of `tpe`, with their sizes if `sized` (else size 0).
+    fn list_with_size_inner(&self, tpe: FileType, sized: bool) -> RusticResult<Vec<(Id, u32)>> {
+        trace!("listing tpe: {tpe:?}");
+        if tpe != FileType::Config {
+            return list_files(
+                &self.path.join(tpe.dirname()),
+                tpe,
+                tpe == FileType::Pack,
+                sized,
+            );
+        }
+        // The config may be a symbolic link to a file; a dangling one counts as absent.
+        let path = self.path.join("config");
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to query the repository config `{path}`.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string()));
+            }
+        };
+        if !meta.is_file() {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "The repository config `{path}` is not a file.",
+            )
+            .attach_context("path", path.display().to_string()));
+        }
+        if !sized {
+            return Ok(vec![(Id::default(), 0)]);
+        }
+        let size = meta.len().try_into().map_err(|_| {
+            RusticError::new(
+                ErrorKind::Backend,
+                "The repository config `{path}` is too large.",
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
+        Ok(vec![(Id::default(), size)])
+    }
 }
 
 impl ReadBackend for LocalBackend {
@@ -207,41 +256,26 @@ impl ReadBackend for LocalBackend {
 
     /// Lists all files of the given type.
     ///
+    /// The listing is strict (see [`list_files`]): a type folder that cannot be read is an
+    /// error, never a short or empty list; only a missing folder lists empty.
+    ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the files to list.
+    ///
+    /// # Errors
+    ///
+    /// * If the files could not be listed completely.
     ///
     /// # Notes
     ///
     /// If the file type is `FileType::Config`, this will return a list with a single default id.
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
-        trace!("listing tpe: {tpe:?}");
-        if tpe == FileType::Config {
-            return Ok(if self.path.join("config").exists() {
-                vec![Id::default()]
-            } else {
-                Vec::new()
-            });
-        }
-
-        let walker = WalkDir::new(self.path.join(tpe.dirname()))
+        Ok(self
+            .list_with_size_inner(tpe, false)?
             .into_iter()
-            .inspect(|r| {
-                if let Err(err) = r {
-                    error!("Error while listing files: {err:?}");
-                }
-            })
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                if !entry.file_type().is_file() {
-                    return None;
-                }
-                let name = entry.file_name().to_string_lossy();
-                Id::parse_some(&name, tpe)
-            });
-        Ok(walker.collect())
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// Lists all files with their size of the given type.
@@ -252,54 +286,10 @@ impl ReadBackend for LocalBackend {
     ///
     /// # Errors
     ///
-    /// * If the metadata of the file could not be queried.
-    /// * If the length of the file could not be converted to u32.
-    /// * If the metadata of the file could not be queried.
+    /// * If the files could not be listed completely.
+    /// * If the size of a file could not be queried or does not fit `u32`.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
-        fn length<E: Debug>(
-            meta: Result<Metadata, E>,
-            file_name: &str,
-            tpe: FileType,
-        ) -> Option<u32> {
-            let metadata = meta.inspect_err(|err| {
-                error!(
-                    "Failed to query metadata of the file {file_name} while listing {tpe}: {err:?}"
-                );
-            }).ok()?;
-
-            let length = metadata.len();
-            length.try_into().inspect_err(|err| {
-                error!("Failed to convert file length {length} of {file_name} to u32 while listing {tpe}: {err:?}");
-            }).ok()
-        }
-
-        trace!("listing tpe: {tpe:?}");
-        let path = self.path.join(tpe.dirname());
-
-        if tpe == FileType::Config {
-            if path.exists() {
-                return Ok(vec![(Id::default(), {
-                    length(path.metadata(), "config", tpe).unwrap_or_default()
-                })]);
-            }
-            return Ok(Vec::new());
-        }
-
-        let walker = WalkDir::new(path).into_iter().filter_map(|r| {
-            let entry = r
-                .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                .ok()?;
-            if !entry.file_type().is_file() {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy();
-            let id = Id::parse_some(&name, tpe)?;
-            let length = length(entry.metadata(), &name, tpe)?;
-
-            Some((id, length))
-        });
-
-        Ok(walker.collect())
+        self.list_with_size_inner(tpe, true)
     }
 
     /// Reads full data of the given file.
@@ -428,15 +418,23 @@ impl WriteBackend for LocalBackend {
         }
 
         for i in 0u8..=255 {
-            let path = self.path.join("data").join(hex::encode([i]));
-            fs::create_dir_all(path.clone()).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to create the directory `{path}`. Please check the path and try again.",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
-            })?;
+            ensure_shard_dir(&self.path.join("data").join(hex::encode([i])))?;
+        }
+
+        // Make the layout durable: `data/` holds the shard entries, the root the type
+        // directories, and every ancestor the entry of the next (any may have just been
+        // created, here or by an earlier failed attempt).
+        sync_dir(&self.path.join("data"))?;
+        let root = fs::canonicalize(&self.path).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to resolve the repository path `{path}`.",
+                err,
+            )
+            .attach_context("path", self.path.display().to_string())
+        })?;
+        for dir in root.ancestors() {
+            sync_dir(dir)?;
         }
         Ok(())
     }
@@ -475,17 +473,27 @@ impl WriteBackend for LocalBackend {
 
         let parent = self.base_path(tpe, id);
 
-        // create parent directory if it does not exist
-        fs::create_dir_all(&parent)
-            .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to create directories `{path}`. Does the directory already exist? Please check the file and try again.",
-                err,
-            )
-            .attach_context("path", parent.display().to_string())
-            .ask_report()
-        })?;
+        // Create the type (and for packs the shard) directory if it is missing, but never
+        // the repository itself: its durability is `create`'s job, and a missing root is
+        // an error. A shard must be a real directory, where the listing looks.
+        let type_dir = self.path.join(tpe.dirname());
+        if tpe != FileType::Config {
+            match fs::create_dir(&type_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create the directory `{path}`. Does the repository exist?",
+                        err,
+                    )
+                    .attach_context("path", type_dir.display().to_string()));
+                }
+            }
+        }
+        if tpe == FileType::Pack {
+            ensure_shard_dir(&parent)?;
+        }
 
         let size = content.size();
         write_atomically(
@@ -495,6 +503,25 @@ impl WriteBackend for LocalBackend {
             content.reader(),
             Some(size.try_into().expect("size too large for u64")), // should not happen
         )?;
+
+        // Make the rename durable: sync the file's directory and each one above it up to
+        // the repository root. Done on every write, whoever created those directories, so
+        // a shard another writer created but has not synced yet is covered too.
+        let mut dir = parent.as_path();
+        loop {
+            sync_dir(dir).map_err(|err| {
+                err.prepend_guidance_line(format!(
+                    "{tpe}:{id} was written, but whether it survives a crash is uncertain."
+                ))
+            })?;
+            if dir == self.path {
+                break;
+            }
+            match dir.parent() {
+                Some(up) => dir = up,
+                None => break,
+            }
+        }
 
         // Replacing the config bypasses `remove`, so invoke its hook explicitly.
         if replaces_existing_config

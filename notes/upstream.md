@@ -25,14 +25,6 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: classify each blob by its own type; keep pack-size accounting per pack.
 - Confidence: medium (static trace).
 
-## UP5: Local backend listing swallows errors and returns a short or empty list
-
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/682, https://github.com/rustic-rs/rustic_core/pull/683
-- Code: `crates/hodd-repo/src/backends/local.rs:217-245` (`list`) and `:258-303` (`list_with_size`, including the `length()` helper at :259-274). WalkDir errors and metadata/length failures are logged and dropped (`.ok()?`).
-- Wrong here: an unreadable `snapshots/`, `index/` or `data/` directory yields `Ok(vec![])`: no parent snapshot, empty index (everything re-uploaded), "no snapshots" reads as success.
-- Fix: do not take #683's `list_with_size_and_errors` API. Make both functions strict: propagate every WalkDir error and metadata/length error, except NotFound (missing type folder is an empty list; an entry vanishing mid-listing is skipped). About 30 lines. hodd's REST listing (`crates/hodd/src/rest.rs:234-244`) is already strict.
-- Confidence: high that it applies; strict-vs-lenient semantics were still being discussed upstream, take the strict one.
-
 ## UP6: One unreadable snapshot file fails the whole snapshot listing
 
 - Upstream: https://github.com/rustic-rs/rustic_core/issues/641, https://github.com/rustic-rs/rustic_core/pull/651, https://github.com/rustic-rs/rustic/issues/1154, https://github.com/rustic-rs/rustic/issues/1401
@@ -66,14 +58,6 @@ Line numbers are as of the sweep; re-grep before editing.
 - Also here: key files are the one repository file type not checked against their id on read (`KeyFile::from_backend` uses plain `read_full`; the comment there says why). Stock restic checks them. Switch it to `read_full_verified` and have the scan skip-and-remember a C004 key like a damaged one, so a misnamed key neither aborts the scan nor opens under an id restic rejects.
 - Confidence: high that it applies; low value.
 
-## UP10: Local backend does not fsync the parent directory after rename
-
-- Upstream: https://github.com/rustic-rs/rustic/issues/1731 (the tmp+rename fix from rustic_core #499 is already in our tree; this is the residual)
-- Code: `write_atomically` in `crates/hodd-repo/src/backend.rs` (shared by `LocalBackend::write_bytes` and the cache): the temp file is synced, then `persist` renames it; the directory is not synced.
-- Wrong here: after power loss a renamed pack, index or snapshot file can vanish while later files that reference it survive. Matters only if hodd uses `LocalBackend` for real repositories.
-- Fix: after the rename open the directory and `sync_all()` it, Unix only, for the local backend (the cache does not need it: a lost cache file is fetched again) (`#[cfg(windows)]` cannot be verified from Linux).
-- Confidence: medium (hardening, not a reported bug in the current code).
-
 ## UP11: chrono is unmaintained (RUSTSEC-2026-0543)
 
 - Upstream: https://github.com/rustic-rs/rustic_core/issues/655, https://github.com/rustic-rs/rustic/issues/2000, advisory `crates/chrono/RUSTSEC-2026-0543.md` (informational, no patched version)
@@ -89,11 +73,3 @@ Line numbers are as of the sweep; re-grep before editing.
 - Wrong here: a damaged (but MAC-valid, i.e. written wrong) index entry with a huge length or uncompressed length makes a read allocate up to 4 GiB, or a decompression bomb inflate without bound, before the blob id check rejects it. Ranges shorter than the encryption overhead and ranges past the end of a fetched pack are already refused.
 - Fix: where the file size is known, reject out-of-bounds ranges before allocating; decode zstd through a reader limited to `uncompressed_length + 1` bytes.
 - Confidence: medium that it is reachable (needs a corrupt index that still decrypts).
-
-## UP14: Temporary files of killed writers are never removed
-
-- Upstream: noted in https://github.com/rustic-rs/rustic_core/issues/647.
-- Code: `write_atomically` (`crates/hodd-repo/src/backend.rs`) names temp files `<id>-tmp-<random>`; a hard kill skips their removal. `Cache::list_with_size`/`remove_not_in_list` and the local listing accept only 64-hex names, so nothing ever deletes them.
-- Wrong here: each killed write leaves a file (up to a pack's size) in the cache or local repository for good.
-- Fix: in `Cache::remove_not_in_list`, also remove `*-tmp-*` files older than some hours (not newer ones: another process may be writing). For the local repository leave it to restic's maintenance or do the same in a hodd-run cleanup.
-- Confidence: high that it happens; low cost per occurrence.

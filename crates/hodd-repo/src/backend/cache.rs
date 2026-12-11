@@ -10,12 +10,12 @@ use bytes::Bytes;
 use dirs::cache_dir;
 use lockable::LockPool;
 use log::{trace, warn};
-use walkdir::WalkDir;
 
 use crate::{
     backend::{
-        BytesList, FileType, ReadBackend, WriteBackend, slice_range, verify_file_id,
-        verify_file_id_list, write_atomically,
+        BytesList, FileType, ReadBackend, WriteBackend,
+        layout::{STALE_TEMP_AGE, list_files, remove_stale_cache_temps},
+        slice_range, verify_file_id, verify_file_id_list, write_atomically,
     },
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -389,6 +389,10 @@ impl Cache {
             .attach_context("id", id.to_string())
         })?;
 
+        // Best-effort eviction of temporary files of killed writers: nothing else ever
+        // removes them, and the per-type purge does not cover cached packs.
+        remove_stale_cache_temps(&path, STALE_TEMP_AGE);
+
         Ok(Self { path })
     }
 
@@ -432,52 +436,21 @@ impl Cache {
 
     /// Lists all files with their size of the given type.
     ///
+    /// Strict like the repository listing ([`list_files`]): a cache folder that cannot be
+    /// read, or a file whose size cannot be, is an error rather than a short list or a size
+    /// of 0, so [`Cache::remove_not_in_list`] never removes a file on a failed observation.
+    ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the files to list.
     ///
     /// # Errors
     ///
-    /// * If the cache directory could not be read.
-    /// * If the string is not a valid hexadecimal string
-    #[allow(clippy::unnecessary_wraps)]
+    /// * If the cache directory could not be listed completely.
     pub fn list_with_size(&self, tpe: FileType) -> RusticResult<HashMap<Id, u32>> {
-        let path = self.path.join(tpe.dirname());
-
-        let walker = WalkDir::new(path)
+        Ok(list_files(&self.path.join(tpe.dirname()), tpe, true, true)?
             .into_iter()
-            .inspect(|r| {
-                if let Err(err) = r {
-                    if err.depth() == 0
-                        && let Some(io_err) = err.io_error()
-                        && io_err.kind() == io::ErrorKind::NotFound
-                    {
-                        // ignore errors if root path doesn't exist => this should return an empty list without error
-                        return;
-                    }
-                    warn!("Error while listing files: {err:?}");
-                }
-            })
-            .filter_map(walkdir::Result::ok)
-            .filter(|e| {
-                // only use files with length of 64 which are valid hex
-                e.file_type().is_file()
-                    && e.file_name().len() == 64
-                    && e.file_name().is_ascii()
-                    && e.file_name().to_str().is_some_and(|c| {
-                        c.chars()
-                            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-                    })
-            })
-            .map(|e| {
-                (
-                    e.file_name().to_str().unwrap().parse().unwrap(),
-                    // handle errors in metadata by returning a size of 0
-                    e.metadata().map_or(0, |m| m.len().try_into().unwrap_or(0)),
-                )
-            });
-
-        Ok(walker.collect())
+            .collect())
     }
 
     /// Removes all files from the cache that are not in the given list.

@@ -2,6 +2,7 @@
 pub(crate) mod cache;
 pub(crate) mod decrypt;
 pub(crate) mod dry_run;
+pub(crate) mod layout;
 pub(crate) mod node;
 
 use std::{
@@ -79,6 +80,14 @@ fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// The unique name keeps concurrent writers of the same file, in this or another process,
 /// from writing into one temporary file and publishing it half written. A writer that is
 /// killed leaves its temporary file behind; it never has the name of a repository file.
+/// The cache evicts such leftovers when it is opened (`layout::remove_stale_cache_temps`).
+/// In a local repository hodd leaves them alone on purpose: restic writes temporary files
+/// there under the same `<name>-tmp-` prefix, and an age cutoff cannot prove a writer of
+/// either tool dead, so a backup client deleting them could break a live writer.
+///
+/// This does not sync the directory; a caller that needs the rename to survive a crash
+/// syncs it afterwards (`layout::sync_dir`), as the local backend does on Unix (on Windows
+/// `sync_dir` does nothing).
 ///
 /// On Unix the file gets mode 0666 less the umask, as a plain file creation would (and not
 /// tempfile's owner-only default), so files stay readable for the other accounts the

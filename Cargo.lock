@@ -1025,7 +1025,6 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror",
- "walkdir",
  "zstd",
 ]
 
