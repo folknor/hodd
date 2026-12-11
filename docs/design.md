@@ -678,7 +678,12 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    zoned time used (local time, UTC offset and zone) under the run id. If the system zone
    cannot be determined, the check uses UTC and logs a warning saying so. Generate the
    run id and append it to `<state-dir>\runs.jsonl`
-   (state `started`) **before** anything else. This journal, not `status.json`, is the
+   (state `started`) **before** anything else. The append syncs the file, not the
+   state directory, so a power loss can still erase a newly created journal, and this
+   `started` with it, until step 2 binds the journal or confirms its binding; a
+   successful bind or confirmation makes the record durable before anything that can
+   publish a snapshot (hooks before the snapshot, VSS, the worker). An early failure may
+   still run `always-after` before that point. This journal, not `status.json`, is the
    record of unresolved runs. The journal is read straight after that append, so every
    status the run writes, including one for a run that fails before it reaches the
    repository, carries `last_success`, `unresolved_runs` and the journal's bound
@@ -1043,7 +1048,13 @@ than leave hodd's events in that log.
   from `hodd check-config --task-time-limit` (whole minutes, rounded up, including the
   backstop margin). `-MaxRuntime` is passed on as `--task-max-runtime` and only changes
   that limit: the run itself still stops at the config's `max-runtime`, so a value below
-  it is refused (the task would kill runs the config allows). check-config also reads
+  it is refused (the task would kill runs the config allows). The limit is fixed at
+  registration, while `backup` rereads the config every run, so a config edit does not
+  reach the task: after raising `max-runtime`, the script is re-run unless the registered
+  limit still covers the new value plus the margin (the human `check-config` report
+  prints the limit required; it does not read the task). Lowering `max-runtime` leaves
+  the old, looser backstop in place. Nothing enforces this yet: the run does not know
+  the task's limit. check-config also reads
   the password file, so it must exist before the script runs. The script resolves `-Exe`
   and `-Config` to absolute paths of existing files and registers the task under
   `\hodd\` with the settings above, that absolute exe, and `backup --config "<absolute

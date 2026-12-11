@@ -23,7 +23,9 @@ use crate::lock::RunLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
-    /// Written before anything else; a hard kill leaves it.
+    /// Written before anything else; a hard kill leaves it. A power loss before the
+    /// run's binding step can still erase it with a newly created journal (see
+    /// `Journal::append_line`).
     Started,
     /// A snapshot with this run's tag exists.
     Committed,
@@ -206,6 +208,17 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
+    /// Appends one line and syncs the file's data, never the state directory.
+    ///
+    /// A journal this append creates has a name that a power loss can still erase, and
+    /// the first `started` line with it. That is the contract (design §6.2 step 1), not
+    /// a gap: every append before the binding step belongs to a run that has not yet
+    /// passed `bind` or `confirm_binding`, so it has run no worker, no VSS and no
+    /// `before-snapshot` hook and can have published nothing a later run reconciles.
+    /// Both of those steps make the journal's name durable (a synced rewrite, or a
+    /// directory sync after this append) before anything snapshot-capable starts, and
+    /// every later append comes after them. An early failure may still run
+    /// `always-after` first; a hook that needs a durable record of its run keeps its own.
     fn append_line(&mut self, mut line: String, what: &str) -> Result<()> {
         line.push('\n');
         let mut f = OpenOptions::new()
