@@ -33,6 +33,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   parse shell words and run the resulting command directly.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
+- `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
+  a chunker polynomial stock restic's `LoadConfig` accepts (irreducible), of degree 8 to 56
+  for the Rabin chunker, and chunk sizes the chunker can use. `open` refuses a config
+  failing it and `ConfigOptions::apply` (so `init` and config changes) never produces one,
+  leaving its argument unchanged on error. `chunker_polynomial` is a `u64`, read from its
+  hex string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
@@ -69,13 +75,22 @@ in this directory, copied from upstream). hodd's changes are under the same term
   skipped and reported, not fatal and not panics. If none opens: C007 when the password
   opened keys but the config authenticates under none, C006 when there are no key files
   or some were unusable, C002 (wrong password) only when every key file was well-formed
-  and rejected it. Passing over keys on the way to the right one logs them with the
-  `--key-hint` id stock restic may need. `find_key_in_backend`'s unused key hint is gone,
+  and rejected it. Key files passed over on the way to the right one are not logged; the
+  open repository returns them (full id and reason) from `passed_over_keys`, for the
+  caller to report. They are observations of one open only: files listed after the key
+  that opened are never examined, and an `init` or master-key open has none, so an empty
+  list does not mean the key directory is clean. `find_key_in_backend`'s unused key hint is gone,
   as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads
-  bypass the cache.
+  bypass the cache. A cached range miss (`read_partial_checked`) streams the whole pack
+  through its hash into a temporary cache file via `ReadBackend::read_full_into`, keeping
+  only the requested range in memory from a backend that streams (hodd's REST backend;
+  the default, used by the local backend, reads the whole file first); the file is published only if the pack hashes to
+  its id. `ReadBackend::read_full_at_most` reads a whole file under a size ceiling, and
+  `stream_all` and the password key search pass each file's listed size as that ceiling.
+  The key search reports keys that exceed it through the same path as other unusable keys.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - The local backend and the cache list strictly (`backend::layout::list_files`): a type
