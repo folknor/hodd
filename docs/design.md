@@ -853,11 +853,14 @@ As built (M2):
   (`others: Fail`); `lenient` = unhealthy writers are warnings (`others: Warn`); a list =
   those writers required (by name, or by class id when the entry is a GUID), others warn.
 - The set is released after the worker has exited or been killed and reaped, for every
-  exit path after step 4 (worker failure, deadline, Ctrl-C), before the after hooks: `complete()` only if the worker reported `committed` (so never for a
-  dry run), else `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. One
-  deadline is taken before the helper starts; the supervisor waits for the remaining time
-  to it, and `complete()` receives it (`SnapshotSet::complete_by`) so hodd-vss's own
-  asynchronous waits end by then too (design-vss.md §4.2). `vss-cleanup-timeout` stays
+  exit path after step 4 (worker failure, deadline, Ctrl-C), before the after hooks:
+  `complete()` only if the worker reported `committed` (so never for a dry run), else
+  `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. One deadline is taken
+  before the helper starts; the supervisor waits for the remaining time to it, and
+  `complete(deadline)` receives it as its whole finish budget, so hodd-vss's own
+  asynchronous waits end by then too and no limit from the create (whose budget was cut
+  to the time left in the run) shortens them (design-vss.md §4.2). A console close cuts
+  only the supervisor's wait, not the deadline already handed over. `vss-cleanup-timeout` stays
   hodd's watchdog: synchronous COM calls can still outlast it. Expiry:
   `vss_release = "unfinished"`, `cleanup = "vss-unfinished"`, the exit code is unchanged
   (a committed run stays 0/3). The same `unfinished` outcome covers a release whose

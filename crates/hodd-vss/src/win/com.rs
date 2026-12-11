@@ -111,12 +111,15 @@ impl Budget {
         }
     }
 
-    pub fn ending_by(limit: Duration, deadline: Option<Instant>) -> Self {
-        let mut budget = Self::new(limit, limit);
-        if let Some(deadline) = deadline {
-            budget.total = limit.min(deadline.saturating_duration_since(budget.started));
+    /// A budget owned by the caller's deadline alone: each wait may use all that is left.
+    pub fn until(deadline: Instant) -> Self {
+        let started = Instant::now();
+        let total = deadline.saturating_duration_since(started);
+        Self {
+            started,
+            total,
+            phase: total,
         }
-        budget
     }
 
     pub fn remaining(&self) -> Duration {

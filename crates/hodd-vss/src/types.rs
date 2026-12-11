@@ -341,12 +341,6 @@ impl SnapshotOptions {
         self.phase_timeout.min(self.timeout)
     }
 
-    /// Shared soft budget for notification and writer status after the finish command.
-    /// Synchronous COM calls, cancellation and teardown can outlast this budget.
-    pub fn completion_budget(&self) -> Duration {
-        self.phase_timeout()
-    }
-
     pub fn com(&self) -> ComSecurity {
         self.com
     }
@@ -473,7 +467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completion_and_phase_budgets_respect_create_cap() {
+    fn phase_limit_respects_create_cap() {
         let options = || {
             SnapshotOptions::new(
                 ComSecurity::HostManaged,
@@ -488,22 +482,16 @@ mod tests {
         let opts = options().with_timeout_cap(short).with_phase_timeout(phase);
         assert_eq!(opts.timeout(), short);
         assert_eq!(opts.phase_timeout(), short);
-        assert_eq!(opts.completion_budget(), short);
         assert_eq!(
             options()
                 .with_phase_timeout(phase)
                 .with_timeout_cap(short)
-                .completion_budget(),
+                .phase_timeout(),
             short
         );
+        assert_eq!(options().with_phase_timeout(phase).phase_timeout(), phase);
         assert_eq!(
-            options().with_phase_timeout(phase).completion_budget(),
-            phase
-        );
-        assert_eq!(
-            options()
-                .with_timeout_cap(Duration::ZERO)
-                .completion_budget(),
+            options().with_timeout_cap(Duration::ZERO).phase_timeout(),
             Duration::ZERO
         );
     }

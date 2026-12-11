@@ -60,13 +60,9 @@ pub struct Finished {
 pub trait ShadowSet: Send {
     fn created(&self) -> &Created;
     /// `BackupComplete`, then delete and release. Call only after the snapshot is committed.
-    fn complete(self: Box<Self>) -> Finished;
-    /// [`complete`](Self::complete) with its asynchronous waits also bounded by `deadline`
-    /// (hodd's release watchdog). Sets without such a budget just complete.
-    fn complete_by(self: Box<Self>, deadline: Instant) -> Finished {
-        _ = deadline;
-        self.complete()
-    }
+    /// `deadline` (hodd's release watchdog) alone bounds the asynchronous waits; sets
+    /// without such waits ignore it.
+    fn complete(self: Box<Self>, deadline: Instant) -> Finished;
     /// `AbortBackup`, then delete and release.
     fn abort(self: Box<Self>) -> Finished;
 }
@@ -183,7 +179,8 @@ const CLOSE_POLL: Duration = Duration::from_millis(100);
 /// helper thread, waiting at most `timeout`, and no later than the console-close deadline
 /// once a close is recorded, even mid-wait. The caller must have stopped and reaped the
 /// worker first (step 7). One deadline, taken before the helper starts, bounds both the
-/// wait here and the completion's own asynchronous waits; a close cuts only the wait, and
+/// wait here and the completion's own asynchronous waits (it is the completion's whole
+/// budget, independent of the create's time-left cap); a close cuts only the wait, and
 /// the helper keeps what is left of the process's life.
 pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> Release {
     release_until(set, committed, timeout, crate::interrupt::close_deadline)
@@ -204,7 +201,7 @@ fn release_until(
     let (tx, rx) = mpsc::channel();
     let work = move || {
         let r = if committed {
-            set.complete_by(deadline)
+            set.complete(deadline)
         } else {
             set.abort()
         };
@@ -393,12 +390,8 @@ mod win {
             &self.created
         }
 
-        fn complete(self: Box<Self>) -> Finished {
-            finished(self.set.complete())
-        }
-
-        fn complete_by(self: Box<Self>, deadline: Instant) -> Finished {
-            finished(self.set.complete_by(deadline))
+        fn complete(self: Box<Self>, deadline: Instant) -> Finished {
+            finished(self.set.complete(deadline))
         }
 
         fn abort(self: Box<Self>) -> Finished {
@@ -574,7 +567,7 @@ mod fake {
         fn created(&self) -> &Created {
             &self.created
         }
-        fn complete(self: Box<Self>) -> Finished {
+        fn complete(self: Box<Self>, _deadline: std::time::Instant) -> Finished {
             self.finish("complete")
         }
         fn abort(self: Box<Self>) -> Finished {
@@ -591,11 +584,14 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<&'static str>>>);
+    struct Log(Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<Instant>>>);
 
     impl Log {
         fn push(&self, e: &'static str) {
             self.0.lock().unwrap().push(e);
+        }
+        fn deadlines(&self) -> Vec<Instant> {
+            self.1.lock().unwrap().clone()
         }
         fn get(&self) -> Vec<&'static str> {
             self.0.lock().unwrap().clone()
@@ -612,8 +608,9 @@ mod tests {
         fn created(&self) -> &Created {
             &self.created
         }
-        fn complete(self: Box<Self>) -> Finished {
+        fn complete(self: Box<Self>, deadline: Instant) -> Finished {
             self.log.push("complete");
+            self.log.1.lock().unwrap().push(deadline);
             if self.hang {
                 std::thread::sleep(Duration::from_secs(30));
             }
@@ -711,10 +708,17 @@ mod tests {
                 created: created(),
             })
         };
+        // The completion's own budget is the release deadline, not anything from the create.
+        let before = Instant::now();
         assert!(matches!(
             release(set(false), true, Duration::from_secs(5)),
             Release::Completed(f) if f.ok
         ));
+        let after = Instant::now();
+        let deadlines = log.deadlines();
+        assert_eq!(deadlines.len(), 1);
+        assert!(deadlines[0] >= before + Duration::from_secs(5));
+        assert!(deadlines[0] <= after + Duration::from_secs(5));
         assert!(matches!(
             release(set(false), false, Duration::from_secs(5)),
             Release::Aborted(f) if f.ok

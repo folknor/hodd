@@ -48,7 +48,7 @@ fn exclusive_file_reads_frozen_content() {
     };
     assert_eq!(std::fs::read(&shadow).unwrap(), b"frozen");
     let n = set.snapshots().len() as i32;
-    let done = set.complete();
+    let done = set.complete(std::time::Instant::now() + std::time::Duration::from_secs(300));
     done.notify.expect("BackupComplete");
     assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
 }

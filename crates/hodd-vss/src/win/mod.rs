@@ -139,18 +139,10 @@ impl SnapshotSet {
     }
 
     /// Signals `BackupComplete`, deletes the set and releases the requester. Never "fails":
-    /// every outcome is inside the [`Completion`].
-    pub fn complete(self) -> Completion {
-        self.finish_completion(None)
-    }
-
-    /// Completes with the async budget additionally capped by a caller deadline.
-    /// Synchronous COM calls, cancellation and teardown may finish after that deadline.
-    pub fn complete_by(self, deadline: Instant) -> Completion {
-        self.finish_completion(Some(deadline))
-    }
-
-    fn finish_completion(mut self, deadline: Option<Instant>) -> Completion {
+    /// every outcome is inside the [`Completion`]. `deadline` alone bounds the asynchronous
+    /// waits (design-vss §4.2); synchronous COM calls, cancellation and teardown may finish
+    /// after it.
+    pub fn complete(mut self, deadline: Instant) -> Completion {
         let lost = |kind| Completion {
             notify: Err(Error::new(kind)),
             writers: StatusReport::NotCollected,

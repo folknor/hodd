@@ -159,7 +159,7 @@ fn complete(mut session: Session, budget: Budget) -> Completion {
 }
 
 pub(crate) enum Command {
-    Complete { deadline: Option<Instant> },
+    Complete { deadline: Instant },
     Abort,
 }
 
@@ -234,9 +234,10 @@ pub(crate) fn run(
         return Exit::Aborted(Ok(()));
     }
     match commands.recv() {
+        // The finish budget is the caller's deadline alone, never the create options: the
+        // create's time-left cap says nothing about how long the finish may take.
         Ok(Command::Complete { deadline }) => {
-            let limit = opts.completion_budget();
-            Exit::Completed(complete(session, Budget::ending_by(limit, deadline)))
+            Exit::Completed(complete(session, Budget::until(deadline)))
         }
         Ok(Command::Abort) => Exit::Aborted(abort_result(session.teardown())),
         Err(_) => {

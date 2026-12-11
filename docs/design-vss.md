@@ -180,12 +180,18 @@ Errors here become `CleanupIssue`s attached to the primary error, never replace 
 The caller signals completion **after its backup is committed to the destination**, not
 after reading.
 
-`complete(self)` / `complete_by(self, deadline)`: steps 1 and 2 share one finish budget,
-`opts.completion_budget()` (the per-operation limit, itself capped by the create budget),
-taken when the worker receives the command; `complete_by` also ends it at the caller's
-deadline (hodd passes its release watchdog's). The budget is soft like the create budget.
-An expired finish budget can skip writer-status collection (step 2 reports it
-unavailable); deletion and release (steps 3-4) still run.
+`complete(self, deadline)`: steps 1 and 2 share one finish budget that ends at the
+caller's `deadline` and nothing else (hodd passes its release watchdog's). It reads none of
+the create options: the create's `timeout` is often capped by the time left in the
+caller's run, and the per-operation `phase_timeout` would cancel `BackupComplete` while
+the caller still allows it time. Each step may use all of the budget that is left, so a
+slow `BackupComplete` can leave nothing for step 2. The budget is soft like the create
+budget: it sizes waits and gates starting a step; synchronous calls, `Cancel` and teardown
+can overrun it. An expired finish budget can skip writer-status collection (step 2
+reports it unavailable); deletion and release (steps 3-4) still run. A deadline already
+past when the worker receives the command never starts `BackupComplete`: step 1 reports
+`Timeout { op: "BackupComplete", cancel: None }` and takes the definite-failure path
+(`AbortBackup`, then 3-4). The caller's commit stands; writers just never hear of it.
 
 1. `BackupComplete` → `wait`. Three outcomes:
    - `Finished`: go to 2.
@@ -215,9 +221,9 @@ last backstop (it releases the requester, which deletes the auto-release set).
 
 ### 4.3 Waiting on `IVssAsync`
 
-`wait(async, op, phase_deadline) -> Result<WaitOutcome, Error>` where `phase_deadline =
-min(now + phase_timeout, budget_deadline)` (the create budget in §4.1, the finish budget
-in §4.2) is fixed *before* the initiating call and the
+`wait(async, op, phase_deadline) -> Result<WaitOutcome, Error>` where `phase_deadline`
+is fixed *before* the initiating call: `min(now + phase_timeout, budget_deadline)` for
+the create budget in §4.1, `budget_deadline` alone for the finish budget in §4.2. The
 wait gets `phase_deadline - now` (clamped below `INFINITE`). If the budget is already gone
 before a step starts, the step is not started: `Timeout { op, cancel: None }`.
 
@@ -497,10 +503,9 @@ impl SnapshotOptions {
     pub fn with_retries(self, retries: u32) -> Self;
     pub fn with_unsupported(self, u: UnsupportedVolume) -> Self;
     pub fn with_mounts(self, m: MountPolicy) -> Self;
-    // Getters; phase_timeout() is capped by timeout().
+    // Getters; phase_timeout() is capped by timeout(). Both bound the create only.
     pub fn timeout(&self) -> Duration;
     pub fn phase_timeout(&self) -> Duration;
-    pub fn completion_budget(&self) -> Duration;   // shared finish budget (§4.2)
     pub fn com(&self) -> ComSecurity;
     pub fn writers(&self) -> &WriterPolicy;
     pub fn retries(&self) -> u32;
@@ -549,8 +554,7 @@ impl SnapshotSet {                     // Send + Sync: shared access is read-onl
     pub fn warnings(&self) -> &[String];
     pub fn attempts(&self) -> u32;
     pub fn prior_failures(&self) -> &[Error];   // failed attempts that were retried
-    pub fn complete(self) -> Completion;        // never "fails": outcomes are inside
-    pub fn complete_by(self, deadline: Instant) -> Completion;  // finish budget also ends at deadline
+    pub fn complete(self, deadline: Instant) -> Completion;  // never "fails"; finish budget (§4.2)
     pub fn abort(self) -> Result<(), Error>;
 }
 pub struct Completion {
