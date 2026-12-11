@@ -463,14 +463,16 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    journal knows as committed-complete, the same host and the same `paths`, found by hodd
    itself. The plain `hodd` tag alone is no provenance, since anyone can tag a restic
    snapshot that way. The worker reads that exact id (`Repository::get_snapshot`) before
-   it reports `started` and archives with `Repository::archive_with_parent`, or with no
-   parent if none was chosen. If the parent cannot be read then, the backup runs without
-   one and the result carries a warning naming the parent and the reason; quality is
-   unaffected. **Never** a restic-made snapshot: restic on Windows records
+   it reports `started` and archives with `Repository::archive`, passing that parent, or
+   none if none was chosen. If the parent cannot be read then, the backup runs without
+   one and the result carries a warning naming the parent and the reason. If the snapshot
+   reads but its root tree does not, the archive runs without a parent and records none
+   (`parent_id` is null); the result carries a warning naming the parent, with the cause
+   in the log. Either way quality is unaffected. **Never** a restic-made snapshot: restic on Windows records
    inode 0 and ctime = mtime, and hodd-repo's `Parent::is_parent`
    treats inode 0 as a wildcard, which could reuse stale content. `skip_if_unchanged =
-   false`, so every successful run publishes its run tag. hodd-repo's own parent
-   selection (`ParentOptions`) is never used.
+   false`, so every successful run publishes its run tag. hodd-repo has no parent
+   selection of its own.
 6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`.
 7. On the soft deadline: `TerminateProcess(worker)`, then wait (bounded, 2 min) for it to
    exit. The worker may have published the snapshot and died before reporting, so
@@ -733,7 +735,10 @@ the read instead of sending the whole pack. A whole-file read takes only a `200`
 content coding whose body matches its `Content-Length`, reading at most one byte past
 that length or past 4 GiB without one (the largest file a repository's `u32` sizes can
 address; callers pass no expected size yet). The readback after `write_new` compares
-the body with what was written as it arrives instead of buffering it. hodd-repo's zstd-sys and
+the body with what was written as it arrives instead of buffering it. A directory
+listing takes the same reply rules and the same 4 GiB ceiling, and is parsed as it
+arrives, so memory follows the entries kept rather than the body; strings over 4 KiB and
+nesting deeper than 128 are refused, which bounds the parser's scratch space. hodd-repo's zstd-sys and
 ring still compile C in build scripts; the lint sweep stubs the target C compiler and
 archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
 sweep never links. A real Windows build uses MSVC.
@@ -854,7 +859,7 @@ Round 1 (draft) → round 2 (resolutions) → round 3 (process model, parent, pa
 | 5 | Aborting VSS while the worker still runs causes counted read errors → misleading partial snapshot | Worker is terminated and reaped **before** VSS release (§6.2 step 7-8) |
 | 6 | Exit 1 = "no snapshot" unsafe; 401/403 look like "repo missing" in rustic_backend; 11/12/130 semantics | `commit` field, own 404 classification, 11 documented as local lock (§6.3) |
 | 7 | rustic_core writes no locks: restic prune can't see hodd | Maintenance window + rest-server stopped during prune; M4 upstream locks (§7) |
-| 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent via `Repository::archive_with_parent`, none otherwise (§6.2) |
+| 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent passed to `Repository::archive`, none otherwise (§6.2) |
 | 9 | DPAPI machine scope: any reader decrypts; constant entropy is no secret | Kept machine scope (ACL is the boundary, admins can be SYSTEM anyway); entropy dropped; ACL set before rename (§8) |
 | 10 | M1 too big; interop proof belonged earlier; `.bak` must be in the **committed** snapshot; VERIFYONLY ≠ CHECKDB | M1 shrunk, interop + CHECKDB in M1 acceptance, event log to M2, ACL round-trip gates M3 (§11) |
 | 11 | `[patch]` must yield one rustic_core for both crates | Pin by rev, commit lock, check the tree; since superseded by the fork (§9) |
