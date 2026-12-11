@@ -46,6 +46,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   preserve the supplied bytes, redact them in Debug output, and zeroize each owned
   password buffer on drop. Key material is redacted in debug output too, including
   `DecryptBackend` whatever its key type. The AES key type has no all-zero default.
+- `Credentials::Masterkey` holds 64 raw key bytes in a zeroizing buffer, constructed by
+  `Credentials::master_key`, replacing the restic `MasterKey` JSON shape for credentials.
+  `Key::from_bytes_checked` (`crypto/aespoly1305.rs`) still rejects an all-zero AES key,
+  MAC `k` or MAC `r`. `Repository::master_key()` returns a zeroizing copy via
+  `Key::bytes` so a caller can reopen the repository without reading key files or running
+  the KDF. The open still authenticates the config.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
 - `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
@@ -297,6 +303,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   rayon's global pool, so a paused index stream cannot starve a snapshot listing, and a
   panicking read ends the index stream with an error rather than a silently short
   stream. (Upstream sized every stage, and the repository reads, by the core count.)
+- The parallelism caps apply within each process. NAS-wide request limits belong to
+  server admission control, which can account for other clients and work still running
+  after a client times out.
 - No parent selection: the caller picks the parent. `Repository::archive` takes the
   parent snapshot (already read, e.g. by exact id with `Repository::get_snapshot`) or
   none. `ParentOptions` keeps only `skip_if_unchanged`, `ignore_ctime` and
@@ -327,3 +336,5 @@ in this directory, copied from upstream). hodd's changes are under the same term
   instead of the system zone, so tree bytes and ids do not depend on the host's zone or
   DST. restic writes the local offset but reads any. `ZonedDateTime` fields (snapshot
   times, key `created`) still carry the offset they were built with.
+- Updated to jiff 1.0's `ZonedDateTime` API for zoned timestamps and bumped `enum-map`
+  to 3.1.0 and `rstest` to 0.29.1.
