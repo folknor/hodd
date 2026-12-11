@@ -1,7 +1,7 @@
 # HF1 design: own the rustic code
 
-Settled with codex (spar session `01a26513-7caf-7550-b019-5b1be94fac00`). Link 1 has
-landed; links 2 and 3 build against this document.
+Settled with codex (spar session `01a26513-7caf-7550-b019-5b1be94fac00`). Links 1 and 2
+are implemented; link 3 builds against this document.
 
 ## Rulings
 
@@ -74,6 +74,38 @@ only them:
   `generic_attributes` with its `Eq`/`Ord` and `serde_json/raw_value`, cache,
   decrypt/packer/index, key/config/init.
 - Update `crates/hodd-repo/README.md` "Changes from upstream" with what went.
+
+#### Link 2 implementation
+
+The prune removed the listed commands and backends, their repository entry points and
+options, and code that only served those paths, including pack copying and repair-only
+pack header reads. Archive tree traversal and the worker's snapshot path audit remain.
+The local backend still runs its hooks with shell-word parsing. A regression test opens
+an encrypted hot-only config and checks that it is rejected. The upstream licenses and
+lint set remain, and the crate README records the changes.
+
+- Local path policy lives in hodd and is shared by backend construction and probing.
+  Accept bare or `local:` paths, including absolute drive paths with either slash
+  and UNC paths. Reject a colon before the first separator as an unsupported scheme
+  unless it denotes an absolute drive path or follows an explicit `local:` prefix.
+  This prevents routing `s3:bucket` to a local directory. On Unix, `/srv/repo:daily`,
+  `./repo:daily`, and `local:repo:daily` work, while bare `repo:daily` is ambiguous
+  and requires a path marker. Use `local:` to spell a drive-relative Windows path
+  explicitly. Parser tests cover these forms on the host.
+- Keep the `jiff` re-export because hodd already uses it. The worker sets the snapshot
+  producer from its own package version, so it remains correct if the binary and library
+  versions diverge. The library defaults the producer field to empty. The interop test
+  checks the raw snapshot value through stock restic. It restores the whole backed-up
+  data root directly and compares both files byte-for-byte. This avoids restoring
+  synthetic ancestors above the data root, whose absent ownership fields caused
+  stock restic's `lchown` to fail in the Linux user namespace. Use a writable
+  `RESTIC_CACHE_DIR` when the default cache is read-only.
+- `INSTA_UPDATE=no brokkr check` passed, and both ignored interop tests passed
+  with restic 0.20.0 and rest-server 0.15.0.
+  The Windows sweep cross-checks code on Linux; the Windows-only snapshot still
+  needs a Windows run.
+- No implementation work or open decisions carry over. Link 3 remains the small
+  independent verification and closeout described below.
 
 ### Link 3: green agent. Size: small.
 

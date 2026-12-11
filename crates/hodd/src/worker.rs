@@ -147,19 +147,21 @@ fn execute(job: &Job) -> Exit {
     let src = ShadowSource::new(job.roots.clone(), resolver, excludes);
     let notes = src.notes();
 
+    let program_version = format!("hodd {}", env!("CARGO_PKG_VERSION"));
     let mut snap_opts = SnapshotOptions::default()
         .host(job.host.clone())
-        .command(format!("hodd {}", env!("CARGO_PKG_VERSION")));
+        .command(program_version.clone());
     for t in &job.tags {
         snap_opts = match snap_opts.add_tags(t) {
             Ok(o) => o,
             Err(e) => return fatal(FatalKind::Other, e.display_log()),
         };
     }
-    let snap = match snap_opts.to_snapshot() {
+    let mut snap = match snap_opts.to_snapshot() {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
+    snap.program_version = program_version;
     // Never hodd-repo's own parent selection: explicit id or none (design §6.2 step 5).
     let parent_opts = match &job.parent {
         Some(id) => ParentOptions::default().parents(vec![id.clone()]),

@@ -311,6 +311,10 @@ vss = "off"
     // summary.error_count when it is zero, so a clean run has no such field.
     let raw = restic(&restic_url, &d.join("pw"), &["cat", "snapshot", id]);
     let snap: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(
+        snap["program_version"],
+        concat!("hodd ", env!("CARGO_PKG_VERSION"))
+    );
     assert!(snap["summary"].is_object(), "snapshot has a summary");
     assert!(snap["summary"].get("error_count").is_none());
     let tags: Vec<&str> = snap["tags"]
@@ -342,16 +346,17 @@ vss = "off"
     assert_eq!(nodes.len(), 2, "{tree}");
     assert!(nodes.iter().all(|n| n.get("generic_attributes").is_none()));
 
+    // Restore the backed-up root directly. Synthetic path ancestors have no
+    // ownership metadata, and restic's lchown can fail in a user namespace.
     let target = d.join("restore");
     restic(
         &restic_url,
         &d.join("pw"),
-        &["restore", id, "--target", target.to_str().unwrap()],
+        &["restore", &tree_ref, "--target", target.to_str().unwrap()],
     );
-    let restored = target.join(d.join("data").strip_prefix("/").unwrap());
-    assert_eq!(fs::read(restored.join("a.txt")).unwrap(), b"alpha2");
+    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"alpha2");
     assert_eq!(
-        fs::read(restored.join("sub/b.bin")).unwrap(),
+        fs::read(target.join("sub/b.bin")).unwrap(),
         vec![7u8; 3 << 20]
     );
 }

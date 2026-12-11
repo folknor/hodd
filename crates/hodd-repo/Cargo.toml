@@ -10,12 +10,6 @@ publish = false
 [lib]
 doctest = true
 
-[features]
-default = []
-cli = ["merge", "clap"]
-merge = ["dep:conflate"]
-clap = ["dep:clap"]
-
 [dependencies]
 # errors
 displaydoc = "0.2.5"
@@ -49,37 +43,22 @@ serde_derive = "1.0.228"
 serde_json.workspace = true
 serde_with = { version = "3.21.0", features = ["base64"] }
 
-# local source/destination
-cached = { version = "2.0.2", default-features = false, features = ["proc_macro"] }
-dunce = "1.0.5"
-filetime = "0.2.27"
-ignore = "0.4.25"
+# archive path handling
 path-dedot = "4.0.1"
-same-file = "1.0.6"
-walkdir = "2.5.0"
 
 # local backend (from rustic_backend)
 aho-corasick = "1.1.3"
-strum = { version = "0.28.0", features = ["derive"] }
+walkdir = "2.5.0"
 
 # cache
 cachedir = "0.3.1"
 dirs = "7.0.0"
 
-# cli support
-clap = { version = "4.5.57", optional = true, features = ["derive", "env", "wrap_help"] }
-conflate = { version = "0.3.3", optional = true }
-
-# vfs support
-runtime-format = "0.1.3"
-
 # other dependencies
-backon = "1.6.0"
 bytes.workspace = true
 bytesize = "2.3.1"
 ecow = "0.3.0"
 enum-map = "2.7.3"
-enumset = { version = "1.1.10", features = ["serde"] }
 gethostname = "1.1.0"
 itertools = "0.15.0"
 jiff.workspace = true
@@ -87,28 +66,16 @@ lockable = { version = "0.2.0", default-features = false }
 quick_cache = "0.7.0"
 sha2 = "0.11.0"
 shell-words = "1.1.1"
-smallvec = { version = "1.15.1", features = ["union"] }
+strum = { version = "0.28.0", features = ["derive"] }
 zstd = "0.14.3"
-
-[target.'cfg(not(windows))'.dependencies]
-# Unix-only users here; upstream declared it for every target.
-nix = { version = "0.32.0", default-features = false, features = ["user", "fs"] }
-
-[target.'cfg(not(any(windows, target_os="openbsd")))'.dependencies]
-xattr = "1"
 
 [dev-dependencies]
 anyhow.workspace = true
-flate2 = "1.1.9"
-globset.workspace = true
 insta = { version = "1.46.3", features = ["redactions", "ron"] }
 mockall = "0.15"
-pretty_assertions = "1.4.1"
 proptest = { version = "1.10.0", default-features = false, features = ["std"] }
 rstest = "0.28.0"
-tar = "0.4.44"
 tempfile.workspace = true
-toml.workspace = true
 
 # Upstream rustic_core's lint set, kept with the code.
 [lints.clippy]

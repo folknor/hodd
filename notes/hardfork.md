@@ -6,12 +6,9 @@ advisories among them, and we no longer track it or offer patches back. No looki
 
 ## HF1: Own the code, drop the rustic dependencies
 
-The rustic code now lives in `crates/hodd-repo` and nothing depends on crates.io
-`rustic_core`/`rustic_backend`; docs, patch and recreate steps are gone. Remaining: the
-crate still carries code hodd does not use (most commands, vfs, local source and
-destination, hot/cold, warm-up, the `clap`/`merge` features, rustic_backend's URL
-dispatch). Prune it, then verify; the plan and rulings are in `notes/HF1-design.md`
-(links 2 and 3).
+The rustic code lives in `crates/hodd-repo`. Links 1 and 2 cut over to the fork and
+pruned the unused commands and backends. Link 3 verifies the resulting tree and closes
+HF1. The plan and rulings are in `notes/HF1-design.md`.
 
 ## HF2: Upstream backlog sweep (after HF1)
 

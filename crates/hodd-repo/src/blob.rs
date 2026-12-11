@@ -5,17 +5,8 @@ use std::{cmp::Ordering, num::NonZeroU32};
 
 use enum_map::{Enum, EnumMap};
 use serde_derive::{Deserialize, Serialize};
-use smallvec::{SmallVec, smallvec};
 
 use crate::define_new_id_struct;
-
-pub(super) mod constants {
-    /// The maximum size of pack-part which is read at once from the backend.
-    /// (needed to limit the memory size used for large backends)
-    pub(crate) const LIMIT_PACK_READ: u32 = 40 * 1024 * 1024; // 40 MiB
-    /// The maximum size of holes which are still read when repacking
-    pub(crate) const MAX_HOLESIZE: u32 = 256 * 1024; // 256 kiB
-}
 
 /// All [`BlobType`]s which are supported by the repository
 pub const ALL_BLOB_TYPES: [BlobType; 2] = [BlobType::Tree, BlobType::Data];
@@ -60,32 +51,6 @@ impl BlobType {
 }
 
 pub type BlobTypeMap<T> = EnumMap<BlobType, T>;
-
-/// Initialize is a new trait to define the method `init()` for a [`BlobTypeMap`]
-pub trait Initialize<T: Default + Sized> {
-    /// Initialize a [`BlobTypeMap`] by processing a given function for each [`BlobType`]
-    fn init<F: FnMut(BlobType) -> T>(init: F) -> BlobTypeMap<T>;
-}
-
-impl<T: Default> Initialize<T> for BlobTypeMap<T> {
-    /// Initialize a [`BlobTypeMap`] by processing a given function for each [`BlobType`]
-    ///
-    /// # Arguments
-    ///
-    /// * `init` - The function to process for each [`BlobType`]
-    ///
-    /// # Returns
-    ///
-    /// A [`BlobTypeMap`] with the result of the function for each [`BlobType`]
-    fn init<F: FnMut(BlobType) -> T>(mut init: F) -> Self {
-        let mut btm = Self::default();
-        for i in 0..BlobType::LENGTH {
-            let bt = BlobType::from_usize(i);
-            btm[bt] = init(bt);
-        }
-        btm
-    }
-}
 
 define_new_id_struct!(BlobId, "blob");
 
@@ -155,115 +120,10 @@ impl BlobLocation {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct BlobLocations<T> {
-    pub offset: u32,
-    pub length: u32,
-    pub blobs: SmallVec<[(BlobLocation, T); 1]>,
-}
-
-impl<T: Eq + PartialEq> PartialOrd<Self> for BlobLocations<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: Eq> Ord for BlobLocations<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.offset.cmp(&other.offset)
-    }
-}
-
-impl<T> BlobLocations<T> {
-    pub fn length(&self) -> u32 {
-        self.blobs.iter().map(|bl| bl.0.length).sum()
-    }
-
-    pub fn from_blob_location(location: BlobLocation, target: T) -> Self {
-        Self {
-            offset: location.offset,
-            length: location.length,
-            blobs: smallvec![(location, target)],
-        }
-    }
-    pub fn can_coalesce(&self, other: &Self) -> bool {
-        // offsets and lengths stem from the index and are not trusted: never coalesce if they overflow
-        let (Some(end), Some(other_end)) = (
-            self.offset.checked_add(self.length),
-            other.offset.checked_add(other.length),
-        ) else {
-            return false;
-        };
-
-        // if the blobs are (almost) contiguous and we don't trespass the limit, blobs can be read in one partial read
-        other.offset >= end
-            && other.offset - end <= constants::MAX_HOLESIZE
-            && other_end - self.offset <= constants::LIMIT_PACK_READ
-    }
-
-    pub fn append(mut self, mut other: Self) -> Self {
-        self.length = other.offset + other.length - self.offset; // read till the end of other
-        self.blobs.append(&mut other.blobs);
-        self
-    }
-
-    #[allow(clippy::result_large_err)]
-    /// coalesce two `BlobLocations` if possible
-    pub fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
-        if self.can_coalesce(&other) {
-            Ok(self.append(other))
-        } else {
-            Err((self, other))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
-
-    #[rstest]
-    #[case(12, 123, 0, 123, None)] // second before first
-    #[case(12, 123, 12, 123, None)] // second overlaps
-    #[case(12, 123, 134, 123, None)] // second still overlaps
-    #[case(12, 123, 135, 123, Some(246))] // second contiguous to first => OK
-    #[case(12, 123, 136, 123, Some(247))] // small hole => OK
-    #[case(12, 123, 135 + constants::MAX_HOLESIZE, 123, Some(246 + constants::MAX_HOLESIZE))] // maximum hole => OK
-    #[case(12, 123, 136 + constants::MAX_HOLESIZE, 123, None)] // hole too large
-    #[case(12, constants::LIMIT_PACK_READ - 15, constants::LIMIT_PACK_READ - 3, 15, Some(constants::LIMIT_PACK_READ))] // maximum length
-    #[case(12, constants::LIMIT_PACK_READ - 15, constants::LIMIT_PACK_READ - 3, 16, None)] // exceeds limit to read
-    #[case(12, constants::LIMIT_PACK_READ - 15, constants::LIMIT_PACK_READ, 12, Some(constants::LIMIT_PACK_READ))] // maximum length with hole
-    #[case(12, constants::LIMIT_PACK_READ - 15, constants::LIMIT_PACK_READ + 1, 12, None)] // exceeds limit
-    #[case(u32::MAX - 10, 5, u32::MAX - 3, 2, Some(9))] // near the end of the u32 range => OK
-    #[case(u32::MAX - 10, 5, u32::MAX - 3, 4, None)] // end of second overflows u32
-    #[case(u32::MAX - 5, 10, u32::MAX, 1, None)] // end of first overflows u32
-    #[case(0, u32::MAX, u32::MAX, 1, None)] // end of second overflows u32
-    fn test_coalesce(
-        #[case] offset1: u32,
-        #[case] length1: u32,
-        #[case] offset2: u32,
-        #[case] length2: u32,
-        #[case] expected: Option<u32>,
-    ) {
-        // helper to create BlobLocations
-        let bl = |offset, length| {
-            BlobLocations::from_blob_location(
-                BlobLocation {
-                    offset,
-                    length,
-                    uncompressed_length: None,
-                },
-                (),
-            )
-        };
-
-        let coalesced_length = bl(offset1, length1)
-            .coalesce(bl(offset2, length2))
-            .ok()
-            .map(|bl| bl.length);
-        assert_eq!(coalesced_length, expected);
-    }
 
     #[rstest]
     #[case(0, None, 0)] // corrupt: shorter than the encryption overhead

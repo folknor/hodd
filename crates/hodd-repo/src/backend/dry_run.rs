@@ -63,7 +63,7 @@ impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
                 .map_err(|err|
                     RusticError::with_source(
                         ErrorKind::Internal,
-                        "Decoding zstd compressed data failed. This can happen if the data is corrupted. Please check the backend for corruption and try again. You can also try to run `rustic check` to check for corruption.",
+                        "Decoding zstd compressed data failed. This can happen if the data is corrupted. Please check the backend for corruption and try again. You can also run `restic check` to check for corruption.",
                         err
                         )
                 )
@@ -102,16 +102,6 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         length: u32,
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
-    }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        // Delegate to the underlying backend
-        self.be.warmup_path(tpe, id)
-    }
-
-    fn needs_warm_up(&self) -> bool {
-        // Delegate to the underlying backend
-        self.be.needs_warm_up()
     }
 }
 

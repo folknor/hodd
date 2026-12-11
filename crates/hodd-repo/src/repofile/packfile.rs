@@ -1,12 +1,8 @@
-use std::num::NonZeroU32;
-
-use binrw::{BinRead, BinWrite, io::Cursor};
-use log::trace;
+use binrw::{BinWrite, io::Cursor};
 
 use crate::{
-    backend::{FileType, decrypt::DecryptReadBackend},
-    blob::{BlobLocation, BlobType},
-    error::{ErrorKind, RusticError, RusticResult},
+    backend::FileType,
+    blob::BlobType,
     id::Id,
     impl_repoid,
     repofile::indexfile::{IndexBlob, IndexPack},
@@ -16,8 +12,6 @@ use crate::{
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 #[non_exhaustive]
 pub enum PackFileErrorKind {
-    /// Failed reading binary representation of the pack header: `{0:?}`
-    ReadingBinaryRepresentationFailed(binrw::Error),
     /// Failed writing binary representation of the pack header: `{0:?}`
     WritingBinaryRepresentationFailed(binrw::Error),
 }
@@ -36,8 +30,8 @@ pub(super) mod constants {
 }
 
 /// The length field within the pack header (which is the total length of the pack header)
-#[derive(BinWrite, BinRead, Debug, Clone, Copy)]
-#[brw(little)]
+#[derive(BinWrite, Debug, Clone, Copy)]
+#[bw(little)]
 pub struct PackHeaderLength(pub u32);
 
 impl PackHeaderLength {
@@ -49,26 +43,6 @@ impl PackHeaderLength {
     #[must_use]
     pub(crate) const fn from_u32(len: u32) -> Self {
         Self(len)
-    }
-
-    /// Convert this pack header length into a [`u32`]
-    #[must_use]
-    pub(crate) const fn to_u32(self) -> u32 {
-        self.0
-    }
-
-    /// Read pack header length from binary representation
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - The binary representation of the pack header length
-    ///
-    /// # Errors
-    ///
-    /// * If reading the binary representation failed
-    pub(crate) fn from_binary(data: &[u8]) -> PackFileResult<Self> {
-        let mut reader = Cursor::new(data);
-        Self::read(&mut reader).map_err(PackFileErrorKind::ReadingBinaryRepresentationFailed)
     }
 
     /// Generate the binary representation of the pack header length
@@ -85,11 +59,11 @@ impl PackHeaderLength {
 }
 
 /// An entry in the pack header
-#[derive(BinRead, BinWrite, Debug, Clone, Copy)]
-#[brw(little)]
+#[derive(BinWrite, Debug, Clone, Copy)]
+#[bw(little)]
 pub enum HeaderEntry {
     /// Entry for an uncompressed data blob
-    #[brw(magic(0u8))]
+    #[bw(magic(0u8))]
     Data {
         /// Lengths within a packfile
         len: u32,
@@ -98,7 +72,7 @@ pub enum HeaderEntry {
     },
 
     /// Entry for an uncompressed tree blob
-    #[brw(magic(1u8))]
+    #[bw(magic(1u8))]
     Tree {
         /// Lengths within a packfile
         len: u32,
@@ -107,7 +81,7 @@ pub enum HeaderEntry {
     },
 
     /// Entry for a compressed data blob
-    #[brw(magic(2u8))]
+    #[bw(magic(2u8))]
     CompData {
         /// Lengths within a packfile
         len: u32,
@@ -118,7 +92,7 @@ pub enum HeaderEntry {
     },
 
     /// Entry for a compressed tree blob
-    #[brw(magic(3u8))]
+    #[bw(magic(3u8))]
     CompTree {
         /// Lengths within a packfile
         len: u32,
@@ -167,188 +141,9 @@ impl HeaderEntry {
             Self::CompData { .. } | Self::CompTree { .. } => Self::ENTRY_LEN_COMPRESSED,
         }
     }
-
-    /// Convert this header entry into a [`BlobLocation`]
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - The offset of the blob
-    fn into_location(self, offset: u32) -> BlobLocation {
-        match self {
-            Self::Data { len, .. } | Self::Tree { len, .. } => BlobLocation {
-                offset,
-                length: len,
-                uncompressed_length: None,
-            },
-            Self::CompData { len, len_data, .. } | Self::CompTree { len, len_data, .. } => {
-                BlobLocation {
-                    offset,
-                    length: len,
-                    uncompressed_length: NonZeroU32::new(len_data),
-                }
-            }
-        }
-    }
-
-    /// Convert this header entry into a [`IndexBlob`]
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - The offset of the blob
-    fn into_blob(self, offset: u32) -> IndexBlob {
-        match self {
-            Self::Tree { id, .. } | Self::CompTree { id, .. } => IndexBlob {
-                id: id.into(),
-                tpe: BlobType::Tree,
-                location: self.into_location(offset),
-            },
-            Self::Data { id, .. } | Self::CompData { id, .. } => IndexBlob {
-                id: id.into(),
-                tpe: BlobType::Data,
-                location: self.into_location(offset),
-            },
-        }
-    }
 }
 
-/// Header of the pack file
-#[derive(Debug, Clone)]
-pub struct PackHeader(pub Vec<IndexBlob>);
-
-impl PackHeader {
-    /// Create a new [`PackHeader`] from a [`IndexPack`]
-    ///
-    /// # Arguments
-    ///
-    /// * `pack` - The binary representation of the pack header
-    ///
-    /// # Errors
-    ///
-    /// * If reading the binary representation failed
-    pub(crate) fn from_binary(pack: &[u8]) -> PackFileResult<Self> {
-        let mut reader = Cursor::new(pack);
-        let mut offset = 0;
-        let mut blobs = Vec::new();
-        loop {
-            let blob = match HeaderEntry::read(&mut reader) {
-                Ok(entry) => entry.into_blob(offset),
-                Err(err) if err.is_eof() => break,
-                Err(err) => return Err(PackFileErrorKind::ReadingBinaryRepresentationFailed(err)),
-            };
-            offset += blob.location.length;
-            blobs.push(blob);
-        }
-        Ok(Self(blobs))
-    }
-
-    /// Read the pack header directly from a packfile using the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `id` - The id of the packfile
-    /// * `size_hint` - The size hint for the pack header
-    /// * `pack_size` - The size of the packfile
-    ///
-    /// # Errors
-    ///
-    /// * If reading the binary representation failed
-    /// * If the header length is too large
-    /// * If the header length does not match the header contents
-    /// * If the pack size computed from the header does not match the real pack file size
-    pub(crate) fn from_file(
-        be: &impl DecryptReadBackend,
-        id: PackId,
-        size_hint: Option<u32>,
-        pack_size: u32,
-    ) -> RusticResult<Self> {
-        // guess the header size from size_hint and pack_size
-        // If the guess is too small, we have to re-read. If the guess is too large, we have to have read too much
-        // but this should normally not matter too much. So we try to overguess here...
-        let size_guess = size_hint.unwrap_or(0);
-
-        // read (guessed) header + length field
-        let read_size = size_guess + constants::LENGTH_LEN;
-        let offset = pack_size - read_size;
-        let mut data = be.read_partial(FileType::Pack, &id, false, offset, read_size)?;
-
-        // get header length from the file
-        let size_real = PackHeaderLength::from_binary(&data.split_off(size_guess as usize))
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Reading pack header length failed",
-                    err,
-                )
-            })?
-            .to_u32();
-        trace!("header size: {size_real}");
-
-        if size_real + constants::LENGTH_LEN > pack_size {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "Read header length `{size_real}` + `{length}` is larger than `{pack_size}`!",
-            )
-            .attach_context("size_real", size_real.to_string())
-            .attach_context("pack_size", pack_size.to_string())
-            .attach_context("length", constants::LENGTH_LEN.to_string()));
-        }
-
-        // now read the header
-        let data = if size_real <= size_guess {
-            // header was already read
-            data.split_off((size_guess - size_real) as usize)
-        } else {
-            // size_guess was too small; we have to read again
-            let offset = pack_size - size_real - constants::LENGTH_LEN;
-            be.read_partial(FileType::Pack, &id, false, offset, size_real)?
-        };
-
-        let header = Self::from_binary(&be.decrypt(&data)?).map_err(|err| {
-            RusticError::with_source(ErrorKind::Internal, "Reading pack header failed.", err)
-        })?;
-
-        if header.size() != size_real {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "Read header length doesn't match header contents!",
-            )
-            .attach_context("size_real", size_real.to_string())
-            .attach_context("size_computed", header.size().to_string()));
-        }
-
-        if header.pack_size() != pack_size {
-            return Err(RusticError::new(
-                ErrorKind::Internal,
-                "pack size `{size_computed}` computed from header doesn't match real pack file size `{size_real}`!",
-            )
-            .attach_context("size_real", pack_size.to_string())
-            .attach_context("size_computed", header.pack_size().to_string()));
-        }
-
-        Ok(header)
-    }
-
-    /// Convert this [`PackHeader`] into a [`Vec`] of [`IndexBlob`]s
-    // Clippy lint: Destructor for [`PackHeader`] cannot be evaluated at compile time
-    #[allow(clippy::missing_const_for_fn)]
-    #[must_use]
-    pub(crate) fn into_blobs(self) -> Vec<IndexBlob> {
-        self.0
-    }
-
-    /// Calculate the pack header size from the contained blobs
-    fn size(&self) -> u32 {
-        PackHeaderRef(&self.0).size()
-    }
-
-    /// Calculate the pack size from the contained blobs
-    fn pack_size(&self) -> u32 {
-        PackHeaderRef(&self.0).pack_size()
-    }
-}
-
-/// As [`PackHeader`], but utilizing a reference instead
+/// Pack header entries borrowed from an index pack.
 #[derive(Debug, Clone)]
 pub struct PackHeaderRef<'a>(pub &'a [IndexBlob]);
 

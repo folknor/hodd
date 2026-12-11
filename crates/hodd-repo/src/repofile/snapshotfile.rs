@@ -1,29 +1,20 @@
 pub mod grouping;
-mod modification;
-
-pub use modification::SnapshotModification;
 
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Display},
-    ops::Index,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use derive_setters::Setters;
-use dunce::canonicalize;
 use gethostname::gethostname;
 use itertools::Itertools;
 use jiff::{Span, Unit, Zoned};
 use log::{info, warn};
-use path_dedot::ParseDot;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
-
-#[cfg(feature = "clap")]
-use clap::ValueHint;
 
 use crate::{
     Id,
@@ -44,10 +35,6 @@ pub enum SnapshotFileErrorKind {
     NonUnicodePath(PathBuf),
     /// value `{0:?}` not allowed
     ValueNotAllowed(String),
-    /// removing dots from paths failed: `{0:?}`
-    RemovingDotsFromPathFailed(std::io::Error),
-    /// canonicalizing path `{0:?}` failed: `{1:?}`
-    CanonicalizingPathFailed(PathBuf, std::io::Error),
 }
 
 pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
@@ -65,62 +52,39 @@ pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
 ///
 /// The preferred way is to use [`SnapshotFile::from_options`] to create a `SnapshotFile` for a new backup.
 #[serde_as]
-#[cfg_attr(feature = "merge", derive(conflate::Merge))]
-#[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[derive(Deserialize, Serialize, Clone, Default, Debug, Setters)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 #[setters(into)]
 #[non_exhaustive]
 pub struct SnapshotOptions {
     /// Label snapshot with given label
-    #[cfg_attr(feature = "clap", clap(long, value_name = "LABEL"))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub label: Option<String>,
 
     /// Tags to add to snapshot (can be specified multiple times)
     #[serde_as(as = "Vec<DisplayFromStr>")]
-    #[cfg_attr(feature = "clap", clap(long = "tag", value_name = "TAG[,TAG,..]"))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
     pub tags: Vec<StringList>,
 
     /// Add description to snapshot
-    #[cfg_attr(feature = "clap", clap(long, value_name = "DESCRIPTION"))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub description: Option<String>,
 
     /// Add description to snapshot from file
-    #[cfg_attr(
-        feature = "clap",
-        clap(long, value_name = "FILE", conflicts_with = "description", value_hint = ValueHint::FilePath)
-    )]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub description_from: Option<PathBuf>,
 
     /// Set the backup time manually (e.g. "2021-01-21 14:15:23+0000")
-    #[cfg_attr(feature = "clap", clap(long,value_parser = RusticTime::parse_system))]
     #[serde_as(as = "Option<RusticTime>")]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub time: Option<Zoned>,
 
     /// Mark snapshot as uneraseable
-    #[cfg_attr(feature = "clap", clap(long, conflicts_with = "delete_after"))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
     pub delete_never: bool,
 
     /// Mark snapshot to be deleted after given duration (e.g. 10d)
-    #[cfg_attr(feature = "clap", clap(long, value_name = "DURATION"))]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub delete_after: Option<Span>,
 
     /// Set the host name manually
-    #[cfg_attr(feature = "clap", clap(long, value_name = "NAME"))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub host: Option<String>,
 
     /// Set the backup command manually
-    #[cfg_attr(feature = "clap", clap(long))]
-    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub command: Option<String>,
 }
 
@@ -418,11 +382,7 @@ impl Default for SnapshotFile {
     fn default() -> Self {
         Self {
             time: Zoned::now(),
-            program_version: {
-                let project_version =
-                    option_env!("PROJECT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-                format!("rustic {project_version}")
-            },
+            program_version: String::new(),
             parent: Option::default(),
             parents: Vec::default(),
             tree: TreeId::default(),
@@ -549,7 +509,7 @@ impl SnapshotFile {
     ///
     /// # Note
     ///
-    /// This is the preferred way to create a new [`SnapshotFile`] to be used within [`crate::Repository::backup`].
+    /// This is the preferred way to create a new [`SnapshotFile`] to be used within [`crate::Repository::archive`].
     pub fn from_options(opts: &SnapshotOptions) -> RusticResult<Self> {
         let hostname = if let Some(host) = &opts.host {
             host.clone()
@@ -995,35 +955,6 @@ impl SnapshotFile {
         }
     }
 
-    /// Modifies the snapshot according to a [`SnapshotModification`].
-    ///
-    /// # Arguments
-    ///
-    /// * `modification` - The modification(s) to make
-    ///
-    /// # Returns
-    ///
-    /// `true` if the snapshot was changed.
-    ///
-    /// # Errors
-    /// if reading a description from a file failed
-    pub fn modify(&mut self, modification: &SnapshotModification) -> RusticResult<bool> {
-        modification.apply_to(self)
-    }
-
-    /// Clear ids which are not saved by the copy command (and not compared when checking if snapshots already exist in the copy target)
-    ///
-    /// # Arguments
-    ///
-    /// * `sn` - The snapshot to clear the ids from
-    #[must_use]
-    pub(crate) fn clear_ids(mut sn: Self) -> Self {
-        sn.id = SnapshotId::default();
-        sn.parent = None;
-        sn.parents = Vec::new();
-        sn
-    }
-
     /// Convenience method to get parent snapshots which are stored in the `parent` or `parents` field.
     #[must_use]
     pub fn get_parents(&self) -> &[SnapshotId] {
@@ -1192,123 +1123,6 @@ impl<'str> IntoIterator for &'str StringList {
     }
 }
 
-/// `PathList` is a rustic-internal list of `PathBuf`s. It is used in the [`crate::Repository::backup`] command.
-#[derive(Default, Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
-pub struct PathList(Vec<PathBuf>);
-
-impl Display for PathList {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
-            .iter()
-            .map(|p| p.to_string_lossy())
-            .format(",")
-            .fmt(f)
-    }
-}
-
-impl<T: Into<PathBuf>> FromIterator<T> for PathList {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        Self(iter.into_iter().map(T::into).collect())
-    }
-}
-
-impl Index<usize> for PathList {
-    type Output = PathBuf;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        &self.0[index]
-    }
-}
-
-impl PathList {
-    /// Create a `PathList` from a String containing a single path
-    /// Note: for multiple paths, use `PathList::from_iter`.
-    ///
-    /// # Arguments
-    ///
-    /// * `source` - The String to parse
-    ///
-    /// # Errors
-    ///
-    /// * no errors can occur here
-    /// * [`RusticResult`] is used for consistency and future compatibility
-    pub fn from_string(source: &str) -> RusticResult<Self> {
-        Ok(Self(vec![source.into()]))
-    }
-
-    /// Number of paths in the `PathList`.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns whether the `PathList` is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.len() == 0
-    }
-
-    /// Clone the internal `Vec<PathBuf>`.
-    #[must_use]
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.0.clone()
-    }
-
-    /// Sanitize paths: Parse dots, absolutize if needed and merge paths.
-    ///
-    /// # Errors
-    ///
-    /// * If removing dots from path failed
-    /// * If canonicalizing path failed
-    pub fn sanitize(mut self) -> SnapshotFileResult<Self> {
-        for path in &mut self.0 {
-            *path = sanitize_dot(path)?;
-        }
-        if self.0.iter().any(|p| p.is_absolute()) {
-            self.0 = self
-                .0
-                .into_iter()
-                .map(|p| {
-                    canonicalize(&p)
-                        .map_err(|err| SnapshotFileErrorKind::CanonicalizingPathFailed(p, err))
-                })
-                .collect::<Result<_, _>>()?;
-        }
-        Ok(self.merge())
-    }
-
-    /// Merge paths: Sort and remove duplicates
-    #[must_use]
-    pub fn merge(self) -> Self {
-        let mut paths = self.0;
-        // sort paths
-        paths.sort_unstable();
-        // remove duplicates
-        paths.dedup();
-        Self(paths)
-    }
-}
-
-// helper function to sanitize paths containing dots
-fn sanitize_dot(path: &Path) -> SnapshotFileResult<PathBuf> {
-    if path == Path::new(".") || path == Path::new("./") {
-        return Ok(PathBuf::from("."));
-    }
-
-    let path = if path.starts_with("./") {
-        path.strip_prefix("./").unwrap()
-    } else {
-        path
-    };
-
-    let path = path
-        .parse_dot()
-        .map_err(SnapshotFileErrorKind::RemovingDotsFromPathFailed)?
-        .to_path_buf();
-
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Arc};
@@ -1326,20 +1140,6 @@ mod tests {
     use bytes::Bytes;
     use jiff::{Timestamp, tz::TimeZone};
     use rstest::rstest;
-
-    #[rstest]
-    #[case(".", ".")]
-    #[case("./", ".")]
-    #[case("test", "test")]
-    #[case("test/", "test")]
-    #[case("./test", "test")]
-    #[case("./test/", "test")]
-    fn sanitize_dot_cases(#[case] input: &str, #[case] expected: &str) {
-        let path = Path::new(input);
-        let expected = PathBuf::from(expected);
-
-        assert_eq!(expected, sanitize_dot(path).unwrap());
-    }
 
     #[rstest]
     #[case("abc", vec!["abc".to_string()])]
@@ -1363,32 +1163,6 @@ mod tests {
         let expected = StringList::from_str("abc,def")?;
         assert_eq!(snap.tags, expected);
         Ok(())
-    }
-
-    #[rstest]
-    #[case(vec![], "")]
-    #[case(vec!["test"], "test")]
-    #[case(vec!["test", "test", "test"], "test,test,test")]
-    fn test_display_path_list_passes(#[case] input: Vec<&str>, #[case] expected: &str) {
-        let path_list = PathList::from_iter(input);
-        let result = path_list.to_string();
-        assert_eq!(expected, &result);
-    }
-
-    #[test]
-    fn path_list_sanitize_error_includes_path() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let missing_path = tempdir.path().join("missing");
-
-        let err = PathList::from_iter([missing_path.clone()])
-            .sanitize()
-            .unwrap_err();
-
-        assert!(err.to_string().contains(&format!("{missing_path:?}")));
-        assert!(matches!(
-            err,
-            SnapshotFileErrorKind::CanonicalizingPathFailed(path, _) if path == missing_path
-        ));
     }
 
     fn fake_snapshot_file_with_id_time(

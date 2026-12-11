@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroU32,
-    sync::{Arc, RwLock},
+    sync::RwLock,
     thread::scope,
     time::{Duration, SystemTime},
 };
@@ -13,15 +13,11 @@ use log::warn;
 use pariter::IteratorExt;
 
 use crate::{
-    Progress,
-    backend::{
-        BytesList, FileType,
-        decrypt::{DecryptFullBackend, DecryptWriteBackend},
-    },
-    blob::{BlobId, BlobLocation, BlobLocations, BlobType},
+    backend::{BytesList, FileType, decrypt::DecryptWriteBackend},
+    blob::{BlobId, BlobType},
     crypto::{CryptoKey, hasher::hash_reader},
     error::{ErrorKind, RusticError, RusticResult},
-    index::{IndexEntry, indexer::SharedIndexer},
+    index::indexer::SharedIndexer,
     repofile::{
         configfile::ConfigFile,
         indexfile::IndexPack,
@@ -74,10 +70,6 @@ pub struct PackSizer {
     size_limit: u32,
     /// The current size of a pack file.
     current_size: u64,
-    /// The minimum pack size tolerance in percent before a repack is triggered.
-    min_packsize_tolerate_percent: u32,
-    /// The maximum pack size tolerance in percent before a repack is triggered.
-    max_packsize_tolerate_percent: u32,
 }
 
 impl PackSizer {
@@ -95,36 +87,11 @@ impl PackSizer {
     #[must_use]
     pub fn from_config(config: &ConfigFile, blob_type: BlobType, current_size: u64) -> Self {
         let (default_size, grow_factor, size_limit) = config.packsize(blob_type);
-        let (min_packsize_tolerate_percent, max_packsize_tolerate_percent) =
-            config.packsize_ok_percents();
         Self {
             default_size,
             grow_factor,
             size_limit,
             current_size,
-            min_packsize_tolerate_percent,
-            max_packsize_tolerate_percent,
-        }
-    }
-
-    /// Creates a new `PackSizer` with a fixed size
-    ///
-    /// # Arguments
-    ///
-    /// * `size` - The fixed size to use.
-    ///
-    /// # Returns
-    ///
-    /// A new `PackSizer`.
-    #[must_use]
-    pub fn fixed(size: u32) -> Self {
-        Self {
-            default_size: size,
-            grow_factor: 0,
-            size_limit: size,
-            current_size: 0,
-            min_packsize_tolerate_percent: 100,
-            max_packsize_tolerate_percent: 100,
         }
     }
 
@@ -143,42 +110,6 @@ impl PackSizer {
         size.min(self.size_limit).min(constants::MAX_SIZE)
     }
 
-    /// Evaluates whether the given size is not too small or too large
-    ///
-    /// # Arguments
-    ///
-    /// * `size` - The size to check
-    #[must_use]
-    pub fn size_ok(&self, size: u32) -> bool {
-        !self.is_too_small(size) && !self.is_too_large(size)
-    }
-
-    /// Evaluates whether the given size is too small
-    ///
-    /// # Arguments
-    ///
-    /// * `size` - The size to check
-    #[must_use]
-    pub fn is_too_small(&self, size: u32) -> bool {
-        let target_size = self.pack_size();
-        // Note: we cast to u64 so that no overflow can occur in the multiplications
-        u64::from(size) * 100
-            < u64::from(target_size) * u64::from(self.min_packsize_tolerate_percent)
-    }
-
-    /// Evaluates whether the given size is too large
-    ///
-    /// # Arguments
-    ///
-    /// * `size` - The size to check
-    #[must_use]
-    pub fn is_too_large(&self, size: u32) -> bool {
-        let target_size = self.pack_size();
-        // Note: we cast to u64 so that no overflow can occur in the multiplications
-        u64::from(size) * 100
-            > u64::from(target_size) * u64::from(self.max_packsize_tolerate_percent)
-    }
-
     /// Adds the given size to the current size.
     ///
     /// # Arguments
@@ -195,26 +126,17 @@ impl PackSizer {
 
 /// The `Packer` is responsible for packing blobs into pack files.
 ///
-/// # Type Parameters
-///
-/// * `BE` - The backend type.
 #[allow(missing_debug_implementations)]
 #[allow(clippy::struct_field_names)]
 #[derive(Clone)]
-pub struct Packer<BE: DecryptWriteBackend> {
-    /// The raw packer wrapped in an `Arc` and `RwLock`.
-    // This is a hack: raw_packer and indexer are only used in the add_raw() method.
-    // TODO: Refactor as actor, like the other add() methods
-    raw_packer: Arc<RwLock<RawPacker<BE>>>,
-    /// The shared indexer containing the backend.
-    indexer: SharedIndexer<BE>,
+pub struct Packer {
     /// The sender to send blobs to the raw packer.
     sender: Sender<(Bytes, BlobId)>,
     /// The receiver to receive the status from the raw packer.
     finish: Receiver<RusticResult<PackerStats>>,
 }
 
-impl<BE: DecryptWriteBackend> Packer<BE> {
+impl Packer {
     /// Creates a new `Packer`.
     ///
     /// # Type Parameters
@@ -234,24 +156,22 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
     /// * If sending the message to the raw packer fails.
     /// * If converting the data length to u64 fails
     #[allow(clippy::unnecessary_wraps)]
-    pub fn new(
+    pub fn new<BE: DecryptWriteBackend>(
         be: BE,
         blob_type: BlobType,
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
     ) -> RusticResult<Self> {
-        let raw_packer = Arc::new(RwLock::new(RawPacker::new(
+        let raw_packer = RwLock::new(RawPacker::new(
             be.clone(),
             blob_type,
             indexer.clone(),
             pack_sizer,
-        )));
+        ));
 
         let (tx, rx) = bounded(0);
         let (finish_tx, finish_rx) = bounded::<RusticResult<PackerStats>>(0);
         let packer = Self {
-            raw_packer: raw_packer.clone(),
-            indexer: indexer.clone(),
             sender: tx,
             finish: finish_rx,
         };
@@ -312,38 +232,6 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
             .attach_context("id", id.to_hex().to_string())
         })?;
         Ok(())
-    }
-
-    /// Adds the already encrypted (and maybe compressed) blob to the packfile
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - The blob data
-    /// * `id` - The blob id
-    /// * `data_len` - The length of the blob data
-    /// * `uncompressed_length` - The length of the blob data before compression
-    /// * `size_limit` - The size limit for the pack file
-    ///
-    /// # Errors
-    ///
-    /// * If the blob is already present in the index
-    /// * If sending the message to the raw packer fails.
-    fn add_raw(
-        &self,
-        data: Bytes,
-        id: &BlobId,
-        data_len: u64,
-        uncompressed_length: Option<NonZeroU32>,
-    ) -> RusticResult<()> {
-        // only add if this blob is not present
-        if self.indexer.read().unwrap().has(id) {
-            Ok(())
-        } else {
-            self.raw_packer
-                .write()
-                .unwrap()
-                .add_raw(data, id, data_len, uncompressed_length)
-        }
     }
 
     /// Finalizes the packer and does cleanup
@@ -874,307 +762,5 @@ impl Actor {
         drop(self.sender);
         // wait for items in channel to be processed
         self.finish.recv().unwrap()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CopyPackBlobs {
-    pub pack_id: PackId,
-    pub locations: BlobLocations<BlobId>,
-}
-
-impl CopyPackBlobs {
-    pub fn from_index_entry(entry: IndexEntry, id: BlobId) -> Self {
-        Self {
-            pack_id: entry.pack,
-            locations: BlobLocations::from_blob_location(entry.location, id),
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
-    /// coalesce two `RepackBlobs` if possible
-    pub fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
-        if self.pack_id == other.pack_id && self.locations.can_coalesce(&other.locations) {
-            Ok(Self {
-                pack_id: self.pack_id,
-                locations: self.locations.append(other.locations),
-            })
-        } else {
-            Err((self, other))
-        }
-    }
-}
-
-/// The `BlobCopier` is responsible for copying or repacking blobs into pack files.
-///
-/// # Type Parameters
-///
-/// * `BE` - The backend to read from.
-#[allow(missing_debug_implementations)]
-pub struct BlobCopier<BE>
-where
-    BE: DecryptFullBackend,
-{
-    /// The backend to read from.
-    be_src: BE,
-    /// The packer to write to.
-    packer: Packer<BE>,
-    /// the blob type
-    blob_type: BlobType,
-}
-
-impl<BE: DecryptFullBackend> BlobCopier<BE> {
-    /// Creates a new `BlobCopier`.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `BE` - The backend to read from.
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from.
-    /// * `blob_type` - The blob type.
-    /// * `indexer` - The indexer to write to.
-    /// * `config` - The config file.
-    /// * `total_size` - The total size of the pack file.
-    ///
-    /// # Errors
-    ///
-    /// * If the Packer could not be created
-    pub fn new(
-        be_src: BE,
-        be_dst: BE,
-        blob_type: BlobType,
-        indexer: SharedIndexer<BE>,
-        pack_sizer: PackSizer,
-    ) -> RusticResult<Self> {
-        let packer = Packer::new(be_dst, blob_type, indexer, pack_sizer)?;
-        Ok(Self {
-            be_src,
-            packer,
-            blob_type,
-        })
-    }
-
-    /// Adds the blob to the packfile without any check
-    ///
-    /// # Arguments
-    ///
-    /// * `pack_id` - The pack id
-    /// * `blob` - The blob to add
-    ///
-    /// # Errors
-    ///
-    /// * If the blob could not be added
-    /// * If reading the blob from the backend fails
-    pub fn copy_fast(&self, pack_blobs: CopyPackBlobs, p: &Progress) -> RusticResult<()> {
-        let offset = pack_blobs.locations.offset;
-        let data = self.be_src.read_partial(
-            FileType::Pack,
-            &pack_blobs.pack_id,
-            self.blob_type.is_cacheable(),
-            offset,
-            pack_blobs.locations.length,
-        )?;
-
-        // TODO: write in parallel
-        for (blob, blob_id) in pack_blobs.locations.blobs {
-            let slice = get_blob_slice(&data, offset, &blob, &blob_id, &pack_blobs.pack_id)?;
-            self.packer
-                .add_raw(
-                    Bytes::copy_from_slice(slice),
-                    &blob_id,
-                    u64::from(blob.length),
-                    blob.uncompressed_length,
-                )
-                .map_err(|err| {
-                    err.overwrite_kind(ErrorKind::Internal)
-                        .prepend_guidance_line(
-                            "Failed to fast-add (unchecked) blob `{blob_id}` to packfile.",
-                        )
-                        .attach_context("blob_id", blob_id.to_string())
-                })?;
-            p.inc(blob.length.into());
-        }
-
-        Ok(())
-    }
-
-    /// Adds the blob to the packfile
-    ///
-    /// # Arguments
-    ///
-    /// * `pack_id` - The pack id
-    /// * `blob` - The blob to add
-    ///
-    /// # Errors
-    ///
-    /// * If the blob could not be added
-    /// * If reading the blob from the backend fails
-    pub fn copy(&self, pack_blobs: CopyPackBlobs, p: &Progress) -> RusticResult<()> {
-        let offset = pack_blobs.locations.offset;
-        let read_data = self.be_src.read_partial(
-            FileType::Pack,
-            &pack_blobs.pack_id,
-            self.blob_type.is_cacheable(),
-            offset,
-            pack_blobs.locations.length,
-        )?;
-
-        // TODO: write in parallel
-        for (blob, blob_id) in pack_blobs.locations.blobs {
-            let slice = get_blob_slice(&read_data, offset, &blob, &blob_id, &pack_blobs.pack_id)?;
-            let data = self
-                .be_src
-                .read_encrypted_from_partial(slice, blob.uncompressed_length)?;
-
-            self.packer.add(data, blob_id).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Failed to add blob to packfile.",
-                    err,
-                )
-            })?;
-            p.inc(blob.length.into());
-        }
-
-        Ok(())
-    }
-
-    /// Finalizes the repacker and returns the stats
-    pub fn finalize(self) -> RusticResult<PackerStats> {
-        self.packer.finalize()
-    }
-}
-
-pub(crate) fn get_blob_slice<'a>(
-    data: &'a [u8],
-    offset: u32,
-    blob: &BlobLocation,
-    blob_id: &BlobId,
-    pack_id: &PackId,
-) -> RusticResult<&'a [u8]> {
-    let rel_start = blob
-        .offset
-        .checked_sub(offset)
-        .and_then(|s| usize::try_from(s).ok());
-    let rel_end = blob
-        .offset
-        .checked_add(blob.length)
-        .and_then(|e| e.checked_sub(offset))
-        .and_then(|e| usize::try_from(e).ok());
-
-    match (rel_start, rel_end) {
-        (Some(start), Some(end)) if start <= end => {
-            if let Some(slice) = data.get(start..end) {
-                return Ok(slice);
-            }
-        }
-        _ => {}
-    }
-
-    Err(RusticError::new(
-        ErrorKind::Repository,
-        "Malformed blob location or truncated pack data for `{blob_id}` in pack `{pack_id}`.",
-    )
-    .attach_context("blob_id", blob_id.to_string())
-    .attach_context("pack_id", pack_id.to_string())
-    .attach_context("blob_offset", blob.offset.to_string())
-    .attach_context("blob_length", blob.length.to_string())
-    .attach_context("read_offset", offset.to_string())
-    .attach_context("read_length", data.len().to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use insta::assert_ron_snapshot;
-
-    #[test]
-    fn pack_sizers() {
-        let config = ConfigFile {
-            treepack_size_limit: Some(5 * 1024 * 1024),
-            ..Default::default()
-        };
-        let mut pack_sizers = [
-            PackSizer::from_config(&config, BlobType::Tree, 0),
-            PackSizer::from_config(&config, BlobType::Data, 0),
-            PackSizer::fixed(12345),
-        ];
-
-        let output: Vec<_> = [
-            0,
-            10,
-            1000,
-            100_000,
-            100_000,
-            100_000,
-            10_000_000,
-            10_000_000,
-            1_000_000_000,
-            1_000_000_000,
-        ]
-        .into_iter()
-        .map(|i| {
-            pack_sizers
-                .iter_mut()
-                .map(|ps| {
-                    ps.add_size(i);
-                    (ps.current_size, ps.pack_size())
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-        assert_ron_snapshot!(output);
-    }
-
-    #[test]
-    fn test_get_blob_slice() {
-        let dummy_data = vec![0u8; 100];
-        let blob_id = BlobId::default();
-        let pack_id = PackId::default();
-
-        // Valid inside range
-        let blob = BlobLocation {
-            offset: 10,
-            length: 20,
-            uncompressed_length: None,
-        };
-        let slice = get_blob_slice(&dummy_data, 10, &blob, &blob_id, &pack_id).unwrap();
-        assert_eq!(slice.len(), 20);
-
-        // Valid with non-zero base offset
-        let blob = BlobLocation {
-            offset: 25,
-            length: 15,
-            uncompressed_length: None,
-        };
-        let slice = get_blob_slice(&dummy_data, 10, &blob, &blob_id, &pack_id).unwrap();
-        assert_eq!(slice.len(), 15);
-
-        // Underflow: blob.offset < offset
-        let blob = BlobLocation {
-            offset: 5,
-            length: 20,
-            uncompressed_length: None,
-        };
-        assert!(get_blob_slice(&dummy_data, 10, &blob, &blob_id, &pack_id).is_err());
-
-        // Out of bounds: blob ends past data length
-        let blob = BlobLocation {
-            offset: 10,
-            length: 105,
-            uncompressed_length: None,
-        };
-        assert!(get_blob_slice(&dummy_data, 10, &blob, &blob_id, &pack_id).is_err());
-
-        // Overflow: blob.offset + length overflows u32
-        let blob = BlobLocation {
-            offset: u32::MAX - 5,
-            length: 10,
-            uncompressed_length: None,
-        };
-        assert!(get_blob_slice(&dummy_data, 0, &blob, &blob_id, &pack_id).is_err());
     }
 }

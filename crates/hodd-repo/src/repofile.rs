@@ -161,9 +161,6 @@ pub use {
     configfile::{Chunker, ConfigFile},
     indexfile::{IndexBlob, IndexFile, IndexId, IndexPack},
     keyfile::{KeyFile, KeyId, MasterKey},
-    packfile::{HeaderEntry, PackHeader, PackHeaderLength, PackHeaderRef, PackId},
-    snapshotfile::{
-        DeleteOption, PathList, SnapshotFile, SnapshotId, SnapshotModification, SnapshotSummary,
-        StringList,
-    },
+    packfile::{HeaderEntry, PackHeaderLength, PackHeaderRef, PackId},
+    snapshotfile::{DeleteOption, SnapshotFile, SnapshotId, SnapshotSummary, StringList},
 };

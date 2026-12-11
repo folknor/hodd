@@ -12,99 +12,36 @@ This section gives a brief overview of the primary types in this crate:
 
 The main type is the [`Repository`] type which describes a way to access a repository.
 It can be in different states and allows - depending on the state - various high-level
-actions to be performed on the repository like listing snapshots, backing up or restoring.
+actions to be performed on the repository like listing snapshots and archiving data.
 
 Besides this, various `*Option` types exist which allow to specify options for accessing a
 [`Repository`] or for the methods used within a [`Repository`]. Those types usually offer
 setter methods as well as implement [`serde::Serialize`] and [`serde::Deserialize`].
 
-Other main types are typically result types obtained by [`Repository`] methods which sometimes
-are also needed as input for other [`Repository`] method, like computing a [`PrunePlan`] and
-performing it.
-
 There are also lower level data types which represent the stored repository format or
 help accessing/writing it. Those are collected in the [`repofile`] module. These types typically
 implement [`serde::Serialize`] and [`serde::Deserialize`].
 
-# Example - initialize a repository, backup to it and get snapshots
+# Example - initialize a local repository
 
 ```rust
-    use hodd_repo::{backends::BackendOptions, repofile::MasterKey, BackupOptions, ConfigOptions, Credentials,
-        KeyOptions, PathList, Repository, RepositoryOptions, SnapshotOptions,
-    };
+use std::sync::Arc;
+use hodd_repo::{
+    ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+    backends::LocalBackend, repofile::MasterKey,
+};
 
-    // Initialize the repository in a temporary dir
-    let repo_dir = tempfile::tempdir().unwrap();
+let dir = tempfile::tempdir().unwrap();
+let backend = LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap();
+let backends = RepositoryBackends::new(Arc::new(backend));
+let credentials = Credentials::Masterkey(MasterKey::new());
 
-    let repo_opts = RepositoryOptions::default();
-     // In real life, make sure to save this credential!
-    let credentials = Credentials::Masterkey(MasterKey::new());
-
-    // Initialize Backends
-    let backends = BackendOptions::default()
-        .repository(repo_dir.path().to_str().unwrap())
-        .to_backends()
-        .unwrap();
-
-    let key_opts = KeyOptions::default();
-
-    let config_opts = ConfigOptions::default();
-
-    let _repo = Repository::new(&repo_opts, &backends)
-        .unwrap()
-        .init(&credentials, &key_opts, &config_opts)
-        .unwrap();
-
-    // We could have used _repo directly, but open the repository again to show how to open it...
-    let repo = Repository::new(&repo_opts, &backends).unwrap().open(&credentials).unwrap();
-
-    // Get all snapshots from the repository
-    let snaps = repo.get_all_snapshots().unwrap();
-    // Should be zero, as the repository has just been initialized
-    assert_eq!(snaps.len(), 0);
-
-    // Turn repository state to indexed (for backup):
-    let repo = repo.to_indexed_ids().unwrap();
-
-    // Pre-define the snapshot-to-backup
-    let snap = SnapshotOptions::default()
-        .add_tags("tag1,tag2").unwrap()
-        .to_snapshot().unwrap();
-
-    // Specify backup options and source
-    let backup_opts = BackupOptions::default();
-    let source = PathList::from_string("src").unwrap().sanitize().unwrap();
-
-    // run the backup and return the snapshot pointing to the backup'ed data.
-    let snap = repo.backup(&backup_opts, &source, snap).unwrap();
-    // assert_eq!(&snap.paths, ["src"]);
-
-    // Get all snapshots from the repository
-    let snaps = repo.get_all_snapshots().unwrap();
-    // Should now be 1, we just created a snapshot
-    assert_eq!(snaps.len(), 1);
-
-    assert_eq!(snaps[0], snap);
+let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+    .unwrap()
+    .init(&credentials, &KeyOptions::default(), &ConfigOptions::default())
+    .unwrap();
+assert!(repo.get_all_snapshots().unwrap().is_empty());
 ```
-
-# Crate features
-
-This crate exposes a few features for controlling dependency usage.
-
-- **cli** - Enables support for CLI features by enabling `clap` and `merge`
-  features. *This feature is disabled by default*.
-
-- **clap** - Enables a dependency on the `clap` crate and enables parsing from
-  the commandline. *This feature is disabled by default*.
-
-- **merge** - Enables support for merging multiple values into one, which
-  enables the `conflate` dependency. This is needed for parsing commandline
-  arguments and merging them into one (e.g. `config`). *This feature is disabled
-  by default*.
-
-- **webdav** - Enables a dependency on the `dav-server` and `futures` crate.
-  This enables us to run a `WebDAV` server asynchronously on the commandline.
-  *This feature is disabled by default*.
 */
 
 // Workspace lints don't seem to work for this?
@@ -126,48 +63,21 @@ pub(crate) mod progress;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
 pub(crate) mod repository;
-/// Virtual File System support - allows to act on the repository like on a file system
-pub mod vfs;
 
 // re-export jiff
 pub use jiff;
 
-// rustic_core Public API
 pub use crate::{
     backend::{
         ALL_FILE_TYPES, BytesList, FileType, ReadBackend, ReadSource, ReadSourceEntry,
         ReadSourceOpen, RepositoryBackends, WriteBackend,
-        childstdout::ChildStdoutSource,
         decrypt::{compression_level_range, max_compression_level},
-        ignore::{LocalSource, LocalSourceFilterOptions, LocalSourceSaveOptions},
-        local_destination::LocalDestination,
-        node::{
-            last_modified_node,
-            modification::{
-                BlockdevOption, DevIdOption, NodeModification, TimeOption, XattrOption,
-            },
-        },
-        stdin::StdinSource,
     },
-    blob::{
-        BlobId, DataId, PackedId,
-        tree::{
-            FindMatches, FindNode, TreeId, TreeStreamerOptions as LsOptions, excludes::Excludes,
-            rewrite::RewriteTreesOptions,
-        },
-    },
+    blob::{BlobId, DataId, PackedId, tree::TreeId},
     commands::{
         backup::{BackupOptions, ParentOptions},
-        check::{CheckOptions, CheckResults, ReadSubsetOption},
         config::ConfigOptions,
-        copy::CopySnapshot,
-        forget::{ForgetGroup, ForgetGroups, ForgetSnapshot, KeepOptions},
         key::KeyOptions,
-        prune::{LimitOption, PruneOptions, PrunePlan, PruneStats},
-        repair::{index::RepairIndexOptions, snapshots::RepairSnapshotsOptions},
-        repoinfo::{BlobInfo, IndexInfos, PackInfo, RepoFileInfo, RepoFileInfos},
-        restore::{FileDirStats, RestoreOptions, RestorePlan, RestoreStats},
-        rewrite::RewriteOptions,
     },
     error::{ErrorKind, RusticError, RusticResult, Severity, Status},
     id::{HexId, Id},
@@ -176,13 +86,12 @@ pub use crate::{
         RusticProgress,
     },
     repofile::snapshotfile::{
-        PathList, SnapshotOptions, StringList,
-        grouping::{Group, Grouped, SnapshotGroup, SnapshotGroupCriterion},
+        SnapshotOptions, StringList,
+        grouping::{SnapshotGroup, SnapshotGroupCriterion},
     },
     repository::{
         IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
         IndexedTreesStatus, Open, OpenStatus, Repository, RepositoryOptions,
-        command_input::{CommandInput, CommandInputErrorKind},
-        credentials::{CredentialOptions, Credentials},
+        credentials::Credentials,
     },
 };

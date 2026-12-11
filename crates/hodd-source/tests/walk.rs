@@ -4,12 +4,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use hodd_repo::backends::BackendOptions;
+use hodd_repo::backends::LocalBackend;
 use hodd_repo::repofile::NodeType;
 use hodd_repo::{
     BackupOptions, ConfigOptions, Credentials, KeyOptions, ParentOptions, ReadSource, Repository,
-    RepositoryOptions, SnapshotOptions,
+    RepositoryBackends, RepositoryOptions, SnapshotOptions,
 };
 use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
 
@@ -120,10 +121,8 @@ fn blocked_root_is_an_error() {
 fn archive_records_original_paths() {
     let fix = fixture();
     let repo_dir = tempfile::tempdir().unwrap();
-    let backends = BackendOptions::default()
-        .repository(repo_dir.path().to_str().unwrap())
-        .to_backends()
-        .unwrap();
+    let backend = LocalBackend::new(repo_dir.path().to_str().unwrap(), []).unwrap();
+    let backends = RepositoryBackends::new(Arc::new(backend));
     let creds = Credentials::password("test");
     let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
         .unwrap()

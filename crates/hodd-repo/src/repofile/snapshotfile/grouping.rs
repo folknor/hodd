@@ -5,12 +5,11 @@ use std::{
 };
 
 use derive_setters::Setters;
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::{
-    ForgetSnapshot, StringList,
+    StringList,
     repofile::{
         SnapshotFile,
         snapshotfile::{SnapshotFileErrorKind, SnapshotFileResult},
@@ -203,109 +202,6 @@ impl SnapshotGroup {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
-    }
-}
-
-pub trait Grouping {
-    type GroupKey: PartialEq + Ord + fmt::Debug;
-    type Criterion: Copy;
-    fn get_group(&self, c: Self::Criterion) -> Self::GroupKey;
-}
-
-impl Grouping for SnapshotFile {
-    type GroupKey = SnapshotGroup;
-    type Criterion = SnapshotGroupCriterion;
-    fn get_group(&self, c: Self::Criterion) -> Self::GroupKey {
-        SnapshotGroup::from_snapshot(self, c)
-    }
-}
-
-impl Grouping for ForgetSnapshot {
-    type GroupKey = SnapshotGroup;
-    type Criterion = SnapshotGroupCriterion;
-    fn get_group(&self, c: Self::Criterion) -> Self::GroupKey {
-        SnapshotGroup::from_snapshot(&self.snapshot, c)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-/// A group is a `Vec` of items with identical `group_key`
-pub struct Group<T: Grouping> {
-    /// The key for this group
-    pub group_key: T::GroupKey,
-    /// The items of the group
-    pub items: Vec<T>,
-}
-
-impl<T: Grouping> Group<T>
-where
-    T::GroupKey: Default,
-{
-    /// A group where `group_key` is the default for this group key
-    #[must_use]
-    pub fn default_group(items: Vec<T>) -> Self {
-        Self {
-            group_key: T::GroupKey::default(),
-            items,
-        }
-    }
-}
-
-#[derive(Debug)]
-/// A grouped list of items
-pub struct Grouped<T: Grouping> {
-    /// The criterion used for groupung
-    pub criterion: T::Criterion,
-    /// The groups
-    pub groups: Vec<Group<T>>,
-}
-
-impl<T: Grouping> Grouped<T> {
-    /// Create a new empty group of snapshots
-    #[must_use]
-    pub fn new(criterion: T::Criterion) -> Self {
-        Self {
-            criterion,
-            groups: Vec::new(),
-        }
-    }
-
-    /// Crate a group of items by grouping them with `criterion`
-    #[must_use]
-    pub fn from_items(mut items: Vec<T>, criterion: T::Criterion) -> Self {
-        items.sort_unstable_by_key(|item| item.get_group(criterion));
-        let mut groups = Vec::new();
-        for (group, snaps) in &items.into_iter().chunk_by(|item| item.get_group(criterion)) {
-            groups.push(Group {
-                group_key: group,
-                items: snaps.collect(),
-            });
-        }
-        Self { criterion, groups }
-    }
-
-    /// Update the group using `update` on the `Vec` of items
-    ///
-    /// # Errors
-    ///
-    /// * If `update` returns an error
-    pub fn try_update_with<E>(
-        self,
-        update: impl FnOnce(Vec<T>) -> Result<Vec<T>, E>,
-    ) -> Result<Self, E> {
-        let crit = self.criterion;
-        let items = update(self.into())?;
-        Ok(Self::from_items(items, crit))
-    }
-}
-
-impl<T: Grouping> From<Grouped<T>> for Vec<T> {
-    fn from(value: Grouped<T>) -> Self {
-        value
-            .groups
-            .into_iter()
-            .flat_map(|group| group.items)
-            .collect()
     }
 }
 

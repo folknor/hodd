@@ -115,19 +115,6 @@ pub trait ReadIndex {
         self.get_id(BlobType::Tree, &BlobId::from(**id))
     }
 
-    /// Get a data blob from the index
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the data blob
-    ///
-    /// # Returns
-    ///
-    /// The [`IndexEntry`] of the data blob if it exists otherwise `None`
-    fn get_data(&self, id: &DataId) -> Option<IndexEntry> {
-        self.get_id(BlobType::Data, &BlobId::from(**id))
-    }
-
     /// Check if the index contains the given tree
     ///
     /// # Arguments

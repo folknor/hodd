@@ -56,11 +56,6 @@ use std::{
     fmt::{self, Display},
 };
 
-pub(crate) mod constants {
-    pub const DEFAULT_DOCS_URL: &str = "https://rustic.cli.rs/docs/errors/";
-    pub const DEFAULT_ISSUE_URL: &str = "https://github.com/rustic-rs/rustic_core/issues/new";
-}
-
 /// Result type that is being returned from methods that can fail and thus have [`RusticError`]s.
 pub type RusticResult<T, E = Box<RusticError>> = Result<T, E>;
 
@@ -146,7 +141,7 @@ pub enum ErrorKind {
 
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
-/// Errors that can result from rustic.
+/// Errors from hodd repository operations.
 pub struct RusticError {
     /// The kind of the error.
     kind: ErrorKind,
@@ -190,11 +185,7 @@ pub struct RusticError {
 impl Display for RusticError {
     #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "`rustic_core` experienced an error related to `{}`.",
-            self.kind
-        )?;
+        writeln!(f, "hodd encountered an error related to `{}`.", self.kind)?;
 
         writeln!(f)?;
         writeln!(f, "Message:")?;
@@ -223,14 +214,8 @@ impl Display for RusticError {
             context
         };
 
-        if let Some(code) = &self.error_code {
-            let default_docs_url = EcoString::from(constants::DEFAULT_DOCS_URL);
-            let docs_url = self
-                .docs_url
-                .as_ref()
-                .unwrap_or(&default_docs_url)
-                .to_string();
-
+        if let (Some(code), Some(docs_url)) = (&self.error_code, &self.docs_url) {
+            let docs_url = docs_url.to_string();
             // If the docs_url doesn't end with a slash, add one.
             let docs_url = if docs_url.ends_with('/') {
                 docs_url
@@ -251,23 +236,17 @@ impl Display for RusticError {
         }
 
         if self.ask_report {
-            let default_issue_url = EcoString::from(constants::DEFAULT_ISSUE_URL);
-            let new_issue_url = self.new_issue_url.as_ref().unwrap_or(&default_issue_url);
-
             writeln!(f)?;
 
-            writeln!(
-                f,
-                "We believe this is a bug, please report it by opening an issue at:"
-            )?;
-            writeln!(f, "{new_issue_url}")?;
-            writeln!(f)?;
-            writeln!(
-                f,
-                "If you can, please attach an anonymized debug log to the issue."
-            )?;
-            writeln!(f)?;
-            writeln!(f, "Thank you for helping us improve rustic!")?;
+            writeln!(f, "This may be a bug in hodd.")?;
+            if let Some(url) = &self.new_issue_url {
+                writeln!(f, "Report it at {url}")?;
+                writeln!(f)?;
+                writeln!(
+                    f,
+                    "If you can, please attach an anonymized debug log to the issue."
+                )?;
+            }
         }
 
         writeln!(f)?;

@@ -9,22 +9,18 @@ use crate::{
     repository::{Open, Repository},
 };
 
-#[cfg_attr(feature = "clap", derive(clap::Parser))]
 #[derive(Debug, Clone, Default, Setters)]
 #[setters(into)]
 #[non_exhaustive]
 /// Options for the `key` command. These are used when creating a new key.
 pub struct KeyOptions {
     /// Set 'hostname' in public key information
-    #[cfg_attr(feature = "clap", clap(long))]
     pub hostname: Option<String>,
 
     /// Set 'username' in public key information
-    #[cfg_attr(feature = "clap", clap(long))]
     pub username: Option<String>,
 
     /// Add 'created' date in public key information
-    #[cfg_attr(feature = "clap", clap(long))]
     pub with_created: bool,
 }
 

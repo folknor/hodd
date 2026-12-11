@@ -27,8 +27,6 @@ pub enum IndexType {
     Full,
     /// Index only Ids for data blobs (+ full information for tree blobs)
     DataIds,
-    /// Index only trees.
-    OnlyTrees,
 }
 
 // TODO: add documentation!
@@ -91,17 +89,11 @@ impl IndexCollector {
 
         collector.0[BlobType::Tree].entries = EntriesVariants::FullEntries(Vec::new());
         collector.0[BlobType::Data].entries = match tpe {
-            IndexType::OnlyTrees => EntriesVariants::None,
             IndexType::DataIds => EntriesVariants::Ids(Vec::new()),
             IndexType::Full => EntriesVariants::FullEntries(Vec::new()),
         };
 
         collector
-    }
-
-    #[must_use]
-    pub fn tree_packs(&self) -> &Vec<(PackId, u32)> {
-        &self.0[BlobType::Tree].packs
     }
 
     // Turns Collector into an index by sorting the entries by ID.
@@ -330,7 +322,7 @@ mod tests {
 
     #[test]
     fn all_index_types() -> RusticResult<()> {
-        for it in [IndexType::OnlyTrees, IndexType::DataIds, IndexType::Full] {
+        for it in [IndexType::DataIds, IndexType::Full] {
             let index = index(it);
 
             let id = "0000000000000000000000000000000000000000000000000000000000000000".parse()?;
@@ -368,7 +360,7 @@ mod tests {
 
     #[test]
     fn only_trees() -> RusticResult<()> {
-        let index = index(IndexType::OnlyTrees);
+        let index = index(IndexType::DataIds).drop_data();
 
         let id = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
         assert!(!index.has(BlobType::Data, &id));

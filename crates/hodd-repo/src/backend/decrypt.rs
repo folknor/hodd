@@ -14,7 +14,7 @@ use crate::{
     crypto::{CryptoKey, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
-    repofile::{RepoFile, RepoId},
+    repofile::RepoFile,
 };
 
 /// The maximum compression level allowed by zstd
@@ -316,56 +316,6 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
         self.hash_write_full_uncompressed(F::TYPE, &data)
     }
 
-    /// Saves the given list of files.
-    ///
-    /// # Arguments
-    ///
-    /// * `list` - The list of files to save.
-    /// * `p` - The progress bar.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be serialized to json.
-    fn save_list<'a, F: RepoFile, I: ExactSizeIterator<Item = &'a F> + Send>(
-        &self,
-        list: I,
-        p: Progress,
-    ) -> RusticResult<()> {
-        p.set_length(list.len() as u64);
-        list.par_bridge().try_for_each(|file| -> RusticResult<_> {
-            _ = self.save_file(file)?;
-            p.inc(1);
-            Ok(())
-        })?;
-        p.finish();
-        Ok(())
-    }
-
-    /// Deletes the given list of files.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the files.
-    /// * `cacheable` - Whether the files should be cached.
-    /// * `list` - The list of files to delete.
-    /// * `p` - The progress bar.
-    fn delete_list<'a, ID: RepoId, I: ExactSizeIterator<Item = &'a ID> + Send>(
-        &self,
-        cacheable: bool,
-        list: I,
-        p: Progress,
-    ) -> RusticResult<()> {
-        p.set_length(list.len() as u64);
-        list.par_bridge().try_for_each(|id| -> RusticResult<_> {
-            self.remove(ID::TYPE, id, cacheable)?;
-            p.inc(1);
-            Ok(())
-        })?;
-
-        p.finish();
-        Ok(())
-    }
-
     /// Sets the compression level to use for zstd.
     ///
     /// # Arguments
@@ -466,7 +416,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
                 return Err(
                     RusticError::new(
                         ErrorKind::Verification,
-                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also try to run `rustic check --read-data` to check for corruption. This may take a long time.",
+                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
                     ).attach_error_code("C003")
                 );
             }
@@ -519,7 +469,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
                 return Err(
                     RusticError::new(
                         ErrorKind::Verification,
-                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also try to run `rustic check --read-data` to check for corruption. This may take a long time.",
+                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
                     ).attach_error_code("C003")
                 );
             }
@@ -656,16 +606,6 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         length: u32,
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
-    }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        // Delegate to the underlying backend
-        self.be.warmup_path(tpe, id)
-    }
-
-    fn needs_warm_up(&self) -> bool {
-        // Delegate to the underlying backend
-        self.be.needs_warm_up()
     }
 }
 

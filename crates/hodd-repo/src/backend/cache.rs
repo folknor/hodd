@@ -191,18 +191,6 @@ impl ReadBackend for CachedBackend {
             self.be.read_partial(tpe, id, cacheable, offset, length)
         }
     }
-    fn needs_warm_up(&self) -> bool {
-        self.be.needs_warm_up()
-    }
-
-    fn warm_up(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
-        self.be.warm_up(tpe, id)
-    }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        // Delegate to the underlying backend
-        self.be.warmup_path(tpe, id)
-    }
 }
 
 impl WriteBackend for CachedBackend {

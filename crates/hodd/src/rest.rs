@@ -285,10 +285,6 @@ impl ReadBackend for RestBackend {
         })
         .map_err(backoff_error)
     }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        self.url(tpe, id).map(|u| u.to_string()).unwrap_or_default()
-    }
 }
 
 impl WriteBackend for RestBackend {

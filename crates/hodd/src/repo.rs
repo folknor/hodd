@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use hodd_repo::backends::BackendOptions;
+use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
     Credentials, OpenStatus, ProgressBars, Repository, RepositoryBackends, RepositoryOptions,
     RusticError, WriteBackend,
@@ -14,19 +14,16 @@ use hodd_repo::{
 use crate::exit::Exit;
 use crate::rest::{Probe, RestBackend, probe_config, redact};
 
-/// `rest:...` goes to hodd's REST backend, anything else to hodd-repo's local one.
+/// Open the backend selected by the repository location.
 pub fn backends(url: &str, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
     if let Some(rest) = url.strip_prefix("rest:") {
         let be: Arc<dyn WriteBackend> =
             Arc::new(RestBackend::new(rest, options).map_err(|e| anyhow!(e.display_log()))?);
-        return Ok(RepositoryBackends::new(be, None));
+        return Ok(RepositoryBackends::new(be));
     }
-    let local = url.strip_prefix("local:").unwrap_or(url);
-    BackendOptions::default()
-        .repository(local)
-        .options(options.clone())
-        .to_backends()
-        .map_err(|e| anyhow!(e.display_log()))
+    let local = LocalBackend::new(local_path(url)?, options.clone())
+        .map_err(|e| anyhow!(e.display_log()))?;
+    Ok(RepositoryBackends::new(Arc::new(local)))
 }
 
 /// Repository existence, classified for exit codes (docs/design.md §7).
@@ -42,7 +39,7 @@ pub fn probe(url: &str, options: &BTreeMap<String, String>) -> Result<(), (Exit,
             Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
         };
     }
-    let local = Path::new(url.strip_prefix("local:").unwrap_or(url));
+    let local = Path::new(local_path(url).map_err(|e| (Exit::Fatal, e.to_string()))?);
     if local.join("config").is_file() {
         Ok(())
     } else {
@@ -51,6 +48,22 @@ pub fn probe(url: &str, options: &BTreeMap<String, String>) -> Result<(), (Exit,
             format!("repository {} does not exist", local.display()),
         ))
     }
+}
+
+/// A colon before the first path separator introduces a scheme, except in an
+/// absolute Windows drive path. `local:` explicitly accepts any path.
+fn local_path(url: &str) -> Result<&str> {
+    if let Some(path) = url.strip_prefix("local:") {
+        return Ok(path);
+    }
+    let first = url.split(['/', '\\']).next().unwrap_or_default();
+    if let Some((scheme, _)) = first.split_once(':') {
+        let drive = matches!(url.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        if !drive {
+            return Err(anyhow!("unsupported repository scheme {scheme:?}"));
+        }
+    }
+    Ok(url)
 }
 
 pub fn options(cache_dir: Option<PathBuf>) -> RepositoryOptions {
@@ -80,4 +93,33 @@ pub fn open<P: ProgressBars>(
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
         .and_then(|r| r.open(&Credentials::password(password)))
         .map_err(|e| (classify(&e), e.display_log()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_repository_paths() {
+        for path in [
+            "repo",
+            r"C:\repo",
+            "C:/repo",
+            r"\\server\share\repo",
+            "/srv/repo:daily",
+            "./repo:daily",
+        ] {
+            assert_eq!(local_path(path).unwrap(), path);
+        }
+        assert_eq!(local_path("local:repo:daily").unwrap(), "repo:daily");
+    }
+
+    #[test]
+    fn unsupported_schemes_are_fatal_in_backend_and_probe() {
+        let options = BTreeMap::new();
+        for url in ["s3:bucket", "s3:/bucket", "s3://bucket", "repo:daily"] {
+            assert!(backends(url, &options).is_err());
+            assert!(matches!(probe(url, &options), Err((Exit::Fatal, _))));
+        }
+    }
 }

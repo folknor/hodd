@@ -23,3 +23,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `serde_json` is built with `raw_value`.
 - Crate renamed; imports, doctests and insta snapshot names follow.
 - `rustic_backend`'s URL dispatch lost its feature-gated backends.
+- Removed the upstream repository maintenance, reporting, restore and VFS operations and
+  their supporting tree, pack and index code. Removed local source scanning, stdin and
+  command sources, hot/cold and warm-up support, and CLI-only features and dependencies.
+  The archive path still writes the same format. It retains both chunkers, parent
+  resolution, tree lookup, and the node attribute fields.
+- Removed the upstream backend selector. hodd chooses REST or local storage and passes
+  local options directly to `LocalBackend`. The post-create and post-delete hooks still
+  parse shell words and run the resulting command directly.
+- Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
+  open. Retained the `jiff` re-export for hodd's existing callers.
+- The hodd worker sets the snapshot's producer version from the executable package version.
+  The library leaves the producer field empty by default. Error text identifies hodd and
+  carries no default upstream documentation or issue destination.

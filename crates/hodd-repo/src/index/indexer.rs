@@ -39,7 +39,7 @@ where
     /// The time the indexer was created.
     created: SystemTime,
     /// The set of indexed blob ids.
-    indexed: Option<BTreeSet<BlobId>>,
+    indexed: BTreeSet<BlobId>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -58,26 +58,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             file: IndexFile::default(),
             count: 0,
             created: SystemTime::now(),
-            indexed: Some(BTreeSet::new()),
-        }
-    }
-
-    /// Creates a new `Indexer` without an index.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `BE` - The backend type.
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to write to.
-    pub fn new_unindexed(be: BE) -> Self {
-        Self {
-            be,
-            file: IndexFile::default(),
-            count: 0,
-            created: SystemTime::now(),
-            indexed: None,
+            indexed: BTreeSet::new(),
         }
     }
 
@@ -130,11 +111,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     pub fn add(&mut self, pack: IndexPack) -> RusticResult<()> {
         self.count += pack.blobs.len();
 
-        if let Some(indexed) = &mut self.indexed {
-            for blob in &pack.blobs {
-                _ = indexed.insert(blob.id);
-            }
-        }
+        self.indexed.extend(pack.blobs.iter().map(|blob| blob.id));
 
         self.file.add(pack);
 
@@ -156,8 +133,6 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     ///
     /// * `id` - The id to check.
     pub fn has(&self, id: &BlobId) -> bool {
-        self.indexed
-            .as_ref()
-            .is_some_and(|indexed| indexed.contains(id))
+        self.indexed.contains(id)
     }
 }

@@ -11,9 +11,11 @@ use bytes::Bytes;
 use log::{debug, error, trace, warn};
 use walkdir::WalkDir;
 
+use crate::repository::command_input::CommandInput;
+
 use crate::{
-    ALL_FILE_TYPES, BytesList, CommandInput, ErrorKind, FileType, Id, ReadBackend, RusticError,
-    RusticResult, WriteBackend,
+    ALL_FILE_TYPES, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
+    WriteBackend,
 };
 
 /// A local backend.
@@ -393,12 +395,6 @@ impl ReadBackend for LocalBackend {
         })?;
 
         Ok(vec.into())
-    }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        // For local backends, we can provide the filesystem path as the warmup path
-        // though warmup is not typically needed for local storage
-        self.path(tpe, id).to_string_lossy().to_string()
     }
 }
 

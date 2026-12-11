@@ -31,9 +31,6 @@ pub(super) mod constants {
     /// The default maximum targeted pack size.
     pub(super) const DEFAULT_SIZE_LIMIT: u32 = u32::MAX;
 
-    /// The default minimum percentage of targeted pack size.
-    pub(super) const DEFAULT_MIN_PERCENTAGE: u32 = 30;
-
     /// The default (average) size of a chunk = 1 MiB.
     pub(super) const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
     /// The default minimum size of a chunk = 512 kiB.
@@ -226,23 +223,6 @@ impl ConfigFile {
                     .unwrap_or(constants::DEFAULT_SIZE_LIMIT),
             ),
         }
-    }
-
-    /// Get pack size toleration limits
-    ///
-    /// # Returns
-    ///
-    ///
-    #[must_use]
-    pub fn packsize_ok_percents(&self) -> (u32, u32) {
-        (
-            self.min_packsize_tolerate_percent
-                .unwrap_or(constants::DEFAULT_MIN_PERCENTAGE),
-            match self.max_packsize_tolerate_percent {
-                None | Some(0) => u32::MAX,
-                Some(percent) => percent,
-            },
-        )
     }
 
     /// Get the chunker

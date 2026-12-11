@@ -1,16 +1,8 @@
 //! Module for backend related functionality.
 pub(crate) mod cache;
-pub(crate) mod childstdout;
 pub(crate) mod decrypt;
 pub(crate) mod dry_run;
-pub(crate) mod hotcold;
-pub(crate) mod ignore;
-// filetime::set_symlink_file_times is deprecated in favour of std::fs::set_times_nofollow.
-#[allow(deprecated)]
-pub(crate) mod local_destination;
 pub(crate) mod node;
-pub(crate) mod stdin;
-pub(crate) mod warm_up;
 
 use std::{io::Read, ops::Deref, path::PathBuf, sync::Arc};
 
@@ -23,23 +15,9 @@ use mockall::mock;
 
 use serde_derive::{Deserialize, Serialize};
 
-use crate::{
-    backend::node::{Metadata, Node, NodeType},
-    error::RusticResult,
-    id::Id,
-};
+use crate::{backend::node::Node, error::RusticResult, id::Id};
 
-/// [`BackendErrorKind`] describes the errors that can be returned by the various Backends
-#[derive(thiserror::Error, Debug, displaydoc::Display)]
-#[non_exhaustive]
-pub enum BackendErrorKind {
-    /// Path is not allowed: `{0:?}`
-    PathNotAllowed(PathBuf),
-}
-
-pub(crate) type BackendResult<T> = Result<T, BackendErrorKind>;
-
-/// All [`FileType`]s which are located in separated directories
+/// All repository file types.
 pub const ALL_FILE_TYPES: [FileType; 4] = [
     FileType::Key,
     FileType::Snapshot,
@@ -157,46 +135,6 @@ pub trait ReadBackend: Send + Sync + 'static {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes>;
-
-    /// Get the warmup path for the given file type and id.
-    ///
-    /// This method returns a string representing the backend-specific path or identifier
-    /// for a file, which can be used as input to external warm-up commands. Unlike the
-    /// `path()` method which may have different return types for different backends,
-    /// this method must always return a string that can be passed to external programs.
-    ///
-    /// This is primarily used for warming up files in cold storage before they are
-    /// accessed, where the warm-up command needs to know the specific backend path
-    /// or identifier to request from the storage service.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Returns
-    ///
-    /// A string containing the backend-specific path or identifier for the file.
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String;
-
-    /// Specify if the backend needs a warming-up of files before accessing them.
-    fn needs_warm_up(&self) -> bool {
-        false
-    }
-
-    /// Warm-up the given file.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be read.
-    fn warm_up(&self, _tpe: FileType, _id: &Id) -> RusticResult<()> {
-        Ok(())
-    }
 }
 
 /// Trait for Searching in a backend.
@@ -415,7 +353,6 @@ mock! {
             offset: u32,
             length: u32,
         ) -> RusticResult<Bytes>;
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String;
     }
 
     impl WriteBackend for Backend {
@@ -467,16 +404,6 @@ impl ReadBackend for Arc<dyn WriteBackend> {
         self.deref()
             .read_partial(tpe, id, cacheable, offset, length)
     }
-
-    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
-        self.deref().warmup_path(tpe, id)
-    }
-    fn needs_warm_up(&self) -> bool {
-        self.deref().needs_warm_up()
-    }
-    fn warm_up(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
-        self.deref().warm_up(tpe, id)
-    }
 }
 
 impl std::fmt::Debug for dyn WriteBackend {
@@ -500,23 +427,6 @@ pub struct ReadSourceEntry<O> {
 
     /// Information about how to open the entry.
     pub open: Option<O>,
-}
-
-impl<O> ReadSourceEntry<O> {
-    fn from_path(path: PathBuf, open: Option<O>) -> BackendResult<Self> {
-        let node = Node::new_node(
-            path.file_name()
-                .ok_or_else(|| BackendErrorKind::PathNotAllowed(path.clone()))?,
-            NodeType::File,
-            Metadata::default(),
-        );
-        Ok(Self { path, node, open })
-    }
-
-    /// Turn this into a tree entry
-    pub fn as_tree_entry(self) -> (PathBuf, Node) {
-        (self.path, self.node)
-    }
 }
 
 /// Trait for backends that can read and open sources.
@@ -580,9 +490,6 @@ pub trait ReadSource: Sync + Send {
 pub struct RepositoryBackends {
     /// The main repository of this [`RepositoryBackends`].
     repository: Arc<dyn WriteBackend>,
-
-    /// The hot repository of this [`RepositoryBackends`].
-    repo_hot: Option<Arc<dyn WriteBackend>>,
 }
 
 impl RepositoryBackends {
@@ -591,23 +498,13 @@ impl RepositoryBackends {
     /// # Arguments
     ///
     /// * `repository` - The main repository of this [`RepositoryBackends`].
-    /// * `repo_hot` - The hot repository of this [`RepositoryBackends`].
-    pub fn new(repository: Arc<dyn WriteBackend>, repo_hot: Option<Arc<dyn WriteBackend>>) -> Self {
-        Self {
-            repository,
-            repo_hot,
-        }
+    pub fn new(repository: Arc<dyn WriteBackend>) -> Self {
+        Self { repository }
     }
 
     /// Returns the repository of this [`RepositoryBackends`].
     #[must_use]
     pub fn repository(&self) -> Arc<dyn WriteBackend> {
         self.repository.clone()
-    }
-
-    /// Returns the hot repository of this [`RepositoryBackends`].
-    #[must_use]
-    pub fn repo_hot(&self) -> Option<Arc<dyn WriteBackend>> {
-        self.repo_hot.clone()
     }
 }

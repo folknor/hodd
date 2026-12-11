@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{
     BlobId, RusticResult,
-    backend::{cache::Cache, decrypt::DecryptBackend},
+    backend::decrypt::DecryptBackend,
     crypto::aespoly1305::Key,
     index::GlobalIndex,
     repofile::{ConfigFile, KeyId},
@@ -58,8 +58,6 @@ pub trait IndexedFull: IndexedIds {
 /// Open Status: This repository is open, i.e. the password has been checked and the decryption key is available.
 #[derive(Debug)]
 pub struct OpenStatus {
-    /// The cache
-    pub(super) cache: Option<Cache>,
     /// The [`DecryptBackend`]
     pub(super) dbe: DecryptBackend<Key>,
     /// The [`ConfigFile`]

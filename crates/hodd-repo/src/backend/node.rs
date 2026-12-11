@@ -1,5 +1,3 @@
-pub mod modification;
-
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, ffi::OsStr, fmt::Debug, path::Path};
 
 #[cfg(not(windows))]
@@ -396,21 +394,6 @@ impl Node {
     pub fn name(&self) -> Cow<'_, OsStr> {
         unescape_filename(&self.name).unwrap_or_else(|_| Cow::Borrowed(OsStr::new(&self.name)))
     }
-}
-
-/// An ordering function returning the latest node by mtime
-///
-/// # Arguments
-///
-/// * `n1` - First node
-/// * `n2` - Second node
-///
-/// # Returns
-///
-/// The ordering of the two nodes
-#[must_use]
-pub fn last_modified_node(n1: &Node, n2: &Node) -> Ordering {
-    n1.meta.mtime.cmp(&n2.meta.mtime)
 }
 
 // TODO: Should be probably called `_lossy`
