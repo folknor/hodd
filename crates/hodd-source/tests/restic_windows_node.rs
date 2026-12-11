@@ -18,23 +18,10 @@ struct Tree<'a> {
     nodes: Vec<&'a RawValue>,
 }
 
-/// Replaces the value of each time field in `json` by the one in `from`: hodd-repo writes
-/// times in the local zone, so only their instant is compared (separately).
-fn with_times_of(json: &str, from: &str) -> String {
-    let mut out = json.to_owned();
-    for key in ["\"mtime\":\"", "\"atime\":\"", "\"ctime\":\""] {
-        let value = |s: &str| {
-            let start = s.find(key).map(|i| i + key.len())?;
-            let end = start + s[start..].find('"')?;
-            Some((start, end))
-        };
-        let (Some((s, e)), Some((fs, fe))) = (value(&out), value(from)) else {
-            continue;
-        };
-        out.replace_range(s..e, &from[fs..fe]);
-    }
-    out
-}
+/// The fixture's node time as restic wrote it (local offset) and as hodd-repo writes it:
+/// the same instant in UTC, whatever the host's zone.
+const RESTIC_TIME: &str = "2024-05-06T07:08:09.1234567+02:00";
+const HODD_TIME: &str = "2024-05-06T05:08:09.1234567Z";
 
 #[test]
 fn restic_windows_nodes_round_trip() {
@@ -50,9 +37,10 @@ fn restic_windows_nodes_round_trip() {
         let node: Node = serde_json::from_str(raw).unwrap();
         assert!(!node.generic_attributes.is_empty(), "{raw}");
 
-        // hodd-repo keeps restic's field order and raw values: byte-identical.
+        // hodd-repo keeps restic's field order and raw values: byte-identical, apart from
+        // times, which it writes in UTC.
         let out = serde_json::to_string(&node).unwrap();
-        assert_eq!(with_times_of(&out, raw), raw);
+        assert_eq!(out, raw.replace(RESTIC_TIME, HODD_TIME));
         let again: Node = serde_json::from_str(&out).unwrap();
         assert_eq!(again, node);
 

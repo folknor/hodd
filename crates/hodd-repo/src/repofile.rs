@@ -153,13 +153,17 @@ impl<'de> DeserializeAs<'de, Vec<u8>> for Base64 {
     }
 }
 
+/// Writes RFC 3339 in UTC (`...Z`, fraction digits as needed). Node times end up in tree
+/// blobs, so the text must not depend on the host's zone or DST: the same files have to
+/// produce the same tree ids everywhere. restic writes the local offset here, but its
+/// decoder (Go `time.Time`) reads any offset, `Z` included. UTC also keeps the instant
+/// exact, where a local offset with a seconds component would be rounded to minutes.
 impl SerializeAs<Timestamp> for RusticTime {
     fn serialize_as<S>(source: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let offset = TimeZone::system().to_offset(*source);
-        serializer.collect_str(&source.display_with_offset(offset).to_string())
+        serializer.collect_str(source)
     }
 }
 

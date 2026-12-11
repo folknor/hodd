@@ -1,0 +1,6 @@
+disallowed-methods = [
+    # Serialised repository bytes (tree blobs, hence tree ids and dedupe) must not depend on
+    # the host's time zone; `RusticTime` writes timestamps in UTC. Code that genuinely needs
+    # the local zone (the maintenance window) uses `TimeZone::try_system` with a fallback.
+    { path = "jiff::tz::TimeZone::system", reason = "host-dependent; write UTC, or use try_system where the local zone is the point" },
+]
