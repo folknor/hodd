@@ -17,6 +17,74 @@ use hodd_vss::path::{PathError, parse};
 
 use crate::sys::{self, FileId};
 
+/// Read the on-disk casing of parsed Windows roots before taking snapshots.
+/// Sort again because a change of case can change the walker's native path order.
+pub fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let mut roots: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                let wide: Vec<_> = root.as_os_str().encode_wide().collect();
+                let Ok(parsed) = parse(&wide) else {
+                    return root.clone();
+                };
+                let canonical = canonical_spelling(&parsed, sys::entry_name);
+                PathBuf::from(std::ffi::OsString::from_wide(&canonical))
+            })
+            .collect();
+        roots.sort();
+        roots
+    }
+    #[cfg(not(windows))]
+    roots.to_vec()
+}
+
+#[cfg(any(windows, test))]
+fn canonical_spelling(
+    root: &hodd_vss::path::ParsedPath,
+    mut lookup: impl FnMut(&[u16]) -> Option<Vec<u16>>,
+) -> Vec<u16> {
+    let mut path = root.drive_root();
+    let mut looking_up = true;
+    for component in root.components() {
+        if path.len() > 3 {
+            path.push(u16::from(b'\\'));
+        }
+        let start = path.len();
+        path.extend_from_slice(component);
+        if looking_up {
+            if let Some(name) = lookup(&path).filter(|name| same_ignoring_case(component, name)) {
+                path.truncate(start);
+                path.extend(name);
+            } else {
+                looking_up = false;
+            }
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn same_ignoring_case(a: &[u16], b: &[u16]) -> bool {
+    let mut a = char::decode_utf16(a.iter().copied());
+    let mut b = char::decode_utf16(b.iter().copied());
+    // Compare corresponding characters so a case expansion cannot turn an alias
+    // with a different number of characters into a match.
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(Ok(a)), Some(Ok(b)))
+                if a.to_uppercase().eq(b.to_uppercase())
+                    || a.to_lowercase().eq(b.to_lowercase()) => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RootError {
     #[error("no backup paths configured")]
@@ -71,9 +139,19 @@ impl std::fmt::Display for SkippedRoot {
     }
 }
 
-/// Run-time overlap check of parsed roots (design §2). Returns roots whose identity
-/// chains could not be resolved so the caller can report the incomplete check.
+/// Run-time overlap check of roots after casing correction (design §2). Returns roots
+/// whose identity chains could not be resolved so the caller can report the incomplete check.
 pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
+    for (i, a) in roots.iter().enumerate() {
+        for b in &roots[i + 1..] {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(RootError::Overlap(
+                    a.display().to_string(),
+                    b.display().to_string(),
+                ));
+            }
+        }
+    }
     let mut skipped = Vec::new();
     let chains: Vec<Option<Vec<FileId>>> = roots
         .iter()
@@ -171,6 +249,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![r"C:\".to_string(), r"D:\Shares\Timpex".to_string()]
         );
+    }
+
+    #[test]
+    fn root_casing_uses_each_entry_name_in_its_configured_path() {
+        let root = parse(&r"C:\shares\junction\økt".encode_utf16().collect::<Vec<_>>()).unwrap();
+        let mut lookups = [
+            (r"C:\shares", "Shares"),
+            (r"C:\Shares\junction", "Junction"),
+            (r"C:\Shares\Junction\økt", "Økt"),
+        ]
+        .into_iter();
+        let path = canonical_spelling(&root, |path| {
+            let (expected, entry_name) = lookups.next().unwrap();
+            assert_eq!(String::from_utf16(path).unwrap(), expected);
+            Some(entry_name.encode_utf16().collect())
+        });
+        assert_eq!(
+            String::from_utf16(&path).unwrap(),
+            r"C:\Shares\Junction\Økt"
+        );
+        assert!(lookups.next().is_none());
+    }
+
+    #[test]
+    fn root_casing_keeps_the_suffix_after_a_miss_or_non_case_match() {
+        let root = parse(
+            &r"C:\shares\PROGRA~1\leaf"
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for entry_name in [None, Some("Program Files")] {
+            let mut lookups = [Some("Shares"), entry_name].into_iter();
+            let path = canonical_spelling(&root, |_| {
+                lookups
+                    .next()
+                    .unwrap()
+                    .map(|name| name.encode_utf16().collect())
+            });
+            assert_eq!(
+                String::from_utf16(&path).unwrap(),
+                r"C:\Shares\PROGRA~1\leaf"
+            );
+            assert!(lookups.next().is_none());
+        }
+    }
+
+    #[test]
+    fn root_casing_skips_drive_roots_and_keeps_exact_sibling_spellings() {
+        let drive = parse(&r"C:\".encode_utf16().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            canonical_spelling(&drive, |_| unreachable!()),
+            drive.original()
+        );
+        for path in [r"C:\data", r"C:\Data"] {
+            let parsed = parse(&path.encode_utf16().collect::<Vec<_>>()).unwrap();
+            let canonical = canonical_spelling(&parsed, |_| Some(parsed.components()[0].clone()));
+            assert_eq!(canonical, parsed.original());
+        }
+    }
+
+    #[test]
+    fn identical_roots_after_casing_correction_are_rejected_before_identity_lookup() {
+        let root = PathBuf::from(r"C:\Shares\missing");
+        assert!(matches!(
+            check_aliases(&[root.clone(), root]),
+            Err(RootError::Overlap(..))
+        ));
     }
 
     #[test]

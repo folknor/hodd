@@ -123,6 +123,12 @@ fn starts_with_ascii_ci(s: &[u16], prefix: &str) -> bool {
             .all(|(&a, b)| u8::try_from(a).is_ok_and(|a| a.eq_ignore_ascii_case(&b)))
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_extended_unc_path(path: &[u16]) -> bool {
+    path.strip_prefix(VERBATIM_PREFIX)
+        .is_some_and(|rest| starts_with_ascii_ci(rest, r"UNC\"))
+}
+
 fn eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -751,6 +757,14 @@ mod tests {
 
     pub(crate) fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn detects_extended_unc_in_handle_paths() {
+        assert!(is_extended_unc_path(&w(r"\\?\uNc\server\share\dir")));
+        assert!(!is_extended_unc_path(&w(r"\\?\UNC-other\dir")));
+        assert!(!is_extended_unc_path(&w(r"\\?\C:\UNC\dir")));
+        assert!(!is_extended_unc_path(&w(r"\\?\Volume{abc}\UNC\dir")));
     }
 
     fn ok(s: &str) -> ParsedPath {

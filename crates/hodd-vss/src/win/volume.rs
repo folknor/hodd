@@ -12,8 +12,8 @@ use super::com::Budget;
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, BlockReason, ParsedPath, ShadowMap, nt_volume_name, parse_reparse_link,
-    split_volume_path, wide_eq_ascii_ci,
+    BACKSLASH, BlockReason, ParsedPath, ShadowMap, is_extended_unc_path, nt_volume_name,
+    parse_reparse_link, split_volume_path, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
 
@@ -120,25 +120,23 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
             root: to_path(&original),
         }));
     }
-    let mut buf = vec![0u16; 512];
-    let final_path = loop {
-        budget.check("GetFinalPathNameByHandleW")?;
-        // SAFETY: buffer length passed in characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                h.0,
-                PWSTR(buf.as_mut_ptr()),
-                buf.len() as u32,
-                VOLUME_NAME_GUID as u32,
-            )
-        } as usize;
-        if n == 0 {
-            return Err(win32_err("GetFinalPathNameByHandleW", &original));
+    let final_path = match query_final_path(&h, &original, VOLUME_NAME_GUID as u32, budget) {
+        Ok(path) => path,
+        Err(error) if matches!(&error.kind, ErrorKind::Win32 { .. }) => {
+            // A share has no volume GUID. Check the resolved handle's DOS path for
+            // UNC, using the opened name to avoid SMB normalization queries.
+            const VOLUME_NAME_DOS: u32 = 0;
+            const FILE_NAME_OPENED: u32 = 8;
+            let resolved =
+                query_final_path(&h, &original, VOLUME_NAME_DOS | FILE_NAME_OPENED, budget);
+            if resolved.is_ok_and(|path| is_extended_unc_path(&path)) {
+                return Err(Error::new(ErrorKind::NotLocal {
+                    root: to_path(&original),
+                }));
+            }
+            return Err(error);
         }
-        if n < buf.len() {
-            break buf[..n].to_vec();
-        }
-        buf.resize(n + 1, 0);
+        Err(error) => return Err(error),
     };
     let (volume, rel) = split_volume_path(&final_path).ok_or_else(|| {
         Error::new(ErrorKind::Win32 {
@@ -152,6 +150,30 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
         volume,
         rel,
     })
+}
+
+fn query_final_path(
+    h: &Handle,
+    original: &[u16],
+    flags: u32,
+    budget: &Budget,
+) -> Result<Vec<u16>, Error> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        budget.check("GetFinalPathNameByHandleW")?;
+        // SAFETY: buffer length passed in characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(h.0, PWSTR(buf.as_mut_ptr()), buf.len() as u32, flags)
+        } as usize;
+        if n == 0 {
+            return Err(win32_err("GetFinalPathNameByHandleW", original));
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// The live topology plus the requester's `IsVolumeSupported`.

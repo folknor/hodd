@@ -72,14 +72,6 @@ windows-sys. That gives two `HANDLE`s and two constant types (`as u32` everywher
 unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner is chosen.
 (vss-tooling)
 
-## VAL-022 - Cache admission still rides on a loose `bool` hint
-
-One admission predicate now governs cache fills, buffered full reads reuse verified cached
-packs, and pack listings evict stale copies. The backend traits still pass cacheability as a
-`bool` that most implementations ignore. New pack fills need a tree-pack hint, and streaming
-full reads and unchecked range reads bypass the cache. Carrying cacheability in the request
-type (`Pack(BlobType)`) would remove the loose flag. (repo-storage)
-
 ## VAL-042 - Design docs: intent questions the code cannot answer
 
 Still open, waiting on the owner:

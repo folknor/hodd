@@ -82,17 +82,14 @@ Status writes now use a unique temporary file, clean it up on failure, and fsync
 directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
 directory entry. (hodd-operator)
 
-## BUG-057 - `ShadowMap` matches mount-folder components case-sensitively
+## BUG-057 - Mount-folder matching is exact while NTFS names are case-insensitive
 
-`crates/hodd-vss/src/path.rs` (mount lookup, around line 544) compares mount-folder path
-components exactly. If topology discovery and directory enumeration spell a mount folder with
-different case, which NTFS allows, the edge is missed. The walker then records the mount as an
-unmapped junction instead of crossing it. Compare components case-insensitively, as the volume
-GUID names already are. (wave-6 lateral finding)
-
-## BUG-058 - FNTB registry values are decoded lossily
-
-`crates/hodd-source/src/fntb.rs` (around line 53) decodes FilesNotToBackup values with
-`String::from_utf16_lossy`. An unpaired surrogate becomes U+FFFD, so the exclusion can match a
-different file whose name really contains U+FFFD, and miss the intended one. Skip such entries
-with a warning, or carry them as WTF-8 the way node names now are. (wave-6 lateral finding)
+`ShadowMap` (`crates/hodd-vss/src/path.rs`), the planner (`plan.rs`) and the warning-path
+reconstruction all compare mount-folder components exactly. If topology discovery and directory
+enumeration spell a mount folder differently, the edge is missed and the walker records an
+unmapped junction. Blanket case folding was refused in wave 7, because the walker also resolves
+ordinary directories through the map: folding could redirect a distinct case-sensitive sibling
+into the mounted volume's shadow. A fix has to fold only where the component is known to be the
+mount folder itself, for example by matching on the mount point's file id rather than its
+spelling. `split_volume_path` also accepts a path on the first `}` without validating the volume
+prefix. (vss-tooling)

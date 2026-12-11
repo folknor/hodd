@@ -17,7 +17,7 @@ use crate::{
         tree::TreeIterator,
         tree_archiver::TreeArchiver,
     },
-    backend::{ReadSource, ReadSourceEntry, decrypt::DecryptFullBackend},
+    backend::{ReadSource, ReadSourceEntry, ReadSourceError, decrypt::DecryptFullBackend},
     blob::{
         BlobType,
         packer::{Cancel, Cancelled},
@@ -35,11 +35,15 @@ use crate::{
 };
 
 /// Report a source-file error, count it, and continue the backup.
-/// A failed scan entry only supplies a `RusticError`, so its path is available
-/// when the source attached it; archive errors attach the path at the file reader.
-fn report_source_error(p: &Progress, errors: &AtomicU64, during: &'static str, err: &RusticError) {
+fn report_source_error(
+    p: &Progress,
+    errors: &AtomicU64,
+    path: Option<&str>,
+    during: &'static str,
+    err: &RusticError,
+) {
     _ = errors.fetch_add(1, Ordering::Relaxed);
-    p.error(err.context_value("path"), during, &err.display_log());
+    p.error(path, during, &err.display_log());
 }
 
 /// Rejects Windows paths whose prefix is not a plain drive letter (`C:`): verbatim
@@ -225,13 +229,15 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
             let iter = entries.filter_map(move |item| match item {
-                Err(err) => {
-                    report_source_error(p, error_count, "scan", &err);
+                Err(ReadSourceError { path, error }) => {
+                    let path = path.to_string_lossy();
+                    report_source_error(p, error_count, Some(&path), "scan", &error);
                     None
                 }
                 Ok(ReadSourceEntry { path, node, open }) => {
                     if let Err(err) = check_path_prefix(&path) {
-                        report_source_error(p, error_count, "scan", &err);
+                        let path = path.to_string_lossy();
+                        report_source_error(p, error_count, Some(&path), "scan", &err);
                         return None;
                     }
                     let directory = if node.is_dir() {
@@ -275,7 +281,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 // not a property of the file: the cause is recorded in `cancel`
                 Err(FileError::Cancelled) => None,
                 Err(FileError::Source(err)) => {
-                    report_source_error(p, error_count, "archival", &err);
+                    report_source_error(
+                        p,
+                        error_count,
+                        err.context_value("path"),
+                        "archival",
+                        &err,
+                    );
                     None
                 }
             })
@@ -395,8 +407,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions, ReadBackend, Repository,
-        RepositoryBackends, RepositoryOptions, SnapshotOptions, WriteBackend,
+        BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions,
+        ReadBackend, Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions,
+        WriteBackend,
         backend::node::{Metadata, Node, NodeType},
         backends::{LocalBackend, LocalHooks},
         error::ErrorKind,
@@ -427,11 +440,10 @@ mod tests {
             &self,
             tpe: FileType,
             id: &Id,
-            cacheable: bool,
             offset: u32,
             length: u32,
         ) -> RusticResult<Bytes> {
-            self.inner.read_partial(tpe, id, cacheable, offset, length)
+            self.inner.read_partial(tpe, id, offset, length)
         }
     }
 
@@ -440,26 +452,20 @@ mod tests {
             self.inner.create()
         }
 
-        fn write_bytes(
-            &self,
-            tpe: FileType,
-            id: &Id,
-            cacheable: bool,
-            content: BytesList,
-        ) -> RusticResult<()> {
-            if tpe == FileType::Pack && self.fail.load(Ordering::SeqCst) {
+        fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+            if file.file_type() == FileType::Pack && self.fail.load(Ordering::SeqCst) {
                 _ = self.failed.fetch_add(1, Ordering::SeqCst);
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
             }
-            self.inner.write_bytes(tpe, id, cacheable, content)
+            self.inner.write_bytes(file, id, content)
         }
 
         fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
             self.inner.write_new(tpe, id, content)
         }
 
-        fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-            self.inner.remove(tpe, id, cacheable)
+        fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+            self.inner.remove(tpe, id)
         }
     }
 
@@ -476,7 +482,8 @@ mod tests {
 
     impl ReadSource for CountingSource {
         type Open = Cursor<Vec<u8>>;
-        type Iter = Box<dyn Iterator<Item = RusticResult<ReadSourceEntry<Self::Open>>> + Send>;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
 
         fn entries(&self) -> Self::Iter {
             let (len, distinct, pulled) = (self.len, self.distinct, self.pulled.clone());

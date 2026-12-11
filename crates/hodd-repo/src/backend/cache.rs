@@ -13,8 +13,8 @@ use log::{trace, warn};
 
 use crate::{
     backend::{
-        AtomicFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
-        check_id, check_range, io_err,
+        AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
+        check_at_most, check_id, check_range, io_err,
         layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
@@ -87,7 +87,7 @@ impl CachedBackend {
                 self.be.read_full_at_most(tpe, id, limit)
             }
         };
-        if !tpe.admits_cache(true) {
+        if !tpe.may_be_cached() {
             return from_store();
         }
         let from_cache = || match self.cache.read_full_at_most(tpe, id, limit) {
@@ -99,7 +99,7 @@ impl CachedBackend {
         // miss cannot admit another pack without knowing its blob type.
         match from_cache() {
             Ok(Some(data)) => return Ok(data),
-            result if !tpe.admits_cache(false) => {
+            result if !BackendFile::from(tpe).admits_cache() => {
                 let cached_failure = result.err();
                 if let Some(err) = &cached_failure {
                     warn!(
@@ -158,7 +158,7 @@ impl ReadBackend for CachedBackend {
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         let list = self.be.list_with_size(tpe)?;
 
-        if tpe.admits_cache(true)
+        if tpe.may_be_cached()
             && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
         {
             warn!(
@@ -201,11 +201,10 @@ impl ReadBackend for CachedBackend {
         &self,
         tpe: FileType,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.be.read_partial(tpe, id, cacheable, offset, length)
+        self.be.read_partial(tpe, id, offset, length)
     }
 
     /// Reads and verifies the given file, from the cache if the cached copy verifies.
@@ -233,17 +232,17 @@ impl ReadBackend for CachedBackend {
     /// damaged index entry does not make a good pack bad).
     fn read_partial_checked(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
-        if !tpe.admits_cache(cacheable) {
+        let tpe = file.file_type();
+        if !file.admits_cache() {
             return self
                 .be
-                .read_partial_checked(tpe, id, cacheable, offset, length, check);
+                .read_partial_checked(file, id, offset, length, check);
         }
         let from_cache = || match self.cache.read_partial(tpe, id, offset, length) {
             Ok(Some(data)) => check(data).map(Some),
@@ -269,7 +268,7 @@ impl ReadBackend for CachedBackend {
         }
         // The whole file streams through a hasher into a temporary cache file, keeping only
         // the requested range in memory.
-        let mut fill = Fill {
+        let mut sink = Fill {
             cache: &self.cache,
             tpe,
             id,
@@ -281,14 +280,14 @@ impl ReadBackend for CachedBackend {
             range: Vec::new(),
         };
         self.be
-            .read_full_into(tpe, id, &mut fill)
+            .read_full_into(tpe, id, &mut sink)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         // A store copy that fails its id is refused as a whole, even if the requested
         // range would pass `check`: the caller's check is not required to prove anything.
         // The temporary file is dropped, and so removed, unpublished.
-        check_id(tpe, id, fill.hasher.finalize())
+        check_id(tpe, id, sink.hasher.finalize())
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        if let Some(file) = fill.file.take()
+        if let Some(file) = sink.file.take()
             && let Err(err) = self.cache.commit(tpe, id, file)
         {
             warn!(
@@ -296,9 +295,9 @@ impl ReadBackend for CachedBackend {
                 err.display_log()
             );
         }
-        check_range(tpe, id, offset, length, fill.len)
+        check_range(tpe, id, offset, length, sink.len)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        check(fill.range.into()).map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
+        check(sink.range.into()).map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
     }
 }
 
@@ -407,21 +406,15 @@ impl WriteBackend for CachedBackend {
     ///
     /// # Arguments
     ///
-    /// * `tpe` - The type of the file.
+    /// * `file` - The file being written.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file is cacheable.
-    /// * `buf` - The data to write.
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
-        if !tpe.admits_cache(cacheable) {
-            return self.be.write_bytes(tpe, id, cacheable, content);
+    /// * `content` - The data to write.
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+        let tpe = file.file_type();
+        if !file.admits_cache() {
+            return self.be.write_bytes(file, id, content);
         }
-        self.be.write_bytes(tpe, id, cacheable, content.clone())?;
+        self.be.write_bytes(file, id, content.clone())?;
         if let Err(err) = verify_file_id_list(tpe, id, &content) {
             warn!("not caching {tpe:?},{id}: {}", err.display_log());
             return Ok(());
@@ -443,14 +436,14 @@ impl WriteBackend for CachedBackend {
 
     /// Removes the given file.
     ///
-    /// Evicts any copy the cache could have admitted, regardless of this call's hint.
+    /// Evicts any copy the cache could have admitted.
     ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-        if tpe.admits_cache(true) {
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+        if tpe.may_be_cached() {
             let _guard = self.lock_pool.blocking_lock(*id);
             if let Err(err) = self.cache.remove(tpe, id) {
                 warn!(
@@ -459,7 +452,7 @@ impl WriteBackend for CachedBackend {
                 );
             }
         }
-        self.be.remove(tpe, id, cacheable)
+        self.be.remove(tpe, id)
     }
 }
 
@@ -961,13 +954,25 @@ mod tests {
 
         let be = cached(&cache, pack.clone(), 1);
         let got = be
-            .read_partial_checked(FileType::Pack, &id, true, 10, 10, &check)
+            .read_partial_checked(
+                BackendFile::Pack(crate::BlobType::Tree),
+                &id,
+                10,
+                10,
+                &check,
+            )
             .unwrap();
         assert_eq!(got, wanted);
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
         // served from the cache now
         let got = be
-            .read_partial_checked(FileType::Pack, &id, true, 10, 10, &check)
+            .read_partial_checked(
+                BackendFile::Pack(crate::BlobType::Tree),
+                &id,
+                10,
+                10,
+                &check,
+            )
             .unwrap();
         assert_eq!(got, wanted);
     }
@@ -1039,7 +1044,7 @@ mod tests {
 
         let be = cached(&cache, pack.clone(), 1);
         let got = be
-            .read_partial_checked(FileType::Pack, &id, true, 60, 10, &Ok)
+            .read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 60, 10, &Ok)
             .unwrap();
         assert_eq!(got, pack.slice(60..70));
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
@@ -1055,7 +1060,7 @@ mod tests {
         let be = cached(&cache, damaged.into(), 1);
 
         let err = be
-            .read_partial_checked(FileType::Pack, &id, true, 10, 10, &Ok)
+            .read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 10, 10, &Ok)
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
@@ -1084,7 +1089,8 @@ mod tests {
         let id = hash(&pack);
         let be = cached(&cache, pack.clone(), 1);
 
-        let res = be.read_partial_checked(FileType::Pack, &id, true, 90, 20, &Ok);
+        let res =
+            be.read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 90, 20, &Ok);
         assert!(res.is_err());
         // the pack itself is good, so it is cached anyway
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));

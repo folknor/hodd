@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, PoisonError, RwLock},
-    time::{Duration, SystemTime},
+    time::Instant,
 };
 
 use crate::{
@@ -62,7 +62,7 @@ where
     /// The number of blobs indexed.
     count: usize,
     /// The time the indexer was created.
-    created: SystemTime,
+    created: Instant,
     /// The set of indexed blob ids.
     indexed: BTreeSet<BlobId>,
 }
@@ -82,7 +82,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             be,
             file: IndexFile::default(),
             count: 0,
-            created: SystemTime::now(),
+            created: Instant::now(),
             indexed: BTreeSet::new(),
         }
     }
@@ -91,7 +91,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     fn reset(&mut self) {
         self.file = IndexFile::default();
         self.count = 0;
-        self.created = SystemTime::now();
+        self.created = Instant::now();
     }
 
     /// Returns a `SharedIndexer` to use in multiple threads.
@@ -140,9 +140,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
 
         self.file.add(pack);
 
-        // After a backward clock adjustment, the count limit still applies.
-        let elapsed = self.created.elapsed().unwrap_or(Duration::ZERO);
-        if self.count >= constants::MAX_COUNT || elapsed >= constants::MAX_AGE {
+        if self.count >= constants::MAX_COUNT || self.created.elapsed() >= constants::MAX_AGE {
             self.save()?;
             self.reset();
         }

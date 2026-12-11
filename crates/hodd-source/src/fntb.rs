@@ -51,13 +51,13 @@ fn machine_variable(
 }
 
 /// Splits `REG_MULTI_SZ` data (UTF-16, NUL-separated, double-NUL-terminated) into strings.
-/// Tolerates a missing terminator; empty strings are dropped.
-#[must_use]
-fn parse_multi_sz(data: &[u16]) -> Vec<String> {
+/// Tolerates a missing terminator and reports invalid UTF-16 per nonempty entry.
+fn parse_multi_sz(
+    data: &[u16],
+) -> impl Iterator<Item = Result<String, std::string::FromUtf16Error>> + '_ {
     data.split(|&c| c == 0)
         .filter(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
+        .map(String::from_utf16)
 }
 
 /// Expands `%NAME%` references with `lookup`. `None` if a referenced variable is unknown
@@ -193,6 +193,10 @@ pub fn to_globs(
     let mut skipped = Vec::new();
     for v in values {
         for entry in parse_multi_sz(v) {
+            let Ok(entry) = entry else {
+                skipped.push("FilesNotToBackup: skipped entry containing invalid UTF-16".into());
+                continue;
+            };
             match entry_to_globs(&entry, host_paths, &lookup) {
                 Ok(entries) => {
                     for glob in entries {
@@ -248,12 +252,22 @@ mod tests {
 
     #[test]
     fn multi_sz() {
-        assert_eq!(parse_multi_sz(&multi(&["a", "b c"])), vec!["a", "b c"]);
-        assert_eq!(
-            parse_multi_sz(&"x".encode_utf16().collect::<Vec<_>>()),
-            vec!["x"]
-        );
-        assert!(parse_multi_sz(&[0, 0]).is_empty());
+        let decode = |data: &[u16]| parse_multi_sz(data).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(decode(&multi(&["a", "b c"])), vec!["a", "b c"]);
+        assert_eq!(decode(&"x".encode_utf16().collect::<Vec<_>>()), vec!["x"]);
+        assert!(decode(&[0, 0]).is_empty());
+    }
+
+    #[test]
+    fn skips_invalid_utf16_without_excluding_the_replacement_character() {
+        let mut value: Vec<u16> = r"C:\bad".encode_utf16().collect();
+        value.extend([0xd800, 0]);
+        value.extend(multi(&["C:\\good\u{1F600}"]));
+
+        let (globs, skipped) = to_globs(&[value], &host_paths(), env);
+        assert_eq!(globs, ["C:\\good\u{1F600}"]);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("invalid UTF-16"));
     }
 
     #[test]

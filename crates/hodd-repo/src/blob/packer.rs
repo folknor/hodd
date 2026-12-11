@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{JoinHandle, scope},
-    time::{Duration, SystemTime},
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -18,7 +18,7 @@ use log::debug;
 use pariter::IteratorExt;
 
 use crate::{
-    backend::{BytesList, FileType, decrypt::DecryptWriteBackend},
+    backend::{BackendFile, BytesList, decrypt::DecryptWriteBackend},
     blob::{BlobId, BlobType},
     crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
@@ -493,7 +493,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             FileWriterHandle {
                 be: be.clone(),
                 indexer,
-                cacheable: blob_type.is_cacheable(),
+                blob_type,
             },
             1,
             aborted.clone(),
@@ -618,7 +618,7 @@ pub(crate) struct BasicPacker {
     /// The number of blobs in the pack
     count: u32,
     /// The time the pack was created
-    created: SystemTime,
+    created: Instant,
     /// The index of the pack
     index: IndexPack,
     /// Membership of the current pack. The index retains serialization order.
@@ -642,7 +642,7 @@ impl BasicPacker {
             file: BytesList::default(),
             size: 0,
             count: 0,
-            created: SystemTime::now(),
+            created: Instant::now(),
             index: IndexPack::default(),
             ids: HashSet::new(),
             pack_sizer,
@@ -719,12 +719,9 @@ impl BasicPacker {
     pub fn should_save(&self) -> bool {
         let size_limit = self.pack_sizer.pack_size();
 
-        // After a backward clock adjustment, the size and count limits still apply.
-        let elapsed = self.created.elapsed().unwrap_or(Duration::ZERO);
-
         self.count >= constants::MAX_COUNT
             || self.size >= size_limit
-            || elapsed >= constants::MAX_AGE
+            || self.created.elapsed() >= constants::MAX_AGE
     }
 
     pub fn header_bytes(&self) -> RusticResult<Bytes> {
@@ -797,7 +794,7 @@ impl BasicPacker {
         self.size = 0;
         self.pack_sizer.add_size(self.index.pack_size());
         self.count = 0;
-        self.created = SystemTime::now();
+        self.created = Instant::now();
         self.ids.clear();
         (
             std::mem::take(&mut self.file),
@@ -824,8 +821,8 @@ pub(crate) struct FileWriterHandle<BE: DecryptWriteBackend> {
     be: BE,
     /// The shared indexer containing the backend.
     indexer: SharedIndexer<BE>,
-    /// Whether the file is cacheable.
-    cacheable: bool,
+    /// The blob type of packs sent to this writer.
+    blob_type: BlobType,
 }
 
 impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
@@ -834,7 +831,7 @@ impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
         let (file, id, mut index) = load;
         index.id = id;
         self.be
-            .write_bytes(FileType::Pack, &id, self.cacheable, file)?;
+            .write_bytes(BackendFile::Pack(self.blob_type), &id, file)?;
         index.time = Some(Timestamp::now());
         Ok(index)
     }
@@ -950,6 +947,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        FileType,
         backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},
         crypto::{aespoly1305::Key, hasher::hash},
         id::Id,
@@ -992,7 +990,6 @@ mod tests {
             &self,
             _tpe: FileType,
             _id: &Id,
-            _cacheable: bool,
             _offset: u32,
             _length: u32,
         ) -> RusticResult<Bytes> {
@@ -1007,12 +1004,11 @@ mod tests {
 
         fn write_bytes(
             &self,
-            tpe: FileType,
+            file: BackendFile,
             _id: &Id,
-            _cacheable: bool,
             _content: BytesList,
         ) -> RusticResult<()> {
-            if tpe != FileType::Pack {
+            if file.file_type() != FileType::Pack {
                 return Ok(());
             }
             _ = self.started.fetch_add(1, Ordering::SeqCst);
@@ -1028,7 +1024,7 @@ mod tests {
             Ok(())
         }
 
-        fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
+        fn remove(&self, _tpe: FileType, _id: &Id) -> RusticResult<()> {
             Ok(())
         }
     }

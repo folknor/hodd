@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     backend::{
-        FileType,
+        BackendFile,
         decrypt::{DecryptReadBackend, ListedFile},
     },
     blob::{BlobId, BlobLocation, BlobType, DataId, tree::TreeId},
@@ -60,9 +60,8 @@ impl IndexEntry {
     /// * If the plaintext does not hash to `id`.
     pub fn read_data<B: DecryptReadBackend>(&self, be: &B, id: &BlobId) -> RusticResult<Bytes> {
         be.read_encrypted_partial(
-            FileType::Pack,
+            BackendFile::Pack(self.blob_type),
             &self.pack,
-            self.blob_type.is_cacheable(),
             self.location,
             id,
         )

@@ -201,7 +201,9 @@ fn vss_test_inner(cfg: &Config) -> Result<Exit> {
     let writers = crate::vss::writer_policy(&cfg.vss_writers);
     let opts = crate::vss::Options::with_default_timeout(writers);
     let provider = crate::vss::system();
-    let set = match provider.create(&cfg.roots, &opts) {
+    // The same on-disk casing a backup run uses, so the probe covers the same volumes.
+    let roots = hodd_source::canonical_roots(&cfg.roots);
+    let set = match provider.create(&roots, &opts) {
         Ok(s) => s,
         Err(f) => {
             report::vss_failure(&f);

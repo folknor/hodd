@@ -119,7 +119,8 @@ pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> 
         "status",
         cfg.status_file.display()
     )?;
-    for r in &cfg.roots {
+    // As recorded in `snapshot.paths`: the on-disk casing a run would use.
+    for r in &hodd_source::canonical_roots(&cfg.roots) {
         writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "root", r.display())?;
     }
     for (origin, glob) in set.patterns() {

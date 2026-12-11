@@ -180,7 +180,17 @@ mod win {
         }
         // SAFETY: both handles are live.
         if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            let message = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                format!(
+                    "AssignProcessToJobObject failed: {error}. If the child inherited a job, \
+                     assigning it to hodd's containment job requires nested jobs \
+                     (Windows Server 2012 or later)"
+                )
+            } else {
+                format!("AssignProcessToJobObject failed: {error}")
+            };
+            return Err(std::io::Error::new(error.kind(), message));
         }
         Ok(guard)
     }

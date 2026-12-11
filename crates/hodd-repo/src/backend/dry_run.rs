@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{
     backend::{
-        BytesList, FileSink, FileType, ReadBackend, WriteBackend,
+        BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
     },
     error::RusticResult,
@@ -63,11 +63,10 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         &self,
         tpe: FileType,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.be.read_partial(tpe, id, cacheable, offset, length)
+        self.be.read_partial(tpe, id, offset, length)
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
@@ -89,15 +88,14 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
 
     fn read_partial_checked(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
         self.be
-            .read_partial_checked(tpe, id, cacheable, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check)
     }
 }
 
@@ -133,17 +131,11 @@ impl<BE: DecryptFullBackend> WriteBackend for DryRunBackend<BE> {
         }
     }
 
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
         if self.dry_run {
             Ok(())
         } else {
-            self.be.write_bytes(tpe, id, cacheable, content)
+            self.be.write_bytes(file, id, content)
         }
     }
 
@@ -155,11 +147,11 @@ impl<BE: DecryptFullBackend> WriteBackend for DryRunBackend<BE> {
         }
     }
 
-    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         if self.dry_run {
             Ok(())
         } else {
-            self.be.remove(tpe, id, cacheable)
+            self.be.remove(tpe, id)
         }
     }
 }

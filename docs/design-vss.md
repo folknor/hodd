@@ -334,7 +334,13 @@ For each caller-supplied root (absolute, validated by `path::parse`, §6.3):
    returns `C:\` and the prefix substitution is wrong).
 4. Remote/UNC/mapped drives: rejected at parse (UNC) or by `GetDriveTypeW` on the original
    drive (`DRIVE_REMOTE`) → `ErrorKind::NotLocal`. `subst` drives resolve through step 3
-   to their real volume and are accepted.
+   to their real volume and are accepted. A local root can still resolve through a remote
+   target (an ancestor that is a symlink to a share): step 3 then fails with a Win32
+   error, because a share has no volume GUID. Discovery falls back to the opened handle's
+   DOS path (`GetFinalPathNameByHandleW(VOLUME_NAME_DOS | FILE_NAME_OPENED)`, the opened
+   name so the query does not ask the SMB server to normalize it); if that is an
+   extended UNC path (`\\?\UNC\...`) the root is `ErrorKind::NotLocal`. When the fallback
+   fails or yields anything else, the original Win32 error from step 3 is returned.
 
 `SourceRoot { original: Vec<u16> /* caller spelling */, volume: VolumeName, rel: Vec<u16> }`.
 Snapshot creation is deduplicated by volume GUID, independent of how many roots or

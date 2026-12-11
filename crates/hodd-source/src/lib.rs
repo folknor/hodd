@@ -28,5 +28,5 @@ pub use excludes::{
     WINDOWS_SYSTEM_PRESET,
 };
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
-pub use roots::{RootError, check_aliases, parse_roots};
+pub use roots::{RootError, canonical_roots, check_aliases, parse_roots};
 pub use source::{BackupFile, Notes, ShadowSource, ShadowWalk};

@@ -39,8 +39,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD,
-    HANDLE, LocalFree, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
-    STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -56,9 +56,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
-    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
-    READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FindClose, FindFirstFileW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -73,6 +74,22 @@ use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, ReparseClass, classify, parse_lin
 use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// Read the final component's directory entry, including for a junction.
+pub fn entry_name(path: &[u16]) -> Option<Vec<u16>> {
+    let mut path = hodd_vss::path::verbatim_disk_path(path)?;
+    path.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: path is NUL-terminated and data is writable for the duration of the call.
+    let handle = unsafe { FindFirstFileW(path.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: the successful search returned a live handle owned by this call.
+    unsafe { FindClose(handle) };
+    let len = data.cFileName.iter().position(|&unit| unit == 0)?;
+    Some(data.cFileName[..len].to_vec())
+}
 
 // The portable parser's offsets must match the real structure.
 const _: () = {

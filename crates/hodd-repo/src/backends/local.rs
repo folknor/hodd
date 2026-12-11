@@ -19,8 +19,8 @@ use crate::{
 };
 
 use crate::{
-    ALL_FILE_TYPES, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
-    WriteBackend,
+    ALL_FILE_TYPES, BackendFile, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError,
+    RusticResult, WriteBackend,
 };
 
 /// A local backend.
@@ -315,7 +315,6 @@ impl ReadBackend for LocalBackend {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file is cacheable.
     /// * `offset` - The offset to read from.
     /// * `length` - The length to read.
     ///
@@ -329,7 +328,6 @@ impl ReadBackend for LocalBackend {
         &self,
         tpe: FileType,
         id: &Id,
-        _cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
@@ -529,10 +527,9 @@ impl WriteBackend for LocalBackend {
     ///
     /// # Arguments
     ///
-    /// * `tpe` - The type of the file.
+    /// * `file` - The file being written.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file is cacheable.
-    /// * `buf` - The bytes to write.
+    /// * `content` - The bytes to write.
     ///
     /// # Errors
     ///
@@ -545,13 +542,8 @@ impl WriteBackend for LocalBackend {
     /// * If the parent directory could not be created.
     /// * If the file cannot be opened, due to missing permissions.
     /// * If the file cannot be written to, due to lack of space on the disk.
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        _cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+        let tpe = file.file_type();
         self.write_file(tpe, id, &content, tpe == FileType::Config)
     }
 
@@ -571,12 +563,11 @@ impl WriteBackend for LocalBackend {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file is cacheable.
     ///
     /// # Errors
     ///
     /// * If the file could not be removed.
-    fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         trace!("removing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
         fs::remove_file(&filename).map_err(|err| {
@@ -598,7 +589,7 @@ impl WriteBackend for LocalBackend {
 
 #[cfg(test)]
 mod tests {
-    use crate::{BytesList, FILE_EXISTS, FileType, Id, ReadBackend, WriteBackend};
+    use crate::{BackendFile, BytesList, FILE_EXISTS, FileType, Id, ReadBackend, WriteBackend};
     use bytes::Bytes;
 
     use super::{LocalBackend, LocalHooks};
@@ -618,17 +609,15 @@ mod tests {
 
         backend
             .write_bytes(
-                FileType::Config,
+                BackendFile::Config,
                 &Id::default(),
-                false,
                 Bytes::from_static(b"first").into(),
             )
             .unwrap();
         backend
             .write_bytes(
-                FileType::Config,
+                BackendFile::Config,
                 &Id::default(),
-                false,
                 Bytes::from_static(b"second").into(),
             )
             .unwrap();
@@ -647,17 +636,16 @@ mod tests {
         let mut content = BytesList::from(Bytes::from_static(b"first"));
         content.add(Bytes::from_static(b"second"));
         backend
-            .write_bytes(FileType::Pack, &id, false, content.clone())
+            .write_bytes(BackendFile::UnclassifiedPack, &id, content.clone())
             .unwrap();
         backend
-            .write_bytes(FileType::Pack, &id, false, content)
+            .write_bytes(BackendFile::UnclassifiedPack, &id, content)
             .unwrap();
 
         let err = backend
             .write_bytes(
-                FileType::Pack,
+                BackendFile::UnclassifiedPack,
                 &id,
-                false,
                 Bytes::from_static(b"first").into(),
             )
             .unwrap_err();
@@ -677,19 +665,18 @@ mod tests {
         let id = Id::random();
         backend
             .write_bytes(
-                FileType::Pack,
+                BackendFile::UnclassifiedPack,
                 &id,
-                false,
                 Bytes::from_static(b"0123456789").into(),
             )
             .unwrap();
 
         let full = backend.read_full_at_most(FileType::Pack, &id, 10);
         let over_ceiling = backend.read_full_at_most(FileType::Pack, &id, 9);
-        let exact = backend.read_partial(FileType::Pack, &id, false, 4, 6);
+        let exact = backend.read_partial(FileType::Pack, &id, 4, 6);
         // a damaged index length must not be allocated before the range is checked
-        let huge = backend.read_partial(FileType::Pack, &id, false, 4, u32::MAX);
-        let past = backend.read_partial(FileType::Pack, &id, false, 4, 7);
+        let huge = backend.read_partial(FileType::Pack, &id, 4, u32::MAX);
+        let past = backend.read_partial(FileType::Pack, &id, 4, 7);
         assert_eq!(&*full.unwrap(), b"0123456789");
         assert!(over_ceiling.unwrap_err().is_code(crate::FILE_TOO_LARGE));
         assert_eq!(&*exact.unwrap(), b"456789");

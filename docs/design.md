@@ -98,12 +98,28 @@ directory entry that is not a single file-name component is an error. The archiv
 hodd-repo applies the same prefix guard to backup roots before they enter snapshot
 metadata and to every source entry.
 
+Every per-entry scan failure the walker yields carries the entry's logical
+(original-path) location: hodd-repo's `ReadSourceError` makes the path a required field,
+so the archiver's error report names the file without relying on optional error context.
+
 **Iterator contract** (from `archiver/tree.rs:83-119` and `archiver/parent.rs`):
 depth-first, each subtree contiguous, a directory before its descendants, logical paths
 unique, siblings ordered by the same `OsStr`/`Path` comparison the parent cursor uses.
 Traversal and parent lookup use this native sibling order; serialized trees are written
 ordered by decoded name bytes, as restic orders them, and duplicate names are rejected.
-Roots keep the spelling the configuration gives them, including letter case.
+Before a run, the supervisor rewrites each root to its on-disk casing
+(`hodd_source::canonical_roots`): component by component it reads the directory entry's
+own name (`FindFirstFileW` on the path so far, which reports a junction's own entry and
+does not follow it) and takes that name when it differs from the configured one only in
+letter case. From the first component whose lookup fails or whose on-disk name differs by
+more than case (an 8.3 alias, say), the configured spelling is kept for the rest of the
+path. Drive roots are left alone. The corrected list is re-sorted and checked for overlap
+a second time, lexically and then by file id, because two roots that differed only in
+case collapse to the same path. This one list is what VSS, the walker, hooks, parent
+selection and `snapshot.paths` see; `vss-test` and `check-config` use it too, so a probe
+matches a run. Because parent selection requires the same paths, a snapshot whose
+recorded path spelling changes (a configured spelling corrected, or a directory renamed
+in case) starts a new parent lineage: the first such run reads every file in full.
 Consequences:
 
 - Roots are parsed with hodd-vss's `path::parse` (rejects relative, UNC, ADS, DOS device
@@ -439,7 +455,9 @@ is a load error; job rules that fail validation stop the run.
   (`hodd-source/src/fntb.rs`, pure and tested on Linux): only machine-scope variables on
   an allowlist are expanded (`%SystemRoot%` and `%windir%` from the resolved system root,
   the rest from the supervisor's environment; the list is in `fntb.rs`); a user-scope,
-  unknown or unavailable variable skips the entry with a warning; `dir\* /s` and
+  unknown or unavailable variable skips the entry with a warning, and so does an entry
+  that is not valid UTF-16 (it is never decoded lossily, so a replacement character
+  cannot become part of a glob); `dir\* /s` and
   `dir\*.* /s` → `dir\**` (the directory itself stays, empty); `dir\*.x /s` →
   `dir\**\*.x`; `*.*` and a final component of stars only (`**`) → `*`, which matches
   one level: a matched subdirectory is excluded whole (the walk prunes it), but nothing
@@ -919,8 +937,14 @@ whole-file read itself: exact reads take the ceiling their caller passes (the co
 the parent snapshot), index and snapshot enumeration caps each stored file at 256 MiB
 whatever its listed size, a key file has its own small ceiling, and metadata saves check
 the applicable ceiling before publishing. A backend without its own streaming whole-file
-read falls back to buffering, bounded at 64 MiB; the local and REST backends stream. A
-cache miss on a tree pack streams the whole pack
+read falls back to buffering, bounded at 64 MiB; the local and REST backends stream.
+Cache admission is typed: checked range reads and buffered writes name the file they
+touch as a `BackendFile` (index, snapshot, key, config, or a pack with the blob type it
+holds), and only indexes, snapshots and tree packs fill the cache; data packs, keys and
+the config never do. A buffered whole-pack read carries no blob type, so it reuses a
+cached copy only after verifying its id and never admits a new one. Streaming whole
+reads and unchecked range reads bypass the cache, and a removal evicts any copy the
+cache may hold. A cache miss on a tree pack streams the whole pack
 through its hash into a temporary cache file and keeps only the requested range in
 memory, so a fill costs the range, not the pack; whole files that are returned
 (indexes, snapshots, keys, config) are still held whole. The readback after `write_new` compares
@@ -931,6 +955,13 @@ nesting deeper than 128 are refused, which bounds the parser's scratch space. ho
 ring still compile C in build scripts; the lint sweep stubs the target C compiler and
 archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
 sweep never links. A real Windows build uses MSVC.
+
+**Windows TLS trust.** Hodd installs ring as the rustls crypto provider. Reqwest's
+`rustls-no-provider` feature still enables `rustls-platform-verifier`. With hodd's
+REST client defaults, the verifier calls Windows CryptoAPI with the default
+`HCCE_CURRENT_USER` chain engine. The `ts.net` server certificate must chain to
+a root trusted by Windows under the account running hodd, including when the
+scheduled task runs as SYSTEM.
 
 **The fork.** M3 first carried `generic_attributes` as a `[patch.crates-io]` on
 rustic_core 0.14.0, meant to go upstream. hodd now owns that code as `crates/hodd-repo`

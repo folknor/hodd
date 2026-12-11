@@ -22,6 +22,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::{
     backend::node::Node,
+    blob::BlobType,
     crypto::hasher::{Hasher, hash},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -352,12 +353,58 @@ impl FileType {
         }
     }
 
-    /// Whether a file may be admitted to the cache given its pack hint.
-    const fn admits_cache(self, tree_pack_hint: bool) -> bool {
+    /// Whether a copy of this file type can exist in the cache.
+    fn may_be_cached(self) -> bool {
+        self == Self::Pack || BackendFile::from(self).admits_cache()
+    }
+}
+
+/// Repository file requested by an operation that can fill the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendFile {
+    /// Repository configuration.
+    Config,
+    /// Index file.
+    Index,
+    /// Key file.
+    Key,
+    /// Snapshot file.
+    Snapshot,
+    /// Pack classified by the blob being read or the pack being written.
+    Pack(BlobType),
+    /// Pack addressed without blob type information.
+    UnclassifiedPack,
+}
+
+impl BackendFile {
+    /// Returns the storage type used to address the file.
+    #[must_use]
+    pub const fn file_type(self) -> FileType {
         match self {
-            Self::Config | Self::Key => false,
-            Self::Pack => tree_pack_hint,
-            Self::Snapshot | Self::Index => true,
+            Self::Config => FileType::Config,
+            Self::Index => FileType::Index,
+            Self::Key => FileType::Key,
+            Self::Snapshot => FileType::Snapshot,
+            Self::Pack(_) | Self::UnclassifiedPack => FileType::Pack,
+        }
+    }
+
+    const fn admits_cache(self) -> bool {
+        matches!(
+            self,
+            Self::Index | Self::Snapshot | Self::Pack(BlobType::Tree)
+        )
+    }
+}
+
+impl From<FileType> for BackendFile {
+    fn from(tpe: FileType) -> Self {
+        match tpe {
+            FileType::Config => Self::Config,
+            FileType::Index => Self::Index,
+            FileType::Key => Self::Key,
+            FileType::Snapshot => Self::Snapshot,
+            FileType::Pack => Self::UnclassifiedPack,
         }
     }
 }
@@ -403,21 +450,14 @@ pub trait ReadBackend: Send + Sync + 'static {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file should be cached.
     /// * `offset` - The offset to read from.
     /// * `length` - The length to read.
     ///
     /// # Errors
     ///
     /// * If the file could not be read.
-    fn read_partial(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        offset: u32,
-        length: u32,
-    ) -> RusticResult<Bytes>;
+    fn read_partial(&self, tpe: FileType, id: &Id, offset: u32, length: u32)
+    -> RusticResult<Bytes>;
 
     /// Reads full data of the given file, refusing a file longer than `limit` bytes.
     ///
@@ -485,14 +525,13 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// * If `check` fails.
     fn read_partial_checked(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
-        check(self.read_partial(tpe, id, cacheable, offset, length)?)
+        check(self.read_partial(file.file_type(), id, offset, length)?)
     }
 }
 
@@ -589,10 +628,9 @@ pub trait WriteBackend: ReadBackend {
     ///
     /// # Arguments
     ///
-    /// * `tpe` - The type of the file.
+    /// * `file` - The file being written.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the data can be cached.
-    /// * `buf` - The data to write.
+    /// * `content` - The data to write.
     ///
     /// # Errors
     ///
@@ -601,13 +639,7 @@ pub trait WriteBackend: ReadBackend {
     /// # Returns
     ///
     /// The result of the write.
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()>;
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()>;
 
     /// Publishes a file that must not exist yet, as `init` does with the config and key.
     ///
@@ -629,7 +661,6 @@ pub trait WriteBackend: ReadBackend {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file is cacheable.
     ///
     /// # Errors
     ///
@@ -638,7 +669,7 @@ pub trait WriteBackend: ReadBackend {
     /// # Returns
     ///
     /// The result of the removal.
-    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()>;
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()>;
 }
 
 #[cfg(test)]
@@ -653,7 +684,6 @@ mock! {
             &self,
             tpe: FileType,
             id: &Id,
-            cacheable: bool,
             offset: u32,
             length: u32,
         ) -> RusticResult<Bytes>;
@@ -661,9 +691,9 @@ mock! {
 
     impl WriteBackend for Backend {
         fn create(&self) -> RusticResult<()>;
-        fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, content: BytesList) -> RusticResult<()>;
+        fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()>;
         fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()>;
-        fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()>;
+        fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()>;
     }
 }
 
@@ -671,20 +701,14 @@ impl WriteBackend for Arc<dyn WriteBackend> {
     fn create(&self) -> RusticResult<()> {
         self.deref().create()
     }
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
-        self.deref().write_bytes(tpe, id, cacheable, content)
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+        self.deref().write_bytes(file, id, content)
     }
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
         self.deref().write_new(tpe, id, content)
     }
-    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-        self.deref().remove(tpe, id, cacheable)
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+        self.deref().remove(tpe, id)
     }
 }
 
@@ -702,12 +726,10 @@ impl ReadBackend for Arc<dyn WriteBackend> {
         &self,
         tpe: FileType,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.deref()
-            .read_partial(tpe, id, cacheable, offset, length)
+        self.deref().read_partial(tpe, id, offset, length)
     }
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         self.deref().read_full_at_most(tpe, id, limit)
@@ -725,15 +747,14 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     }
     fn read_partial_checked(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
         self.deref()
-            .read_partial_checked(tpe, id, cacheable, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check)
     }
 }
 
@@ -786,6 +807,15 @@ impl<T: Read + Send + 'static> ReadSourceOpen for T {
     }
 }
 
+/// A scan failure and the logical source path at which it occurred.
+#[derive(Debug)]
+pub struct ReadSourceError {
+    /// Logical source path, before mapping to a shadow or other read location.
+    pub path: PathBuf,
+    /// Details of the scan failure.
+    pub error: Box<RusticError>,
+}
+
 /// Trait for backends that can read from a source.
 ///
 /// This trait is implemented by all backends that can read data from a source.
@@ -793,7 +823,7 @@ pub trait ReadSource: Sync + Send {
     /// The type used to handle open source files
     type Open: ReadSourceOpen;
     /// The iterator we use to iterate over the source entries
-    type Iter: Iterator<Item = RusticResult<ReadSourceEntry<Self::Open>>>;
+    type Iter: Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
 
     /// Returns an iterator over the entries of the source.
     fn entries(&self) -> Self::Iter;

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hodd_repo::{
-    BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend, RusticError,
-    RusticResult, WriteBackend, check_at_most, check_existing,
+    BackendFile, BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend,
+    RusticError, RusticResult, WriteBackend, check_at_most, check_existing,
 };
 use log::{trace, warn};
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
@@ -1039,7 +1039,6 @@ impl ReadBackend for RestBackend {
         &self,
         tpe: FileType,
         id: &Id,
-        _cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
@@ -1092,13 +1091,8 @@ impl WriteBackend for RestBackend {
         .map_err(backoff_error)
     }
 
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        _cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+        let tpe = file.file_type();
         trace!("writing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         let length = content.size();
@@ -1187,27 +1181,32 @@ impl WriteBackend for RestBackend {
             },
             Err(err) => {
                 if let Some(status) = server_error {
-                    return Err(err.prepend_guidance_line(format!(
-                        "An attempt to publish {tpe} {} answered HTTP {status}: the server \
-                         may have stored it without making it durable.",
-                        id.to_hex().as_str()
-                    )));
+                    return Err(err
+                        .prepend_guidance_line(
+                            "An attempt to publish {published_tpe} {published_id} answered \
+                             HTTP {published_status}: the server may have stored it without \
+                             making it durable.",
+                        )
+                        .attach_context("published_tpe", tpe.to_string())
+                        .attach_context("published_id", id.to_hex().to_string())
+                        .attach_context("published_status", status));
                 }
                 match self.read_back(tpe, id, &url, &content) {
                     ReadBack::Same => Ok(()),
                     ReadBack::Missing => Err(err),
                     ReadBack::Other(readback) | ReadBack::Unknown(readback) => Err(err
-                        .prepend_guidance_line(format!(
-                            "Reading {tpe} {} back: {}",
-                            id.to_hex().as_str(),
-                            readback.display_log()
-                        ))),
+                        .prepend_guidance_line(
+                            "Reading {published_tpe} {published_id} back: {readback}",
+                        )
+                        .attach_context("published_tpe", tpe.to_string())
+                        .attach_context("published_id", id.to_hex().to_string())
+                        .attach_context("readback", readback.display_log())),
                 }
             }
         }
     }
 
-    fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         trace!("removing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         retry(self.retries, || {
@@ -1376,7 +1375,7 @@ mod tests {
         let mut content = BytesList::from(vec![1u8; 1000]);
         content.add(Bytes::from(vec![2u8; 24]));
         assert!(
-            be.write_bytes(FileType::Snapshot, &Id::default(), false, content)
+            be.write_bytes(BackendFile::Snapshot, &Id::default(), content)
                 .is_err()
         );
         let reqs: Vec<_> = rx.try_iter().collect();
@@ -1394,7 +1393,7 @@ mod tests {
             ..RestOptions::default()
         };
         let be = RestBackend::new(&url, &opts).unwrap();
-        let read = be.read_partial(FileType::Pack, &Id::default(), false, 2, 4);
+        let read = be.read_partial(FileType::Pack, &Id::default(), 2, 4);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
     }
@@ -1682,7 +1681,7 @@ mod tests {
     fn read_partial_refuses_an_empty_range() {
         let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default()).unwrap();
         assert!(
-            be.read_partial(FileType::Pack, &Id::default(), false, 0, 0)
+            be.read_partial(FileType::Pack, &Id::default(), 0, 0)
                 .is_err()
         );
     }

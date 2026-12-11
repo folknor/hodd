@@ -283,3 +283,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   and extended attributes) use our own adapter over `base64`, written padded and read with
   or without padding as before. This keeps chrono, which `serde_with`'s `alloc` feature
   names, out of `Cargo.lock`.
+- Checked range reads and buffered writes carry a typed file request. Indexes,
+  snapshots and packs requested with a tree blob type can fill the cache.
+  Buffered whole-pack reads can reuse an existing verified copy. Streaming whole
+  reads and unchecked ranges bypass the cache, and removal evicts any eligible copy.
+- Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
+  Source iterators return scan failures with a required logical path, which the
+  archiver passes to progress diagnostics.

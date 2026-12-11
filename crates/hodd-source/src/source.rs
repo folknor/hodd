@@ -14,7 +14,8 @@ use std::time::SystemTime;
 use hodd_repo::jiff::Timestamp;
 use hodd_repo::repofile::{Metadata, Node, NodeType};
 use hodd_repo::{
-    ErrorKind, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError, RusticResult,
+    ErrorKind, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, RusticError,
+    RusticResult,
 };
 
 use crate::excludes::ExcludeSet;
@@ -247,7 +248,15 @@ pub struct ShadowWalk<R> {
     sd: sys::SdPolicy,
 }
 
-type Item = RusticResult<ReadSourceEntry<BackupFile>>;
+type Item = Result<ReadSourceEntry<BackupFile>, ReadSourceError>;
+
+/// A failed entry at its logical path.
+fn failed(path: &Path, error: Box<RusticError>) -> Item {
+    Err(ReadSourceError {
+        path: path.to_path_buf(),
+        error,
+    })
+}
 
 fn timestamp(
     t: Option<SystemTime>,
@@ -359,7 +368,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     _ => None,
                 };
                 match self.list(&read, &original, at, is_root) {
-                    Err(e) => Some(Err(e)),
+                    Err(e) => Some(failed(&original, e)),
                     Ok(None) => None,
                     Ok(Some((dir, names))) => {
                         let item = emit(st);
@@ -381,7 +390,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     )
                     .attach_context("path", original.display().to_string())
                     .attach_context("reason", reason);
-                    return Some(Err(e));
+                    return Some(failed(&original, e));
                 }
                 self.shared.notes.warn(
                     WalkNoteKind::BlockedMount,
@@ -390,12 +399,15 @@ impl<R: Resolver> ShadowWalk<R> {
                 );
                 emit(st)
             }
-            Resolved::Outside => Some(Err(RusticError::new(
-                ErrorKind::Internal,
-                "path `{path}` resolved outside every root",
-            )
-            .attach_context("path", original.display().to_string())
-            .ask_report())),
+            Resolved::Outside => Some(failed(
+                &original,
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "path `{path}` resolved outside every root",
+                )
+                .attach_context("path", original.display().to_string())
+                .ask_report(),
+            )),
         }
     }
 
@@ -421,7 +433,7 @@ impl<R: Resolver> ShadowWalk<R> {
         }
         let st = match self.stat(&original, read, at) {
             Ok(st) => st,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Some(failed(&original, e)),
         };
         self.visit_stat(original, read, at, is_root, st)
     }
@@ -507,13 +519,16 @@ impl<R: Resolver> ShadowWalk<R> {
             Resolved::Read(read) => match self.stat(&original, read, None) {
                 Ok(st) if st.kind == Kind::Dir => st,
                 Ok(_) => {
-                    return Some(Err(io_error(
+                    return Some(failed(
                         &original,
-                        "stat mount target",
-                        io::Error::other("expected a directory on the mapped shadow"),
-                    )));
+                        io_error(
+                            &original,
+                            "stat mount target",
+                            io::Error::other("expected a directory on the mapped shadow"),
+                        ),
+                    ));
                 }
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(failed(&original, e)),
             },
             Resolved::Blocked(_) => st.blocked_mount(),
             Resolved::Outside => st,
@@ -530,11 +545,14 @@ impl<R: Resolver> ShadowWalk<R> {
                     if matches!(prefix.kind(), std::path::Prefix::Disk(_))
             )
         {
-            return Some(Err(io_error(
+            return Some(failed(
                 &original,
-                "validate archive path",
-                io::Error::other("expected an unprefixed local drive-absolute path"),
-            )));
+                io_error(
+                    &original,
+                    "validate archive path",
+                    io::Error::other("expected an unprefixed local drive-absolute path"),
+                ),
+            ));
         }
         let resolved = self.shared.resolver.resolve(&original);
         if original.parent().is_none() {
@@ -561,11 +579,14 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                             Path::new(&name).components().next(),
                             Some(Component::Normal(component)) if component == name.as_os_str()
                         ) {
-                            return Some(Err(io_error(
+                            return Some(failed(
                                 &frame.original,
-                                "validate directory entry",
-                                io::Error::other("expected a single filename component"),
-                            )));
+                                io_error(
+                                    &frame.original,
+                                    "validate directory entry",
+                                    io::Error::other("expected a single filename component"),
+                                ),
+                            ));
                         }
                         let original = frame.original.join(&name);
                         let read = frame.read.join(&name);

@@ -27,22 +27,14 @@ supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicat
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
 
-## CHN-012 - Unmatched guidance placeholders print literally, and some paths feed formatted text into the template
+## CHN-005 - Recovered-read warnings in hodd-repo bypass run diagnostics
 
-Substitution is now a single pass, and context values are copied verbatim. Two gaps remain:
-- A `{key}` with no matching context still prints literally, and nothing checks the source.
-- Cache and local-backend errors (`cache.rs` around line 292, `local.rs` around line 493)
-  prepend already-formatted text to the guidance, so braces in an interpolated value still
-  enter the template and can match attached context.
+The data-path write warnings are gone, and a textlint rule keeps them out. Scan failures now
+carry a required logical path. Two recovered-event warnings still go straight to `log::warn!`
+and never reach status.json:
+- `index.rs::read_first`: another pack copy served the blob.
+- `backend/cache.rs`: the store served what the cache could not.
 
-**Enforce:** a source-walking test or a builder macro. (repo-storage)
-
-## CHN-005 - The packer's clock warning bypasses the diagnostics channel, and no lint keeps it so
-
-Archiver and parent warnings now reach status through the worker's result or early warnings,
-and they are logged once by the supervisor. Two gaps remain:
-- The `SystemTime::elapsed` warning in `blob/packer.rs` still logs directly.
-- No scoped `disallowed_macros` rule keeps `log::warn!` out of the data path.
-
-Scan errors also still depend on the source attaching an optional `path` context.
-(repo-datapath)
+The results are correct, and the lines reach the task's stderr. Routing them into run
+diagnostics needs a diagnostics sink threaded through `DecryptReadBackend`/`CachedBackend`.
+That is a trait change, not wiring. (repo-datapath)

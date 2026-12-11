@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -42,6 +43,7 @@ pub struct Args {
 /// Mutable state of one run, turned into `status.json` at the end.
 struct Run<'a> {
     cfg: &'a Config,
+    roots: Vec<PathBuf>,
     args: Args,
     run_id: String,
     started: Timestamp,
@@ -133,6 +135,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         run_id,
         started: Timestamp::now(),
         start: Instant::now(),
+        roots: hodd_source::canonical_roots(&cfg.roots),
         journal,
         commit: Commit::Not,
         quality: None,
@@ -180,7 +183,7 @@ impl Run<'_> {
         let cfg = self.cfg;
         // Aliases the lexical check at config time could not see (design §2).
         // Keep incomplete identity checks visible even if no overlap could be proven.
-        match hodd_source::check_aliases(&cfg.roots) {
+        match hodd_source::check_aliases(&self.roots) {
             Ok(skipped) => {
                 for root in skipped {
                     self.diagnostics.warn(root.to_string());
@@ -306,7 +309,7 @@ impl Run<'_> {
             repository_options: cfg.repository.options.clone(),
             password,
             cache_dir: cfg.cache_dir(),
-            roots: cfg.roots.clone(),
+            roots: self.roots.clone(),
             resolver,
             excludes,
             host: cfg.host.clone(),
@@ -403,7 +406,7 @@ impl Run<'_> {
             return Err(self.deadline_before("VSS"));
         }
         let opts = vss::Options { writers, timeout };
-        match vss::start(mode, &*provider, &cfg.roots, &opts) {
+        match vss::start(mode, &*provider, &self.roots, &opts) {
             Start::Off => {
                 self.vss = Vss::Off;
                 Ok(ResolverSpec::Live)
@@ -547,6 +550,14 @@ impl Run<'_> {
         }
     }
 
+    /// Paths as recorded in `snapshot.paths`.
+    fn root_strings(&self) -> BTreeSet<String> {
+        self.roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+
     /// Design §6.2 step 5: newest snapshot tagged `hodd` whose run tag the journal knows
     /// as committed-complete, same host, same paths. Never a restic-made snapshot.
     fn select_parent(&self, snaps: &[SnapshotFile]) -> Option<String> {
@@ -556,7 +567,7 @@ impl Run<'_> {
             .filter(|e| e.is_good())
             .map(|e| e.run_id.as_str())
             .collect();
-        let paths: BTreeSet<String> = self.cfg.root_strings().into_iter().collect();
+        let paths = self.root_strings();
         snaps
             .iter()
             .filter(|s| s.tags.contains(HODD_TAG))
@@ -583,7 +594,7 @@ impl Run<'_> {
             };
             let budget = limit.saturating_duration_since(Instant::now());
             log::info!("hook {} ({})", h.name, hooks::phase(when));
-            let o = hooks::run(h, &self.run_id, &run_dir, result, budget, &cfg.roots);
+            let o = hooks::run(h, &self.run_id, &run_dir, result, budget, &self.roots);
             let ok = o.status.ok;
             if let Some(e) = &o.status.error {
                 // The hook runner does not log failures; the phase and policy choose

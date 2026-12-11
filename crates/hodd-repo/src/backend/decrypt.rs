@@ -8,7 +8,7 @@ use zstd::stream::{copy_encode, encode_all, read::Decoder};
 pub use zstd::compression_level_range;
 
 use crate::{
-    BytesList, Progress,
+    BackendFile, BytesList, Progress,
     backend::{
         BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
         MAX_STORED_CONFIG, ReadBackend, WriteBackend, check_at_most,
@@ -180,9 +180,8 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// # Arguments
     ///
-    /// * `tpe` - The type of the file.
+    /// * `file` - The file being read.
     /// * `id` - The id of the file.
-    /// * `cacheable` - Whether the file should be cached.
     /// * `location` - Where the blob is in the file.
     /// * `blob_id` - The id of the blob.
     ///
@@ -194,12 +193,12 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// * If the plaintext does not hash to `blob_id` (code [`BLOB_ID_MISMATCH`]).
     fn read_encrypted_partial(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         location: BlobLocation,
         blob_id: &Id,
     ) -> RusticResult<Bytes> {
+        let tpe = file.file_type();
         // nonce and MAC; anything shorter is a corrupt index entry
         if location.length < OVERHEAD {
             return Err(RusticError::new(
@@ -250,7 +249,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             }
             Ok(plain)
         };
-        self.read_partial_checked(tpe, id, cacheable, location.offset, location.length, &check)
+        self.read_partial_checked(file, id, location.offset, location.length, &check)
     }
 
     /// Gets the given file with a ceiling on its stored size.
@@ -418,7 +417,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
         } else {
             let id = hash(&data);
             check_at_most(F::TYPE, &id, data.len() as u64, stored_file_limit(F::TYPE))?;
-            self.write_bytes(F::TYPE, &id, false, data.into())?;
+            self.write_bytes(F::TYPE.into(), &id, data.into())?;
             Ok(id)
         }
     }
@@ -619,7 +618,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
         )?;
         self.very_file(&data_encrypted, data)?;
 
-        self.write_bytes(tpe, &id, false, data_encrypted.into())?;
+        self.write_bytes(tpe.into(), &id, data_encrypted.into())?;
         Ok(id)
     }
 
@@ -694,11 +693,10 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         &self,
         tpe: FileType,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.be.read_partial(tpe, id, cacheable, offset, length)
+        self.be.read_partial(tpe, id, offset, length)
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
@@ -720,15 +718,14 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
 
     fn read_partial_checked(
         &self,
-        tpe: FileType,
+        file: BackendFile,
         id: &Id,
-        cacheable: bool,
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
         self.be
-            .read_partial_checked(tpe, id, cacheable, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check)
     }
 }
 
@@ -737,22 +734,16 @@ impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
         self.be.create()
     }
 
-    fn write_bytes(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        cacheable: bool,
-        content: BytesList,
-    ) -> RusticResult<()> {
-        self.be.write_bytes(tpe, id, cacheable, content)
+    fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
+        self.be.write_bytes(file, id, content)
     }
 
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
         self.be.write_new(tpe, id, content)
     }
 
-    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-        self.be.remove(tpe, id, cacheable)
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+        self.be.remove(tpe, id)
     }
 }
 
@@ -784,7 +775,7 @@ mod tests {
             });
         _ = mock
             .expect_read_partial()
-            .returning(move |_, _, _, offset, length| {
+            .returning(move |_, _, offset, length| {
                 Ok(partial.slice(offset as usize..(offset + length) as usize))
             });
         DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), Some(0), false)
@@ -895,12 +886,12 @@ mod tests {
         };
         let pack = Id::random();
 
-        let blob =
-            be.read_encrypted_partial(FileType::Pack, &pack, false, location, &hash(data))?;
+        let file = BackendFile::Pack(crate::BlobType::Data);
+        let blob = be.read_encrypted_partial(file, &pack, location, &hash(data))?;
         assert_eq!(&*blob, data);
 
         let err = be
-            .read_encrypted_partial(FileType::Pack, &pack, false, location, &Id::random())
+            .read_encrypted_partial(file, &pack, location, &Id::random())
             .unwrap_err();
         assert!(err.is_code(BLOB_ID_MISMATCH), "{err}");
 
@@ -909,7 +900,7 @@ mod tests {
             ..location
         };
         assert!(
-            be.read_encrypted_partial(FileType::Pack, &pack, false, short, &hash(data))
+            be.read_encrypted_partial(file, &pack, short, &hash(data))
                 .is_err()
         );
         Ok(())

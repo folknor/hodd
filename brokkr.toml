@@ -109,3 +109,12 @@ region = "code"
 multiline = true
 require_live_paths = true
 message = "report backup warnings through the backup diagnostics instead of calling warn!"
+
+[[textlint]]
+name = "owned-temporary-paths"
+paths = ["crates/**/*.rs"]
+pattern = '\btemp_dir\s*(?:\(|as\b|[,;}])'
+region = "code"
+multiline = true
+require_live_paths = true
+message = "use an owned tempfile::TempDir or NamedTempFile for temporary paths"

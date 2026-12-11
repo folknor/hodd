@@ -122,8 +122,8 @@ fn blocked_root_is_an_error() {
     let items: Vec<_> = src.entries().collect();
     assert_eq!(items.len(), 1);
     let error = items[0].as_ref().unwrap_err();
-    assert_eq!(error.context_value("path"), Some("/orig/data"));
-    assert!(error.display_log().contains("is blocked"));
+    assert_eq!(error.path, std::path::Path::new("/orig/data"));
+    assert!(error.error.display_log().contains("is blocked"));
     assert!(src.notes().groups().is_empty());
 }
 

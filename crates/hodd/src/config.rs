@@ -472,14 +472,6 @@ impl Config {
     pub fn cache_dir(&self) -> PathBuf {
         self.state_dir.join("cache")
     }
-
-    /// Paths as recorded in `snapshot.paths`.
-    pub fn root_strings(&self) -> Vec<String> {
-        self.roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
-    }
 }
 
 /// Resolve a configured file or directory against the config directory.

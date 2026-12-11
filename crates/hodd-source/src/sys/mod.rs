@@ -1,5 +1,6 @@
 //! Per-OS file system calls used by the walker: enumerate, stat (no follow), open (no
-//! follow, identity-checked). All paths here are **read** paths (resolver output).
+//! follow, identity-checked). The supervisor also uses this layer to read root casing
+//! and check root identities on the live filesystem before resolving shadow paths.
 //!
 //! Traversal is handle-relative where the OS allows it (design §2, "Live reads and
 //! races"): a [`Dir`] is an opened directory, and children are stat'ed and opened relative
@@ -20,7 +21,7 @@ use hodd_repo::repofile::NodeType;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
-    Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+    Dir, entry_name, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
 };
 
 #[cfg(not(windows))]

@@ -34,21 +34,6 @@ pub enum BlobType {
     Data,
 }
 
-impl BlobType {
-    /// Defines the cacheability of a [`BlobType`]
-    ///
-    /// # Returns
-    ///
-    /// `true` if the [`BlobType`] is cacheable, `false` otherwise
-    #[must_use]
-    pub(crate) const fn is_cacheable(self) -> bool {
-        match self {
-            Self::Tree => true,
-            Self::Data => false,
-        }
-    }
-}
-
 pub type BlobTypeMap<T> = EnumMap<BlobType, T>;
 
 define_new_id_struct!(BlobId, "blob");
