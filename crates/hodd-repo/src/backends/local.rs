@@ -11,7 +11,7 @@ use log::{debug, trace, warn};
 
 use crate::{
     backend::{
-        FILE_EXISTS, check_existing,
+        FILE_EXISTS, FileSink, check_at_most, check_range, existing_file_conflict, io_err,
         layout::{RepoLayout, ensure_shard_dir, has_entry_named, sync_dir},
         write_atomically,
     },
@@ -129,7 +129,7 @@ impl LocalBackend {
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::ExternalCommand,
-                    "Failed to execute `{command}`. Please check the command and try again.",
+                    "Failed to execute the local backend hook `{command}`.",
                     err,
                 )
                 .attach_context("command", command.to_string())
@@ -190,6 +190,29 @@ impl LocalBackend {
     }
 }
 
+/// Compares an existing file to the proposed content without buffering a second copy.
+fn check_existing_file(path: &Path, tpe: FileType, id: &Id, expected: &[u8]) -> RusticResult<()> {
+    let read_error = |err| io_err("Failed to read the existing file `{path}`.", path, err);
+    let mut file = File::open(path).map_err(read_error)?;
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        let bytes = &mut buffer[..chunk.len()];
+        match file.read_exact(bytes) {
+            Ok(()) if &*bytes == chunk => {}
+            Ok(()) => return Err(existing_file_conflict(tpe, id)),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(existing_file_conflict(tpe, id));
+            }
+            Err(err) => return Err(read_error(err)),
+        }
+    }
+    match file.read_exact(&mut buffer[..1]) {
+        Ok(()) => Err(existing_file_conflict(tpe, id)),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(err) => Err(read_error(err)),
+    }
+}
+
 impl ReadBackend for LocalBackend {
     /// Returns the location of the backend.
     ///
@@ -238,29 +261,35 @@ impl ReadBackend for LocalBackend {
         self.list_with_size_inner(tpe, true)
     }
 
-    /// Reads full data of the given file.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be read.
-    /// * If the file could not be found.
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         trace!("reading tpe: {tpe:?}, id: {id}");
-        Ok(fs::read(self.path(tpe, id))
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Backend,
-                    "Failed to read the contents of the file. Please check the file and try again.",
-                    err,
-                )
-                .attach_context("path", self.path(tpe, id).to_string_lossy())
-            })?
-            .into())
+        let path = self.path(tpe, id);
+        let read_error = |err| io_err("Failed to read the file `{path}`.", &path, err);
+        let file = File::open(&path).map_err(read_error)?;
+        check_at_most(tpe, id, file.metadata().map_err(read_error)?.len(), limit)?;
+        let mut data = Vec::new();
+        _ = file
+            .take(u64::from(limit) + 1)
+            .read_to_end(&mut data)
+            .map_err(read_error)?;
+        check_at_most(tpe, id, data.len() as u64, limit)?;
+        Ok(data.into())
+    }
+
+    fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
+        let path = self.path(tpe, id);
+        let read_error = |err| io_err("Failed to read the file `{path}`.", &path, err);
+        let mut file = File::open(&path).map_err(read_error)?;
+        sink.restart()?;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(len) => sink.write(&buffer[..len])?,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(read_error(err)),
+            }
+        }
     }
 
     /// Reads partial data of the given file.
@@ -277,7 +306,7 @@ impl ReadBackend for LocalBackend {
     ///
     /// * If the file could not be opened.
     /// * If the file could not be sought to the given position.
-    /// * If the length of the file could not be converted to u32.
+    /// * If the range extends beyond the file.
     /// * If the exact length of the file could not be read.
     fn read_partial(
         &self,
@@ -288,72 +317,30 @@ impl ReadBackend for LocalBackend {
         length: u32,
     ) -> RusticResult<Bytes> {
         trace!("reading tpe: {tpe:?}, id: {id}, offset: {offset}, length: {length}");
-        let filename = self.path(tpe, id);
-        let mut file = File::open(filename.clone()).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Backend,
-                "Failed to open the file `{path}`. Please check the file and try again.",
-                err,
-            )
-            .attach_context("path", filename.to_string_lossy())
-        })?;
-        _ = file.seek(SeekFrom::Start(offset.into())).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Backend,
-                "Failed to seek to the position `{offset}` in the file `{path}`. Please check the file and try again.",
-                err,
-            )
-            .attach_context("path", self.path(tpe, id).to_string_lossy())
-            .attach_context("offset", offset.to_string())
-        })?;
-
-        // `length` comes from the index and may be damaged: refuse a range the file
-        // cannot hold before allocating for it.
+        let path = self.path(tpe, id);
+        let mut file = File::open(&path)
+            .map_err(|err| io_err("Failed to open the file `{path}`.", &path, err))?;
         let file_len = file
             .metadata()
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Backend,
-                    "Failed to get the metadata of the file `{path}`.",
-                    err,
-                )
-                .attach_context("path", filename.to_string_lossy())
-            })?
+            .map_err(|err| io_err("Failed to query the file `{path}`.", &path, err))?
             .len();
-        if u64::from(offset) + u64::from(length) > file_len {
-            return Err(RusticError::new(
-                ErrorKind::Backend,
-                "Range `{offset}`+`{length}` is past the end of the file `{path}` ({file_len} bytes).",
-            )
-            .attach_context("path", filename.to_string_lossy())
-            .attach_context("offset", offset.to_string())
-            .attach_context("length", length.to_string())
-            .attach_context("file_len", file_len.to_string()));
-        }
-
-        let mut vec = vec![
-            0;
-            length.try_into().map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Backend,
-                    "Failed to convert length `{length}` to u64.",
-                    err,
-                )
-                .attach_context("length", length.to_string())
-                .ask_report()
-            })?
-        ];
-
-        file.read_exact(&mut vec).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Backend,
-                "Failed to read the exact length `{length}` of the file `{path}`. Please check the file and try again.",
-                err,
-            )
-            .attach_context("path", self.path(tpe, id).to_string_lossy())
-            .attach_context("length", length.to_string())
+        check_range(tpe, id, offset, length, file_len)
+            .map_err(|err| err.attach_context("path", path.display().to_string()))?;
+        _ = file.seek(SeekFrom::Start(offset.into())).map_err(|err| {
+            io_err("Failed to seek to offset {offset} in `{path}`.", &path, err)
+                .attach_context("offset", offset.to_string())
         })?;
 
+        let mut vec = vec![0; length as usize];
+        file.read_exact(&mut vec).map_err(|err| {
+            io_err(
+                "Failed to read {length} bytes at offset {offset} from `{path}`.",
+                &path,
+                err,
+            )
+            .attach_context("length", length.to_string())
+            .attach_context("offset", offset.to_string())
+        })?;
         Ok(vec.into())
     }
 }
@@ -427,7 +414,7 @@ impl LocalBackend {
                 .attach_context("path", filename.display().to_string())
                 .attach_error_code(FILE_EXISTS));
             }
-            check_existing(tpe, id, &self.read_full(tpe, id)?, expected)?;
+            check_existing_file(&filename, tpe, id, expected)?;
         }
 
         // Make the rename durable: sync the file's directory and each one above it up to
@@ -436,9 +423,11 @@ impl LocalBackend {
         let mut dir = parent.as_path();
         loop {
             sync_dir(dir).map_err(|err| {
-                err.prepend_guidance_line(format!(
-                    "{tpe}:{id} was written, but whether it survives a crash is uncertain."
-                ))
+                err.prepend_guidance_line(
+                    "{written_type}:{written_id} was written, but whether it survives a crash is uncertain.",
+                )
+                .attach_context("written_type", tpe.to_string())
+                .attach_context("written_id", id.to_string())
             })?;
             if dir == self.path {
                 break;
@@ -478,7 +467,7 @@ impl WriteBackend for LocalBackend {
         fs::create_dir_all(&self.path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
-                "Failed to create the directory `{path}`. Please check the path and try again.",
+                "Failed to create the repository directory `{path}`.",
                 err,
             )
             .attach_context("path", self.path.display().to_string())
@@ -489,7 +478,7 @@ impl WriteBackend for LocalBackend {
             fs::create_dir_all(path.clone()).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
-                    "Failed to create the directory `{path}`. Please check the path and try again.",
+                    "Failed to create the repository directory `{path}`.",
                     err,
                 )
                 .attach_context("path", path.display().to_string())
@@ -573,14 +562,14 @@ impl WriteBackend for LocalBackend {
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         trace!("removing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
-        fs::remove_file(&filename).map_err(|err|
+        fs::remove_file(&filename).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Backend,
-                "Failed to remove the file `{path}`. Was the file already removed or is it in use? Please check the file and remove it manually.",
-                err
+                "Failed to remove the repository file `{path}`.",
+                err,
             )
             .attach_context("path", filename.to_string_lossy())
-        )?;
+        })?;
         if let Some(command) = &self.post_delete_command
             && let Err(err) = Self::call_command(tpe, id, &filename, command)
         {
@@ -666,11 +655,15 @@ mod tests {
             )
             .unwrap();
 
+        let full = backend.read_full_at_most(FileType::Pack, &id, 10);
+        let over_ceiling = backend.read_full_at_most(FileType::Pack, &id, 9);
         let exact = backend.read_partial(FileType::Pack, &id, false, 4, 6);
         // a damaged index length must not be allocated before the range is checked
         let huge = backend.read_partial(FileType::Pack, &id, false, 4, u32::MAX);
         let past = backend.read_partial(FileType::Pack, &id, false, 4, 7);
         fs::remove_dir_all(repo).unwrap();
+        assert_eq!(&*full.unwrap(), b"0123456789");
+        assert!(over_ceiling.unwrap_err().is_code(crate::FILE_TOO_LARGE));
         assert_eq!(&*exact.unwrap(), b"456789");
         assert!(huge.is_err());
         assert!(past.is_err());

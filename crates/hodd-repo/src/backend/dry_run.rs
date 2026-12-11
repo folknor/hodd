@@ -59,10 +59,6 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         self.be.list_with_size(tpe)
     }
 
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_full(tpe, id)
-    }
-
     fn read_partial(
         &self,
         tpe: FileType,
@@ -72,10 +68,6 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         length: u32,
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
-    }
-
-    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_full_verified(tpe, id)
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {

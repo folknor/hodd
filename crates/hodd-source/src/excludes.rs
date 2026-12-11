@@ -180,7 +180,7 @@ pub fn preset(name: &str, host_paths: &ExcludeHostPaths) -> Option<Vec<String>> 
 /// Normalises a Windows-style glob: `\` → `/`, and a relative pattern is anchored at any
 /// depth.
 #[must_use]
-pub fn normalise(pattern: &str) -> String {
+fn normalise(pattern: &str) -> String {
     let p = pattern.replace('\\', "/");
     let absolute = p.starts_with('/') || has_drive_prefix(p.as_bytes()) || p.starts_with("?:/");
     if absolute || p.starts_with("**/") {

@@ -39,6 +39,10 @@ pub const FILE_UNDECODABLE: ErrorCode = ErrorCode::FileUndecodable;
 /// Error code of a repository file that exceeds its read ceiling.
 pub const FILE_TOO_LARGE: ErrorCode = ErrorCode::FileTooLarge;
 
+/// Maximum stored size of the repository config, including encryption overhead.
+/// Config holds settings and no variable-sized collections.
+pub(crate) const MAX_STORED_CONFIG: u32 = 1 << 20;
+
 const TEMP_INFIX: &str = "-tmp-";
 
 /// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
@@ -50,13 +54,21 @@ pub fn check_existing(tpe: FileType, id: &Id, existing: &[u8], content: &[u8]) -
     if existing == content {
         return Ok(());
     }
-    Err(RusticError::new(
+    Err(existing_file_conflict(tpe, id))
+}
+
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
+pub(crate) fn existing_file_conflict(tpe: FileType, id: &Id) -> Box<RusticError> {
+    RusticError::new(
         ErrorKind::Backend,
         "{tpe}:{id} already exists with other content. Another writer got there first.",
     )
     .attach_context("tpe", tpe.to_string())
     .attach_context("id", id.to_hex().to_string())
-    .attach_error_code(FILE_EXISTS))
+    .attach_error_code(FILE_EXISTS)
 }
 
 /// Checks that `data` is the repository file `tpe`/`id`.
@@ -167,6 +179,28 @@ pub fn check_at_most(tpe: FileType, id: &Id, len: u64, limit: u32) -> RusticResu
     .attach_error_code(FILE_TOO_LARGE))
 }
 
+/// Refuses a range whose end lies beyond the file.
+pub(crate) fn check_range(
+    tpe: FileType,
+    id: &Id,
+    offset: u32,
+    length: u32,
+    file_len: u64,
+) -> RusticResult<()> {
+    if u64::from(offset) + u64::from(length) <= file_len {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Backend,
+        "Range {offset}+{length} is past the end of {tpe}:{id} ({file_len} bytes).",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_string())
+    .attach_context("offset", offset.to_string())
+    .attach_context("length", length.to_string())
+    .attach_context("file_len", file_len.to_string()))
+}
+
 /// Receives a file read by [`ReadBackend::read_full_into`] in pieces.
 pub trait FileSink {
     /// Starts an attempt to read the file over: forgets everything written so far.
@@ -195,7 +229,7 @@ pub(crate) struct AtomicFile {
     clippy::unnecessary_box_returns,
     reason = "RusticResult boxes its error"
 )]
-fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
+pub(crate) fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())
 }
@@ -358,18 +392,6 @@ pub trait ReadBackend: Send + Sync + 'static {
             .collect())
     }
 
-    /// Reads full data of the given file.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be read.
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes>;
-
     /// Reads partial data of the given file.
     ///
     /// # Arguments
@@ -392,38 +414,21 @@ pub trait ReadBackend: Send + Sync + 'static {
         length: u32,
     ) -> RusticResult<Bytes>;
 
-    /// Reads full data of the given file and checks it against its id (see
-    /// [`verify_file_id`]).
-    ///
-    /// A caching backend serves a cached copy only if it passes the check, falls back to
-    /// the store otherwise, and caches only data that passed.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be read.
-    /// * If the data does not match the id.
-    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.read_full_verified_at_most(tpe, id, u32::MAX)
-    }
-
     /// Reads full data of the given file, refusing a file longer than `limit` bytes.
     ///
-    /// `limit` is a ceiling, not the expected size: a shorter file is returned. A backend
-    /// that can learn the length before reading the body (REST) refuses a longer file
-    /// without buffering it; the default reads the file and then checks its length.
+    /// A shorter file is returned as-is. Implementations must enforce the ceiling while
+    /// reading, including when the file grows or the reply exceeds its advertised size.
     ///
     /// # Errors
     ///
     /// * If the file could not be read.
     /// * If it is longer than `limit` (code [`FILE_TOO_LARGE`]).
-    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        let data = self.read_full(tpe, id)?;
-        check_at_most(tpe, id, data.len() as u64, limit)?;
-        Ok(data)
-    }
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes>;
 
-    /// [`ReadBackend::read_full_verified`] with the ceiling of
-    /// [`ReadBackend::read_full_at_most`].
+    /// Reads a whole file under a ceiling and checks it against its id.
+    ///
+    /// A caching backend verifies hits, falls back to the store on a bad hit, and caches
+    /// only verified data.
     ///
     /// # Errors
     ///
@@ -455,7 +460,7 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// * If the file could not be read.
     /// * If `sink` fails; that ends the read without a retry.
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
-        let data = self.read_full(tpe, id)?;
+        let data = self.read_full_at_most(tpe, id, u32::MAX)?;
         sink.restart()?;
         sink.write(&data)
     }
@@ -638,7 +643,7 @@ mock! {
     impl ReadBackend for Backend{
         fn location(&self) -> String;
         fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>>;
-        fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes>;
+        fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes>;
         fn read_partial(
             &self,
             tpe: FileType,
@@ -688,9 +693,6 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         self.deref().list(tpe)
     }
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.deref().read_full(tpe, id)
-    }
     fn read_partial(
         &self,
         tpe: FileType,
@@ -701,9 +703,6 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     ) -> RusticResult<Bytes> {
         self.deref()
             .read_partial(tpe, id, cacheable, offset, length)
-    }
-    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.deref().read_full_verified(tpe, id)
     }
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         self.deref().read_full_at_most(tpe, id, limit)

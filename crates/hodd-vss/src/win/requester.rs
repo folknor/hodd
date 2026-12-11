@@ -76,6 +76,7 @@ pub(crate) fn create(
                         prior.push(e);
                         continue;
                     }
+                    e.retry_skipped_for_budget = true;
                 }
                 e.attempts = attempts;
                 e.prior_failures = prior;

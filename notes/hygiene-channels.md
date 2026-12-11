@@ -27,16 +27,6 @@ supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicat
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
 
-## CHN-005 - Data-path events go straight to `log` while per-file errors go through `Progress`
-
-The direct `warn!` sites are `parent.rs:89,95,233,301`, `archiver.rs:201,358` and
-`packer.rs:747`. None reaches the journal or the summary (the unrepaired-trees case is in the
-bugs document). "Missing blobs in index for unchanged file" warns once per file, which can
-mean millions of lines. `parent.rs` lines name a tree id or node but not the path.
-`report_source_error` depends on the source attaching a `path`. **Enforce:**
-`disallowed_macros` on `log::warn` in `archiver/` and `blob/`, with aggregated counts in the
-summary. (repo-datapath)
-
 ## CHN-006 - Levels chosen by the wrong party
 
 `hooks::run` logs every hook failure at `error`, including `on-failure = "warn"` and
@@ -93,15 +83,6 @@ vss-tooling, repo-storage)
 
 (vss-tooling, hodd-operator, repo-datapath, hodd-source, hodd-run)
 
-## CHN-011 - Stale or foreign guidance in error text
-
-- `cache.rs:469` says "set XDG_CACHE_HOME or HOME", which is wrong on Windows.
-- `local.rs:313,350,358,405,632` carry rustic CLI advice.
-- `decrypt.rs:570,624` repeat a `restic check --read-data` sentence.
-- `repository.rs:191` has an unreachable "more than one repository found".
-
-(repo-storage)
-
 ## CHN-013 - Failures swallowed
 
 - `Cache::new(...).ok()` (`repository.rs:309-311`): permission denied or a full disk becomes
@@ -119,38 +100,6 @@ vss-tooling, repo-storage)
 
 (repo-storage, hodd-operator, hodd-run, hodd-source)
 
-## CHN-014 - Aborts on operator-controlled input
-
-- `local.rs:159` `to_str().unwrap()` on the repository path, when a hook is set.
-- `cache.rs:520-524` `Cache::location()` unwraps the cache dir, called unconditionally, with
-  a "Does this need to panic?" TODO.
-- `node.rs:249,269` `to_link` panics as public API.
-- `binarysorted.rs:77,224` `expect` on pack counts read from the repository.
-- `hooks.rs:76,89` index `command[0]`, safe only because another module rejects empty
-  commands. **Enforce:** a `NonEmpty`/`(program, args)` type.
-- `commands.rs:170` `[..8]` on an id string.
-
-(repo-storage, hodd-operator)
-
-## CHN-016 - `Cancel::fail` recognises a stop by string matching
-
-`err.to_string().contains(STOPPED)`: any rewording silently reclassifies stops. **Enforce:**
-an `ErrorKind::Stopped` checked with `is_kind`. (repo-datapath)
-
-## CHN-017 - Fallible signatures that cannot fail, with stale docs
-
-`Packer::new` is `allow(clippy::unnecessary_wraps)`, which makes three archiver constructors
-`RusticResult` for nothing. Stale `# Errors`/`# Panics` docs: `PackerStats::apply`,
-`PackSizer::add_size`, `RawPacker::new` (nonexistent parameters), and
-`BasicPacker::take_data`. `Node::name` documents a panic that cannot happen. **Enforce:**
-delete the `allow`. (repo-datapath, repo-storage)
-
-## CHN-018 - `PoisonError` policy differs
-
-`Cancel` recovers from poison. `LiveReadFailures`, the indexer locks and `raw_packer.read()`
-panic on it, which cascades and buries the original panic. **Enforce:** one wrapper type, or
-`disallowed-methods`. (repo-datapath)
-
 ## CHN-021 - Personal data flows undocumented
 
 The event-log message is the full status JSON. It carries paths (so user names), hook error
@@ -161,12 +110,6 @@ shipped to whistle. `check-config` prints full hook argv, which nothing forbids 
 `command`). Proposed fix: state a data-flow policy. (hodd-operator, hodd-source,
 repo-storage, repo-datapath)
 
-## CHN-001 - The logger itself can panic on a stderr write failure
-
-Command output now goes through `commands/report.rs`, success lines go through the logger, and
-the print lint applies to the commands module. The logger in `logging.rs` writes with
-`eprintln!`, which panics if stderr cannot be written. (hodd-operator, hodd-run)
-
 ## CHN-012 - Unmatched guidance placeholders print literally, and some paths feed formatted text into the template
 
 Substitution is now a single pass, and context values are copied verbatim. Two gaps remain:
@@ -176,18 +119,6 @@ Substitution is now a single pass, and context values are copied verbatim. Two g
   enter the template and can match attached context.
 
 **Enforce:** a source-walking test or a builder macro. (repo-storage)
-
-## CHN-004 - Windows walk notes are classified from strings, and their delivery depends on the worker result
-
-Walk notes are now grouped per kind with full counts and samples, and the SACL note is
-run-level. Two gaps remain:
-- The Windows producer (`winattrs.rs`, `sys/windows.rs`) still hands over strings, which the
-  source classifies by prefix. Anything unfamiliar falls under `OtherWindowsMetadata`. Typed
-  notes from the producer would remove the prefix matching.
-- Notes collected before a fatal worker failure are lost, because they travel only in
-  `WorkerResult`.
-
-(hodd-source)
 
 ## CHN-007 - `Debug` output still reaches operator text in a few places
 
@@ -209,3 +140,21 @@ serialized job are held in `Zeroizing`. Two gaps remain:
 
 Pre-sizing the buffers or reading into a zeroizing fixed buffer would close this.
 (repo-storage, hodd-run)
+
+## CHN-005 - The packer's clock warning bypasses the diagnostics channel, and no lint keeps it so
+
+Archiver and parent warnings now reach status through the worker's result or early warnings,
+and they are logged once by the supervisor. Two gaps remain:
+- The `SystemTime::elapsed` warning in `blob/packer.rs` still logs directly.
+- No scoped `disallowed_macros` rule keeps `log::warn!` out of the data path.
+
+Scan errors also still depend on the source attaching an optional `path` context.
+(repo-datapath)
+
+## CHN-014 - Remaining aborts on operator-controlled input in hodd-repo
+
+The hodd side is done: hook commands are a non-empty `HookCommand`, and snapshot id display no
+longer slices. Still to check in hodd-repo: `local.rs` `to_str().unwrap()` when a hook is
+configured, `cache.rs` `Cache::location()` unwrapping the cache directory, the public
+`NodeType::to_link` panic, and the `expect`s on pack counts read from index files
+(`binarysorted.rs`). Some may have been removed in later waves; verify each. (repo-storage)

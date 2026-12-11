@@ -1,7 +1,7 @@
 use std::{io::Read, num::NonZeroUsize};
 
 mod fixed_size;
-pub mod rabin;
+pub(crate) mod rabin;
 
 use fixed_size::ChunkIter as FixedSizeChunkIter;
 use rabin::{ChunkIter as RabinChunkIter, RabinParams};

@@ -150,7 +150,7 @@ fn local_path(url: &str) -> Result<&str> {
 pub fn options(cache_dir: Option<PathBuf>) -> RepositoryOptions {
     match cache_dir {
         Some(d) => RepositoryOptions::default().cache_dir(d),
-        None => RepositoryOptions::default().no_cache(true),
+        None => RepositoryOptions::default(),
     }
 }
 

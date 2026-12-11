@@ -184,7 +184,7 @@ impl KeyFile {
     ///
     /// # Errors
     ///
-    /// * If the output length of the key derivation function is invalid
+    /// * If the scrypt parameters or output length are invalid
     /// * If the [`KeyFile`] could not be serialized
     ///
     /// # Returns
@@ -196,7 +196,14 @@ impl KeyFile {
         hostname: Option<String>,
     ) -> RusticResult<Self> {
         let masterkey = MasterKey::from_key(key);
-        let params = Params::RECOMMENDED;
+        // Keep the writer at 128 MiB even if scrypt raises its recommended cost.
+        let params = Params::new(17, 8, 1).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Invalid scrypt writer parameters.",
+                err,
+            )
+        })?;
         let mut salt = vec![0; constants::SALT_LEN];
         rng().fill_bytes(&mut salt);
 
@@ -609,16 +616,24 @@ mod tests {
             .withf(|tpe| *tpe == FileType::Key)
             .once()
             .return_once(move |_| Ok(vec![(oversized, 2), (good, size + 1)]));
+        // The mock enforces the ceiling the way a real backend must.
         _ = be
-            .expect_read_full()
-            .withf(move |tpe, id| *tpe == FileType::Key && *id == oversized)
+            .expect_read_full_at_most()
+            .withf(move |tpe, id, limit| *tpe == FileType::Key && *id == oversized && *limit == 2)
             .once()
-            .return_once(|_, _| Ok(Bytes::from_static(b"oversized")));
+            .return_once(|tpe, id, limit| {
+                let data = Bytes::from_static(b"oversized");
+                crate::check_at_most(tpe, id, data.len() as u64, limit)?;
+                Ok(data)
+            });
         _ = be
-            .expect_read_full()
-            .withf(move |tpe, id| *tpe == FileType::Key && *id == good)
+            .expect_read_full_at_most()
+            .withf(move |tpe, id, limit| *tpe == FileType::Key && *id == good && *limit == size + 1)
             .once()
-            .return_once(move |_, _| Ok(key));
+            .return_once(move |tpe, id, limit| {
+                crate::check_at_most(tpe, id, key.len() as u64, limit)?;
+                Ok(key)
+            });
 
         let found = find_key(&be, &"pw", &config).unwrap();
         assert_eq!(*found.id, good);

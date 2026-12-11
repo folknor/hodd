@@ -3,6 +3,8 @@
 //! `hodd backup` is the supervisor (§6.1): run lock, journal, hooks, deadline, status. The
 //! archive runs in a `hodd worker` child that reads its job from stdin.
 
+#![deny(unsafe_code)]
+
 mod cli;
 mod commands;
 mod config;

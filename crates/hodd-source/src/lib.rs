@@ -6,17 +6,21 @@
 //! snapshot always records the original paths.
 //!
 //! Portable parts (excludes, roots, reparse buffer parsing, the walk itself) are tested on
-//! Linux; [`sys`] holds the per-OS file system calls.
+//! Linux; the `sys` module holds the per-OS file system calls.
 
-pub mod dirinfo;
+#[cfg(any(windows, test))]
+mod dirinfo;
 pub mod excludes;
 pub mod fntb;
-pub mod mode;
-pub mod reparse;
-pub mod resolve;
+#[cfg(any(windows, test))]
+mod le_cursor;
+mod mode;
+#[cfg(any(windows, test))]
+mod reparse;
+mod resolve;
 pub mod roots;
 pub mod source;
-pub mod sys;
+mod sys;
 pub mod winattrs;
 
 pub use excludes::{
@@ -24,4 +28,4 @@ pub use excludes::{
 };
 pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
 pub use roots::{RootError, check_aliases, parse_roots};
-pub use source::{BackupFile, BackupReader, Notes, ShadowSource, ShadowWalk};
+pub use source::{BackupFile, Notes, ShadowSource, ShadowWalk};

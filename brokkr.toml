@@ -25,3 +25,50 @@ packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
 env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }
+
+[[textlint]]
+name = "drive-prefix-owner"
+paths = ["crates/**/*.rs", "tools/**/*.rs"]
+exclude = ["crates/hodd-vss/src/path.rs"]
+# The repository URL parser accepts either separator before deciding whether to parse a URL.
+except = ['''^\s*let drive = matches!\(url\.as_bytes\(\), \[letter, b':', b'/' \| b'\\\\', \.\.\] if letter\.is_ascii_alphabetic\(\)\);\s*$''']
+pattern = '''(?:\[\s*\w+\s*,\s*b':'\s*(?:,|\])|\[\s*1\s*\]\s*==\s*b':')'''
+multiline = true
+require_live_paths = true
+message = "use hodd_vss::path::has_drive_prefix or is_drive_absolute"
+
+[[textlint]]
+name = "verbatim-prefix-owner"
+paths = ["crates/**/*.rs", "tools/**/*.rs"]
+exclude = ["crates/hodd-vss/src/path.rs"]
+# API documentation, an explanation of canonicalize, and synthetic volume names.
+except = [
+    '^    /// .*\x5c{2}\?\x5c(?:Volume\{(?:\.\.\.|g)\}|\x5c?GLOBALROOT\x5cDevice\x5cHarddiskVolumeShadowCopyN)',
+    '^/// Live reads .*the original path itself, \x60\x5c{2}\?\x5c\x60$',
+    '^        // Not canonicalize: on Windows that yields a .* verbatim path, under which$',
+    '^    const V[1-3]: &str = r"\x5c{2}\?\x5cVolume\{[1-3]\}\x5c";$',
+]
+pattern = '\x5c{2,4}\?\x5c'
+require_live_paths = true
+message = "use the verbatim path helpers in hodd_vss::path"
+
+[[textlint]]
+name = "repository-layout-name-owner"
+paths = ["crates/*/src/**/*.rs", "tools/*/src/**/*.rs"]
+exclude = ["crates/hodd-repo/src/backend.rs"]
+# Exact component literals in wire-format fixtures, tests, and unrelated labels.
+except = [
+    '^\s*"type":"data",',
+    '^\s*#\[serde\(rename = "data"\)\]$',
+    '^\s*\.field\("snapshots", &self\.data\.snapshots\)$',
+    '^\s*"config",$', # Report detail key.
+    '^\s*std::fs::write\(&config, b"config"\)\.unwrap\(\);$',
+    '^\s*let data = d\.path\(\)\.join\("data"\);$',
+    '^\s*\.join\("data"\)$', # Pack path in the archiver fixture.
+    '^\s*std::fs::remove_file\(dir\.path\(\)\.join\("data"\)\.join\(&pack\[\.\.2\]\)\.join\(&\*pack\)\)\.unwrap\(\);$',
+    '^\s*let (?:path|dir|shard) = tmp\.path\(\)\.join\("index"\)(?:\.join\("aa"\))?;$',
+]
+pattern = '"(?:config|data|index|keys|snapshots)"'
+region = "string"
+require_live_paths = true
+message = "use FileType::CONFIG_NAME, FileType::dirname(), or RepoLayout for repository paths"

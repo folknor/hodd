@@ -11,7 +11,7 @@ use std::{
 use log::{debug, warn};
 
 use crate::{
-    backend::{FileType, TEMP_INFIX},
+    backend::{FileType, TEMP_INFIX, io_err},
     error::{ErrorKind, RusticError, RusticResult},
     id::{Id, constants::HEX_LEN},
 };
@@ -69,15 +69,6 @@ impl RepoLayout {
     ) -> RusticResult<Vec<(Id, u32)>> {
         list_files(&self.type_dir(root, tpe), tpe, self.is_sharded(tpe), sized)
     }
-}
-
-#[allow(
-    clippy::unnecessary_box_returns,
-    reason = "RusticResult boxes its error"
-)]
-fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<RusticError> {
-    RusticError::with_source(ErrorKind::InputOutput, what, err)
-        .attach_context("path", path.display().to_string())
 }
 
 /// Reads a directory; `Ok(None)` if it does not exist.

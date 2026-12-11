@@ -25,24 +25,6 @@ targets, so adding that config is the cheapest enforcement available.
    inline instead.
 ```
 
-## VAL-008 - Run-tag vocabulary spelled at four or more sites
-
-`"hodd"` and `"hodd-run="` appear in `supervisor.rs` `main` (format and the `*t != "hodd"`
-filter), in `reconcile`, in `select_parent` (`contains("hodd")`, `strip_prefix`), in
-`config.rs` validation, and in `rest_server.rs`. Proposed fix: a `tags` module with
-`HODD_TAG`, `run_tag(id)` and `run_id_of(tag)`. **Enforce:** a text rule against
-`"hodd-run="` outside it. (hodd-run)
-
-## VAL-009 - `MAX_ERRORS` restated as prose and applied in two processes
-
-`protocol.rs` documents `errors` as "at most 20". The cap is applied by the worker at
-insertion and by the supervisor's `truncate` after concatenation, with different meanings.
-The supervisor's warnings have no cap at all. hodd-source's `MAX_NOTES = 100` is a third,
-unrelated cap on the same status document, set inside the library. Proposed fix: status owns
-every cap; `Notes` takes its cap from hodd; one bounded collection type with an overflow
-count. See the bugs document for the truncation defect. **Enforce:** the type.
-(hodd-operator, hodd-run, hodd-source)
-
 ## VAL-015 - The set of tunables has no home in any crate
 
 Every scope reported fixed policy values defined where first needed, with no inventory and
@@ -78,34 +60,6 @@ and vss-tooling propose it). (all six scopes)
 the "flush every 5 minutes" idea and agree by coincidence. Whether they should be tied is an
 intent question. (repo-storage, repo-datapath)
 
-## VAL-023 - scrypt generator parameters and reader limits are separate owners
-
-`KeyFile::generate` uses `scrypt::Params::RECOMMENDED`, while the reader refuses above
-`MAX_SCRYPT_MEMORY`/`MAX_SCRYPT_WORK`. If the crate raises RECOMMENDED, hodd writes keys it
-then refuses (C006). **Enforce:** a unit test that a freshly generated key has no
-`envelope_problem()`, or hodd's own fixed parameters. (repo-storage)
-
-## VAL-024 - Option defaults live in getters
-
-`ConfigFile::extra_verify()` returns `unwrap_or(true)`, and the same holds for `chunk_size`,
-`packsize` and `zstd`. This copy is forced by restic's format. What keeps the copies in step
-is only that every reader goes through a getter. **Enforce:** `pub(crate)` fields.
-(repo-storage)
-
-## VAL-025 - `extra_verify` and `zstd` default to off in `DecryptBackend` and are set afterwards by mutation
-
-`DecryptBackend::new` sets `zstd: None, extra_verify: false`, and `open_raw` sets the real
-values (`repository.rs:321-322`). Any other construction site (tests, the config-decrypt
-backend at `repository.rs:240`, `commands/config.rs::save_config`) runs without verification.
-`DryRunBackend::set_zstd`/`set_extra_verify` decide nothing. **Enforce:** constructor
-arguments (taking the `ConfigFile`), not setters. (repo-storage, repo-datapath)
-
-## VAL-030 - Parent-lineage warning has two owners, and they have diverged
-
-`commands/backup.rs:146` warns with the short id, and `hodd/src/worker.rs:207-211`
-re-derives the same fact and warns with the full id. One event gives two lines. **Enforce:**
-`archive` returns a `ParentOutcome`, and the worker owns the text. (repo-datapath)
-
 ## VAL-031 - "Is this blob already stored?" has four owners with different staleness
 
 The owners are `index.has_data` (pre-backup), `indexer.has` (written and indexed), the
@@ -130,55 +84,12 @@ windows-sys. That gives two `HANDLE`s and two constant types (`as u32` everywher
 unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner is chosen.
 (vss-tooling)
 
-## VAL-043 - rustfmt settings and the lint package list restated
-
-`vss-bindgen` passes `--edition 2024` (a copy of the workspace edition) and
-`max_width=100` (rustfmt's default, matching only by coincidence). A future `rustfmt.toml`
-would make `bindings_are_current` fail with no pointer to the cause. `brokkr.toml`'s
-`packages` lists every member except `vss-bindgen` by hand. **Enforce:** run rustfmt with the
-workspace config; use an exclude form if brokkr has one. (vss-tooling)
-
-## VAL-033 - The drive-absolute helper has one owner, but no rule keeps it so
-
-VSS parsing, FNTB, excludes and roots now share `is_drive_absolute`/`has_drive_prefix` in
-hodd-vss `path.rs`. The proposed text rule against re-implementing the byte pattern elsewhere
-is not in place. (hodd-source)
-
-## VAL-036 - The `\\?\` prefix has one owner, but no rule keeps it so
-
-hodd-vss `path.rs` owns verbatim-prefix construction, and `resolve::verbatim` returns
-`Option` to represent rejection. The proposed text rule against spelling the prefix outside
-hodd-vss is not in place. (hodd-source)
-
-## VAL-042 - Design docs: intent questions the code cannot answer
-
-The copied code and config blocks are gone, and the docs now point at the owning files. Still
-open:
-- The brokkr invocation for regenerating bindings is now known: `brokkr run vss-bindgen`
-  works (verified in wave 4). The docs and the drift test's message should say so; the docs
-  currently omit it, and the drift test message may still carry the `-p` form.
-- Whether the block-mount, contention and msdb Windows tests are still planned. The docs
-  describe only current coverage.
-- design.md still describes `systemstate.ps1` (only `sql-backup.ps1` exists), and its
-  repository-probe text references `rustic_backend` (the probe is in `crates/hodd/src/repo.rs`
-  and `rest.rs`).
-- The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
-
-(vss-tooling, hodd-source, wave-2 docs pass)
-
 ## VAL-048 - The protocol check has no build identity
 
 `Job` now carries a protocol `VERSION` and the package `RELEASE`, and mismatches are refused.
 Two rebuilds with the same protocol and package versions but different code can still
 interoperate, because there is no embedded build id. The reason is noted at the constants in
 `protocol.rs`. (hodd-run)
-
-## VAL-017 - Repository layout names have one owner, but no rule keeps them so
-
-`RepoLayout` (hodd-repo `backend/layout.rs`) now builds every local and cache path, `Id::shard()`
-owns the shard rule, and hodd uses `FileType::CONFIG_NAME`. The proposed text rule against
-spelling the layout names (`"data"`, `"config"`, `"keys"`, ...) outside the layout owner is not
-in place. (repo-storage)
 
 ## VAL-022 - Cache admission still rides on a loose `bool` hint
 
@@ -203,3 +114,39 @@ and in hodd-vss `path.rs`. Neither checks the declared `ReparseDataLength` again
 reads. Merging them needs a portable hodd-vss API that exposes the raw substitute name, the
 print name and the symlink flags. VSS uses the raw substitute name for mount verification,
 while the walker prefers the print name. (hodd-source, vss-tooling)
+
+## VAL-008 - The run-tag vocabulary has one owner, but no rule keeps it so
+
+`"hodd"` and `"hodd-run="` now live in `crates/hodd/src/protocol.rs`, and snapshot creation,
+reconciliation, parent selection and config validation use them. No textlint rule in
+`brokkr.toml` flags the literal elsewhere yet. The interop test in `rest_server.rs` keeps the
+literal on purpose, as a compatibility assertion, so the rule needs that exception. (hodd-run)
+
+## VAL-043 - The lint package lists are restated because brokkr cannot exclude a package
+
+vss-bindgen now formats with the workspace rustfmt config. `brokkr.toml`'s `[[lint_sweep]]`
+entries still list every member except `vss-bindgen` by hand, because brokkr's lint-sweep schema
+has no package-exclusion key. A new Windows-bearing crate is not linted until someone adds it.
+That needs a brokkr capability (a workspace-minus-exclusions form), or a comment in
+`brokkr.toml` saying the list is manual. (vss-tooling)
+
+## VAL-042 - Design docs: intent questions the code cannot answer
+
+Still open, waiting on the owner:
+- Whether the block-mount, contention and msdb Windows tests are still planned. The docs
+  describe only current coverage.
+- design.md still describes `systemstate.ps1` (only `sql-backup.ps1` exists), and its
+  repository-probe text references `rustic_backend` (the probe is in `crates/hodd/src/repo.rs`
+  and `rest.rs`).
+- The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
+- design.md §11 M1 mentions `interop-bin/` while AGENTS.md may still say `research/bin/`.
+  Check which is current.
+
+(vss-tooling, hodd-source, wave-2 docs pass)
+
+## VAL-057 - Two pack-size tolerance fields are stored but never read
+
+`min_packsize_tolerate_percent` and `max_packsize_tolerate_percent` are kept in the config
+JSON (`repofile/configfile.rs` around line 127), but nothing in the workspace reads them. They
+must stay in the format for restic compatibility. Either honour them in pack sizing or say in
+the hodd-repo README that they are preserved and ignored. (wave-5 lateral finding)

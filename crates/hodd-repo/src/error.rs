@@ -150,6 +150,8 @@ pub enum ErrorKind {
     Repository,
     /// damaged repository data
     RepositoryDamage,
+    /// a stopped operation
+    Stopped,
     /// unsupported operations
     Unsupported,
     /// verification

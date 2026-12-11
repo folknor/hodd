@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -22,11 +22,36 @@ pub(super) mod constants {
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 
-pub(crate) type SharedIndexer<BE> = Arc<RwLock<Indexer<BE>>>;
+/// Shared index state used by both pack writers and their deduplication stages.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedIndexer<BE: DecryptWriteBackend>(Arc<RwLock<Indexer<BE>>>);
+
+impl<BE: DecryptWriteBackend> SharedIndexer<BE> {
+    pub(crate) fn add(&self, pack: IndexPack) -> RusticResult<()> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(pack)
+    }
+
+    pub(crate) fn has(&self, id: &BlobId) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .has(id)
+    }
+
+    pub(crate) fn finalize(&self) -> RusticResult<()> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finalize()
+    }
+}
 
 /// The `Indexer` is responsible for indexing blobs.
 #[derive(Debug)]
-pub struct Indexer<BE>
+pub(crate) struct Indexer<BE>
 where
     BE: DecryptWriteBackend,
 {
@@ -63,7 +88,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     }
 
     /// Resets the indexer.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.file = IndexFile::default();
         self.count = 0;
         self.created = SystemTime::now();
@@ -75,7 +100,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     ///
     /// * `BE` - The backend type.
     pub fn into_shared(self) -> SharedIndexer<BE> {
-        Arc::new(RwLock::new(self))
+        SharedIndexer(Arc::new(RwLock::new(self)))
     }
 
     /// Finalizes the `Indexer`.
@@ -83,7 +108,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    pub fn finalize(&self) -> RusticResult<()> {
+    fn finalize(&self) -> RusticResult<()> {
         self.save()
     }
 
@@ -92,7 +117,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    pub fn save(&self) -> RusticResult<()> {
+    fn save(&self) -> RusticResult<()> {
         if !self.file.is_empty() {
             _ = self.be.save_file(&self.file)?;
         }
@@ -108,7 +133,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    pub fn add(&mut self, pack: IndexPack) -> RusticResult<()> {
+    fn add(&mut self, pack: IndexPack) -> RusticResult<()> {
         self.count += pack.blobs.len();
 
         self.indexed.extend(pack.blobs.iter().map(|blob| blob.id));
@@ -132,7 +157,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     /// # Arguments
     ///
     /// * `id` - The id to check.
-    pub fn has(&self, id: &BlobId) -> bool {
+    fn has(&self, id: &BlobId) -> bool {
         self.indexed.contains(id)
     }
 }

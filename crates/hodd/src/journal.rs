@@ -5,11 +5,13 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use hodd_repo::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+
+use crate::lock::RunLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -70,8 +72,11 @@ impl Entry {
     }
 }
 
-pub struct Journal {
+/// The exclusive borrow keeps the state directory locked and allows one journal
+/// handle per lock. Appends need exclusive access to the handle for torn-line repair.
+pub struct Journal<'a> {
     path: PathBuf,
+    _lock: &'a mut RunLock,
 }
 
 #[derive(Default)]
@@ -80,14 +85,15 @@ pub struct JournalRead {
     pub warnings: Vec<String>,
 }
 
-impl Journal {
-    pub fn new(path: &Path) -> Self {
+impl<'a> Journal<'a> {
+    pub fn new(lock: &'a mut RunLock) -> Self {
         Self {
-            path: path.to_path_buf(),
+            path: lock.state_dir().join("runs.jsonl"),
+            _lock: lock,
         }
     }
 
-    pub fn append(&self, e: &Entry) -> Result<()> {
+    pub fn append(&mut self, e: &Entry) -> Result<()> {
         let mut line = serde_json::to_string(e)?;
         line.push('\n');
         let mut f = OpenOptions::new()
@@ -160,7 +166,8 @@ mod tests {
     fn last_line_wins_and_torn_lines_skipped() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("runs.jsonl");
-        let j = Journal::new(&p);
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
         j.append(&Entry::new("a", State::Started)).unwrap();
         j.append(&Entry::new("b", State::Started)).unwrap();
         let mut done = Entry::new("a", State::Committed);

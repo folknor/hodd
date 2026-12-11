@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hodd_repo::repofile::NodeType;
 
-use super::{FileId, IdentityChanged, Kind, Names, Stat, append_resolved_ancestors, verify};
+use super::{
+    FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+};
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
 };
@@ -33,7 +35,7 @@ pub fn open_dir(path: &Path) -> io::Result<Dir> {
 /// was stat'ed (`expect`), not a link.
 pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir> {
     let path = parent.0.join(name);
-    let st = stat(&path)?;
+    let st = lstat(&path)?;
     verify(
         expect,
         st.id,
@@ -44,13 +46,14 @@ pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir
 }
 
 pub fn read_dir(dir: &Dir) -> io::Result<Names> {
+    // std::fs::ReadDir omits the current and parent directory entries.
     fs::read_dir(&*dir.0)?
         .map(|e| e.map(|e| e.file_name()))
         .collect()
 }
 
-pub fn stat_at(parent: &Dir, name: &OsStr) -> io::Result<Stat> {
-    stat(&parent.0.join(name))
+pub fn stat_at(parent: &Dir, name: &OsStr, _policy: &SdPolicy) -> io::Result<Stat> {
+    lstat(&parent.0.join(name))
 }
 
 pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
@@ -94,7 +97,11 @@ fn time(secs: i64, nsecs: i64) -> Option<SystemTime> {
     }
 }
 
-pub fn stat(path: &Path) -> io::Result<Stat> {
+pub fn stat(path: &Path, _policy: &SdPolicy) -> io::Result<Stat> {
+    lstat(path)
+}
+
+fn lstat(path: &Path) -> io::Result<Stat> {
     let m = fs::symlink_metadata(path)?;
     let ft = m.file_type();
     let perm = m.mode() & 0o7777;

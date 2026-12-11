@@ -6,8 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -21,6 +20,10 @@ use hodd_repo::{
 use crate::excludes::ExcludeSet;
 use crate::resolve::{Resolved, Resolver};
 use crate::sys::{self, FileId, Kind, Stat};
+#[cfg(any(windows, test))]
+use crate::winattrs::WindowsMetadataNote;
+
+use self::reader::BackupReader;
 
 const MAX_NOTE_SAMPLES: usize = 5;
 
@@ -34,7 +37,6 @@ pub enum WalkNoteKind {
     SecurityDescriptorAndExtendedAttributes,
     SaclDropped,
     Timestamp,
-    OtherWindowsMetadata,
 }
 
 /// A retained warning example. Run-level warnings have no associated path.
@@ -80,24 +82,31 @@ impl Notes {
             .clone()
     }
 
-    // WinMeta currently supplies strings. Keep unfamiliar messages visible if a
-    // producer adds a warning or changes its wording.
-    fn windows_metadata(&self, path: &Path, detail: &str) {
-        let (kind, path) = if detail.starts_with("SACL access needs SeSecurityPrivilege,") {
-            (WalkNoteKind::SaclDropped, None)
-        } else {
-            let kind = if detail.starts_with("security descriptor and EAs not readable") {
-                WalkNoteKind::SecurityDescriptorAndExtendedAttributes
-            } else if detail.starts_with("security descriptor not read:") {
-                WalkNoteKind::SecurityDescriptor
-            } else if detail.starts_with("extended attributes not read:") {
-                WalkNoteKind::ExtendedAttributes
-            } else {
-                WalkNoteKind::OtherWindowsMetadata
-            };
-            (kind, Some(path))
-        };
-        self.warn(kind, path, detail);
+    #[cfg(any(windows, test))]
+    fn windows_metadata(&self, path: &Path, note: &WindowsMetadataNote) {
+        match note {
+            WindowsMetadataNote::SaclDropped => self.warn(
+                WalkNoteKind::SaclDropped,
+                None,
+                "SACL access needs SeSecurityPrivilege, which is not held: SACLs are \
+                 not backed up for the rest of this run",
+            ),
+            WindowsMetadataNote::AccessDenied => self.warn(
+                WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
+                Some(path),
+                "security descriptor and EAs not readable (access denied)",
+            ),
+            WindowsMetadataNote::SecurityDescriptor(error) => self.warn(
+                WalkNoteKind::SecurityDescriptor,
+                Some(path),
+                &format!("security descriptor not read: {error}"),
+            ),
+            WindowsMetadataNote::ExtendedAttributes(error) => self.warn(
+                WalkNoteKind::ExtendedAttributes,
+                Some(path),
+                &format!("extended attributes not read: {error}"),
+            ),
+        }
     }
 }
 
@@ -144,6 +153,7 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
             shared: self.shared.clone(),
             roots: self.shared.roots.clone().into(),
             stack: Vec::new(),
+            sd: sys::SdPolicy::default(),
         }
     }
 }
@@ -174,18 +184,23 @@ impl BackupFile {
     }
 }
 
-/// The reader for a [`BackupFile`].
-#[derive(Debug)]
-pub enum BackupReader {
-    File(File),
-    Empty,
-}
+mod reader {
+    use std::fs::File;
+    use std::io::{self, Read};
 
-impl Read for BackupReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::File(f) => f.read(buf),
-            Self::Empty => Ok(0),
+    /// The reader for a [`super::BackupFile`].
+    #[derive(Debug)]
+    pub enum BackupReader {
+        File(File),
+        Empty,
+    }
+
+    impl Read for BackupReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::File(f) => f.read(buf),
+                Self::Empty => Ok(0),
+            }
         }
     }
 }
@@ -228,6 +243,8 @@ pub struct ShadowWalk<R> {
     shared: Arc<Shared<R>>,
     roots: VecDeque<PathBuf>,
     stack: Vec<Frame>,
+    /// This walk's security-descriptor privilege fallback.
+    sd: sys::SdPolicy,
 }
 
 type Item = RusticResult<ReadSourceEntry<BackupFile>>;
@@ -252,6 +269,7 @@ fn timestamp(
 }
 
 fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node {
+    #[cfg(any(windows, test))]
     for note in &st.win.notes {
         notes.windows_metadata(original, note);
     }
@@ -313,13 +331,14 @@ impl<R: Resolver> ShadowWalk<R> {
         Ok(Some((dir, names)))
     }
 
-    /// Handles a directory: resolves, lists and pushes it, and returns its entry
-    /// (`emit = false` for a volume root, which hodd-repo synthesises). `at` is the parent
+    /// Lists and pushes a resolved directory and returns its entry when it has its own node.
+    /// Hodd-repo synthesises volume roots. `at` is the parent
     /// directory, the name and the read path the parent leads to.
     fn dir(
         &mut self,
         original: PathBuf,
         st: Option<&Stat>,
+        resolved: Resolved,
         is_root: bool,
         at: Option<(&sys::Dir, &std::ffi::OsStr, &Path)>,
     ) -> Option<Item> {
@@ -333,7 +352,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 })
             })
         };
-        match self.shared.resolver.resolve(&original) {
+        match resolved {
             Resolved::Read(read) => {
                 let at = match (at, st) {
                     (Some((d, n, joined)), Some(st)) => Some((d, n, joined, st.id)),
@@ -386,16 +405,34 @@ impl<R: Resolver> ShadowWalk<R> {
             return None;
         }
         let st = match at {
-            Some((d, n)) => sys::stat_at(d, n),
-            None => sys::stat(read),
+            Some((d, n)) => sys::stat_at(d, n, &self.sd),
+            None => sys::stat(read, &self.sd),
         };
+        // Report the SACL switch before the result can be dropped (stat error, exclusion).
+        #[cfg(windows)]
+        if self.sd.take_sacl_dropped() {
+            self.shared
+                .notes
+                .windows_metadata(&original, &WindowsMetadataNote::SaclDropped);
+        }
         let st = match st {
             Ok(st) => st,
             Err(e) => return Some(Err(io_error(&original, "stat", e))),
         };
         let (node_type, open) = match &st.kind {
             Kind::Dir => {
-                return self.dir(original, Some(&st), is_root, at.map(|(d, n)| (d, n, read)));
+                let resolved = if is_root {
+                    Resolved::Read(read.to_path_buf())
+                } else {
+                    self.shared.resolver.resolve(&original)
+                };
+                return self.dir(
+                    original,
+                    Some(&st),
+                    resolved,
+                    is_root,
+                    at.map(|(d, n)| (d, n, read)),
+                );
             }
             Kind::File => {
                 let exceeds_size_limit = self
@@ -429,6 +466,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 );
                 (NodeType::File, Some(BackupFile::empty(original.clone())))
             }
+            #[cfg(not(windows))]
             Kind::Special(t) => (t.clone(), None),
         };
         Some(Ok(ReadSourceEntry {
@@ -439,14 +477,15 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     fn root(&mut self, original: PathBuf) -> Option<Item> {
+        let resolved = self.shared.resolver.resolve(&original);
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
             // volume roots get no metadata of their own.
-            return self.dir(original, None, true, None);
+            return self.dir(original, None, resolved, true, None);
         }
-        match self.shared.resolver.resolve(&original) {
+        match resolved {
             Resolved::Read(read) => self.visit(original, &read, None, true),
-            Resolved::Blocked(_) | Resolved::Outside => self.dir(original, None, true, None),
+            resolved => self.dir(original, None, resolved, true, None),
         }
     }
 }
@@ -491,17 +530,17 @@ mod tests {
         let notes = Notes::default();
         let path = Path::new("/original/file");
         for _ in 0..101 {
-            notes.windows_metadata(
-                path,
-                "security descriptor and EAs not readable (access denied)",
-            );
+            notes.windows_metadata(path, &WindowsMetadataNote::AccessDenied);
         }
-        notes.windows_metadata(path, "security descriptor not read: SD error");
-        notes.windows_metadata(path, "extended attributes not read: EA error");
         notes.windows_metadata(
             path,
-            "SACL access needs SeSecurityPrivilege, which is not held",
+            &WindowsMetadataNote::SecurityDescriptor("SD error".into()),
         );
+        notes.windows_metadata(
+            path,
+            &WindowsMetadataNote::ExtendedAttributes("EA error".into()),
+        );
+        notes.windows_metadata(path, &WindowsMetadataNote::SaclDropped);
 
         let groups = notes.groups();
         let denied = &groups[&WalkNoteKind::SecurityDescriptorAndExtendedAttributes];

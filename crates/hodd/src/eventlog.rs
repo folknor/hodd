@@ -71,46 +71,8 @@ fn message(json: &str) -> serde_json::Result<String> {
 /// Writes one event. Errors are returned for the log, never fatal.
 #[cfg(windows)]
 pub fn write(exit: Exit, json: &str) -> std::io::Result<()> {
-    use windows_sys::Win32::System::EventLog::{
-        DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE,
-        EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
-    };
-
     let (id, level) = event_for(exit);
-    let kind = match level {
-        Level::Information => EVENTLOG_INFORMATION_TYPE,
-        Level::Warning => EVENTLOG_WARNING_TYPE,
-        Level::Error => EVENTLOG_ERROR_TYPE,
-    };
-    let text: Vec<u16> = message(json)?
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let source: Vec<u16> = SOURCE.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated source name; local computer.
-    let h = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
-    if h.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let strings = [text.as_ptr()];
-    // SAFETY: one NUL-terminated insertion string, no raw data, no user SID.
-    let ok = unsafe {
-        ReportEventW(
-            h,
-            kind,
-            0,
-            id,
-            std::ptr::null_mut(),
-            1,
-            0,
-            strings.as_ptr(),
-            std::ptr::null(),
-        )
-    };
-    let err = (ok == 0).then(std::io::Error::last_os_error);
-    // SAFETY: handle from RegisterEventSourceW, released once.
-    unsafe { DeregisterEventSource(h) };
-    err.map_or(Ok(()), Err)
+    crate::platform::write_event(SOURCE, id, level, &message(json)?)
 }
 
 #[cfg(not(windows))]

@@ -3,20 +3,16 @@
 //! through its handle (handle-relative traversal, design §2). Portable so it is tested on
 //! Linux; the Windows side checks the offsets against windows-sys's struct at compile time.
 
+use std::mem::size_of;
+
+use crate::le_cursor::LeCursor;
+
 /// Offset of `NextEntryOffset` (u32).
 pub const NEXT_ENTRY_OFFSET: usize = 0;
-/// Offset of `FileAttributes` (u32).
-pub const FILE_ATTRIBUTES: usize = 56;
 /// Offset of `FileNameLength` (u32, bytes).
 pub const FILE_NAME_LENGTH: usize = 60;
-/// Offset of `EaSize` (u32; the reparse tag when the entry is a reparse point).
-pub const EA_SIZE: usize = 64;
 /// Offset of `FileName` (UTF-16, not NUL-terminated).
 pub const FILE_NAME: usize = 68;
-
-fn u32_at(buf: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(o..o + 4)?.try_into().ok()?))
-}
 
 /// The names in one buffer of `FILE_FULL_DIR_INFO` records, without `.` and `..`.
 /// `None` if the buffer is malformed (an entry or name runs past the end, or an offset
@@ -24,17 +20,14 @@ fn u32_at(buf: &[u8], o: usize) -> Option<u32> {
 #[must_use]
 pub fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
     let mut out = Vec::new();
-    let mut at = 0usize;
+    let mut entry = buf;
     loop {
-        let entry = buf.get(at..)?;
-        let next = usize::try_from(u32_at(entry, NEXT_ENTRY_OFFSET)?).ok()?;
-        let len = usize::try_from(u32_at(entry, FILE_NAME_LENGTH)?).ok()?;
-        let bytes = entry.get(FILE_NAME..FILE_NAME.checked_add(len)?)?;
-        if len % 2 != 0 || (next != 0 && next < FILE_NAME + len) {
-            return None;
-        }
-        let (pairs, _) = bytes.as_chunks::<2>();
-        let name: Vec<u16> = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let mut cursor = LeCursor::new(entry);
+        let next = usize::try_from(cursor.u32()?).ok()?;
+        cursor.take(FILE_NAME_LENGTH - size_of::<u32>())?;
+        let len = usize::try_from(cursor.u32()?).ok()?;
+        cursor.take(FILE_NAME - FILE_NAME_LENGTH - size_of::<u32>())?;
+        let name = cursor.wide(len)?;
         let dot = u16::from(b'.');
         if name != [dot] && name != [dot, dot] {
             out.push(name);
@@ -42,7 +35,7 @@ pub fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
         if next == 0 {
             return Some(out);
         }
-        at = at.checked_add(next)?;
+        entry = cursor.next_record(next)?;
     }
 }
 

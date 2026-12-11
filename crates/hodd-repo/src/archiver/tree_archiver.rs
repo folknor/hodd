@@ -73,11 +73,6 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * `summary` - The summary of the snapshot.
     /// * `failures` - Trees the parent could not read from any live copy.
     /// * `cancel` - The backup's stop signal.
-    ///
-    /// # Errors
-    ///
-    /// * If sending the message to the raw packer fails.
-    /// * If converting the data length to u64 fails
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
@@ -86,12 +81,12 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         summary: SnapshotSummary,
         failures: LiveReadFailures,
         cancel: Cancel,
-    ) -> RusticResult<Self> {
+    ) -> Self {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Tree, index.total_size(BlobType::Tree));
-        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel)?;
+        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel);
 
-        Ok(Self {
+        Self {
             tree: Tree::new(),
             stack: Vec::new(),
             index,
@@ -101,7 +96,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             rewritten: HashSet::new(),
             skipped: HashMap::new(),
             skipped_bytes: 0,
-        })
+        }
     }
 
     /// Adds the given item to the tree.
@@ -329,7 +324,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
-        let opts = RepositoryOptions::default().no_cache(true);
+        let opts = RepositoryOptions::default();
         let creds = Credentials::password("test");
         let repo = Repository::new(&opts, &backends)?
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
@@ -350,9 +345,9 @@ mod tests {
             SnapshotSummary::default(),
             LiveReadFailures::default(),
             Cancel::default(),
-        )?;
+        );
         let (id, summary, _) = archiver.finalize(Some(root))?;
-        indexer.write().unwrap().finalize()?;
+        indexer.finalize()?;
         assert_eq!(id, root);
         assert_eq!(summary.dirs_unmodified, 1);
 
@@ -369,14 +364,14 @@ mod tests {
     fn test_repo(dir: &Path) -> RusticResult<(RepositoryBackends, TestRepo)> {
         let backend = LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)?
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         Ok((backends, repo))
     }
 
     fn reopen(backends: &RepositoryBackends) -> RusticResult<TestRepo> {
-        Repository::new(&RepositoryOptions::default().no_cache(true), backends)?
+        Repository::new(&RepositoryOptions::default(), backends)?
             .open(&Credentials::password("test"))?
             .to_indexed_ids()
     }
@@ -397,10 +392,10 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
-        )?;
+        );
         let (id, _, unrepaired) = archiver.finalize(parent)?;
         assert_eq!(unrepaired, []);
-        indexer.write().unwrap().finalize()?;
+        indexer.finalize()?;
         Ok(id)
     }
 
@@ -472,7 +467,7 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
-        )?;
+        );
         // An empty subdirectory hashes to the listed empty tree and is skipped.
         let dir_node = Node::new_node(
             std::ffi::OsStr::new("sub"),
@@ -496,7 +491,7 @@ mod tests {
         failures.record(empty, None);
         let (new_root, _, unrepaired) = archiver.finalize(None)?;
         assert_eq!(unrepaired, []);
-        indexer.write().unwrap().finalize()?;
+        indexer.finalize()?;
         assert_ne!(new_root, empty);
 
         let repo = reopen(&backends)?;

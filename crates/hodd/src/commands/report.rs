@@ -71,7 +71,7 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
         writeln!(
             out,
             "{}  {}  {:<12} errors={:<3} {}  [{}]",
-            &s.id.to_string()[..8],
+            s.id,
             s.time.timestamp(),
             s.hostname,
             errors,
@@ -138,7 +138,7 @@ pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> 
             "hook",
             h.name,
             crate::hooks::phase(h.when),
-            h.command,
+            h.command.argv().collect::<Vec<_>>(),
             h.timeout.as_secs()
         )?;
     }

@@ -20,6 +20,20 @@ pub const VERSION: u32 = 2;
 // point at its replacement.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
+/// Tags shared by run creation, reconciliation and parent selection.
+pub(crate) mod tags {
+    pub const HODD_TAG: &str = "hodd";
+    pub const RUN_TAG_PREFIX: &str = "hodd-run=";
+
+    pub fn run_tag(id: &str) -> String {
+        format!("{RUN_TAG_PREFIX}{id}")
+    }
+
+    pub fn run_id_of(tag: &str) -> Option<&str> {
+        tag.strip_prefix(RUN_TAG_PREFIX)
+    }
+}
+
 /// The repository password as bytes, wiped when dropped and redacted in debug output.
 /// On the wire it is a JSON array of byte values, so non-UTF-8 passwords survive.
 pub struct Password(Zeroizing<Vec<u8>>);
@@ -181,7 +195,7 @@ pub struct WorkerResult {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub parent_id: Option<String>,
     pub summary: Summary,
-    /// First error messages (scan/read), at most 20.
+    /// The worker's bounded sample of scan/read errors, in encounter order.
     pub errors: Vec<String>,
     /// Number of additional scan/read messages omitted from the sample.
     pub omitted_errors: u64,

@@ -163,7 +163,7 @@ fn archive_records_original_paths() {
     .unwrap();
     let backends = RepositoryBackends::new(Arc::new(backend));
     let creds = Credentials::password("test");
-    let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+    let repo = Repository::new(&RepositoryOptions::default(), &backends)
         .unwrap()
         .init("test", &KeyOptions::default(), &ConfigOptions::default())
         .unwrap()
@@ -183,7 +183,7 @@ fn archive_records_original_paths() {
     );
 
     // The in-memory index predates the backup: reopen to see the new trees.
-    let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+    let repo = Repository::new(&RepositoryOptions::default(), &backends)
         .unwrap()
         .open(&creds)
         .unwrap()
@@ -220,7 +220,7 @@ fn archive_records_original_paths() {
 
     // Incremental run with the first snapshot, read back by its exact id as the worker
     // does, as the parent reuses content.
-    let parent = repo.get_snapshot(&snap.id).unwrap();
+    let parent = repo.get_snapshot(&snap.id, 1 << 20).unwrap();
     let snap2 = SnapshotOptions::default().to_snapshot().unwrap();
     let snap2 = repo
         .archive(&opts, Some(&parent), &source(fix.path()), snap2, &roots)

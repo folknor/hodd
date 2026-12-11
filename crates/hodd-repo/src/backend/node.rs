@@ -381,11 +381,9 @@ impl Node {
     }
 
     #[must_use]
-    /// Get the node name as `OsString`, handling name ecaping
+    /// Get the node name as `OsStr`, undoing name escaping.
     ///
-    /// # Panics
-    ///
-    /// * If the name is not valid unicode
+    /// A name that does not unescape is returned as stored.
     pub fn name(&self) -> Cow<'_, OsStr> {
         unescape_filename(&self.name).unwrap_or_else(|_| Cow::Borrowed(OsStr::new(&self.name)))
     }

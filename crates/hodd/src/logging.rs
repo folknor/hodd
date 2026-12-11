@@ -1,6 +1,8 @@
 //! Minimal stderr logger. Worker stderr is inherited by the supervisor, so both end up in
 //! the same place (the task's output, or the console for manual runs).
 
+use std::io::{self, Write};
+
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 struct Stderr;
@@ -26,7 +28,13 @@ impl Log for Stderr {
                 Level::Debug => "debug",
                 Level::Trace => "trace",
             };
-            eprintln!("hodd[{}] {tag}: {}", std::process::id(), r.args());
+            // A broken diagnostic stream must not interrupt backup or cleanup.
+            _ = writeln!(
+                io::stderr().lock(),
+                "hodd[{}] {tag}: {}",
+                std::process::id(),
+                r.args()
+            );
         }
     }
 

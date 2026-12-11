@@ -1,23 +1,22 @@
 //! Reparse point classification and `REPARSE_DATA_BUFFER` parsing (docs/design.md §2
 //! "Reparse points"). Pure code, tested on Linux.
 
-pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+use crate::le_cursor::LeCursor;
+
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
 const CLOUD_MASK: u32 = 0xFFFF_0FFF;
 const CLOUD_BASE: u32 = 0x9000_001A;
 
+#[cfg(windows)]
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-/// `SYMLINK_FLAG_RELATIVE`.
-const SYMLINK_FLAG_RELATIVE: u32 = 1;
-
 #[cfg(windows)]
 const _: () = {
-    use windows_sys::Wdk::Storage::FileSystem as wdk;
     use windows_sys::Win32::Storage::FileSystem as fs;
     use windows_sys::Win32::System::SystemServices as sys;
 
@@ -29,7 +28,6 @@ const _: () = {
     assert!(FILE_ATTRIBUTE_REPARSE_POINT == fs::FILE_ATTRIBUTE_REPARSE_POINT);
     assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN == fs::FILE_ATTRIBUTE_RECALL_ON_OPEN);
     assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
-    assert!(SYMLINK_FLAG_RELATIVE == wdk::SYMLINK_FLAG_RELATIVE);
 };
 
 /// How the walker treats an entry, from its attributes and reparse tag.
@@ -69,61 +67,41 @@ pub fn classify(attributes: u32, tag: Option<u32>) -> ReparseClass {
     }
 }
 
-/// A parsed link target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkTarget {
-    pub tag: u32,
-    /// UTF-16 target: the print name if present, else the substitute name with a leading
-    /// `\??\` removed.
-    pub target: Vec<u16>,
-    pub relative: bool,
-}
-
-fn u16_at(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
-}
-
-fn wide(b: &[u8], start: usize, off: usize, len: usize) -> Option<Vec<u16>> {
-    let s = b.get(start + off..start + off + len)?;
-    if len % 2 != 0 {
-        return None;
-    }
-    let (pairs, _) = s.as_chunks::<2>();
-    Some(pairs.iter().map(|c| u16::from_le_bytes(*c)).collect())
-}
-
-/// Parses the output of `FSCTL_GET_REPARSE_POINT` for symlinks and mount points.
+/// Parses the target from a symlink or mount point returned by `FSCTL_GET_REPARSE_POINT`.
+/// Uses the print name if present, otherwise the substitute name with a leading
+/// `\??\` removed.
 #[must_use]
-pub fn parse_link(buf: &[u8]) -> Option<LinkTarget> {
-    let tag = u32_at(buf, 0)?;
-    // ReparseTag u32, ReparseDataLength u16, Reserved u16, then the tag-specific header.
-    let sub_off = usize::from(u16_at(buf, 8)?);
-    let sub_len = usize::from(u16_at(buf, 10)?);
-    let print_off = usize::from(u16_at(buf, 12)?);
-    let print_len = usize::from(u16_at(buf, 14)?);
-    let (path_start, relative) = match tag {
-        IO_REPARSE_TAG_SYMLINK => (20, u32_at(buf, 16)? & SYMLINK_FLAG_RELATIVE != 0),
-        IO_REPARSE_TAG_MOUNT_POINT => (16, false),
+pub fn parse_link(buf: &[u8]) -> Option<Vec<u16>> {
+    let mut header = LeCursor::new(buf);
+    let tag = header.u32()?;
+    let len = usize::from(header.u16()?);
+    header.take(2)?; // Reserved.
+    let payload = header.take(len)?;
+    let mut link = LeCursor::new(payload);
+    let sub_off = usize::from(link.u16()?);
+    let sub_len = usize::from(link.u16()?);
+    let print_off = usize::from(link.u16()?);
+    let print_len = usize::from(link.u16()?);
+    let path = match tag {
+        IO_REPARSE_TAG_SYMLINK => payload.get(12..)?,
+        IO_REPARSE_TAG_MOUNT_POINT => payload.get(8..)?,
         _ => return None,
     };
-    let print = wide(buf, path_start, print_off, print_len)?;
-    let target = if print.is_empty() {
-        let sub = wide(buf, path_start, sub_off, sub_len)?;
-        let prefix: Vec<u16> = r"\??\".encode_utf16().collect();
-        sub.strip_prefix(prefix.as_slice())
-            .map_or(sub.clone(), <[u16]>::to_vec)
-    } else {
-        print
-    };
-    Some(LinkTarget {
-        tag,
-        target,
-        relative,
-    })
+    let print = LeCursor::new(path.get(print_off..)?).wide(print_len)?;
+    if !print.is_empty() {
+        return Some(print);
+    }
+    let sub = LeCursor::new(path.get(sub_off..)?).wide(sub_len)?;
+    let prefix = [
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ];
+    match sub.strip_prefix(&prefix) {
+        Some(target) => Some(target.to_vec()),
+        None => Some(sub),
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +117,9 @@ mod tests {
         }
         let mut b = Vec::new();
         b.extend_from_slice(&tag.to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
+        let header_len = if flags.is_some() { 12 } else { 8 };
+        let data_len = u16::try_from(header_len + path.len()).unwrap();
+        b.extend_from_slice(&data_len.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
         let sl = u16::try_from(sub.len() * 2).unwrap();
         let pl = u16::try_from(print.len() * 2).unwrap();
@@ -167,23 +147,21 @@ mod tests {
             Some(0),
         );
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t.target), r"C:\target");
-        assert!(!t.relative);
+        assert_eq!(s(&t), r"C:\target");
     }
 
     #[test]
     fn relative_symlink() {
         let b = buf(IO_REPARSE_TAG_SYMLINK, r"..\x", r"..\x", Some(1));
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t.target), r"..\x");
-        assert!(t.relative);
+        assert_eq!(s(&t), r"..\x");
     }
 
     #[test]
     fn junction_without_print_name() {
         let b = buf(IO_REPARSE_TAG_MOUNT_POINT, r"\??\D:\data", "", None);
         let t = parse_link(&b).unwrap();
-        assert_eq!(s(&t.target), r"D:\data");
+        assert_eq!(s(&t), r"D:\data");
     }
 
     #[test]

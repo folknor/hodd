@@ -38,7 +38,7 @@ impl Resolver for LiveResolver {
 /// Gives a local drive-absolute path the verbatim prefix on Windows.
 /// On other platforms, returns the original path.
 #[must_use]
-pub fn verbatim(original: &Path) -> Option<PathBuf> {
+fn verbatim(original: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use std::ffi::OsString;
@@ -84,7 +84,7 @@ impl PrefixResolver {
 impl Resolver for PrefixResolver {
     fn resolve(&self, original: &Path) -> Resolved {
         if self.blocked.iter().any(|b| original.starts_with(b)) {
-            return Resolved::Blocked("blocked by test resolver".into());
+            return Resolved::Blocked("blocked by path mapping policy".into());
         }
         match original.strip_prefix(&self.from) {
             Ok(rel) if rel.as_os_str().is_empty() => Resolved::Read(self.to.clone()),
@@ -110,7 +110,7 @@ impl Resolver for ShadowMap {
 
 /// UTF-16 of a path, as hodd-vss's portable path code wants it.
 #[must_use]
-pub fn to_wide(p: &Path) -> Vec<u16> {
+fn to_wide(p: &Path) -> Vec<u16> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -124,7 +124,7 @@ pub fn to_wide(p: &Path) -> Vec<u16> {
 
 /// Inverse of [`to_wide`] (lossy off Windows, where only tests use it).
 #[must_use]
-pub fn from_wide(w: &[u16]) -> PathBuf {
+fn from_wide(w: &[u16]) -> PathBuf {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;

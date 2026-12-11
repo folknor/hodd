@@ -4,9 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Width passed to rustfmt, both by bindgen and by the post-generation check.
-pub const MAX_WIDTH: &str = "max_width=100";
-
 pub const FILTERS: &[&str] = &[
     // VSS requester
     "CreateVssBackupComponentsInternal",
@@ -118,38 +115,38 @@ pub fn names_path() -> PathBuf {
     workspace_root().join("crates/hodd-vss/src/hresult_names.rs")
 }
 
-/// Generates the bindings into `bindings`, verifies they are formatted, then derives the
-/// portable HRESULT names and constants into `names`.
+/// Generates and formats the bindings and the derived portable HRESULT table.
 pub fn generate(bindings: &Path, names: &Path) {
+    let root = workspace_root();
     windows_bindgen::builder()
         .output(bindings)
         .filters(FILTERS)
-        .rustfmt(MAX_WIDTH)
         .write();
-    check_formatted(bindings);
+    format_generated(&root, bindings);
     let text = std::fs::read_to_string(bindings).expect("read generated bindings");
     std::fs::write(names, names_table(&text)).expect("write hresult names");
-    rustfmt(names, false);
-    check_formatted(names);
+    format_generated(&root, names);
 }
 
-/// Bindgen silently leaves output unformatted when rustfmt fails; fail loudly instead.
-fn check_formatted(path: &Path) {
-    rustfmt(path, true);
-}
-
-fn rustfmt(path: &Path, check: bool) {
+// Bindgen's own rustfmt pass is best effort. Apply the workspace settings explicitly
+// and report failures even when generating into the drift test's temporary directory.
+fn format_generated(root: &Path, path: &Path) {
     let mut cmd = Command::new("rustfmt");
-    cmd.args(["--edition", "2024", "--config", MAX_WIDTH]);
-    if check {
-        cmd.arg("--check");
+    // Match the edition used by the pinned windows-bindgen's formatter.
+    cmd.args(["--edition", "2024"]);
+    let config = [".rustfmt.toml", "rustfmt.toml"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| path.exists());
+    if let Some(config) = config {
+        cmd.arg("--config-path").arg(config);
     }
     let status = cmd.arg(path).status().expect("run rustfmt");
     assert!(
         status.success(),
-        "rustfmt{} failed on {}: is rustfmt installed?",
-        if check { " --check" } else { "" },
-        path.display()
+        "rustfmt failed on {} using the configuration from {}",
+        path.display(),
+        root.display()
     );
 }
 

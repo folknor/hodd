@@ -1,17 +1,13 @@
 //! `config` subcommand
 use bytesize::ByteSize;
 use derive_setters::Setters;
-use serde::Serialize;
-use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{ConfigFile, configfile::Chunker},
 };
 
-#[serde_as]
-#[derive(Debug, Clone, Copy, Default, Serialize, Setters)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, Setters)]
 #[setters(into)]
 #[non_exhaustive]
 /// Options for the `config` command, used to set repository-wide options
@@ -21,39 +17,33 @@ pub struct ConfigOptions {
 
     /// Set chunker to use. Allowed chunkers: ``rabin``, ``fixed_size``.
     /// See [`ConfigFile::chunker`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunker: Option<Chunker>,
 
     /// Set the chunk size. For the rabin chunker this is the average chunk size.
     /// See [`ConfigFile::chunk_size`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_size: Option<ByteSize>,
 
     /// Set the minimum chunk size. Only used for the rabin chunker.
     /// See [`ConfigFile::chunk_min_size`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_min_size: Option<ByteSize>,
 
     /// Set the maximum chunk size. Only used for the rabin chunker.
     /// See [`ConfigFile::chunk_max_size`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_max_size: Option<ByteSize>,
 
     /// Set compression level. Allowed levels are 1 to 22 and -1 to -7, see <https://facebook.github.io/zstd/>.
     /// Note that 0 equals to no compression
     pub set_compression: Option<i32>,
 
-    /// Record the append-only setting in the repository config.
+    /// Store the append-only marker as repository metadata. Enforcement is a backend policy.
     pub set_append_only: Option<bool>,
 
     /// Set the base target size for tree packs. The target grows with the repository.
     /// See [`ConfigFile::packsize`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_treepack_size: Option<ByteSize>,
 
     /// Set the target size ceiling for tree packs. A written pack can exceed its target.
     /// See [`ConfigFile::packsize`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_treepack_size_limit: Option<ByteSize>,
 
     /// Set the factor multiplied by the square root of the total tree pack size in bytes.
@@ -62,7 +52,6 @@ pub struct ConfigOptions {
 
     /// Set the base target size for data packs. The target grows with the repository.
     /// See [`ConfigFile::packsize`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_datapack_size: Option<ByteSize>,
 
     /// Set the factor multiplied by the square root of the total data pack size in bytes.
@@ -71,7 +60,6 @@ pub struct ConfigOptions {
 
     /// Set the target size ceiling for data packs. A written pack can exceed its target.
     /// See [`ConfigFile::packsize`] for the default.
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_datapack_size_limit: Option<ByteSize>,
 
     /// Do an extra verification by decompressing/decrypting all data before uploading to the repository.

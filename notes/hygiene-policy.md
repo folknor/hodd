@@ -32,48 +32,11 @@ deadline, stuck and interrupt-during-worker paths have no e2e coverage. A
 `Msg::Started` meaning carries the `Commit::Unknown` decision, and a comment at the `send`
 site would protect it. (hodd-run)
 
-## POL-005 - Whole-file read ceilings chosen per caller, mostly none
-
-`stream_all` and `find_key` use the listed size. `Repository::open` reads the config with
-`read_full` and no ceiling (`repository.rs:223`). `get_file` (and so the parent snapshot),
-`stream_list` and `CachedBackend::read_full` use `u32::MAX`, so a misbehaving server can make
-hodd allocate up to 4 GiB per file. **Enforce:** the ceiling becomes a required argument, and
-the uncapped methods are removed or deprecated. (repo-storage)
-
-## POL-006 - Range validation and shard-dir creation implemented per store
-
-"`offset+length` inside the file" is checked at `local.rs:378-387`, `cache.rs:727-738` and
-`cache.rs:266-278`, with different error kinds and texts (also `ErrorKind::Backend` vs
-`InputOutput` for the same failed read). `io_err` exists twice as identical private copies
-(`backend.rs:195`, `layout.rs:19`). Proposed fix: `check_range` beside `check_at_most`, and
-one `io_err`. (repo-storage)
-
-## POL-008 - Damaged parent data handled four ways
-
-`parent.rs` turns a dir node without a subtree into `NotFound`, a non-dir node into a
-`warn!` plus `None`, and missing data blobs into a per-file `warn!` plus `NotFound`. The tree
-archiver adds a fourth way. There is no single "parent node is trustworthy" predicate and no
-degraded count in the summary. (repo-datapath)
-
 ## POL-009 - Stop checks spelled at seven sites by convention
 
 Cancellation is checked in the source iterator, the walk, `run` (four times), the file
 archiver, `Packer::add`, the packer loop and the Actor. Proposed fix: a `cancel.guard(iter)`
 adaptor so a stage cannot forget. (repo-datapath)
-
-## POL-011 - Hand-written little-endian parsers with different bounds rules
-
-`dirinfo::u32_at`, `reparse::{u16_at,u32_at,wide}` and `winattrs::parse_full_ea` each handle
-bounds their own way. `parse_full_ea` does not check that `NextEntryOffset` advances past the
-record; it is safe, but for a different reason than `dirinfo`'s explicit check. **Enforce:**
-one `LeCursor`, plus a property or fuzz test over all three (they are portable). The
-`.`/`..` filtering contract for `Names` is held by convention on Unix. (hodd-source)
-
-## POL-012 - Manifest validation split and incomplete
-
-The run id is checked in `hooks.rs` and the artifacts in the worker. Nothing checks that
-paths are absolute, under a configured root, or of the stated size. Validate once, at read.
-(hodd-operator)
 
 ## POL-014 - Ambient clock, randomness, environment and process identity
 
@@ -104,53 +67,6 @@ Proposed fix: a `RunContext`/`Clock`/`Rng` handed in. **Enforce:** `clippy.toml`
 `env::args_os`), with per-site allows. (hodd-operator, hodd-run, repo-storage,
 repo-datapath, vss-tooling, hodd-source)
 
-## POL-016 - Process-global state whose safety rests on one use per process
-
-- `interrupt::{REQUESTED, DONE}` are never reset. `vss-test` releases without installing
-  the handler, so Ctrl-C kills it mid-COM.
-- hodd-source `LOW_PRIVILEGES` is a static `AtomicBool`. A second walk in the process would
-  inherit "no SACLs" without the note. Move it into `Shared`.
-- hodd-vss fault statics are covered in the bugs document.
-
-(hodd-run, hodd-source)
-
-## POL-017 - Ordering-only safety in shared structures
-
-- `runs.jsonl` torn-line repair is safe only under the run lock, but `Journal` does not
-  require it. Make `Journal::new` take `&RunLock`.
-- `Notes` (`Arc<Mutex>`) is read after the walk by ordering. A consuming `finish()` would
-  make that structural.
-- `LiveReadFailures` has a walk-thread writer and a consumer-side reader, and is correct
-  because `finalize` runs after the walk drains. Make `take` consume the handle.
-- One `SharedIndexer` is used by both packers and `finalize`, which is safe because
-  `finalize` runs after the joins. Have the packers hand back their contributions.
-- hodd-vss `complete()` disarms the session by setting `creation = Failed`, which is false.
-  Add a `Disarmed` state.
-- The cache single-flight `lock_pool` is per `CachedBackend`, and every open builds a new one,
-  so across opens only the atomic rename protects. It is keyed by `Id` alone. The comments
-  should say this.
-
-(hodd-operator, hodd-source, repo-datapath, vss-tooling, repo-storage)
-
-## POL-018 - Locks held across blocking network work
-
-- `Packer`: `raw_packer.write()` is held while `save()` hashes and sends into a `bounded(1)`
-  channel. That waits for the NAS write, and every dedup `read().has()` waits behind it.
-  `BasicPacker::has` is also a linear scan, O(n²) per pack.
-- `Indexer::add` calls `save()` (a network write) under the `SharedIndexer` write lock.
-- `CachedBackend::read_partial_checked` and `read_full_verified_at_most` hold the per-id lock
-  across a whole pack transfer, which is single-flight by design.
-
-Proposed fix: take the work out under the lock and send after releasing it. (repo-datapath,
-repo-storage)
-
-## POL-019 - Shared `[status] file` and `state_dir` from the config's directory
-
-Two configs with different state dirs but the same `[status] file` run with different locks
-and overwrite each other's status. Mutual exclusion rests on every invocation agreeing on the
-config path. Proposed fix: derive the status file from the state dir only, or document it.
-(hodd-operator, hodd-run)
-
 ## POL-020 - State that grows without bound
 
 - `runs.jsonl` is append-only, and `latest()` parses all of it every run. Compact it.
@@ -179,8 +95,13 @@ The supervisor, the worker and `check_artifacts` each open the repository, and e
 scrypt and logs `passed_over_keys_warning` its own way. Proposed fix: an index refresh on the
 existing repository. This is structure and cost, not correctness. (hodd-run)
 
-## POL-022 - Two `platform` modules and scattered `unsafe`
+## POL-005 - Some whole-file reads still trust a listed or maximal size
 
-`crate::platform` and `password::platform` are both OS shims, and `interrupt.rs` and
-`eventlog.rs` hold more `unsafe`. **Enforce:** fold them into one module, with
-`#![deny(unsafe_code)]` everywhere else. (hodd-run)
+Buffered whole-file reads and exact snapshot reads now take an explicit ceiling. The config is
+capped at 1 MiB and a parent snapshot at 64 MiB. Two paths still trust the server:
+- Listing-based reads use the size the backend listed as their ceiling, so a server that
+  misreports a size can still inflate the allocation.
+- The `read_full_into` fallback for backends without streaming still buffers up to `u32::MAX`.
+
+The 1 MiB config ceiling is a policy choice: a larger config is now refused even where another
+reader would accept it. (repo-storage)

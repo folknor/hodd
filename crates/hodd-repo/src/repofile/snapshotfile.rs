@@ -272,6 +272,15 @@ pub struct SnapshotSummary {
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub error_count: u64,
 
+    /// Number of parent tree lookups that could not read and decode a live copy.
+    /// Includes lookups recovered from a marked pack and repeated lookups of the same ID.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub parent_tree_read_failures: u64,
+
+    /// Number of parent nodes rejected for missing subtrees or unusable file content references.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub parent_nodes_rejected: u64,
+
     /// Number of distinct referenced trees for which every live read failed and no
     /// replacement was written during this backup.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
@@ -315,6 +324,8 @@ impl Default for SnapshotSummary {
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
+            parent_tree_read_failures: Default::default(),
+            parent_nodes_rejected: Default::default(),
             unrepaired_trees: Default::default(),
         }
     }
@@ -565,11 +576,13 @@ impl SnapshotFile {
     ///
     /// * `be` - The backend to use
     /// * `id` - The id of the snapshot
+    /// * `limit` - The most stored bytes the snapshot file may have
     pub(crate) fn from_backend<B: DecryptReadBackend>(
         be: &B,
         id: &SnapshotId,
+        limit: u32,
     ) -> RusticResult<Self> {
-        Ok(Self::set_id((*id, be.get_file(id)?)))
+        Ok(Self::set_id((*id, be.get_file_at_most(id, limit)?)))
     }
 
     /// Reads every snapshot file in the repository. See [`SnapshotListing`].
@@ -921,15 +934,15 @@ mod tests {
         let _ = back
             .expect_list_with_size()
             .returning(move |_| Ok(ids.clone()));
-        let _ = back.expect_read_full().returning(move |_tpe, id| {
-            if Some(*id) == unreachable {
-                return Err(RusticError::new(ErrorKind::Backend, "unreachable"));
-            }
-            Ok(files.get(id).unwrap().clone())
-        });
-        let mut be = DecryptBackend::new(Arc::new(back), key);
-        be.set_zstd(None);
-        be
+        let _ = back
+            .expect_read_full_at_most()
+            .returning(move |_tpe, id, _limit| {
+                if Some(*id) == unreachable {
+                    return Err(RusticError::new(ErrorKind::Backend, "unreachable"));
+                }
+                Ok(files.get(id).unwrap().clone())
+            });
+        DecryptBackend::with_write_settings(Arc::new(back), key, None, false)
     }
 
     #[test]
@@ -1006,22 +1019,34 @@ mod tests {
     }
 
     #[test]
-    fn error_count_omitted_from_json_when_zero() {
+    fn diagnostic_counts_omitted_from_json_when_zero() {
         let summary = SnapshotSummary::default();
         let json = serde_json::to_value(&summary).unwrap();
         assert!(json.get("error_count").is_none());
+        assert!(json.get("parent_tree_read_failures").is_none());
+        assert!(json.get("parent_nodes_rejected").is_none());
+
+        let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.parent_tree_read_failures, 0);
+        assert_eq!(decoded.parent_nodes_rejected, 0);
     }
 
     #[test]
-    fn error_count_serialized_when_nonzero() {
+    fn diagnostic_counts_serialized_when_nonzero() {
         let summary = SnapshotSummary {
             error_count: 3,
+            parent_tree_read_failures: 2,
+            parent_nodes_rejected: 1,
             ..Default::default()
         };
         let json = serde_json::to_value(&summary).unwrap();
         assert_eq!(json["error_count"], 3);
+        assert_eq!(json["parent_tree_read_failures"], 2);
+        assert_eq!(json["parent_nodes_rejected"], 1);
 
         let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.error_count, 3);
+        assert_eq!(decoded.parent_tree_read_failures, 2);
+        assert_eq!(decoded.parent_nodes_rejected, 1);
     }
 }

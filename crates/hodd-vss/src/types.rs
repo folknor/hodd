@@ -224,6 +224,18 @@ pub enum CancelResult {
     Unknown(HResult),
 }
 
+impl fmt::Display for CancelResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::AlreadyCancelled => f.write_str("already cancelled"),
+            Self::Finished => f.write_str("operation already finished"),
+            Self::OperationFailed(hr) => write!(f, "operation failed: {hr}"),
+            Self::Unknown(hr) => write!(f, "unexpected result: {hr}"),
+        }
+    }
+}
+
 /// How the process-wide COM security is set up (§3). No default: the caller must choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComSecurity {

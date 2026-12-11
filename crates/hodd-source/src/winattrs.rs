@@ -17,8 +17,11 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
+
+#[cfg(any(windows, test))]
+use crate::le_cursor::LeCursor;
 
 /// Generic attribute keys (restic `internal/data/node.go`).
 pub const CREATION_TIME: &str = "windows.creation_time";
@@ -39,27 +42,11 @@ pub struct WindowsAttributes {
 }
 
 /// Go's `syscall.Filetime` as `encoding/json` writes it (field order kept).
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Filetime {
-    #[serde(default)]
     low_date_time: u32,
-    #[serde(default)]
     high_date_time: u32,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum WinAttrError {
-    #[error("generic attribute `{key}`: {source}")]
-    Json {
-        key: String,
-        source: serde_json::Error,
-    },
-    #[error("generic attribute `{key}`: {source}")]
-    Base64 {
-        key: String,
-        source: base64::DecodeError,
-    },
 }
 
 fn raw<T: Serialize>(v: &T) -> Option<Box<RawValue>> {
@@ -68,11 +55,6 @@ fn raw<T: Serialize>(v: &T) -> Option<Box<RawValue>> {
 }
 
 impl WindowsAttributes {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
     /// The `generic_attributes` entries restic would write for these values.
     #[must_use]
     pub fn to_generic(&self) -> GenericAttributes {
@@ -98,54 +80,26 @@ impl WindowsAttributes {
         }
         m
     }
+}
 
-    /// Decodes the Windows entries of a `generic_attributes` map, like restic's
-    /// `genericAttributesToWindowsAttrs`. Returns the keys it doesn't know (other OSes,
-    /// newer restic). A JSON `null` value counts as absent.
-    ///
-    /// # Errors
-    ///
-    /// A known key whose value doesn't decode.
-    pub fn from_generic(m: &GenericAttributes) -> Result<(Self, Vec<String>), WinAttrError> {
-        fn de<'a, T: Deserialize<'a>>(key: &str, v: &'a RawValue) -> Result<T, WinAttrError> {
-            serde_json::from_str(v.get()).map_err(|source| WinAttrError::Json {
-                key: key.to_owned(),
-                source,
-            })
-        }
-        let mut out = Self::default();
-        let mut unknown = Vec::new();
-        for (key, v) in m {
-            match key.as_str() {
-                CREATION_TIME => {
-                    out.creation_time = de::<Option<Filetime>>(key, v)?
-                        .map(|f| (u64::from(f.high_date_time) << 32) | u64::from(f.low_date_time));
-                }
-                FILE_ATTRIBUTES => out.file_attributes = de(key, v)?,
-                SECURITY_DESCRIPTOR => {
-                    out.security_descriptor = de::<Option<String>>(key, v)?
-                        .map(|s| STANDARD.decode(s))
-                        .transpose()
-                        .map_err(|source| WinAttrError::Base64 {
-                            key: key.clone(),
-                            source,
-                        })?;
-                }
-                _ => unknown.push(key.clone()),
-            }
-        }
-        Ok((out, unknown))
-    }
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+pub(crate) enum WindowsMetadataNote {
+    SaclDropped,
+    AccessDenied,
+    SecurityDescriptor(String),
+    ExtendedAttributes(String),
 }
 
 /// Windows metadata collected for one entry, beyond what the plain stat has.
 #[derive(Debug, Clone, Default)]
-pub struct WinMeta {
+pub(crate) struct WinMeta {
     pub attrs: WindowsAttributes,
     /// Extended attributes, in the order the file system returned them.
     pub eas: Vec<(String, Vec<u8>)>,
     /// Collection warnings (e.g. a security descriptor that could not be read).
-    pub notes: Vec<String>,
+    #[cfg(any(windows, test))]
+    pub notes: Vec<WindowsMetadataNote>,
 }
 
 impl WinMeta {
@@ -163,24 +117,29 @@ impl WinMeta {
 
 /// Parses a chain of `FILE_FULL_EA_INFORMATION` records (`NtQueryEaFile` output):
 /// `NextEntryOffset: u32, Flags: u8, EaNameLength: u8, EaValueLength: u16`, then the name,
-/// a NUL and the value. Same rules as go-winio's `DecodeExtendedAttributes`, which restic
-/// uses; names that are not UTF-8 are converted lossily, as Go's JSON encoder would.
-/// `None` if a record runs past the buffer.
+/// a NUL and the value. Non-UTF-8 names are converted lossily, as Go's JSON encoder would.
+/// `None` if a record is truncated, its name terminator is missing, or the chain
+/// overlaps a record or points outside the buffer.
+#[cfg(any(windows, test))]
 #[must_use]
-pub fn parse_full_ea(mut b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn parse_full_ea(mut record: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
-    while !b.is_empty() {
-        let next = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
-        let name_len = usize::from(*b.get(5)?);
-        let value_len = usize::from(u16::from_le_bytes(b.get(6..8)?.try_into().ok()?));
-        let name = b.get(8..8 + name_len)?;
-        let value_at = 8 + name_len + 1;
-        let value = b.get(value_at..value_at + value_len)?;
+    while !record.is_empty() {
+        let mut cursor = LeCursor::new(record);
+        let next = usize::try_from(cursor.u32()?).ok()?;
+        cursor.take(1)?; // Flags.
+        let name_len = usize::from(cursor.u8()?);
+        let value_len = usize::from(cursor.u16()?);
+        let name = cursor.take(name_len)?;
+        if cursor.u8()? != 0 {
+            return None;
+        }
+        let value = cursor.take(value_len)?;
         out.push((String::from_utf8_lossy(name).into_owned(), value.to_vec()));
         if next == 0 {
             break;
         }
-        b = b.get(next..)?;
+        record = cursor.next_record(next)?;
     }
     Some(out)
 }
@@ -192,18 +151,6 @@ mod tests {
     // restic's own test security descriptors (`internal/fs/sd_windows_test_helpers.go`,
     // testFileSDs[0] and testDirSDs[1]).
     const FILE_SD: &str = "AQAUvBQAAAAwAAAAAAAAAEwAAAABBQAAAAAABRUAAACIn1iuVqCC6sy9JqvqAwAAAQUAAAAAAAUVAAAAiJ9YrlaggurMvSarAQIAAAIAfAAEAAAAAAAkAKkAEgABBQAAAAAABRUAAACIn1iuVqCC6sy9JqvtAwAAABAUAP8BHwABAQAAAAAABRIAAAAAEBgA/wEfAAECAAAAAAAFIAAAACACAAAAECQA/wEfAAEFAAAAAAAFFQAAAIifWK5WoILqzL0mq+oDAAA=";
-
-    fn generic(pairs: &[(&str, &str)]) -> GenericAttributes {
-        pairs
-            .iter()
-            .map(|(k, v)| {
-                (
-                    (*k).to_owned(),
-                    RawValue::from_string((*v).to_owned()).unwrap(),
-                )
-            })
-            .collect()
-    }
 
     fn texts(m: &GenericAttributes) -> Vec<(&str, &str)> {
         m.iter().map(|(k, v)| (k.as_str(), v.get())).collect()
@@ -228,9 +175,6 @@ mod tests {
                 (SECURITY_DESCRIPTOR, sd.as_str()),
             ]
         );
-        let (back, unknown) = WindowsAttributes::from_generic(&a.to_generic()).unwrap();
-        assert_eq!(back, a);
-        assert!(unknown.is_empty());
     }
 
     #[test]
@@ -241,37 +185,6 @@ mod tests {
         };
         assert_eq!(texts(&a.to_generic()), [(FILE_ATTRIBUTES, "0")]);
         assert!(WindowsAttributes::default().to_generic().is_empty());
-        assert!(WindowsAttributes::default().is_empty());
-    }
-
-    #[test]
-    fn decodes_leniently_and_reports_unknown_keys() {
-        let m = generic(&[
-            (CREATION_TIME, r#"{ "HighDateTime": 1, "LowDateTime": 2 }"#),
-            (FILE_ATTRIBUTES, "null"),
-            (SECURITY_DESCRIPTOR, "null"),
-            ("windows.future", "1"),
-            ("linux.something", r#""x""#),
-        ]);
-        let (a, unknown) = WindowsAttributes::from_generic(&m).unwrap();
-        assert_eq!(a.creation_time, Some((1 << 32) | 2));
-        assert_eq!(a.file_attributes, None);
-        assert_eq!(a.security_descriptor, None);
-        assert_eq!(unknown, ["linux.something", "windows.future"]);
-    }
-
-    #[test]
-    fn rejects_malformed_known_values() {
-        for (k, v) in [
-            (FILE_ATTRIBUTES, r#""32""#),
-            (SECURITY_DESCRIPTOR, r#""not base64!""#),
-            (CREATION_TIME, "7"),
-        ] {
-            assert!(
-                WindowsAttributes::from_generic(&generic(&[(k, v)])).is_err(),
-                "{k}"
-            );
-        }
     }
 
     fn ea_record(next: u32, name: &[u8], value: &[u8]) -> Vec<u8> {

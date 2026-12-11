@@ -2,17 +2,19 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     ffi::{OsStr, OsString},
-    sync::{Arc, Mutex},
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use bytes::Bytes;
 
-use log::warn;
+use log::debug;
 
 use crate::{
     archiver::{TreeStackEmptyError, tree::TreeType},
     backend::{decrypt::DecryptReadBackend, node::Node},
     blob::tree::{LiveRead, Tree, TreeId},
+    error::RusticResult,
     index::ReadGlobalIndex,
 };
 
@@ -40,6 +42,12 @@ pub struct Parent {
     ignore_inode: bool,
     /// Parent trees no live copy of which could be read.
     failures: LiveReadFailures,
+    /// Why the requested snapshot's root could not supply a baseline.
+    pub(crate) root_error: Option<String>,
+    /// Lookups that could not use a readable, decoded live tree.
+    pub(crate) tree_read_failures: u64,
+    /// Matched entries whose parent node could not supply reusable data.
+    pub(crate) nodes_rejected: u64,
 }
 
 /// Tree ids the live index lists but whose every listed copy failed to read
@@ -53,10 +61,16 @@ pub struct Parent {
 pub(crate) struct LiveReadFailures(Arc<Mutex<HashMap<TreeId, Option<Bytes>>>>);
 
 impl LiveReadFailures {
+    /// Each critical section is a single map operation, so a guard poisoned by a
+    /// panicking holder still holds a consistent map: recover it.
+    fn map(&self) -> MutexGuard<'_, HashMap<TreeId, Option<Bytes>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn record(&self, id: TreeId, marked: Option<Bytes>) {
         // Marked bytes once read stay for the run: a later lookup that reads
         // nothing must not discard what an earlier skip needs for repair.
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.map();
         let slot = map.entry(id).or_default();
         if slot.is_none() {
             *slot = marked;
@@ -66,38 +80,45 @@ impl LiveReadFailures {
 
     /// Whether every live copy of `id` failed to read.
     pub(crate) fn contains(&self, id: &TreeId) -> bool {
-        self.0.lock().unwrap().contains_key(id)
+        self.map().contains_key(id)
     }
 
     /// Take every recorded failure.
     pub(crate) fn take(&self) -> HashMap<TreeId, Option<Bytes>> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.map())
     }
 }
 
-/// Load a parent tree, recording in `failures` if no live copy could be read.
-/// A tree that cannot be read at all is skipped with a warning: the backup
-/// carries on without that parent and re-reads the files beneath it.
+/// Load a parent tree, keeping live-copy failures available for pack repair.
+/// A readable marked copy can supply a baseline even when the live read fails.
 fn load_parent_tree(
     be: &impl DecryptReadBackend,
     index: &impl ReadGlobalIndex,
     failures: &LiveReadFailures,
     tree_id: TreeId,
-) -> Option<Tree> {
+) -> (RusticResult<Tree>, bool) {
     let (tree, live) = Tree::parent_from_backend(be, index, tree_id);
+    let degraded = tree.is_err() || !matches!(&live, LiveRead::Ok);
     if let LiveRead::Failed { marked } = live {
-        warn!("no live copy of parent tree {tree_id} could be read; this backup will not reuse it");
         failures.record(tree_id, marked);
     }
-    match tree {
-        Ok(tree) => Some(tree),
-        Err(err) => {
-            warn!(
-                "ignoring error when loading parent tree {tree_id}: {}",
-                err.display_log()
-            );
-            None
-        }
+    (tree, degraded)
+}
+
+/// Check the references needed to reuse a parent node. Metadata matching and
+/// live-copy repair are separate: a type change is ordinary, and tree repair
+/// must also cover copies the writer skipped before the failed read was known.
+/// File references are checked against the index. Reading every reused blob
+/// would turn incremental backup into a repository data check.
+fn reusable_node(node: &Node, index: &impl ReadGlobalIndex) -> bool {
+    if node.is_dir() {
+        node.subtree.is_some()
+    } else if node.is_file() {
+        node.content.as_ref().map_or(node.meta.size == 0, |ids| {
+            (node.meta.size == 0 || !ids.is_empty()) && ids.iter().all(|id| index.has_data(id))
+        })
+    } else {
+        true
     }
 }
 
@@ -154,8 +175,19 @@ impl Parent {
         ignore_inode: bool,
     ) -> Self {
         let failures = LiveReadFailures::default();
-        let loaded = root
-            .and_then(|id| load_parent_tree(be, index, &failures, id).map(|tree| (id, (tree, 0))));
+        let mut root_error = None;
+        let mut parent_tree_read_failures = 0;
+        let loaded = root.and_then(|id| {
+            let (tree, degraded) = load_parent_tree(be, index, &failures, id);
+            parent_tree_read_failures += u64::from(degraded);
+            match tree {
+                Ok(tree) => Some((id, (tree, 0))),
+                Err(err) => {
+                    root_error = Some(err.display_log());
+                    None
+                }
+            }
+        });
         let (root, current) = loaded.unzip();
         Self {
             root,
@@ -164,6 +196,9 @@ impl Parent {
             ignore_ctime,
             ignore_inode,
             failures,
+            root_error,
+            tree_read_failures: parent_tree_read_failures,
+            nodes_rejected: 0,
         }
     }
 
@@ -218,26 +253,49 @@ impl Parent {
         }
     }
 
-    /// Enters the directory `name`: its parent tree is the subtree of the same-named
-    /// parent node, whether or not the directory's own metadata matched, so a changed
-    /// directory mtime does not make its unchanged files be read again. One frame is
-    /// pushed per directory entered, with or without a parent tree.
+    /// Enter the parent directory even when its metadata changed, so its
+    /// unchanged files can still match. A type change has no subtree to follow.
+    /// Push one frame per directory, including when no usable tree was found.
     fn set_dir(
         &mut self,
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         name: &OsStr,
-    ) {
-        let subtree = self.p_node(name).and_then(|p_node| {
-            p_node.subtree.or_else(|| {
-                warn!("ignoring parent node {}: is no tree!", p_node.name);
-                None
-            })
-        });
-        let failures = &self.failures;
-        let new = subtree.and_then(|id| load_parent_tree(be, index, failures, id).map(|t| (t, 0)));
-        let old = std::mem::replace(&mut self.current, new);
+        path: &Path,
+    ) -> Option<TreeId> {
+        let mut loaded = None;
+        if let Some(node) = self.p_node(name).filter(|node| node.is_dir()) {
+            if reusable_node(node, index) {
+                let id = node.subtree.expect("reusable directory has a subtree");
+                let (tree, degraded) = load_parent_tree(be, index, &self.failures, id);
+                self.tree_read_failures += u64::from(degraded);
+                match tree {
+                    Ok(tree) => {
+                        if degraded {
+                            debug!(
+                                "using a marked copy of parent tree {} at {}",
+                                id.to_hex().as_str(),
+                                path.display()
+                            );
+                        }
+                        loaded = Some((id, (tree, 0)));
+                    }
+                    Err(err) => debug!(
+                        "could not load parent tree {} at {}: {}",
+                        id.to_hex().as_str(),
+                        path.display(),
+                        err.display_log()
+                    ),
+                }
+            } else {
+                self.nodes_rejected += 1;
+                debug!("parent directory {} has no subtree", path.display());
+            }
+        }
+        let (id, current) = loaded.unzip();
+        let old = std::mem::replace(&mut self.current, current);
         self.stack.push(old);
+        id
     }
 
     /// Leaves the current directory, back to the frame `set_dir` saved.
@@ -274,16 +332,15 @@ impl Parent {
     ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
-                // A matched directory node without a subtree is a damaged
-                // parent; treat the directory as new rather than panic.
-                let parent_result = match self.is_parent(&node, &tree) {
-                    ParentResult::Matched(p_node) => p_node
-                        .subtree
-                        .map_or(ParentResult::NotFound, ParentResult::Matched),
+                let matched = self.is_parent(&node, &tree).map(|_| ());
+                let subtree = self.set_dir(be, index, &tree, &path);
+                let parent_result = match matched {
+                    ParentResult::Matched(()) => {
+                        subtree.map_or(ParentResult::NotFound, ParentResult::Matched)
+                    }
                     ParentResult::NotFound => ParentResult::NotFound,
                     ParentResult::NotMatched => ParentResult::NotMatched,
                 };
-                self.set_dir(be, index, &tree);
                 TreeType::NewTree((path, node, parent_result))
             }
             TreeType::EndTree => {
@@ -294,12 +351,13 @@ impl Parent {
                 let parent = self.is_parent(&node, &node.name());
                 let parent = match parent {
                     ParentResult::Matched(p_node) => {
-                        if p_node.content.iter().flatten().all(|id| index.has_data(id)) {
+                        if reusable_node(p_node, index) {
                             node.content.clone_from(&p_node.content);
                             ParentResult::Matched(())
                         } else {
-                            warn!(
-                                "missing blobs in index for unchanged file {}; re-reading file",
+                            self.nodes_rejected += 1;
+                            debug!(
+                                "parent file {} has unusable content references; re-reading file",
                                 path.display()
                             );
                             ParentResult::NotFound
@@ -346,6 +404,29 @@ mod tests {
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
     }
 
+    #[rstest]
+    #[case::compared(false, false)]
+    #[case::ignored(true, true)]
+    fn is_parent_compares_ctime_unless_ignored(
+        #[case] ignore_ctime: bool,
+        #[case] expected_match: bool,
+    ) {
+        let mut previous = file_with_inode(1);
+        previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
+        let mut current = previous.clone();
+        current.meta.ctime = Some(jiff::Timestamp::from_second(1).unwrap());
+        let mut parent = parent_over(
+            Tree {
+                nodes: vec![previous],
+            },
+            ignore_ctime,
+            false,
+        );
+
+        let result = parent.is_parent(&current, OsStr::new("file"));
+        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
     fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {
         Parent {
             root: None,
@@ -354,6 +435,9 @@ mod tests {
             ignore_ctime,
             ignore_inode,
             failures: LiveReadFailures::default(),
+            root_error: None,
+            tree_read_failures: 0,
+            nodes_rejected: 0,
         }
     }
 
@@ -379,19 +463,16 @@ mod tests {
         )
         .unwrap();
         let backends = crate::RepositoryBackends::new(Arc::new(backend));
-        let repo = crate::Repository::new(
-            &crate::RepositoryOptions::default().no_cache(true),
-            &backends,
-        )
-        .unwrap()
-        .init(
-            "test",
-            &crate::KeyOptions::default(),
-            &crate::ConfigOptions::default(),
-        )
-        .unwrap()
-        .to_indexed_ids()
-        .unwrap();
+        let repo = crate::Repository::new(&crate::RepositoryOptions::default(), &backends)
+            .unwrap()
+            .init(
+                "test",
+                &crate::KeyOptions::default(),
+                &crate::ConfigOptions::default(),
+            )
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
         let (be, index) = (repo.dbe(), repo.index());
         let item = |name: &str| {
             TreeType::NewTree((
@@ -406,6 +487,8 @@ mod tests {
             let _ = parent.process::<()>(be, index, item(name)).unwrap();
         }
         assert!(parent.current.is_none());
+        assert_eq!(parent.nodes_rejected, 1);
+        assert_eq!(parent.tree_read_failures, 0);
         for _ in 0..2 {
             let _ = parent.process::<()>(be, index, TreeType::EndTree).unwrap();
         }

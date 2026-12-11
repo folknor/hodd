@@ -79,7 +79,7 @@ pub enum ErrorKind {
     NotLocal { root: PathBuf },
     #[error("mount cycle through volume {volume}")]
     MountCycle { volume: String },
-    #[error("{op} failed{}", path.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default())]
+    #[error("{op} failed{}: {source}", path.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default())]
     Win32 {
         op: &'static str,
         path: Option<PathBuf>,
@@ -96,7 +96,7 @@ pub enum ErrorKind {
         call: &'static str,
         hr: HResult,
     },
-    #[error("{op} timed out (cancel: {cancel:?})")]
+    #[error("{op} timed out{}", cancel_detail(.cancel))]
     Timeout {
         op: &'static str,
         cancel: Option<CancelResult>,
@@ -112,12 +112,16 @@ pub enum ErrorKind {
     BadTimestamp { ticks: i64 },
     #[error("cleanup failed")]
     CleanupFailed,
-    #[error("could not spawn the VSS worker thread")]
+    #[error("could not spawn the VSS worker thread: {0}")]
     WorkerSpawn(#[source] io::Error),
     #[error("the VSS worker thread exited without a result")]
     WorkerLost,
-    #[error("the VSS worker thread panicked")]
-    WorkerPanicked,
+    #[error("the VSS worker thread panicked: {message}")]
+    WorkerPanicked { message: String },
+}
+
+fn cancel_detail(cancel: &Option<CancelResult>) -> String {
+    cancel.map_or_else(String::new, |result| format!(" (cancel: {result})"))
 }
 
 fn writer_findings(findings: &[WriterFinding]) -> String {
@@ -154,6 +158,8 @@ pub struct Error {
     pub cleanup: Vec<CleanupIssue>,
     pub attempts: u32,
     pub prior_failures: Vec<Error>,
+    /// An eligible retry was skipped because its backoff would exhaust the remaining budget.
+    pub retry_skipped_for_budget: bool,
 }
 
 impl Error {
@@ -163,6 +169,7 @@ impl Error {
             cleanup: Vec::new(),
             attempts: 1,
             prior_failures: Vec::new(),
+            retry_skipped_for_budget: false,
         }
     }
 }
@@ -178,6 +185,12 @@ impl fmt::Display for Error {
         write!(f, "{}", self.kind)?;
         if self.attempts > 1 {
             write!(f, " (after {} attempts)", self.attempts)?;
+        }
+        if self.retry_skipped_for_budget {
+            write!(
+                f,
+                "; retry skipped because the backoff would exhaust the remaining snapshot budget"
+            )?;
         }
         if !self.cleanup.is_empty() {
             write!(f, "; {} cleanup issue(s)", self.cleanup.len())?;

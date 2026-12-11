@@ -1,7 +1,7 @@
 //! `backup` subcommand
 use derive_setters::Setters;
 use itertools::Itertools;
-use log::{info, warn};
+use log::info;
 
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use crate::{
     archiver::{Archiver, parent::Parent},
     backend::dry_run::DryRunBackend,
     error::{ErrorKind, RusticError, RusticResult},
-    repofile::SnapshotFile,
+    repofile::{SnapshotFile, SnapshotId},
     repository::{IndexedIds, Repository},
 };
 
@@ -23,6 +23,9 @@ use crate::{
 #[non_exhaustive]
 /// How the backup compares against its parent snapshot. The parent itself is chosen by
 /// the caller of [`Repository::archive`]; there is no selection here.
+///
+/// The three switches are deliberately retained because tests exercise distinct
+/// behaviors with them. The hodd worker leaves all three at their defaults.
 pub struct ParentOptions {
     /// Skip writing of snapshot if nothing changed w.r.t. the parent snapshot.
     pub skip_if_unchanged: bool,
@@ -46,6 +49,59 @@ pub struct BackupOptions {
     #[serde(flatten)]
     /// Options how to use a parent snapshot
     pub parent_opts: ParentOptions,
+}
+
+/// Which parent snapshot supplied the comparison baseline for an archive.
+#[derive(Debug)]
+pub enum ParentOutcome {
+    /// No parent snapshot was supplied.
+    NoParent,
+    /// The parent root was read and supplied a baseline.
+    Used,
+    /// The supplied snapshot's root was unreadable, so it supplied no baseline.
+    RootUnreadable {
+        /// The snapshot the caller supplied.
+        snapshot_id: SnapshotId,
+        /// The error from reading or decoding its root tree.
+        error: String,
+    },
+}
+
+impl ParentOutcome {
+    /// Return the parent snapshot ID and root read error when the root was unreadable.
+    #[must_use]
+    pub fn unreadable_root(&self) -> Option<(SnapshotId, &str)> {
+        match self {
+            Self::RootUnreadable { snapshot_id, error } => Some((*snapshot_id, error)),
+            Self::NoParent | Self::Used => None,
+        }
+    }
+}
+
+impl<R: IndexedIds> Repository<R> {
+    /// Archive a source and return the snapshot and the outcome of loading its parent.
+    ///
+    /// The caller chooses the parent as in [`Self::archive`]. Check the summary
+    /// for source errors, parent degradation and unrepaired trees.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-input error for empty roots or the first fatal backup error.
+    pub fn archive_with_parent_outcome<S>(
+        &self,
+        opts: &BackupOptions,
+        parent: Option<&SnapshotFile>,
+        src: &S,
+        snap: SnapshotFile,
+        backup_paths: &[PathBuf],
+    ) -> RusticResult<(SnapshotFile, ParentOutcome)>
+    where
+        S: ReadSource + 'static,
+        S::Open: Send,
+        S::Iter: Send,
+    {
+        archive_with_parent_outcome(self, opts, parent, src, snap, backup_paths)
+    }
 }
 
 /// Archive data, create a snapshot.
@@ -75,7 +131,7 @@ pub(crate) fn archive<S, R>(
     opts: &BackupOptions,
     parent: Option<&SnapshotFile>,
     src: &S,
-    mut snap: SnapshotFile,
+    snap: SnapshotFile,
     backup_paths: &[PathBuf],
 ) -> RusticResult<SnapshotFile>
 where
@@ -83,6 +139,24 @@ where
     S: ReadSource + 'static,
     <S as ReadSource>::Open: Send,
     <S as ReadSource>::Iter: Send,
+{
+    repo.archive_with_parent_outcome(opts, parent, src, snap, backup_paths)
+        .map(|(snapshot, _)| snapshot)
+}
+
+fn archive_with_parent_outcome<S, R>(
+    repo: &Repository<R>,
+    opts: &BackupOptions,
+    parent: Option<&SnapshotFile>,
+    src: &S,
+    mut snap: SnapshotFile,
+    backup_paths: &[PathBuf],
+) -> RusticResult<(SnapshotFile, ParentOutcome)>
+where
+    R: IndexedIds,
+    S: ReadSource + 'static,
+    S::Open: Send,
+    S::Iter: Send,
 {
     if backup_paths.is_empty() {
         return Err(RusticError::new(
@@ -108,7 +182,7 @@ where
     })?;
 
     let parent_opts = &opts.parent_opts;
-    let tree = Parent::new(
+    let mut tree = Parent::new(
         repo.dbe(),
         index,
         parent.map(|parent| parent.tree),
@@ -119,22 +193,34 @@ where
     // its root tree was there to compare against. A parent whose root failed to load
     // compared nothing (every file is read), so the snapshot does not claim it.
     let lineage = parent.filter(|_| tree.loaded_root().is_some());
-    match (parent, lineage) {
-        (None, _) => info!("using no parent"),
-        (Some(parent), None) => warn!(
-            "the tree of parent snapshot {} could not be read; backing up without a parent",
-            parent.id
-        ),
-        (Some(parent), Some(_)) => info!("using parent {}", parent.id),
-    }
+    // Return a failed root read to the caller that owns backup diagnostics.
+    let outcome = match parent {
+        None => {
+            info!("using no parent");
+            ParentOutcome::NoParent
+        }
+        Some(parent) => {
+            tree.root_error.take().map_or_else(
+                || {
+                    info!("using parent {}", parent.id);
+                    ParentOutcome::Used
+                },
+                |error| ParentOutcome::RootUnreadable {
+                    snapshot_id: parent.id,
+                    error,
+                },
+            )
+        }
+    };
     snap.parent = lineage.map(|parent| parent.id);
     snap.parents = snap.parent.into_iter().collect();
     let parent = tree;
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
+    let archiver = Archiver::new(be, index, repo.config(), parent, snap);
     let p = repo.progress_bytes("backing up...");
 
-    archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)
+    let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;
+    Ok((snapshot, outcome))
 }

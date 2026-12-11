@@ -28,7 +28,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use hodd_vss::filetime_to_system_time;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -64,19 +64,22 @@ use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
 
-use super::{FileId, IdentityChanged, Kind, Names, Stat, append_resolved_ancestors, verify};
+use super::{
+    FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+};
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, ReparseClass, classify, parse_link};
-use crate::winattrs::{self, WinMeta};
+use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 // The portable parser's offsets must match the real structure.
 const _: () = {
-    assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes) == dirinfo::FILE_ATTRIBUTES);
+    assert!(
+        std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset) == dirinfo::NEXT_ENTRY_OFFSET
+    );
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength) == dirinfo::FILE_NAME_LENGTH);
-    assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, EaSize) == dirinfo::EA_SIZE);
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName) == dirinfo::FILE_NAME);
 };
 
@@ -269,7 +272,7 @@ fn link_target(f: &File) -> io::Result<PathBuf> {
     }
     buf.truncate(returned as usize);
     let link = parse_link(&buf).ok_or_else(|| io::Error::other("unparseable reparse buffer"))?;
-    Ok(PathBuf::from(OsString::from_wide(&link.target)))
+    Ok(PathBuf::from(OsString::from_wide(&link)))
 }
 
 fn stat_handle(f: &File) -> io::Result<Stat> {
@@ -349,10 +352,6 @@ const LOW_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
     | PROTECTED_DACL_SECURITY_INFORMATION
     | UNPROTECTED_DACL_SECURITY_INFORMATION;
 
-/// Set once SACL access failed with `ERROR_PRIVILEGE_NOT_HELD`; from then on SDs are read
-/// without the SACL for the rest of the process, like restic's `lowerPrivileges`.
-static LOW_PRIVILEGES: AtomicBool = AtomicBool::new(false);
-
 /// What the metadata handle was opened with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SdAccess {
@@ -371,21 +370,22 @@ fn is_os_error(e: &io::Error, code: u32) -> bool {
 /// Opens the metadata handle with as much access as the process gets. With
 /// SeBackupPrivilege and backup intent (both open paths use it) `READ_CONTROL`,
 /// `ACCESS_SYSTEM_SECURITY` and `FILE_READ_EA` are granted regardless of the DACL.
+///
+/// Once SACL access fails with `ERROR_PRIVILEGE_NOT_HELD`, SDs are read without the SACL
+/// for the rest of the walk (`policy`), like restic's `lowerPrivileges`. The switch is
+/// recorded on `policy` for the walker to report, not in `notes`.
 fn open_meta(
     open: &dyn Fn(u32) -> io::Result<File>,
-    notes: &mut Vec<String>,
+    policy: &SdPolicy,
+    notes: &mut Vec<WindowsMetadataNote>,
 ) -> io::Result<(File, SdAccess)> {
     let base = FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL;
-    if !LOW_PRIVILEGES.load(Ordering::Relaxed) {
+    if !policy.low.load(Ordering::Relaxed) {
         match open(base | ACCESS_SYSTEM_SECURITY) {
             Ok(f) => return Ok((f, SdAccess::High)),
             Err(e) if is_os_error(&e, ERROR_PRIVILEGE_NOT_HELD) => {
-                if !LOW_PRIVILEGES.swap(true, Ordering::Relaxed) {
-                    notes.push(
-                        "SACL access needs SeSecurityPrivilege, which is not held: SACLs are \
-                         not backed up for the rest of this run"
-                            .into(),
-                    );
+                if !policy.low.swap(true, Ordering::Relaxed) {
+                    policy.unreported.store(true, Ordering::Relaxed);
                 }
             }
             // restic: retry without the SACL, but don't switch for good (removable media
@@ -398,7 +398,7 @@ fn open_meta(
         Ok(f) => Ok((f, SdAccess::Low)),
         Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => {
             let f = open(FILE_READ_ATTRIBUTES)?;
-            notes.push("security descriptor and EAs not readable (access denied)".into());
+            notes.push(WindowsMetadataNote::AccessDenied);
             Ok((f, SdAccess::None))
         }
         Err(e) => Err(e),
@@ -489,9 +489,9 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
 /// Stat plus the Windows node metadata (creation time, attributes, SD, EAs). Like restic,
 /// SD and EAs only for files and directories (here also metadata-only entries, which
 /// become file nodes), not for links. Failures to read SD or EAs are warnings, not errors.
-fn stat_full(open: &dyn Fn(u32) -> io::Result<File>) -> io::Result<Stat> {
+fn stat_full(open: &dyn Fn(u32) -> io::Result<File>, policy: &SdPolicy) -> io::Result<Stat> {
     let mut notes = Vec::new();
-    let (f, access) = open_meta(open, &mut notes)?;
+    let (f, access) = open_meta(open, policy, &mut notes)?;
     let (mut st, basic) = stat_basic(&f)?;
     let mut win = WinMeta::default();
     win.attrs.creation_time = u64::try_from(basic.CreationTime).ok();
@@ -505,11 +505,11 @@ fn stat_full(open: &dyn Fn(u32) -> io::Result<File>) -> io::Result<Stat> {
         };
         match security_descriptor(&f, info) {
             Ok(sd) => win.attrs.security_descriptor = sd,
-            Err(e) => notes.push(format!("security descriptor not read: {e}")),
+            Err(e) => notes.push(WindowsMetadataNote::SecurityDescriptor(e.to_string())),
         }
         match extended_attributes(&f) {
             Ok(eas) => win.eas = eas,
-            Err(e) => notes.push(format!("extended attributes not read: {e}")),
+            Err(e) => notes.push(WindowsMetadataNote::ExtendedAttributes(e.to_string())),
         }
     }
     win.notes = notes;
@@ -517,12 +517,12 @@ fn stat_full(open: &dyn Fn(u32) -> io::Result<File>) -> io::Result<Stat> {
     Ok(st)
 }
 
-pub fn stat(path: &Path) -> io::Result<Stat> {
-    stat_full(&|access| path_open(path, access, 0))
+pub fn stat(path: &Path, policy: &SdPolicy) -> io::Result<Stat> {
+    stat_full(&|access| path_open(path, access, 0), policy)
 }
 
-pub fn stat_at(parent: &Dir, name: &OsStr) -> io::Result<Stat> {
-    stat_full(&|access| open_relative(parent, name, access, 0))
+pub fn stat_at(parent: &Dir, name: &OsStr, policy: &SdPolicy) -> io::Result<Stat> {
+    stat_full(&|access| open_relative(parent, name, access, 0), policy)
 }
 
 fn check_file(f: File, expect: FileId) -> io::Result<File> {

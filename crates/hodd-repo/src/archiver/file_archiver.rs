@@ -84,21 +84,16 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
     /// * `cancel` - The backup's stop signal.
-    ///
-    /// # Errors
-    ///
-    /// * If sending the message to the raw packer fails.
-    /// * If converting the data length to u64 fails
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
         indexer: SharedIndexer<BE>,
         config: &ConfigFile,
         cancel: Cancel,
-    ) -> RusticResult<Self> {
+    ) -> Self {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Data, index.total_size(BlobType::Data));
-        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer, cancel.clone())?;
+        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer, cancel.clone());
 
         let chunk_len_zeroes = chunk_len_zeroes(config);
         let zero_chunk = (
@@ -106,13 +101,13 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
             DataId::from(hash(&vec![0; chunk_len_zeroes])),
         );
 
-        Ok(Self {
+        Self {
             index,
             data_packer,
             cancel,
             config: config.clone(),
             zero_chunk,
-        })
+        }
     }
 
     /// Processes the given item.

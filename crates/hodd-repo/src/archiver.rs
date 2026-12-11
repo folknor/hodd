@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
 
 use jiff::ZonedDateTime;
-use log::warn;
 use pariter::IteratorExt;
 
 use crate::{
@@ -35,6 +34,8 @@ use crate::{
 };
 
 /// Report a source-file error, count it, and continue the backup.
+/// A failed scan entry only supplies a `RusticError`, so its path is available
+/// when the source attached it; archive errors attach the path at the file reader.
 fn report_source_error(p: &Progress, errors: &AtomicU64, during: &'static str, err: &RusticError) {
     _ = errors.fetch_add(1, Ordering::Relaxed);
     p.error(err.context_value("path"), during, &err.display_log());
@@ -89,25 +90,20 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `config` - The config file.
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
-    ///
-    /// # Errors
-    ///
-    /// * If sending the message to the raw packer fails.
-    /// * If converting the data length to u64 fails
     pub fn new(
         be: BE,
         index: &'a I,
         config: &ConfigFile,
         parent: Parent,
         mut snap: SnapshotFile,
-    ) -> RusticResult<Self> {
+    ) -> Self {
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = ZonedDateTime::now();
 
         let cancel = Cancel::default();
         let file_archiver =
-            FileArchiver::new(be.clone(), index, indexer.clone(), config, cancel.clone())?;
+            FileArchiver::new(be.clone(), index, indexer.clone(), config, cancel.clone());
         let tree_archiver = TreeArchiver::new(
             be.clone(),
             index,
@@ -116,9 +112,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             summary,
             parent.live_read_failures(),
             cancel.clone(),
-        )?;
+        );
 
-        Ok(Self {
+        Self {
             file_archiver,
             tree_archiver,
             parent,
@@ -127,7 +123,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             index,
             snap,
             cancel,
-        })
+        }
     }
 
     /// Archives the given source.
@@ -291,15 +287,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             .map_err(|err| cancel.record(err))?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
+        summary.parent_tree_read_failures = self.parent.tree_read_failures;
+        summary.parent_nodes_rejected = self.parent.nodes_rejected;
         summary.unrepaired_trees = unrepaired.len() as u64;
         self.snap.tree = id;
         stopped()?;
 
-        self.indexer
-            .write()
-            .unwrap()
-            .finalize()
-            .map_err(|err| cancel.record(err))?;
+        self.indexer.finalize().map_err(|err| cancel.record(err))?;
         // both packers are joined: a failure of either is recorded by now
         stopped()?;
 
@@ -325,15 +319,15 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             self.snap.id = id.into();
         }
 
+        // The summary and tag carry the warning to the caller. Keep a bounded
+        // sample for debugging repository damage.
         if !unrepaired.is_empty() {
-            let sample: Vec<_> = unrepaired.iter().take(5).map(ToString::to_string).collect();
-            warn!(
-                "the backup's tree references {} tree(s) for which every live read failed \
-                 during this backup and no replacement was written (e.g. {}); run a \
-                 repository check",
-                unrepaired.len(),
-                sample.join(", ")
-            );
+            let sample: Vec<_> = unrepaired
+                .iter()
+                .take(5)
+                .map(|id| id.to_hex().as_str().to_owned())
+                .collect();
+            log::debug!("unrepaired tree IDs (sample): {}", sample.join(", "));
         }
 
         p.finish();
@@ -383,8 +377,8 @@ mod tests {
             self.inner.list_with_size(tpe)
         }
 
-        fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-            self.inner.read_full(tpe, id)
+        fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
+            self.inner.read_full_at_most(tpe, id, limit)
         }
 
         fn read_partial(
@@ -496,7 +490,7 @@ mod tests {
             set_datapack_size_limit: Some(ByteSize::mib(1)),
             ..ConfigOptions::default()
         };
-        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
             .unwrap()
             .init("test", &KeyOptions::default(), &config)
             .unwrap()
@@ -548,7 +542,7 @@ mod tests {
         let backends = RepositoryBackends::new(Arc::new(
             LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
         ));
-        let options = RepositoryOptions::default().no_cache(true);
+        let options = RepositoryOptions::default();
         let open = || {
             Repository::new(&options, &backends)
                 .unwrap()
@@ -600,8 +594,8 @@ mod tests {
 
         let mut opts = opts;
         opts.parent_opts.skip_if_unchanged = true;
-        let second = repo
-            .archive(
+        let (second, outcome) = repo
+            .archive_with_parent_outcome(
                 &opts,
                 Some(&first),
                 &source(),
@@ -609,6 +603,11 @@ mod tests {
                 &paths,
             )
             .unwrap();
+        assert_eq!(outcome.unreadable_root().unwrap().0, first.id);
+        assert_eq!(
+            second.summary.as_ref().unwrap().parent_tree_read_failures,
+            1
+        );
         assert_eq!(second.tree, first.tree);
         assert_eq!(second.parent, None);
         assert_eq!(second.parents, []);
@@ -619,7 +618,7 @@ mod tests {
         );
 
         let repo = open();
-        let saved = repo.get_snapshot(&second.id).unwrap();
+        let saved = repo.get_snapshot(&second.id, 1 << 20).unwrap();
         assert_eq!(saved.parent, None);
         // the root (holding `src`) was written again and reads
         assert_eq!(repo.get_tree(&first.tree).unwrap().nodes.len(), 1);

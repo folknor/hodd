@@ -181,6 +181,23 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
 /// prints devices and writers, and aborts it. Exit 22 if creation fails.
 fn vss_test(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
+    // Installed before the set exists, so an interrupt cannot end the process with the
+    // set held. Read `requested()` before `done()`, which clears it.
+    crate::interrupt::install();
+    let result = vss_test_inner(&cfg);
+    let interrupted = crate::interrupt::requested();
+    crate::interrupt::done();
+    if interrupted {
+        if let Err(e) = &result {
+            log::error!("{e:#}");
+        }
+        log::warn!("interrupted");
+        return Ok(Exit::Interrupted);
+    }
+    result
+}
+
+fn vss_test_inner(cfg: &Config) -> Result<Exit> {
     let writers = crate::vss::writer_policy(&cfg.vss_writers);
     let opts = crate::vss::Options::with_default_timeout(writers);
     let provider = crate::vss::system();
@@ -191,6 +208,13 @@ fn vss_test(path: &Path) -> Result<Exit> {
             return Ok(Exit::VssFailed);
         }
     };
+    if crate::interrupt::requested() {
+        // Skip the report; the set is still released.
+        return report::vss_release(
+            crate::vss::release(set, false, cfg.vss_cleanup_timeout),
+            cfg.vss_cleanup_timeout,
+        );
+    }
     let output = report::vss_created(set.created());
     let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout);
     output?;

@@ -1,4 +1,4 @@
-//! Child supervision, Windows job-object containment, and privileges.
+//! OS interfaces and child supervision.
 //!
 //! Windows: workers and hooks are assigned to jobs with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 //! The supervisor owns the non-inheritable job handles. As in design §6.1, std's
@@ -6,6 +6,8 @@
 //! spawned in that window can escape containment.
 //!
 //! Off Windows, supervision can only kill and reap the direct child.
+
+#![allow(unsafe_code)]
 
 use std::io;
 use std::process::{Child, ExitStatus};
@@ -53,7 +55,7 @@ pub fn supervise_child(
         if remaining.is_zero() {
             break ChildStop::Deadline;
         }
-        if crate::interrupt::requested() {
+        if interrupt_requested() {
             break ChildStop::Interrupt;
         }
         sleep(CHILD_POLL.min(remaining));
@@ -377,6 +379,515 @@ mod win {
             let chars = &buf[..(bytes as usize / 2).min(buf.len())];
             let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
             return String::from_utf16(&chars[..end]).ok();
+        }
+    }
+}
+
+pub use self::password_os::{create_private_dir_all, echo_off, protect, unprotect, write_private};
+
+#[cfg(not(windows))]
+mod password_os {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    use anyhow::{Result, bail};
+
+    pub fn unprotect(_blob: &[u8]) -> Result<Vec<u8>> {
+        bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
+    }
+
+    pub fn protect(_data: &[u8]) -> Result<Vec<u8>> {
+        bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
+    }
+
+    pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let result = f.write_all(data).and_then(|()| f.sync_all());
+        drop(f);
+        if result.is_err() {
+            _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    pub struct EchoGuard {
+        fd: libc::c_int,
+        mode: libc::termios,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `fd` is stdin and `mode` was read from it before echo was disabled.
+            unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.mode) };
+        }
+    }
+
+    pub fn echo_off() -> Result<EchoGuard> {
+        let fd = libc::STDIN_FILENO;
+        // SAFETY: `tcgetattr` initializes the termios value on success.
+        let mut mode = unsafe { std::mem::zeroed::<libc::termios>() };
+        // SAFETY: `fd` is stdin and `mode` is a valid writable termios pointer.
+        if unsafe { libc::tcgetattr(fd, &mut mode) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut disabled = mode;
+        disabled.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        // SAFETY: `fd` is stdin and both termios values were initialized by `tcgetattr`.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &disabled) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(EchoGuard { fd, mode })
+    }
+}
+
+#[cfg(windows)]
+mod password_os {
+    //! DPAPI and an ACL'd create. Unproven until run on Windows.
+
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
+
+    use anyhow::Result;
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+        CryptProtectData, CryptUnprotectData,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    };
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+        SetConsoleMode,
+    };
+
+    /// SYSTEM and Administrators full control, protected (no inheritance).
+    const SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+    fn create_private_dir(path: &Path) -> std::io::Result<()> {
+        let sddl: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: NUL-terminated SDDL; `sd` receives a LocalAlloc'd descriptor.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: valid path and security attributes.
+        let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `sd` was allocated by the SDDL conversion.
+        unsafe { LocalFree(sd) };
+        if ok == 0 { Err(err) } else { Ok(()) }
+    }
+
+    pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+        if path.as_os_str().is_empty() || path.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent().filter(|parent| *parent != path) {
+            create_private_dir_all(parent)?;
+        }
+        match create_private_dir(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB> {
+        Ok(CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(data.len())?,
+            pbData: data.as_ptr().cast_mut(),
+        })
+    }
+
+    fn take(out: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        let v = if out.cbData == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: DPAPI returned a nonempty buffer of `cbData` bytes.
+            unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec()
+        };
+        // SAFETY: allocated by DPAPI with LocalAlloc.
+        unsafe { LocalFree(out.pbData.cast::<c_void>()) };
+        v
+    }
+
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(data)?;
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: valid in/out blobs; no entropy, no prompt struct.
+        let ok = unsafe {
+            CryptProtectData(
+                &raw const input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(take(&out))
+    }
+
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(data)?;
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: valid in/out blobs.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &raw const input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(take(&out))
+    }
+
+    /// Creates `path` (must not exist) with the SYSTEM/Administrators-only DACL already in
+    /// place, then writes `data`.
+    pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let sddl: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: NUL-terminated SDDL; `sd` receives a LocalAlloc'd descriptor.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: valid path and security attributes.
+        let h: HANDLE = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &raw const sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `sd` was allocated by the SDDL conversion.
+        unsafe { LocalFree(sd) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(err);
+        }
+        // SAFETY: `h` is a fresh, owned file handle.
+        let mut f = unsafe { std::fs::File::from_raw_handle(h) };
+        let result = f.write_all(data).and_then(|()| f.sync_all());
+        drop(f);
+        if result.is_err() {
+            _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    pub struct EchoGuard {
+        handle: HANDLE,
+        mode: CONSOLE_MODE,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the mode read earlier on the same console handle.
+            unsafe { SetConsoleMode(self.handle, self.mode) };
+        }
+    }
+
+    pub fn echo_off() -> Result<EchoGuard> {
+        // SAFETY: plain console API calls on the process's stdin handle.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode: CONSOLE_MODE = 0;
+            if GetConsoleMode(handle, &raw mut mode) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(EchoGuard { handle, mode })
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn write_event(
+    source: &str,
+    id: u32,
+    level: crate::eventlog::Level,
+    message: &str,
+) -> io::Result<()> {
+    use crate::eventlog::Level;
+    use windows_sys::Win32::System::EventLog::{
+        DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE,
+        EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
+    };
+
+    let kind = match level {
+        Level::Information => EVENTLOG_INFORMATION_TYPE,
+        Level::Warning => EVENTLOG_WARNING_TYPE,
+        Level::Error => EVENTLOG_ERROR_TYPE,
+    };
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let source: Vec<u16> = source.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated source name; local computer.
+    let h = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
+    if h.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let strings = [text.as_ptr()];
+    // SAFETY: one NUL-terminated insertion string, no raw data, no user SID.
+    let ok = unsafe {
+        ReportEventW(
+            h,
+            kind,
+            0,
+            id,
+            std::ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    let err = (ok == 0).then(std::io::Error::last_os_error);
+    // SAFETY: handle from RegisterEventSourceW, released once.
+    unsafe { DeregisterEventSource(h) };
+    err.map_or(Ok(()), Err)
+}
+
+pub use self::interrupt_handler::{
+    done as interrupt_done, install as install_interrupt, requested as interrupt_requested,
+};
+
+mod interrupt_handler {
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const IDLE: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const REQUESTED: u8 = 2;
+
+    static STATE: AtomicU8 = AtomicU8::new(IDLE);
+    static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
+
+    pub fn requested() -> bool {
+        STATE.load(Ordering::SeqCst) == REQUESTED
+    }
+
+    // Command dispatch owns one interruptible operation at a time.
+    pub fn install() {
+        let mut registration = REGISTRATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registration.is_some() {
+            return;
+        }
+        STATE.store(ACTIVE, Ordering::SeqCst);
+        match Registration::install() {
+            Ok(handler) => *registration = Some(handler),
+            Err(err) => {
+                STATE.store(IDLE, Ordering::SeqCst);
+                log::warn!("could not install the interrupt handler: {err}");
+            }
+        }
+    }
+
+    pub fn done() {
+        let mut registration = REGISTRATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        STATE.store(IDLE, Ordering::SeqCst);
+        drop(registration.take());
+    }
+
+    #[cfg(any(unix, windows))]
+    fn request() -> bool {
+        match STATE.compare_exchange(ACTIVE, REQUESTED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) | Err(REQUESTED) => true,
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(unix)]
+    struct Registration(Vec<(libc::c_int, libc::sigaction)>);
+
+    #[cfg(unix)]
+    impl Registration {
+        fn install() -> io::Result<Self> {
+            extern "C" fn on_signal(_sig: libc::c_int) {
+                request();
+            }
+
+            let handler: extern "C" fn(libc::c_int) = on_signal;
+            let mut registration = Self(Vec::with_capacity(2));
+            // SAFETY: zero-initialize the C structures. Set the handler and mask before
+            // registration and supply writable storage for the previous disposition.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                if libc::sigemptyset(&raw mut action.sa_mask) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for sig in [libc::SIGINT, libc::SIGTERM] {
+                    let mut previous = std::mem::zeroed::<libc::sigaction>();
+                    if libc::sigaction(sig, &raw const action, &raw mut previous) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    registration.0.push((sig, previous));
+                }
+            }
+            Ok(registration)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            for (sig, previous) in self.0.drain(..).rev() {
+                // SAFETY: restore the action returned by sigaction for this signal.
+                if unsafe { libc::sigaction(sig, &raw const previous, std::ptr::null_mut()) } != 0 {
+                    log::warn!(
+                        "could not restore signal {sig}: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Console::{
+            CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        };
+
+        if !request() {
+            return 0;
+        }
+        if matches!(
+            kind,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            // Windows ends the process when the handler returns or its deadline expires.
+            let start = Instant::now();
+            while STATE.load(Ordering::SeqCst) == REQUESTED
+                && start.elapsed() < Duration::from_secs(4)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        1
+    }
+
+    #[cfg(windows)]
+    struct Registration;
+
+    #[cfg(windows)]
+    impl Registration {
+        fn install() -> io::Result<Self> {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+            // SAFETY: on_console has the required signature and a static address.
+            if unsafe { SetConsoleCtrlHandler(Some(on_console), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+            // SAFETY: remove the same function registered by install.
+            if unsafe { SetConsoleCtrlHandler(Some(on_console), 0) } == 0 {
+                log::warn!(
+                    "could not remove the console control handler: {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    struct Registration;
+
+    #[cfg(not(any(unix, windows)))]
+    impl Registration {
+        fn install() -> io::Result<Self> {
+            Ok(Self)
         }
     }
 }

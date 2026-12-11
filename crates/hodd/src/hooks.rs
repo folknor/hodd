@@ -2,7 +2,7 @@
 //! never the password. Output goes to `<state>/runs/<run_id>/<name>.log`.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,36 @@ fn inherited_hook_env_name(name: &OsStr) -> bool {
     }
 }
 
+/// A hook's argv: a non-empty program and its arguments, never a shell string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+impl HookCommand {
+    /// Refuses an empty program.
+    pub fn new(program: String, args: Vec<String>) -> Result<Self> {
+        if program.is_empty() {
+            bail!("empty hook command");
+        }
+        Ok(Self { program, args })
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// The program followed by its arguments.
+    pub fn argv(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.program.as_str()).chain(self.args.iter().map(String::as_str))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub status: HookStatus,
@@ -112,8 +142,37 @@ pub fn phase(when: HookWhen) -> &'static str {
     }
 }
 
-/// Parses and checks a manifest; a missing file or a wrong `run_id` is a failure.
-fn read_manifest(path: &Path, run_id: &str) -> Result<Vec<Artifact>> {
+/// One path component for comparison: Windows paths are case-insensitive (drive letters
+/// included), Unix paths are not.
+fn component_key(component: Component<'_>) -> String {
+    let text = component.as_os_str().to_string_lossy();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Whether the absolute `path` lies in or under one of `roots`. A path with `.` or `..`
+/// components is refused rather than normalised.
+fn within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    let keys: Vec<String> = path.components().map(component_key).collect();
+    roots.iter().any(|root| {
+        let root: Vec<String> = root.components().map(component_key).collect();
+        keys.starts_with(&root)
+    })
+}
+
+/// Parses a manifest for this run and requires absolute artifact paths inside a
+/// configured root (`roots`), so that every listed file can be in the snapshot.
+/// The worker checks file type and size against the committed snapshot.
+fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Artifact>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("manifest {} not written", path.display()))?;
     let m: Manifest = serde_json::from_str(&text).context("manifest is not valid JSON")?;
@@ -123,42 +182,71 @@ fn read_manifest(path: &Path, run_id: &str) -> Result<Vec<Artifact>> {
             m.run_id
         );
     }
-    Ok(m.files
+    m.files
         .into_iter()
-        .map(|f| Artifact {
-            path: f.path,
-            size: f.size,
+        .map(|f| {
+            if !Path::new(&f.path).is_absolute() {
+                bail!("manifest artifact path `{}` must be absolute", f.path);
+            }
+            if !within_roots(Path::new(&f.path), roots) {
+                bail!(
+                    "manifest artifact path `{}` is outside every configured root",
+                    f.path
+                );
+            }
+            Ok(Artifact {
+                path: f.path,
+                size: f.size,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Runs one hook within its timeout and the remaining run budget, plus a bounded wait
-/// for its exit after a kill.
-pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Duration) -> Outcome {
+/// for its exit after a kill. `roots` are the configured backup roots, which bound the
+/// manifest's artifact paths.
+pub fn run(
+    hook: &Hook,
+    run_id: &str,
+    run_dir: &Path,
+    result: &str,
+    budget: Duration,
+    roots: &[PathBuf],
+) -> Outcome {
     let start = Instant::now();
     let limit = hook.timeout.min(budget);
     let r = (|| -> Result<Vec<Artifact>> {
         if limit.is_zero() {
             bail!("no time left to start hook");
         }
+        let (program, args) = (hook.command.program(), hook.command.args());
         let run_dir = std::path::absolute(run_dir)?;
         let manifest_path: Option<PathBuf> = hook
             .manifest
             .then(|| run_dir.join(format!("{}.manifest.json", hook.name)));
         std::fs::create_dir_all(&run_dir)?;
         if let Some(m) = &manifest_path {
-            // A stale manifest must not count.
-            _ = std::fs::remove_file(m);
+            // A stale manifest must not count. One left behind still names another run,
+            // so the run_id check refuses it; log the failure to remove it.
+            match std::fs::remove_file(m) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!(
+                    "hook {}: removing stale manifest {}: {e}",
+                    hook.name,
+                    m.display()
+                ),
+            }
         }
         let log = std::fs::File::create(run_dir.join(format!("{}.log", hook.name)))?;
-        let mut cmd = Command::new(&hook.command[0]);
+        let mut cmd = Command::new(program);
         cmd.env_clear();
         for (name, value) in std::env::vars_os() {
             if inherited_hook_env_name(&name) {
                 cmd.env(name, value);
             }
         }
-        cmd.args(&hook.command[1..])
+        cmd.args(args)
             .current_dir(&run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -177,7 +265,7 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("starting `{}`", hook.command[0]))?;
+            .with_context(|| format!("starting `{program}`"))?;
         // The job covers local processes assigned to it. It cannot cancel work
         // already submitted to a service such as SQL Server.
         let containment = match platform::contain(&child) {
@@ -212,7 +300,7 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
             bail!("exited with {status}");
         }
         match &manifest_path {
-            Some(m) => read_manifest(m, run_id),
+            Some(m) => read_manifest(m, run_id, roots),
             None => Ok(Vec::new()),
         }
     })();
@@ -254,11 +342,16 @@ mod tests {
     use crate::config::OnFailure;
     use std::collections::BTreeSet;
 
+    /// Roots for test manifests: artifacts must lie under `/s`.
+    fn roots() -> Vec<PathBuf> {
+        vec![PathBuf::from("/s")]
+    }
+
     fn hook(name: &str, script: &str, manifest: bool, timeout: u64) -> Hook {
         Hook {
             name: name.into(),
             when: HookWhen::BeforeSnapshot,
-            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            command: HookCommand::new("/bin/sh".into(), vec!["-c".into(), script.into()]).unwrap(),
             timeout: Duration::from_secs(timeout),
             on_failure: OnFailure::Abort,
             manifest,
@@ -276,7 +369,14 @@ test -n "$HODD_MANIFEST" &&
 printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x"}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST"
 "#;
         let ok = hook("m", script, true, 10);
-        let o = run(&ok, "r1", d.path(), "committed", Duration::from_secs(10));
+        let o = run(
+            &ok,
+            "r1",
+            d.path(),
+            "committed",
+            Duration::from_secs(10),
+            &roots(),
+        );
         assert!(o.status.ok, "{:?}", o.status);
         assert_eq!(
             o.artifacts,
@@ -292,16 +392,61 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             10,
         );
         assert!(
-            !run(&wrong, "r1", d.path(), "", Duration::from_secs(10))
-                .status
-                .ok
+            !run(
+                &wrong,
+                "r1",
+                d.path(),
+                "",
+                Duration::from_secs(10),
+                &roots()
+            )
+            .status
+            .ok
         );
         let missing = hook("n", "true", true, 10);
         assert!(
-            !run(&missing, "r1", d.path(), "", Duration::from_secs(10))
-                .status
-                .ok
+            !run(
+                &missing,
+                "r1",
+                d.path(),
+                "",
+                Duration::from_secs(10),
+                &roots()
+            )
+            .status
+            .ok
         );
+        let outside = hook(
+            "o",
+            r#"printf '{"run_id":"r1","files":[{"path":"/t/x.bak","size":3}]}' > "$HODD_MANIFEST""#,
+            true,
+            10,
+        );
+        let o = run(
+            &outside,
+            "r1",
+            d.path(),
+            "",
+            Duration::from_secs(10),
+            &roots(),
+        );
+        assert!(!o.status.ok);
+        assert!(
+            o.status
+                .error
+                .unwrap()
+                .contains("outside every configured root")
+        );
+    }
+
+    #[test]
+    fn artifact_paths_must_lie_under_a_root() {
+        let roots = [PathBuf::from("/s"), PathBuf::from("/data/db")];
+        assert!(within_roots(Path::new("/s/x.bak"), &roots));
+        assert!(within_roots(Path::new("/data/db/a/b.bak"), &roots));
+        assert!(!within_roots(Path::new("/data/dbx/b.bak"), &roots));
+        assert!(!within_roots(Path::new("/s/../etc/passwd"), &roots));
+        assert!(!within_roots(Path::new("/t/x.bak"), &roots));
     }
 
     #[test]
@@ -313,7 +458,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 "r",
                 d.path(),
                 "",
-                Duration::from_secs(10)
+                Duration::from_secs(10),
+                &roots(),
             )
             .status
             .ok
@@ -324,6 +470,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             d.path(),
             "",
             Duration::from_millis(300),
+            &roots(),
         );
         assert!(!t.status.ok);
         assert!(t.status.error.unwrap().contains("timed out"));
@@ -338,6 +485,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             d.path(),
             "",
             Duration::from_secs(10),
+            &roots(),
         );
         assert!(env.status.ok);
     }
@@ -346,13 +494,14 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
     fn hook_environment_is_allowlisted() {
         let d = tempfile::tempdir().unwrap();
         let mut env_hook = hook("env", "", false, 10);
-        env_hook.command = vec!["/usr/bin/env".into()];
+        env_hook.command = HookCommand::new("/usr/bin/env".into(), Vec::new()).unwrap();
         let outcome = run(
             &env_hook,
             "r1",
             d.path(),
             "success",
             Duration::from_secs(10),
+            &roots(),
         );
         assert!(outcome.status.ok, "{:?}", outcome.status);
 

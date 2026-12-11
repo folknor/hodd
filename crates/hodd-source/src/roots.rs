@@ -39,7 +39,7 @@ pub enum RootError {
 /// be resolved, e.g. it is missing). Returns
 /// the first pair `(i, j)` where root `i` is root `j` or one of `j`'s ancestors.
 #[must_use]
-pub fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
+fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
     for (i, a) in chains.iter().enumerate() {
         let Some(own) = a.as_ref().and_then(|c| c.first()) else {
             continue;

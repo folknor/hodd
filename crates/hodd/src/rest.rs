@@ -976,10 +976,6 @@ impl ReadBackend for RestBackend {
         })
     }
 
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.read_full_at_most(tpe, id, u32::MAX)
-    }
-
     /// Succeeds only with a complete `200` reply in no coding whose body matches its
     /// Content-Length, and reads no more than that length, or `limit` without one, plus
     /// one byte; a Content-Length above `limit` is refused unread. Where the caller knows
@@ -1471,7 +1467,9 @@ mod tests {
     /// Reads a whole file from a server sending `reply`; returns the result and the number
     /// of requests made.
     fn read_file(reply: &str) -> (RusticResult<Bytes>, usize) {
-        read_file_with(reply, |be| be.read_full(FileType::Pack, &Id::default()))
+        read_file_with(reply, |be| {
+            be.read_full_at_most(FileType::Pack, &Id::default(), u32::MAX)
+        })
     }
 
     /// Runs `read` against a server sending `reply`; returns the result and the number of

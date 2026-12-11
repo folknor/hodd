@@ -10,15 +10,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use derive_setters::Setters;
 use log::info;
 
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
     backend::{
-        FileType, ReadBackend, WriteBackend,
+        FileType, MAX_STORED_CONFIG, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
-        decrypt::DecryptBackend,
+        decrypt::{DecryptBackend, decrypt_file},
         node::Node,
     },
     blob::{BlobId, BlobType, PackedId, tree::TreeId},
@@ -44,17 +43,57 @@ mod constants {
     pub(super) const WEIGHT_CAPACITY: u64 = 32_000_000;
 }
 
-/// Options for using and opening a [`Repository`]
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, Setters)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-#[setters(into, strip_option)]
+#[derive(Clone, Debug, Default)]
+enum CacheChoice {
+    #[default]
+    Off,
+    At(PathBuf),
+}
+
+/// Options for using and opening a [`Repository`].
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(from = "RepositoryOptionsSerde", into = "RepositoryOptionsSerde")]
 #[non_exhaustive]
 pub struct RepositoryOptions {
-    /// Disable the on-disk cache even if an explicit directory was supplied.
-    pub no_cache: bool,
+    cache: CacheChoice,
+}
 
-    /// Use this directory for the on-disk cache. Defaults to no on-disk cache.
-    pub cache_dir: Option<PathBuf>,
+impl RepositoryOptions {
+    /// Enables the disk cache at the supplied directory. The default leaves it off.
+    #[must_use]
+    pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cache = CacheChoice::At(path.into());
+        self
+    }
+}
+
+// Preserve the serialized options accepted before the cache became a single choice.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+struct RepositoryOptionsSerde {
+    no_cache: bool,
+    cache_dir: Option<PathBuf>,
+}
+
+impl From<RepositoryOptionsSerde> for RepositoryOptions {
+    fn from(options: RepositoryOptionsSerde) -> Self {
+        match (options.no_cache, options.cache_dir) {
+            (false, Some(path)) => Self::default().cache_dir(path),
+            _ => Self::default(),
+        }
+    }
+}
+
+impl From<RepositoryOptions> for RepositoryOptionsSerde {
+    fn from(options: RepositoryOptions) -> Self {
+        match options.cache {
+            CacheChoice::Off => Self::default(),
+            CacheChoice::At(path) => Self {
+                no_cache: false,
+                cache_dir: Some(path),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,7 +209,7 @@ impl<S> Repository<S> {
             0 => Ok(None),
             _ => Err(RusticError::new(
                 ErrorKind::Configuration,
-                "More than one repository found for `{name}`. Please check the config file.",
+                "The backend for `{name}` listed more than one repository config file.",
             )
             .attach_context("name", self.name.clone())),
         }
@@ -202,7 +241,9 @@ impl<S> Repository<S> {
             .attach_context("name", self.name.clone())
         })?;
         // Read once: every key is tried against these same bytes.
-        let stored = self.be.read_full(FileType::Config, &config_id)?;
+        let stored = self
+            .be
+            .read_full_at_most(FileType::Config, &config_id, MAX_STORED_CONFIG)?;
         check_config_framing(&stored)?;
         let (key, passed_over) = match credentials {
             Credentials::Password(password) => {
@@ -218,9 +259,7 @@ impl<S> Repository<S> {
                 Vec::new(),
             ),
         };
-        let dbe = DecryptBackend::new(self.be.clone(), key);
-        let config = dbe
-            .decrypt_file(&stored)
+        let config = decrypt_file(&key, &stored)
             .and_then(|plain| {
                 serde_json::from_slice(&plain).map_err(|err| {
                     RusticError::with_source(
@@ -282,12 +321,10 @@ impl<S> Repository<S> {
     fn open_raw(mut self, key: Key, config: ConfigFile) -> RusticResult<Repository<OpenStatus>> {
         config.validate()?;
 
-        let cache = self
-            .opts
-            .cache_dir
-            .as_ref()
-            .filter(|_| !self.opts.no_cache)
-            .and_then(|path| Cache::new(config.id, path.clone()).ok());
+        let cache = match &self.opts.cache {
+            CacheChoice::Off => None,
+            CacheChoice::At(path) => Cache::new(config.id, path.clone()).ok(),
+        };
 
         if let Some(cache) = &cache {
             self.be = CachedBackend::new_cache(self.be.clone(), cache.clone());
@@ -296,9 +333,7 @@ impl<S> Repository<S> {
             info!("using no cache");
         }
 
-        let mut dbe = DecryptBackend::new(self.be.clone(), key);
-        dbe.set_zstd(config.zstd()?);
-        dbe.set_extra_verify(config.extra_verify());
+        let dbe = DecryptBackend::new(self.be.clone(), key, &config)?;
 
         let open = OpenStatus {
             dbe,
@@ -340,13 +375,13 @@ impl<S: Open> Repository<S> {
         &self.status.open_status().passed_over
     }
 
-    /// Reads the snapshot with exactly this id: no prefix lookup, no listing.
+    /// Reads the snapshot with exactly this id and a ceiling on its stored size.
     ///
     /// # Errors
     ///
-    /// * If the snapshot file cannot be read or decoded.
-    pub fn get_snapshot(&self, id: &SnapshotId) -> RusticResult<SnapshotFile> {
-        SnapshotFile::from_backend(self.dbe(), id)
+    /// * If the snapshot cannot be read or decoded, or exceeds `limit`.
+    pub fn get_snapshot(&self, id: &SnapshotId, limit: u32) -> RusticResult<SnapshotFile> {
+        SnapshotFile::from_backend(self.dbe(), id, limit)
     }
 
     /// Reads every snapshot file in the repository.
@@ -620,7 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?;
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
         let master = MasterKey::new();
         let credentials = Credentials::Masterkey(master.clone());
         repo.be.create()?;

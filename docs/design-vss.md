@@ -59,8 +59,8 @@ with `windows-bindgen` (checked: `Windows.Win32.winmd` contains `IVssBackupCompo
 
 The filters and formatting choices are defined in `tools/vss-bindgen/src/lib.rs`; the
 currentness check lives in `tools/vss-bindgen/tests/current.rs`. Generated files are
-checked in with hodd-vss. Use brokkr's current invocation for this workspace tool package;
-the exact generator command is not duplicated here.
+checked in with hodd-vss. Regenerate them with `brokkr run vss-bindgen`; the generator
+formats its output with the workspace rustfmt settings and fails if rustfmt does.
 
 Besides the HRESULT name table, the generator writes into `src/hresult_names.rs` the
 named constants portable code compares against (writer states and the few HRESULTs it
@@ -259,6 +259,9 @@ attempt's teardown has finished, within the same `deadline`, up to `opts.retries
 
 Not retried: `VSS_E_WRITER_NOT_RESPONDING` (Microsoft groups it with serious writer
 failures), everything else. Attempt count and prior failures are in the result/error.
+A retry is also skipped when its backoff would use up the remaining budget; the error then
+says so (`Error::retry_skipped_for_budget`), so a retryable failure that was not retried
+can be told from one that ran out of attempts.
 
 Starting values: `phase_timeout = 180 s`, `timeout = 600 s`. Configurable. VSS's own 60 s
 (application freeze) and 10 s (provider commit) windows bound the freeze, not the whole
@@ -528,6 +531,7 @@ pub enum DeletionOutcome {
 pub struct Error {
     pub kind: ErrorKind, pub cleanup: Vec<CleanupIssue>,
     pub attempts: u32, pub prior_failures: Vec<Error>,
+    pub retry_skipped_for_budget: bool,         // §4.4
 }
 #[non_exhaustive]
 pub enum ErrorKind {
@@ -545,15 +549,18 @@ pub enum ErrorKind {
     Writers { phase: Phase, findings: Vec<WriterFinding> },
     BadTimestamp { ticks: i64 },                // creation time not representable
     CleanupFailed,                              // abort() whose teardown had issues
-    WorkerSpawn(io::Error), WorkerLost, WorkerPanicked,
+    WorkerSpawn(io::Error), WorkerLost,
+    WorkerPanicked { message: String },         // the panic payload's text
 }
 impl ErrorKind { pub fn is_retryable(&self) -> bool; }   // §4.4
 pub struct CleanupIssue { pub op: &'static str, pub hr: HResult, pub detail: Option<String> }
 ```
 
 `thiserror` derives `Display`/`Error` for `ErrorKind` and `PathError`; `Error`'s `Display`
-is hand-written (kind + attempt count + cleanup count) and its `source()` is the kind's
-cause. `abort()` returns `Err` with kind `CleanupFailed` and the issues in `cleanup` when
+is hand-written (kind + attempt count + a skipped retry + cleanup count) and its
+`source()` is the kind's cause. A worker thread that panics is reported with its panic
+message (`WorkerPanicked`); when the panic follows a create failure that is already being
+returned, it is logged instead. `abort()` returns `Err` with kind `CleanupFailed` and the issues in `cleanup` when
 teardown had problems.
 The options' fields are private so their invariants (a phase limit within the create
 budget, a retry count whose attempt total fits) hold; callers use the builders.
@@ -627,7 +634,9 @@ feature), so one test's faults cannot leak into another running in the same proc
 
 First-draft errors corrected after codex review:
 - `write_diff()` does not exist in windows-bindgen 0.101 (`write()` returns `()`); drift
-  check compares a temp-dir generation instead. Bindgen 0.101 needs Rust 1.95.
+  check compares a temp-dir generation instead. The generator needs whatever Rust
+  version its pinned release declares (`rust-version` in its manifest); the workspace
+  pins the generator and `windows-core` to the same release.
 - `VSS_E_*` wildcard in the filter list: bindgen has no wildcards.
 - `GatherWriterStatus` right after metadata cannot see writers that failed Identify (they
   drop out); replaced by a metadata inventory.

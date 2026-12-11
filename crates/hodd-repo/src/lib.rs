@@ -35,7 +35,7 @@ let dir = tempfile::tempdir().unwrap();
 let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap();
 let backends = RepositoryBackends::new(Arc::new(backend));
 
-let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+let repo = Repository::new(&RepositoryOptions::default(), &backends)
     .unwrap()
     .init("password", &KeyOptions::default(), &ConfigOptions::default())
     .unwrap();
@@ -77,7 +77,7 @@ pub use crate::{
     },
     blob::{BlobId, DataId, PackedId, tree::TreeId},
     commands::{
-        backup::{BackupOptions, ParentOptions},
+        backup::{BackupOptions, ParentOptions, ParentOutcome},
         config::ConfigOptions,
         key::KeyOptions,
     },

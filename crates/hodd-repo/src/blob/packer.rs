@@ -1,5 +1,6 @@
 use std::{
-    num::NonZeroU32,
+    collections::HashSet,
+    num::{NonZeroU32, TryFromIntError},
     panic::resume_unwind,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
@@ -31,20 +32,6 @@ use crate::{
     units::MIB_U32,
 };
 
-/// [`PackerErrorKind`] describes the errors that can be returned for a Packer
-#[derive(thiserror::Error, Debug, displaydoc::Display)]
-#[non_exhaustive]
-pub enum PackerErrorKind {
-    /// Conversion from `{from}` to `{to}` failed: `{source}`
-    Conversion {
-        to: &'static str,
-        from: &'static str,
-        source: std::num::TryFromIntError,
-    },
-}
-
-pub(crate) type PackerResult<T> = Result<T, Box<PackerErrorKind>>;
-
 pub(super) mod constants {
     use std::time::Duration;
 
@@ -73,7 +60,7 @@ impl PackSizeLimit {
 
 /// The pack sizer is responsible for computing the size of the pack file.
 #[derive(Debug, Clone, Copy)]
-pub struct PackSizer {
+pub(crate) struct PackSizer {
     /// The default size of a pack file.
     default_size: u32,
     /// The grow factor of a pack file.
@@ -129,7 +116,7 @@ impl PackSizer {
     ///
     /// # Panics
     ///
-    /// * If the size is too large
+    /// * With overflow checks enabled, if the cumulative size exceeds `u64::MAX`.
     pub fn add_size(&mut self, added: u32) {
         self.current_size += u64::from(added);
     }
@@ -171,7 +158,7 @@ impl Cancel {
     /// Records `err` as the cause unless one is recorded already, and stops the backup.
     pub(crate) fn fail(&self, err: Box<RusticError>) {
         // a stage passing the stop on is not another error
-        if self.is_set() && err.to_string().contains(STOPPED) {
+        if self.is_set() && err.kind() == ErrorKind::Stopped {
             return;
         }
         let mut cause = self.0.cause.lock().unwrap_or_else(PoisonError::into_inner);
@@ -214,7 +201,7 @@ impl Cancel {
         reason = "RusticResult boxes its error"
     )]
     pub(crate) fn stopped() -> Box<RusticError> {
-        RusticError::new(ErrorKind::Internal, STOPPED)
+        RusticError::new(ErrorKind::Stopped, STOPPED)
     }
 }
 
@@ -254,22 +241,15 @@ impl Packer {
     /// * `be` - The backend to write to.
     /// * `blob_type` - The blob type.
     /// * `indexer` - The indexer to write to.
-    /// * `config` - The config file.
-    /// * `total_size` - The total size of the pack file.
+    /// * `pack_sizer` - The size policy for this pack type.
     /// * `cancel` - The backup's stop signal, where the packer records its failure.
-    ///
-    /// # Errors
-    ///
-    /// * If sending the message to the raw packer fails.
-    /// * If converting the data length to u64 fails
-    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         blob_type: BlobType,
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
         cancel: Cancel,
-    ) -> RusticResult<Self> {
+    ) -> Self {
         let aborted = Arc::new(AtomicBool::new(false));
         let raw_packer = RwLock::new(RawPacker::new(
             be.clone(),
@@ -292,8 +272,13 @@ impl Packer {
                 rx.into_iter()
                     .readahead_scoped(scope)
                     // early check if id is already contained
-                    .filter(|(_, id)| !indexer.read().unwrap().has(id))
-                    .filter(|(_, id)| !raw_packer.read().unwrap().has(id))
+                    .filter(|(_, id)| !indexer.has(id))
+                    .filter(|(_, id)| {
+                        !raw_packer
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .has(id)
+                    })
                     .readahead_scoped(scope)
                     .parallel_map_scoped(scope, |(data, id): (Bytes, BlobId)| {
                         // recorded here, not downstream: later stages may discard the item
@@ -307,10 +292,7 @@ impl Packer {
                     .readahead_scoped(scope)
                     // check again if id is already contained
                     // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
-                    .filter(|res| {
-                        !res.as_ref()
-                            .is_ok_and(|(_, id, _, _)| indexer.read().unwrap().has(id))
-                    })
+                    .filter(|res| !res.as_ref().is_ok_and(|(_, id, _, _)| indexer.has(id)))
                     .try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline
                         if aborted.load(Ordering::SeqCst) {
@@ -322,7 +304,7 @@ impl Packer {
                         let (data, id, data_len, ul) = item?;
                         raw_packer
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(PoisonError::into_inner)
                             .add_raw(data.into(), &id, data_len, ul)
                             .map_err(|err| {
                                 cancel.fail(err);
@@ -332,7 +314,7 @@ impl Packer {
             });
             let mut raw_packer = raw_packer
                 .into_inner()
-                .expect("raw packer lock should not be poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             if aborted.load(Ordering::SeqCst) {
                 // Dropped: the unfinished pack is not saved; dropping `raw_packer` stops
                 // and joins its writer, which records its own failure.
@@ -350,12 +332,12 @@ impl Packer {
             Ok(packed)
         });
 
-        Ok(Self {
+        Self {
             sender: Some(tx),
             thread: Some(thread),
             aborted,
             cancel,
-        })
+        }
     }
 
     /// Adds the blob to the packfile
@@ -401,7 +383,7 @@ impl Packer {
     /// # Panics
     ///
     /// * If the packer thread panicked (the panic is resumed).
-    pub fn finalize(mut self) -> RusticResult<PackerStats> {
+    pub(crate) fn finalize(mut self) -> RusticResult<PackerStats> {
         drop(self.sender.take());
         let thread = self.thread.take().expect("finalize consumes the packer");
         thread.join().unwrap_or_else(|panic| resume_unwind(panic))
@@ -429,7 +411,7 @@ impl Drop for Packer {
 
 // TODO: add documentation!
 #[derive(Default, Debug, Clone, Copy)]
-pub struct PackerStats {
+pub(crate) struct PackerStats {
     /// The number of blobs added
     blobs: u64,
     /// The number of data blobs added
@@ -445,10 +427,6 @@ impl PackerStats {
     ///
     /// * `summary` - The summary to add to
     /// * `tpe` - The blob type
-    ///
-    /// # Panics
-    ///
-    /// * If the blob type is invalid
     pub fn apply(self, summary: &mut SnapshotSummary, tpe: BlobType) {
         summary.data_added += self.data;
         summary.data_added_packed += self.data_packed;
@@ -498,8 +476,9 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// * `be` - The backend to write to.
     /// * `blob_type` - The blob type.
     /// * `indexer` - The indexer to write to.
-    /// * `config` - The config file.
-    /// * `total_size` - The total size of the pack file.
+    /// * `pack_sizer` - The size policy for this pack type.
+    /// * `aborted` - Whether the owning packer was dropped.
+    /// * `cancel` - The backup's stop signal.
     fn new(
         be: BE,
         blob_type: BlobType,
@@ -577,11 +556,10 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// * `id` - The blob id
     /// * `data_len` - The length of the blob data
     /// * `uncompressed_length` - The length of the blob data before compression
-    /// * `size_limit` - The size limit for the pack file
     ///
     /// # Errors
     ///
-    /// * If converting the data length to u64 fails
+    /// * If the stored blob length exceeds the index field or a completed pack cannot be queued.
     fn add_raw(
         &mut self,
         data: Bytes,
@@ -602,12 +580,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     ///
     /// # Errors
     ///
-    /// If the header could not be written
-    ///
-    /// # Errors
-    ///
-    /// * If converting the header length to u32 fails
-    /// * If the header could not be written
+    /// * If the header cannot be encoded or encrypted, or the pack cannot be queued.
     fn save(&mut self) -> RusticResult<()> {
         // write header
         let data = self.basic.header_bytes()?;
@@ -646,6 +619,8 @@ pub(crate) struct BasicPacker {
     created: SystemTime,
     /// The index of the pack
     index: IndexPack,
+    /// Membership of the current pack. The index retains serialization order.
+    ids: HashSet<BlobId>,
     /// The pack sizer
     pack_sizer: PackSizer,
     /// The packer stats
@@ -653,7 +628,7 @@ pub(crate) struct BasicPacker {
 }
 
 impl BasicPacker {
-    /// Creates a new `RawPacker`.
+    /// Creates a new `BasicPacker`.
     ///
     /// # Arguments
     ///
@@ -667,6 +642,7 @@ impl BasicPacker {
             count: 0,
             created: SystemTime::now(),
             index: IndexPack::default(),
+            ids: HashSet::new(),
             pack_sizer,
             stats: PackerStats::default(),
         }
@@ -685,15 +661,8 @@ impl BasicPacker {
     /// # Returns
     ///
     /// The number of bytes written.
-    fn write_data(&mut self, data: Bytes) -> PackerResult<u32> {
-        let len = data
-            .len()
-            .try_into()
-            .map_err(|err| PackerErrorKind::Conversion {
-                to: "u32",
-                from: "usize",
-                source: err,
-            })?;
+    fn write_data(&mut self, data: Bytes) -> Result<u32, TryFromIntError> {
+        let len = data.len().try_into()?;
         self.file.add(data);
         self.size += len;
         Ok(len)
@@ -740,6 +709,7 @@ impl BasicPacker {
         self.index
             .add(*id, self.blob_type, offset, len, uncompressed_length);
         self.count += 1;
+        let _ = self.ids.insert(*id);
 
         Ok(())
     }
@@ -823,21 +793,13 @@ impl BasicPacker {
         Ok(())
     }
 
-    /// Saves the packfile
-    ///
-    /// # Errors
-    ///
-    /// If the header could not be written
-    ///
-    /// # Errors
-    ///
-    /// * If converting the header length to u32 fails
-    /// * If the header could not be written
+    /// Takes the assembled pack and its index and resets the current pack.
     pub fn take_data(&mut self) -> (BytesList, IndexPack) {
         self.size = 0;
         self.pack_sizer.add_size(self.index.pack_size());
         self.count = 0;
         self.created = SystemTime::now();
+        self.ids.clear();
         (
             std::mem::take(&mut self.file),
             std::mem::take(&mut self.index),
@@ -849,7 +811,7 @@ impl BasicPacker {
     }
 
     pub fn has(&self, id: &BlobId) -> bool {
-        self.index.blobs.iter().any(|b| &b.id == id)
+        self.ids.contains(id)
     }
 }
 
@@ -879,8 +841,7 @@ impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
     }
 
     fn index(&self, index: IndexPack) -> RusticResult<()> {
-        self.indexer.write().unwrap().add(index)?;
-        Ok(())
+        self.indexer.add(index)
     }
 }
 
@@ -1024,7 +985,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn read_full(&self, _tpe: FileType, _id: &Id) -> RusticResult<Bytes> {
+        fn read_full_at_most(&self, _tpe: FileType, _id: &Id, _limit: u32) -> RusticResult<Bytes> {
             Err(RusticError::new(ErrorKind::Backend, "not readable"))
         }
 
@@ -1091,7 +1052,7 @@ mod tests {
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
     fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer, Cancel) {
-        let be = DecryptBackend::new(store.clone(), Key::new());
+        let be = DecryptBackend::with_write_settings(store.clone(), Key::new(), None, false);
         let indexer = Indexer::new(be.clone()).into_shared();
         let sizer = PackSizer {
             default_size: 1000,
@@ -1100,8 +1061,7 @@ mod tests {
             current_size: 0,
         };
         let cancel = Cancel::default();
-        let packer =
-            Packer::new(be, BlobType::Data, indexer.clone(), sizer, cancel.clone()).unwrap();
+        let packer = Packer::new(be, BlobType::Data, indexer.clone(), sizer, cancel.clone());
         (packer, indexer, cancel)
     }
 
@@ -1129,7 +1089,7 @@ mod tests {
         packer.add(data, id).unwrap();
         _ = packer.finalize().unwrap();
         assert_eq!(store.done(), 1);
-        assert!(indexer.read().unwrap().has(&id));
+        assert!(indexer.has(&id));
         assert!(!cancel.is_set());
     }
 
@@ -1253,6 +1213,6 @@ mod tests {
         // nothing was left running to start another write
         sleep(Duration::from_millis(1500));
         assert_eq!(store.started(), 1);
-        assert!(indexer.read().unwrap().has(&ids[0]));
+        assert!(indexer.has(&ids[0]));
     }
 }

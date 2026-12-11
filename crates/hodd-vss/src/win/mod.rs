@@ -7,6 +7,7 @@ mod sys;
 mod volume;
 mod worker;
 
+use std::any::Any;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
@@ -22,6 +23,17 @@ use crate::types::{
 use crate::writer::WriterFinding;
 use requester::Created;
 use worker::{Command, Exit};
+
+fn worker_panic(payload: Box<dyn Any + Send>) -> ErrorKind {
+    let message = if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    };
+    ErrorKind::WorkerPanicked { message }
+}
 
 /// A live, writer-coordinated shadow copy set.
 ///
@@ -64,11 +76,13 @@ impl SnapshotSet {
             }),
             Ok(Err(e)) => {
                 // The worker exits right after reporting a failed create.
-                let _ = worker.join();
+                if let Err(payload) = worker.join() {
+                    log::warn!("{}", worker_panic(payload));
+                }
                 Err(e)
             }
             Err(_) => Err(Error::new(match worker.join() {
-                Err(_) => ErrorKind::WorkerPanicked,
+                Err(payload) => worker_panic(payload),
                 Ok(_) => ErrorKind::WorkerLost,
             })),
         }
@@ -121,7 +135,7 @@ impl SnapshotSet {
         let commands = self.commands.take().expect("finished once");
         let worker = self.worker.take().expect("finished once");
         let _ = commands.send(cmd);
-        worker.join().map_err(|_| ErrorKind::WorkerPanicked)
+        worker.join().map_err(worker_panic)
     }
 
     /// Signals `BackupComplete`, deletes the set and releases the requester. Never "fails":

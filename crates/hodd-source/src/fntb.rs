@@ -53,7 +53,7 @@ fn machine_variable(
 /// Splits `REG_MULTI_SZ` data (UTF-16, NUL-separated, double-NUL-terminated) into strings.
 /// Tolerates a missing terminator; empty strings are dropped.
 #[must_use]
-pub fn parse_multi_sz(data: &[u16]) -> Vec<String> {
+fn parse_multi_sz(data: &[u16]) -> Vec<String> {
     data.split(|&c| c == 0)
         .filter(|s| !s.is_empty())
         .map(String::from_utf16_lossy)
@@ -62,7 +62,7 @@ pub fn parse_multi_sz(data: &[u16]) -> Vec<String> {
 
 /// Expands `%NAME%` references with `lookup`. `None` if a referenced variable is unknown
 /// (the entry is then skipped by the caller); `%%` and an unpaired `%` stay literal.
-pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {
@@ -103,7 +103,7 @@ fn escape(component: &str) -> String {
 }
 
 /// Converts one entry into a glob. `Err` names why it was skipped.
-pub fn entry_to_glob(
+fn entry_to_glob(
     entry: &str,
     host_paths: &ExcludeHostPaths,
     lookup: impl Fn(&str) -> Option<String>,
@@ -147,6 +147,11 @@ pub fn entry_to_glob(
     let last = comps
         .pop()
         .ok_or_else(|| format!("no file part in `{entry}`"))?;
+    if comps.iter().any(|c| c.contains(['*', '?']))
+        || (path.ends_with('\\') && last.contains(['*', '?']))
+    {
+        return Err(format!("wildcard in directory component of `{entry}`"));
+    }
     let last = if last == "*.*" { "*".to_string() } else { last };
     if recursive {
         if last == "*" {
@@ -279,6 +284,29 @@ mod tests {
         assert!(g("relative.txt").is_err());
         assert!(g(r"\\server\share\x").is_err());
         assert!(g(" /s").is_err());
+    }
+
+    #[test]
+    fn skips_directory_wildcards() {
+        let (globs, skipped) = to_globs(
+            &[multi(&[
+                r"C:\Logs*\archive\*.log /s",
+                r"\Log?\*.log",
+                r"%ProgramData%\*\file",
+                r"$UserProfile$\AppData\?\cache",
+                r"C:\Logs\file?.log",
+                r"C:\Logs*\",
+            ])],
+            &host_paths(),
+            env,
+        );
+        assert_eq!(globs, [r"C:\Logs\file?.log"]);
+        assert_eq!(skipped.len(), 5);
+        assert!(
+            skipped
+                .iter()
+                .all(|note| note.contains("wildcard in directory component"))
+        );
     }
 
     #[test]

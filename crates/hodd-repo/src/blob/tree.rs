@@ -2,7 +2,6 @@ use std::{
     borrow::Cow,
     ffi::OsStr,
     path::{Component, Path, Prefix},
-    str::{self, Utf8Error},
 };
 
 use bytes::Bytes;
@@ -17,7 +16,6 @@ use crate::{
     blob::{BlobId, BlobType},
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
-    impl_blobid,
     index::{ReadGlobalIndex, read_first},
 };
 
@@ -29,8 +27,6 @@ pub enum TreeErrorKind {
     ContainsCurrentOrParentDirectory,
     /// `serde_json` couldn't serialize the tree: `{0:?}`
     SerializingTreeFailed(serde_json::Error),
-    /// slice is not UTF-8: `{0:?}`
-    PathIsNotUtf8Conform(Utf8Error),
 }
 
 pub(crate) type TreeResult<T> = Result<T, TreeErrorKind>;
@@ -254,17 +250,15 @@ impl Tree {
 /// # Errors
 ///
 /// * If the component is a current or parent directory.
-/// * If the component is not UTF-8 conform.
 pub(crate) fn comp_to_osstr(p: Component<'_>) -> TreeResult<Option<Cow<'_, OsStr>>> {
     let s = match p {
         Component::RootDir => None,
         Component::Prefix(p) => match p.kind() {
             Prefix::Verbatim(p) | Prefix::DeviceNS(p) => Some(Cow::Borrowed(p)),
             Prefix::VerbatimUNC(_, q) | Prefix::UNC(_, q) => Some(Cow::Borrowed(q)),
-            Prefix::VerbatimDisk(p) | Prefix::Disk(p) => Some(Cow::Owned(
-                OsStr::new(str::from_utf8(&[p]).map_err(TreeErrorKind::PathIsNotUtf8Conform)?)
-                    .to_os_string(),
-            )),
+            Prefix::VerbatimDisk(p) | Prefix::Disk(p) => {
+                Some(Cow::Owned(char::from(p).to_string().into()))
+            }
         },
         Component::Normal(p) => Some(Cow::Borrowed(p)),
         _ => return Err(TreeErrorKind::ContainsCurrentOrParentDirectory),

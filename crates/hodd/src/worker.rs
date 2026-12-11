@@ -18,6 +18,11 @@ use crate::protocol::{
 
 const MAX_FILE_ERRORS: usize = 20;
 
+/// Ceiling on the stored size of the parent snapshot file. A snapshot holds settings,
+/// paths, tags and a summary; even a restic snapshot with many thousands of paths stays
+/// far below this. A larger file is refused and the backup runs without a parent.
+const MAX_STORED_PARENT_SNAPSHOT: u32 = 64 << 20;
+
 #[derive(Debug, Clone, Default)]
 struct ErrorSample {
     messages: Vec<String>,
@@ -202,9 +207,8 @@ fn execute(job: &Job) -> Exit {
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
     snap.program_version = program_version;
-    // Never hodd-repo's own parent selection: the supervisor's exact id, read here once,
-    // or none (design §6.2 step 5). A parent that cannot be read is a warning, not a
-    // failure: the backup runs without one.
+    // Read the supervisor's chosen snapshot once (design §6.2 step 5).
+    // An unreadable parent snapshot triggers a warning and a full source read.
     let mut parent_warning = None;
     let parent = match &job.parent {
         None => None,
@@ -213,7 +217,7 @@ fn execute(job: &Job) -> Exit {
                 Ok(id) => SnapshotId::from(id),
                 Err(e) => return fatal(FatalKind::Other, e.display_log()),
             };
-            match repo.get_snapshot(&id) {
+            match repo.get_snapshot(&id, MAX_STORED_PARENT_SNAPSHOT) {
                 Ok(parent) => Some(parent),
                 Err(e) => {
                     let warning = format!(
@@ -230,27 +234,30 @@ fn execute(job: &Job) -> Exit {
     let opts = BackupOptions::default().dry_run(job.dry_run);
 
     send(&Msg::Started {});
-    // Parent warnings reach the log through the supervisor, which records and logs the
-    // result's warnings; only a run that ends without a result logs them here.
-    let snap = match repo.archive(&opts, parent.as_ref(), &src, snap, &job.roots) {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(warning) = &parent_warning {
-                log::warn!("{warning}");
+    // The supervisor records and logs warnings from the result. If archiving
+    // fails, send the warnings already known to the worker before the fatal message,
+    // so they reach status without a result.
+    let (snap, parent_outcome) =
+        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &job.roots) {
+            Ok(result) => result,
+            Err(e) => {
+                let notes = notes
+                    .groups()
+                    .iter()
+                    .map(|(kind, group)| render_notes(*kind, group))
+                    .collect::<Vec<_>>();
+                for message in parent_warning.into_iter().chain(notes) {
+                    send(&Msg::Warning { message });
+                }
+                return fatal(FatalKind::Other, e.display_log());
             }
-            return fatal(FatalKind::Other, e.display_log());
-        }
-    };
-    // A parent read but whose root tree could not be: the archive leaves it out of the
-    // lineage (nothing was compared against it). The cause is in the log.
-    if let Some(parent) = &parent
-        && snap.parent.is_none()
-    {
-        let warning = format!(
-            "the tree of parent {} could not be read (see the log); the backup ran without a parent",
-            parent.id.to_hex().as_str()
-        );
-        parent_warning = Some(warning);
+        };
+    let unreadable_root = parent_outcome.unreadable_root();
+    if let Some((id, error)) = unreadable_root {
+        parent_warning = Some(format!(
+            "the tree of parent {} could not be read ({error}); the backup ran without a parent",
+            id.to_hex().as_str()
+        ));
     }
     // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
@@ -269,8 +276,23 @@ fn execute(job: &Job) -> Exit {
     };
 
     let s = snap.summary.clone().unwrap_or_default();
-    // The parent warning stands on its own; walk notes follow, one line per kind.
+    // Parent diagnostics precede the walk notes, which have one line per kind.
     let mut warnings: Vec<String> = parent_warning.into_iter().collect();
+    // The unreadable root already has an individual warning above.
+    let other_tree_failures = s
+        .parent_tree_read_failures
+        .saturating_sub(u64::from(unreadable_root.is_some()));
+    if other_tree_failures > 0 {
+        warnings.push(format!(
+            "{other_tree_failures} parent tree lookups could not use a live copy"
+        ));
+    }
+    if s.parent_nodes_rejected > 0 {
+        warnings.push(format!(
+            "{} parent nodes could not be reused because subtree or file content references were missing or unusable",
+            s.parent_nodes_rejected
+        ));
+    }
     warnings.extend(
         notes
             .groups()
@@ -318,7 +340,6 @@ fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
         }
         WalkNoteKind::SaclDropped => "SACLs not backed up",
         WalkNoteKind::Timestamp => "timestamps omitted",
-        WalkNoteKind::OtherWindowsMetadata => "other Windows metadata warnings",
     };
     let samples: Vec<String> = group
         .samples

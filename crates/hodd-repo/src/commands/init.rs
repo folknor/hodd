@@ -102,11 +102,7 @@ mod tests {
     fn repo(dir: &std::path::Path) -> Repository<()> {
         let be: Arc<dyn WriteBackend> =
             Arc::new(LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default()).unwrap());
-        Repository::new(
-            &RepositoryOptions::default().no_cache(true),
-            &RepositoryBackends::new(be),
-        )
-        .unwrap()
+        Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be)).unwrap()
     }
 
     #[test]
@@ -149,6 +145,11 @@ mod tests {
             r.be.write_new(FileType::Config, &id, b"two".to_vec().into())
                 .unwrap_err();
         assert!(err.is_code(FILE_EXISTS), "{err}");
-        assert_eq!(&r.be.read_full(FileType::Config, &id).unwrap()[..], b"one");
+        assert_eq!(
+            &r.be
+                .read_full_at_most(FileType::Config, &id, 1 << 20)
+                .unwrap()[..],
+            b"one"
+        );
     }
 }

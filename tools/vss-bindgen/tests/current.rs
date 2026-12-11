@@ -14,10 +14,10 @@ fn bindings_are_current() {
     vss_bindgen::generate(&bindings, &names);
     assert!(
         read_normalised(&bindings) == read_normalised(&vss_bindgen::bindings_path()),
-        "bindings.rs is stale: run `brokkr run -p vss-bindgen`"
+        "bindings.rs is stale: run `brokkr run vss-bindgen`"
     );
     assert!(
         read_normalised(&names) == read_normalised(&vss_bindgen::names_path()),
-        "hresult_names.rs is stale: run `brokkr run -p vss-bindgen`"
+        "hresult_names.rs is stale: run `brokkr run vss-bindgen`"
     );
 }

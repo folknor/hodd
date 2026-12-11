@@ -1,5 +1,4 @@
 pub(crate) mod packer;
-pub(crate) mod tree;
 
 use std::num::NonZeroU32;
 
@@ -60,7 +59,6 @@ pub trait PackedId: Copy + Into<BlobId> + From<BlobId> {
     const TYPE: BlobType;
 }
 
-#[macro_export]
 /// Generate newtypes for `Id`s identifying packed blobs
 macro_rules! impl_blobid {
     ($a:ident, $b: expr) => {
@@ -82,6 +80,8 @@ macro_rules! impl_blobid {
 }
 
 impl_blobid!(DataId, BlobType::Data);
+
+pub(crate) mod tree;
 
 /// `BlobLocation` contains information about a blob within a pack
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

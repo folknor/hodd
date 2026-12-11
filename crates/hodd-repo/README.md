@@ -67,7 +67,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Repository open errors use it and callers can use it for warnings.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
-  A whole encrypted file (internal `get_file`, `read_encrypted_full`) that was read but cannot be
+  A whole encrypted file (internal `get_file_at_most`, `read_encrypted_full`) that was read but cannot be
   decrypted, decompressed or parsed is C009, and its errors name the file.
 - Blob reads do not trust the index's sizes before the id check: the local backend and
   the cache refuse a range past the end of the file before allocating for it (a cache
@@ -94,8 +94,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   existing `extra_verify` value when the option is omitted.
 - Removed spinner progress and deprecated ID, time and string-list helpers. Pack IDs
   use the same incremental SHA-256 over the same byte sequence as whole-file
-  verification. Backends now implement `WriteBackend::create` explicitly, and
-  compression and verification settings are applied directly to the decrypt backend.
+  verification. Backends now implement `WriteBackend::create` explicitly.
 - `init` takes a password only (no master-key-only init, which wrote no key file) and
   writes like restic: everything is built and checked first, the repository must hold
   no config, key or snapshot files, and the config is published before the key. Both go
@@ -119,23 +118,34 @@ in this directory, copied from upstream). hodd's changes are under the same term
   that opened are never examined, and an `init` or master-key open has none, so an empty
   list does not mean the key directory is clean. `find_key_in_backend`'s unused key hint is gone,
   as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
+- New key files use fixed scrypt parameters (N = 2^17, r = 8, p = 1), below the reader
+  limits. `ConfigOptions` is a typed init API; the on-disk config keeps its JSON format.
+  hodd preserves the `append_only` config field as metadata and ignores it when deciding
+  which writes to allow; append-only protection depends on the backend (for example
+  rest-server with `--append-only`). Backup writes are content-addressed, and the local
+  backend can replace an occupied path.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads
   bypass the cache. A cached range miss (`read_partial_checked`) streams the whole pack
   through its hash into a temporary cache file via `ReadBackend::read_full_into`, keeping
-  only the requested range in memory from a backend that streams (hodd's REST backend;
-  the default, used by the local backend, reads the whole file first); the file is published only if the pack hashes to
-  its id. `ReadBackend::read_full_at_most` reads a whole file under a size ceiling, and
-  `stream_all` and the password key search pass each file's listed size as that ceiling.
-  The key search reports keys that exceed it through the same path as other unusable keys.
+  only the requested range in memory with the local and REST backends. The file is
+  published only if the pack hashes to its id. Buffered full reads require a stored-size
+  ceiling. Opening the config uses a 1 MiB ceiling, exact snapshot reads take their
+  ceiling from the caller, and listings and the password key search use listed sizes
+  for files with a reported size. The key search reports keys that exceed the ceiling
+  through the same path as other unusable keys.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - Centralized local repository and cache paths (`backend::layout::RepoLayout`) while
   preserving the restic on-disk layout and existing cache directory structure. The disk
-  cache defaults to off and requires an explicit directory (`RepositoryOptions::cache_dir`;
-  the `dirs` dependency is gone). Buffered full reads can reuse verified cached packs, and
+  cache defaults to off and is enabled with the `RepositoryOptions::cache_dir` builder.
+  Existing serialized options still accept `cache-dir` and `no-cache`, with `no-cache`
+  taking precedence on input. Buffered full reads can reuse verified cached packs, and
   pack listings evict stale cached copies.
+- Local and cached range reads share the same bounds check. The decrypt backend takes
+  its compression and write-verification settings from the repository config at
+  construction. Opening the config decrypts it directly with the key.
 - The local backend and the cache list strictly (`backend::layout::RepoLayout::list`): a type
   folder that is missing lists empty, but one that cannot be read, a shard that is not a
   directory, a file in the wrong shard, or a size that cannot be read or does not fit `u32`
@@ -201,6 +211,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`; the
   count is omitted when zero; affected snapshots are saved even when the tree matches the
   parent and `skip_if_unchanged` is set.
+- `Repository::archive_with_parent_outcome` returns the snapshot and the result of
+  loading its comparison parent. Snapshot summaries count parent tree lookups that could
+  not use a live copy (including lookups recovered from a marked pack) and parent nodes
+  rejected for unusable subtree or file references; hodd reports these as recovery
+  warnings. Unrepaired tree references are the separate count above and keep the
+  `hodd-unrepaired-trees` tag.
 - `Repository::archive` requires at least one backup root; the `as_path` and `no_scan`
   options and the backup size pre-scan were removed, as was `ReadSource::size`, which
   only the scan used.
@@ -216,7 +232,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   queued for writing, and waits for a write already in progress and its index entry.
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
-  the packer thread, not the writer.
+  the packer thread, not the writer. Packer and archiver construction is infallible, and
+  packer and shared-indexer locks recover poisoned guards. The packer uses a hash set for
+  current-pack deduplication and keeps the ordered index for serialization.
 - A fatal error stops the backup promptly instead of after the whole source was read.
   One stop signal per archive (`Cancel`, `blob/packer.rs`) records the first fatal error
   where it happens (a pack write or indexing a written pack, compression, building the
@@ -225,7 +243,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   pack-write admission. Files stopped this way are not counted as source errors, and
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
   snapshot after a stop. Reads already under way finish before the archive returns the
-  fatal error. (Upstream read, chunked and compressed every remaining file and
+  fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`). (Upstream read, chunked and compressed every remaining file and
   reported a pack failure only at `finalize`; pariter's readahead keeps draining its
   input, so stopping the consumer alone did not stop the read.)
 - No parent selection: the caller picks the parent. `Repository::archive` takes the

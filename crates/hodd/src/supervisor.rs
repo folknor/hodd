@@ -20,7 +20,9 @@ use crate::exit::Exit;
 use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
+use crate::lock;
 use crate::platform::{ChildOutcome, ChildStop, Containment};
+use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Release, ShadowSet, Start};
@@ -43,7 +45,7 @@ struct Run<'a> {
     run_id: String,
     started: Timestamp,
     start: Instant,
-    journal: Journal,
+    journal: Journal<'a>,
     commit: Commit,
     quality: Option<Quality>,
     cleanup: Cleanup,
@@ -80,10 +82,13 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
 
 fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // Step 1: lock, maintenance window, journal entry before anything else.
-    let _lock = match crate::lock::acquire(&cfg.lock_file()) {
+    let mut lock = match lock::acquire(&cfg.state_dir) {
         Ok(Some(l)) => l,
         Ok(None) => {
-            log::error!("another hodd run holds {}", cfg.lock_file().display());
+            log::error!(
+                "another hodd run holds {}",
+                lock::lock_file(&cfg.state_dir).display()
+            );
             return Exit::Locked;
         }
         Err(e) => {
@@ -102,7 +107,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         }
     }
     let run_id = uuid::Uuid::new_v4().to_string();
-    let journal = Journal::new(&cfg.journal_file());
+    let mut journal = Journal::new(&mut lock);
     if let Err(e) = journal.append(&Entry::new(&run_id, State::Started)) {
         log::error!("cannot write the run journal: {e:#}");
         return Exit::Fatal;
@@ -268,8 +273,8 @@ impl Run<'_> {
         }
 
         // Step 6-7: worker.
-        let mut tags = vec!["hodd".to_string(), format!("hodd-run={}", self.run_id)];
-        tags.extend(cfg.tags.iter().filter(|t| *t != "hodd").cloned());
+        let mut tags = vec![HODD_TAG.to_string(), run_tag(&self.run_id)];
+        tags.extend(cfg.tags.iter().filter(|t| *t != HODD_TAG).cloned());
         let job = Job {
             protocol_version: protocol::VERSION,
             release: protocol::RELEASE.into(),
@@ -449,7 +454,7 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         for id in open {
-            let tag = format!("hodd-run={id}");
+            let tag = run_tag(&id);
             let found = snaps.iter().find(|s| s.tags.contains(&tag));
             let mut e = match found {
                 Some(s) => {
@@ -500,11 +505,11 @@ impl Run<'_> {
         let paths: BTreeSet<String> = self.cfg.root_strings().into_iter().collect();
         snaps
             .iter()
-            .filter(|s| s.tags.contains("hodd"))
+            .filter(|s| s.tags.contains(HODD_TAG))
             .filter(|s| {
                 s.tags
                     .iter()
-                    .filter_map(|t| t.strip_prefix("hodd-run="))
+                    .filter_map(|t| run_id_of(t))
                     .any(|id| good.contains(id))
             })
             .filter(|s| s.hostname == self.cfg.host)
@@ -524,7 +529,7 @@ impl Run<'_> {
             };
             let budget = limit.saturating_duration_since(Instant::now());
             log::info!("hook {} ({})", h.name, hooks::phase(when));
-            let o = hooks::run(h, &self.run_id, &run_dir, result, budget);
+            let o = hooks::run(h, &self.run_id, &run_dir, result, budget, &cfg.roots);
             let ok = o.status.ok;
             if let Some(e) = &o.status.error {
                 // The hook runner does not log failures; the phase and policy choose
@@ -844,14 +849,6 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         let result = self.result.take().unwrap_or_default();
-        // The worker logs individual file errors as they occur.
-        self.diagnostics.record_logged_errors(result.errors);
-        if result.omitted_errors > 0 {
-            self.diagnostics.error(format!(
-                "{} more file errors not shown",
-                result.omitted_errors
-            ));
-        }
         let mut st = Status::new(
             self.cfg.host.clone(),
             self.run_id.clone(),
@@ -869,7 +866,8 @@ impl Run<'_> {
         st.writers = self.writers;
         st.writer_findings = self.writer_findings;
         st.summary = result.summary;
-        self.diagnostics.write_status(&mut st);
+        self.diagnostics
+            .write_status(&mut st, result.errors, result.omitted_errors);
         st.hooks = self.hooks;
         st.artifacts = result.artifacts;
         st.unresolved_runs = unresolved_runs;
@@ -949,12 +947,20 @@ mod diagnostics {
             self.warnings.push(message);
         }
 
-        pub(super) fn record_logged_errors(&mut self, errors: Vec<String>) {
-            self.errors.extend(errors);
-        }
-
-        pub(super) fn write_status(self, status: &mut Status) {
+        pub(super) fn write_status(
+            self,
+            status: &mut Status,
+            worker_errors: Vec<String>,
+            omitted_errors: u64,
+        ) {
             status.errors = self.errors;
+            // The worker already logged the individual file errors.
+            status.errors.extend(worker_errors);
+            if omitted_errors > 0 {
+                let message = format!("{omitted_errors} more file errors not shown");
+                log::error!("{message}");
+                status.errors.push(message);
+            }
             status.warnings = self.warnings;
         }
     }

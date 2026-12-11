@@ -331,7 +331,8 @@ event-log = true
   original path with `globset` after normalising `\` → `/`. Matching is pure string code,
   so it is tested on Linux.
 - Commands are argv arrays, never shell strings, and must hold no secrets (event 4688 logs
-  argv). A hook starts from a cleared environment: only an allowlist of the supervisor's
+  argv). The program (the first element) must be non-empty; an empty command is a load
+  error, and a loaded hook always has a program to start. A hook starts from a cleared environment: only an allowlist of the supervisor's
   variables is passed through (the list lives in `crates/hodd/src/hooks.rs`), plus
   `HODD_RUN_ID`, `HODD_PHASE` and `HODD_RESULT`, and `HODD_MANIFEST` only for a hook with
   `manifest = true`; never the password. `HODD_RESULT` is set but empty for
@@ -348,7 +349,14 @@ event-log = true
   [{"path": "C:\\HoddStage\\sql\\Timpex.bak", "size": 123, "kind": "sql", "db":
   "Timpex"}]}` to `HODD_MANIFEST`. The hook knows which databases it was meant to back up,
   so a missing database is the hook's failure, not something a glob would notice. A
-  missing or wrong-`run_id` manifest counts as a hook failure.
+  missing or wrong-`run_id` manifest counts as a hook failure, as does an artifact path
+  that is relative or that lies outside every configured backup root (compared
+  component by component, case-insensitively on Windows; a path with `..` is refused).
+  A stale manifest left from an earlier run is removed before the hook starts; if that
+  fails it is logged, and the leftover file still fails the `run_id` check.
+- Only `before-snapshot` hooks may set `manifest = true`; on an after hook it is a load
+  error. Artifacts are checked by the worker in the committed snapshot (§5), which no
+  file written after the snapshot can be in.
 - `hodd check-config` validates the config, checks that the password file can be read
   under the calling account (it reads the bytes but does not decrypt or use them), prints
   the compiled excludes and tests given paths against them. It resolves the host
@@ -367,7 +375,10 @@ event-log = true
   unknown key, a key of the other backend or a bad value is a load error naming
   `[repository.options]` and the key. `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
-  and the repository cache), `[status] file` defaults to `<state-dir>\status.json`.
+  and the repository cache), `[status] file` defaults to `<state-dir>\status.json`. Status
+  writes are serialised by the run lock in the state directory, so two configs that set
+  the same explicit `[status] file` must share one state directory; configs with
+  different state directories must not share a status file.
 - Relative paths resolve against the directory of the config file, not the working
   directory: `password-file`, `state-dir`, `[status] file`, a local repository `url`, and
   a hook executable written with a separator (`.\hooks\x.exe`). A rooted path without a
@@ -403,7 +414,9 @@ preset, how many were dropped. The preset lists themselves live in
   `dir\*.* /s` → `dir\**` (the directory itself stays, empty); `dir\*.x /s` →
   `dir\**\*.x`; `*.*` → `*`; a driveless `\x` → `?:\x` (every volume);
   `$UserProfile$\x` → `<profiles directory>\*\x` (skipped with a warning when the
-  profiles directory is unavailable); `[ ] { }` escaped. An entry whose glob doesn't
+  profiles directory is unavailable); `[ ] { }` escaped. Wildcards (`*`, `?`) are
+  allowed only in the final component; an entry with one in a directory component is
+  skipped with a warning. An entry whose glob doesn't
   compile is skipped with a warning in status. `hodd check-config` does not read the
   registry value, so these globs are not in its output.
 - `user-caches`: under the profiles directory, `*\AppData\Local\Temp`,
@@ -423,8 +436,7 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   `<db>.bak` and write the manifest. The script owns cleanup and retention behavior; see
   `hooks/sql-backup.ps1` for its current rules. A failed hook can't leave a stale
   `.bak` that looks current: after commit, the worker looks up every manifest path in the
-  **committed snapshot tree** (`Repository::node_from_snapshot_and_path`,
-  `repository.rs:1536`) and requires a regular-file node with the manifest's size.
+  **committed snapshot tree** (`Repository::node_from_snapshot_and_path`) and requires a regular-file node with the manifest's size.
   Otherwise the result is partial (exit 3). Verify
   per instance that the hook's login (SYSTEM → `NT AUTHORITY\SYSTEM`) is sysadmin and that
   the SQL service account can write the stage folder. Benchmark the daily full-copy churn
@@ -474,7 +486,9 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   that must survive a run ending without a final result (privileges that could not be
   enabled, reported before the repository is opened) goes out at once as its own
   `warning` message; warnings only known at the end (walk notes, the parent warning)
-  ride in the result.
+  ride in the result. If the archive itself fails, the worker sends the parent warning
+  and the walk notes gathered so far as `warning` messages before its `fatal` message,
+  so they reach status without a result.
 - The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
   handle is not inheritable, so the worker can't outlive a crashed supervisor. As built
   (M1), the worker is spawned with std's `Command` and assigned with
@@ -520,12 +534,20 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    journal knows as committed-complete, the same host and the same `paths`, found by hodd
    itself. The plain `hodd` tag alone is no provenance, since anyone can tag a restic
    snapshot that way. The worker reads that exact id (`Repository::get_snapshot`) before
-   it reports `started` and archives with `Repository::archive`, passing that parent, or
-   none if none was chosen. If the parent cannot be read then, the backup runs without
-   one and the result carries a warning naming the parent and the reason. If the snapshot
-   reads but its root tree does not, the archive runs without a parent and records none
-   (`parent_id` is null); the result carries a warning naming the parent, with the cause
-   in the log. Either way quality is unaffected. **Never** a restic-made snapshot: restic on Windows records
+   it reports `started` and archives with `Repository::archive_with_parent_outcome`,
+   passing that parent, or none if none was chosen. The read is bounded by a stored-size
+   ceiling far above any real snapshot file (`MAX_STORED_PARENT_SNAPSHOT` in
+   `crates/hodd/src/worker.rs`). If the parent cannot be read then, the backup runs
+   without one and the result carries a warning naming the parent and the reason. The
+   archive returns, next to the snapshot, a typed outcome of loading the parent: if the
+   snapshot reads but its root tree does not, the archive runs without a parent and
+   records none (`parent_id` is null), and the result carries a warning naming the parent
+   and the cause. Either way quality is unaffected. Recovery below the root is counted in
+   the snapshot summary and reported as warnings that leave quality alone: parent tree
+   lookups that could not use a live copy (including ones recovered from a marked pack),
+   and parent nodes not reused because a subtree or file content reference was missing or
+   unusable. Tree references the backup could not repair are a different matter: they
+   are an error and make the run partial (below). **Never** a restic-made snapshot: restic on Windows records
    inode 0 and ctime = mtime, and hodd-repo's `Parent::is_parent`
    treats inode 0 as a wildcard, which could reuse stale content. `skip_if_unchanged =
    false`, so every successful run publishes its run tag. hodd-repo has no parent
@@ -548,7 +570,8 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    join the VSS worker thread, which can hang in COM, so the supervisor calls them on a
    helper thread and waits at most `vss-cleanup-timeout` (default 5 min). On expiry it
    records `cleanup = "vss-unfinished"` and carries on. Process exit is the backstop.
-9. Worker-side, before reporting: verify the manifest files in the committed tree (§5).
+9. Worker-side, before reporting: verify the manifest files in the committed snapshot's
+   tree (§5). A dry run commits nothing and checks no artifacts.
 10. `after-success` hooks (if committed), then `always-after` hooks, inside the remaining
     cleanup budget.
 11. Write status and the event log entry, then exit.
@@ -584,7 +607,9 @@ As built (M1):
 - Walk notes (blocked mount folders, metadata-only entries, unreadable security
   descriptors or EAs, omitted timestamps, ...) are reported per kind: one status warning
   each, with the full count and a few sample paths. The dropped-SACL note is run-level
-  and carries no path.
+  and carries no path. hodd keeps restic's fallback to the low set per walk rather than
+  per process, and records the switch on the walk itself, so the note is reported even
+  when the stat that triggered it fails or its entry is dropped.
 
 As built (M2):
 
@@ -613,8 +638,10 @@ As built (M2):
   (a committed run stays 0/3). A stuck worker: the set is leaked on purpose
   (`std::mem::forget`, so `SnapshotSet`'s `Drop` does not signal abort),
   `vss_release = "left"`.
-- Ctrl-C (exit 130): `interrupt.rs` installs `SetConsoleCtrlHandler` (Windows) or
-  SIGINT/SIGTERM handlers (Unix) in the supervisor only; they set a flag. The supervisor
+- Ctrl-C (exit 130): the supervisor installs `SetConsoleCtrlHandler` (Windows) or
+  SIGINT/SIGTERM handlers (Unix) when `hodd backup` starts and removes them, restoring
+  the previous handling, when it returns (`interrupt.rs`, over the OS code in
+  `platform.rs`); the worker installs none. The handlers only set a flag. The supervisor
   checks it between steps, while a hook runs (the hook is killed) and while the worker
   runs (the worker is killed and reaped exactly as on the deadline). Then VSS is released
   as above, after hooks are skipped (a warning says so), status and the journal are
@@ -863,7 +890,10 @@ shadow map, writer statuses, findings and warnings on stdout, then aborts the se
 0, 22 if creation failed, 1 if the abort reported problems or did not return within
 `vss-cleanup-timeout`. A failed creation prints its writer findings and the failure
 summary on stderr (through the logger), so they stay together when stdout is redirected,
-and still exits 22.
+and still exits 22. `vss-test` honours interrupts like `hodd backup` (§6.2): it installs
+the handler before creating the set, so Ctrl-C does not end the process with the set
+held; the set is still released, the handler is removed on every exit path, and an
+interrupt is then reported with exit 130.
 
 Restore: restic (or rustic) until M6.
 
@@ -914,9 +944,12 @@ Linux's `PathBuf` doesn't parse drive prefixes (`C:` is a normal component there
 everything Windows-path-shaped is tested as strings/UTF-16 through hodd-vss's portable
 `path` module and hodd's own string matchers, and the supervisor's OS side (process
 spawn, job object, lock file) sits behind a small `Platform` trait with a Linux test
-implementation. As built, there is no trait: `crates/hodd/src/platform.rs` has a
-`cfg(windows)` and a no-op Linux variant, the lock is std's `File::try_lock` on both, and
-the Linux tests spawn the real binary as supervisor and worker.
+implementation. As built, there is no trait: `crates/hodd/src/platform.rs` is the one OS
+module, with a `cfg(windows)` and a Unix variant of each call (process containment and
+supervision, privileges, registry and host-path lookups, the event log, DPAPI and private files, terminal echo, the
+interrupt handler). It holds all of the binary's unsafe code: the crate denies
+`unsafe_code` and only that module allows it. The lock is std's `File::try_lock` on both,
+and the Linux tests spawn the real binary as supervisor and worker.
 
 - Config parsing, presets, exclude matching on Windows path strings.
 - Root parsing and lexical overlap rejection (expected: rejected); hodd-vss `ShadowMap`

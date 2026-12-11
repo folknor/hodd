@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, ExcludeSet, parse_roots};
 use serde::{Deserialize, Deserializer};
 
+use crate::hooks::HookCommand;
+use crate::protocol::tags::{RUN_TAG_PREFIX, run_id_of};
 use crate::repo::{BackendOptions, RepoLocation};
 use crate::rest::RestOptions;
 use crate::units::{TimeWindow, parse_duration, parse_size};
@@ -228,7 +230,8 @@ fn d_hook_timeout() -> Duration {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StatusConfig {
-    /// Default: `<state-dir>/status.json`.
+    /// Defaults to `<state-dir>/status.json`. Configs targeting the same status file
+    /// must use the same state directory so they serialize writes under the same run lock.
     pub file: Option<PathBuf>,
     /// Windows event log entry per run.
     #[serde(default)]
@@ -240,7 +243,7 @@ pub struct StatusConfig {
 pub struct Hook {
     pub name: String,
     pub when: HookWhen,
-    pub command: Vec<String>,
+    pub command: HookCommand,
     pub timeout: Duration,
     pub on_failure: OnFailure,
     pub manifest: bool,
@@ -327,15 +330,17 @@ impl Config {
         };
         ExcludeSet::compile(&excludes).context("[exclude]")?;
         for t in &raw.backup.tags {
-            if t.contains(',') || t.starts_with("hodd-run=") {
-                bail!("tag `{t}`: no commas, and `hodd-run=` is reserved");
+            if t.contains(',') || run_id_of(t).is_some() {
+                bail!("tag `{t}`: no commas, and `{RUN_TAG_PREFIX}` is reserved");
             }
         }
         let mut hooks = Vec::new();
         for h in &raw.hooks {
-            if h.command.first().is_none_or(String::is_empty) {
+            // Checked before path resolution, which would turn "" into the config directory.
+            let Some((program, args)) = h.command.split_first().filter(|(p, _)| !p.is_empty())
+            else {
                 bail!("hook `{}`: empty command", h.name);
-            }
+            };
             if h.name.is_empty()
                 || !h
                     .name
@@ -347,20 +352,31 @@ impl Config {
             if hooks.iter().any(|x: &Hook| x.name == h.name) {
                 bail!("hook `{}` defined twice", h.name);
             }
-            let mut command = h.command.clone();
-            let executable = Path::new(&command[0]);
+            // Manifest artifacts are checked by the worker in the committed snapshot,
+            // which only before-snapshot hooks can feed.
+            if h.manifest && h.when != HookWhen::BeforeSnapshot {
+                bail!(
+                    "hook `{}`: manifest = true needs when = \"before-snapshot\"",
+                    h.name
+                );
+            }
+            let executable = Path::new(program);
             // Bare program names use the platform's executable search. Files may be
             // provisioned by the time a hook runs, and spawn failures follow on-failure.
-            if !executable.is_absolute()
+            let program = if !executable.is_absolute()
                 && (!matches!(executable.components().next(), Some(Component::Normal(_)))
-                    || command[0].contains(['/', '\\']))
+                    || program.contains(['/', '\\']))
             {
                 let resolved = resolve_config_path(config_dir, executable)
                     .with_context(|| format!("hook `{}` executable", h.name))?;
-                command[0] = resolved.into_os_string().into_string().map_err(|_| {
+                resolved.into_os_string().into_string().map_err(|_| {
                     anyhow::anyhow!("hook `{}` executable path is not UTF-8", h.name)
-                })?;
-            }
+                })?
+            } else {
+                program.clone()
+            };
+            let command = HookCommand::new(program, args.to_vec())
+                .with_context(|| format!("hook `{}`", h.name))?;
             // The other arguments belong to the executable. Hooks are capped by
             // the remaining run budget at spawn time.
             hooks.push(Hook {
@@ -446,14 +462,6 @@ impl Config {
             },
             repository_location,
         })
-    }
-
-    pub fn lock_file(&self) -> PathBuf {
-        self.state_dir.join("run.lock")
-    }
-
-    pub fn journal_file(&self) -> PathBuf {
-        self.state_dir.join("runs.jsonl")
     }
 
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
@@ -651,11 +659,19 @@ file = "reports/status.json"
         assert_eq!(c.status_file, dir.join("reports/status.json"));
         assert_eq!(c.repository.password_file, dir.join("secrets/password"));
         assert_eq!(
-            Path::new(&c.hooks[0].command[0]),
+            Path::new(c.hooks[0].command.program()),
             dir.join("hooks/export.exe")
         );
-        assert_eq!(c.hooks[0].command[1], "relative-argument");
-        assert_eq!(c.hooks[1].command[0], "pwsh");
+        assert_eq!(c.hooks[0].command.args()[0], "relative-argument");
+        assert_eq!(c.hooks[1].command.program(), "pwsh");
+    }
+
+    #[test]
+    fn manifest_needs_a_before_snapshot_hook() {
+        let dir = std::env::current_dir().unwrap().join("example");
+        let text = EXAMPLE.replace(r#"when = "before-snapshot""#, r#"when = "after-success""#);
+        let err = Config::parse(&text, &dir.join("hodd.toml")).unwrap_err();
+        assert!(format!("{err:#}").contains("before-snapshot"), "{err:#}");
     }
 
     #[test]

@@ -10,8 +10,10 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+#[cfg(not(windows))]
 use hodd_repo::repofile::NodeType;
 
 #[cfg(windows)]
@@ -27,6 +29,36 @@ mod unix;
 pub use self::unix::{
     Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
 };
+
+/// Per-walk state of the security-descriptor privilege fallback (restic's
+/// `lowerPrivileges`). Shared by every stat of one walk and of no other, so one walk's
+/// privilege failure does not lower another's reads.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used only by the Windows stat")
+)]
+pub struct SdPolicy {
+    /// SACL access failed with a privilege error: SDs are read without the SACL from
+    /// then on.
+    low: AtomicBool,
+    /// The walk switched to SACL-less reads and the caller has not taken that yet. Kept
+    /// here rather than on the stat result, so a stat that fails after the switch, or an
+    /// entry dropped after it, cannot lose the one warning.
+    unreported: AtomicBool,
+}
+
+impl SdPolicy {
+    /// Whether the walk switched to SACL-less reads since the last call. True at most
+    /// once per walk.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "used only by the Windows walk")
+    )]
+    pub fn take_sacl_dropped(&self) -> bool {
+        self.unreported.swap(false, Ordering::Relaxed)
+    }
+}
 
 /// Identity of a file: volume serial / device and file id / inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +112,7 @@ pub enum Kind {
     /// Metadata only, content never opened. The string says why (for warnings).
     MetadataOnly(String),
     /// Unix special files (only seen in Linux runs).
+    #[cfg(not(windows))]
     Special(NodeType),
 }
 

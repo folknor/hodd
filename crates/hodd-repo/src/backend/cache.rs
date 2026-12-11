@@ -14,7 +14,7 @@ use log::{trace, warn};
 use crate::{
     backend::{
         AtomicFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
-        check_id,
+        check_id, check_range, io_err,
         layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
@@ -184,10 +184,6 @@ impl ReadBackend for CachedBackend {
     /// # Returns
     ///
     /// The data read.
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.read_full_at_most(tpe, id, u32::MAX)
-    }
-
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         self.read_full_cached(tpe, id, limit, false)
     }
@@ -300,19 +296,8 @@ impl ReadBackend for CachedBackend {
                 err.display_log()
             );
         }
-        if fill.end > fill.len {
-            let err = RusticError::new(
-                ErrorKind::Backend,
-                "Range {offset}+{length} is outside of the file of length {file_length}.",
-            )
-            .attach_context("offset", offset.to_string())
-            .attach_context("length", length.to_string())
-            .attach_context("file_length", fill.len.to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-            .prepend_guidance_line(format!("Reading {tpe}:{id} failed."));
-            return Err(with_cached_failure(err, cached_failure.as_deref()));
-        }
+        check_range(tpe, id, offset, length, fill.len)
+            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         check(fill.range.into()).map_err(|err| with_cached_failure(err, cached_failure.as_deref()))
     }
 }
@@ -401,10 +386,9 @@ impl CachedBackend {
 )]
 fn with_cached_failure(err: Box<RusticError>, cached: Option<&RusticError>) -> Box<RusticError> {
     match cached {
-        Some(cached) => err.append_guidance_line(format!(
-            "The cached copy was unusable as well: {}",
-            cached.display_log()
-        )),
+        Some(cached) => err
+            .append_guidance_line("The cached copy was unusable as well: {cached_failure}")
+            .attach_context("cached_failure", cached.display_log()),
         None => err,
     }
 }
@@ -646,7 +630,7 @@ impl Cache {
         self.read_full_at_most(tpe, id, u32::MAX)
     }
 
-    /// [`Cache::read_full`] of a file of at most `limit` bytes: a longer cached file is
+    /// Reads a file of at most `limit` bytes: a longer cached file is
     /// refused before it is read (and reading stops one byte past `limit` should it grow).
     ///
     /// # Errors
@@ -717,76 +701,36 @@ impl Cache {
 
         let path = self.path(tpe, id);
 
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to open file at `{path}`",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
-                .attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_string()));
-            }
-        };
-
-        _ = file
-            .seek(SeekFrom::Start(u64::from(offset)))
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to seek to `{offset}` in file `{path}`",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
+        let range_io_error = |message, err| {
+            io_err(message, &path, err)
                 .attach_context("tpe", tpe.to_string())
                 .attach_context("id", id.to_string())
                 .attach_context("offset", offset.to_string())
-            })?;
+                .attach_context("length", length.to_string())
+        };
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(range_io_error("Failed to open the file `{path}`.", err)),
+        };
 
-        // `length` comes from the index and may be damaged: refuse a range the file
-        // cannot hold before allocating for it.
-        let file_len = file.metadata().map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to get the metadata of file `{path}`",
-                err,
-            )
-            .attach_context("path", path.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-        })?;
-        if u64::from(offset) + u64::from(length) > file_len.len() {
-            return Err(RusticError::new(
-                ErrorKind::InputOutput,
-                "Range `{offset}`+`{length}` is past the end of file `{path}` ({file_len} bytes)",
-            )
-            .attach_context("path", path.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-            .attach_context("offset", offset.to_string())
-            .attach_context("length", length.to_string())
-            .attach_context("file_len", file_len.len().to_string()));
-        }
+        let file_len = file
+            .metadata()
+            .map_err(|err| range_io_error("Failed to query the file `{path}`.", err))?
+            .len();
+        check_range(tpe, id, offset, length, file_len)
+            .map_err(|err| err.attach_context("path", path.display().to_string()))?;
+        _ = file
+            .seek(SeekFrom::Start(offset.into()))
+            .map_err(|err| range_io_error("Failed to seek to offset {offset} in `{path}`.", err))?;
 
         let mut vec = vec![0; length as usize];
-
         file.read_exact(&mut vec).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to read at offset `{offset}` from file at `{path}`",
+            range_io_error(
+                "Failed to read {length} bytes at offset {offset} from `{path}`.",
                 err,
             )
-            .attach_context("path", path.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-            .attach_context("offset", offset.to_string())
-            .attach_context("length", length.to_string())
         })?;
-
-        trace!("cache hit!");
 
         Ok(Some(vec.into()))
     }
@@ -908,9 +852,12 @@ mod tests {
     fn cached(cache: &Cache, stored: Bytes, reads: usize) -> Arc<dyn WriteBackend> {
         let mut mock = MockBackend::new();
         _ = mock
-            .expect_read_full()
+            .expect_read_full_at_most()
             .times(reads)
-            .returning(move |_, _| Ok(stored.clone()));
+            .returning(move |tpe, id, limit| {
+                check_at_most(tpe, id, stored.len() as u64, limit)?;
+                Ok(stored.clone())
+            });
         CachedBackend::new_cache(Arc::new(mock), cache.clone())
     }
 
@@ -926,14 +873,19 @@ mod tests {
             .unwrap();
 
         let be = cached(&cache, good.clone(), 1);
-        assert_eq!(be.read_full(FileType::Snapshot, &id).unwrap(), good);
+        assert_eq!(
+            be.read_full_at_most(FileType::Snapshot, &id, u32::MAX)
+                .unwrap(),
+            good
+        );
         assert_eq!(
             cache.read_full(FileType::Snapshot, &id).unwrap(),
             Some(good.clone())
         );
         // now served from the cache: the store expectation allows only one read
         assert_eq!(
-            be.read_full_verified(FileType::Snapshot, &id).unwrap(),
+            be.read_full_verified_at_most(FileType::Snapshot, &id, u32::MAX)
+                .unwrap(),
             good
         );
     }
@@ -944,7 +896,9 @@ mod tests {
         let id = hash(b"what the file should contain");
         let be = cached(&cache, Bytes::from_static(b"something else"), 1);
 
-        let err = be.read_full_verified(FileType::Index, &id).unwrap_err();
+        let err = be
+            .read_full_verified_at_most(FileType::Index, &id, u32::MAX)
+            .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Index, &id).unwrap(), None);
     }
@@ -956,13 +910,19 @@ mod tests {
         let id = hash(&pack);
         let be = cached(&cache, pack.clone(), 1);
 
-        assert_eq!(be.read_full(FileType::Pack, &id).unwrap(), pack);
+        assert_eq!(
+            be.read_full_at_most(FileType::Pack, &id, u32::MAX).unwrap(),
+            pack
+        );
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
 
         cache
             .write_bytes(FileType::Pack, &id, &pack.clone().into())
             .unwrap();
-        assert_eq!(be.read_full(FileType::Pack, &id).unwrap(), pack);
+        assert_eq!(
+            be.read_full_at_most(FileType::Pack, &id, u32::MAX).unwrap(),
+            pack
+        );
     }
 
     #[test]

@@ -10,14 +10,14 @@ pub use zstd::compression_level_range;
 use crate::{
     BytesList, Progress,
     backend::{
-        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType, ReadBackend,
-        WriteBackend,
+        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
+        MAX_STORED_CONFIG, ReadBackend, WriteBackend,
     },
     blob::BlobLocation,
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
-    repofile::RepoFile,
+    repofile::{ConfigFile, RepoFile},
 };
 
 /// The maximum compression level allowed by zstd
@@ -67,6 +67,23 @@ fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Decrypt and potentially decompress an already read repository file. A compressed
+/// file decodes to at most [`MAX_DECODED_FILE`] bytes; an uncompressed one is as large
+/// as what was read.
+pub(crate) fn decrypt_file(key: &impl CryptoKey, data: &[u8]) -> RusticResult<Vec<u8>> {
+    let decrypted = key.decrypt_data(data)?;
+    Ok(match decrypted.first() {
+        Some(b'{' | b'[') => decrypted, // not compressed
+        Some(2) => decode_at_most(&decrypted[1..], MAX_DECODED_FILE)?, // 2 indicates compressed data following
+        _ => {
+            return Err(RusticError::new(
+                ErrorKind::RepositoryDamage,
+                "Repository file has an unrecognized encoding.",
+            ));
+        }
+    })
+}
+
 /// A backend that can decrypt data.
 /// This is a trait that is implemented by all backends that can decrypt data.
 /// It is implemented for all backends that implement `DecryptWriteBackend` and `DecryptReadBackend`.
@@ -105,7 +122,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
     /// * `limit` - The most stored bytes the file may have (see
-    ///   [`ReadBackend::read_full_at_most`]); `u32::MAX` where nothing tells its size.
+    ///   [`ReadBackend::read_full_at_most`]).
     ///
     /// # Errors
     ///
@@ -225,27 +242,12 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         self.read_partial_checked(tpe, id, cacheable, location.offset, location.length, &check)
     }
 
-    // Exact snapshot reads use this path without a repository listing.
-    /// Gets the given file.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the file.
+    /// Gets the given file with a ceiling on its stored size.
     ///
     /// # Errors
     ///
-    /// * If the file could not be read.
+    /// * If the file could not be read or exceeds the ceiling.
     /// * If it could not be decrypted, decompressed or parsed (code [`FILE_UNDECODABLE`]).
-    fn get_file<F: RepoFile>(&self, id: &F::Id) -> RusticResult<F> {
-        self.get_file_at_most(id, u32::MAX)
-    }
-
-    /// [`DecryptReadBackend::get_file`] of a file of at most `limit` stored bytes (see
-    /// [`ReadBackend::read_full_at_most`]).
-    ///
-    /// # Errors
-    ///
-    /// * See [`DecryptReadBackend::get_file`]; also if the file is longer than `limit`.
     fn get_file_at_most<F: RepoFile>(&self, id: &F::Id, limit: u32) -> RusticResult<F> {
         let data = if F::ENCRYPTED {
             self.read_encrypted_full(F::TYPE, id, limit)?
@@ -299,17 +301,18 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// through the receiver.
     ///
     /// Each file is read with the size its listing gave as a ceiling, so a reply that
-    /// claims more than the listing did is refused before it is buffered. The listing comes
+    /// claims more than the listing did is refused before it is buffered. Config listings
+    /// can omit the size, so config uses the repository config ceiling. The listing comes
     /// from the same server, so this catches a reply inconsistent with it, not a server
     /// that lies consistently.
     fn stream_all<F: RepoFile>(&self, p: &Progress) -> StreamResult<F::Id, F> {
         let list = self.list_with_size(F::TYPE)?;
         let list: Vec<_> = list
             .into_iter()
-            // a config listing gives no size, only that the file exists
+            // The REST config listing reports existence without a size.
             .map(|(id, size)| {
                 let limit = if F::TYPE == FileType::Config {
-                    u32::MAX
+                    MAX_STORED_CONFIG
                 } else {
                     size
                 };
@@ -440,55 +443,33 @@ impl<C: CryptoKey> fmt::Debug for DecryptBackend<C> {
 }
 
 impl<C: CryptoKey> DecryptBackend<C> {
-    /// Sets the compression level used for new data.
-    pub(crate) fn set_zstd(&mut self, zstd: Option<i32>) {
-        self.zstd = zstd;
+    /// Creates a decrypt backend with the repository's write settings.
+    ///
+    /// # Errors
+    ///
+    /// * If the repository's compression settings are invalid.
+    pub fn new(be: Arc<dyn WriteBackend>, key: C, config: &ConfigFile) -> RusticResult<Self> {
+        Ok(Self {
+            be,
+            key,
+            zstd: config.zstd()?,
+            extra_verify: config.extra_verify(),
+        })
     }
 
-    /// Enables verification after compression and encryption.
-    pub(crate) fn set_extra_verify(&mut self, extra_verify: bool) {
-        self.extra_verify = extra_verify;
-    }
-
-    /// Creates a new decrypt backend.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `C` - The type of the key to decrypt the backend with.
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to decrypt.
-    /// * `key` - The key to decrypt the backend with.
-    ///
-    /// # Returns
-    ///
-    /// The new decrypt backend.
-    pub fn new(be: Arc<dyn WriteBackend>, key: C) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_write_settings(
+        be: Arc<dyn WriteBackend>,
+        key: C,
+        zstd: Option<i32>,
+        extra_verify: bool,
+    ) -> Self {
         Self {
             be,
             key,
-            // zstd and extra_verify are directly set, where needed.
-            zstd: None,
-            extra_verify: false,
+            zstd,
+            extra_verify,
         }
-    }
-
-    /// Decrypt and potentially decompress an already read repository file. A compressed
-    /// file decodes to at most [`MAX_DECODED_FILE`] bytes; an uncompressed one is as large
-    /// as what was read.
-    pub(crate) fn decrypt_file(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
-        let decrypted = self.decrypt(data)?;
-        Ok(match decrypted.first() {
-            Some(b'{' | b'[') => decrypted, // not compressed
-            Some(2) => decode_at_most(&decrypted[1..], MAX_DECODED_FILE)?, // 2 indicates compressed data following
-            _ => {
-                return Err(RusticError::new(
-                    ErrorKind::RepositoryDamage,
-                    "Repository file has an unrecognized encoding.",
-                ));
-            }
-        })
     }
 
     /// encrypt and potentially compress a repository file
@@ -522,14 +503,13 @@ impl<C: CryptoKey> DecryptBackend<C> {
 
     fn very_file(&self, data_encrypted: &[u8], data: &[u8]) -> RusticResult<()> {
         if self.extra_verify {
-            let check_data = self
-                .decrypt_file(data_encrypted)
+            let check_data = decrypt_file(&self.key, data_encrypted)
                 .map_err(|err| err.overwrite_kind(ErrorKind::Verification))?;
             if data != check_data {
                 return Err(
                     RusticError::new(
                         ErrorKind::Verification,
-                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
+                        "Write verification failed: decrypting and decompressing the prepared data changed its contents.",
                     ).attach_error_code(ErrorCode::VerificationMismatch)
                 );
             }
@@ -583,7 +563,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
                 return Err(
                     RusticError::new(
                         ErrorKind::Verification,
-                        "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
+                        "Write verification failed: decrypting and decompressing the prepared data changed its contents.",
                     ).attach_error_code(ErrorCode::VerificationMismatch)
                 );
             }
@@ -663,18 +643,21 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
     /// * If the backend does not support decryption.
     /// * If the data could not be decoded.
     fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        self.decrypt_file(&self.be.read_full_verified_at_most(tpe, id, limit)?)
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::RepositoryDamage,
-                    "error processing {tpe}:{id}",
-                    err,
-                )
-                .attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_string())
-                .attach_error_code(FILE_UNDECODABLE)
-            })
-            .map(Into::into)
+        decrypt_file(
+            &self.key,
+            &self.be.read_full_verified_at_most(tpe, id, limit)?,
+        )
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::RepositoryDamage,
+                "error processing {tpe}:{id}",
+                err,
+            )
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .attach_error_code(FILE_UNDECODABLE)
+        })
+        .map(Into::into)
     }
 }
 
@@ -691,10 +674,6 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         self.be.list_with_size(tpe)
     }
 
-    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_full(tpe, id)
-    }
-
     fn read_partial(
         &self,
         tpe: FileType,
@@ -704,10 +683,6 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         length: u32,
     ) -> RusticResult<Bytes> {
         self.be.read_partial(tpe, id, cacheable, offset, length)
-    }
-
-    fn read_full_verified(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.be.read_full_verified(tpe, id)
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
@@ -772,11 +747,10 @@ mod tests {
 
     use super::*;
 
-    fn init() -> (DecryptBackend<Key>, &'static [u8]) {
+    fn init(extra_verify: bool) -> (DecryptBackend<Key>, &'static [u8]) {
         let be = Arc::new(MockBackend::new());
         let key = Key::new();
-        let mut be = DecryptBackend::new(be, key);
-        be.set_zstd(Some(0));
+        let be = DecryptBackend::with_write_settings(be, key, Some(0), extra_verify);
         let data = b"{test}"; // Note we use braces as this should be detected as valid json
         (be, data)
     }
@@ -787,16 +761,17 @@ mod tests {
         let full = Bytes::copy_from_slice(stored);
         let partial = full.clone();
         _ = mock
-            .expect_read_full()
-            .returning(move |_, _| Ok(full.clone()));
+            .expect_read_full_at_most()
+            .returning(move |tpe, id, limit| {
+                crate::check_at_most(tpe, id, full.len() as u64, limit)?;
+                Ok(full.clone())
+            });
         _ = mock
             .expect_read_partial()
             .returning(move |_, _, _, offset, length| {
                 Ok(partial.slice(offset as usize..(offset + length) as usize))
             });
-        let mut be = DecryptBackend::new(Arc::new(mock), Key::new());
-        be.set_zstd(Some(0));
-        be
+        DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), Some(0), false)
     }
 
     #[test]
@@ -825,17 +800,17 @@ mod tests {
 
     #[test]
     fn decrypt_file_decodes_a_compressed_file() -> Result<()> {
-        let (be, _) = init();
+        let (be, _) = init(false);
         let plain = vec![b'['; 100_000];
         let stored = be.encrypt_file(&plain)?;
         assert_eq!(be.key().decrypt_data(&stored)?[0], 2);
-        assert_eq!(be.decrypt_file(&stored)?, plain);
+        assert_eq!(decrypt_file(&be.key, &stored)?, plain);
         Ok(())
     }
 
     #[test]
     fn read_encrypted_full_checks_the_file_id() -> Result<()> {
-        let (be, data) = init();
+        let (be, data) = init(false);
         let stored = be.encrypt_file(data)?;
         let be = DecryptBackend {
             key: be.key,
@@ -869,7 +844,7 @@ mod tests {
 
     #[test]
     fn read_encrypted_partial_checks_the_blob_id() -> Result<()> {
-        let (be, data) = init();
+        let (be, data) = init(false);
         let (stored, _, uncompressed_length) = be.encrypt_data(data)?;
         let be = DecryptBackend {
             key: be.key,
@@ -904,8 +879,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_ok() -> Result<()> {
-        let (mut be, data) = init();
-        be.set_extra_verify(true);
+        let (be, data) = init(true);
         let data_encrypted = be.encrypt_file(data)?;
         be.very_file(&data_encrypted, data)?;
         Ok(())
@@ -913,7 +887,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_no_test() -> Result<()> {
-        let (be, data) = init();
+        let (be, data) = init(false);
         let mut data_encrypted = be.encrypt_file(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];
@@ -924,8 +898,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_nok() -> Result<()> {
-        let (mut be, data) = init();
-        be.set_extra_verify(true);
+        let (be, data) = init(true);
         let mut data_encrypted = be.encrypt_file(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];
@@ -936,8 +909,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_ok() -> Result<()> {
-        let (mut be, data) = init();
-        be.set_extra_verify(true);
+        let (be, data) = init(true);
         let (data_encrypted, _, ul) = be.encrypt_data(data)?;
         be.very_data(&data_encrypted, ul, data)?;
         Ok(())
@@ -945,7 +917,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_no_test() -> Result<()> {
-        let (be, data) = init();
+        let (be, data) = init(false);
         let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
         // modify some data
         data_encrypted[0] = !data_encrypted[0];
@@ -956,8 +928,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_nok() -> Result<()> {
-        let (mut be, data) = init();
-        be.set_extra_verify(true);
+        let (be, data) = init(true);
         let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];

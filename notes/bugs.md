@@ -73,15 +73,6 @@ test, because the test module is `cfg(not(windows))`, while Linux tests exercise
 that production never runs. Proposed fix: decide the Windows encoding deliberately (match
 restic's Windows client), and make it a portable, tested function. (repo-storage)
 
-## BUG-039 - windows-bindgen 0.103 output runs against windows-core 0.101
-
-The workspace pins `windows-bindgen = "=0.103.1"` and `windows-core = "0.101.0"`, and
-Cargo.lock agrees. `bindings.rs` calls `windows_core::imp::*` macros, which are a private,
-unversioned surface. design-vss §2.1/§8 say both are `=0.101.0` "because all windows-rs
-crates share the number", and the Rust-1.95 note refers to a version nobody uses. The code
-type-checks in the lint sweep but has never been linked or run. Proposed fix: a check that
-both crates share a release number. (vss-tooling)
-
 ## BUG-043 - Mount folders inside a root are never crossed, even under VSS
 
 `ReparseClass::MountPoint` and the `Kind::Symlink` docs say M2 lets the resolver cross
@@ -114,3 +105,21 @@ individually through `ProfileList\<SID>\ProfileImagePath` is not matched. (hodd-
 Status writes now use a unique temporary file, clean it up on failure, and fsync the parent
 directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
 directory entry. (hodd-operator)
+
+## BUG-055 - A literal final `**` in a FilesNotToBackup entry becomes a recursive glob without `/s`
+
+`crates/hodd-source/src/fntb.rs`: wildcards in directory components are now refused. A final
+component that is literally `**` still turns into a recursive glob, which matches a whole
+subtree even though the entry carries no `/s` flag. Windows' own backup would treat it as a
+single-level wildcard. (wave-5 lateral finding)
+
+## BUG-056 - The local backend can replace an occupied path for content-addressed writes
+
+The local backend's hash-addressed `write_bytes` (`backends/local.rs` around line 542) can
+replace a file already present at the target path. Pack writes and the encrypted index and
+snapshot saves share that path (`blob/packer.rs`, `backend/decrypt.rs`). Config and key files go
+through the no-replace `write_new` instead. For a content-addressed name the bytes should be
+identical, but a replace loses the guarantee that an existing good file is never touched, for
+example after a corrupt partial write elsewhere. The hodd-repo README now says the local backend
+can replace an occupied path, so decide whether that is acceptable or should become no-replace
+with an "already present" success. (wave-5 lateral finding)

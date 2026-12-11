@@ -5,15 +5,20 @@ pub const MODE_DIR: u32 = 1 << 31;
 /// Go `os.ModeSymlink`.
 pub const MODE_SYMLINK: u32 = 1 << 27;
 /// Go `os.ModeNamedPipe`.
+#[cfg(not(windows))]
 pub const MODE_NAMED_PIPE: u32 = 1 << 25;
 /// Go `os.ModeSocket`.
+#[cfg(not(windows))]
 pub const MODE_SOCKET: u32 = 1 << 24;
 /// Go `os.ModeDevice`.
+#[cfg(not(windows))]
 pub const MODE_DEVICE: u32 = 1 << 26;
 /// Go `os.ModeCharDevice`.
+#[cfg(not(windows))]
 pub const MODE_CHAR_DEVICE: u32 = 1 << 21;
 
 /// `FILE_ATTRIBUTE_READONLY`.
+#[cfg(any(windows, test))]
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 
 #[cfg(windows)]
@@ -24,6 +29,7 @@ const _: () = assert!(
 /// What restic on Windows records: files `0o666` (`0o444` if read-only), directories
 /// `ModeDir | 0o777`, symlinks `ModeSymlink | 0o777` (Go's `syscall` Windows stat).
 #[must_use]
+#[cfg(any(windows, test))]
 pub fn windows_mode(kind: ModeKind, attributes: u32) -> u32 {
     match kind {
         ModeKind::Dir => MODE_DIR | 0o777,
@@ -34,6 +40,7 @@ pub fn windows_mode(kind: ModeKind, attributes: u32) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 pub enum ModeKind {
     File,
     Dir,

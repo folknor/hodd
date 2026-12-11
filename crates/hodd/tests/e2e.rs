@@ -238,7 +238,11 @@ fn full_cycle() {
     let snaps: Value = serde_json::from_slice(&out.stdout).unwrap();
     let snaps = snaps.as_array().unwrap();
     assert_eq!(snaps.len(), 2);
-    for s in snaps {
+    for status in [&s1, &s2] {
+        let s = snaps
+            .iter()
+            .find(|s| s["id"] == status["snapshot_id"])
+            .unwrap();
         let tags: Vec<&str> = s["tags"]
             .as_array()
             .unwrap()
@@ -246,7 +250,8 @@ fn full_cycle() {
             .map(|t| t.as_str().unwrap())
             .collect();
         assert!(tags.contains(&"hodd"));
-        assert!(tags.iter().any(|t| t.starts_with("hodd-run=")));
+        let expected_run_tag = format!("hodd-run={}", status["run_id"].as_str().unwrap());
+        assert!(tags.contains(&expected_run_tag.as_str()));
         assert_eq!(s["hostname"], "testhost");
     }
 
