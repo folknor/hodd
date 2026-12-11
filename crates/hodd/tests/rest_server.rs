@@ -307,7 +307,7 @@ vss = "off"
 
     restic(&restic_url, &d.join("pw"), &["check", "--read-data"]);
 
-    // The raw snapshot file keeps the run tag. rustic_core omits
+    // The raw snapshot file keeps the run tag. hodd-repo omits
     // summary.error_count when it is zero, so a clean run has no such field.
     let raw = restic(&restic_url, &d.join("pw"), &["cat", "snapshot", id]);
     let snap: Value = serde_json::from_slice(&raw.stdout).unwrap();
@@ -321,7 +321,7 @@ vss = "off"
         .collect();
     assert!(tags.contains(&format!("hodd-run={}", status["run_id"].as_str().unwrap()).as_str()));
 
-    // restic parses every tree hodd wrote (rustic_core patched with generic_attributes);
+    // restic parses every tree hodd wrote (hodd-repo's Node carries generic_attributes);
     // on Linux nodes carry no generic attributes.
     let ls = restic(&restic_url, &d.join("pw"), &["ls", "--json", id]);
     let lines: Vec<Value> = String::from_utf8(ls.stdout)

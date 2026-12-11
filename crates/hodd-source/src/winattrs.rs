@@ -25,7 +25,7 @@ pub const CREATION_TIME: &str = "windows.creation_time";
 pub const FILE_ATTRIBUTES: &str = "windows.file_attributes";
 pub const SECURITY_DESCRIPTOR: &str = "windows.security_descriptor";
 
-/// The generic attributes map as stored on a rustic_core `Node`.
+/// The generic attributes map as stored on a hodd-repo `Node`.
 pub type GenericAttributes = BTreeMap<String, Box<RawValue>>;
 
 /// restic's `data.WindowsAttributes`.
@@ -149,7 +149,7 @@ pub struct WinMeta {
 }
 
 impl WinMeta {
-    /// The EAs in node JSON form (restic: name plus base64 value). rustic_core does not
+    /// The EAs in node JSON form (restic: name plus base64 value). hodd-repo does not
     /// export its `ExtendedAttribute` type, so `Metadata::extended_attributes` is filled by
     /// deserialising this.
     #[must_use]
@@ -315,7 +315,7 @@ mod tests {
             meta.extended_attributes_json().to_string(),
             r#"[{"name":"USER.A","value":"aGVsbG8="},{"name":"B�","value":""}]"#
         );
-        let m: rustic_core::repofile::Metadata = serde_json::from_value(
+        let m: hodd_repo::repofile::Metadata = serde_json::from_value(
             serde_json::json!({"extended_attributes": meta.extended_attributes_json()}),
         )
         .unwrap();

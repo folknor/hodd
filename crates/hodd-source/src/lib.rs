@@ -1,4 +1,4 @@
-//! hodd's backup source for rustic_core (docs/design.md §2).
+//! hodd's backup source for hodd-repo (docs/design.md §2).
 //!
 //! [`ShadowSource`] walks the configured roots in **original-path space** (`C:\...`) and asks a
 //! [`Resolver`] where each directory is actually read from: the live volume in M1

@@ -1,6 +1,6 @@
 //! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive` (docs/design.md §2).
 //!
-//! Iterator contract (rustic_core `archiver/tree.rs`, `archiver/parent.rs`): depth-first,
+//! Iterator contract (hodd-repo `archiver/tree.rs`, `archiver/parent.rs`): depth-first,
 //! each subtree contiguous, a directory before its descendants, logical paths unique,
 //! siblings in `Path` order. Roots are sorted and non-overlapping ([`crate::roots`]).
 
@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use rustic_core::jiff::Timestamp;
-use rustic_core::repofile::{Metadata, Node, NodeType};
-use rustic_core::{
+use hodd_repo::jiff::Timestamp;
+use hodd_repo::repofile::{Metadata, Node, NodeType};
+use hodd_repo::{
     ErrorKind, ReadSource, ReadSourceEntry, ReadSourceOpen, RusticError, RusticResult,
 };
 
@@ -26,7 +26,7 @@ use crate::sys::{self, FileId, Kind, Stat};
 const MAX_NOTES: usize = 100;
 
 /// Warnings collected during the walk (blocked mounts, metadata-only entries). Errors go
-/// through rustic_core's error count instead.
+/// through hodd-repo's error count instead.
 #[derive(Debug, Clone, Default)]
 pub struct Notes(Arc<Mutex<NotesInner>>);
 
@@ -279,7 +279,7 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     /// Handles a directory: resolves, lists and pushes it, and returns its entry
-    /// (`emit = false` for a volume root, which rustic synthesises). `at` is the parent
+    /// (`emit = false` for a volume root, which hodd-repo synthesises). `at` is the parent
     /// directory, the name and the read path the parent leads to.
     fn dir(
         &mut self,
@@ -402,7 +402,7 @@ impl<R: Resolver> ShadowWalk<R> {
 
     fn root(&mut self, original: PathBuf) -> Option<Item> {
         if original.parent().is_none() {
-            // Volume root (`C:\`, or `/` on Unix): rustic synthesises its node; like restic,
+            // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
             // volume roots get no metadata of their own.
             return self.dir(original, None, true, None);
         }

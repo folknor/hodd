@@ -9,8 +9,8 @@ struct Stderr {
 
 impl Log for Stderr {
     fn enabled(&self, m: &Metadata<'_>) -> bool {
-        // rustic_core is chatty at info; keep it at warn unless asked for debug.
-        let floor = if m.target().starts_with("rustic") && self.level < LevelFilter::Debug {
+        // hodd-repo is chatty at info; keep it at warn unless asked for debug.
+        let floor = if m.target().starts_with("hodd_repo") && self.level < LevelFilter::Debug {
             LevelFilter::Warn
         } else {
             self.level

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustic_core::repofile::NodeType;
+use hodd_repo::repofile::NodeType;
 
 use super::{FileId, Kind, Names, Stat};
 use crate::mode::{

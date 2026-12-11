@@ -4,18 +4,18 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
-use rustic_core::{
+use hodd_repo::{
     BackupOptions, ParentOptions, Progress, ProgressBars, ProgressType, RusticProgress,
     SnapshotOptions,
 };
+use hodd_source::{ExcludeSet, LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
 use crate::protocol::{ArtifactCheck, FatalKind, Job, Msg, ResolverSpec, Summary, WorkerResult};
 use crate::status::MAX_ERRORS;
 
 /// Collects the archiver's per-entry error messages (they are also counted in
-/// `summary.error_count` by rustic_core).
+/// `summary.error_count` by hodd-repo).
 #[derive(Debug, Clone, Default)]
 struct Errors(Arc<Mutex<Vec<String>>>);
 
@@ -160,7 +160,7 @@ fn execute(job: &Job) -> Exit {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
-    // Never rustic's own parent selection: explicit id or none (design §6.2 step 5).
+    // Never hodd-repo's own parent selection: explicit id or none (design §6.2 step 5).
     let parent_opts = match &job.parent {
         Some(id) => ParentOptions::default().parents(vec![id.clone()]),
         None => ParentOptions::default().force(true),
@@ -175,7 +175,7 @@ fn execute(job: &Job) -> Exit {
         Ok(s) => s,
         Err(e) => return fatal(FatalKind::Other, e.display_log()),
     };
-    // Full ids: rustic's `Display` for ids is the 8-character short form.
+    // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
     if let Some(id) = &snapshot_id {
         send(&Msg::Committed {
@@ -227,7 +227,7 @@ fn execute(job: &Job) -> Exit {
     Exit::Ok
 }
 
-fn check_artifacts(job: &Job, snap: &rustic_core::repofile::SnapshotFile) -> Vec<ArtifactCheck> {
+fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<ArtifactCheck> {
     let fail = |problem: String| -> Vec<ArtifactCheck> {
         job.artifacts
             .iter()
@@ -243,7 +243,7 @@ fn check_artifacts(job: &Job, snap: &rustic_core::repofile::SnapshotFile) -> Vec
         &job.repository_options,
         &job.password,
         job.cache_dir.clone(),
-        rustic_core::NoProgressBars,
+        hodd_repo::NoProgressBars,
     )
     .map_err(|(_, m)| m)
     .and_then(|r| r.to_indexed_ids().map_err(|e| e.display_log()))

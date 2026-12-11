@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use rustic_core::jiff::{Timestamp, Zoned};
-use rustic_core::repofile::SnapshotFile;
+use hodd_repo::jiff::{Timestamp, Zoned};
+use hodd_repo::repofile::SnapshotFile;
 
 use crate::config::{Config, HookWhen, OnFailure, VssMode};
 use crate::exit::Exit;
@@ -179,7 +179,7 @@ impl Run<'_> {
             &cfg.repository.options,
             &password,
             Some(cfg.cache_dir()),
-            rustic_core::NoProgressBars,
+            hodd_repo::NoProgressBars,
         ) {
             Ok(repo) => match repo.get_all_snapshots() {
                 Ok(s) => Some(s),

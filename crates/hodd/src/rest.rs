@@ -13,14 +13,14 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use bytes::Bytes;
+use hodd_repo::{
+    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
+};
 use log::{trace, warn};
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::{Body, Client};
 use reqwest::header::CONTENT_LENGTH;
-use rustic_core::{
-    BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
-};
 use serde::Deserialize;
 
 const DEFAULT_RETRY: usize = 5;

@@ -1,0 +1,164 @@
+[package]
+name = "hodd-repo"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0 OR MIT"
+authors = ["the rustic-rs team", "hodd authors"]
+description = "Restic-format repository access for hodd: a fork of rustic_core 0.14.0 plus rustic_backend 0.8.0's local backend"
+publish = false
+
+[lib]
+doctest = true
+
+[features]
+default = []
+cli = ["merge", "clap"]
+merge = ["dep:conflate"]
+clap = ["dep:clap"]
+
+[dependencies]
+# errors
+displaydoc = "0.2.5"
+thiserror.workspace = true
+
+# macros
+derive_more = { version = "2.1.1", features = ["add", "constructor", "display", "debug", "from", "deref", "from_str"] }
+derive_setters = "0.1.9"
+
+# logging
+log.workspace = true
+
+# parallelize
+crossbeam-channel = "0.5.15"
+pariter = "0.6.0"
+rayon = "1.11.0"
+
+# crypto
+aes256ctr_poly1305aes = { version = "0.2.1", features = ["std"] }
+rand = "0.10.0"
+scrypt = { version = "0.12.0", default-features = false }
+
+# serialization / packing
+binrw = "0.15.0"
+hex = { version = "0.4.3", features = ["serde"] }
+integer-sqrt = "0.1.5"
+rustic_cdc = "0.3.1"
+serde = { version = "1.0.228" }
+serde-aux = { version = "4.7.0", default-features = false }
+serde_derive = "1.0.228"
+serde_json.workspace = true
+serde_with = { version = "3.21.0", features = ["base64"] }
+
+# local source/destination
+cached = { version = "2.0.2", default-features = false, features = ["proc_macro"] }
+dunce = "1.0.5"
+filetime = "0.2.27"
+ignore = "0.4.25"
+path-dedot = "4.0.1"
+same-file = "1.0.6"
+walkdir = "2.5.0"
+
+# local backend (from rustic_backend)
+aho-corasick = "1.1.3"
+strum = { version = "0.28.0", features = ["derive"] }
+
+# cache
+cachedir = "0.3.1"
+dirs = "7.0.0"
+
+# cli support
+clap = { version = "4.5.57", optional = true, features = ["derive", "env", "wrap_help"] }
+conflate = { version = "0.3.3", optional = true }
+
+# vfs support
+runtime-format = "0.1.3"
+
+# other dependencies
+backon = "1.6.0"
+bytes.workspace = true
+bytesize = "2.3.1"
+ecow = "0.3.0"
+enum-map = "2.7.3"
+enumset = { version = "1.1.10", features = ["serde"] }
+gethostname = "1.1.0"
+itertools = "0.15.0"
+jiff.workspace = true
+lockable = { version = "0.2.0", default-features = false }
+quick_cache = "0.7.0"
+sha2 = "0.11.0"
+shell-words = "1.1.1"
+smallvec = { version = "1.15.1", features = ["union"] }
+zstd = "0.14.3"
+
+[target.'cfg(not(windows))'.dependencies]
+# Unix-only users here; upstream declared it for every target.
+nix = { version = "0.32.0", default-features = false, features = ["user", "fs"] }
+
+[target.'cfg(not(any(windows, target_os="openbsd")))'.dependencies]
+xattr = "1"
+
+[dev-dependencies]
+anyhow.workspace = true
+flate2 = "1.1.9"
+globset.workspace = true
+insta = { version = "1.46.3", features = ["redactions", "ron"] }
+mockall = "0.15"
+pretty_assertions = "1.4.1"
+proptest = { version = "1.10.0", default-features = false, features = ["std"] }
+rstest = "0.28.0"
+tar = "0.4.44"
+tempfile.workspace = true
+toml.workspace = true
+
+# Upstream rustic_core's lint set, kept with the code.
+[lints.clippy]
+cast_lossless = "warn"
+default_trait_access = "warn"
+doc_markdown = "warn"
+enum_glob_use = "warn"
+literal_string_with_formatting_args = "allow"
+manual_string_new = "warn"
+match_same_arms = "warn"
+missing_const_for_fn = "allow"
+module_name_repetitions = "allow"
+needless_raw_string_hashes = "allow"
+redundant_pub_crate = "allow"
+semicolon_if_nothing_returned = "warn"
+trivially_copy_pass_by_ref = "warn"
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+
+[lints.rust]
+dead_code = "warn"
+improper_ctypes = "warn"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+non_shorthand_field_patterns = "warn"
+overflowing_literals = "warn"
+path_statements = "warn"
+patterns_in_fns_without_body = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unconditional_recursion = "warn"
+unreachable_pub = "allow"
+unsafe_code = "forbid"
+unused_allocation = "warn"
+unused_comparisons = "warn"
+unused_extern_crates = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_parens = "warn"
+unused_qualifications = "warn"
+unused_results = "warn"
+while_true = "warn"
+bad_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused = { level = "warn", priority = -1 }
+
+[lints.rustdoc]
+private_intra_doc_links = "allow"

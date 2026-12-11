@@ -5,13 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
-use rustic_backend::BackendOptions;
-use rustic_core::repofile::NodeType;
-use rustic_core::{
+use hodd_repo::backends::BackendOptions;
+use hodd_repo::repofile::NodeType;
+use hodd_repo::{
     BackupOptions, ConfigOptions, Credentials, KeyOptions, ParentOptions, ReadSource, Repository,
     RepositoryOptions, SnapshotOptions,
 };
+use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
 
 fn fixture() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();

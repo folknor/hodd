@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use rustic_backend::BackendOptions;
-use rustic_core::{
+use hodd_repo::backends::BackendOptions;
+use hodd_repo::{
     Credentials, OpenStatus, ProgressBars, Repository, RepositoryBackends, RepositoryOptions,
     RusticError, WriteBackend,
 };
@@ -14,7 +14,7 @@ use rustic_core::{
 use crate::exit::Exit;
 use crate::rest::{Probe, RestBackend, probe_config, redact};
 
-/// `rest:...` goes to hodd's REST backend, anything else to rustic_backend's local one.
+/// `rest:...` goes to hodd's REST backend, anything else to hodd-repo's local one.
 pub fn backends(url: &str, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
     if let Some(rest) = url.strip_prefix("rest:") {
         let be: Arc<dyn WriteBackend> =

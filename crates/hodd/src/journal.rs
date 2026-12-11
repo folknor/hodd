@@ -49,7 +49,7 @@ impl Entry {
         Self {
             run_id: run_id.to_string(),
             state,
-            time: rustic_core::jiff::Timestamp::now().to_string(),
+            time: hodd_repo::jiff::Timestamp::now().to_string(),
             snapshot_id: None,
             quality: None,
             reconciled: false,

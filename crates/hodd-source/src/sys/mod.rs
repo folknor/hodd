@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use rustic_core::repofile::NodeType;
+use hodd_repo::repofile::NodeType;
 
 #[cfg(windows)]
 mod windows;

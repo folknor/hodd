@@ -22,7 +22,7 @@ Other Windows versions and aarch64 are untested, not refused.
 
 ## 1. Licence and provenance
 
-- Crate licence: `MIT OR Apache-2.0` (matches windows-rs; can go upstream into rustic).
+- Crate licence: `MIT OR Apache-2.0` (matches windows-rs).
 - restic `internal/fs/vss_windows.go` (BSD-2-Clause) may be ported. If code is taken (not
   only ideas), carry restic's full BSD-2 notice (copyright, conditions, disclaimer) in
   `crates/hodd-vss/NOTICE` and reference it from the crate README. Preferred: build the

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rustic_core::{ConfigOptions, Credentials, KeyOptions, Repository};
+use hodd_repo::{ConfigOptions, Credentials, KeyOptions, Repository};
 
 use crate::cli::{Cli, Command, PasswordAction};
 use crate::config::Config;
@@ -89,12 +89,12 @@ fn status(path: &Path, json: bool, max_age: Option<&str>) -> Result<Exit> {
     let Some(last) = &st.last_success else {
         return Ok(Exit::Fatal);
     };
-    let t: rustic_core::jiff::Timestamp = last
+    let t: hodd_repo::jiff::Timestamp = last
         .time
         .parse()
         .with_context(|| format!("last_success time `{}`", last.time))?;
-    let age = rustic_core::jiff::Timestamp::now().duration_since(t);
-    let max = rustic_core::jiff::SignedDuration::try_from(max)?;
+    let age = hodd_repo::jiff::Timestamp::now().duration_since(t);
+    let max = hodd_repo::jiff::SignedDuration::try_from(max)?;
     Ok(if age <= max { Exit::Ok } else { Exit::Fatal })
 }
 
@@ -148,7 +148,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         &cfg.repository.options,
         &pw,
         Some(cfg.cache_dir()),
-        rustic_core::NoProgressBars,
+        hodd_repo::NoProgressBars,
     ) {
         Ok(r) => r,
         Err((code, msg)) => {

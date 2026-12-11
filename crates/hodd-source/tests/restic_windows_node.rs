@@ -1,10 +1,10 @@
 //! restic-format Windows nodes (fixture hand-built from restic's own test data:
 //! security descriptors from `internal/fs/sd_windows_test_helpers.go`, layout per
-//! `internal/data/node.go`) decode into rustic_core nodes and re-encode byte for byte,
+//! `internal/data/node.go`) decode into hodd-repo nodes and re-encode byte for byte,
 //! and hodd's codec reads and writes their generic attributes exactly.
 
+use hodd_repo::repofile::Node;
 use hodd_source::winattrs::WindowsAttributes;
-use rustic_core::repofile::Node;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -16,7 +16,7 @@ struct Tree<'a> {
     nodes: Vec<&'a RawValue>,
 }
 
-/// Replaces the value of each time field in `json` by the one in `from`: rustic writes
+/// Replaces the value of each time field in `json` by the one in `from`: hodd-repo writes
 /// times in the local zone, so only their instant is compared (separately).
 fn with_times_of(json: &str, from: &str) -> String {
     let mut out = json.to_owned();
@@ -43,7 +43,7 @@ fn restic_windows_nodes_round_trip() {
         let node: Node = serde_json::from_str(raw).unwrap();
         assert!(!node.generic_attributes.is_empty(), "{raw}");
 
-        // rustic_core keeps restic's field order and raw values: byte-identical.
+        // hodd-repo keeps restic's field order and raw values: byte-identical.
         let out = serde_json::to_string(&node).unwrap();
         assert_eq!(with_times_of(&out, raw), raw);
         let again: Node = serde_json::from_str(&out).unwrap();

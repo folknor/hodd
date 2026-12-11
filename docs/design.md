@@ -4,17 +4,20 @@ Backup tool for the Windows servers. Requirements: `~/Projects/mgmt/docs/backup-
 §3, option B in §7, deployment in §8. The VSS requester is designed separately in
 [design-vss.md](design-vss.md) (`hodd-vss`); this document only uses its public API.
 
-Guiding goal: **repositories stay restic format so restic can restore them, and the work
-can go upstream to rustic.**
+Guiding goal: **repositories stay restic format so restic can restore them.**
 
 Every substantive decision here was argued with codex (read-only reviewer) over three
 rounds; §13 records the disagreements and how they were resolved. File references point
-into `research/` (rustic_core 0.14.0, restic, rest-server).
+into `research/` (rustic_core 0.14.0, restic, rest-server) unless they name a hodd crate.
 
-## 1. Shape: a binary on rustic_core as a library
+## 1. Shape: a binary on its own fork of rustic_core
 
-hodd is its own binary that depends on `rustic_core` and `rustic_backend` from crates.io.
-It is not a fork of rustic (the CLI), and not a shim that runs restic/rustic.
+hodd is its own binary. Its repository layer is `crates/hodd-repo`, a hard fork of
+`rustic_core` 0.14.0 plus `rustic_backend` 0.8.0's local backend (provenance in that
+crate's README). The fork does not track upstream and nothing is offered back (owner's
+ruling, 2026-12-11: upstream carries a large backlog of open issues, PRs and RUSTSEC
+advisories). hodd is not a fork of rustic (the CLI), and not a shim that runs
+restic/rustic. The extension points below were found in rustic_core and carried over.
 
 The extension point, from the code:
 
@@ -48,11 +51,12 @@ Why not the alternatives:
   maintenance cost through control of traversal, recorded paths, metadata, orchestration
   and status, and none of that is available from outside a child process.
 - **Fork rustic (CLI):** we would carry its config/profile/TUI surface and rebase it
-  forever. Everything worth upstreaming (Windows source, generic attributes, locks) belongs
-  in rustic_core, and a CLI fork would need the same core work anyway. The only CLI piece
-  we want is hooks (`rustic/src/config/hooks.rs`, about 130 lines), and we reimplement it.
-- **Fork rustic_core:** not needed for M1/M2. M3 needs one small core change (§3). M4
-  needs locks (§7). Each is carried as a `[patch]` and offered upstream as its own PR (§9).
+  forever. The core work (Windows source, generic attributes, locks) lives in the
+  repository layer either way. The only CLI piece we want is hooks
+  (`rustic/src/config/hooks.rs`, about 130 lines), and we reimplement it.
+- **Depend on rustic_core from crates.io:** M1/M2 needed no core change, but M3 needs
+  `generic_attributes` (§3) and M4 needs locks (§7). These were first carried as a
+  `[patch.crates-io]` meant to go upstream; the core is now forked instead (above, §9).
 
 ## 2. Reading the source: `hodd-source`
 
@@ -207,10 +211,10 @@ before hashing and packing (`archiver/tree_archiver.rs:163-196`). The only exter
 would be to rebuild, hash, encrypt and repack trees and publish a second snapshot, which
 duplicates the storage pipeline. Rejected.
 
-**Core change (M3, upstream PR "node: preserve generic_attributes"):**
+**Core change (M3, "node: preserve generic_attributes"):**
 
 ```rust
-// rustic_core backend/node.rs, on Node (not Metadata)
+// hodd-repo backend/node.rs, on Node (not Metadata)
 #[serde(default, deserialize_with = "deserialize_default_from_null",
         skip_serializing_if = "BTreeMap::is_empty")]
 pub generic_attributes: BTreeMap<String, Box<serde_json::value::RawValue>>,
@@ -220,8 +224,8 @@ pub generic_attributes: BTreeMap<String, Box<serde_json::value::RawValue>>,
   re-serialised). `serde_json::Value` would normalise unknown values. `RawValue` is not
   `Eq`/`Ord`, so `Node`'s derived `PartialEq/Ord` become manual impls that compare the
   map as `(key, raw str)` lexically. `null` and absent both mean empty.
-- Opaque to rustic_core: no Windows knowledge in core.
-- Upstream benefit: rustic today silently **drops** restic's Windows attributes in any
+- Opaque to the core: no Windows knowledge there.
+- Without it, upstream rustic silently **drops** restic's Windows attributes in any
   command that deserialises and re-serialises trees (rewrite, repair, merge). `copy`
   copies tree blobs by id and is unaffected (`commands/copy.rs:118-168`).
 
@@ -248,7 +252,7 @@ attributed).
 
 **As built (M3):**
 
-- Core patch (`patches/rustic_core-generic-attributes.patch`): the field above, placed
+- Core change (in `hodd-repo`; first carried as a patch on rustic_core): the field above, placed
   between `meta` and `content`, which is where restic writes it, so a restic file or dir
   node re-encodes byte for byte (symlinks don't: rustic writes `linktarget` right after
   `type`, as before). Manual `PartialEq/Eq/PartialOrd/Ord` in field order. The insta
@@ -281,8 +285,7 @@ attributed).
 **Restore** of these attributes: restic (`nodeRestoreGenericAttributes`,
 `node_windows.go:191`) works as soon as the trees carry them. M3's acceptance gate is a
 restic restore on Windows that reproduces DACL/SACL/owner, attributes, creation time and
-EAs. A hodd restore that applies them is M6 and the natural upstream PR for rustic's
-`LocalDestination`.
+EAs. A hodd restore that applies them is M6, on `hodd-repo`'s `LocalDestination`.
 
 ## 4. Configuration
 
@@ -621,14 +624,14 @@ insertion string for any id.
   so a lost reply followed by a retry **surfaces as a failure**. For a pack or index that
   fails the run (the next run re-uploads under new ids). For the snapshot file it means
   `commit = unknown` and the run-tag reconciliation. The lost-reply test expects exactly
-  that. Teaching rustic_backend to treat 403-on-retry as success (after checking the
-  stored content matches) would be another upstream PR.
+  that. Teaching the REST backend to treat 403-on-retry as success (after checking the
+  stored content matches) is possible now that hodd owns it.
 - Repository-missing classification: rustic_backend's config probe throws the HTTP status
   away (`rest.rs:235-249`). Before opening, hodd's supervisor makes its own `HEAD
   <url>/config` with the same credentials and classifies 404 → exit 10, 401/403 → 1,
   other → 1. The race between that probe and the open only matters if the repo is
   deleted in between, which append-only rules out.
-- **rustic_core writes no lock files** (`backend.rs:50`: `FileType` has no lock variant).
+- **hodd-repo (like rustic_core) writes no lock files** (`backend.rs:50`: `FileType` has no lock variant).
   So restic's prune can't see a hodd backup, and a backup that runs during prune can
   dedup against blobs prune is deleting, which leaves a snapshot pointing at missing data.
   Until M4:
@@ -639,8 +642,8 @@ insertion string for any id.
     on the dataset, then starts rest-server again. A client that survived the outage with
     an index loaded before prune is the residual risk; max-runtime plus the task's
     "do not start a new instance / don't run late" settings close it.
-- **M4:** restic-compatible locks in rustic_core (`FileType::Lock`, create/refresh/remove,
-  honour exclusive locks), as an upstream PR, so the window becomes defence in depth.
+- **M4:** restic-compatible locks in hodd-repo (`FileType::Lock`, create/refresh/remove,
+  honour exclusive locks), so the window becomes defence in depth.
 - Prune/forget/check run on speilegg with restic (or rustic) and credentials that never
   touch Windows.
 
@@ -669,6 +672,7 @@ hodd/
   Cargo.lock                  # committed
   crates/
     hodd/                     # bin: cli, config, supervisor, worker, hooks, status, dpapi, eventlog, privileges
+    hodd-repo/                # lib: restic-format repository, archiver, local backend (fork of rustic_core)
     hodd-source/              # lib: ShadowSource, excludes+presets, path roots, winattrs (pure), win::meta (cfg(windows))
     hodd-vss/                 # lib: VSS requester (design-vss.md)
   tools/vss-bindgen/          # per design-vss.md
@@ -677,7 +681,7 @@ hodd/
   tests/                      # Linux integration: rest-server --append-only + restic
 ```
 
-There are three crates on purpose. Excludes stay next to path translation, where the
+Besides the forked `hodd-repo`, there are three crates on purpose. Excludes stay next to path translation, where the
 original-path semantics are defined. The pure `winattrs` codec is a module kept apart from
 the `cfg(windows)` collection. Pull it into its own crate only once a restore or an
 upstream consumer needs it.
@@ -687,15 +691,14 @@ manifests:
 
 | crate | version | use |
 |---|---|---|
-| rustic_core | 0.14.0 | repository, archiver |
-| rustic_backend | 0.8.0, `default-features = false` (no `rest`) | local backend only (tests) |
+| hodd-repo | workspace crate (fork of rustic_core 0.14.0 + rustic_backend 0.8.0's local backend) | repository, archiver, local backend |
 | reqwest | 0.13.2, `blocking`, `json`, `rustls-no-provider` | hodd's own REST backend and config probe |
 | rustls | 0.23, `ring` (no default features) | TLS provider, installed explicitly |
 | clap | 4.5.57, `derive` | CLI |
 | serde / serde_json | 1.0.228 / 1.0.149 (`raw_value`) | config, status, job pipe, generic attrs |
 | toml | 1.0.3 | config |
 | globset | 0.4.18 | excludes |
-| jiff | rustic_core's re-export (0.2 in the published 0.14.0) | times |
+| jiff | 0.2.46, `logging`, `serde` (what rustic_core 0.14.0 used) | times |
 | anyhow / thiserror | 1.0.101 / 2.0.18 | errors |
 | log | 0.4.29 | logging |
 | uuid | 1, `v4` | run ids |
@@ -713,22 +716,18 @@ compiles C against Windows headers, so the `windows-msvc` lint sweep (clippy fro
 can't build it. `crates/hodd/src/rest.rs` is rustic_backend's `rest.rs` adapted
 (Apache-2.0 OR MIT, attributed): blocking reqwest, a plain retry loop, rustls with ring
 (deprecated in rustls 0.23.48 only for lacking post-quantum key exchange). It also
-carries the config probe that keeps the HTTP status (§7). rustic_core's own zstd-sys and
+carries the config probe that keeps the HTTP status (§7). hodd-repo's zstd-sys and
 ring still compile C in build scripts; the lint sweep stubs the target C compiler and
 archiver (`tools/lint-stub-ar.sh`, see `brokkr.toml`), which is sound because a lint
 sweep never links. A real Windows build uses MSVC.
 
-From M3: at the workspace root,
-`[patch.crates-io] rustic_core = { path = "research/rustic_core-0.14.0-patched" }`
-(as built; a git fork is the alternative once there is one to point at). The tree is
-the published 0.14.0 source plus `patches/rustic_core-generic-attributes.patch`
-(committed); `research/` is gitignored and excluded from the workspace, and AGENTS.md
-says how to recreate it.
-rustic_backend 0.8.0 depends on `rustic_core = "0"`, so the patch applies to both and
-they share one set of types. After each lock update, check that the resolved graph has a
-single `rustic_core`, the patched one (in `Cargo.lock` its entry has no `source` line).
-Each core change (generic_attributes, locks) is its own upstream PR on the same patch
-line. The patch goes away when they land in a release.
+**The fork.** M3 first carried `generic_attributes` as a `[patch.crates-io]` on
+rustic_core 0.14.0, meant to go upstream. hodd now owns that code as `crates/hodd-repo`
+and depends on neither `rustic_core` nor `rustic_backend`: no patch, no gitignored
+source tree, and the lock resolves no package of either name. The crate keeps upstream's
+licence files and lint set; its README records the upstream commit and every change made
+since. Stock restic must still read what it writes: the interop test (`rest_server.rs`)
+is the proof after any change to it.
 
 ## 10. CLI
 
@@ -779,17 +778,17 @@ Restore: restic (or rustic) until M6.
    built), the shadow resolver in the job, writers and findings in status, the event log,
    handle-relative traversal (§2), `hodd vss-test`. The ordering, fallback and exit codes
    are tested on Linux through the fake provider.
-3. **M3: Windows metadata.** rustic_core `generic_attributes` patch (upstream PR), the
+3. **M3: Windows metadata.** `generic_attributes` on the core's `Node`, the
    winattrs codec, SD/attributes/creation time/EA collection. Acceptance gate: `restic
    restore` on Windows reproduces owner, DACL, SACL, attributes, creation time and EAs on
-   the deny-ACL and attribute fixtures. Built (§3 "As built"), with the patch kept in the
-   repo rather than a fork, no upstream PR yet; the Windows acceptance run is still open.
-4. **M4: locks.** restic-compatible locks in rustic_core (upstream PR). The maintenance
+   the deny-ACL and attribute fixtures. Built (§3 "As built"); the Windows acceptance run
+   is still open.
+4. **M4: locks.** restic-compatible locks in hodd-repo. The maintenance
    window stays as defence in depth.
 5. **M5: rollout.** Production repository per host, db → hsv-db → DCs (system state hook)
    → frafjord. Option A and Acronis stay until a whole-server restore from speilegg to a
    scratch VM has succeeded.
-6. **M6: hodd restore** applying generic attributes (upstream to `LocalDestination`).
+6. **M6: hodd restore** applying generic attributes (in hodd-repo's `LocalDestination`).
 
 ## 12. Testable on Linux
 
@@ -841,7 +840,7 @@ Round 1 (draft) → round 2 (resolutions) → round 3 (process model, parent, pa
 | 8 | restic Windows snapshots have inode 0, ctime = mtime → unsafe as parents | Explicit hodd-only parent via `ParentOptions.parents`, `force` otherwise (§6.2) |
 | 9 | DPAPI machine scope: any reader decrypts; constant entropy is no secret | Kept machine scope (ACL is the boundary, admins can be SYSTEM anyway); entropy dropped; ACL set before rename (§8) |
 | 10 | M1 too big; interop proof belonged earlier; `.bak` must be in the **committed** snapshot; VERIFYONLY ≠ CHECKDB | M1 shrunk, interop + CHECKDB in M1 acceptance, event log to M2, ACL round-trip gates M3 (§11) |
-| 11 | `[patch]` must yield one rustic_core for both crates | Pin by rev, commit lock, check the tree (§9) |
+| 11 | `[patch]` must yield one rustic_core for both crates | Pin by rev, commit lock, check the tree; since superseded by the fork (§9) |
 
 Round 4 (final pass over the rewritten doc) raised: lexical normalisation can't see
 aliases; ancestor-swap on live reads; use hodd-vss's `resolve`/`MountPolicy` names and
