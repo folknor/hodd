@@ -126,7 +126,7 @@ fn archive_records_original_paths() {
     let creds = Credentials::password("test");
     let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
         .unwrap()
-        .init(&creds, &KeyOptions::default(), &ConfigOptions::default())
+        .init("test", &KeyOptions::default(), &ConfigOptions::default())
         .unwrap()
         .to_indexed_ids()
         .unwrap();

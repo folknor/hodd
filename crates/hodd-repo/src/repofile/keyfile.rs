@@ -1,40 +1,33 @@
+use std::fmt::Write as _;
+
 use jiff::Zoned;
+use log::warn;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as, skip_serializing_none};
 
 use crate::{
-    backend::{FileType, ReadBackend},
-    crypto::{CryptoKey, aespoly1305::Key},
+    backend::{FILE_ID_MISMATCH, FileType, ReadBackend},
+    crypto::{
+        CryptoKey,
+        aespoly1305::{Key, framing_problem},
+    },
     error::{ErrorKind, RusticError, RusticResult},
+    id::Id,
     impl_repoid,
     repofile::{RepoFile, RusticTime},
 };
 
-/// [`KeyFileErrorKind`] describes the errors that can be returned for `KeyFile`s
-#[derive(thiserror::Error, Debug, displaydoc::Display)]
-#[non_exhaustive]
-pub enum KeyFileErrorKind {
-    /// conversion from `{from}` to `{to}` failed for `{x}` : `{source}`
-    ConversionFailed {
-        from: &'static str,
-        to: &'static str,
-        x: u32,
-        source: std::num::TryFromIntError,
-    },
-}
-
-pub(crate) type KeyFileResult<T> = Result<T, KeyFileErrorKind>;
+/// Error code of a key search that found no usable key and key files it could not use
+/// (damaged, misnamed, unsupported), or no key files at all.
+pub const KEY_FILES_UNUSABLE: &str = "C006";
+/// Error code of a key search in which the password opened key files, but the config does
+/// not authenticate under any master key they hold: the config is damaged, or the keys
+/// belong to another repository (e.g. strays of an interrupted `init`).
+pub const CONFIG_UNDER_NO_KEY: &str = "C007";
 
 pub(super) mod constants {
-    /// Returns the number of bits of the given type.
-    pub(super) const fn num_bits<T>() -> usize {
-        // Needed for MSRV 1.76
-        #![allow(unused_qualifications)]
-        std::mem::size_of::<T>() * 8
-    }
-
     /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p)` bytes.
     ///
     /// Key files are read from the backend before the password is checked, so their parameters
@@ -44,6 +37,9 @@ pub(super) mod constants {
     /// Maximum work for `scrypt` for a key file, i.e. `128 * r * N * p`. The runtime grows linearly
     /// with it; keys created by rustic or restic need about `2^27`, i.e. less than a second.
     pub(super) const MAX_SCRYPT_WORK: u128 = 1 << 32;
+
+    /// Salt length restic requires (and writes).
+    pub(super) const SALT_LEN: usize = 64;
 }
 
 impl_repoid!(KeyId, FileType::Key);
@@ -93,115 +89,89 @@ impl RepoFile for KeyFile {
     type Id = KeyId;
 }
 
+/// What a password does to one key file.
+enum Unwrapped {
+    /// The password opens it; the master key it holds.
+    Opened(Key),
+    /// The file is well-formed and the password does not authenticate it.
+    Rejected,
+    /// The file cannot be used, whatever the password; why.
+    Unusable(String),
+}
+
 impl KeyFile {
-    /// Generate a Key using the key derivation function from [`KeyFile`] and a given password
-    ///
-    /// # Arguments
-    ///
-    /// * `passwd` - The password to use for the key derivation function
-    ///
-    /// # Errors
-    ///
-    /// * If the parameters of the key derivation function are invalid
-    /// * If the parameters of the key derivation function exceed the memory or work limits
-    /// * If the output length of the key derivation function is invalid
-    ///
-    /// # Returns
-    ///
-    /// The generated key
-    pub fn kdf_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Key> {
+    /// Why this key file cannot be used whatever the password, checked before `scrypt` runs:
+    /// restic's checks (only `scrypt`, a 64-byte salt, `N` a power of two above 1, framed
+    /// data) plus hodd's resource limits for `scrypt`.
+    fn envelope_problem(&self) -> Option<String> {
+        if self.kdf != "scrypt" {
+            return Some(format!(
+                "its key derivation function `{}` is not supported (only scrypt)",
+                self.kdf
+            ));
+        }
+        if self.salt.len() != constants::SALT_LEN {
+            return Some(format!(
+                "its salt is {} bytes, not {}",
+                self.salt.len(),
+                constants::SALT_LEN
+            ));
+        }
+        if self.n < 2 || !self.n.is_power_of_two() || self.r == 0 || self.p == 0 {
+            return Some(format!(
+                "its scrypt parameters N = {}, r = {}, p = {} are invalid",
+                self.n, self.r, self.p
+            ));
+        }
         // scrypt allocates `128 * r * (N + p)` bytes and its runtime grows with `128 * r * N * p`
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
-        if n == 0
-            || 128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY
+        if 128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY
             || 128 * r * n * p > constants::MAX_SCRYPT_WORK
         {
-            return Err(RusticError::new(
-                ErrorKind::Key,
-                "The scrypt parameters N = `{n}`, r = `{r}`, p = `{p}` of the key file are invalid or exceed the supported limits. Please check the key file.",
-            )
-            .attach_context("n", self.n.to_string())
-            .attach_context("r", self.r.to_string())
-            .attach_context("p", self.p.to_string()));
+            return Some(format!(
+                "its scrypt parameters N = {}, r = {}, p = {} exceed hodd's resource limits \
+                 (stock restic may still open it)",
+                self.n, self.r, self.p
+            ));
         }
-
-        let params = Params::new(
-            log_2(self.n).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Calculating log2 failed. Please check the key file and password.",
-                    err,
-                )
-            })?,
-            self.r,
-            self.p,
-        )
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Key,
-                "Invalid scrypt parameters. Please check the key file and password.",
-                err,
-            )
-        })?;
-
-        let mut key = [0; 64];
-        scrypt::scrypt(passwd.as_ref(), &self.salt, &params, &mut key).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Key,
-                "Output length invalid. Please check the key file and password.",
-                err,
-            )
-        })?;
-
-        Ok(Key::from_slice(&key))
+        framing_problem(&self.data).map(|problem| format!("its encrypted master key {problem}"))
     }
 
-    /// Extract a key from the data of the [`KeyFile`] using the given key.
-    /// The key usually should be the key generated by [`kdf_key()`](Self::kdf_key)
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key to use for decryption
+    /// Tries the password on this key file.
     ///
     /// # Errors
     ///
-    /// * If the data could not be deserialized
-    ///
-    /// # Returns
-    ///
-    /// The extracted key
-    pub fn key_from_data(&self, key: &Key) -> RusticResult<Key> {
-        let dec_data = key.decrypt_data(&self.data)?;
+    /// * If `scrypt` fails on parameters that passed the checks (an internal error).
+    fn unwrap_master_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Unwrapped> {
+        if let Some(problem) = self.envelope_problem() {
+            return Ok(Unwrapped::Unusable(problem));
+        }
+        // `n` is a power of two, so `ilog2` is exact (and below 32)
+        let log_n = u8::try_from(self.n.ilog2()).map_err(|err| {
+            RusticError::with_source(ErrorKind::Internal, "log2 of N does not fit u8.", err)
+        })?;
+        let params = Params::new(log_n, self.r, self.p).map_err(|err| {
+            RusticError::with_source(ErrorKind::Internal, "Invalid scrypt parameters.", err)
+        })?;
+        let mut user_key = [0; 64];
+        scrypt::scrypt(passwd.as_ref(), &self.salt, &params, &mut user_key).map_err(|err| {
+            RusticError::with_source(ErrorKind::Internal, "scrypt output length invalid.", err)
+        })?;
 
-        let key = serde_json::from_slice::<MasterKey>(&dec_data)
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Key,
-                    "Deserializing master key from slice failed. Please check the key file.",
-                    err,
-                )
-            })?
-            .key();
-
-        Ok(key)
-    }
-
-    /// Extract a key from the data of the [`KeyFile`] using the key
-    /// from the derivation function in combination with the given password.
-    ///
-    /// # Arguments
-    ///
-    /// * `passwd` - The password to use for the key derivation function
-    ///
-    /// # Errors
-    ///
-    /// * If the parameters of the key derivation function are invalid
-    ///
-    /// # Returns
-    ///
-    /// The extracted key
-    pub fn key_from_password(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Key> {
-        self.key_from_data(&self.kdf_key(passwd)?)
+        // The framing was checked, so the only failure left is authentication (C001).
+        let Ok(plain) = Key::from_slice(&user_key).decrypt_data(&self.data) else {
+            return Ok(Unwrapped::Rejected);
+        };
+        let master = match serde_json::from_slice::<MasterKey>(&plain) {
+            Ok(master) => master.key(),
+            Err(err) => Err(format!("is not valid JSON ({err})")),
+        };
+        Ok(match master {
+            Ok(key) => Unwrapped::Opened(key),
+            Err(problem) => Unwrapped::Unusable(format!(
+                "the password authenticates it, but the master key it holds {problem}"
+            )),
+        })
     }
 
     /// Generate a new [`KeyFile`] from a given key and password.
@@ -231,7 +201,7 @@ impl KeyFile {
     ) -> RusticResult<Self> {
         let masterkey = MasterKey::from_key(key);
         let params = Params::RECOMMENDED;
-        let mut salt = vec![0; 64];
+        let mut salt = vec![0; constants::SALT_LEN];
         rng().fill_bytes(&mut salt);
 
         let mut key = [0; 64];
@@ -268,69 +238,6 @@ impl KeyFile {
             salt,
         })
     }
-
-    /// Get a [`KeyFile`] from the backend
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to use
-    /// * `id` - The id of the [`KeyFile`]
-    ///
-    /// # Errors
-    ///
-    /// * If the [`KeyFile`] could not be deserialized/read from the backend
-    ///
-    /// # Returns
-    ///
-    /// The [`KeyFile`] read from the backend
-    fn from_backend<B: ReadBackend>(be: &B, id: &KeyId) -> RusticResult<Self> {
-        // Not yet checked against its id (`read_full_verified`), unlike every other
-        // repository file except the config. Stock restic checks key files too, and a
-        // key's MAC covers only the encrypted master key, not the file name. Checking here
-        // needs a decision in `find_key_in_backend` first: today the scan skips only
-        // wrong-key errors (C001), so a misnamed key would abort the scan instead of
-        // being skipped and reported.
-        let data = be.read_full(FileType::Key, id)?;
-
-        serde_json::from_slice(&data).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Key,
-                "Couldn't deserialize the data for key `{key_id}`.",
-                err,
-            )
-            .attach_context("key_id", id.to_string())
-        })
-    }
-}
-
-/// Calculate the logarithm to base 2 of the given number
-///
-/// # Arguments
-///
-/// * `x` - The number to calculate the logarithm to base 2 of
-///
-/// # Errors
-///
-/// * If the conversion from `u32` to `u8` failed
-///
-/// # Returns
-///
-/// The logarithm to base 2 of the given number
-fn log_2(x: u32) -> KeyFileResult<u8> {
-    assert!(x > 0);
-    Ok(u8::try_from(constants::num_bits::<u32>()).map_err(|err| {
-        KeyFileErrorKind::ConversionFailed {
-            from: "usize",
-            to: "u8",
-            x,
-            source: err,
-        }
-    })? - u8::try_from(x.leading_zeros()).map_err(|err| KeyFileErrorKind::ConversionFailed {
-        from: "u32",
-        to: "u8",
-        x,
-        source: err,
-    })? - 1)
 }
 
 /// The mac of a [`Key`]
@@ -391,67 +298,375 @@ impl MasterKey {
         }
     }
 
-    /// Get the [`Key`] from the [`MasterKey`]
-    pub(crate) fn key(&self) -> Key {
-        Key::from_keys(&self.encrypt, &self.mac.k, &self.mac.r)
+    /// Get the [`Key`] from the [`MasterKey`], or why it is not a valid key: its parts
+    /// must be 32, 16 and 16 bytes, and none all zero (restic's validity rule).
+    pub(crate) fn key(&self) -> Result<Key, String> {
+        let parts = [
+            ("encryption key", &self.encrypt, 32),
+            ("MAC k", &self.mac.k, 16),
+            ("MAC r", &self.mac.r, 16),
+        ];
+        for (name, part, len) in parts {
+            if part.len() != len {
+                return Err(format!("has a {}-byte {name}, not {len} bytes", part.len()));
+            }
+            if part.iter().all(|b| *b == 0) {
+                return Err(format!("has an all-zero {name}"));
+            }
+        }
+        Ok(Key::from_keys(&self.encrypt, &self.mac.k, &self.mac.r))
     }
 }
 
-/// Get a [`KeyFile`] from the backend
+/// Finds the key that opens the repository: a key file the password opens whose master key
+/// authenticates `config` (the stored config file).
 ///
-/// # Arguments
+/// Every listed key file is considered, not only the first one the password opens: a
+/// stray key (left by an interrupted or losing `init` of an older version, or written by
+/// another tool) can hold another master key. Key files are read checked against their id
+/// (as restic does), and a file that cannot be a key whatever the password (misnamed,
+/// malformed, unsupported parameters, a master key that is not valid) is skipped and
+/// reported rather than ending the search. Backend errors end it: a transient failure must
+/// not turn into a verdict about the password.
 ///
-/// * `be` - The backend to use
-/// * `id` - The id of the [`KeyFile`]
-/// * `passwd` - The password to use
+/// The key files passed over on the way are returned, for [`FoundKey::warn_passed_over`]
+/// once the repository has opened.
 ///
 /// # Errors
 ///
-// TODO!: Add errors!
-pub(crate) fn key_from_backend<B: ReadBackend>(
+/// * If `config` cannot be a ciphertext (too short, zero nonce).
+/// * If listing or reading key files fails.
+/// * If the password opens key files but `config` authenticates under none of them (code
+///   [`CONFIG_UNDER_NO_KEY`]), naming them and every unusable key file.
+/// * If there are no key files, or no key opened and some key files are unusable (code
+///   [`KEY_FILES_UNUSABLE`]), naming them.
+/// * If every key file was well-formed and rejected the password (code `C002`).
+pub(crate) fn find_key<B: ReadBackend>(
     be: &B,
-    id: &KeyId,
     passwd: &impl AsRef<[u8]>,
-) -> RusticResult<Key> {
-    KeyFile::from_backend(be, id)?.key_from_password(passwd)
-}
+    config: &[u8],
+) -> RusticResult<FoundKey> {
+    check_config_framing(config)?;
 
-/// Find a [`KeyFile`] in the backend that fits to the given password and return the contained key.
-/// If a key hint is given, only this key is tested.
-/// This is recommended for a large number of keys.
-///
-/// # Arguments
-///
-/// * `be` - The backend to use
-/// * `passwd` - The password to use
-/// * `hint` - The key hint to use
-///
-/// # Errors
-///
-/// * If no suitable key was found
-///
-/// # Returns
-///
-/// The found key
-pub(crate) fn find_key_in_backend<B: ReadBackend>(
-    be: &B,
-    passwd: &impl AsRef<[u8]>,
-    hint: Option<&KeyId>,
-) -> RusticResult<(Key, KeyId)> {
-    if let Some(id) = hint {
-        Ok((key_from_backend(be, id, passwd)?, *id))
-    } else {
-        for id in be.list(FileType::Key)? {
-            match key_from_backend(be, &id.into(), passwd) {
-                Ok(key) => return Ok((key, KeyId(id))),
-                Err(err) if err.is_code("C001") => {}
-                Err(err) => return Err(err),
+    let ids = be.list(FileType::Key)?;
+    // key files passed over, with why
+    let mut findings: Vec<(Id, String)> = Vec::new();
+    let mut opened_wrong_master = false;
+    for id in &ids {
+        let unwrapped = match read_key_file(be, id)? {
+            Ok(keyfile) => keyfile.unwrap_master_key(passwd)?,
+            Err(problem) => Unwrapped::Unusable(problem),
+        };
+        match unwrapped {
+            Unwrapped::Rejected => {}
+            Unwrapped::Unusable(problem) => findings.push((*id, problem)),
+            Unwrapped::Opened(key) => {
+                if key.decrypt_data(config).is_ok() {
+                    return Ok(FoundKey {
+                        key,
+                        id: KeyId::from(*id),
+                        passed_over: findings,
+                    });
+                }
+                opened_wrong_master = true;
+                findings.push((
+                    *id,
+                    "the password opens it, but the config does not authenticate under the \
+                     master key it holds"
+                        .to_string(),
+                ));
             }
         }
+    }
 
+    let findings_text = list_findings(&findings);
+    if opened_wrong_master {
+        return Err(RusticError::new(
+            ErrorKind::Key,
+            "The password opens key files, but the config authenticates under none of them: \
+             the config is damaged or those keys belong to another repository.{findings}",
+        )
+        .attach_context("findings", findings_text)
+        .attach_error_code(CONFIG_UNDER_NO_KEY));
+    }
+    if ids.is_empty() {
+        return Err(RusticError::new(
+            ErrorKind::Key,
+            "The repository has a config but no key files, so no password can open it.",
+        )
+        .attach_error_code(KEY_FILES_UNUSABLE));
+    }
+    if !findings.is_empty() {
+        return Err(RusticError::new(
+            ErrorKind::Key,
+            "No key file opened with the password, and some key files cannot be used, so the \
+             password may be right:{findings}",
+        )
+        .attach_context("findings", findings_text)
+        .attach_error_code(KEY_FILES_UNUSABLE));
+    }
+    Err(RusticError::new(
+        ErrorKind::Credentials,
+        "No key authenticated with the supplied password. Please check your password and try again.",
+    )
+    .attach_error_code("C002"))
+}
+
+/// The key [`find_key`] found.
+#[derive(Debug)]
+pub(crate) struct FoundKey {
+    /// The master key.
+    pub(crate) key: Key,
+    /// The key file holding it.
+    pub(crate) id: KeyId,
+    /// Key files listed before it that could not be used, with why.
+    passed_over: Vec<(Id, String)>,
+}
+
+impl FoundKey {
+    /// Logs the key files passed over, with the full id of the key that worked: stock
+    /// restic stops at the first key the password opens, so it may need `--key-hint` with
+    /// that id. Call it only once the repository has opened with the key.
+    pub(crate) fn warn_passed_over(&self) {
+        if self.passed_over.is_empty() {
+            return;
+        }
+        let id = self.id.to_hex();
+        warn!(
+            "key {} opens the repository; key files passed over:{}\nStock restic may stop at \
+             one of them; use `--key-hint {}` there.",
+            id.as_str(),
+            list_findings(&self.passed_over),
+            id.as_str()
+        );
+    }
+}
+
+/// Checks that the stored config can be a ciphertext at all, before any key is tried.
+///
+/// # Errors
+///
+/// * If it is too short or has an all-zero nonce.
+pub(crate) fn check_config_framing(config: &[u8]) -> RusticResult<()> {
+    framing_problem(config).map_or(Ok(()), |problem| {
         Err(RusticError::new(
-            ErrorKind::Credentials,
-            "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
-        ).attach_error_code("C002"))
+            ErrorKind::Repository,
+            "The repository config {problem}: it is damaged.",
+        )
+        .attach_context("problem", problem))
+    })
+}
+
+/// Reads and parses a key file, checked against its id.
+///
+/// Returns `Ok(Err(problem))` for a file that cannot be a key: misnamed (its content does
+/// not hash to its id; such a key could open here under a name restic rejects) or not
+/// a key file.
+///
+/// # Errors
+///
+/// * If the backend fails to read it.
+fn read_key_file<B: ReadBackend>(be: &B, id: &Id) -> RusticResult<Result<KeyFile, String>> {
+    let data = match be.read_full_verified(FileType::Key, id) {
+        Ok(data) => data,
+        Err(err) if err.is_code(FILE_ID_MISMATCH) => {
+            return Ok(Err("its content does not hash to its name".to_string()));
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(serde_json::from_slice(&data).map_err(|err| format!("is not a key file ({err})")))
+}
+
+fn list_findings(findings: &[(Id, String)]) -> String {
+    let mut text = String::new();
+    for (id, problem) in findings {
+        _ = write!(text, "\n  key {}: {problem}", id.to_hex().as_str());
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{backend::WriteBackend, backends::LocalBackend, crypto::hasher::hash};
+
+    /// A key file for `master` under `passwd`, with cheap scrypt parameters.
+    fn keyfile(master: Key, passwd: &str) -> KeyFile {
+        let mut salt = vec![0; constants::SALT_LEN];
+        rng().fill_bytes(&mut salt);
+        let params = Params::new(4, 8, 1).unwrap();
+        let mut user_key = [0; 64];
+        scrypt::scrypt(passwd.as_bytes(), &salt, &params, &mut user_key).unwrap();
+        let json = serde_json::to_vec(&MasterKey::from_key(master)).unwrap();
+        KeyFile {
+            hostname: None,
+            username: None,
+            created: None,
+            kdf: "scrypt".to_string(),
+            n: 16,
+            r: 8,
+            p: 1,
+            data: Key::from_slice(&user_key).encrypt_data(&json).unwrap(),
+            salt,
+        }
+    }
+
+    fn store(be: &Arc<dyn WriteBackend>, keyfile: &KeyFile) -> Id {
+        let data = serde_json::to_vec(keyfile).unwrap();
+        let id = hash(&data);
+        be.write_new(FileType::Key, &id, Bytes::from(data)).unwrap();
+        id
+    }
+
+    struct Repo {
+        _dir: tempfile::TempDir,
+        be: Arc<dyn WriteBackend>,
+        master: Key,
+        config: Vec<u8>,
+    }
+
+    fn repo() -> Repo {
+        let dir = tempfile::tempdir().unwrap();
+        let be: Arc<dyn WriteBackend> =
+            Arc::new(LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap());
+        be.create().unwrap();
+        let master = Key::new();
+        let config = master.encrypt_data(b"{}").unwrap();
+        Repo {
+            _dir: dir,
+            be,
+            master,
+            config,
+        }
+    }
+
+    #[test]
+    fn a_stray_key_before_the_right_one_is_passed_over() {
+        let r = repo();
+        // two strays the password opens, holding other master keys, and the real key
+        _ = store(&r.be, &keyfile(Key::new(), "pw"));
+        _ = store(&r.be, &keyfile(Key::new(), "pw"));
+        let good = store(&r.be, &keyfile(r.master, "pw"));
+        let found = find_key(&r.be, &"pw", &r.config).unwrap();
+        assert_eq!(*found.id, good);
+        assert!(found.key.decrypt_data(&r.config).is_ok());
+    }
+
+    #[test]
+    fn only_strays_report_the_config_mismatch() {
+        let r = repo();
+        _ = store(&r.be, &keyfile(Key::new(), "pw"));
+        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        assert!(err.is_code(CONFIG_UNDER_NO_KEY), "{err}");
+        assert!(!err.is_incorrect_password());
+    }
+
+    #[test]
+    fn a_wrong_password_is_c002() {
+        let r = repo();
+        _ = store(&r.be, &keyfile(r.master, "pw"));
+        let err = find_key(&r.be, &"other", &r.config).unwrap_err();
+        assert!(err.is_incorrect_password(), "{err}");
+    }
+
+    #[test]
+    fn truncated_keys_are_reported_not_blamed_on_the_password() {
+        for len in [0, 15, 20, 31] {
+            let r = repo();
+            let mut damaged = keyfile(r.master, "pw");
+            damaged.data.truncate(len);
+            let damaged_id = store(&r.be, &damaged);
+            _ = store(&r.be, &keyfile(Key::new(), "other"));
+            let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+            assert!(err.is_code(KEY_FILES_UNUSABLE), "{len}: {err}");
+            assert!(
+                err.to_string().contains(&damaged_id.to_hex().to_string()),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_key_beside_the_right_one_does_not_stop_the_search() {
+        let r = repo();
+        let mut damaged = keyfile(Key::new(), "pw");
+        damaged.data.truncate(20);
+        _ = store(&r.be, &damaged);
+        let good = store(&r.be, &keyfile(r.master, "pw"));
+        assert_eq!(*find_key(&r.be, &"pw", &r.config).unwrap().id, good);
+    }
+
+    #[test]
+    fn invalid_envelopes_are_unusable() {
+        let cases: [fn(&mut KeyFile); 5] = [
+            |k| k.kdf = "argon2".to_string(),
+            |k| k.salt.truncate(16),
+            |k| k.n = 17,
+            |k| k.n = 1 << 30,
+            |k| k.data[..16].fill(0),
+        ];
+        for (i, edit) in cases.into_iter().enumerate() {
+            let mut keyfile = keyfile(Key::new(), "pw");
+            edit(&mut keyfile);
+            assert!(
+                matches!(
+                    keyfile.unwrap_master_key(&"pw").unwrap(),
+                    Unwrapped::Unusable(_)
+                ),
+                "case {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_master_key_payload_is_unusable_not_a_panic() {
+        let mut keyfile = keyfile(Key::new(), "pw");
+        let mut params_key = [0; 64];
+        scrypt::scrypt(
+            b"pw",
+            &keyfile.salt,
+            &Params::new(4, 8, 1).unwrap(),
+            &mut params_key,
+        )
+        .unwrap();
+        let mut master = MasterKey::new();
+        master.encrypt.truncate(31);
+        keyfile.data = Key::from_slice(&params_key)
+            .encrypt_data(&serde_json::to_vec(&master).unwrap())
+            .unwrap();
+        let Unwrapped::Unusable(problem) = keyfile.unwrap_master_key(&"pw").unwrap() else {
+            panic!("a 31-byte encryption key must be unusable");
+        };
+        assert!(problem.contains("authenticates"), "{problem}");
+    }
+
+    #[test]
+    fn a_misnamed_key_is_skipped_and_reported() {
+        let r = repo();
+        let data = serde_json::to_vec(&keyfile(r.master, "pw")).unwrap();
+        let wrong = Id::random();
+        r.be.write_new(FileType::Key, &wrong, Bytes::from(data))
+            .unwrap();
+        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
+        assert!(err.to_string().contains("hash"), "{err}");
+    }
+
+    #[test]
+    fn no_key_files_is_not_a_wrong_password() {
+        let r = repo();
+        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
+    }
+
+    #[test]
+    fn a_truncated_config_fails_before_any_key() {
+        let r = repo();
+        _ = store(&r.be, &keyfile(r.master, "pw"));
+        assert!(find_key(&r.be, &"pw", &r.config[..20]).is_err());
     }
 }

@@ -412,7 +412,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
     }
 
     /// Decrypt and potentially decompress an already read repository file
-    fn decrypt_file(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+    pub(crate) fn decrypt_file(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         let decrypted = self.decrypt(data)?;
         Ok(match decrypted.first() {
             Some(b'{' | b'[') => decrypted, // not compressed
@@ -684,6 +684,10 @@ impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
         content: BytesList,
     ) -> RusticResult<()> {
         self.be.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        self.be.write_new(tpe, id, content)
     }
 
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {

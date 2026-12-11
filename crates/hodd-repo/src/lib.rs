@@ -27,18 +27,17 @@ implement [`serde::Serialize`] and [`serde::Deserialize`].
 ```rust
 use std::sync::Arc;
 use hodd_repo::{
-    ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-    backends::LocalBackend, repofile::MasterKey,
+    ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+    backends::LocalBackend,
 };
 
 let dir = tempfile::tempdir().unwrap();
 let backend = LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap();
 let backends = RepositoryBackends::new(Arc::new(backend));
-let credentials = Credentials::Masterkey(MasterKey::new());
 
 let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
     .unwrap()
-    .init(&credentials, &KeyOptions::default(), &ConfigOptions::default())
+    .init("password", &KeyOptions::default(), &ConfigOptions::default())
     .unwrap();
 assert!(repo.get_all_snapshots().unwrap().is_empty());
 ```
@@ -69,8 +68,8 @@ pub use jiff;
 
 pub use crate::{
     backend::{
-        ALL_FILE_TYPES, BytesList, FileType, ReadBackend, ReadSource, ReadSourceEntry,
-        ReadSourceOpen, RepositoryBackends, WriteBackend,
+        ALL_FILE_TYPES, BytesList, FILE_EXISTS, FileType, ReadBackend, ReadSource, ReadSourceEntry,
+        ReadSourceOpen, RepositoryBackends, WriteBackend, check_existing,
         decrypt::{compression_level_range, max_compression_level},
     },
     blob::{BlobId, DataId, PackedId, tree::TreeId},

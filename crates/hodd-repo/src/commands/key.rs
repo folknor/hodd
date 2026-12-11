@@ -1,4 +1,5 @@
 //! `key` subcommand
+use bytes::Bytes;
 use derive_setters::Setters;
 
 use crate::{
@@ -53,32 +54,6 @@ pub(crate) fn add_current_key_to_repo<S: Open>(
     add_key_to_repo(repo, opts, pass, *key)
 }
 
-/// Initialize a new key.
-///
-/// # Type Parameters
-///
-/// * `P` - The progress bar type
-/// * `S` - The state the repository is in
-///
-/// # Arguments
-///
-/// * `repo` - The repository to add the key to
-/// * `opts` - The key options to use
-/// * `pass` - The password to encrypt the key with
-///
-/// # Returns
-///
-/// A tuple of the key and the id of the key.
-pub(crate) fn init_key<S>(
-    repo: &Repository<S>,
-    opts: &KeyOptions,
-    pass: &str,
-) -> RusticResult<(Key, KeyId)> {
-    // generate key
-    let key = Key::new();
-    Ok((key, add_key_to_repo(repo, opts, pass, key)?))
-}
-
 /// Add a key to the repository.
 ///
 /// # Arguments
@@ -101,6 +76,21 @@ pub(crate) fn add_key_to_repo<S>(
     pass: &str,
     key: Key,
 ) -> RusticResult<KeyId> {
+    let (id, data) = key_file(opts, pass, key)?;
+    repo.be.write_new(FileType::Key, &id, data)?;
+    Ok(id)
+}
+
+/// Builds the key file wrapping `key` under `pass`, without writing it.
+///
+/// # Errors
+///
+/// * If the key could not be serialized.
+///
+/// # Returns
+///
+/// The id of the key file and its bytes.
+pub(crate) fn key_file(opts: &KeyOptions, pass: &str, key: Key) -> RusticResult<(KeyId, Bytes)> {
     let ko = opts.clone();
     let keyfile = KeyFile::generate(key, &pass, ko.hostname, ko.username, ko.with_created)?;
 
@@ -112,10 +102,5 @@ pub(crate) fn add_key_to_repo<S>(
         )
     })?;
 
-    let id = KeyId::from(hash(&data));
-
-    repo.be
-        .write_bytes(FileType::Key, &id, false, data.into())?;
-
-    Ok(id)
+    Ok((KeyId::from(hash(&data)), data.into()))
 }

@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
-use hodd_repo::{ConfigOptions, Credentials, KeyOptions, Repository};
+use anyhow::{Context, Result, anyhow};
+use hodd_repo::{ConfigOptions, KeyOptions, Repository};
 
 use crate::cli::{Cli, Command, PasswordAction};
 use crate::config::Config;
@@ -119,16 +119,9 @@ fn init(path: &Path) -> Result<Exit> {
     let be = crate::repo::backends(&cfg.repository.url, &cfg.repository.options)?;
     let repo =
         Repository::new(&crate::repo::options(None), &be).map_err(|e| anyhow!(e.display_log()))?;
-    if repo
-        .config_id()
-        .map_err(|e| anyhow!(e.display_log()))?
-        .is_some()
-    {
-        bail!("repository already initialised");
-    }
     let repo = repo
         .init(
-            &Credentials::password(&pw),
+            &pw,
             &KeyOptions::default().hostname(cfg.host.clone()),
             &ConfigOptions::default(),
         )

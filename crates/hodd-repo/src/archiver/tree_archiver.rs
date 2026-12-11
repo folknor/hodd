@@ -309,7 +309,7 @@ mod tests {
         let opts = RepositoryOptions::default().no_cache(true);
         let creds = Credentials::password("test");
         let repo = Repository::new(&opts, &backends)?
-            .init(&creds, &KeyOptions::default(), &ConfigOptions::default())?
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
 
         // Supply a matching parent id directly to drive the matched branch while the
@@ -346,11 +346,7 @@ mod tests {
         let backend = LocalBackend::new(dir.to_str().unwrap(), [])?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?
-            .init(
-                &Credentials::password("test"),
-                &KeyOptions::default(),
-                &ConfigOptions::default(),
-            )?
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         Ok((backends, repo))
     }

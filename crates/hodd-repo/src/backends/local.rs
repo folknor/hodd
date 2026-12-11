@@ -11,7 +11,8 @@ use log::{debug, trace, warn};
 
 use crate::{
     backend::{
-        layout::{ensure_shard_dir, list_files, sync_dir},
+        FILE_EXISTS, check_existing,
+        layout::{ensure_shard_dir, has_entry_named, list_files, sync_dir},
         write_atomically,
     },
     repository::command_input::CommandInput,
@@ -388,6 +389,114 @@ impl ReadBackend for LocalBackend {
     }
 }
 
+impl LocalBackend {
+    /// Writes a file atomically; with `new_only` (the content) it must not exist yet.
+    fn write_file(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        content: BytesList,
+        new_only: Option<&Bytes>,
+    ) -> RusticResult<()> {
+        trace!("writing tpe: {tpe:?}, id: {id}");
+        let filename = self.path(tpe, id);
+        let replaces_existing_config = new_only.is_none()
+            && tpe == FileType::Config
+            && self.post_delete_command.is_some()
+            && filename.exists();
+        let parent = self.base_path(tpe, id);
+
+        // Create the type (and for packs the shard) directory if it is missing, but never
+        // the repository itself: its durability is `create`'s job, and a missing root is
+        // an error. A shard must be a real directory, where the listing looks.
+        let type_dir = self.path.join(tpe.dirname());
+        if tpe != FileType::Config {
+            match fs::create_dir(&type_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create the directory `{path}`. Does the repository exist?",
+                        err,
+                    )
+                    .attach_context("path", type_dir.display().to_string()));
+                }
+            }
+        }
+        if tpe == FileType::Pack {
+            ensure_shard_dir(&parent)?;
+        }
+
+        let size = content.size();
+        let published = write_atomically(
+            &parent,
+            &Self::filename(tpe, id),
+            &filename,
+            content.reader(),
+            Some(size.try_into().expect("size too large for u64")), // should not happen
+            new_only.is_none(),
+        )?;
+        if let Some(expected) = new_only
+            && !published
+        {
+            // The name is taken. Accept it only as the file listing would see it (a regular
+            // file, not a link, under exactly this spelling) holding exactly our bytes; it
+            // still gets the sync below, so a retry after a failed sync does not skip it.
+            let meta = fs::symlink_metadata(&filename).map_err(|err| {
+                RusticError::with_source(ErrorKind::InputOutput, "Failed to query `{path}`.", err)
+                    .attach_context("path", filename.display().to_string())
+            })?;
+            let listed = meta.is_file()
+                && has_entry_named(&parent, std::ffi::OsStr::new(&Self::filename(tpe, id)))?;
+            if !listed {
+                return Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "`{path}` already exists, but not as a regular file under that spelling.",
+                )
+                .attach_context("path", filename.display().to_string())
+                .attach_error_code(FILE_EXISTS));
+            }
+            check_existing(tpe, id, &self.read_full(tpe, id)?, expected)?;
+        }
+
+        // Make the rename durable: sync the file's directory and each one above it up to
+        // the repository root. Done on every write, whoever created those directories, so
+        // a shard another writer created but has not synced yet is covered too.
+        let mut dir = parent.as_path();
+        loop {
+            sync_dir(dir).map_err(|err| {
+                err.prepend_guidance_line(format!(
+                    "{tpe}:{id} was written, but whether it survives a crash is uncertain."
+                ))
+            })?;
+            if dir == self.path {
+                break;
+            }
+            match dir.parent() {
+                Some(up) => dir = up,
+                None => break,
+            }
+        }
+
+        // Replacing the config bypasses `remove`, so invoke its hook explicitly.
+        if replaces_existing_config
+            && let Some(command) = &self.post_delete_command
+            && let Err(err) = Self::call_command(tpe, id, &filename, command)
+        {
+            warn!("post-delete: {}", err.display_log());
+        }
+
+        if published
+            && let Some(command) = &self.post_create_command
+            && let Err(err) = Self::call_command(tpe, id, &filename, command)
+        {
+            warn!("post-create: {}", err.display_log());
+        }
+        Ok(())
+    }
+}
+
 impl WriteBackend for LocalBackend {
     /// Create a repository on the backend.
     ///
@@ -466,77 +575,17 @@ impl WriteBackend for LocalBackend {
         _cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        trace!("writing tpe: {tpe:?}, id: {id}");
-        let filename = self.path(tpe, id);
-        let replaces_existing_config =
-            tpe == FileType::Config && self.post_delete_command.is_some() && filename.exists();
+        self.write_file(tpe, id, content, None)
+    }
 
-        let parent = self.base_path(tpe, id);
-
-        // Create the type (and for packs the shard) directory if it is missing, but never
-        // the repository itself: its durability is `create`'s job, and a missing root is
-        // an error. A shard must be a real directory, where the listing looks.
-        let type_dir = self.path.join(tpe.dirname());
-        if tpe != FileType::Config {
-            match fs::create_dir(&type_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to create the directory `{path}`. Does the repository exist?",
-                        err,
-                    )
-                    .attach_context("path", type_dir.display().to_string()));
-                }
-            }
-        }
-        if tpe == FileType::Pack {
-            ensure_shard_dir(&parent)?;
-        }
-
-        let size = content.size();
-        write_atomically(
-            &parent,
-            &Self::filename(tpe, id),
-            &filename,
-            content.reader(),
-            Some(size.try_into().expect("size too large for u64")), // should not happen
-        )?;
-
-        // Make the rename durable: sync the file's directory and each one above it up to
-        // the repository root. Done on every write, whoever created those directories, so
-        // a shard another writer created but has not synced yet is covered too.
-        let mut dir = parent.as_path();
-        loop {
-            sync_dir(dir).map_err(|err| {
-                err.prepend_guidance_line(format!(
-                    "{tpe}:{id} was written, but whether it survives a crash is uncertain."
-                ))
-            })?;
-            if dir == self.path {
-                break;
-            }
-            match dir.parent() {
-                Some(up) => dir = up,
-                None => break,
-            }
-        }
-
-        // Replacing the config bypasses `remove`, so invoke its hook explicitly.
-        if replaces_existing_config
-            && let Some(command) = &self.post_delete_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
-        {
-            warn!("post-delete: {}", err.display_log());
-        }
-
-        if let Some(command) = &self.post_create_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
-        {
-            warn!("post-create: {}", err.display_log());
-        }
-        Ok(())
+    /// Publishes a file that must not exist yet: a no-replace rename, and on a taken name
+    /// a byte comparison with what is there.
+    ///
+    /// # Errors
+    ///
+    /// * See [`WriteBackend::write_new`].
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        self.write_file(tpe, id, BytesList::from(content.clone()), Some(&content))
     }
 
     /// Remove the given file.

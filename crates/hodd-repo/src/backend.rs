@@ -32,6 +32,26 @@ use crate::{
 pub const FILE_ID_MISMATCH: &str = "C004";
 /// Error code of a blob whose plaintext does not hash to its id.
 pub const BLOB_ID_MISMATCH: &str = "C005";
+/// Error code of [`WriteBackend::write_new`] finding a different file under the name.
+pub const FILE_EXISTS: &str = "C008";
+
+/// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
+///
+/// # Errors
+///
+/// * If `existing` is not `content` (code [`FILE_EXISTS`]).
+pub fn check_existing(tpe: FileType, id: &Id, existing: &[u8], content: &[u8]) -> RusticResult<()> {
+    if existing == content {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Backend,
+        "{tpe}:{id} already exists with other content. Another writer got there first.",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_hex().to_string())
+    .attach_error_code(FILE_EXISTS))
+}
 
 /// Checks that `data` is the repository file `tpe`/`id`.
 ///
@@ -93,6 +113,11 @@ fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// tempfile's owner-only default), so files stay readable for the other accounts the
 /// umask allows, e.g. a group sharing a local repository.
 ///
+/// With `replace` the rename replaces an existing `target`. Without it the rename fails if
+/// `target` exists (no-replace rename on Linux and Windows, link and unlink elsewhere), and
+/// the function returns `Ok(false)` without touching `target`; otherwise it returns
+/// `Ok(true)`.
+///
 /// # Errors
 ///
 /// * If the temporary file could not be created, written, sized or synced.
@@ -103,7 +128,8 @@ pub(crate) fn write_atomically(
     target: &Path,
     mut reader: impl Read,
     length: Option<u64>,
-) -> RusticResult<()> {
+    replace: bool,
+) -> RusticResult<bool> {
     let io_err = |what: &'static str, path: &Path, err: std::io::Error| {
         RusticError::with_source(ErrorKind::InputOutput, what, err)
             .attach_context("path", path.display().to_string())
@@ -131,17 +157,23 @@ pub(crate) fn write_atomically(
         .sync_all()
         .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
     // On error the temporary file is removed when `tmp` (or `err.file`) is dropped.
-    _ = tmp.persist(target).map_err(|err| {
-        RusticError::with_source(
+    let persisted = if replace {
+        tmp.persist(target)
+    } else {
+        tmp.persist_noclobber(target)
+    };
+    match persisted {
+        Ok(_) => Ok(true),
+        Err(err) if !replace && err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(RusticError::with_source(
             ErrorKind::InputOutput,
             "Failed to move `{path_tmp}` to `{path}`",
             err.error,
         )
         .attach_context("path_tmp", err.file.path().display().to_string())
         .attach_context("path", target.display().to_string())
-        .ask_report()
-    })?;
-    Ok(())
+        .ask_report()),
+    }
 }
 
 /// Returns `data[offset..offset + length]`, or an error if the range is not inside `data`.
@@ -508,6 +540,20 @@ pub trait WriteBackend: ReadBackend {
         content: BytesList,
     ) -> RusticResult<()>;
 
+    /// Publishes a file that must not exist yet, as `init` does with the config and key.
+    ///
+    /// The file is created only if the name is free; an existing file is never replaced.
+    /// If the name is taken, the call succeeds only if the stored bytes equal `content`, so
+    /// a retry after a lost reply (or a re-run of the same write) is idempotent while a
+    /// file another writer published makes it fail. Durability errors are never excused:
+    /// a write that may not survive a crash fails even if the bytes are already in place.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be written.
+    /// * If a different file already exists under the name (code [`FILE_EXISTS`]).
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()>;
+
     /// Removes the given file.
     ///
     /// # Arguments
@@ -547,6 +593,7 @@ mock! {
     impl WriteBackend for Backend {
         fn create(&self) -> RusticResult<()>;
         fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, content: BytesList) -> RusticResult<()>;
+        fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()>;
         fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()>;
     }
 }
@@ -563,6 +610,9 @@ impl WriteBackend for Arc<dyn WriteBackend> {
         content: BytesList,
     ) -> RusticResult<()> {
         self.deref().write_bytes(tpe, id, cacheable, content)
+    }
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        self.deref().write_new(tpe, id, content)
     }
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
         self.deref().remove(tpe, id, cacheable)

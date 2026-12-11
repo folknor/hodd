@@ -150,6 +150,14 @@ impl<BE: DecryptFullBackend> WriteBackend for DryRunBackend<BE> {
         }
     }
 
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        if self.dry_run {
+            Ok(())
+        } else {
+            self.be.write_new(tpe, id, content)
+        }
+    }
+
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
         if self.dry_run {
             Ok(())

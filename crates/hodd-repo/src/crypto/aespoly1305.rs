@@ -12,6 +12,18 @@ use crate::{
 pub(crate) type Nonce = aead::Nonce<Aes256CtrPoly1305Aes>;
 pub(crate) type AeadKey = aes256ctr_poly1305aes::Key;
 
+/// Why `data` cannot be a ciphertext of this scheme whatever the key: shorter than nonce and
+/// MAC, or an all-zero nonce, both of which restic refuses before trying a key.
+pub(crate) fn framing_problem(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 32 {
+        Some("is shorter than its nonce and MAC (32 bytes)")
+    } else if data[..16].iter().all(|b| *b == 0) {
+        Some("has an all-zero nonce")
+    } else {
+        None
+    }
+}
+
 /// The `Key` is used to encrypt/MAC and check/decrypt data.
 ///
 /// It is a 64 byte key that is used to derive the AES256 encryption key and the numbers `k` and `r` used in the `Poly1305AES` MAC.

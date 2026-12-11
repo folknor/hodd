@@ -300,6 +300,11 @@ impl WriteBackend for CachedBackend {
         Ok(())
     }
 
+    /// Publishes a new file in the store; nothing is cached.
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        self.be.write_new(tpe, id, content)
+    }
+
     /// Removes the given file.
     ///
     /// If the file is cacheable, it will also be removed from the cache.
@@ -620,7 +625,9 @@ impl Cache {
             &filename,
             content.clone().reader(),
             None,
+            true,
         )
+        .map(|_| ())
     }
 
     /// Removes the given file.

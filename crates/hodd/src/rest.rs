@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hodd_repo::{
     BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
+    check_existing,
 };
 use log::{trace, warn};
 use reqwest::StatusCode;
@@ -43,10 +44,18 @@ fn parse_secs(s: &str) -> Option<Duration> {
 }
 
 fn client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    client_with(options, reqwest::redirect::Policy::default())
+}
+
+fn client_with(
+    options: &BTreeMap<String, String>,
+    redirects: reqwest::redirect::Policy,
+) -> RusticResult<Client> {
     install_tls_provider();
     let mut b = Client::builder()
         .user_agent(concat!("hodd/", env!("CARGO_PKG_VERSION")))
-        .timeout(DEFAULT_TIMEOUT);
+        .timeout(DEFAULT_TIMEOUT)
+        .redirect(redirects);
     for (k, v) in options {
         match k.as_str() {
             "timeout" => match parse_secs(v) {
@@ -125,6 +134,8 @@ pub fn probe_config(url: &str, options: &BTreeMap<String, String>) -> Probe {
 pub struct RestBackend {
     url: Url,
     client: Client,
+    /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
+    publish_client: Client,
     retries: usize,
 }
 
@@ -134,6 +145,18 @@ fn backoff_error(err: reqwest::Error) -> Box<RusticError> {
         "REST request failed after retries, see the log for details.",
         err,
     )
+}
+
+/// What reading back a published file found.
+enum ReadBack {
+    /// The bytes written.
+    Same,
+    /// No such file (404).
+    Missing,
+    /// Other bytes.
+    Other(Box<RusticError>),
+    /// Reading failed; nothing is known.
+    Unknown(Box<RusticError>),
 }
 
 impl RestBackend {
@@ -153,6 +176,7 @@ impl RestBackend {
         Ok(Self {
             url: normalise(url)?,
             client: client(options)?,
+            publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries,
         })
     }
@@ -182,6 +206,34 @@ impl RestBackend {
                     attempt += 1;
                 }
             }
+        }
+    }
+
+    /// Reads back a file `write_new` published and compares it with `content`.
+    fn read_back(&self, tpe: FileType, id: &Id, url: &Url, content: &Bytes) -> ReadBack {
+        let stored = self.retry(|| {
+            let reply = self.publish_client.get(url.clone()).send()?;
+            let status = reply.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(Err(status));
+            }
+            let reply = reply.error_for_status()?;
+            if !reply.status().is_success() {
+                return Ok(Err(reply.status()));
+            }
+            reply.bytes().map(Ok)
+        });
+        match stored {
+            Ok(Err(StatusCode::NOT_FOUND)) => ReadBack::Missing,
+            Ok(Err(status)) => ReadBack::Unknown(
+                RusticError::new(ErrorKind::Backend, "Reading back answered HTTP {status}.")
+                    .attach_context("status", status.to_string()),
+            ),
+            Ok(Ok(stored)) => match check_existing(tpe, id, &stored, content) {
+                Ok(()) => ReadBack::Same,
+                Err(err) => ReadBack::Other(err),
+            },
+            Err(err) => ReadBack::Unknown(backoff_error(err)),
         }
     }
 
@@ -326,6 +378,89 @@ impl WriteBackend for RestBackend {
             Ok(())
         })
         .map_err(backoff_error)
+    }
+
+    /// POSTs the file (retried like every write) and decides from what the attempts said:
+    ///
+    /// * A direct answer outside 2xx that is not an error (e.g. a redirect, which is not
+    ///   followed): not acknowledged, an error.
+    /// * Acknowledged: done for the config, which rest-server creates exclusively. Other
+    ///   files are read back, since rest-server may acknowledge an upload whose name is
+    ///   already taken; only different bytes fail (a failed readback is logged, the
+    ///   acknowledgement stands).
+    /// * Any attempt answered 5xx: the error stands even if the bytes are now readable,
+    ///   since rest-server answers 500 when it stored the file but could not sync it.
+    /// * Otherwise (lost replies, then 403 or no answer): the stored bytes decide. Over
+    ///   REST this proves the file is visible; whether the server synced it after a lost
+    ///   reply cannot be asked.
+    fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
+        trace!("publishing {tpe:?} {id}");
+        let url = self.url(tpe, id)?;
+        let length = content.len();
+        let mut server_error: Option<String> = None;
+        // Redirects are not followed (a 303 would turn the POST into a GET whose 200
+        // acknowledges something else); only a direct 2xx acknowledges the upload.
+        let posted = self.retry(|| {
+            let reply = self
+                .publish_client
+                .post(url.clone())
+                .header(CONTENT_LENGTH, length)
+                .body(Body::from(content.clone()))
+                .send()?;
+            if reply.status().is_server_error() {
+                server_error = Some(reply.status().to_string());
+            }
+            Ok(reply.error_for_status()?.status())
+        });
+        let posted = match posted {
+            Ok(status) if !status.is_success() => {
+                return Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "Publishing {tpe}:{id} answered HTTP {status}; the upload is not acknowledged.",
+                )
+                .attach_context("tpe", format!("{tpe:?}"))
+                .attach_context("id", id.to_string())
+                .attach_context("status", status.to_string()));
+            }
+            posted => posted.map(|_| ()).map_err(backoff_error),
+        };
+        match posted {
+            Ok(()) if tpe == FileType::Config => Ok(()),
+            Ok(()) => match self.read_back(tpe, id, &url, &content) {
+                ReadBack::Same => Ok(()),
+                ReadBack::Missing => Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "{tpe}:{id} was acknowledged but is not there.",
+                )
+                .attach_context("tpe", format!("{tpe:?}"))
+                .attach_context("id", id.to_string())),
+                ReadBack::Other(err) => Err(err),
+                ReadBack::Unknown(err) => {
+                    warn!(
+                        "{tpe:?} {id} was acknowledged but could not be read back: {}",
+                        err.display_log()
+                    );
+                    Ok(())
+                }
+            },
+            Err(err) => {
+                if let Some(status) = server_error {
+                    return Err(err.prepend_guidance_line(format!(
+                        "An attempt to publish {tpe:?} {id} answered HTTP {status}: the server \
+                         may have stored it without making it durable."
+                    )));
+                }
+                match self.read_back(tpe, id, &url, &content) {
+                    ReadBack::Same => Ok(()),
+                    ReadBack::Missing => Err(err),
+                    ReadBack::Other(readback) | ReadBack::Unknown(readback) => Err(err
+                        .prepend_guidance_line(format!(
+                            "Reading {tpe:?} {id} back: {}",
+                            readback.display_log()
+                        ))),
+                }
+            }
+        }
     }
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {

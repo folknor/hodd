@@ -37,8 +37,27 @@ in this directory, copied from upstream). hodd's changes are under the same term
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
 - Reads are checked against ids, as restic does: every repository file except the config
-  and key files must hash to its id (error code C004), and every blob's plaintext to the
-  blob id (C005). Key files are not checked yet.
+  must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
+- `init` takes a password only (no master-key-only init, which wrote no key file) and
+  writes like restic: everything is built and checked first, the repository must hold
+  no config, key or snapshot files, and the config is published before the key. Both go
+  through `WriteBackend::write_new`, which creates a file only under a free name and
+  accepts a taken one only if it holds identical bytes (C008 otherwise), so a losing
+  concurrent init leaves no stray key and a lost reply is recognised on retry. The local
+  backend uses a no-replace rename; the hodd REST backend reads back. A crash between the
+  two writes leaves a config without a key, which init refuses to reuse.
+- `open` reads the config once and tries every key file the password opens until one
+  holds the master key the config authenticates under, instead of the first key the
+  password opens. Key files that cannot be used whatever the password (misnamed, not
+  JSON, a key derivation function other than scrypt, a salt other than 64 bytes, `N` not
+  a power of two above 1, scrypt parameters beyond hodd's limits, data too short or with
+  a zero nonce, or a master key whose parts have the wrong length or are all zero) are
+  skipped and reported, not fatal and not panics. If none opens: C007 when the password
+  opened keys but the config authenticates under none, C006 when there are no key files
+  or some were unusable, C002 (wrong password) only when every key file was well-formed
+  and rejected it. Passing over keys on the way to the right one logs them with the
+  `--key-hint` id stock restic may need. `find_key_in_backend`'s unused key hint is gone,
+  as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads

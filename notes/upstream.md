@@ -41,22 +41,21 @@ Line numbers are as of the sweep; re-grep before editing.
 - Fix: port #672 first (join writer threads before `finalize` returns and on drop; no `JoinedOnDrop` in our packer.rs), then #690: a `finalizing` flag set in `finalize()`, skip the final `raw_packer.finalize()` when closed without it, and a `failed` flag in `Actor::new` so later packs error at once. #690 changes what #672's `dropping_a_packer_waits_for_its_pack_writes` test asserts.
 - Confidence: medium (read from code; #690's tests not run).
 
-## UP8: `open` takes the first key the password unwraps; a stray key from an interrupted `init` can make the repo unopenable
+## UP18: `open` accepts a config stock restic rejects
 
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/684
-- Code: `crates/hodd-repo/src/repofile/keyfile.rs:438-443` (`find_key_in_backend` returns the first match), `crates/hodd-repo/src/commands/init.rs:79-88` (key written before config).
-- Wrong here: if init dies between key and config and is re-run, the repo holds two keys with different master keys; the first match may decrypt a config that was never written for it, so open fails. hodd's REST path may be append-only (`crates/hodd/src/rest.rs:335`), so the stray key cannot be deleted.
-- Fix: try each unwrapping key until the config decrypts, or write the config first in `init_with_config`, or clean up the key on failure.
-- Confidence: medium-low (needs a crash between two writes, then a retry).
+- Upstream: none (found while reworking `open`'s key search).
+- Code: `Repository::open` and `open_raw` (`crates/hodd-repo/src/repository.rs`) check only JSON, `is_hot` and the version (via `ConfigFile::zstd`); restic's `Config` validation (`research/restic/internal/restic/config.go`) also requires an irreducible chunker polynomial.
+- Wrong here: a config that authenticates but carries a polynomial restic refuses opens in hodd and is backed up into, while stock restic cannot open the repository even with the right key hint.
+- Fix: validate the config at open as restic does (`Pol::irreducible` exists in `chunker/rabin.rs`), and at init for caller-supplied options.
+- Confidence: medium (static comparison).
 
-## UP9: A key file too short to decrypt is reported as a wrong password
+## UP19: Key files `open` passed over reach only the worker log
 
-- Upstream: https://github.com/rustic-rs/rustic_core/issues/663, https://github.com/rustic-rs/rustic_core/pull/668, https://github.com/rustic-rs/rustic_core/issues/396 (scrypt parameter errors)
-- Code: `crates/hodd-repo/src/repofile/keyfile.rs:173` (`key_from_data`), `:203` (`key_from_password`), `:438-449` (`find_key_in_backend` skips every C001 and ends in C002).
-- Wrong here: a truncated key file (under 32 bytes) fails MAC and the user is told to check the password. Diagnostics only, no panic.
-- Fix: port #668: length check returning `ErrorKind::Key` with a new code C006 (C004 and C005 are taken by the read-path id checks); `find_key_in_backend` remembers damaged key ids and reports C006 if no key opened. Give an invalid scrypt parameter its own message (#396).
-- Also here: key files are the one repository file type not checked against their id on read (`KeyFile::from_backend` uses plain `read_full`; the comment there says why). Stock restic checks them. Switch it to `read_full_verified` and have the scan skip-and-remember a C004 key like a damaged one, so a misnamed key neither aborts the scan nor opens under an id restic rejects.
-- Confidence: high that it applies; low value.
+- Upstream: none (found while reworking `open`'s key search).
+- Code: `FoundKey::warn_passed_over` (`crates/hodd-repo/src/repofile/keyfile.rs`), called from `Repository::open`.
+- Wrong here: when the host's password opens the repository past unusable or stray key files, the only trace is a log warning. The owner's unhinted stock-restic restore may stop at one of those files, and the warning names the host key's id, which is useless with the owner's password.
+- Fix: carry the passed-over findings into operator-visible status (supervisor status protocol), so the owner learns before a restore that the key directory needs repair or a known-good hint.
+- Confidence: medium (needs a damaged or stray key file first).
 
 ## UP11: chrono is unmaintained (RUSTSEC-2026-0543)
 
@@ -65,6 +64,9 @@ Line numbers are as of the sweep; re-grep before editing.
 - Wrong here: an unmaintained crate in the lockfile. Whether it is compiled at all is unverified; the lock lists optional dependencies of serde_with (time, jiff, schemars, bs58) that nothing here uses, so it may be a lockfile-only entry.
 - Fix: check with `cargo tree -i chrono` through brokkr. If compiled, set `default-features = false` with the features actually needed (`base64`, `macros`, `std`) and confirm chrono leaves `Cargo.lock`.
 - Confidence: low (informational advisory, feature path unverified).
+- Owner's ruling (2026-12-11): chrono is swapped for jiff. The goal is no chrono in the
+  build or in `Cargo.lock`; anything that needs date/time handling (serde_with
+  integration included) uses jiff.
 
 ## UP13: Blob reads allocate and decompress to sizes taken from the index unchecked
 

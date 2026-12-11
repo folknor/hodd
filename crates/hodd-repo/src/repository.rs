@@ -35,7 +35,7 @@ use crate::{
     repofile::{
         ConfigFile, KeyId, RepoFile, RepoId, SnapshotFile, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, find_key_in_backend},
+        keyfile::{MasterKey, check_config_framing, find_key},
     },
     repository::credentials::Credentials,
 };
@@ -216,82 +216,71 @@ impl<S> Repository<S> {
             )
             .attach_context("name", self.name.clone())
         })?;
-        let (key, key_id) = match credentials {
+        // Read once: every key is tried against these same bytes.
+        let stored = self.be.read_full(FileType::Config, &config_id)?;
+        check_config_framing(&stored)?;
+        let (key, key_id, found) = match credentials {
             Credentials::Password(password) => {
-                let (key, key_id) = find_key_in_backend(&self.be, password, None)?;
+                let found = find_key(&self.be, password, &stored)?;
                 info!("repository {}: password is correct.", self.name);
-                (key, Some(key_id))
+                (found.key, Some(found.id), Some(found))
             }
-            Credentials::Masterkey(key) => (key.key(), None),
+            Credentials::Masterkey(key) => (
+                key.key().map_err(|problem| {
+                    RusticError::new(ErrorKind::Credentials, "The master key {problem}.")
+                        .attach_context("problem", problem)
+                })?,
+                None,
+                None,
+            ),
         };
         let dbe = DecryptBackend::new(self.be.clone(), key);
-        let config = dbe.get_file(&config_id)?;
-        self.open_raw(key, key_id, config)
+        let config = dbe
+            .decrypt_file(&stored)
+            .and_then(|plain| {
+                serde_json::from_slice(&plain).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Repository,
+                        "The repository config is not valid JSON.",
+                        err,
+                    )
+                })
+            })
+            .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
+        let open = self.open_raw(key, key_id, config)?;
+        if let Some(found) = &found {
+            found.warn_passed_over();
+        }
+        Ok(open)
     }
 
-    /// Initialize a new repository with given credentials and options.
+    /// Initialize a new repository with a password and options.
+    ///
+    /// The repository gets one key, for `password`: a repository stock restic can open
+    /// needs one, so there is no master-key-only init. See `commands::init::init` for the
+    /// write order and what an interrupted or concurrent init leaves behind.
     ///
     /// This returns an open repository which can be directly used.
     ///
     /// # Arguments
     ///
-    /// * `credentials` - The credentials
+    /// * `password` - The password for the repository's key
     /// * `key_opts` - The options to use for the key
     /// * `config_opts` - The options to use for the config
     ///
     /// # Errors
     ///
-    /// * If a config file already exists
-    /// * If listing the repository config file failed
-    /// * If there is more than one repository config file
+    /// * If the repository already holds config, key or snapshot files
+    /// * If the config options are invalid
+    /// * If writing fails, or another writer published a config or key first
     pub fn init(
         self,
-        credentials: &Credentials,
+        password: &str,
         key_opts: &KeyOptions,
         config_opts: &ConfigOptions,
     ) -> RusticResult<Repository<OpenStatus>> {
-        if self.config_id()?.is_some() {
-            return Err(RusticError::new(
-                ErrorKind::Configuration,
-                "Config file already exists for `{name}`. Please check the repository.",
-            )
-            .attach_context("name", self.name));
-        }
-
-        let (key, key_id, config) =
-            commands::init::init(&self, credentials, key_opts, config_opts)?;
-
-        self.open_raw(key, key_id, config)
-    }
-
-    /// Initialize a new repository with given password and a ready [`ConfigFile`].
-    ///
-    /// This returns an open repository which can be directly used.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `P` - The type of the progress bar
-    ///
-    /// # Arguments
-    ///
-    /// * `password` - The password to use
-    /// * `key_opts` - The options to use for the key
-    /// * `config` - The config file to use. Its `is_hot` value is cleared.
-    ///
-    /// # Errors
-    ///
-    // TODO: Document errors
-    pub fn init_with_config(
-        self,
-        credentials: &Credentials,
-        key_opts: &KeyOptions,
-        mut config: ConfigFile,
-    ) -> RusticResult<Repository<OpenStatus>> {
-        config.is_hot = None;
-        let (key, key_id) =
-            commands::init::init_with_config(&self, credentials, key_opts, &config)?;
-        info!("repository {} successfully created.", config.id);
-        self.open_raw(key, key_id, config)
+        let (key, key_id, config) = commands::init::init(&self, password, key_opts, config_opts)?;
+        self.open_raw(key, Some(key_id), config)
     }
 
     /// Open the repository with given [`Key`] and [`ConfigFile`].
@@ -931,10 +920,12 @@ mod tests {
         let backend = LocalBackend::new(dir.path().to_str().unwrap(), [])?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?;
-        let credentials = Credentials::Masterkey(MasterKey::new());
+        let master = MasterKey::new();
+        let credentials = Credentials::Masterkey(master.clone());
         let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()), 0);
         config.is_hot = Some(true);
-        _ = commands::init::init_with_config(&repo, &credentials, &KeyOptions::default(), &config)?;
+        repo.be.create()?;
+        commands::config::save_config(&repo, &config, master.key().unwrap())?;
 
         let error = repo.open(&credentials).unwrap_err();
         assert!(

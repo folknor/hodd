@@ -137,9 +137,7 @@ pub(crate) fn ensure_shard_dir(dir: &Path) -> RusticResult<()> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Ok(());
     };
-    let rd = fs::read_dir(parent)
-        .map_err(|err| io_err("Failed to list the directory `{path}`.", parent, err))?;
-    if entries(parent, rd)?.iter().any(|e| e.file_name() == name) {
+    if has_entry_named(parent, name)? {
         Ok(())
     } else {
         Err(RusticError::new(
@@ -148,6 +146,18 @@ pub(crate) fn ensure_shard_dir(dir: &Path) -> RusticResult<()> {
         )
         .attach_context("path", dir.display().to_string()))
     }
+}
+
+/// Whether `dir` has an entry spelled exactly `name`. On a case-insensitive filesystem a
+/// path lookup also finds other spellings, which the listing does not accept.
+///
+/// # Errors
+///
+/// * If `dir` could not be listed.
+pub(crate) fn has_entry_named(dir: &Path, name: &std::ffi::OsStr) -> RusticResult<bool> {
+    let rd = fs::read_dir(dir)
+        .map_err(|err| io_err("Failed to list the directory `{path}`.", dir, err))?;
+    Ok(entries(dir, rd)?.iter().any(|e| e.file_name() == name))
 }
 
 fn is_shard_name(name: &str) -> bool {
