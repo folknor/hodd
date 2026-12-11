@@ -219,6 +219,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   newly created directory durable, nor the entry of an identical file another writer
   published that a no-replace write accepts (open limitations; not yet run on Windows).
   The cache does not sync directories: a lost cache file is fetched again.
+- `AtomicFile` opens its own temporary files through `tempfile::Builder::make_in`.
+  On Windows this avoids `FILE_ATTRIBUTE_TEMPORARY`, which tempfile's own persist
+  would have cleared. On Unix the open requests mode `0666` subject to the umask.
+- `durable::sync_dir` (new, non-Windows): public directory fsync. `replace_file` and
+  `layout::sync_dir` now go through it. An empty path syncs the current directory.
 - Opening the cache evicts, best effort, temporary files of killed writers older than a
   day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
   symbolic links and never removing a link). It does not coordinate with writers: one
@@ -236,6 +241,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   references all preserve cache entries. `OpenStatus` retains the disk cache for this
   best-effort eviction. Cache directories for other repository IDs are kept because
   several repositories can share a cache root and may be in use concurrently.
+- The worker's manifest check reloads the index on its existing repository with
+  `Repository::to_indexed_ids` after archiving, using the already authenticated config.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
@@ -316,13 +323,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
   fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`). (Upstream read, chunked and compressed every remaining file and
   reported a pack failure only at `finalize`; pariter's readahead keeps draining its
   input, so stopping the consumer alone did not stop the read.)
-- Every parallel stage has a fixed, host-independent cap (`parallelism.rs`), logged once
-  per process: two file readers, four data compressors and one tree compressor (each
-  pariter map with a window equal to its threads), and four concurrent reads per index
-  stream or snapshot listing. Those two enumerations run on their own threads instead of
-  rayon's global pool, so a paused index stream cannot starve a snapshot listing, and a
-  panicking read ends the index stream with an error rather than a silently short
-  stream. (Upstream sized every stage, and the repository reads, by the core count.)
+- Every parallel stage has a cap (`parallelism.rs`). Effective counts are logged once
+  per process: up to two file readers and four data compressors, each limited by the
+  available logical cores, one tree compressor, and up to four concurrent reads per
+  index stream or snapshot listing. Each pariter map has a window equal to its thread
+  count. Index streams and snapshot listings use separate workers, so a paused index
+  stream cannot starve a snapshot listing. (Upstream sized every stage, and the
+  repository reads, by the core count.)
+- Index streams stop scheduling reads once a worker detects that the receiver has
+  gone and report worker panics as errors. Snapshot listings preserve listing order
+  and stop claiming new reads after the first backend read failure is recorded.
 - The parallelism caps apply within each process. NAS-wide request limits belong to
   server admission control, which can account for other clients and work still running
   after a client times out.
