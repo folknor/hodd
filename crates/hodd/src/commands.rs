@@ -78,6 +78,9 @@ fn status(path: &Path, json: bool, max_age: Option<&str>) -> Result<Exit> {
         for e in &st.errors {
             println!("error      {e}");
         }
+        for w in &st.warnings {
+            println!("warning    {w}");
+        }
         for r in &st.unresolved_runs {
             println!("unresolved {r}");
         }

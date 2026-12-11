@@ -572,6 +572,7 @@ supervisor only:
  "writers":[{"name":"SqlServerWriter","state":"stable"}],
  "summary":{"files_new":0,"files_changed":0,"data_added":0,"error_count":0},
  "errors":["first 20 messages"],
+ "warnings":[],
  "hooks":[{"name":"sql-copy-only","ok":true,"secs":42}],
  "artifacts":[{"path":"C:\\HoddStage\\sql\\Timpex.bak","in_snapshot":true}],
  "unresolved_runs":[],
