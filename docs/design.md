@@ -247,6 +247,13 @@ read-only), directory `ModeDir` (`1<<31`) | `0o777`, symlink `ModeSymlink` (`1<<
 against a restic-made fixture. restic on
 Windows leaves inode 0 and sets ctime = mtime (`restic/internal/fs/stat_windows.go:21`);
 hodd collects the real values so its own parent matching is sound (§6.2).
+`device_id` = the volume serial of the file id. Parent matching compares it by plain
+equality (zero included), so a path that now lands on another volume rereads its files
+even when file ids and times coincide. This assumes a shadow copy reports its origin
+volume's serial, stable across shadow sets; if it does not, every run rereads all
+content (dedup still holds). Unproven until run on Windows: query the same untouched
+file live and through two successive hodd shadows, and check the second backup skips
+its read.
 
 **Long paths:** all resolved read paths are `\\?\`-prefixed. Original paths are only names.
 

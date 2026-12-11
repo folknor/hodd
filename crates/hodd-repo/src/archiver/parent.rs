@@ -237,8 +237,15 @@ impl Parent {
         }
     }
 
-    /// Whether the parent node named `name` matches `node` (type, size, mtime, and
-    /// ctime and inode unless ignored).
+    /// Whether the parent node named `name` matches `node` (type, size, mtime,
+    /// device id, and ctime and inode unless ignored).
+    ///
+    /// The device id (volume serial on Windows, `st_dev` on Unix) is compared by
+    /// plain equality, zero included: the same path can resolve to another volume
+    /// whose file ids, sizes and timestamps coincide, and a differing id forces a
+    /// read. A filesystem that reports a new id for the same volume (Linux `st_dev`
+    /// after a reboot) only costs a reread. Unlike inode, zero is no wildcard:
+    /// hodd always records the id, so a zero on one side is a gap, not a match.
     fn is_parent(&mut self, node: &Node, name: &OsStr) -> ParentResult<&Node> {
         let ignore_ctime = self.ignore_ctime;
         let ignore_inode = self.ignore_inode;
@@ -253,6 +260,7 @@ impl Parent {
         if p_node.node_type == node.node_type
             && p_meta.size == meta.size
             && p_meta.mtime == meta.mtime
+            && p_meta.device_id == meta.device_id
             && match_ctime
             && match_inode
         {
@@ -429,6 +437,26 @@ mod tests {
                 nodes: vec![previous],
             },
             ignore_ctime,
+            false,
+        );
+
+        let result = parent.is_parent(&current, OsStr::new("file"));
+        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
+    #[rstest]
+    #[case::same(7, true)]
+    #[case::other_volume(8, false)]
+    fn is_parent_compares_device_ids(#[case] device_id: u64, #[case] expected_match: bool) {
+        let mut previous = file_with_inode(1);
+        previous.meta.device_id = 7;
+        let mut current = previous.clone();
+        current.meta.device_id = device_id;
+        let mut parent = parent_over(
+            Tree {
+                nodes: vec![previous],
+            },
+            false,
             false,
         );
 
