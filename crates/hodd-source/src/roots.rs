@@ -239,6 +239,7 @@ pub fn parse_roots<S: AsRef<str>>(paths: &[S]) -> Result<Vec<PathBuf>, RootError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::IdScheme;
 
     #[test]
     fn windows_roots_parse_and_sort() {
@@ -353,10 +354,11 @@ mod tests {
         assert_eq!(parse_roots::<&str>(&[]), Err(RootError::Empty));
     }
 
-    fn id(i: u64) -> FileId {
+    fn id(i: u128) -> FileId {
         FileId {
             volume: 1,
             index: i,
+            scheme: IdScheme::Full,
         }
     }
 
@@ -376,6 +378,7 @@ mod tests {
         let other_volume = Some(vec![FileId {
             volume: 2,
             index: 10,
+            scheme: IdScheme::Full,
         }]);
         assert_eq!(find_alias(&[a.clone(), c, other_volume]), None);
         // Unresolvable roots are skipped.

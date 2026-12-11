@@ -9,7 +9,8 @@
 //!   and `FILE_OPEN_FOR_BACKUP_INTENT` (SeBackupPrivilege bypasses the DACL);
 //! - stat: one metadata handle (`FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL |
 //!   ACCESS_SYSTEM_SECURITY`, stepping down per restic's privilege fallback), then
-//!   `FILE_BASIC_INFO`, `BY_HANDLE_FILE_INFORMATION`, `FILE_ATTRIBUTE_TAG_INFO`, for links
+//!   `FILE_BASIC_INFO`, `BY_HANDLE_FILE_INFORMATION`, `FILE_ID_INFO` (the 128-bit file id;
+//!   see [`FileId`]), `FILE_ATTRIBUTE_TAG_INFO`, for links
 //!   `FSCTL_GET_REPARSE_POINT`, and for the node's Windows metadata `GetSecurityInfo` and
 //!   `NtQueryEaFile` on the same handle;
 //! - a child directory is opened relative to its parent with `FILE_DIRECTORY_FILE`, and its
@@ -48,9 +49,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
-    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+    STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -64,19 +66,21 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, FindClose, FindFirstFileW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
-    READ_CONTROL, ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_ID_INFO,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FindClose, FindFirstFileW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, ReOpenFile,
+    SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
 
 use super::{
-    Entry, FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, Names, SdPolicy, Stat,
+    append_resolved_ancestors, verify,
 };
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
@@ -274,11 +278,61 @@ fn by_handle(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn file_id(bh: &BY_HANDLE_FILE_INFORMATION) -> FileId {
-    FileId {
-        volume: u64::from(bh.dwVolumeSerialNumber),
-        index: (u64::from(bh.nFileIndexHigh) << 32) | u64::from(bh.nFileIndexLow),
+/// The handle's [`FileId`]: the 128-bit `FILE_ID_INFO`, or the legacy 64-bit index only
+/// where the query is unsupported and the volume is FAT or exFAT, which have no 128-bit id.
+/// Anywhere else (ReFS above all, whose legacy index collapses ids it cannot map) a failed
+/// query is an error, not a fallback, so one file never gets ids of two schemes.
+fn file_id(f: &File, bh: &BY_HANDLE_FILE_INFORMATION) -> io::Result<FileId> {
+    match info_ex::<FILE_ID_INFO>(f, FileIdInfo) {
+        Ok(info) => Ok(FileId {
+            volume: info.VolumeSerialNumber,
+            index: u128::from_le_bytes(info.FileId.Identifier),
+            scheme: IdScheme::Full,
+        }),
+        Err(e)
+            if [
+                ERROR_INVALID_PARAMETER,
+                ERROR_INVALID_FUNCTION,
+                ERROR_NOT_SUPPORTED,
+            ]
+            .iter()
+            .any(|&c| e.raw_os_error() == i32::try_from(c).ok())
+                && legacy_id_volume(f)? =>
+        {
+            Ok(FileId {
+                volume: u64::from(bh.dwVolumeSerialNumber),
+                index: (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow),
+                scheme: IdScheme::Legacy,
+            })
+        }
+        Err(e) => Err(e),
     }
+}
+
+/// Whether the handle's filesystem is one that has only the legacy 64-bit file index.
+fn legacy_id_volume(f: &File) -> io::Result<bool> {
+    let mut name = [0u16; 64];
+    // SAFETY: only the filesystem-name buffer is requested, sized as passed.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            f.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            u32::try_from(name.len()).map_err(io::Error::other)?,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let fs = OsString::from_wide(&name[..len]);
+    Ok(["FAT", "FAT32", "exFAT"]
+        .iter()
+        .any(|known| fs.eq_ignore_ascii_case(known)))
 }
 
 fn info_ex<T: Default>(f: &File, class: i32) -> io::Result<T> {
@@ -382,7 +436,7 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
         mtime: filetime_to_system_time(basic.LastWriteTime),
         atime: filetime_to_system_time(basic.LastAccessTime),
         ctime: filetime_to_system_time(basic.ChangeTime),
-        id: file_id(&bh),
+        id: file_id(f, &bh)?,
         mode: windows_mode(mode_kind, attrs),
         uid: None,
         gid: None,
@@ -664,7 +718,7 @@ fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
     let bh = by_handle(f)?;
     verify(
         expect,
-        file_id(&bh),
+        file_id(f, &bh)?,
         bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
         IdentityChanged::File,
     )?;
@@ -750,7 +804,8 @@ fn open_for_identity(path: &Path) -> io::Result<File> {
 }
 
 fn identity(path: &Path) -> io::Result<FileId> {
-    Ok(file_id(&by_handle(&open_for_identity(path)?)?))
+    let f = open_for_identity(path)?;
+    file_id(&f, &by_handle(&f)?)
 }
 
 fn final_path(file: &File, volume_format: u32) -> io::Result<PathBuf> {
@@ -784,7 +839,7 @@ pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
     let parsed = hodd_vss::path::parse(&wide)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let root = open_for_identity(Path::new(&OsString::from_wide(&parsed.verbatim())))?;
-    chain.push(file_id(&by_handle(&root)?));
+    chain.push(file_id(&root, &by_handle(&root)?)?);
     let lexical = parsed.verbatim_ancestors().skip(1).try_for_each(|p| {
         chain.push(identity(Path::new(&OsString::from_wide(&p)))?);
         Ok(())

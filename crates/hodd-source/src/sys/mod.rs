@@ -63,10 +63,48 @@ impl SdPolicy {
 }
 
 /// Identity of a file: volume serial / device and file id / inode.
+///
+/// On Windows the id is the 128-bit `FILE_ID_INFO` one: ReFS ids do not fit the 64-bit
+/// `nFileIndex` (it returns the same all-ones value for every id it cannot map), so that
+/// index is no identity there. Only filesystems with no 128-bit id (FAT, exFAT) give a
+/// [`IdScheme::Legacy`] index, which Microsoft documents as best effort. Ids of different
+/// schemes never compare equal, so a mixed comparison fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileId {
     pub volume: u64,
-    pub index: u64,
+    pub index: u128,
+    pub scheme: IdScheme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdScheme {
+    /// Unix `st_dev`/`st_ino`, or Windows `FILE_ID_INFO`.
+    Full,
+    /// Windows `BY_HANDLE_FILE_INFORMATION` serial and index, on FAT and exFAT only.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "built only by the Windows stat")
+    )]
+    Legacy,
+}
+
+impl FileId {
+    /// The 64-bit `inode` recorded in the node, which hodd-repo's parent matching compares
+    /// (zero there is a wildcard). An id that fits 64 bits (every NTFS id, Unix inodes) is
+    /// recorded as is; a wider one (ReFS, whose low half is the parent directory's index and
+    /// so shared by siblings) is folded over both halves and kept nonzero.
+    pub fn inode(&self) -> u64 {
+        let (hi, lo) = ((self.index >> 64) as u64, self.index as u64);
+        if hi == 0 {
+            return lo;
+        }
+        // splitmix64's finaliser over the halves: deterministic across runs and hosts.
+        let mut x = hi.rotate_left(32) ^ lo;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        x.max(1)
+    }
 }
 
 fn append_resolved_ancestors(
@@ -175,3 +213,33 @@ pub struct Entry {
 
 /// Entries in a directory, without `.` and `..`, unsorted.
 pub type Names = Vec<Entry>;
+
+#[cfg(test)]
+mod tests {
+    use super::{FileId, IdScheme};
+
+    fn id(index: u128, scheme: IdScheme) -> FileId {
+        FileId {
+            volume: 7,
+            index,
+            scheme,
+        }
+    }
+
+    #[test]
+    fn ids_of_different_schemes_never_match() {
+        assert_ne!(id(5, IdScheme::Full), id(5, IdScheme::Legacy));
+    }
+
+    #[test]
+    fn inode_keeps_ids_that_fit_and_folds_wide_ones() {
+        assert_eq!(id(0x1234, IdScheme::Full).inode(), 0x1234);
+        // ReFS siblings share the low half (the parent's index); their inodes must differ.
+        let a = id((1u128 << 64) | 9, IdScheme::Full).inode();
+        let b = id((2u128 << 64) | 9, IdScheme::Full).inode();
+        assert_ne!(a, b);
+        assert_ne!(a, 9);
+        assert_ne!(a, 0);
+        assert_eq!(a, id((1u128 << 64) | 9, IdScheme::Full).inode());
+    }
+}

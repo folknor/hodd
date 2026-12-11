@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hodd_repo::repofile::NodeType;
 
 use super::{
-    Entry, FileId, IdentityChanged, Kind, Names, SdPolicy, Stat, append_resolved_ancestors, verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, Names, SdPolicy, Stat,
+    append_resolved_ancestors, verify,
 };
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
@@ -80,10 +81,7 @@ pub fn open_at(
 /// Appends the root identity, then identities along the lexical and resolved paths.
 pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
     fn identity(path: &Path) -> io::Result<FileId> {
-        fs::metadata(path).map(|m| FileId {
-            volume: m.dev(),
-            index: m.ino(),
-        })
+        fs::metadata(path).map(|m| file_id(&m))
     }
 
     chain.push(identity(path)?);
@@ -151,10 +149,7 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         mtime: time(m.mtime(), m.mtime_nsec()),
         atime: time(m.atime(), m.atime_nsec()),
         ctime: time(m.ctime(), m.ctime_nsec()),
-        id: FileId {
-            volume: m.dev(),
-            index: m.ino(),
-        },
+        id: file_id(&m),
         mode: go_type | perm,
         uid: Some(m.uid()),
         gid: Some(m.gid()),
@@ -169,12 +164,16 @@ fn lstat(path: &Path) -> io::Result<Stat> {
 pub fn open(path: &Path, expect: FileId, _filter: Option<u32>) -> io::Result<File> {
     let f = File::open(path)?;
     let m = f.metadata()?;
-    let got = FileId {
-        volume: m.dev(),
-        index: m.ino(),
-    };
-    verify(expect, got, m.is_file(), IdentityChanged::File)?;
+    verify(expect, file_id(&m), m.is_file(), IdentityChanged::File)?;
     Ok(f)
+}
+
+fn file_id(m: &fs::Metadata) -> FileId {
+    FileId {
+        volume: m.dev(),
+        index: u128::from(m.ino()),
+        scheme: IdScheme::Full,
+    }
 }
 
 #[cfg(test)]

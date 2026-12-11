@@ -130,8 +130,8 @@ Consequences:
 - Roots are parsed with hodd-vss's `path::parse` (rejects relative, UNC, ADS, DOS device
   names; drive letter case-folded, other components exact, so case-sensitive directories
   stay correct). **Overlapping roots are rejected**. A lexical check catches the obvious
-  overlaps at config time. On Windows, at run time, the volume plus NTFS file id of every
-  root and of its ancestors is compared, which catches aliases (junctions, mount folders,
+  overlaps at config time. On Windows, at run time, the file id of every root and of its
+  ancestors is compared (see "File identity" below), which catches aliases (junctions, mount folders,
   8.3 names) that string comparison can't see. Overlaps are never coalesced. As built:
   `hodd_source::check_aliases`, run by the supervisor before anything else; the ids come
   from opening each root and each ancestor with the OS resolving links (on Unix
@@ -229,8 +229,18 @@ led. The same walk is
 used through the shadow, where it is merely cheaper. On Unix the `*_at` calls are
 path-joins (std has no `openat`); Linux only runs tests.
 
+**File identity** (`sys::FileId`, every id check above and the alias check): on Windows
+the 64-bit volume serial and 128-bit file id of `FILE_ID_INFO`. The legacy 64-bit
+`nFileIndex` is no identity on ReFS (ids it cannot map all come back as one value), so it
+is used only where `FileIdInfo` is unsupported on a FAT or exFAT volume, which have no
+128-bit id and whose index Microsoft documents as best effort; anywhere else a failed
+query is an error. Ids of the two schemes never compare equal. Unproven until run on
+Windows.
+
 **Metadata filled** (all from one handle, `GetFileInformationByHandleEx`):
-`mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = NTFS file id, `size`, `mode`. The
+`mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = the file id where it fits 64 bits
+(every NTFS id), else a fixed nonzero fold of its 128 bits (ReFS, whose low half is the
+parent directory's and so shared by siblings), `size`, `mode`. The
 mode is Go's `os.FileMode` encoding, as restic stores it: file `0o666` (`0o444` if
 read-only), directory `ModeDir` (`1<<31`) | `0o777`, symlink `ModeSymlink` (`1<<27`) |
 `0o777`. The node type (`dir`, `symlink`) is separate in rustic's `NodeType`. Check
