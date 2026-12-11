@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{ArtifactCheck, Summary};
+use crate::replace::{ReplaceError, replace_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -171,8 +172,8 @@ impl Status {
     }
 }
 
-/// Temp file in the same directory, then rename over the old one (`MoveFileExW` with
-/// replace on Windows). Returns the serialized status for the event log.
+/// Temp file in the same directory, then a durable rename over the old one
+/// (`replace::replace_file`). Returns the serialized status for the event log.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
     let dir = path
         .parent()
@@ -192,23 +193,30 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
     drop(file);
     let published = written
         .with_context(|| format!("writing {}", tmp.display()))
-        .and_then(|()| {
-            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        .and_then(|()| match replace_file(&tmp, path) {
+            Ok(()) => Ok(Ok(())),
+            Err(ReplaceError::NotPublished(e)) => {
+                Err(anyhow::Error::new(e).context(format!("replacing {}", path.display())))
+            }
+            Err(ReplaceError::NotDurable(e)) => Ok(Err(e)),
         });
-    if let Err(err) = published {
-        if let Err(cleanup) = std::fs::remove_file(&tmp) {
-            return Err(err.context(format!(
-                "also failed to remove temporary status file {}: {cleanup}",
-                tmp.display()
-            )));
+    match published {
+        Err(err) => {
+            if let Err(cleanup) = std::fs::remove_file(&tmp) {
+                return Err(err.context(format!(
+                    "also failed to remove temporary status file {}: {cleanup}",
+                    tmp.display()
+                )));
+            }
+            Err(err)
         }
-        return Err(err);
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
+            "{} was replaced, but syncing status directory {} failed",
+            path.display(),
+            dir.display()
+        ))),
+        Ok(Ok(())) => Ok(text),
     }
-    #[cfg(unix)]
-    std::fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("syncing status directory {}", dir.display()))?;
-    Ok(text)
 }
 
 pub fn read(path: &Path) -> Result<Status> {

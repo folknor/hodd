@@ -134,15 +134,20 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
             }
         }
     };
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    match crate::replace::replace_file(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(crate::replace::ReplaceError::NotPublished(e)) => {
+            _ = std::fs::remove_file(&tmp);
+            Err(e).with_context(|| format!("replacing {}", path.display()))
+        }
+        Err(crate::replace::ReplaceError::NotDurable(e)) => Err(e).with_context(|| {
+            format!(
+                "{} was replaced, but syncing password directory {} failed",
+                path.display(),
+                dir.display()
+            )
+        }),
     }
-    #[cfg(unix)]
-    std::fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("syncing password directory {}", dir.display()))?;
-    Ok(())
 }
 
 /// Reads one line from stdin, hiding input when stdin is a console or terminal.
