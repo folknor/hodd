@@ -20,25 +20,6 @@ are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
    inline instead.
 ```
 
-## HOST-001 - `brokkr.toml` hard-codes one checkout's absolute path
-
-`AR_x86_64_pc_windows_msvc` is still an absolute path into one checkout, so another clone
-fails in the cc-rs build scripts or silently runs the first checkout's stub. Verified: brokkr
-expands `{root}` only in fixture_lint env (tried in the lint sweep, cc-rs got the literal
-text); AR cannot be `true` (cc-rs needs the archive file); a relative path fails because build
-scripts run in the dependency's directory. A cargo `[env]` relative variable fed through
-`sh -c` would work but is a workaround of brokkr, rejected. Blocked on brokkr#253; once it
-lands, switch to `{root}`-relative. (vss-tooling, hodd-operator, repo-storage)
-
-## HOST-003 - Tree blobs depend on the host time zone
-
-`RusticTime` serialises node times with `TimeZone::system()` (`repofile.rs:170`), so the same
-files produce different tree bytes on hosts with different TZ settings or across a DST
-change, which costs dedupe. This is restic-compatible. hodd-source's
-`restic_windows_node.rs::with_times_of` exists to mask it. Proposed fix: hand the zone in, or
-write UTC (restic parses either). **Enforce:** `disallowed-methods` on
-`TimeZone::system`. (repo-storage, hodd-source)
-
 ## HOST-005 - Parallelism sized by the core count, three times over
 
 The rayon global pool drives `stream_sized` and `list_all`, so the number of concurrent NAS

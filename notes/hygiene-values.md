@@ -53,15 +53,6 @@ partly; a text rule that `Duration`/size `const`s and `Duration::from_*` live on
 modules. The hunters differ on whether that is too noisy (hodd-run says it is, repo-storage
 and vss-tooling propose it). (all six scopes)
 
-## VAL-031 - "Is this blob already stored?" has four owners with different staleness
-
-The owners are `index.has_data` (pre-backup), `indexer.has` (written and indexed), the
-packer's `has` (the current pack), and the tree archiver's `has_tree` plus
-`LiveReadFailures`. A pack that is sent but not yet indexed is seen by none of them, which is
-the `TODO: duplicate blobs` at `packer.rs:291`. Proposed fix: one admission owner with an
-in-flight set. **Enforce:** a test across a pack boundary with a slow writer.
-(repo-datapath)
-
 ## VAL-040 - Two Win32 binding stacks for the same calls
 
 hodd-vss generates `CreateFileW`, `DeviceIoControl`, `FSCTL_GET_REPARSE_POINT`, `CloseHandle`
@@ -82,3 +73,13 @@ Still open, waiting on the owner:
 - The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
 
 (vss-tooling, hodd-source, wave-2 docs pass)
+
+## VAL-050 - A file node's size has two owners: the stat and the bytes read
+
+`FileArchiver` (`hodd-repo/src/archiver/file_archiver.rs`) sums the chunk lengths it read
+into `filesize`, but the node keeps `node.meta.size` from the walker's stat. If a live
+file shrinks or grows between stat and read, or a filter-backed read (Data Deduplication,
+WOF) returns fewer bytes than the logical size, the stored node's size disagrees with its
+content, which restic does not write. Nothing reconciles the two. **Enforce:** one owner:
+the archiver sets the size from the bytes read (with a change warning on live reads), or
+rejects a mismatch. (hodd-source reparse work)

@@ -55,17 +55,18 @@ site would protect it. (hodd-run)
 - **hodd-source:** `LiveResolver::verbatim` chooses shape with `cfg!(windows)`, which a pure
   function would avoid. No clock, rng or cwd use.
 
-Proposed fix: a `RunContext`/`Clock`/`Rng` handed in. **Enforce:** `clippy.toml`
-`disallowed-methods` (`ZonedDateTime::now`, `Timestamp::now`, `SystemTime::now`,
-`TimeZone::system`, `Uuid::new_v4`, `rand::rng`, `dirs::cache_dir`, `gethostname`,
-`env::args_os`), with per-site allows. (hodd-operator, hodd-run, repo-storage,
+Proposed fix: a `RunContext`/`Clock`/`Rng` handed in. **Enforce:** extend the root
+`clippy.toml` `disallowed-methods` (it already bans `TimeZone::system`) with
+`ZonedDateTime::now`, `Timestamp::now`, `SystemTime::now`, `Uuid::new_v4`, `rand::rng`,
+`dirs::cache_dir`, `gethostname` and `env::args_os`, with per-site allows. (hodd-operator, hodd-run, repo-storage,
 repo-datapath, vss-tooling, hodd-source)
 
 ## POL-020 - State that grows without bound
 
 - `runs.jsonl` is append-only, and `latest()` parses all of it every run. Compact it.
 - `<state>/runs/<id>/` is never pruned, and hook logs have no size cap. Add retention.
-- `.status.json.tmp-<pid>` leftovers (see the bugs document).
+- `.status.json.tmp-<uuid>` files a crash leaves between creation and rename are never
+  swept (failed writes remove theirs).
 - The supervisor's `warnings` is uncapped, and `status.json` grows with it.
 - `sql-backup.ps1` keeps the `.bak` of every database ever seen. Stale ones are backed up
   nightly and are not in the manifest.

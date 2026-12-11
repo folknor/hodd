@@ -159,11 +159,31 @@ metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
   ordinary junctions use the print name as the symlink target when available. Live reads
   always take the link fallback. How restic represents junctions has to be checked
   against a restic-made fixture before M3;
+- data-transparent filter tags on a file (`IO_REPARSE_TAG_DEDUP` for Data Deduplication,
+  `IO_REPARSE_TAG_WOF` for CompactOS/WIM backing) → a normal file node with the logical
+  bytes. The content handle is opened as usual (no-follow), checked for the stat'ed id and
+  the same tag, then reopened with `ReOpenFile` from that handle without
+  `FILE_FLAG_OPEN_REPARSE_POINT` so the filter serves the data, and checked again. A
+  reopen the filter cannot serve is a counted error, never a raw-stream read. Unproven
+  until run on Windows: that both filters engage on that reopen, live and through the
+  shadow, checked byte for byte against a conventional read of a nonzero fixture;
 - cloud placeholders (`IO_REPARSE_TAG_CLOUD*`, or `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` /
   `RECALL_ON_OPEN`) → metadata only, content never opened (no hydration). This check is
-  independent of the `onedrive` preset. "Metadata only" is a file node with empty content
-  (rustic_core requires content for file nodes) plus a status warning;
+  independent of the `onedrive` preset. A recall attribute vetoes any read or descent
+  whatever the tag. The attributes are read from the entry's handle; `RECALL_ON_OPEN` is
+  documented as reported by enumeration only and shares its value with
+  `FILE_ATTRIBUTE_EA`, so the handle check is conservative and incomplete;
 - any other tag → metadata only, with a warning.
+
+"Metadata only" keeps the entry's kind. A file is a file node with empty content
+(rustic_core requires content for file nodes). A directory is a directory node with no
+children and is never listed: listing a cloud directory can make the provider populate
+the namespace over the network, and an unknown tag's semantics are unknown. Each gets a
+status warning, and a root that would be recorded this way is an error. Entries recorded
+as a plain file or directory (filter-backed files, unread directories) drop
+`FILE_ATTRIBUTE_REPARSE_POINT`, `OFFLINE`, `RECALL_*`, `PINNED` and `UNPINNED` from their
+recorded attributes, since stock restic applies the recorded attributes on restore to an
+object that has no reparse payload or provider.
 
 **Live reads (no VSS) and races.** A shadow copy is immutable, so there is no TOCTOU
 there. On a live volume a directory could be swapped for a junction between enumeration
@@ -183,7 +203,9 @@ time). Each child is stat'ed through its own `NtCreateFile` relative to the pare
 directory is opened relative to the parent with `FILE_DIRECTORY_FILE` and must still have
 the stat'ed file id and no reparse attribute, else it is a counted error and is not
 descended. File content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`)
-and id-checked as before. Path opens remain for roots and wherever the resolver's read
+and id-checked as before; the opened handle must also classify as the stat did (a plain
+file, or a file under the same filter tag), so a tag or recall attribute that appeared
+after the stat is a counted error rather than a raw-stream read. Path opens remain for roots and wherever the resolver's read
 path is not "parent read path + name" (a crossed mount in a shadow copy). The same walk is
 used through the shadow, where it is merely cheaper. On Unix the `*_at` calls are
 path-joins (std has no `openat`); Linux only runs tests.
@@ -302,7 +324,8 @@ attributed).
   back to `FILE_READ_ATTRIBUTES` with a warning and no SD/EAs. `GetSecurityInfo` on that
   handle uses restic's high flag set, or the low set without the SACL. Creation time and
   attributes come from the `FILE_BASIC_INFO` the stat already reads. SD and EAs are taken
-  for files, dirs and metadata-only entries (file nodes), not for links, as restic.
+  for files, dirs and metadata-only entries (file or directory nodes), not for links, as
+  restic.
 - Deviation from restic: an SD or EA read failure is a status warning and the node is
   stored without it. restic fails the entry instead.
 - The handles that open a directory for listing are opened for identity only and carry
@@ -310,7 +333,8 @@ attributed).
 - On Unix, nodes carry no generic attributes and no xattrs.
 - Tests: codec and EA parser (unit, Linux); `hodd-source/tests/restic_windows_node.rs`
   decodes a restic-format tree fixture built from restic's own test SDs and re-encodes
-  it byte for byte (times compared as instants: rustic writes them in the local zone);
+  it byte for byte, except that node times come back as the same instant in UTC (hodd-repo
+  writes node and index times in UTC, so tree bytes do not depend on the host's zone);
   the interop test checks that restic 0.20 lists and `cat tree`s hodd's trees.
 
 **Restore** of these attributes: restic (`nodeRestoreGenericAttributes`,
@@ -373,9 +397,10 @@ event-log = true
   before-snapshot hooks; after hooks get the run's outcome as one of `ok`, `partial`,
   `failed` or `timeout` (`Outcome::hook_result` in `crates/hodd/src/exit.rs`). A hook runs with its run directory
   (`<state-dir>\runs\<run_id>`) as working directory, and `HODD_MANIFEST` is an absolute
-  path. On Windows each hook runs
-  in a kill-on-close job, so processes it starts are stopped with it (work already handed
-  to a service, such as a SQL Server backup, is not). A hook is bounded by the smaller of
+  path. Each hook runs in its own process group (§6.1: a kill-on-close job on Windows,
+  a process group on Unix), killed when the hook exits or is stopped, so processes it
+  starts end with it. Work already handed to a service, such as a SQL Server backup, is
+  not cancelled. A hook is bounded by the smaller of
   its timeout and what is left of the run; after a kill hodd waits a short, fixed grace
   for the exit, which can run past that remaining budget. Hook failures are logged by the
   supervisor at the severity the phase and `on-failure` give them.
@@ -544,13 +569,16 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   so they reach status without a result. Repository events go out as
   `repository-warning` messages as they occur.
 - The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
-  handle is not inheritable, so the worker can't outlive a crashed supervisor. As built
-  (M1), the worker is spawned with std's `Command` and assigned with
-  `AssignProcessToJobObject` right after spawn, because std has no stable way to pass
-  `PROC_THREAD_ATTRIBUTE_JOB_LIST` / `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. The residual
-  window (supervisor crash between spawn and assignment) is accepted; std creates every
-  handle non-inheritable except the child's stdio ends. A raw `CreateProcessW` with both
-  attributes is the fix if this window ever matters.
+  handle is not inheritable, so the worker can't outlive a crashed supervisor. Hooks get
+  the same job. std has no stable way to pass `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so the
+  child is spawned with std's `Command` and `CREATE_SUSPENDED`, assigned with
+  `AssignProcessToJobObject`, and only then has its primary thread resumed: it runs no
+  code outside the job. A supervisor crash between creation and assignment leaves a
+  suspended process holding its executable image and inherited handles; that residue is
+  accepted over reimplementing std's launch path (quoting, environment, stdio) as a raw
+  `CreateProcessW`. On Unix the child leads a new process group, killed with `SIGKILL`
+  before the child is reaped; a descendant that leaves the group, or a supervisor crash,
+  escapes it.
 - `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` is in the system-wide device
   namespace. A same-token child can read it while the supervisor keeps the
   `IVssBackupComponents` alive. To be verified in a real scheduled SYSTEM run (M2
@@ -715,11 +743,24 @@ As built (M2):
   SIGINT/SIGTERM handlers (Unix) when `hodd backup` starts and removes them, restoring
   the previous handling, when it returns (`interrupt.rs`, over the OS code in
   `platform.rs`); the worker installs none. The handlers only set a flag. The supervisor
-  checks it between steps, while a hook runs (the hook is killed) and while the worker
+  checks it between steps, while a hook runs (the hook is killed), between REST retries
+  before the worker (the same retries also end at the soft deadline, every request's
+  timeout is cut to what is left of it, and the run then exits 20) and while the worker
   runs (the worker is killed and reaped exactly as on the deadline). Then VSS is released
   as above, after hooks are skipped (a warning says so), status and the journal are
-  written, exit 130. `commit` is `unknown` only if the worker had started the walk.
-  Console close/logoff/shutdown get up to 4 s for this. Task Scheduler's "End" and the
+  written, exit 130. `commit` is `unknown` if the worker had started the walk, or if its
+  exit or its whole report could not be confirmed. A request already in flight is not
+  interrupted: it runs to its (cut) timeout. A second Ctrl-C/SIGINT/SIGTERM is a hard
+  stop: `_exit(130)` on Unix, where on Linux the worker and hook leaders carry a
+  parent-death `SIGKILL`; on Windows a second Ctrl-C/Break goes to the system's default
+  handler, which ends the process with its own exit code. Either way the journal entry
+  stays `started`, as for any hard kill.
+  Console close/logoff/shutdown: Windows ends the process a few seconds after the event,
+  and hodd's handler holds it at most 4 s. Every cleanup wait (worker reap, reading the
+  worker's report, VSS release) ends 1 s before that, no further hook starts, and if no
+  time is left for the release the set is left to process exit (`vss_release = "left"`),
+  so the journal and status are still written. A close during a stalled REST request or
+  VSS creation still loses them. Task Scheduler's "End" and the
   `ExecutionTimeLimit` kill the process without notice: that remains a hard kill (journal
   `started`, reconciled next run; job object takes the worker; process exit releases VSS).
 
@@ -742,8 +783,9 @@ restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-27
 
 ### 6.4 Status
 
-`status.json` is written atomically (temp in the same dir + `MoveFileEx` replace) by the
-supervisor only:
+`status.json` is written atomically (synced temp in the same dir, renamed over the old file
+with POSIX replace semantics on a write-through handle, so a reader holding the old file open
+does not block it and NTFS flushes the rename) by the supervisor only:
 
 ```json
 {"version":1,"host":"db","run_id":"...","started":"...","finished":"...","exit_code":0,

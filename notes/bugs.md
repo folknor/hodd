@@ -19,73 +19,88 @@ raw reports are in git history (`notes/hunt-*.md`, removed in the commit that fi
    inline instead.
 ```
 
-## BUG-001 - Unknown reparse tags back up as empty files (Data Deduplication, WOF, HSM)
+## BUG-011 - A first Ctrl-C or console close waits out an in-flight REST request
 
-`reparse::classify` maps every tag other than symlink, mount point and cloud to
-`ReparseClass::Other`. `sys/windows.rs:297` turns that into `Kind::MetadataOnly`, and
-`source.rs:388-392` writes it as an empty file node. The unit test uses `0x8000_0013`
-(`IO_REPARSE_TAG_DEDUP`) as its example of "Other" (`reparse.rs:201`). On a file server with
-Data Deduplication most large files carry that tag. `IO_REPARSE_TAG_WOF` (CompactOS),
-`APPEXECLINK`, `HSM*` and `WCI*` behave the same way. For dedup and WOF the filter driver
-serves the data on an ordinary read. Past 100 entries the warning shrinks to a count in the
-capped `Notes`. Proposed fix: an allow-list of data-transparent tags that are read as normal
-files, pinned by a `classify` table test. Whether a dedup file reads correctly with
-`FILE_OPEN_REPARSE_POINT`, which every open passes, needs proving on Windows. (hodd-source)
-
-## BUG-002 - Cloud-tagged and unknown-tag directories are stored as file nodes
-
-In `stat_basic` (`windows.rs:293-304`), `ReparseClass::Placeholder` always gets
-`ModeKind::File`. An `Other` directory gets `ModeKind::Dir`, but both become
-`Kind::MetadataOnly`, which `source.rs:392` writes as `NodeType::File`. The result is a
-`"type":"file"` node with `ModeDir|0o777`, which restic never writes. A hydrated OneDrive
-folder keeps its cloud tag, so with Files-On-Demand the whole tree, local content included,
-is stored as empty files. Design §2 does not cover placeholder or unknown-tag directories.
-Proposed fix: carry "is directory" through `Kind`, or descend into cloud directories. Move
-the `(attrs, tag) -> (Kind, ModeKind)` mapping into a portable function next to `classify`
-so that Linux can test it. (hodd-source)
-
-## BUG-011 - The supervisor can overrun max-runtime without bound, and Ctrl-C cannot stop it
-
-Before the worker starts, `repo::probe`, `repo::open` and `get_all_snapshots` run over REST.
-Each request goes through `retry`: 6 attempts × 600 s client timeout + 31 s of backoff, about
-61 minutes per request, with a blocking `thread::sleep` between attempts. A NAS that accepts
-connections and then stalls holds the supervisor far past the soft deadline. SIGINT only sets
-a flag nobody reads there, and there is no second-signal escalation, so repeated Ctrl-C does
-nothing. The only bound is Task Scheduler's hard kill, with no status written. Proposed fix:
-a budget derived from the soft deadline, passed to `RestBackend`; `retry` checks the deadline
-and the interrupt flag before each sleep; a second interrupt exits. (hodd-run)
-
-## BUG-013 - Console close/shutdown grace (4 s) is shorter than the VSS release bound
-
-`interrupt.rs` (Windows) waits at most 4 s for `done()`. After an interrupt the supervisor
-kills and reaps the worker, then calls `release_vss`, which is bounded by
-`vss-cleanup-timeout` (default 5 min). On close, logoff or shutdown the process is therefore
-terminated mid-release and status is never written. Proposed fix: the handler records the
-event class, and a pure "budget for stop reason" function shortens or skips the release.
+The supervisor's REST work before the worker is now bounded by the soft deadline and
+checks the interrupt flag between retries, and a second Ctrl-C is a hard stop. A request
+already in flight is not cancellable, though: blocking reqwest runs it to its timeout (cut to
+the remaining budget, at most the configured `timeout`). A first Ctrl-C therefore waits up
+to that long, and a console close during it loses status. Fixing it needs cancellable HTTP
+waits (async reqwest with a cancellation signal). The close path (reap, report, VSS
+release, the 4 s grace and the repeat-Ctrl-C fallthrough) has not run on Windows.
 (hodd-run)
 
-## BUG-014 - Hook containment beyond the direct child is unproven or partial
+## BUG-014 - Windows suspended-spawn containment is unproven
 
-On Windows, hooks now run in a kill-on-close job, with a bounded reap after termination. Three
-gaps remain:
-- Descendants started before job assignment can escape.
-- Off Windows, termination covers only the direct child.
-- Closing the job cannot cancel work already handed to SQL Server (a running
-  `BACKUP DATABASE`).
+Workers and hooks are created suspended, assigned to a kill-on-close job, then resumed
+(`platform::spawn_contained`); on Unix they lead a process group, tested for hook
+descendants. None of the Windows side has run: the Toolhelp lookup and `ResumeThread` of the
+primary thread, nested-job assignment under Task Scheduler, descendant termination with
+pending I/O, and whether a supervisor killed between suspended creation and assignment
+leaves the scheduled task `Running` (the suspended orphan stays in Task Scheduler's job) or
+blocks its next trigger. (hodd-operator)
 
-Job assignment under Task Scheduler, descendant termination and pending-I/O behaviour are
-unproven until run on Windows. (hodd-operator)
+## BUG-058 - Local repository writes are not made durable on Windows
 
-## BUG-037 - `status.json` replacement has no directory-durability step on Windows
+`hodd-repo`'s `layout::sync_dir` is a no-op on Windows, and `AtomicFile::commit` publishes with
+`tempfile`'s `persist`/`persist_noclobber` (`MoveFileExW` without `MOVEFILE_WRITE_THROUGH`). So
+on Windows nothing makes durable: a newly published repository or cache file; the
+`AlreadyExists` path, where the local backend accepts an existing matching file and returns
+success without any rename of its own; and `LocalBackend::create`'s type and shard
+directories and the root's ancestors. `hodd`'s `platform::replace_file` (write-through handle,
+`FileRenameInfoEx`) covers renames only; directory creation needs a flush primitive Windows
+does not document for directory handles. (spar of the status write)
 
-Status writes now use a unique temporary file, clean it up on failure, and fsync the parent
-directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
-directory entry. (hodd-operator)
+## BUG-057 - A rename between planning and the snapshot misses a planned mount
 
-## BUG-057 - Mount-folder matching falls back to exact spelling
+Exact matching stays (see `ShadowMap::resolve`). If an ancestor of a planned mount folder is
+renamed between planning and the snapshot, the walker's spelling misses the edge. The mount is
+then recorded as a link with a warning, and the child volume, although shadowed, is not walked.
+A case-only rename can still pass `verify_edges`, because it opens the old spelling. One fix is
+to re-spell the edge from the shadow handle in `verify_edges`. That needs `VOLUME_NAME_NT`
+checked against the parent shadow's device, ancestor reparse points on the route ruled out, the
+root's `rel` refreshed when the root itself was renamed, and duplicate keys rejected (in
+`validate` too). A path renamed away needs rediscovery in the shadow, or file ids. Separately,
+`mount_folders` normalizes every folder on the volume before the planner filters by scope, so a
+folder outside the scope that fails to open fails planning. Discovering mounts by walking down
+from the scope roots would avoid that. A Windows run to confirm the normalization is still
+outstanding. (vss-tooling)
 
-VSS topology now takes each mount folder's normalized name from a no-follow handle before it
-matches, so a mismatch is gone whenever Windows returns the spelling the walker enumerates.
-Matching by file id, for cases where the two spellings still differ, is still open, and so is a
-Windows run to confirm the normalization. Normalization also adds a planning failure path when
-an enumerated folder cannot be opened, even outside the requested scope. (vss-tooling)
+## BUG-068 - A mount replaced by a directory before the snapshot is backed up empty
+
+If a planned mount folder is replaced by an ordinary directory before the snapshot,
+`verify_edges` blocks the edge as `MountChanged`. The walker still resolves ordinary
+directories through the map, so it records the directory as empty, with a warning. The
+directory's real contents in the parent shadow are never read. Fixing this would mean the
+walker reading a blocked edge that is no longer a mount point from the parent shadow.
+(vss-tooling)
+
+## BUG-070 - A failed repository probe or open writes a status without run history
+
+`supervisor.rs` `main()` returns on a failed `probe` or `repo::open` before it calls
+`journal.latest()`, so `self.entries` is still empty when `finish()` builds the status. The
+status then has no `last_success` and no `unresolved_runs`, though the journal still holds
+them: a NAS outage makes a host look as if it never backed up. Fix: load journal history
+before the REST preflight, and reconcile only with a valid listing. Any early return added
+for a preflight deadline or interrupt has the same defect. (spar on supervisor preflight)
+
+## BUG-066 - The cloud recall check reads `RECALL_ON_OPEN` from handle attributes
+
+`reparse::classify` treats `FILE_ATTRIBUTE_RECALL_ON_OPEN` (0x40000) as a placeholder
+veto, and `stat_basic` feeds it the attributes from `FileBasicInfo` on the entry's handle.
+Windows documents that attribute as reported by enumeration only, and the same value is
+`FILE_ATTRIBUTE_EA`. If a handle query reports 0x40000 for an EA-bearing entry, that entry
+is recorded metadata-only (file) or unread (directory). A recall hint that enumeration
+shows and the handle does not is missed. `dirinfo::parse_names` keeps only names, so
+the walker has no enumeration attributes to use. Fix: carry the enumeration attributes
+per child as a veto hint that can skip a read but never authorize one, and stop reading
+0x40000 from the handle. Needs a Windows run to see which query reports what. (hodd-source)
+
+## BUG-067 - Path-fallback directory opens drop the stat'ed file id
+
+`ShadowWalk::list` opens a directory with `open_dir_at(parent, name, expect)` only when
+the read path is "parent read path + name". Otherwise (roots, crossed mounts) it calls
+`sys::open_dir(read)`, which checks that the handle is a directory but not that it is the
+one stat'ed, even where `dir()` holds a `Stat` with an id. A directory swapped between stat
+and open on those paths is listed without an identity error. Fix: pass the expected id
+into the path open wherever a stat exists. (hodd-source)

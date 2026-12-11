@@ -258,8 +258,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
   the packer thread, not the writer. Packer and archiver construction is infallible, and
-  packer and shared-indexer locks recover poisoned guards. The packer uses a hash set for
-  current-pack deduplication and keeps the ordered index for serialization.
+  packer and shared-indexer locks recover poisoned guards. Each packer alone decides
+  whether a blob is already stored in this backup: a hash set of every id it admitted,
+  kept across pack boundaries, replaces upstream's check of the current pack plus the
+  shared indexer's set of written ids. Upstream left a window (a pack handed to the
+  writer but not yet indexed) where a blob was stored twice, and its indexer set ignored
+  the blob type, so a data blob with a tree blob's bytes (or the reverse) could be
+  skipped although the index looks blobs up by type. A duplicate no longer triggers the
+  pack-age flush, and an empty pack is never saved.
 - A fatal error stops the backup promptly instead of after the whole source was read.
   One stop signal per archive (`Cancel`, `blob/packer.rs`) records the first fatal error
   where it happens (a pack write or indexing a written pack, compression, building the
@@ -297,3 +303,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   Source iterators return scan failures with a required logical path, which the
   archiver passes to progress diagnostics.
+- `RusticTime` writes `Timestamp`s (node `mtime`/`atime`/`ctime`, index `time`) in UTC
+  instead of the system zone, so tree bytes and ids do not depend on the host's zone or
+  DST. restic writes the local offset but reads any. `ZonedDateTime` fields (snapshot
+  times, key `created`) still carry the offset they were built with.
