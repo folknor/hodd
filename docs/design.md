@@ -539,7 +539,8 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   `warning` message; warnings only known at the end (walk notes, the parent warning)
   ride in the result. If the archive itself fails, the worker sends the parent warning
   and the walk notes gathered so far as `warning` messages before its `fatal` message,
-  so they reach status without a result.
+  so they reach status without a result. Repository events go out as
+  `repository-warning` messages as they occur.
 - The worker is put in a Job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The job
   handle is not inheritable, so the worker can't outlive a crashed supervisor. As built
   (M1), the worker is spawned with std's `Command` and assigned with
@@ -647,7 +648,12 @@ As built (M1):
 - Reads that recover through another indexed pack copy or through the store after an
   unusable cache copy add a warning to status. The worker sends these as they happen,
   including during the manifest check. The supervisor also records recoveries from its
-  own repository reads. These warnings leave backup quality unchanged.
+  own repository reads.
+- Best-effort repository cache write failures and scheduled REST retries each add one
+  warning with a run-wide count when nonzero. The counts include the supervisor's
+  repository probe and reads, the worker's backup and manifest check, and events
+  received before a worker is stopped. Details for each event stay in the log.
+  Repository warnings leave backup quality unchanged.
 - Reconciliation takes `quality` from the found snapshot alone: complete only if its
   `summary.error_count` and `summary.unrepaired_trees` are zero and it lacks the
   `hodd-unrepaired-trees` tag. The artifact check of a hard-killed run is not repeated.

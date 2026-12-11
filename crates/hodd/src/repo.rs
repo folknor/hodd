@@ -59,9 +59,19 @@ impl RepoLocation {
     }
 
     pub fn backends(&self, options: &BackendOptions) -> Result<RepositoryBackends> {
+        self.backends_with_read_warnings(options, None)
+    }
+
+    fn backends_with_read_warnings(
+        &self,
+        options: &BackendOptions,
+        read_warnings: Option<ReadWarningSink>,
+    ) -> Result<RepositoryBackends> {
         let backend: Arc<dyn WriteBackend> = match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => Arc::new(
-                RestBackend::new(url.as_str(), options).map_err(|e| anyhow!(e.display_log()))?,
+                RestBackend::new(url.as_str(), options)
+                    .map_err(|e| anyhow!(e.display_log()))?
+                    .with_read_warnings(read_warnings),
             ),
             (Self::Local(path), BackendOptions::Local(options)) => {
                 Arc::new(local_backend(path, options)?)
@@ -76,10 +86,14 @@ impl RepoLocation {
     }
 
     /// Repository existence, classified for exit codes (docs/design.md §7).
-    pub fn probe(&self, options: &BackendOptions) -> Result<(), (Exit, String)> {
+    pub fn probe(
+        &self,
+        options: &BackendOptions,
+        read_warnings: Option<&ReadWarningSink>,
+    ) -> Result<(), (Exit, String)> {
         match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => {
-                match probe_config(url.as_str(), options) {
+                match probe_config(url.as_str(), options, read_warnings) {
                     Probe::Exists => Ok(()),
                     Probe::Missing => Err((
                         Exit::RepoMissing,
@@ -139,10 +153,6 @@ fn local_backend(path: &Path, options: &LocalOptions) -> Result<LocalBackend> {
     LocalBackend::new(path, hooks).map_err(|e| anyhow!(e.display_log()))
 }
 
-pub fn backends(url: &str, options: &BackendOptions) -> Result<RepositoryBackends> {
-    RepoLocation::parse(url)?.backends(options)
-}
-
 /// A colon before the first path separator introduces a scheme, except in an
 /// absolute Windows drive path. `local:` explicitly accepts any path.
 fn local_path(url: &str) -> Result<&str> {
@@ -183,7 +193,11 @@ pub fn open<P: ProgressBars>(
     pb: P,
     read_warnings: ReadWarningSink,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
-    let be = backends(url, options).map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
+    let be = RepoLocation::parse(url)
+        .and_then(|location| {
+            location.backends_with_read_warnings(options, Some(read_warnings.clone()))
+        })
+        .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
         .and_then(|r| r.open_with_read_warnings(&Credentials::password(password), read_warnings))
         .map_err(|e| (classify(&e), e.display_log()))
@@ -236,10 +250,8 @@ mod tests {
 
     #[test]
     fn unsupported_schemes_are_rejected() {
-        let options = BackendOptions::Local(LocalOptions::default());
         for url in ["s3:bucket", "s3:/bucket", "s3://bucket", "repo:daily"] {
             assert!(RepoLocation::parse(url).is_err());
-            assert!(backends(url, &options).is_err());
         }
     }
 
@@ -262,22 +274,28 @@ mod tests {
         let options = BackendOptions::Local(LocalOptions::default());
 
         assert!(matches!(
-            location.probe(&options),
+            location.probe(&options, None),
             Err((Exit::RepoMissing, _))
         ));
         #[cfg(unix)]
         {
             std::fs::write(&path, b"not a directory").unwrap();
-            assert!(matches!(location.probe(&options), Err((Exit::Fatal, _))));
+            assert!(matches!(
+                location.probe(&options, None),
+                Err((Exit::Fatal, _))
+            ));
             std::fs::remove_file(&path).unwrap();
         }
 
         let config = path.join(FileType::CONFIG_NAME);
         std::fs::create_dir_all(&config).unwrap();
-        assert!(matches!(location.probe(&options), Err((Exit::Fatal, _))));
+        assert!(matches!(
+            location.probe(&options, None),
+            Err((Exit::Fatal, _))
+        ));
 
         std::fs::remove_dir(&config).unwrap();
         std::fs::write(&config, b"config").unwrap();
-        assert!(location.probe(&options).is_ok());
+        assert!(location.probe(&options, None).is_ok());
     }
 }

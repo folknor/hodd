@@ -35,14 +35,30 @@ use crate::{
     repository::credentials::Credentials,
 };
 
-/// Receives a warning after a repository read recovers through another copy.
-///
-/// The callback can run concurrently on repository reader threads.
-pub type ReadWarningSink = Arc<dyn Fn(String) + Send + Sync>;
+/// A repository event that can be reported without changing the operation's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RepositoryWarning {
+    /// A read succeeded through another copy.
+    RecoveredRead {
+        /// Identifies the failed copy and the recovery.
+        message: String,
+    },
+    /// A best-effort cache write failed. Details are already in the log.
+    CacheWriteFailed,
+    /// A REST retry was scheduled. Details are already in the log.
+    RestRetry,
+}
 
-#[allow(clippy::needless_pass_by_value)] // must match `ReadWarningSink`'s `Fn(String)`
-pub(crate) fn log_read_warning(message: String) {
-    log::warn!("{message}");
+/// Receives repository warnings, possibly concurrently on repository threads.
+pub type ReadWarningSink = Arc<dyn Fn(RepositoryWarning) + Send + Sync>;
+
+/// Logs recovered reads. Producers log the details of other events directly.
+#[allow(clippy::needless_pass_by_value)] // must match `ReadWarningSink`'s callback
+pub fn log_read_warning(warning: RepositoryWarning) {
+    if let RepositoryWarning::RecoveredRead { message } = warning {
+        log::warn!("{message}");
+    }
 }
 
 mod constants {
@@ -244,7 +260,7 @@ impl<S> Repository<S> {
         self.open_with_read_warnings(credentials, Arc::new(log_read_warning))
     }
 
-    /// Opens the repository and sends recovered-read warnings to the supplied sink.
+    /// Opens the repository and sends recovered-read and cache-write warnings to the supplied sink.
     ///
     /// # Errors
     ///

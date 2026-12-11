@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use hodd_repo::{
     BackendFile, BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend,
-    RusticError, RusticResult, WriteBackend, check_at_most, check_existing,
+    ReadWarningSink, RepositoryWarning, RusticError, RusticResult, WriteBackend, check_at_most,
+    check_existing,
 };
 use log::{trace, warn};
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
@@ -166,7 +167,11 @@ pub enum Probe {
 }
 
 /// hodd's own repository probe: only a definitive 404 means "missing" (exit 10).
-pub fn probe_config(url: &str, options: &RestOptions) -> Probe {
+pub fn probe_config(
+    url: &str,
+    options: &RestOptions,
+    read_warnings: Option<&ReadWarningSink>,
+) -> Probe {
     let probe = || -> RusticResult<Probe> {
         let url = normalise(url)?;
         let client = client(options)?;
@@ -174,7 +179,7 @@ pub fn probe_config(url: &str, options: &RestOptions) -> Probe {
         let url = endpoint.url.join(FileType::CONFIG_NAME).map_err(|e| {
             RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
         })?;
-        let result = retry(options.retry, || {
+        let result = retry(options.retry, read_warnings, || {
             endpoint
                 .request(&client, Method::HEAD, url.clone())
                 .send()?
@@ -196,13 +201,14 @@ pub fn probe_config(url: &str, options: &RestOptions) -> Probe {
     probe().unwrap_or_else(|e| Probe::Other(e.display_log()))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RestBackend {
     endpoint: Endpoint,
     client: Client,
     /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
     publish_client: Client,
     retries: usize,
+    read_warnings: Option<ReadWarningSink>,
     /// The client's request timeout, also applied by `read_partial` to a whole body.
     timeout: Duration,
 }
@@ -840,6 +846,7 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
 /// file back and accepts matching bytes (docs/design.md §7).
 fn retry<T, E: Transient + std::fmt::Display>(
     retries: usize,
+    read_warnings: Option<&ReadWarningSink>,
     mut op: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
     let mut delay = Duration::from_secs(1);
@@ -852,6 +859,9 @@ fn retry<T, E: Transient + std::fmt::Display>(
                     return Err(e);
                 }
                 warn!("REST error {e}, retrying in {delay:?}");
+                if let Some(read_warnings) = read_warnings {
+                    read_warnings(RepositoryWarning::RestRetry);
+                }
                 sleep(delay);
                 delay = (delay * 2).min(Duration::from_secs(60));
                 attempt += 1;
@@ -869,8 +879,21 @@ impl RestBackend {
             client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries: options.retry,
+            read_warnings: None,
             timeout: options.timeout,
         })
+    }
+
+    pub fn with_read_warnings(mut self, read_warnings: Option<ReadWarningSink>) -> Self {
+        self.read_warnings = read_warnings;
+        self
+    }
+
+    fn retry<T, E: Transient + std::fmt::Display>(
+        &self,
+        op: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        retry(self.retries, self.read_warnings.as_ref(), op)
     }
 
     /// Reads back a file `write_new` published and compares it with `content`.
@@ -879,7 +902,7 @@ impl RestBackend {
     /// buffer more than `content`. Only a complete `200` reply in no coding is evidence: a
     /// reply that is not the file (a `206`, a coded body) leaves the outcome unknown.
     fn read_back(&self, tpe: FileType, id: &Id, url: &Url, content: &Bytes) -> ReadBack {
-        let stored = retry(self.retries, || {
+        let stored = self.retry(|| {
             let mut reply = self
                 .endpoint
                 .request(&self.publish_client, Method::GET, url.clone())
@@ -937,17 +960,18 @@ impl ReadBackend for RestBackend {
         trace!("listing {tpe:?}");
         if tpe == FileType::Config {
             let url = self.url(tpe, &Id::default())?;
-            let exists = retry(self.retries, || {
-                let r = self
-                    .endpoint
-                    .request(&self.client, Method::HEAD, url.clone())
-                    .send()?;
-                if r.status() == StatusCode::NOT_FOUND {
-                    return Ok(false);
-                }
-                Ok(r.error_for_status()?.status().is_success())
-            })
-            .map_err(backoff_error)?;
+            let exists = self
+                .retry(|| {
+                    let r = self
+                        .endpoint
+                        .request(&self.client, Method::HEAD, url.clone())
+                        .send()?;
+                    if r.status() == StatusCode::NOT_FOUND {
+                        return Ok(false);
+                    }
+                    Ok(r.error_for_status()?.status().is_success())
+                })
+                .map_err(backoff_error)?;
             return Ok(if exists {
                 vec![(Id::default(), 0)]
             } else {
@@ -959,7 +983,7 @@ impl ReadBackend for RestBackend {
             .url
             .join(&format!("{}/", tpe.dirname()))
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
-        retry(self.retries, || {
+        self.retry(|| {
             let mut reply = self
                 .endpoint
                 .request(&self.client, Method::GET, url.clone())
@@ -981,7 +1005,7 @@ impl ReadBackend for RestBackend {
         const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
         trace!("reading {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        retry(self.retries, || -> Result<Bytes, Attempt> {
+        self.retry(|| -> Result<Bytes, Attempt> {
             let mut reply = self
                 .endpoint
                 .request(&self.client, Method::GET, url.clone())
@@ -1010,7 +1034,7 @@ impl ReadBackend for RestBackend {
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
         trace!("reading {tpe:?} {id} into a sink");
         let url = self.url(tpe, id)?;
-        retry(self.retries, || {
+        self.retry(|| {
             let mut reply = self
                 .endpoint
                 .request(&self.client, Method::GET, url.clone())
@@ -1054,7 +1078,7 @@ impl ReadBackend for RestBackend {
         let url = self.url(tpe, id)?;
         let end = u64::from(offset) + u64::from(length) - 1;
         let range = format!("bytes={offset}-{end}");
-        retry(self.retries, || {
+        self.retry(|| {
             let mut reply = self
                 .endpoint
                 .request(&self.client, Method::GET, url.clone())
@@ -1080,7 +1104,7 @@ impl WriteBackend for RestBackend {
             self.endpoint.url.join("?create=true").map_err(|e| {
                 RusticError::with_source(ErrorKind::Internal, "joining URL failed", e)
             })?;
-        retry(self.retries, || {
+        self.retry(|| {
             _ = self
                 .endpoint
                 .request(&self.client, Method::POST, url.clone())
@@ -1101,7 +1125,7 @@ impl WriteBackend for RestBackend {
             body.extend_from_slice(b);
         }
         let body = Bytes::from(body);
-        retry(self.retries, || {
+        self.retry(|| {
             _ = self
                 .endpoint
                 .request(&self.client, Method::POST, url.clone())
@@ -1134,7 +1158,7 @@ impl WriteBackend for RestBackend {
         let mut server_error: Option<String> = None;
         // Redirects are not followed (a 303 would turn the POST into a GET whose 200
         // acknowledges something else); only a direct 2xx acknowledges the upload.
-        let posted = retry(self.retries, || {
+        let posted = self.retry(|| {
             let reply = self
                 .endpoint
                 .request(&self.publish_client, Method::POST, url.clone())
@@ -1209,7 +1233,7 @@ impl WriteBackend for RestBackend {
     fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         trace!("removing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        retry(self.retries, || {
+        self.retry(|| {
             _ = self
                 .endpoint
                 .request(&self.client, Method::DELETE, url.clone())
@@ -1359,8 +1383,16 @@ mod tests {
             ),
         ] {
             let (url, rx) = server(status);
-            assert_eq!(probe_config(&url, &options), expected);
+            let (warnings_tx, warnings_rx) = mpsc::channel();
+            let read_warnings: ReadWarningSink = std::sync::Arc::new(move |warning| {
+                warnings_tx.send(warning).unwrap();
+            });
+            assert_eq!(probe_config(&url, &options, Some(&read_warnings)), expected);
             assert_eq!(rx.try_iter().count(), requests);
+            assert_eq!(
+                warnings_rx.try_iter().collect::<Vec<_>>(),
+                vec![RepositoryWarning::RestRetry; requests - 1]
+            );
         }
     }
 
@@ -1739,7 +1771,7 @@ mod tests {
     fn probe_rejects_undecodable_userinfo_without_exposing_it() {
         let (url, rx) = server("200 OK");
         let url = url.replacen("http://", "http://%FF:password-marker@", 1);
-        let Probe::Other(message) = probe_config(&url, &RestOptions::default()) else {
+        let Probe::Other(message) = probe_config(&url, &RestOptions::default(), None) else {
             panic!("the probe accepted invalid userinfo");
         };
         assert!(message.contains("Invalid REST repository URL userinfo"));

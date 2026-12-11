@@ -94,6 +94,6 @@ pub use crate::{
     repository::{
         IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
         IndexedTreesStatus, Open, OpenStatus, ReadWarningSink, Repository, RepositoryOptions,
-        credentials::Credentials,
+        RepositoryWarning, credentials::Credentials, log_read_warning,
     },
 };

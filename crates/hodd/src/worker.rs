@@ -101,8 +101,8 @@ fn send(m: &Msg) {
     }
 }
 
-fn send_read_warning(message: String) {
-    send(&Msg::Warning { message });
+fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
+    send(&Msg::RepositoryWarning { warning });
 }
 
 fn fatal(kind: FatalKind, message: String) -> Exit {

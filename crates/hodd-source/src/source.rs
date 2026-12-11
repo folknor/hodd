@@ -493,6 +493,11 @@ impl<R: Resolver> ShadowWalk<R> {
                 {
                     return self.mount(original, st, resolved);
                 }
+                self.shared.notes.warn(
+                    WalkNoteKind::BlockedMount,
+                    Some(&original),
+                    "recorded as a link; target contents not read",
+                );
                 (NodeType::from_link(target), None)
             }
             Kind::MetadataOnly(why) => {
@@ -638,20 +643,20 @@ mod tests {
         st.kind = Kind::MountPoint(link.clone());
         let original = PathBuf::from("/original/mount");
 
-        for (resolution, expected, crosses, blocked) in [
+        for (resolution, expected, crosses, note) in [
             (
                 Resolved::Read(mount.clone()),
                 NodeType::from_link(&link),
                 false,
-                false,
+                Some("recorded as a link; target contents not read"),
             ),
             (
                 Resolved::Blocked("policy".into()),
                 NodeType::Dir,
                 false,
-                true,
+                Some("not read (policy)"),
             ),
-            (Resolved::Read(shadow.clone()), NodeType::Dir, true, false),
+            (Resolved::Read(shadow.clone()), NodeType::Dir, true, None),
         ] {
             let source = ShadowSource::new(
                 Vec::new(),
@@ -674,13 +679,17 @@ mod tests {
                 assert_eq!(content, "shadow data");
             }
             assert!(walk.next().is_none());
-            assert_eq!(
-                source
-                    .notes()
-                    .groups()
-                    .contains_key(&WalkNoteKind::BlockedMount),
-                blocked
-            );
+            let groups = source.notes().groups();
+            let group = groups.get(&WalkNoteKind::BlockedMount);
+            if let Some(detail) = note {
+                let group = group.unwrap();
+                assert_eq!(group.count, 1);
+                assert_eq!(group.samples.len(), 1);
+                assert_eq!(group.samples[0].path.as_deref(), Some(original.as_path()));
+                assert_eq!(group.samples[0].detail, detail);
+            } else {
+                assert!(group.is_none());
+            }
         }
     }
 

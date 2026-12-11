@@ -204,22 +204,29 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        if let Err((code, msg)) = cfg.repository_location.probe(&cfg.repository.options) {
+        let (read_warnings_tx, read_warnings_rx) = mpsc::channel();
+        let read_warnings: hodd_repo::ReadWarningSink = std::sync::Arc::new(move |warning| {
+            _ = read_warnings_tx.send(warning);
+        });
+        if let Err((code, msg)) = cfg
+            .repository_location
+            .probe(&cfg.repository.options, Some(&read_warnings))
+        {
+            for warning in read_warnings_rx.try_iter() {
+                self.diagnostics.repository_warning(warning);
+            }
             self.diagnostics.error(msg);
             return code;
         }
 
         // Step 2: reconcile unresolved runs; step 5 (parent) needs the same listing.
-        let (read_warnings_tx, read_warnings_rx) = mpsc::channel();
         let listed = crate::repo::open(
             &cfg.repository.url,
             &cfg.repository.options,
             password.as_ref(),
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
-            std::sync::Arc::new(move |message: String| {
-                _ = read_warnings_tx.send(message);
-            }),
+            read_warnings,
         )
         .map(|repo| {
             // Taken before anything else can fail, so it reaches status whatever follows.
@@ -229,7 +236,7 @@ impl Run<'_> {
             repo.get_all_snapshots()
         });
         for warning in read_warnings_rx.try_iter() {
-            self.diagnostics.warn(warning);
+            self.diagnostics.repository_warning(warning);
         }
         let snaps = match listed {
             Ok(listing) => match listing {
@@ -897,6 +904,7 @@ impl Run<'_> {
             match m {
                 Msg::Started {} => *started = true,
                 Msg::Warning { message } => self.diagnostics.warn(message),
+                Msg::RepositoryWarning { warning } => self.diagnostics.repository_warning(warning),
                 Msg::Committed { snapshot_id } => {
                     log::info!("snapshot {snapshot_id} saved");
                     self.commit = Commit::Committed;
@@ -1084,12 +1092,16 @@ pub(crate) fn lost_host_patterns(rules: &hodd_source::ExcludeRules) -> Vec<Strin
 /// The run's errors and warnings bound for `status.json`, logged as they are recorded.
 /// Terminal output of the commands is `commands::report`, a different channel.
 mod diagnostics {
+    use hodd_repo::RepositoryWarning;
+
     use crate::status::Status;
 
     #[derive(Default)]
     pub(super) struct Diagnostics {
         errors: Vec<String>,
         warnings: Vec<String>,
+        cache_write_failures: u64,
+        rest_retries: u64,
     }
 
     impl Diagnostics {
@@ -1109,8 +1121,16 @@ mod diagnostics {
             self.warnings.push(message);
         }
 
+        pub(super) fn repository_warning(&mut self, warning: RepositoryWarning) {
+            match warning {
+                RepositoryWarning::RecoveredRead { message } => self.warn(message),
+                RepositoryWarning::CacheWriteFailed => self.cache_write_failures += 1,
+                RepositoryWarning::RestRetry => self.rest_retries += 1,
+            }
+        }
+
         pub(super) fn write_status(
-            self,
+            mut self,
             status: &mut Status,
             worker_errors: Vec<String>,
             omitted_errors: u64,
@@ -1122,6 +1142,18 @@ mod diagnostics {
                 let message = format!("{omitted_errors} more file errors not shown");
                 log::error!("{message}");
                 status.errors.push(message);
+            }
+            if self.cache_write_failures > 0 {
+                self.warnings.push(format!(
+                    "Repository cache write failures: {}. See the log for details.",
+                    self.cache_write_failures
+                ));
+            }
+            if self.rest_retries > 0 {
+                self.warnings.push(format!(
+                    "Repository REST retries scheduled: {}. See the log for details.",
+                    self.rest_retries
+                ));
             }
             status.warnings = self.warnings;
         }

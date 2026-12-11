@@ -12,7 +12,7 @@ use lockable::LockPool;
 use log::{trace, warn};
 
 use crate::{
-    ReadWarningSink,
+    ReadWarningSink, RepositoryWarning,
     backend::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         check_at_most, check_id, check_range, io_err,
@@ -137,10 +137,12 @@ impl CachedBackend {
 
     fn report_recovered_read(&self, tpe: FileType, id: &Id, cached_failure: Option<&RusticError>) {
         if let Some(err) = cached_failure {
-            (self.read_warnings)(format!(
-                "read {tpe:?},{id} from the repository after the cached copy failed: {}",
-                err.display_log()
-            ));
+            (self.read_warnings)(RepositoryWarning::RecoveredRead {
+                message: format!(
+                    "read {tpe:?},{id} from the repository after the cached copy failed: {}",
+                    err.display_log()
+                ),
+            });
         }
     }
 }
@@ -273,6 +275,7 @@ impl ReadBackend for CachedBackend {
         // the requested range in memory.
         let mut sink = Fill {
             cache: &self.cache,
+            read_warnings: &self.read_warnings,
             tpe,
             id,
             file: None,
@@ -293,10 +296,7 @@ impl ReadBackend for CachedBackend {
         if let Some(file) = sink.file.take()
             && let Err(err) = self.cache.commit(tpe, id, file)
         {
-            warn!(
-                "Error in cache backend writing {tpe:?},{id}: {}",
-                err.display_log()
-            );
+            report_cache_write_failure(&self.read_warnings, tpe, id, &err);
         }
         check_range(tpe, id, offset, length, sink.len)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
@@ -313,6 +313,7 @@ impl ReadBackend for CachedBackend {
 /// failing the read; the hash and the range do not depend on it.
 struct Fill<'a> {
     cache: &'a Cache,
+    read_warnings: &'a ReadWarningSink,
     tpe: FileType,
     id: &'a Id,
     file: Option<AtomicFile>,
@@ -331,12 +332,7 @@ impl FileSink for Fill<'_> {
         self.file = match self.cache.begin_write(self.tpe, self.id) {
             Ok(file) => Some(file),
             Err(err) => {
-                warn!(
-                    "Error in cache backend writing {:?},{}: {}",
-                    self.tpe,
-                    self.id,
-                    err.display_log()
-                );
+                report_cache_write_failure(self.read_warnings, self.tpe, self.id, &err);
                 None
             }
         };
@@ -361,12 +357,7 @@ impl FileSink for Fill<'_> {
         if let Some(file) = &mut self.file
             && let Err(err) = file.write(data)
         {
-            warn!(
-                "Error in cache backend writing {:?},{}: {}",
-                self.tpe,
-                self.id,
-                err.display_log()
-            );
+            report_cache_write_failure(self.read_warnings, self.tpe, self.id, &err);
             self.file = None;
         }
         Ok(())
@@ -377,12 +368,22 @@ impl CachedBackend {
     /// Writes verified data to the cache; failures only warn, the data is still returned.
     fn publish(&self, tpe: FileType, id: &Id, data: &Bytes) {
         if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
-            warn!(
-                "Error in cache backend writing {tpe:?},{id}: {}",
-                err.display_log()
-            );
+            report_cache_write_failure(&self.read_warnings, tpe, id, &err);
         }
     }
+}
+
+fn report_cache_write_failure(
+    read_warnings: &ReadWarningSink,
+    tpe: FileType,
+    id: &Id,
+    err: &RusticError,
+) {
+    warn!(
+        "Error in cache backend writing {tpe:?},{id}: {}",
+        err.display_log()
+    );
+    read_warnings(RepositoryWarning::CacheWriteFailed);
 }
 
 /// Adds the failure of the cached copy to the error of the store copy.
@@ -428,10 +429,7 @@ impl WriteBackend for CachedBackend {
         }
         let _guard = self.lock_pool.blocking_lock(*id);
         if let Err(err) = self.cache.write_bytes(tpe, id, &content) {
-            warn!(
-                "Error in cache backend writing {tpe:?},{id}: {}",
-                err.display_log()
-            );
+            report_cache_write_failure(&self.read_warnings, tpe, id, &err);
         }
         Ok(())
     }
@@ -997,8 +995,10 @@ mod tests {
         let (_dir, cache) = cache();
         let pack: Vec<u8> = (0..100_u8).collect();
         let id = hash(&pack);
+        let read_warnings: ReadWarningSink = Arc::new(crate::repository::log_read_warning);
         let mut fill = Fill {
             cache: &cache,
+            read_warnings: &read_warnings,
             tpe: FileType::Pack,
             id: &id,
             file: None,

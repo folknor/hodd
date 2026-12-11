@@ -142,7 +142,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   still support replacement.
 - `Repository::open_with_read_warnings` takes a per-open, thread-safe `ReadWarningSink`.
   Successful fallback to another indexed pack copy or from an unusable cached copy to
-  the store sends a warning to that sink. The plain `open` uses the logger.
+  the store sends a warning to that sink. Best-effort cache-write failures log the
+  file and error and send a countable event through the same sink. The plain `open`
+  uses the logger for recovered reads.
 - The cache serves a copy only if it passes that check; a failing copy is replaced by a
   checked read from the store, never deleted. Only checked data enters the cache, and a
   written file is cached only after the store write succeeded. Unchecked partial reads

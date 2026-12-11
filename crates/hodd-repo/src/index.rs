@@ -3,6 +3,7 @@ use std::{sync::Arc, thread::sleep, time::Duration};
 use bytes::Bytes;
 
 use crate::{
+    RepositoryWarning,
     backend::{
         BackendFile,
         decrypt::{DecryptReadBackend, ListedFile},
@@ -196,11 +197,13 @@ pub(crate) fn read_first(
         match entry.read_data(be, id) {
             Ok(data) => {
                 for (pack, err) in failures {
-                    (be.read_warnings())(format!(
-                        "read blob {id} from pack {} after pack {pack} failed: {}",
-                        entry.pack,
-                        err.display_log()
-                    ));
+                    (be.read_warnings())(RepositoryWarning::RecoveredRead {
+                        message: format!(
+                            "read blob {id} from pack {} after pack {pack} failed: {}",
+                            entry.pack,
+                            err.display_log()
+                        ),
+                    });
                 }
                 return Some(Ok(data));
             }

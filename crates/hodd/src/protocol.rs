@@ -14,7 +14,7 @@ use crate::exit::Exit;
 use crate::repo::BackendOptions;
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
@@ -241,6 +241,10 @@ pub enum Msg {
     Started {},
     /// A warning that should survive a run that ends without a final report.
     Warning { message: String },
+    /// A repository event, sent immediately so it can survive worker termination.
+    RepositoryWarning {
+        warning: hodd_repo::RepositoryWarning,
+    },
     /// The snapshot file has been saved. Sent before anything else that could fail.
     Committed { snapshot_id: String },
     /// Final report.
@@ -344,6 +348,17 @@ mod tests {
             Msg::Started {},
             Msg::Warning {
                 message: "could not enable SeBackupPrivilege".into(),
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RecoveredRead {
+                    message: "read from another pack".into(),
+                },
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::CacheWriteFailed,
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RestRetry,
             },
             Msg::Committed {
                 snapshot_id: "abc".into(),

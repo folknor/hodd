@@ -27,17 +27,27 @@ supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicat
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
 
-## CHN-024 - Best-effort cache writes and REST retries are log-only
+## CHN-026 - A configured cache that fails to initialise degrades silently
 
-Recovered reads now reach status.json through `ReadWarningSink`. Two classes of event still only
-`log::warn!`: a best-effort cache-write failure (`backend/cache.rs` around line 291) and each
-REST retry (`crates/hodd/src/rest.rs` around line 854). A run that limped through many retries
-shows nothing in status. Decide which of these belong in status, for example a retry count, and
-route them through the same sink. (wave-8 lateral finding)
+`Repository` open (`crates/hodd-repo/src/repository.rs` around line 368) turns a cache
+initialisation error into `.ok()`. hodd always configures a cache directory, so permission
+denied or a full disk on the cache root leaves only the generic `using no cache` info line, and
+every run then refetches tree packs over the network. A cache that was configured explicitly and
+cannot be opened should at least reach status as a warning through the existing
+`ReadWarningSink`, with its cause. (wave-9 lateral finding)
 
-## CHN-025 - An unmapped mount is recorded as a link with no walk note
+## CHN-027 - The link-fallback mount note also fires for ordinary junctions
 
-When the resolver has no mapping for a mount folder, the walker emits a link node
-(`crates/hodd-source/src/source.rs` around line 489) and says nothing. The operator cannot tell
-from status that a mounted volume's contents were not backed up. Emit a typed walk note for it.
-(wave-8 lateral finding)
+The walker now adds a `BlockedMount` walk note ("recorded as a link; target contents not read")
+when a mount point falls back to a link node. `IO_REPARSE_TAG_MOUNT_POINT` covers ordinary
+directory junctions as well as volume mount folders (`sys/windows.rs` around line 314), so every
+unredirected junction now adds the note. That includes the standard Windows profile
+compatibility junctions ("Application Data", "Documents and Settings"), so the note will appear
+on nearly every Windows run, under the same "mount points not read" label (`worker.rs` around
+line 359) as volumes that were genuinely not read. Two things to do:
+- Tell a volume mount folder (its target is a volume GUID path) from a plain junction, and give
+  junctions their own note kind or none at all.
+- Update the reparse-points section of `docs/design.md` (around lines 91-93 and 151-156), which
+  still says an unredirected junction is simply recorded as a link.
+
+(wave-9 review)
