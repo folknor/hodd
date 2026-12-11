@@ -62,7 +62,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 
-use super::{FileId, Kind, Names, Stat};
+use super::{FileId, IdentityChanged, Kind, Names, Stat, verify};
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, ReparseClass, classify, parse_link};
@@ -170,11 +170,12 @@ pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir
         FILE_DIRECTORY_FILE,
     )?;
     let st = stat_handle(&f)?;
-    if st.kind != Kind::Dir || st.id != expect {
-        return Err(io::Error::other(
-            "directory changed identity between stat and open",
-        ));
-    }
+    verify(
+        expect,
+        st.id,
+        st.kind == Kind::Dir,
+        IdentityChanged::Directory,
+    )?;
     Ok(Dir(Arc::new(DirInner { handle: f })))
 }
 
@@ -527,11 +528,12 @@ pub fn stat_at(parent: &Dir, name: &OsStr) -> io::Result<Stat> {
 
 fn check_file(f: File, expect: FileId) -> io::Result<File> {
     let bh = by_handle(&f)?;
-    if file_id(&bh) != expect || bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(
-            "file changed identity between enumeration and open",
-        ));
-    }
+    verify(
+        expect,
+        file_id(&bh),
+        bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
+        IdentityChanged::File,
+    )?;
     Ok(f)
 }
 
@@ -563,17 +565,8 @@ pub fn identity_chain(path: &Path) -> io::Result<Vec<FileId>> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let parsed = hodd_vss::path::parse(&wide)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let comps = parsed.components();
-    let mut out = Vec::with_capacity(comps.len() + 1);
-    for n in (0..=comps.len()).rev() {
-        let mut p: Vec<u16> = r"\\?\".encode_utf16().collect();
-        p.extend(parsed.drive_root());
-        for (i, c) in comps[..n].iter().enumerate() {
-            if i > 0 {
-                p.push(u16::from(b'\\'));
-            }
-            p.extend_from_slice(c);
-        }
+    let mut out = Vec::with_capacity(parsed.components().len() + 1);
+    for p in parsed.verbatim_ancestors() {
         let f = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(SHARE_ALL)

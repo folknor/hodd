@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use hodd_vss::path::has_drive_prefix;
 use serde::{Deserialize, Serialize};
 
 /// The serialisable form, as sent to the worker in the job (compiled there).
@@ -96,9 +97,7 @@ pub fn preset(name: &str) -> Option<&'static [&'static str]> {
 #[must_use]
 pub fn normalise(pattern: &str) -> String {
     let p = pattern.replace('\\', "/");
-    let b = p.as_bytes();
-    let absolute =
-        p.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    let absolute = p.starts_with('/') || has_drive_prefix(p.as_bytes()) || p.starts_with("?:/");
     if absolute || p.starts_with("**/") {
         p
     } else {

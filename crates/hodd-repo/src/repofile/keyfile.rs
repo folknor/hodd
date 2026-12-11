@@ -12,7 +12,7 @@ use crate::{
         CryptoKey,
         aespoly1305::{Key, framing_problem},
     },
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     impl_repoid,
     repofile::{Base64, RepoFile, RusticTime},
@@ -20,11 +20,11 @@ use crate::{
 
 /// Error code of a key search that found no usable key and key files it could not use
 /// (damaged, misnamed, unsupported), or no key files at all.
-pub const KEY_FILES_UNUSABLE: &str = "C006";
+pub const KEY_FILES_UNUSABLE: ErrorCode = ErrorCode::KeyFilesUnusable;
 /// Error code of a key search in which the password opened key files, but the config does
 /// not authenticate under any master key they hold: the config is damaged, or the keys
 /// belong to another repository (e.g. strays of an interrupted `init`).
-pub const CONFIG_UNDER_NO_KEY: &str = "C007";
+pub const CONFIG_UNDER_NO_KEY: ErrorCode = ErrorCode::ConfigUnderNoKey;
 
 pub(super) mod constants {
     /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p)` bytes.
@@ -378,7 +378,7 @@ pub(crate) fn find_key<B: ReadBackend>(
         }
     }
 
-    let findings_text = list_findings(&findings);
+    let findings_text = format_passed_over_keys(&findings);
     if opened_wrong_master {
         return Err(RusticError::new(
             ErrorKind::Key,
@@ -408,7 +408,7 @@ pub(crate) fn find_key<B: ReadBackend>(
         ErrorKind::Credentials,
         "No key authenticated with the supplied password. Please check your password and try again.",
     )
-    .attach_error_code("C002"))
+    .attach_error_code(ErrorCode::IncorrectPassword))
 }
 
 /// The key [`find_key`] found.
@@ -463,7 +463,9 @@ fn read_key_file<B: ReadBackend>(
     Ok(serde_json::from_slice(&data).map_err(|err| format!("is not a key file ({err})")))
 }
 
-fn list_findings(findings: &[(Id, String)]) -> String {
+/// Formats skipped key files as indented lines, each with a leading newline.
+#[must_use]
+pub fn format_passed_over_keys(findings: &[(Id, String)]) -> String {
     let mut text = String::new();
     for (id, problem) in findings {
         _ = write!(text, "\n  key {}: {problem}", id.to_hex().as_str());

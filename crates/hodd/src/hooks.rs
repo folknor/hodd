@@ -4,15 +4,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
+use crate::platform::{self, ChildOutcome, ChildStop};
 use crate::protocol::Artifact;
 use crate::status::HookStatus;
+
+const HOOK_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -60,14 +62,20 @@ fn read_manifest(path: &Path, run_id: &str) -> Result<Vec<Artifact>> {
         .collect())
 }
 
-/// Runs one hook, bounded by its own timeout and by `budget` (what is left of the run).
+/// Runs one hook within its timeout and the remaining run budget, plus a bounded wait
+/// for its exit after a kill.
 pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Duration) -> Outcome {
     let start = Instant::now();
-    let manifest_path: Option<PathBuf> = hook
-        .manifest
-        .then(|| run_dir.join(format!("{}.manifest.json", hook.name)));
+    let limit = hook.timeout.min(budget);
     let r = (|| -> Result<Vec<Artifact>> {
-        std::fs::create_dir_all(run_dir)?;
+        if limit.is_zero() {
+            bail!("no time left to start hook");
+        }
+        let run_dir = std::path::absolute(run_dir)?;
+        let manifest_path: Option<PathBuf> = hook
+            .manifest
+            .then(|| run_dir.join(format!("{}.manifest.json", hook.name)));
+        std::fs::create_dir_all(&run_dir)?;
         if let Some(m) = &manifest_path {
             // A stale manifest must not count.
             _ = std::fs::remove_file(m);
@@ -75,6 +83,7 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
         let log = std::fs::File::create(run_dir.join(format!("{}.log", hook.name)))?;
         let mut cmd = Command::new(&hook.command[0]);
         cmd.args(&hook.command[1..])
+            .current_dir(&run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -84,25 +93,44 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
         if let Some(m) = &manifest_path {
             cmd.env("HODD_MANIFEST", m);
         }
+        if start.elapsed() >= limit {
+            bail!("no time left to start hook");
+        }
+        if crate::interrupt::requested() {
+            bail!("interrupted");
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting `{}`", hook.command[0]))?;
-        let limit = hook.timeout.min(budget);
-        let status = loop {
-            if let Some(s) = child.try_wait()? {
-                break s;
+        // The job covers local processes assigned to it. It cannot cancel work
+        // already submitted to a service such as SQL Server.
+        let containment = match platform::contain(&child) {
+            Ok(containment) => containment,
+            Err(e) => {
+                let error = anyhow!(e).context("containing hook process");
+                return Err(stop_error(
+                    error,
+                    platform::terminate_and_reap(&mut child, HOOK_REAP_TIMEOUT),
+                ));
             }
-            if start.elapsed() >= limit {
-                _ = child.kill();
-                _ = child.wait();
-                bail!("timed out after {}s", limit.as_secs());
+        };
+        let status = match platform::supervise_child(
+            &mut child,
+            containment,
+            start,
+            limit,
+            HOOK_REAP_TIMEOUT,
+            || {},
+        ) {
+            ChildOutcome::Exited(status) => status,
+            ChildOutcome::Stopped { reason, reaped } => {
+                let error = match reason {
+                    ChildStop::Deadline => anyhow!("timed out after {limit:?}"),
+                    ChildStop::Interrupt => anyhow!("interrupted"),
+                    ChildStop::WaitFailed(e) => anyhow!(e).context("waiting for hook process"),
+                };
+                return Err(stop_error(error, reaped));
             }
-            if crate::interrupt::requested() {
-                _ = child.kill();
-                _ = child.wait();
-                bail!("interrupted");
-            }
-            sleep(Duration::from_millis(100));
         };
         if !status.success() {
             bail!("exited with {status}");
@@ -123,18 +151,24 @@ pub fn run(hook: &Hook, run_id: &str, run_dir: &Path, result: &str, budget: Dura
             },
             artifacts,
         },
-        Err(e) => {
-            log::error!("hook {}: {e:#}", hook.name);
-            Outcome {
-                status: HookStatus {
-                    name: hook.name.clone(),
-                    ok: false,
-                    secs,
-                    error: Some(format!("{e:#}")),
-                },
-                artifacts: Vec::new(),
-            }
-        }
+        // Not logged here: the caller logs it at the severity the phase and policy give.
+        Err(e) => Outcome {
+            status: HookStatus {
+                name: hook.name.clone(),
+                ok: false,
+                secs,
+                error: Some(format!("{e:#}")),
+            },
+            artifacts: Vec::new(),
+        },
+    }
+}
+
+fn stop_error(error: anyhow::Error, reaped: std::io::Result<bool>) -> anyhow::Error {
+    match reaped {
+        Ok(true) => error,
+        Ok(false) => error.context(format!("hook exit unconfirmed after {HOOK_REAP_TIMEOUT:?}")),
+        Err(e) => error.context(format!("could not confirm hook exit ({e})")),
     }
 }
 

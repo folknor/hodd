@@ -797,7 +797,9 @@ impl RestBackend {
 
     /// Retries everything except client errors and 507 (server full), with exponential
     /// backoff from 1 s. A retried POST that the server already stored answers 403 under
-    /// `--append-only` and surfaces as an error (docs/design.md §7).
+    /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
+    /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
+    /// file back and accepts matching bytes (docs/design.md §7).
     fn retry<T, E: Transient + std::fmt::Display>(
         &self,
         mut op: impl FnMut() -> Result<T, E>,

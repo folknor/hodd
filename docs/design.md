@@ -73,21 +73,10 @@ because `LocalSource`:
   subdirectory root;
 - has an open type `OpenFile(PathBuf)` with a private field, so it can't be reused.
 
-```rust
-/// Where to read an original path from. Implemented for hodd_vss::path::ShadowMap
-/// (via ShadowMap::resolve, design-vss.md §6.3) and for LiveResolver (\\?\ + original).
-pub trait Resolver: Send + Sync {
-    fn resolve(&self, original: &Path) -> Resolved;
-}
-pub enum Resolved { Read(PathBuf), Blocked(String /* reason */), Outside }
-
-pub struct ShadowSource<R: Resolver> { roots: Vec<PathBuf /* original */>, resolver: R,
-                                       excludes: ExcludeSet, opts: SourceOptions }
-impl<R: Resolver> ReadSource for ShadowSource<R> { type Open = BackupFile; type Iter = ShadowWalk<R>; /* ... */ }
-pub struct BackupFile { read_path: PathBuf, expect: FileId }
-// open: FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
-//       share READ|WRITE|DELETE (std OpenOptionsExt::custom_flags / share_mode)
-```
+`ShadowSource`, its resolver interfaces and the open-handle representation are defined in
+`crates/hodd-source/src/source.rs` and `crates/hodd-source/src/resolve.rs`; platform-specific
+file operations live under `crates/hodd-source/src/sys/`. Those files own the current fields
+and signatures.
 
 The walker works in **original-path space**. It resolves each directory it is about to
 enumerate through the `Resolver`. Mount crossing, skipped volumes and `Blocked` edges come
@@ -115,13 +104,15 @@ Consequences:
   so its ACL is kept. A drive root (`C:\`) is left to the synthesised `C` node. Test this
   representation explicitly. Like restic, volume roots get no generic attributes.
 - Walk: an own recursive walker, not `ignore::WalkBuilder` (that walks one physical tree
-  and can't switch volumes mid-walk through the resolver). It enumerates a directory with
-  `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` on the resolved path,
-  collects the names, sorts them with `Path::cmp` order, and applies the exclusion matcher
-  to the **original** child path before descending or emitting.
+  and can't switch volumes mid-walk through the resolver). It enumerates each directory
+  through the opened-handle backend in `crates/hodd-source/src/sys/`, sorts names in the
+  parent cursor's order, and applies exclusions to the **original** child path before
+  descending or emitting. A selected root is exempt from glob, `if-present` marker and
+  size exclusions; those exclusions apply to entries below it. `crates/hodd-source/src/source.rs`
+  owns this policy.
 
-**Reparse points.** Never followed. The reparse tag comes from the enumeration data
-(`dwReserved0` when `FILE_ATTRIBUTE_REPARSE_POINT` is set):
+**Reparse points.** Never followed. Windows reparse classification is based on handle
+metadata; its implementation lives in `crates/hodd-source/src/sys/windows.rs`.
 
 - `IO_REPARSE_TAG_SYMLINK` → `NodeType::Symlink` with the target;
 - `IO_REPARSE_TAG_MOUNT_POINT` → a mount folder hodd-vss verified (crossed or `Blocked`
@@ -137,9 +128,8 @@ Consequences:
 
 **Live reads (no VSS) and races.** A shadow copy is immutable, so there is no TOCTOU
 there. On a live volume a directory could be swapped for a junction between enumeration
-and open. In M1 (live pilot) the protection is: the file open uses
-`FILE_FLAG_OPEN_REPARSE_POINT`, and the opened handle's file id must equal the enumerated
-one (`BackupFile.expect`), otherwise the entry is a counted error. The full fix, M2
+and open. The earlier M1 live-read design relied on an open-reparse-point open and a file-id
+comparison; a mismatch counted as an entry error. The full fix, M2
 (before `vss = "preferred"` fallback is allowed in production), is handle-relative
 traversal: each directory is opened by `NtCreateFile` relative to its validated parent
 handle (`OBJECT_ATTRIBUTES.RootDirectory`, `FILE_OPEN_REPARSE_POINT`), its tag is checked
@@ -175,8 +165,9 @@ hodd collects the real values so its own parent matching is sound (§6.2).
 - **Alternate data streams.** restic has no node format for them. Its metadata collectors
   skip ADS paths (`restic/internal/fs/node_windows.go:95`, `:345`). Requirement §3.1 says
   "ADS where needed". This is an **open requirements gap** (§12), not solved by format.
-- **Hard links.** Not detected. The node schema has `links`, but neither restic's Windows
-  stat path nor rustic's sets it.
+- **Hard links.** The walker records the platform file link count in the node, but does not
+  preserve hard-link relationships as shared files. Link-count collection is defined by
+  the platform stat code under `crates/hodd-source/src/sys/`.
 
 ## 3. Windows metadata: restic generic attributes
 
@@ -336,7 +327,13 @@ event-log = true
   so it is tested on Linux.
 - Commands are argv arrays, never shell strings, and must hold no secrets (event 4688 logs
   argv). Hooks get `HODD_RUN_ID`, `HODD_PHASE`, `HODD_RESULT` and `HODD_MANIFEST` in env,
-  never the password.
+  never the password. A hook runs with its run directory (`<state-dir>\runs\<run_id>`) as
+  working directory, and `HODD_MANIFEST` is an absolute path. On Windows each hook runs
+  in a kill-on-close job, so processes it starts are stopped with it (work already handed
+  to a service, such as a SQL Server backup, is not). A hook is bounded by the smaller of
+  its timeout and what is left of the run; after a kill hodd waits a short, fixed grace
+  for the exit, which can run past that remaining budget. Hook failures are logged by the
+  supervisor at the severity the phase and `on-failure` give them.
 - Manifest: a hook with `manifest = true` writes JSON `{"run_id": "...", "files":
   [{"path": "C:\\HoddStage\\sql\\Timpex.bak", "size": 123, "kind": "sql", "db":
   "Timpex"}]}` to `HODD_MANIFEST`. The hook knows which databases it was meant to back up,
@@ -350,6 +347,15 @@ event-log = true
   `retry`, `http-connect-timeout`), `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
   and the repository cache), `[status] file` defaults to `<state-dir>\status.json`.
+- Relative paths resolve against the directory of the config file, not the working
+  directory: `password-file`, `state-dir`, `[status] file`, a local repository `url`, and
+  a hook executable written with a separator (`.\hooks\x.exe`). A rooted path without a
+  drive (`\x`) is refused. A bare hook program name (`pwsh`) is left to the platform's
+  executable search. Hook arguments after the program pass verbatim, never resolved.
+- `[repository] url` is validated at load: `rest:` needs an `http` or `https` URL, any
+  other scheme is refused, and anything else is a local path (`local:` takes any path).
+- Durations (`max-runtime`, `cleanup-budget`, `vss-cleanup-timeout`, hook `timeout`) must
+  be greater than zero.
 
 ### 4.1 Presets (compiled in)
 
@@ -379,7 +385,8 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
 - **SQL** (`sql-backup.ps1`): per database, `BACKUP DATABASE ... TO DISK =
   '<stage>\<db>.<run_id>.bak.partial' WITH COPY_ONLY, CHECKSUM, INIT` (plus `COMPRESSION`
   where the edition has it), then `RESTORE VERIFYONLY ... WITH CHECKSUM`, then rename to
-  `<db>.bak`, delete older ones, and write the manifest. A failed hook can't leave a stale
+  `<db>.bak` and write the manifest. The script owns cleanup and retention behavior; see
+  `hooks/sql-backup.ps1` for its current rules. A failed hook can't leave a stale
   `.bak` that looks current: after commit, the worker looks up every manifest path in the
   **committed snapshot tree** (`Repository::node_from_snapshot_and_path`,
   `repository.rs:1536`) and requires a regular-file node with the manifest's size.
@@ -413,8 +420,8 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   tags incl. `hodd-run=<uuid>`, explicit parent id, privileges to enable.
   The password goes through the anonymous pipe, never argv or env. As built (M2): the
   resolver is `{"kind":"live"}`, `{"kind":"shadow","map":...}` (the `ShadowMap` itself,
-  serialised through hodd-vss's optional `serde` feature; the worker calls
-  `ShadowMap::validate` before using a map that came over the pipe) or
+  serialised through hodd-vss's optional `serde` feature; deserialising it runs
+  `ShadowMap::validate`, so a job with an inconsistent map is refused) or
   `{"kind":"prefix",...}` (only the Linux test provider, §6.2).
 - The worker writes newline-delimited JSON progress and a final result (snapshot id,
   summary, errors) to stdout. The supervisor drains it concurrently.
@@ -473,14 +480,20 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    treats inode 0 as a wildcard, which could reuse stale content. `skip_if_unchanged =
    false`, so every successful run publishes its run tag. hodd-repo has no parent
    selection of its own.
-6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`.
+6. Spawn the worker; wait until it exits or until `deadline - cleanup-budget`. A soft
+   deadline already past when VSS creation (step 4) or the worker start is due skips that
+   step: the run records the deadline error and goes through the normal cleanup and status
+   path with exit 20.
 7. On the soft deadline: `TerminateProcess(worker)`, then wait (bounded, 2 min) for it to
    exit. The worker may have published the snapshot and died before reporting, so
    `commit = unknown`. If it still hasn't exited after 2 min (pending I/O), hodd does
    **not** release VSS. It writes status `timeout` with `cleanup = "worker-stuck"`, skips
-   to step 10, and exits 20. Closing the job handle at process exit kills the worker, and
-   the non-persistent VSS set goes when the last reference is released (design-vss.md
-   §3.4 backstop).
+   to step 10, and exits 20. The supervisor closes the worker's job handle before that
+   wait, so the job's kill-on-close is already in effect, and the non-persistent VSS set
+   goes when the last reference is released (design-vss.md §3.4 backstop). The same
+   applies whenever the worker's exit cannot be confirmed: a failed wait, or a failed job
+   assignment or job hand-off at start (the child is then killed and waited for with the
+   same bound).
 8. VSS: `complete()` if the worker reported a committed snapshot, else `abort()`. Both
    join the VSS worker thread, which can hang in COM, so the supervisor calls them on a
    helper thread and waits at most `vss-cleanup-timeout` (default 5 min). On expiry it
@@ -504,8 +517,12 @@ As built (M1):
   `not`.
 - The manifest check reopens the repository in the worker: the index loaded before the
   backup does not know the new trees.
-- Reconciliation takes `quality` from the found snapshot's `summary.error_count` only;
-  the artifact check of a hard-killed run is not repeated.
+- Reconciliation takes `quality` from the found snapshot alone: complete only if its
+  `summary.error_count` and `summary.unrepaired_trees` are zero and it lacks the
+  `hodd-unrepaired-trees` tag. The artifact check of a hard-killed run is not repeated.
+- A backup whose tree still references trees it could not repair (hodd-repo README)
+  reports the count in `summary.unrepaired_trees` with an error and is partial (exit 3),
+  dry runs included.
 - `after-success` / `always-after` hook failures only set `cleanup = "warnings"`; they
   cannot undo a commit, so `on-failure` matters only for `before-snapshot` hooks.
 - Snapshot ids in status and the journal are full 64-hex ids (rustic's `Id` `Display`
@@ -551,8 +568,8 @@ restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-27
 |---|---|
 | 0 | snapshot committed, complete |
 | 1 | fatal; `commit` = `not` or `unknown` (a snapshot POST can fail client-side after the server stored it) |
-| 3 | committed but partial: `error_count > 0`, a configured root missing or `Blocked`, a manifest file missing from the tree, or SD collection fell back to the low set |
-| 10 | repository does not exist: only on a definitive 404 for `config` from hodd's own probe (§7). rustic_backend maps any non-success to "missing" (`rustic_backend/src/rest.rs:235-249`) |
+| 3 | committed but partial: `error_count > 0`, unrepaired tree references, a configured root missing or `Blocked`, a manifest file missing from the tree, or SD collection fell back to the low set |
+| 10 | repository does not exist: a definitive 404 for `config` from hodd's own REST probe (§7), or a local repository whose listing holds no `config` file (a listing that fails is 1). rustic_backend maps any non-success to "missing" (`rustic_backend/src/rest.rs:235-249`) |
 | 11 | hodd's **local** run lock held (restic uses 11 for a repository lock) |
 | 12 | no key matches the password |
 | 20 | deadline hit; `commit` may be `unknown` |
@@ -598,14 +615,20 @@ ones of a failed set). Cleanup retains the most severe outcome in increasing ord
 `abort()` (failed `BackupComplete`, shadow copies left) contribute `warnings` to cleanup.
 
 `last_success` moves only for `commit = committed` and `quality = complete`. `hodd status
---json [--max-age 24h]` prints the file and exits 0/1 for `scripts/check.sh` via `bin/win`.
+--json [--max-age 24h]` prints the file for an external management-side freshness check;
+that check is maintained outside this repository. For a valid invocation `hodd status`
+exits 0 or 1: 1 when the config or status file cannot be read, or when `--max-age` is
+given and the last complete backup is missing or older. Arguments clap refuses (an
+unknown flag, a `--max-age` that is not a duration) exit 2 before any of that.
+
 The **authoritative** freshness check runs on speilegg against the repository, because a
 compromised host can fake its own status file. `restic snapshots --json` drops rustic's
 `summary.error_count` (restic's `SnapshotSummary` has no such field,
 `restic/internal/data/snapshot.go:37`), so the check reads the **raw** snapshot file
 (`restic cat snapshot <id>`) and checks that `summary.error_count` is absent or 0
 (rustic_core omits it when zero, so a missing field means a clean run, but a missing
-`summary` does not), the `hodd-run` tag,
+`summary` does not), likewise `summary.unrepaired_trees` with no `hodd-unrepaired-trees`
+tag, the `hodd-run` tag,
 and that the expected artifacts exist in the tree (`restic ls <id> <path>`). The
 expected-artifact list per host lives in the check's config on the management side, not
 on the host.
@@ -614,8 +637,11 @@ Event log (M2): source `hodd`, Application log, one event per run (1000 ok, 1001
 1002 failed, 1003 timeout) with the status JSON as the message, collected by whistle.
 As built: written after `status.json` when `[status] event-log = true`, levels
 information / warning / error, interrupted runs are 1002; runs that return before status
-(lock held, maintenance window) write no event either. The message is cut at 31,000
-characters (`ReportEventW`'s per-string limit is 31,839). The source is registered by
+(lock held, maintenance window) write no event either. The message is bounded in UTF-16
+code units, below `ReportEventW`'s per-string limit. An oversized status is shortened by
+dropping whole `warnings` entries, then whole `errors` entries, the latest first, so it
+stays valid JSON; if the other fields alone exceed the bound, the message is a short JSON
+notice pointing to `status.json`. The source is registered by
 `ps/register-task.ps1` with `New-EventLog`, whose default message file prints the
 insertion string for any id.
 
@@ -641,14 +667,11 @@ insertion string for any id.
 
 - One repository per host on speilegg's rest-server, `--append-only --private-repos`
   (per-host user, so a host can't even read another host's repo; the URL alone is not
-  isolation). rest-server in append-only mode allows deletes only under `locks/`
-  (`rest-server/repo/repo.go:744`) and answers 403 to re-uploading an existing file.
-  rustic_backend's REST POST treats that 403 as an error (`rustic_backend/src/rest.rs:421`),
-  so a lost reply followed by a retry **surfaces as a failure**. For a pack or index that
-  fails the run (the next run re-uploads under new ids). For the snapshot file it means
-  `commit = unknown` and the run-tag reconciliation. The lost-reply test expects exactly
-  that. Teaching the REST backend to treat 403-on-retry as success (after checking the
-  stored content matches) is possible now that hodd owns it.
+  isolation). The server's append-only behavior is described by rest-server. When a lost
+  reply is followed by a duplicate-write response, hodd's `write_new` reads the file back
+  and accepts matching bytes. Other outcome classes are defined in
+  `crates/hodd/src/rest.rs`; the integration scenario is maintained in
+  `crates/hodd/tests/rest_server.rs`.
 - Repository-missing classification: rustic_backend's config probe throws the HTTP status
   away (`rest.rs:235-249`). Before opening, hodd's supervisor makes its own `HEAD
   <url>/config` with the same credentials and classifies 404 → exit 10, 401/403 → 1,
@@ -689,45 +712,13 @@ insertion string for any id.
 
 ## 9. Workspace and dependencies
 
-```
-hodd/
-  Cargo.toml                  # workspace, resolver 3, edition 2024
-  Cargo.lock                  # committed
-  crates/
-    hodd/                     # bin: cli, config, supervisor, worker, hooks, status, dpapi, eventlog, privileges
-    hodd-repo/                # lib: restic-format repository, archiver, local backend (fork of rustic_core)
-    hodd-source/              # lib: ShadowSource, excludes+presets, path roots, winattrs (pure), win::meta (cfg(windows))
-    hodd-vss/                 # lib: VSS requester (design-vss.md)
-  tools/vss-bindgen/          # per design-vss.md
-  hooks/                      # sql-backup.ps1, systemstate.ps1
-  ps/                         # register-task.ps1 (scheduled task, event source)
-  tests/                      # Linux integration: rest-server --append-only + restic
-```
-
-Besides the forked `hodd-repo`, there are three crates on purpose. Excludes stay next to path translation, where the
-original-path semantics are defined. The pure `winattrs` codec is a module kept apart from
-the `cfg(windows)` collection. Pull it into its own crate only once a restore or an
-upstream consumer needs it.
-
-Versions are as found in `research/rustic_core` (0.14.0) and `research/rustic` (0.12.0)
-manifests:
-
-| crate | version | use |
-|---|---|---|
-| hodd-repo | workspace crate (fork of rustic_core 0.14.0 + rustic_backend 0.8.0's local backend) | repository, archiver, local backend |
-| reqwest | 0.13.2, `blocking`, `json`, `rustls-no-provider` | hodd's own REST backend and config probe |
-| rustls | 0.23, `ring` (no default features) | TLS provider, installed explicitly |
-| clap | 4.5.57, `derive` | CLI |
-| serde / serde_json | 1.0.228 / 1.0.149 (`raw_value`) | config, status, job pipe, generic attrs |
-| toml | 1.0.3 | config |
-| globset | 0.4.18 | excludes |
-| jiff | 0.2.46, `logging`, `serde` (what rustic_core 0.14.0 used) | times |
-| anyhow / thiserror | 1.0.101 / 2.0.18 | errors |
-| log | 0.4.29 | logging |
-| uuid | 1, `v4` | run ids |
-| windows-sys | 0.101.0 | Win32 calls in hodd and hodd-source (DPAPI, privileges, job objects, file walk) |
-| windows-core | 0.101.0 (as in design-vss.md) | hodd-vss COM |
-| libc | 0.2 (Unix only) | the supervisor's SIGINT/SIGTERM handler |
+Workspace membership, dependency versions and features are defined in the root
+`Cargo.toml` and member manifests; `Cargo.lock` records the resolved dependency versions.
+This design does not duplicate those inventories. The `hodd-repo` fork's
+provenance is recorded in its README. Excludes stay next to path translation in
+`hodd-source`, where original-path semantics are defined. The pure `winattrs` codec remains
+separate from Windows-only collection; move it only if a restore or another consumer needs
+it.
 
 hodd-vss gained an optional `serde` feature (Serialize/Deserialize on `ShadowMap` and
 `BlockReason`/`EdgeState`, plus `ShadowMap::validate`), which hodd enables to send the map
@@ -783,9 +774,11 @@ hodd worker                                                   # hidden; job on s
 ```
 
 `vss-test` as built: uses the configured roots and `vss-writers` policy, prints the
-shadow map, writer statuses, findings and warnings, then aborts the set. Exit 0, 22 if
-creation failed, 1 if the abort reported problems or did not return within
-`vss-cleanup-timeout`.
+shadow map, writer statuses, findings and warnings on stdout, then aborts the set. Exit
+0, 22 if creation failed, 1 if the abort reported problems or did not return within
+`vss-cleanup-timeout`. A failed creation prints its writer findings and the failure
+summary on stderr (through the logger), so they stay together when stdout is redirected,
+and still exits 22.
 
 Restore: restic (or rustic) until M6.
 
@@ -852,11 +845,9 @@ the Linux tests spawn the real binary as supervisor and worker.
 - End-to-end: worker plus a supervisor using the Linux `Platform` against `rest-server
   --append-only --private-repos` on localhost, then `restic check`, `restic ls`,
   `restic restore`, `restic cat snapshot` (run tag, `error_count`), and a
-  parent/incremental run. Lost-reply test (a proxy that drops one response) expects a
-  surfaced failure and then a correct reconciliation. As built: the proxy swallows the
-  reply to the first `POST /repo/snapshots/` and closes the connection; the retry gets
-  403 from `--append-only`, the run exits 1 with `commit = unknown`, and the next run
-  reconciles it as committed and uses it as parent (no `--private-repos` in the test).
+  parent/incremental run. Lost-reply handling is owned by `crates/hodd/src/rest.rs`;
+  uncertain writes are read back and compared there. The integration scenario is maintained
+  in `crates/hodd/tests/rest_server.rs`.
 - Supervisor VSS behaviour (modes, `complete` only after commit, `abort` otherwise, the
   bounded release, `vss-test`) through the Linux fake provider; Ctrl-C (SIGINT during a
   hook → 130 with status); the root alias check with symlinks.

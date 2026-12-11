@@ -80,13 +80,16 @@ pub use crate::{
         config::ConfigOptions,
         key::KeyOptions,
     },
-    error::{ErrorKind, RusticError, RusticResult, Severity, Status},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult, Severity, Status},
     id::{HexId, Id},
     progress::{
         HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,
         RusticProgress,
     },
-    repofile::snapshotfile::{SnapshotListing, SnapshotOptions, StringList},
+    repofile::{
+        keyfile::format_passed_over_keys,
+        snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},
+    },
     repository::{
         IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
         IndexedTreesStatus, Open, OpenStatus, Repository, RepositoryOptions,

@@ -759,7 +759,10 @@ impl<S: IndexedIds> Repository<S> {
     ///
     /// # Errors
     ///
+    /// * An invalid-input error if `backup_paths` is empty.
     /// * The first fatal error of the backup.
+    ///
+    /// Check the returned summary for source errors and unrepaired trees.
     pub fn archive<R>(
         &self,
         opts: &BackupOptions,

@@ -8,6 +8,7 @@
 //! moves to another volume (a crossed mount in a shadow copy).
 
 use std::ffi::OsString;
+use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -32,6 +33,27 @@ pub use self::unix::{
 pub struct FileId {
     pub volume: u64,
     pub index: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum IdentityChanged {
+    #[error("file changed identity between enumeration and open")]
+    File,
+    #[error("directory changed identity between stat and open")]
+    Directory,
+}
+
+fn verify(
+    expect: FileId,
+    got: FileId,
+    kind_matches: bool,
+    mismatch: IdentityChanged,
+) -> io::Result<()> {
+    if expect == got && kind_matches {
+        Ok(())
+    } else {
+        Err(io::Error::other(mismatch))
+    }
 }
 
 /// What the walker does with an entry.

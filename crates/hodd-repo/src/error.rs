@@ -59,6 +59,57 @@ use std::{
 /// Result type that is being returned from methods that can fail and thus have [`RusticError`]s.
 pub type RusticResult<T, E = Box<RusticError>> = Result<T, E>;
 
+/// Stable operator-facing codes for repository errors.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    /// Encrypted data failed its authentication check.
+    AuthenticationFailed,
+    /// No key authenticated with the supplied password.
+    IncorrectPassword,
+    /// Verified data differs from the original.
+    VerificationMismatch,
+    /// Stored file bytes do not hash to the file id.
+    FileIdMismatch,
+    /// Blob plaintext does not hash to the blob id.
+    BlobIdMismatch,
+    /// No usable key was found and key files were missing or unusable.
+    KeyFilesUnusable,
+    /// The config authenticates under none of the opened keys.
+    ConfigUnderNoKey,
+    /// A different file already exists under the requested name.
+    FileExists,
+    /// A repository file cannot be decrypted, decompressed or parsed.
+    FileUndecodable,
+    /// A repository file exceeds its read ceiling.
+    FileTooLarge,
+}
+
+impl ErrorCode {
+    /// Returns the stable operator-facing code string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthenticationFailed => "C001",
+            Self::IncorrectPassword => "C002",
+            Self::VerificationMismatch => "C003",
+            Self::FileIdMismatch => "C004",
+            Self::BlobIdMismatch => "C005",
+            Self::KeyFilesUnusable => "C006",
+            Self::ConfigUnderNoKey => "C007",
+            Self::FileExists => "C008",
+            Self::FileUndecodable => "C009",
+            Self::FileTooLarge => "C010",
+        }
+    }
+}
+
+impl Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Severity of an error, ranging from informational to fatal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 pub enum Severity {
@@ -153,7 +204,7 @@ pub struct RusticError {
     docs_url: Option<EcoString>,
 
     /// Error code.
-    error_code: Option<EcoString>,
+    error_code: Option<ErrorCode>,
 
     /// Whether to ask the user to report the error.
     ask_report: bool,
@@ -189,30 +240,8 @@ impl Display for RusticError {
 
         writeln!(f)?;
         writeln!(f, "Message:")?;
-        let context = if self.context.is_empty() {
-            writeln!(f, "{}", self.guidance)?;
-            Vec::new()
-        } else {
-            // If there is context, we want to iterate over it
-            // use the key to replace the placeholder in the guidance.
-            let mut guidance = self.guidance.to_string();
-            let context = self
-                .context
-                .iter()
-                // remove context which has been used in the guidance
-                .filter(|(key, value)| {
-                    let pattern = "{".to_owned() + key + "}";
-                    if guidance.contains(&pattern) {
-                        guidance = guidance.replace(&pattern, value);
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-            writeln!(f, "{guidance}")?;
-            context
-        };
+        let (guidance, used_context) = self.render_guidance();
+        writeln!(f, "{guidance}")?;
 
         if let (Some(code), Some(docs_url)) = (&self.error_code, &self.docs_url) {
             let docs_url = docs_url.to_string();
@@ -254,12 +283,14 @@ impl Display for RusticError {
 
         writeln!(f, "Some additional details ...")?;
 
-        if !context.is_empty() {
+        if used_context.contains(&false) {
             writeln!(f)?;
             writeln!(f, "Context:")?;
-            context
+            self.context
                 .iter()
-                .try_for_each(|(key, value)| writeln!(f, "- {key}: {value}"))?;
+                .zip(used_context)
+                .filter(|(_, used)| !used)
+                .try_for_each(|((key, value), _)| writeln!(f, "- {key}: {value}"))?;
         }
 
         if let Some(cause) = &self.source {
@@ -331,13 +362,13 @@ impl RusticError {
     }
 
     /// Checks if the error has a specific error code.
-    pub fn is_code(&self, code: &str) -> bool {
-        self.error_code.as_ref().is_some_and(|c| c.as_str() == code)
+    pub fn is_code(&self, code: ErrorCode) -> bool {
+        self.error_code == Some(code)
     }
 
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
-        self.is_code("C002")
+        self.is_code(ErrorCode::IncorrectPassword)
     }
 
     /// Creates a new error from a given error.
@@ -356,6 +387,38 @@ impl RusticError {
             .find_map(|(k, v)| (k == key).then_some(v.as_str()))
     }
 
+    // Track which entries were used so the full display can print the remaining context.
+    fn render_guidance(&self) -> (String, Vec<bool>) {
+        if self.context.is_empty() {
+            return (self.guidance.to_string(), Vec::new());
+        }
+
+        let template = self.guidance.as_str();
+        let mut rendered = String::with_capacity(template.len());
+        let mut used = vec![false; self.context.len()];
+        let mut copied = 0;
+        for (start, _) in template.match_indices('{') {
+            if start < copied {
+                continue;
+            }
+            let tail = &template[start + 1..];
+            for (index, (key, value)) in self.context.iter().enumerate() {
+                if tail
+                    .strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.starts_with('}'))
+                {
+                    rendered.push_str(&template[copied..start]);
+                    rendered.push_str(value);
+                    used[index] = true;
+                    copied = start + key.len() + 2;
+                    break;
+                }
+            }
+        }
+        rendered.push_str(&template[copied..]);
+        (rendered, used)
+    }
+
     /// Returns a String representation for logging purposes.
     ///
     /// This is a more concise version of the error message.
@@ -364,25 +427,8 @@ impl RusticError {
 
         let mut fmt = String::new();
 
-        _ = write!(fmt, "Error: ");
-
-        if self.context.is_empty() {
-            _ = write!(fmt, "{}", self.guidance);
-        } else {
-            // If there is context, we want to iterate over it
-            // use the key to replace the placeholder in the guidance.
-            let mut guidance = self.guidance.to_string();
-
-            self.context
-                .iter()
-                // remove context which has been used in the guidance
-                .for_each(|(key, value)| {
-                    let pattern = "{".to_owned() + key + "}";
-                    guidance = guidance.replace(&pattern, value);
-                });
-
-            _ = write!(fmt, "{guidance}");
-        }
+        let (guidance, _) = self.render_guidance();
+        _ = write!(fmt, "Error: {guidance}");
 
         _ = write!(fmt, " (kind: related to {}", self.kind);
 
@@ -499,9 +545,9 @@ impl RusticError {
     }
 
     /// Attach an error code.
-    pub fn attach_error_code(self, value: impl Into<EcoString>) -> Box<Self> {
+    pub fn attach_error_code(self, value: ErrorCode) -> Box<Self> {
         Box::new(Self {
-            error_code: Some(value.into()),
+            error_code: Some(value),
             ..self
         })
     }
@@ -544,5 +590,28 @@ impl RusticError {
             backtrace: Some(value.into()),
             ..self
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorKind, RusticError};
+
+    #[test]
+    fn guidance_expands_only_placeholders_in_the_template() {
+        let err = RusticError::new(ErrorKind::Other, "{path} {path} {reason} {unknown}")
+            .attach_context("path", "{reason}")
+            .attach_context("reason", "unreadable")
+            .attach_context("path", "duplicate")
+            .attach_context("detail", "extra");
+
+        let display = err.to_string();
+        assert!(display.contains("Message:\n{reason} {reason} unreadable {unknown}\n"));
+        assert!(display.contains("Context:\n- path: duplicate\n- detail: extra\n"));
+        assert!(!display.contains("- reason:"));
+        assert!(
+            err.display_log()
+                .starts_with("Error: {reason} {reason} unreadable {unknown} (")
+        );
     }
 }

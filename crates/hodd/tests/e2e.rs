@@ -324,6 +324,70 @@ fn missing_artifact_survives_file_error_cap() {
     assert_eq!(errors[21], "2 more file errors not shown");
 }
 
+#[test]
+fn journal_read_failure_reaches_log_and_status() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    assert_eq!(e.hodd(&["backup"]).0, 0);
+    assert!(e.status()["last_success"].is_object());
+
+    // The journal can still be appended to, but reading it as UTF-8 fails.
+    fs::write(e.path("state/runs.jsonl"), b"\xff\n").unwrap();
+    let (code, log) = e.hodd(&["backup", "--dry-run"]);
+    assert_eq!(code, 0, "{log}");
+    let s = e.status();
+    assert!(s["parent_id"].is_null(), "{s}");
+    assert!(s["last_success"].is_null(), "{s}");
+    let warning = s["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|warning| warning.contains("reading journal failed"))
+        .unwrap_or_else(|| panic!("missing journal warning: {s}"));
+    assert!(log.contains(&format!("warn: {warning}")), "{log}");
+}
+
+#[test]
+fn expired_hook_budget_skips_vss_and_worker() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    e.write_config(
+        "required",
+        r#"
+[[hook]]
+name = "slow"
+when = "before-snapshot"
+command = ["/bin/sleep", "30"]
+timeout = "30s"
+on-failure = "warn"
+"#,
+    );
+    let cfg = fs::read_to_string(e.config())
+        .unwrap()
+        .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
+        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+    fs::write(e.config(), cfg).unwrap();
+
+    let (code, log) = e.hodd_env(
+        &["backup"],
+        &[
+            ("HODD_FAKE_VSS", Path::new("ok")),
+            ("HODD_FAKE_VSS_LOG", &e.path("vss.log")),
+        ],
+    );
+    assert_eq!(code, 20, "{log}");
+    let s = e.status();
+    assert_eq!(s["commit"], "not");
+    assert_eq!(s["hooks"][0]["ok"], false, "{s}");
+    assert_eq!(s["errors"][0], "deadline: expired before VSS", "{s}");
+    let warning = s["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("hook slow: timed out"), "{s}");
+    assert!(log.contains(&format!("warn: {warning}")), "{log}");
+    assert!(e.vss_log().is_empty());
+    assert_eq!(e.journal().last().unwrap()["state"], "not");
+}
+
 /// Design §6.2 steps 4 and 8 through the Linux fake provider: the worker reads through the
 /// set's resolver, `complete` only after commit, `abort` otherwise, required/preferred.
 #[test]

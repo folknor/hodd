@@ -153,12 +153,8 @@ fn execute(job: &Job) -> Exit {
     };
     let resolver = match &job.resolver {
         ResolverSpec::Live => AnyResolver::Live(LiveResolver),
-        ResolverSpec::Shadow { map } => {
-            if let Err(e) = map.validate() {
-                return fatal(FatalKind::Other, format!("invalid shadow map in job: {e}"));
-            }
-            AnyResolver::Shadow(map.clone())
-        }
+        // Deserialising the job validated the map.
+        ResolverSpec::Shadow { map } => AnyResolver::Shadow(map.clone()),
         ResolverSpec::Prefix { maps } => AnyResolver::Prefix(
             maps.iter()
                 .map(|(from, to)| PrefixResolver::new(from, to))
@@ -202,19 +198,25 @@ fn execute(job: &Job) -> Exit {
                         id.to_hex().as_str(),
                         e.display_log()
                     );
-                    log::warn!("{warning}");
                     parent_warning = Some(warning);
                     None
                 }
             }
         }
     };
-    let opts = BackupOptions::default().no_scan(true).dry_run(job.dry_run);
+    let opts = BackupOptions::default().dry_run(job.dry_run);
 
     send(&Msg::Started);
+    // Parent warnings reach the log through the supervisor, which records and logs the
+    // result's warnings; only a run that ends without a result logs them here.
     let snap = match repo.archive(&opts, parent.as_ref(), &src, snap, &job.roots) {
         Ok(s) => s,
-        Err(e) => return fatal(FatalKind::Other, e.display_log()),
+        Err(e) => {
+            if let Some(warning) = &parent_warning {
+                log::warn!("{warning}");
+            }
+            return fatal(FatalKind::Other, e.display_log());
+        }
     };
     // A parent read but whose root tree could not be: the archive leaves it out of the
     // lineage (nothing was compared against it). The cause is in the log.
@@ -225,7 +227,6 @@ fn execute(job: &Job) -> Exit {
             "the tree of parent {} could not be read (see the log); the backup ran without a parent",
             parent.id.to_hex().as_str()
         );
-        log::warn!("{warning}");
         parent_warning = Some(warning);
     }
     // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
@@ -269,6 +270,7 @@ fn execute(job: &Job) -> Exit {
             total_files_processed: s.total_files_processed,
             total_bytes_processed: s.total_bytes_processed,
             error_count: s.error_count,
+            unrepaired_trees: s.unrepaired_trees,
         },
         errors: sample.messages,
         omitted_errors: sample.omitted,

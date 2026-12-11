@@ -116,10 +116,6 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
     type Open = BackupFile;
     type Iter = ShadowWalk<R>;
 
-    fn size(&self) -> RusticResult<Option<u64>> {
-        Ok(None)
-    }
-
     fn entries(&self) -> Self::Iter {
         ShadowWalk {
             shared: self.shared.clone(),

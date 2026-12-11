@@ -65,6 +65,17 @@ pub struct Options {
     pub timeout: Duration,
 }
 
+impl Options {
+    /// Use the provider's default create budget.
+    pub fn with_default_timeout(writers: WriterPolicy) -> Self {
+        // The Windows provider takes the minimum of this cap and the library default.
+        Self {
+            writers,
+            timeout: Duration::MAX,
+        }
+    }
+}
+
 /// Why a set could not be created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -533,40 +544,6 @@ mod fake {
             self.finish("abort")
         }
     }
-}
-
-/// `hodd vss-test`: create a set for the configured roots, print it, abort it.
-pub fn print_created(c: &Created, out: &mut impl std::io::Write) -> std::io::Result<()> {
-    match &c.resolver {
-        ResolverSpec::Shadow { map } => {
-            writeln!(
-                out,
-                "shadow map  {}",
-                serde_json::to_string(map).unwrap_or_default()
-            )?;
-        }
-        r => writeln!(out, "resolver    {r:?}")?,
-    }
-    for w in &c.writers {
-        writeln!(
-            out,
-            "writer      {:<40} {:<28} {}{}",
-            w.name,
-            w.state,
-            w.phase.as_deref().unwrap_or(""),
-            w.failure
-                .as_deref()
-                .map(|f| format!(" failure {f}"))
-                .unwrap_or_default()
-        )?;
-    }
-    for f in &c.findings {
-        writeln!(out, "finding     {f}")?;
-    }
-    for w in &c.warnings {
-        writeln!(out, "warning     {w}")?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

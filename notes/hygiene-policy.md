@@ -20,14 +20,6 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
    inline instead.
 ```
 
-## POL-001 - Two hand-rolled child supervision loops
-
-`hooks::run` and `supervisor::run_worker` each implement "poll `try_wait`, check the
-deadline, check the interrupt, kill, wait". They differ in reap bounding (see the bugs
-document) and in containment. `hooks::run` with `budget == 0` still spawns and then kills,
-which logs "timed out after 0s". Proposed fix: one supervised-child helper with a bounded
-reap and job-object containment, checking the budget before spawning. (hodd-operator)
-
 ## POL-002 - "Worker is gone" is a convention spread over five booleans
 
 `worker_stuck`, `stuck`, `stopped`, `started` and `fatal` decide the commit state, and the

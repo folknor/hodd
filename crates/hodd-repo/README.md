@@ -47,6 +47,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
+- `ErrorCode` registers the stable C001 through C010 codes. Attaching and comparing
+  codes uses the enum, and display and log output use the existing code strings.
+- Error display and log output substitute guidance placeholders in one pass over the
+  template. Inserted context values are copied verbatim and unmatched placeholders
+  remain literal.
+- `format_passed_over_keys` formats the full ids and reasons for skipped key files.
+  Repository open errors use it and callers can use it for warnings.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
   A whole encrypted file (`get_file`, `read_encrypted_full`) that was read but cannot be
@@ -157,6 +164,15 @@ in this directory, copied from upstream). hodd's changes are under the same term
   references the id. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
+- Backups record the number of distinct unrepaired tree references in
+  `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`; the
+  count is omitted when zero; affected snapshots are saved even when the tree matches the
+  parent and `skip_if_unchanged` is set.
+- `Repository::archive` requires at least one backup root; the `as_path` and `no_scan`
+  options and the backup size pre-scan were removed, as was `ReadSource::size`, which
+  only the scan used.
+- `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
+  equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
 - `PackSizer` computes target pack sizes with saturating `u64` arithmetic and applies both size caps before narrowing to `u32`.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
@@ -173,8 +189,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   is pulled, before each file is opened and each chunk read, by `Packer::add`, and at
   pack-write admission. Files stopped this way are not counted as source errors, and
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
-  snapshot after a stop. Reads already under way finish, and an optional size scan
-  (`no_scan = false`; hodd's worker disables it) is not stopped. (Upstream read, chunked and compressed every remaining file and
+  snapshot after a stop. Reads already under way finish before the archive returns the
+  fatal error. (Upstream read, chunked and compressed every remaining file and
   reported a pack failure only at `finalize`; pariter's readahead keeps draining its
   input, so stopping the consumer alone did not stop the read.)
 - No parent selection: the caller picks the parent. `Repository::archive` takes the

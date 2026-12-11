@@ -20,30 +20,12 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
    inline instead.
 ```
 
-## CHN-001 - Operator output bypasses any channel
-
-`password_set` and `init` print success with `eprintln!` (`commands.rs:112,132`), without
-the log prefix. `vss_test` prints findings to stdout and the failure to stderr, so the order
-differs between console and pipe. `password.rs:71` has a bare `eprintln!()`. Three commands
-build column-aligned text ad hoc with three widths (`larger-than` breaks alignment).
-`vss::print_created` is command output living in the run module. Proposed fix: a small
-`report` module for human output, with `--json` via `Serialize`. **Enforce:** clippy
-`print_stdout`/`print_stderr` deny, with `#[allow]` only in `report` and `logging`.
-(hodd-operator, hodd-run)
-
 ## CHN-002 - The worker protocol shares stdout with every linked crate
 
 Any `println!` in hodd-repo, hodd-source or a dependency corrupts the channel, and the
 supervisor's response is to `warn!` the whole line back. Proposed fix: a dedicated pipe
 (an inherited handle or fd 3). **Enforce:** at minimum, `disallowed-macros` on
 `print!`/`println!` in the worker-linked crates. (hodd-run)
-
-## CHN-003 - Status warnings and log lines disagree about the same run
-
-The supervisor has `error()` (log and push), but about 15 sites push warnings directly. Some
-are logged, most are not (unreadable snapshot files, listing failures, FNTB, VSS fallback,
-VSS release, hook warnings). Aborting hook errors are pushed without logging. Proposed fix:
-`fn warn()` plus private vectors in a `Report` type. **Enforce:** encapsulation. (hodd-run)
 
 ## CHN-004 - Walk notes are never logged and are capped before anyone sees them
 
@@ -151,13 +133,6 @@ internal type `ReadSourceOpen`. **Enforce:** an `ErrorKind` for storage damage, 
 
 (repo-storage)
 
-## CHN-012 - Guidance placeholders are unchecked and substituted iteratively
-
-A `{key}` with no matching context prints literally. A context value that contains `{other}`
-is rewritten by a later pass (`error.rs:369-385`). The lint that would catch format-looking
-literals is allowed crate-wide. **Enforce:** single-pass substitution, plus a source-walking
-test or a builder macro. (repo-storage)
-
 ## CHN-013 - Failures swallowed
 
 - `Cache::new(...).ok()` (`repository.rs:309-311`): permission denied or a full disk becomes
@@ -235,3 +210,25 @@ shipped to whistle. `check-config` prints full hook argv, which nothing forbids 
 `gethostname()` and argv are written into snapshots by the library default (hodd sets
 `command`). Proposed fix: state a data-flow policy. (hodd-operator, hodd-source,
 repo-storage, repo-datapath)
+
+## CHN-001 - The logger itself can panic on a stderr write failure
+
+Command output now goes through `commands/report.rs`, success lines go through the logger, and
+the print lint applies to the commands module. The logger in `logging.rs` writes with
+`eprintln!`, which panics if stderr cannot be written. (hodd-operator, hodd-run)
+
+## CHN-012 - Unmatched guidance placeholders print literally, and some paths feed formatted text into the template
+
+Substitution is now a single pass, and context values are copied verbatim. Two gaps remain:
+- A `{key}` with no matching context still prints literally, and nothing checks the source.
+- Cache and local-backend errors (`cache.rs` around line 292, `local.rs` around line 493)
+  prepend already-formatted text to the guidance, so braces in an interpolated value still
+  enter the template and can match attached context.
+
+**Enforce:** a source-walking test or a builder macro. (repo-storage)
+
+## CHN-023 - Malformed journal lines are skipped with a log-only warning
+
+`crates/hodd/src/journal.rs` (around line 126) skips a JSON line it cannot parse with only a
+`log::warn!`. Status never says the journal was damaged, and reconciliation and parent
+selection act on the remaining lines. (wave-2 lateral finding)

@@ -1,9 +1,15 @@
 //! Subcommand dispatch and the small commands (docs/design.md §10).
 
+// Command rendering goes through report and diagnostics go through the logger.
+// The password prompt owns its interactive stderr exchange.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+mod report;
+
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use hodd_repo::{ConfigOptions, KeyOptions, Repository};
+use hodd_repo::{ConfigOptions, KeyOptions, Repository, jiff::SignedDuration};
 
 use crate::cli::{Cli, Command, PasswordAction};
 use crate::config::Config;
@@ -31,7 +37,7 @@ pub fn dispatch(cli: Cli) -> Exit {
             config,
             json,
             max_age,
-        } => status(&config.config, json, max_age.as_deref()),
+        } => status(&config.config, json, max_age),
         Command::Password {
             action: PasswordAction::Set { config },
         } => password_set(&config.config),
@@ -49,46 +55,15 @@ pub fn dispatch(cli: Cli) -> Exit {
     }
 }
 
-/// Exit 0/1 for `scripts/check.sh`: 1 if the file is unreadable or, with `--max-age`, the
-/// last complete backup is missing or too old.
-fn status(path: &Path, json: bool, max_age: Option<&str>) -> Result<Exit> {
+/// Monitoring checks use exit 1 if the status file is unreadable or if `--max-age`
+/// is set and the last complete backup is missing or too old.
+fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let st = crate::status::read(&cfg.status_file)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&st)?);
-    } else {
-        println!("host       {}", st.host);
-        println!(
-            "run        {} ({} .. {})",
-            st.run_id, st.started, st.finished
-        );
-        println!(
-            "result     exit {} commit {:?} quality {:?} cleanup {}",
-            st.exit_code, st.commit, st.quality, st.cleanup
-        );
-        println!("snapshot   {}", st.snapshot_id.as_deref().unwrap_or("-"));
-        match &st.last_success {
-            Some(l) => println!(
-                "last ok    {} {}",
-                l.time,
-                l.snapshot_id.as_deref().unwrap_or("-")
-            ),
-            None => println!("last ok    never"),
-        }
-        for e in &st.errors {
-            println!("error      {e}");
-        }
-        for w in &st.warnings {
-            println!("warning    {w}");
-        }
-        for r in &st.unresolved_runs {
-            println!("unresolved {r}");
-        }
-    }
+    report::status(&st, json)?;
     let Some(max) = max_age else {
         return Ok(Exit::Ok);
     };
-    let max = crate::units::parse_duration(max)?;
     let Some(last) = &st.last_success else {
         return Ok(Exit::Fatal);
     };
@@ -97,7 +72,6 @@ fn status(path: &Path, json: bool, max_age: Option<&str>) -> Result<Exit> {
         .parse()
         .with_context(|| format!("last_success time `{}`", last.time))?;
     let age = hodd_repo::jiff::Timestamp::now().duration_since(t);
-    let max = hodd_repo::jiff::SignedDuration::try_from(max)?;
     Ok(if age <= max { Exit::Ok } else { Exit::Fatal })
 }
 
@@ -109,7 +83,7 @@ fn password_set(path: &Path) -> Result<Exit> {
         cfg.repository.password_format,
         &pw,
     )?;
-    eprintln!("wrote {}", cfg.repository.password_file.display());
+    log::info!("wrote {}", cfg.repository.password_file.display());
     Ok(Exit::Ok)
 }
 
@@ -119,7 +93,7 @@ fn init(path: &Path) -> Result<Exit> {
         &cfg.repository.password_file,
         cfg.repository.password_format,
     )?;
-    let be = crate::repo::backends(&cfg.repository.url, &cfg.repository.options)?;
+    let be = cfg.repository_location.backends(&cfg.repository.options)?;
     let repo =
         Repository::new(&crate::repo::options(None), &be).map_err(|e| anyhow!(e.display_log()))?;
     let repo = repo
@@ -129,7 +103,7 @@ fn init(path: &Path) -> Result<Exit> {
             &ConfigOptions::default(),
         )
         .map_err(|e| anyhow!(e.display_log()))?;
-    eprintln!("initialised repository {}", repo.name);
+    log::info!("initialised repository {}", repo.name);
     Ok(Exit::Ok)
 }
 
@@ -160,22 +134,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         .map_err(|e| anyhow!(e.display_log()))?;
     let mut snaps = listing.snapshots;
     snaps.sort_by_key(|s| s.time.timestamp());
-    if json {
-        println!("{}", serde_json::to_string_pretty(&snaps)?);
-    } else {
-        for s in &snaps {
-            let errors = s.summary.as_ref().map_or(0, |x| x.error_count);
-            println!(
-                "{}  {}  {:<12} errors={:<3} {}  [{}]",
-                &s.id.to_string()[..8],
-                s.time.timestamp(),
-                s.hostname,
-                errors,
-                s.paths.iter().cloned().collect::<Vec<_>>().join(" "),
-                s.tags.iter().cloned().collect::<Vec<_>>().join(",")
-            );
-        }
-    }
+    report::snapshots(&snaps, json)?;
     // The readable ones are printed; the damaged ones are named and fail the command.
     for (id, e) in &listing.unreadable {
         log::error!(
@@ -195,82 +154,25 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
 /// prints devices and writers, and aborts it. Exit 22 if creation fails.
 fn vss_test(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
-    let opts = crate::vss::Options {
-        writers: crate::vss::writer_policy(&cfg.vss_writers),
-        timeout: std::time::Duration::from_secs(600),
-    };
+    let writers = crate::vss::writer_policy(&cfg.vss_writers);
+    let opts = crate::vss::Options::with_default_timeout(writers);
     let provider = crate::vss::system();
     let set = match provider.create(&cfg.roots, &opts) {
         Ok(s) => s,
         Err(f) => {
-            for x in &f.findings {
-                println!("finding     {x}");
-            }
-            log::error!("VSS snapshot set failed: {}", f.message);
+            report::vss_failure(&f);
             return Ok(Exit::VssFailed);
         }
     };
-    let mut out = std::io::stdout().lock();
-    crate::vss::print_created(set.created(), &mut out)?;
-    drop(out);
-    match crate::vss::release(set, false, cfg.vss_cleanup_timeout) {
-        crate::vss::Release::Aborted(f) if f.ok => {
-            println!("aborted     ok");
-            Ok(Exit::Ok)
-        }
-        crate::vss::Release::Aborted(f) | crate::vss::Release::Completed(f) => {
-            for m in &f.messages {
-                println!("cleanup     {m}");
-            }
-            Ok(Exit::Fatal)
-        }
-        crate::vss::Release::Unfinished { .. } => {
-            println!(
-                "cleanup     abort did not return within {}s",
-                cfg.vss_cleanup_timeout.as_secs()
-            );
-            Ok(Exit::Fatal)
-        }
-    }
+    let output = report::vss_created(set.created());
+    let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout);
+    output?;
+    report::vss_release(release, cfg.vss_cleanup_timeout)
 }
 
 fn check_config(path: &Path, tests: &[String]) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let set = hodd_source::ExcludeSet::compile(&cfg.excludes)?;
-    println!("config     {}", cfg.path.display());
-    println!("host       {}", cfg.host);
-    println!("state dir  {}", cfg.state_dir.display());
-    println!("status     {}", cfg.status_file.display());
-    for r in &cfg.roots {
-        println!("root       {}", r.display());
-    }
-    for (origin, glob) in set.patterns() {
-        println!("exclude    {glob:<60} ({origin})");
-    }
-    for m in set.if_present() {
-        println!("if-present {m}");
-    }
-    if let Some(n) = set.larger_than() {
-        println!("larger-than {n} bytes");
-    }
-    for h in &cfg.hooks {
-        println!(
-            "hook       {} {} {:?} timeout {}s",
-            h.name,
-            crate::hooks::phase(h.when),
-            h.command,
-            h.timeout.as_secs()
-        );
-    }
-    for t in tests {
-        let m = set.matching(t);
-        if m.is_empty() {
-            println!("test       {t}: included");
-        } else {
-            for (origin, glob) in m {
-                println!("test       {t}: excluded by {glob} ({origin})");
-            }
-        }
-    }
+    report::check_config(&cfg, &set, tests)?;
     Ok(Exit::Ok)
 }

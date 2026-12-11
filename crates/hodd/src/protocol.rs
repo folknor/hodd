@@ -76,6 +76,14 @@ pub struct Summary {
     pub total_files_processed: u64,
     pub total_bytes_processed: u64,
     pub error_count: u64,
+    /// Distinct tree references the backup could not repair (`hodd-unrepaired-trees`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unrepaired_trees: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Why the worker gave up.

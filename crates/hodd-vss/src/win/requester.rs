@@ -212,7 +212,7 @@ fn steps(
     }
     #[cfg(feature = "fault-injection")]
     {
-        let hold = crate::fault::hold_after_start();
+        let hold = opts.fault_injection.hold_after_start;
         if !hold.is_zero() {
             std::thread::sleep(hold);
         }
@@ -225,7 +225,7 @@ fn steps(
     })?
     .into_result("PrepareForBackup")?;
     #[cfg(feature = "fault-injection")]
-    if crate::fault::fail_after_prepare() {
+    if opts.fault_injection.fail_after_prepare {
         return Err(com_err(
             "fault-injection: after PrepareForBackup",
             windows_core::HRESULT(0x8000_4005_u32 as i32),

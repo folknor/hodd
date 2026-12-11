@@ -15,7 +15,7 @@ use crate::{
     },
     blob::BlobLocation,
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::RepoFile,
 };
@@ -568,7 +568,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
                     RusticError::new(
                         ErrorKind::Verification,
                         "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
-                    ).attach_error_code("C003")
+                    ).attach_error_code(ErrorCode::VerificationMismatch)
                 );
             }
         }
@@ -621,7 +621,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
                     RusticError::new(
                         ErrorKind::Verification,
                         "Verification failed: After decrypting and decompressing the data changed! The data may be corrupted.\nPlease check the backend for corruption and try again. You can also run `restic check --read-data` to check for corruption. This may take a long time.",
-                    ).attach_error_code("C003")
+                    ).attach_error_code(ErrorCode::VerificationMismatch)
                 );
             }
         }

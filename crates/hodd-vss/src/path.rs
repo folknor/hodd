@@ -7,6 +7,7 @@ const SLASH: u16 = b'/' as u16;
 const COLON: u16 = b':' as u16;
 const DOT: u16 = b'.' as u16;
 const SPACE: u16 = b' ' as u16;
+const VERBATIM_PREFIX: &[u16] = &[BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
 
 pub(crate) fn split_components(s: &[u16]) -> Vec<Vec<u16>> {
     s.split(|&c| c == BACKSLASH)
@@ -81,8 +82,19 @@ impl ParsedPath {
 
     /// `\\?\` + [`ParsedPath::original`]: the spelling used for the no-follow open.
     pub fn verbatim(&self) -> Vec<u16> {
-        let mut out: Vec<u16> = r"\\?\".encode_utf16().collect();
-        out.extend(self.original());
+        self.verbatim_with_components(&self.components)
+    }
+
+    /// Verbatim spellings from this path up to and including its drive root.
+    pub fn verbatim_ancestors(&self) -> impl Iterator<Item = Vec<u16>> + '_ {
+        (0..=self.components.len())
+            .rev()
+            .map(|n| self.verbatim_with_components(&self.components[..n]))
+    }
+
+    fn verbatim_with_components(&self, components: &[Vec<u16>]) -> Vec<u16> {
+        let mut out = prefix_verbatim(&[self.drive, COLON, BACKSLASH]);
+        join_into(&mut out, components);
         out
     }
 
@@ -128,6 +140,36 @@ fn is_ascii_letter(c: u16) -> bool {
         || (u16::from(b'A')..=u16::from(b'Z')).contains(&c)
 }
 
+/// Checks for an ASCII drive letter followed by a colon in bytes or UTF-16 code units.
+pub fn has_drive_prefix<T: Copy + Into<u16>>(path: &[T]) -> bool {
+    let [letter, colon, ..] = path else {
+        return false;
+    };
+    is_ascii_letter((*letter).into()) && (*colon).into() == COLON
+}
+
+/// Checks for an initial drive letter, colon and backslash in bytes or UTF-16 code units.
+pub fn is_drive_absolute<T: Copy + Into<u16>>(path: &[T]) -> bool {
+    has_drive_prefix(path) && path.get(2).is_some_and(|&c| c.into() == BACKSLASH)
+}
+
+fn prefix_verbatim(path: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(VERBATIM_PREFIX.len() + path.len());
+    out.extend_from_slice(VERBATIM_PREFIX);
+    out.extend_from_slice(path);
+    out
+}
+
+/// Gives a local drive-absolute path the verbatim prefix, preserving its spelling.
+/// This checks the root syntax only. Walker names may contain arbitrary UTF-16.
+pub fn verbatim_disk_path(path: &[u16]) -> Option<Vec<u16>> {
+    if let Some(rest) = path.strip_prefix(VERBATIM_PREFIX) {
+        is_drive_absolute(rest).then(|| path.to_vec())
+    } else {
+        is_drive_absolute(path).then(|| prefix_verbatim(path))
+    }
+}
+
 /// Parses a caller-supplied source root or walker path (§6.3).
 pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
     if p.is_empty() {
@@ -141,8 +183,7 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
     }
     let mut rest = p;
     if rest.starts_with(&[BACKSLASH, BACKSLASH]) {
-        if starts_with_ascii_ci(rest, r"\\?\") {
-            let after = &rest[4..];
+        if let Some(after) = rest.strip_prefix(VERBATIM_PREFIX) {
             if starts_with_ascii_ci(after, r"UNC\") {
                 return Err(PathError::Unc);
             }
@@ -152,11 +193,7 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
             if starts_with_ascii_ci(after, "Volume{") {
                 return Err(PathError::VolumeGuid);
             }
-            if after.len() >= 3
-                && is_ascii_letter(after[0])
-                && after[1] == COLON
-                && after[2] == BACKSLASH
-            {
+            if is_drive_absolute(after) {
                 rest = after;
             } else {
                 return Err(PathError::UnsupportedVerbatim);
@@ -167,12 +204,11 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
             return Err(PathError::Unc);
         }
     }
-    if rest.len() >= 2 && is_ascii_letter(rest[0]) && rest[1] == COLON {
-        if rest.len() == 2 || rest[2] != BACKSLASH {
-            return Err(PathError::DriveRelative);
-        }
-    } else {
+    if !has_drive_prefix(rest) {
         return Err(PathError::Relative);
+    }
+    if !is_drive_absolute(rest) {
+        return Err(PathError::DriveRelative);
     }
     let drive = ascii_upper(rest[0]);
     let tail = &rest[3..];
@@ -303,14 +339,37 @@ struct MountEdge {
 
 /// Maps original paths under the source roots to shadow device paths.
 ///
-/// With the `serde` feature the map can be serialised and handed to another process. A
-/// deserialised map must pass [`ShadowMap::validate`] before [`ShadowMap::resolve`] is used:
-/// `resolve` indexes its tables and would panic on inconsistent input.
+/// With the `serde` feature the map can be serialised and handed to another process.
+/// Deserialisation runs [`ShadowMap::validate`] and refuses an inconsistent map, since
+/// [`ShadowMap::resolve`] indexes its tables and would panic on one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "UncheckedShadowMap"))]
 pub struct ShadowMap {
     roots: Vec<RootEntry>,
     volumes: Vec<VolumeEntry>,
+}
+
+/// The wire form of [`ShadowMap`] before validation.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct UncheckedShadowMap {
+    roots: Vec<RootEntry>,
+    volumes: Vec<VolumeEntry>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<UncheckedShadowMap> for ShadowMap {
+    type Error = String;
+
+    fn try_from(raw: UncheckedShadowMap) -> Result<Self, String> {
+        let map = ShadowMap {
+            roots: raw.roots,
+            volumes: raw.volumes,
+        };
+        map.validate()?;
+        Ok(map)
+    }
 }
 
 /// A crossable mount edge to be verified in the parent shadow (§6.2).
@@ -394,7 +453,7 @@ impl ShadowMap {
 impl ShadowMap {
     /// Checks the internal consistency a map built by this crate always has: every volume
     /// index in range, drive letters upper-case ASCII, devices ending in one `\`, mount
-    /// folders non-empty. Needed for a map that came from outside (deserialised).
+    /// folders non-empty. Deserialisation runs it.
     pub fn validate(&self) -> Result<(), String> {
         let n = self.volumes.len();
         for (i, r) in self.roots.iter().enumerate() {
@@ -554,7 +613,7 @@ pub(crate) fn parse_mount_reparse(buf: &[u8]) -> Option<(u32, Vec<u16>)> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
     let mut out = win32.to_vec();
-    if out.len() >= 4 && starts_with_ascii_ci(&out, r"\\?\") {
+    if out.starts_with(VERBATIM_PREFIX) {
         out[1] = u16::from(b'?');
         out[2] = u16::from(b'?');
     }
@@ -601,6 +660,38 @@ mod tests {
         let mut lone = w(r"C:\x");
         lone.push(0xD800);
         assert_eq!(parse(&lone).unwrap().original(), lone);
+    }
+
+    #[test]
+    fn verbatim_ancestors_include_the_drive_root() {
+        assert_eq!(
+            ok(r"c:\Data\Nested")
+                .verbatim_ancestors()
+                .collect::<Vec<_>>(),
+            vec![w(r"\\?\C:\Data\Nested"), w(r"\\?\C:\Data"), w(r"\\?\C:\")],
+        );
+    }
+
+    #[test]
+    fn verbatim_disk_spelling_preserves_walker_names() {
+        let mut path = w(r"c:\dir\");
+        path.push(0xD800);
+        let mut expected = w(r"\\?\");
+        expected.extend_from_slice(&path);
+        assert_eq!(verbatim_disk_path(&path), Some(expected.clone()));
+        assert_eq!(verbatim_disk_path(&expected), Some(expected));
+
+        for path in [
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\dir",
+            r"\\?\GLOBALROOT\Device\volume",
+            r"\\?\C:dir",
+            r"C:dir",
+            r"C:/dir",
+        ] {
+            assert_eq!(verbatim_disk_path(&w(path)), None, "{path}");
+        }
     }
 
     #[test]
@@ -747,6 +838,10 @@ mod tests {
         for p in [r"C:\Data\a", r"C:\Data\m1\x", r"D:\x"] {
             assert_eq!(res(&back, p), res(&m, p), "{p}");
         }
+        let mut bad = m;
+        bad.roots[0].volume = 99;
+        let text = serde_json::to_string(&bad).unwrap();
+        assert!(serde_json::from_str::<ShadowMap>(&text).is_err());
     }
 
     #[test]

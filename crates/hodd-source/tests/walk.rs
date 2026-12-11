@@ -157,7 +157,7 @@ fn archive_records_original_paths() {
         .unwrap();
     let roots: Vec<PathBuf> = parse_roots(&["/orig/data", "/orig/other.txt"]).unwrap();
     let snap = SnapshotOptions::default().to_snapshot().unwrap();
-    let opts = BackupOptions::default().no_scan(true);
+    let opts = BackupOptions::default();
     let snap = repo
         .archive(&opts, None, &source(fix.path()), snap, &roots)
         .unwrap();

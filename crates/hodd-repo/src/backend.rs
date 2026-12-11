@@ -24,21 +24,21 @@ use serde_derive::{Deserialize, Serialize};
 use crate::{
     backend::node::Node,
     crypto::hasher::{Hasher, hash},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
 };
 
 /// Error code of a repository file whose stored bytes do not hash to its id.
-pub const FILE_ID_MISMATCH: &str = "C004";
+pub const FILE_ID_MISMATCH: ErrorCode = ErrorCode::FileIdMismatch;
 /// Error code of a blob whose plaintext does not hash to its id.
-pub const BLOB_ID_MISMATCH: &str = "C005";
+pub const BLOB_ID_MISMATCH: ErrorCode = ErrorCode::BlobIdMismatch;
 /// Error code of [`WriteBackend::write_new`] finding a different file under the name.
-pub const FILE_EXISTS: &str = "C008";
+pub const FILE_EXISTS: ErrorCode = ErrorCode::FileExists;
 /// Error code of a repository file that was read but cannot be decrypted, decompressed or
 /// parsed.
-pub const FILE_UNDECODABLE: &str = "C009";
+pub const FILE_UNDECODABLE: ErrorCode = ErrorCode::FileUndecodable;
 /// Error code of a repository file that exceeds its read ceiling.
-pub const FILE_TOO_LARGE: &str = "C010";
+pub const FILE_TOO_LARGE: ErrorCode = ErrorCode::FileTooLarge;
 
 const TEMP_INFIX: &str = "-tmp-";
 
@@ -838,17 +838,6 @@ pub trait ReadSource: Sync + Send {
     type Open: ReadSourceOpen;
     /// The iterator we use to iterate over the source entries
     type Iter: Iterator<Item = RusticResult<ReadSourceEntry<Self::Open>>>;
-
-    /// Returns the size of the source.
-    ///
-    /// # Errors
-    ///
-    /// * If the size could not be determined.
-    ///
-    /// # Returns
-    ///
-    /// The size of the source, if it is known.
-    fn size(&self) -> RusticResult<Option<u64>>;
 
     /// Returns an iterator over the entries of the source.
     fn entries(&self) -> Self::Iter;

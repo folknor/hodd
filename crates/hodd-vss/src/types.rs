@@ -236,6 +236,9 @@ pub struct SnapshotOptions {
     pub retries: u32,
     pub unsupported: UnsupportedVolume,
     pub mounts: MountPolicy,
+    /// Test hooks for this snapshot request, including retries.
+    #[cfg(feature = "fault-injection")]
+    pub fault_injection: crate::fault::FaultInjection,
 }
 
 impl SnapshotOptions {
@@ -248,6 +251,8 @@ impl SnapshotOptions {
             retries: 2,
             unsupported: UnsupportedVolume::Fail,
             mounts: MountPolicy::Include,
+            #[cfg(feature = "fault-injection")]
+            fault_injection: crate::fault::FaultInjection::default(),
         }
     }
 }

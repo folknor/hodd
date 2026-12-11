@@ -6,7 +6,7 @@ use rand::{Rng, rng};
 
 use crate::{
     crypto::{CryptoKey, NONCE_LEN, OVERHEAD},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
 };
 
 pub(crate) type Nonce = aead::Nonce<Aes256CtrPoly1305Aes>;
@@ -115,7 +115,7 @@ impl CryptoKey for Key {
                     err,
                 )
                 .attach_context("nonce", format!("{nonce:?}"))
-                .attach_error_code("C001")
+                .attach_error_code(ErrorCode::AuthenticationFailed)
             })
     }
 

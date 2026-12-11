@@ -20,6 +20,8 @@
 //! - glob metacharacters that are literal in Windows names (`[ ] { }`) are escaped as
 //!   character classes; `?` and `*` keep their wildcard meaning.
 
+use hodd_vss::path::is_drive_absolute;
+
 /// Splits `REG_MULTI_SZ` data (UTF-16, NUL-separated, double-NUL-terminated) into strings.
 /// Tolerates a missing terminator; empty strings are dropped.
 #[must_use]
@@ -79,7 +81,9 @@ pub fn entry_to_glob(
 ) -> Result<String, String> {
     let mut e = entry.trim();
     let mut recursive = false;
-    if e.len() >= 2 && e[e.len() - 2..].eq_ignore_ascii_case("/s") {
+    // Compared as bytes: a multibyte character may end the entry. Two ASCII bytes
+    // matched, so cutting them leaves a character boundary.
+    if e.as_bytes().ends_with(b"/s") || e.as_bytes().ends_with(b"/S") {
         recursive = true;
         e = e[..e.len() - 2].trim_end();
     }
@@ -91,13 +95,10 @@ pub fn entry_to_glob(
         ("Users\\*".to_string(), rest.to_string())
     } else if e.starts_with('\\') && !e.starts_with("\\\\") {
         ("?:".to_string(), e.clone())
+    } else if is_drive_absolute(e.as_bytes()) {
+        (e[..2].to_string(), e[2..].to_string())
     } else {
-        let b = e.as_bytes();
-        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-            (e[..2].to_string(), e[2..].to_string())
-        } else {
-            return Err(format!("not an absolute path: `{entry}`"));
-        }
+        return Err(format!("not an absolute path: `{entry}`"));
     };
     if path.contains('/') {
         return Err(format!("forward slash in `{entry}`"));
@@ -207,6 +208,12 @@ mod tests {
     }
 
     #[test]
+    fn multibyte_ending_does_not_panic() {
+        _ = g("C:\\é");
+        assert!(g("é").is_err());
+    }
+
+    #[test]
     fn entries() {
         assert_eq!(g(r"%SystemRoot%\Temp\* /s").unwrap(), r"C:\Windows\Temp\**");
         assert_eq!(
@@ -246,6 +253,11 @@ mod tests {
             ..ExcludeRules::default()
         })
         .unwrap();
+        assert!(
+            set.patterns()
+                .iter()
+                .any(|(_, glob)| glob == "?:/Pagefile.sys")
+        );
         let hit = |p: &str| !set.matching(p).is_empty();
         assert!(hit(r"C:\Windows\Temp\a\b"));
         assert!(!hit(r"C:\Windows\Temp"), "the directory itself is kept");

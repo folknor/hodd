@@ -28,23 +28,29 @@ pub struct LiveResolver;
 
 impl Resolver for LiveResolver {
     fn resolve(&self, original: &Path) -> Resolved {
-        Resolved::Read(verbatim(original))
+        match verbatim(original) {
+            Some(read) => Resolved::Read(read),
+            None => Resolved::Blocked("expected a local drive-absolute path".into()),
+        }
     }
 }
 
-/// `\\?\` + the original on Windows; identity elsewhere.
+/// Gives a local drive-absolute path the verbatim prefix on Windows.
+/// On other platforms, returns the original path.
 #[must_use]
-pub fn verbatim(original: &Path) -> PathBuf {
-    if cfg!(windows) {
-        let s = original.as_os_str();
-        if s.as_encoded_bytes().starts_with(br"\\") {
-            return original.to_path_buf();
-        }
-        let mut out = std::ffi::OsString::from(r"\\?\");
-        out.push(s);
-        PathBuf::from(out)
-    } else {
-        original.to_path_buf()
+pub fn verbatim(original: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide: Vec<u16> = original.as_os_str().encode_wide().collect();
+        let wide = hodd_vss::path::verbatim_disk_path(&wide)?;
+        Some(PathBuf::from(OsString::from_wide(&wide)))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(original.to_path_buf())
     }
 }
 

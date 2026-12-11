@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use hodd_repo::jiff::SignedDuration;
 
 #[derive(Debug, Parser)]
 #[command(name = "hodd", version, about = "Backup to a restic-format repository")]
@@ -43,8 +44,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// Exit 1 unless the last complete backup is younger than this (e.g. `24h`).
-        #[arg(long)]
-        max_age: Option<String>,
+        #[arg(long, value_parser = parse_max_age)]
+        max_age: Option<SignedDuration>,
     },
     /// Manage the repository password file.
     Password {
@@ -60,6 +61,7 @@ pub enum Command {
     Snapshots {
         #[command(flatten)]
         config: ConfigArg,
+        /// Print the snapshot listing as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -88,4 +90,10 @@ pub enum PasswordAction {
         #[command(flatten)]
         config: ConfigArg,
     },
+}
+
+fn parse_max_age(value: &str) -> anyhow::Result<SignedDuration> {
+    Ok(SignedDuration::try_from(crate::units::parse_duration(
+        value,
+    )?)?)
 }

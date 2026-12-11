@@ -957,7 +957,6 @@ dependencies = [
  "log",
  "mockall",
  "pariter",
- "path-dedot",
  "proptest",
  "quick_cache",
  "rand",
@@ -1623,12 +1622,6 @@ dependencies = [
  "smallvec",
  "windows-link 0.2.1",
 ]
-
-[[package]]
-name = "path-dedot"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03351d0f1c066c114015408dc6a3e101f080fc03ef9d8d799aa58ec760cac5a6"
 
 [[package]]
 name = "pbkdf2"

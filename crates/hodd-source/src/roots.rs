@@ -81,13 +81,8 @@ struct Key {
     comps: Vec<Vec<u16>>,
 }
 
-fn is_windows_shaped(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.starts_with('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-}
-
 fn parse_one(s: &str) -> Result<(PathBuf, Key), RootError> {
-    if cfg!(windows) || is_windows_shaped(s) || !s.starts_with('/') {
+    if cfg!(windows) || !s.starts_with('/') {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let p = parse(&wide).map_err(|source| RootError::Invalid {
             path: s.to_string(),

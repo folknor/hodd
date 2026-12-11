@@ -83,18 +83,6 @@ Nothing in hodd documents or tests the hooks, and they bypass `hooks.rs`'s timeo
 and status. This is an intent question: strip them in the fork and have typed options refuse
 the keys, or parse them once at construction and fail hard. (repo-storage, hodd-run)
 
-## DEAD-008 - `BackupOptions`/`ParentOptions` knobs hodd never sets
-
-hodd builds `BackupOptions::default().no_scan(true).dry_run(..)` and nothing else.
-- `as_path` is never set. Its only effects are the panics in the bugs document and
-  `parse_dot`.
-- `no_scan` is always true, so the size-scan thread in `walk` is dead in production. Delete
-  it, or turn it on for an ETA.
-- `skip_if_unchanged`, `ignore_ctime` and `ignore_inode` have had one value since they were
-  added.
-
-(repo-datapath)
-
 ## DEAD-009 - Single-use error kinds and public surface in the data path
 
 `PackerErrorKind` has one variant for a conversion that cannot fail.
@@ -140,21 +128,9 @@ sets `-RunLevel Highest` while its comment says it is meaningless for SYSTEM.
 
 (vss-tooling)
 
-## DEAD-013 - Documentation describing artefacts that do not exist
+## DEAD-008 - `ParentOptions` switches kept without a note saying why
 
-- `scripts/check.sh` is cited in `commands.rs:52` and design §6.4 as if local; it is an
-  out-of-repo consumer.
-- `hooks/systemstate.ps1` and a top-level `tests/` appear in the design §9 tree.
-- design.md lists jiff `0.2.46` (the workspace has 1.x).
-- design-vss mentions `bin/win`, and lists msdb, contention and VHDX tests that are not in
-  `tests/windows.rs`.
-- design-vss §2.1 says `rust-version = "1.85"` is declared, contradicting itself, §8 and
-  Cargo.toml.
-- `cli.rs` `snapshots --json` has no doc comment.
-- design.md §7 describes a lost reply followed by a 403 as an unresolved outcome, but
-  `write_new` in `rest.rs` now resolves it by reading back the matching bytes.
-- `config.rs:59` still describes plain password files as "first line". Plain files are now
-  read restic-style: surrounding whitespace trimmed, interior newlines kept.
-
-Per the documentation rule, reword these rather than restate new specifics.
-(hodd-operator, vss-tooling)
+`as_path`, `no_scan`, the size-scan thread and `ReadSource::size` are gone. `skip_if_unchanged`,
+`ignore_ctime` and `ignore_inode` are kept on purpose, because tests exercise distinct
+behaviour through them, but hodd never sets them. A comment at `ParentOptions` stating that
+they are deliberately retained, test-exercised and unused by hodd is still owed. (repo-datapath)

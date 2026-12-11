@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, sleep};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hodd_repo::SnapshotListing;
@@ -20,13 +20,15 @@ use crate::exit::Exit;
 use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
+use crate::platform::{ChildOutcome, ChildStop, Containment};
 use crate::protocol::{Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Release, ShadowSet, Start};
 
+use diagnostics::Diagnostics;
+
 /// How long a killed worker may take to actually exit (design §6.2 step 7).
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
-const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Args {
@@ -49,8 +51,7 @@ struct Run<'a> {
     parent_id: Option<String>,
     vss: Vss,
     result: Option<WorkerResult>,
-    errors: Vec<String>,
-    warnings: Vec<String>,
+    diagnostics: Diagnostics,
     hooks: Vec<crate::status::HookStatus>,
     artifacts: Vec<Artifact>,
     entries: Vec<Entry>,
@@ -121,8 +122,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         parent_id: None,
         vss: Vss::Off,
         result: None,
-        errors: Vec::new(),
-        warnings: Vec::new(),
+        diagnostics: Diagnostics::default(),
         hooks: Vec::new(),
         artifacts: Vec::new(),
         entries: Vec::new(),
@@ -147,16 +147,17 @@ impl Run<'_> {
         self.deadline() - self.cfg.cleanup_budget
     }
 
-    fn error(&mut self, msg: String) {
-        log::error!("{msg}");
-        self.errors.push(msg);
+    fn deadline_before(&mut self, step: &str) -> Exit {
+        self.diagnostics
+            .error(format!("deadline: expired before {step}"));
+        Exit::Timeout
     }
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
         // Aliases the lexical check at config time could not see (design §2).
         if let Err(e) = hodd_source::check_aliases(&cfg.roots) {
-            self.error(e.to_string());
+            self.diagnostics.error(e.to_string());
             return Exit::Fatal;
         }
         let password = match crate::password::load(
@@ -165,12 +166,12 @@ impl Run<'_> {
         ) {
             Ok(p) => p,
             Err(e) => {
-                self.error(format!("{e:#}"));
+                self.diagnostics.error(format!("{e:#}"));
                 return Exit::Fatal;
             }
         };
-        if let Err((code, msg)) = crate::repo::probe(&cfg.repository.url, &cfg.repository.options) {
-            self.error(msg);
+        if let Err((code, msg)) = cfg.repository_location.probe(&cfg.repository.options) {
+            self.diagnostics.error(msg);
             return code;
         }
 
@@ -185,13 +186,12 @@ impl Run<'_> {
             Ok(repo) => {
                 // Taken before anything else can fail, so it reaches status whatever follows.
                 if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
-                    log::warn!("{warning}");
-                    self.warnings.push(warning);
+                    self.diagnostics.warn(warning);
                 }
                 match repo.get_all_snapshots() {
                     Ok(s) => {
                         for (id, e) in &s.unreadable {
-                            self.warnings.push(format!(
+                            self.diagnostics.warn(format!(
                                 "snapshot file {} is unreadable, left out of the listing: {}",
                                 id.to_hex().as_str(),
                                 e.display_log()
@@ -200,21 +200,26 @@ impl Run<'_> {
                         Some(s)
                     }
                     Err(e) => {
-                        self.warnings
-                            .push(format!("listing snapshots failed: {}", e.display_log()));
+                        self.diagnostics
+                            .warn(format!("listing snapshots failed: {}", e.display_log()));
                         None
                     }
                 }
             }
             Err((code, msg)) => {
-                self.error(msg);
+                self.diagnostics.error(msg);
                 return code;
             }
         };
-        self.entries = self.journal.latest().unwrap_or_else(|e| {
-            log::warn!("reading journal: {e:#}");
-            Vec::new()
-        });
+        self.entries = match self.journal.latest() {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.diagnostics.warn(format!(
+                    "reading journal failed; skipping reconciliation and parent selection: {e:#}"
+                ));
+                Vec::new()
+            }
+        };
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
         }
@@ -272,7 +277,7 @@ impl Run<'_> {
     }
 
     fn interrupted(&mut self) -> Exit {
-        self.error("interrupted".into());
+        self.diagnostics.error("interrupted".into());
         Exit::Interrupted
     }
 
@@ -287,14 +292,16 @@ impl Run<'_> {
         let values = match crate::platform::files_not_to_backup() {
             Ok(v) => v,
             Err(e) => {
-                self.warnings
-                    .push(format!("reading FilesNotToBackup failed: {e}"));
+                self.diagnostics
+                    .warn(format!("reading FilesNotToBackup failed: {e}"));
                 return rules;
             }
         };
         let (globs, skipped) =
             hodd_source::fntb::to_globs(&values, |name| std::env::var(name).ok());
-        self.warnings.extend(skipped);
+        for warning in skipped {
+            self.diagnostics.warn(warning);
+        }
         for g in globs {
             let one = hodd_source::ExcludeRules {
                 system_globs: vec![g.clone()],
@@ -302,7 +309,7 @@ impl Run<'_> {
             };
             match hodd_source::ExcludeSet::compile(&one) {
                 Ok(_) => rules.system_globs.push(g),
-                Err(e) => self.warnings.push(format!("FilesNotToBackup: {e}")),
+                Err(e) => self.diagnostics.warn(format!("FilesNotToBackup: {e}")),
             }
         }
         rules
@@ -316,14 +323,15 @@ impl Run<'_> {
         } else {
             cfg.vss
         };
-        let opts = vss::Options {
-            writers: vss::writer_policy(&cfg.vss_writers),
-            timeout: self
-                .soft_deadline()
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_secs(1)),
-        };
         let provider = vss::system();
+        let writers = vss::writer_policy(&cfg.vss_writers);
+        let timeout = self
+            .soft_deadline()
+            .saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(self.deadline_before("VSS"));
+        }
+        let opts = vss::Options { writers, timeout };
         match vss::start(mode, &*provider, &cfg.roots, &opts) {
             Start::Off => {
                 self.vss = Vss::Off;
@@ -332,14 +340,15 @@ impl Run<'_> {
             Start::Fallback(f) => {
                 self.vss = Vss::Fallback;
                 self.writer_findings.extend(f.findings);
-                self.warnings
-                    .push(format!("VSS failed, reading live files: {}", f.message));
+                self.diagnostics
+                    .warn(format!("VSS failed, reading live files: {}", f.message));
                 Ok(ResolverSpec::Live)
             }
             Start::Failed(f) => {
                 self.vss_release = Some(VssRelease::Failed);
                 self.writer_findings.extend(f.findings);
-                self.error(format!("VSS snapshot set failed: {}", f.message));
+                self.diagnostics
+                    .error(format!("VSS snapshot set failed: {}", f.message));
                 Err(Exit::VssFailed)
             }
             Start::Shadow(set) => {
@@ -347,7 +356,9 @@ impl Run<'_> {
                 self.vss = Vss::Used;
                 self.writers.extend(c.writers.iter().cloned());
                 self.writer_findings.extend(c.findings.iter().cloned());
-                self.warnings.extend(c.warnings.iter().cloned());
+                for warning in &c.warnings {
+                    self.diagnostics.warn(warning.clone());
+                }
                 let resolver = c.resolver.clone();
                 log::info!("VSS snapshot set created");
                 self.vss_set = Some(set);
@@ -367,8 +378,8 @@ impl Run<'_> {
             // non-persistent set goes with the last reference (design-vss.md §3.4).
             std::mem::forget(set);
             self.vss_release = Some(VssRelease::Left);
-            self.warnings
-                .push("VSS set not released: the worker did not exit".into());
+            self.diagnostics
+                .warn("VSS set not released: the worker did not exit".into());
             return;
         }
         let committed = self.commit == Commit::Committed;
@@ -382,14 +393,15 @@ impl Run<'_> {
                 self.writers.extend(f.writers);
                 if !f.ok {
                     self.cleanup = self.cleanup.max(Cleanup::Warnings);
-                    self.warnings
-                        .extend(f.messages.into_iter().map(|m| format!("VSS: {m}")));
+                    for message in f.messages {
+                        self.diagnostics.warn(format!("VSS: {message}"));
+                    }
                 }
             }
             Release::Unfinished { completing } => {
                 self.vss_release = Some(VssRelease::Unfinished);
                 self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
-                self.warnings.push(format!(
+                self.diagnostics.warn(format!(
                     "VSS {} did not return within {}s; process exit releases the set",
                     if completing { "complete" } else { "abort" },
                     self.cfg.vss_cleanup_timeout.as_secs()
@@ -417,7 +429,13 @@ impl Run<'_> {
                     let mut e = Entry::new(&id, State::Committed);
                     e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
                     e.quality = Some(match &s.summary {
-                        Some(sum) if sum.error_count == 0 => Quality::Complete,
+                        Some(sum)
+                            if sum.error_count == 0
+                                && sum.unrepaired_trees == 0
+                                && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
+                        {
+                            Quality::Complete
+                        }
                         _ => Quality::Partial,
                     });
                     e
@@ -429,11 +447,12 @@ impl Run<'_> {
                 }
             };
             e.reconciled = true;
-            log::info!("run {id} reconciled as {:?}", e.state);
             if let Err(err) = self.journal.append(&e) {
-                log::warn!("journal: {err:#}");
+                self.diagnostics
+                    .warn(format!("recording reconciliation for run {id}: {err:#}"));
                 continue;
             }
+            log::info!("run {id} reconciled as {:?}", e.state);
             if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == id) {
                 *slot = e;
             }
@@ -479,11 +498,13 @@ impl Run<'_> {
             let o = hooks::run(h, &self.run_id, &run_dir, result, budget);
             let ok = o.status.ok;
             if let Some(e) = &o.status.error {
+                // The hook runner does not log failures; the phase and policy choose
+                // the severity, and recording logs it.
                 let msg = format!("hook {}: {e}", h.name);
                 if when == HookWhen::BeforeSnapshot && h.on_failure == OnFailure::Abort {
-                    self.errors.push(msg);
+                    self.diagnostics.error(msg);
                 } else {
-                    self.warnings.push(msg);
+                    self.diagnostics.warn(msg);
                 }
             }
             self.artifacts.extend(o.artifacts);
@@ -499,34 +520,51 @@ impl Run<'_> {
         false
     }
 
-    fn spawn_worker(&self, job: &Job) -> std::io::Result<(Child, crate::platform::Containment)> {
-        let exe = std::env::current_exe()?;
+    /// On failure, also says whether no worker process can still be running.
+    fn spawn_worker(job: &Job) -> Result<(Child, Containment), (std::io::Error, bool)> {
+        let text = serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), true))?;
+        let exe = std::env::current_exe().map_err(|e| (e, true))?;
         let mut child = Command::new(exe)
             .arg("worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .spawn()?;
+            .spawn()
+            .map_err(|e| (e, true))?;
         let guard = match crate::platform::contain(&child) {
             Ok(g) => g,
             Err(e) => {
-                _ = child.kill();
-                _ = child.wait();
-                return Err(e);
+                let gone = crate::platform::terminate_and_reap(&mut child, REAP_TIMEOUT);
+                return Err((e, matches!(gone, Ok(true))));
             }
         };
         let mut stdin = child.stdin.take().expect("piped");
-        let text = serde_json::to_vec(job).map_err(std::io::Error::other)?;
-        stdin.write_all(&text)?;
+        if let Err(e) = stdin.write_all(&text) {
+            drop(stdin);
+            #[allow(clippy::drop_non_drop)] // Drop closes the job on Windows.
+            drop(guard);
+            let gone = crate::platform::terminate_and_reap(&mut child, REAP_TIMEOUT);
+            return Err((e, matches!(gone, Ok(true))));
+        }
         drop(stdin);
         Ok((child, guard))
     }
 
     fn run_worker(&mut self, job: &Job) -> Exit {
-        let (mut child, guard) = match self.spawn_worker(job) {
+        if Instant::now() >= self.soft_deadline() {
+            return self.deadline_before("worker start");
+        }
+        let (mut child, guard) = match Self::spawn_worker(job) {
             Ok(c) => c,
-            Err(e) => {
-                self.error(format!("starting worker: {e}"));
+            Err((e, gone)) => {
+                self.diagnostics.error(format!("starting worker: {e}"));
+                if !gone {
+                    // No VSS release while it may still read (design §6.2 step 7).
+                    self.diagnostics
+                        .error("worker exit unconfirmed after a failed start".into());
+                    self.cleanup = self.cleanup.max(Cleanup::WorkerStuck);
+                    self.worker_stuck = true;
+                }
                 return Exit::Fatal;
             }
         };
@@ -549,54 +587,54 @@ impl Run<'_> {
         let mut started = false;
         let mut fatal: Option<(FatalKind, String)> = None;
         let mut stopped: Option<Stop> = None;
-        let mut stuck = false;
-        loop {
-            self.drain(&rx, &mut started, &mut fatal);
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
-                Err(e) => {
-                    self.error(format!("waiting for worker: {e}"));
-                    break;
+        let now = Instant::now();
+        let limit = self.soft_deadline().saturating_duration_since(now);
+        // The helper closes the job (killing anything left in it) before it returns,
+        // whether the worker exited or was stopped.
+        let outcome =
+            crate::platform::supervise_child(&mut child, guard, now, limit, REAP_TIMEOUT, || {
+                self.drain(&rx, &mut started, &mut fatal)
+            });
+        let stuck = match outcome {
+            ChildOutcome::Exited(_) => false,
+            ChildOutcome::Stopped { reason, reaped } => {
+                match reason {
+                    ChildStop::Deadline => stopped = Some(Stop::Deadline),
+                    ChildStop::Interrupt => stopped = Some(Stop::Interrupt),
+                    ChildStop::WaitFailed(e) => {
+                        self.diagnostics.error(format!("waiting for worker: {e}"));
+                    }
+                }
+                if let Some(stop) = stopped {
+                    log::error!("{stop:?}: stopped the worker");
+                }
+                match reaped {
+                    Ok(true) => false,
+                    Ok(false) => {
+                        self.diagnostics.error(format!(
+                            "worker exit unconfirmed after {}s",
+                            REAP_TIMEOUT.as_secs()
+                        ));
+                        true
+                    }
+                    Err(e) => {
+                        self.diagnostics
+                            .error(format!("could not confirm worker exit: {e}"));
+                        true
+                    }
                 }
             }
-            let stop = if Instant::now() >= self.soft_deadline() {
-                Some(Stop::Deadline)
-            } else if interrupt::requested() {
-                Some(Stop::Interrupt)
-            } else {
-                None
-            };
-            if let Some(stop) = stop {
-                log::error!("{stop:?}: stopping the worker");
-                stopped = Some(stop);
-                _ = child.kill();
-                let t = Instant::now();
-                stuck = loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break false,
-                        Ok(None) if t.elapsed() < REAP_TIMEOUT => sleep(POLL),
-                        _ => break true,
-                    }
-                };
-                break;
-            }
-            sleep(POLL);
-        }
+        };
+        // Joining the reader waits for the worker's stdout to close, so only after a
+        // confirmed exit.
         if !stuck {
             _ = reader.join();
         }
         self.drain(&rx, &mut started, &mut fatal);
         if stuck {
-            // The job handle closes at process exit and takes the worker with it; no VSS
-            // release while it may still read (design §6.2 step 7).
+            // No VSS release while it may still read (design §6.2 step 7).
             self.cleanup = self.cleanup.max(Cleanup::WorkerStuck);
             self.worker_stuck = true;
-            #[allow(clippy::forget_non_drop)] // Drop only exists on Windows
-            std::mem::forget(guard);
-        } else {
-            #[allow(clippy::drop_non_drop)]
-            drop(guard);
         }
 
         // A worker killed by the same Ctrl-C (it shares the console / process group) exits
@@ -615,7 +653,7 @@ impl Run<'_> {
             }
             return match stop {
                 Stop::Deadline => {
-                    self.error(format!(
+                    self.diagnostics.error(format!(
                         "deadline: worker stopped after {}s",
                         self.start.elapsed().as_secs()
                     ));
@@ -625,7 +663,7 @@ impl Run<'_> {
             };
         }
         if let Some((kind, msg)) = fatal {
-            self.error(msg);
+            self.diagnostics.error(msg);
             if self.commit == Commit::Committed {
                 self.quality = Some(Quality::Partial);
                 return Exit::Partial;
@@ -645,7 +683,8 @@ impl Run<'_> {
         }
         let Some(r) = self.result.as_ref() else {
             if self.commit == Commit::Committed {
-                self.error("worker ended after commit without a report".into());
+                self.diagnostics
+                    .error("worker ended after commit without a report".into());
                 self.quality = Some(Quality::Partial);
                 return Exit::Partial;
             }
@@ -654,32 +693,44 @@ impl Run<'_> {
             } else {
                 Commit::Not
             };
-            self.error("worker ended without a report".into());
+            self.diagnostics
+                .error("worker ended without a report".into());
             return Exit::Fatal;
         };
         self.parent_id.clone_from(&r.parent_id);
-        self.warnings.extend(r.warnings.iter().cloned());
+        // The worker does not log the warnings it returns; recording them logs them.
+        for warning in &r.warnings {
+            self.diagnostics.warn(warning.clone());
+        }
         if r.warning_count > r.warnings.len() as u64 {
-            self.warnings.push(format!(
+            self.diagnostics.warn(format!(
                 "{} more warnings not shown",
                 r.warning_count - r.warnings.len() as u64
             ));
         }
+        let unrepaired = r.summary.unrepaired_trees;
+        if unrepaired > 0 {
+            self.diagnostics.error(format!(
+                "{unrepaired} tree references could not be repaired (snapshot tag {})",
+                hodd_repo::UNREPAIRED_TREES_TAG
+            ));
+        }
         if self.args.dry_run {
-            return if r.summary.error_count == 0 {
+            return if r.summary.error_count == 0 && unrepaired == 0 {
                 Exit::Ok
             } else {
                 Exit::Partial
             };
         }
-        let mut partial = r.summary.error_count > 0 || !r.blocked_roots.is_empty();
+        let mut partial =
+            r.summary.error_count > 0 || unrepaired > 0 || !r.blocked_roots.is_empty();
         for root in &r.blocked_roots {
-            self.errors.push(format!("root {root} was blocked"));
+            self.diagnostics.error(format!("root {root} was blocked"));
         }
         for a in &r.artifacts {
             if !a.in_snapshot {
                 partial = true;
-                self.errors.push(format!(
+                self.diagnostics.error(format!(
                     "artifact {} missing from the snapshot: {}",
                     a.path,
                     a.problem.as_deref().unwrap_or("?")
@@ -688,8 +739,8 @@ impl Run<'_> {
         }
         if r.artifacts.len() != self.artifacts.len() {
             partial = true;
-            self.errors
-                .push("worker did not check every manifest artifact".into());
+            self.diagnostics
+                .error("worker did not check every manifest artifact".into());
         }
         self.quality = Some(if partial {
             Quality::Partial
@@ -734,8 +785,8 @@ impl Run<'_> {
                 .iter()
                 .any(|h| h.when != HookWhen::BeforeSnapshot)
             {
-                self.warnings
-                    .push("after hooks skipped: interrupted".into());
+                self.diagnostics
+                    .warn("after hooks skipped: interrupted".into());
             }
         } else {
             if self.commit == Commit::Committed {
@@ -755,7 +806,7 @@ impl Run<'_> {
         e.snapshot_id.clone_from(&self.snapshot_id);
         e.quality = self.quality;
         if let Err(err) = self.journal.append(&e) {
-            self.errors.push(format!("journal: {err:#}"));
+            self.diagnostics.error(format!("journal: {err:#}"));
         }
         if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == self.run_id) {
             *slot = e.clone();
@@ -779,9 +830,10 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         let result = self.result.take().unwrap_or_default();
-        self.errors.extend(result.errors);
+        // The worker logs individual file errors as they occur.
+        self.diagnostics.record_logged_errors(result.errors);
         if result.omitted_errors > 0 {
-            self.errors.push(format!(
+            self.diagnostics.error(format!(
                 "{} more file errors not shown",
                 result.omitted_errors
             ));
@@ -803,8 +855,7 @@ impl Run<'_> {
         st.writers = self.writers;
         st.writer_findings = self.writer_findings;
         st.summary = result.summary;
-        st.errors = self.errors;
-        st.warnings = self.warnings;
+        self.diagnostics.write_status(&mut st);
         st.hooks = self.hooks;
         st.artifacts = result.artifacts;
         st.unresolved_runs = unresolved_runs;
@@ -829,5 +880,38 @@ impl Run<'_> {
             self.quality
         );
         exit
+    }
+}
+
+/// The run's errors and warnings bound for `status.json`, logged as they are recorded.
+/// Terminal output of the commands is `commands::report`, a different channel.
+mod diagnostics {
+    use crate::status::Status;
+
+    #[derive(Default)]
+    pub(super) struct Diagnostics {
+        errors: Vec<String>,
+        warnings: Vec<String>,
+    }
+
+    impl Diagnostics {
+        pub(super) fn error(&mut self, message: String) {
+            log::error!("{message}");
+            self.errors.push(message);
+        }
+
+        pub(super) fn warn(&mut self, message: String) {
+            log::warn!("{message}");
+            self.warnings.push(message);
+        }
+
+        pub(super) fn record_logged_errors(&mut self, errors: Vec<String>) {
+            self.errors.extend(errors);
+        }
+
+        pub(super) fn write_status(self, status: &mut Status) {
+            status.errors = self.errors;
+            status.warnings = self.warnings;
+        }
     }
 }

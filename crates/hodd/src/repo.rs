@@ -7,47 +7,96 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
-    Credentials, Open, OpenStatus, ProgressBars, Repository, RepositoryBackends, RepositoryOptions,
-    RusticError, WriteBackend,
+    Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, Repository,
+    RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
 };
+use reqwest::Url;
 
 use crate::exit::Exit;
 use crate::rest::{Probe, RestBackend, probe_config, redact};
 
-/// Open the backend selected by the repository location.
-pub fn backends(url: &str, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
-    if let Some(rest) = url.strip_prefix("rest:") {
-        let be: Arc<dyn WriteBackend> =
-            Arc::new(RestBackend::new(rest, options).map_err(|e| anyhow!(e.display_log()))?);
-        return Ok(RepositoryBackends::new(be));
-    }
-    let local = LocalBackend::new(local_path(url)?, options.clone())
-        .map_err(|e| anyhow!(e.display_log()))?;
-    Ok(RepositoryBackends::new(Arc::new(local)))
+/// A validated repository location from configuration or a worker job.
+#[derive(Clone)]
+pub enum RepoLocation {
+    Rest(Url),
+    Local(PathBuf),
 }
 
-/// Repository existence, classified for exit codes (docs/design.md §7).
-pub fn probe(url: &str, options: &BTreeMap<String, String>) -> Result<(), (Exit, String)> {
-    if let Some(rest) = url.strip_prefix("rest:") {
-        return match probe_config(rest, options) {
-            Probe::Exists => Ok(()),
-            Probe::Missing => Err((
-                Exit::RepoMissing,
-                format!("repository {} does not exist (404 on config)", redact(rest)),
-            )),
-            Probe::Denied(s) => Err((Exit::Fatal, format!("repository access denied (HTTP {s})"))),
-            Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
+impl std::fmt::Debug for RepoLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rest(_) => f.debug_tuple("Rest").finish_non_exhaustive(),
+            Self::Local(path) => f.debug_tuple("Local").field(path).finish(),
+        }
+    }
+}
+
+impl RepoLocation {
+    pub fn parse(location: &str) -> Result<Self> {
+        if let Some(rest) = location.strip_prefix("rest:") {
+            let url = Url::parse(rest).map_err(|e| anyhow!("invalid REST repository URL: {e}"))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(anyhow!("REST repository URL must use HTTP or HTTPS"));
+            }
+            return Ok(Self::Rest(url));
+        }
+        Ok(Self::Local(local_path(location)?.into()))
+    }
+
+    pub fn backends(&self, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
+        let backend: Arc<dyn WriteBackend> = match self {
+            Self::Rest(url) => Arc::new(
+                RestBackend::new(url.as_str(), options).map_err(|e| anyhow!(e.display_log()))?,
+            ),
+            Self::Local(path) => Arc::new(local_backend(path, options)?),
         };
+        Ok(RepositoryBackends::new(backend))
     }
-    let local = Path::new(local_path(url).map_err(|e| (Exit::Fatal, e.to_string()))?);
-    if local.join("config").is_file() {
-        Ok(())
-    } else {
-        Err((
-            Exit::RepoMissing,
-            format!("repository {} does not exist", local.display()),
-        ))
+
+    /// Repository existence, classified for exit codes (docs/design.md §7).
+    pub fn probe(&self, options: &BTreeMap<String, String>) -> Result<(), (Exit, String)> {
+        match self {
+            Self::Rest(url) => match probe_config(url.as_str(), options) {
+                Probe::Exists => Ok(()),
+                Probe::Missing => Err((
+                    Exit::RepoMissing,
+                    format!(
+                        "repository {} does not exist (404 on config)",
+                        redact(url.as_str())
+                    ),
+                )),
+                Probe::Denied(s) => {
+                    Err((Exit::Fatal, format!("repository access denied (HTTP {s})")))
+                }
+                Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
+            },
+            Self::Local(path) => {
+                let backend =
+                    local_backend(path, options).map_err(|e| (Exit::Fatal, e.to_string()))?;
+                let configs = backend
+                    .list(FileType::Config)
+                    .map_err(|e| (Exit::Fatal, e.display_log()))?;
+                if configs.is_empty() {
+                    return Err((
+                        Exit::RepoMissing,
+                        format!("repository {} does not exist", path.display()),
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
+}
+
+fn local_backend(path: &Path, options: &BTreeMap<String, String>) -> Result<LocalBackend> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow!("local repository path must be valid UTF-8"))?;
+    LocalBackend::new(path, options.clone()).map_err(|e| anyhow!(e.display_log()))
+}
+
+pub fn backends(url: &str, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
+    RepoLocation::parse(url)?.backends(options)
 }
 
 /// A colon before the first path separator introduces a scheme, except in an
@@ -111,9 +160,7 @@ pub fn passed_over_keys_warning<S: Open>(repo: &Repository<S>) -> Option<String>
          can fail. Investigate the listed files; for an owner restore, use `--key-hint` with \
          the full id of a key verified to open this repository with the owner's password.",
     );
-    for (id, problem) in keys {
-        text.push_str(&format!("\n  key {}: {problem}", id.to_hex().as_str()));
-    }
+    text.push_str(&hodd_repo::format_passed_over_keys(keys));
     Some(text)
 }
 
@@ -131,17 +178,61 @@ mod tests {
             "/srv/repo:daily",
             "./repo:daily",
         ] {
-            assert_eq!(local_path(path).unwrap(), path);
+            assert!(matches!(
+                RepoLocation::parse(path).unwrap(),
+                RepoLocation::Local(p) if p == Path::new(path)
+            ));
         }
-        assert_eq!(local_path("local:repo:daily").unwrap(), "repo:daily");
+        assert!(matches!(
+            RepoLocation::parse("local:repo:daily").unwrap(),
+            RepoLocation::Local(p) if p == Path::new("repo:daily")
+        ));
     }
 
     #[test]
-    fn unsupported_schemes_are_fatal_in_backend_and_probe() {
+    fn unsupported_schemes_are_rejected() {
         let options = BTreeMap::new();
         for url in ["s3:bucket", "s3:/bucket", "s3://bucket", "repo:daily"] {
+            assert!(RepoLocation::parse(url).is_err());
             assert!(backends(url, &options).is_err());
-            assert!(matches!(probe(url, &options), Err((Exit::Fatal, _))));
         }
+    }
+
+    #[test]
+    fn rest_locations_require_an_http_url() {
+        assert!(matches!(
+            RepoLocation::parse("rest:https://example.test/db").unwrap(),
+            RepoLocation::Rest(url) if url.path() == "/db"
+        ));
+        for location in ["rest:", "rest:https://", "rest:ftp://example.test/db"] {
+            assert!(RepoLocation::parse(location).is_err());
+        }
+    }
+
+    #[test]
+    fn local_probe_distinguishes_missing_config_from_filesystem_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("repo");
+        let location = RepoLocation::Local(path.clone());
+        let options = BTreeMap::new();
+
+        assert!(matches!(
+            location.probe(&options),
+            Err((Exit::RepoMissing, _))
+        ));
+        #[cfg(unix)]
+        {
+            std::fs::write(&path, b"not a directory").unwrap();
+            assert!(matches!(location.probe(&options), Err((Exit::Fatal, _))));
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        let config = path.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        assert!(matches!(location.probe(&options), Err((Exit::Fatal, _))));
+
+        std::fs::remove_dir(&config).unwrap();
+        std::fs::write(&config, b"config").unwrap();
+        assert!(location.probe(&options).is_ok());
     }
 }

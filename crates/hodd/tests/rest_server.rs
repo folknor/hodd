@@ -177,7 +177,8 @@ fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
 const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
 
 /// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
-/// append-only server, the run fails with `commit = unknown` (exit 1), and the next run
+/// append-only server (snapshots go through `write_bytes`, which has no readback, unlike
+/// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
 /// finds the run tag and reconciles it as committed (design §7, §12).
 #[test]
 fn lost_snapshot_reply_is_reconciled() {

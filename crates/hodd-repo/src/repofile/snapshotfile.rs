@@ -268,7 +268,16 @@ pub struct SnapshotSummary {
     /// Serialized only when non-zero so existing restic/rustic snapshots stay unchanged.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub error_count: u64,
+
+    /// Number of distinct referenced trees for which every live read failed and no
+    /// replacement was written during this backup.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub unrepaired_trees: u64,
 }
+
+/// Tag on a snapshot whose tree still references trees no read of this backup could
+/// repair; `SnapshotSummary::unrepaired_trees` holds the count.
+pub const UNREPAIRED_TREES_TAG: &str = "hodd-unrepaired-trees";
 
 // serde `skip_serializing_if` always passes a reference.
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -303,6 +312,7 @@ impl Default for SnapshotSummary {
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
+            unrepaired_trees: Default::default(),
         }
     }
 }

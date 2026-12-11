@@ -43,14 +43,12 @@ with `windows-bindgen` (checked: `Windows.Win32.winmd` contains `IVssBackupCompo
 - Generate **all** Windows bindings the crate uses (VSS, COM, file/volume APIs) with
   `windows-bindgen`. Runtime dependency: `windows-core` only. No `windows`, no
   `windows-sys`, no hand-written vtables.
-- Versions: `windows-bindgen = "=0.101.0"`, `windows-core = "0.101.0"` (windows-rs release
-  `101`, 2026-11-30; all windows-rs crates share the number). The cloned `main` under
-  `research/` is 0.103.1-dev and has APIs 0.101 lacks (`write_diff`): read the tag, not the
-  clone (`gh api repos/microsoft/windows-rs/contents/<path>?ref=101`).
-- MSRV: `hodd-vss` declares `rust-version = "1.85"` (windows-core's). `windows-bindgen`
-  0.101 needs 1.95; it lives only in the unpublished generator tool, which uses the
-  workspace toolchain. The 1.85 claim is only true once a package-scoped Windows build
-  with 1.85 has passed; until then leave `rust-version` at the toolchain in use.
+- Dependency versions and generation inputs are owned by the workspace and package
+  manifests. The research clone is a reference only; use the selected generator and its
+  checked-in output as the API authority.
+- The crate does not claim an MSRV until a package-scoped Windows build has passed; its
+  manifest is the source of truth for any declaration. The generator is a separate host
+  tool, so its requirements are maintained with that tool and the workspace.
 - Generated code is **checked in** at `crates/hodd-vss/src/win/sys/bindings.rs`. No
   `build.rs`: the crate builds without bindgen, docs.rs works, binding changes show up in
   review. `Cargo.lock` is committed (pins bindgen's metadata dependencies).
@@ -59,106 +57,22 @@ with `windows-bindgen` (checked: `Windows.Win32.winmd` contains `IVssBackupCompo
 
 ### 2.2 Invocation
 
-`tools/vss-bindgen/src/lib.rs`:
-
-```rust
-pub const FILTERS: &[&str] = &[
-    // VSS requester
-    "CreateVssBackupComponentsInternal",
-    "VssFreeSnapshotPropertiesInternal",
-    "IVssBackupComponents",
-    "IVssAsync",
-    "IVssExamineWriterMetadata::GetIdentity", // name-only otherwise (reached via signature)
-    "VSS_SNAPSHOT_PROP",
-    "VSS_OBJECT_TYPE",
-    "VSS_BACKUP_TYPE",
-    "VSS_SNAPSHOT_CONTEXT",
-    "VSS_WRITER_STATE",
-    "VSS_S_ASYNC_PENDING", "VSS_S_ASYNC_FINISHED", "VSS_S_ASYNC_CANCELLED",
-    // VSS_E_* used by the name table and the retry/error classification. No wildcards in
-    // bindgen filters: list them by name (restic's list in vss_windows.go is the checklist).
-    "VSS_E_BAD_STATE", "VSS_E_UNEXPECTED", "VSS_E_PROVIDER_VETO", "VSS_E_OBJECT_NOT_FOUND",
-    "VSS_E_VOLUME_NOT_SUPPORTED", "VSS_E_VOLUME_NOT_SUPPORTED_BY_PROVIDER",
-    "VSS_E_UNEXPECTED_PROVIDER_ERROR", "VSS_E_MAXIMUM_NUMBER_OF_VOLUMES_REACHED",
-    "VSS_E_FLUSH_WRITES_TIMEOUT", "VSS_E_HOLD_WRITES_TIMEOUT", "VSS_E_UNEXPECTED_WRITER_ERROR",
-    "VSS_E_SNAPSHOT_SET_IN_PROGRESS", "VSS_E_MAXIMUM_NUMBER_OF_SNAPSHOTS_REACHED",
-    "VSS_E_WRITER_INFRASTRUCTURE", "VSS_E_WRITER_NOT_RESPONDING", "VSS_E_INSUFFICIENT_STORAGE",
-    "VSS_E_VOLUME_NOT_LOCAL", "VSS_E_WRITERERROR_INCONSISTENTSNAPSHOT",
-    "VSS_E_WRITERERROR_OUTOFRESOURCES", "VSS_E_WRITERERROR_TIMEOUT",
-    "VSS_E_WRITERERROR_RETRYABLE", "VSS_E_WRITERERROR_NONRETRYABLE",
-    "VSS_E_WRITERERROR_RECOVERY_FAILED", "VSS_E_WRITERERROR_PARTIAL_FAILURE",
-    "VSS_E_WRITER_STATUS_NOT_AVAILABLE", "VSS_E_UNSELECTED_VOLUME", "VSS_E_NOT_SUPPORTED",
-    // COM
-    "CoInitializeEx", "CoUninitialize", "CoInitializeSecurity",
-    "COINIT_MULTITHREADED", "RPC_C_AUTHN_LEVEL_PKT_PRIVACY", "RPC_C_IMP_LEVEL_IDENTIFY",
-    "EOAC_NONE", "RPC_E_TOO_LATE", "RPC_E_CHANGED_MODE", "E_ACCESSDENIED", "S_OK", "S_FALSE",
-    // files and volumes
-    "CreateFileW", "CloseHandle", "INVALID_HANDLE_VALUE", "OPEN_EXISTING",
-    "FILE_SHARE_READ", "FILE_SHARE_WRITE", "FILE_SHARE_DELETE",
-    "GetFileInformationByHandleEx", "FileAttributeTagInfo", "FILE_ATTRIBUTE_TAG_INFO",
-    "FILE_ATTRIBUTE_REPARSE_POINT", "IO_REPARSE_TAG_MOUNT_POINT",
-    "DeviceIoControl", "FSCTL_GET_REPARSE_POINT", "MAXIMUM_REPARSE_DATA_BUFFER_SIZE",
-    "GetFinalPathNameByHandleW", "VOLUME_NAME_GUID", "FILE_FLAG_BACKUP_SEMANTICS",
-    "FILE_FLAG_OPEN_REPARSE_POINT", "GetDriveTypeW", "DRIVE_REMOTE",
-    "FindFirstVolumeMountPointW", "FindNextVolumeMountPointW", "FindVolumeMountPointClose",
-    "GetVolumeNameForVolumeMountPointW", "ERROR_NO_MORE_FILES",
-    // process
-    "IsWow64Process2", "GetCurrentProcess", "IMAGE_FILE_MACHINE_UNKNOWN",
-];
-
-pub fn generate(bindings: &Path, names: &Path) {
-    windows_bindgen::builder()
-        .output(bindings)
-        .filters(FILTERS)
-        .rustfmt("max_width=100")
-        .write(); // returns () in 0.101; panics on error
-    check_formatted(bindings);                 // rustfmt --check, fails loudly
-    std::fs::write(names, names_table(&read(bindings)));
-    rustfmt(names);                            // so `brokkr fmt` leaves it alone
-}
-```
+The filters and formatting choices are defined in `tools/vss-bindgen/src/lib.rs`; the
+currentness check lives in `tools/vss-bindgen/tests/current.rs`. Generated files are
+checked in with hodd-vss. Use brokkr's current invocation for this workspace tool package;
+the exact generator command is not duplicated here.
 
 Metadata quirk: `DeleteSnapshots` and `IsVolumeSupported` declare their out parameters
 `*const`; callers pass `(&raw mut x).cast_const()`.
 
-Use qualified names (`Windows.Win32.Storage.Vss.VSS_E_BAD_STATE`) for any name bindgen
-reports as ambiguous. Default (minimal) style, flat layout, as Microsoft's
-`crates/samples/bindgen/vss_backup` (whose sequence stops at `SaveAsXML`: it proves the
-constructor and `InitializeForBackup(&BSTR::new())`, nothing more).
-
-- `tools/vss-bindgen/src/main.rs`: `generate("<workspace>/crates/hodd-vss/src/win/sys/bindings.rs")`.
-- `tools/vss-bindgen/tests/current.rs` (`bindings_are_current`): generates into
-  `env!("CARGO_TARGET_TMPDIR")/bindings.rs` and byte-compares with the committed file
-  (normalising CRLF). Bindgen is pure Rust, so this runs on Linux in `brokkr check`.
-  Bindgen silently leaves output unformatted if `rustfmt` fails, so after generating, the
-  tool runs `rustfmt --edition 2024 --check --config max_width=100` on the output itself and
-  fails on a non-zero exit: a formatter failure is reported directly, not as a spurious
-  diff. There is no `rust-toolchain.toml`: the workspace uses the default toolchain (the
-  only one here with the `x86_64-pc-windows-msvc` std installed); pinning a channel would
-  break the lint sweep. Revisit if formatter drift between toolchains ever shows up as a
-  spurious diff.
-- Portable HRESULT names: the generator also writes `crates/hodd-vss/src/hresult_names.rs`
-  (`pub(crate) const NAMES: &[(i32, &str)]`), produced by scanning the selected `VSS_E_*`,
-  `VSS_S_*`, `E_*`, `RPC_E_*` constants plus `S_OK`/`S_FALSE` out of the freshly generated
-  bindings text (statement-wise: rustfmt wraps long declarations), then rustfmt'd. It is
-  portable (no Windows types), so `HResult`'s `Display` works on Linux, and the same drift
-  test byte-compares it. Regenerate both with `brokkr run vss-bindgen`.
-- `win/sys/mod.rs`: `#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals,
-  dead_code, clippy::all)]` + `include!("bindings.rs")` (or `#[path]` module). Lint
-  allowances stay on the generated module only; hand-written code gets full lints.
+Use qualified names for metadata names the generator reports as ambiguous. Keep the current
+selected names, output layout and formatting behavior in the generator implementation.
 
 ### 2.3 Building on Linux
 
-Windows code is `#[cfg(windows)]`; `path`, `error`, `writer::decide` are portable. A
-lint-only brokkr sweep checks the Windows code from Linux:
-
-```toml
-[[lint_sweep]]           # brokkr.toml
-name = "windows-msvc"
-packages = ["hodd-vss"]
-target = "x86_64-pc-windows-msvc"
-features = ["fault-injection"]   # lint the hooks too
-```
+Windows code is `#[cfg(windows)]`; `path`, `error`, `writer::decide` are portable. The
+lint-only brokkr sweep checks Windows code from Linux; its package, feature and target
+settings are maintained in `brokkr.toml`. It does not run that code.
 
 Clippy runs it with `--all-targets`, so `tests/windows.rs` is linted as well. Windows-only
 helpers in the portable modules (`plan`, parts of `path`) carry
@@ -478,17 +392,12 @@ impl ShadowMap {
 
 Rules:
 
-- `parse` accepts `C:\...` and `\\?\C:\...` (the latter only stripped when what follows is a
-  drive-absolute path). Rejects: relative, drive-relative (`C:x`, `C:`), UNC
-  (`\\server\...`, `\\?\UNC\...`), `\\.\...`, `\\?\GLOBALROOT\...`, `\\?\Volume{...}` (v1), embedded
-  NUL, forward slashes (`/`, no normalisation), `:` anywhere after the drive (alternate
-  data streams), DOS device names as a component stem (`CON`, `PRN`, `AUX`, `NUL`,
-  `COM0-9`, `LPT0-9`, also with an extension, case-insensitive), `.`/`..` components,
-  empty components other than one trailing separator, components with trailing `.` or
-  space (Win32 would rewrite them: ambiguous), control characters and `<>"|?*`
-  (`InvalidChar`), and `\\?\` followed by anything but a drive-absolute path
-  (`UnsupportedVerbatim`). After `parse`, a path has one meaning to
-  both Win32 and the mapper.
+- The accepted root forms, normalization rules and rejection cases are defined by
+  `crates/hodd-vss/src/path.rs`. The parser rejects ambiguous forms such as relative, UNC,
+  device-namespace and ADS paths, along with trailing dots or spaces. Its reserved-name
+  policy is deliberately narrower than Win32's full DOS-device recognition: source opens
+  use extended paths and shadow results use GLOBALROOT paths, which bypass DOS-device
+  parsing. Keep the exact names and normalization details with the parser implementation.
 - Spellings: the stored `original` is the parsed caller spelling without a trailing
   separator; the spelling used for the no-follow open in §6.1 is `\\?\` + that (so the
   root's last component is the one tested for a reparse point, with or without the
@@ -501,6 +410,9 @@ Rules:
 - No reverse translation: the caller keeps the original path alongside the translated one
   for backup identity. (Reverse mapping through "the first alias" loses the spelling.)
 - Device paths expire with the set; documented on `Resolution::Shadow`.
+- With the `serde` feature, deserialising a `ShadowMap` runs `ShadowMap::validate` and
+  fails on an inconsistent map, so `resolve` never indexes out of range on one that came
+  from another process.
 
 ## 7. Public API
 
@@ -526,6 +438,8 @@ pub struct SnapshotOptions {
     pub retries: u32,                  // 2
     pub unsupported: UnsupportedVolume,// Fail
     pub mounts: MountPolicy,           // Include
+    #[cfg(feature = "fault-injection")]
+    pub fault_injection: fault::FaultInjection, // off by default (§10)
 }
 impl SnapshotOptions { pub fn new(com: ComSecurity, writers: WriterPolicy) -> Self; }
 pub enum ComSecurity { LocalRequester, HostManaged }
@@ -614,6 +528,9 @@ pub struct CleanupIssue { pub op: &'static str, pub hr: HResult, pub detail: Opt
 is hand-written (kind + attempt count + cleanup count) and its `source()` is the kind's
 cause. `abort()` returns `Err` with kind `CleanupFailed` and the issues in `cleanup` when
 teardown had problems.
+Fault injection is a field of `SnapshotOptions` that exists only with the
+`fault-injection` feature, so it applies to the one request (including its retries) made
+with those options; there is no process-global fault state.
 `VolumePlan` stays internal in v0.1 (`for_paths` is the only entry point); exposing it for
 reusable discovery is a later, additive change.
 
@@ -624,48 +541,10 @@ handles at all; bypassing file ACLs additionally needs the caller to enable
 
 ## 8. Cargo
 
-```toml
-# /Cargo.toml (virtual workspace; the `hodd` CLI crate joins under crates/)
-[workspace]
-resolver = "3"
-members = ["crates/*", "tools/*"]
-[workspace.package]
-edition = "2024"
-license = "MIT OR Apache-2.0"
-[workspace.dependencies]   # thiserror, log, windows-core, windows-bindgen as below
-
-# crates/hodd-vss/Cargo.toml
-[package]
-name = "hodd-vss"
-version = "0.1.0"
-edition.workspace = true
-license.workspace = true
-# rust-version: not declared until a 1.85 Windows build has passed (§2.1)
-description = "Windows Volume Shadow Copy (VSS) requester: writer-coordinated snapshots"
-
-[features]
-fault-injection = []
-
-[dependencies]
-thiserror = "2"
-
-[target.'cfg(windows)'.dependencies]
-log = "0.4"               # only the Windows layer logs
-windows-core = "0.101.0"
-
-[package.metadata.docs.rs]
-default-target = "x86_64-pc-windows-msvc"
-
-# tools/vss-bindgen/Cargo.toml
-[package]
-name = "vss-bindgen"
-version = "0.0.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-windows-bindgen = "=0.101.0"
-```
+Workspace membership, package metadata, dependency versions and features are maintained
+in the root `Cargo.toml` and member manifests. hodd-vss package metadata is in
+`crates/hodd-vss/Cargo.toml`; the generator is a separate package under
+`tools/vss-bindgen`. Use those files for exact declarations.
 
 ## 9. Module layout
 
@@ -708,31 +587,12 @@ Linux (`brokkr check`):
 - `bindings_are_current`.
 - Windows lint sweep (§2.3).
 
-Windows, every test `#[ignore]`, run explicitly with `-- --ignored` on an elevated test VM
-via `bin/win`, never first on a production server. Black-box cases live in
-`tests/windows.rs`; the two fault-injection cases (after-Prepare failure, contention
-between Start and DoSnapshotSet) use hooks behind a non-default `fault-injection` cargo
-feature (integration tests link the normal library, so `#[cfg(test)]` hooks would be
-invisible) and run as `--features fault-injection`. Assertions are about *this* attempt's
-set id (`AbortBackup` issued, set absent via `IVssBackupComponents::Query` or `vssadmin
-list shadows /shadow=`), not machine-wide writer state, which other VSS activity can change.
-The mount fixture uses three distinct volumes (VHDXs the test attaches: C → V1 → V2).
-- exclusive-open file (test holds it with share mode 0) read through its shadow path, content
-  matches the frozen state, live file changed after snapshot is not visible;
-- two-hop folder mount backed by a second volume (VHDX the test attaches) resolves to the
-  child shadow;
-- mount under a snapshotted parent with `MountPolicy::Block` → `Blocked`, nothing read live;
-- failure injected after `PrepareForBackup` → `AbortBackup` ran for this attempt, its set
-  is absent;
-- `complete` → `Deletion.deleted == snapshots.len()`; Drop without finish → set gone after
-  the worker exits;
-- contention: a second requester held between `StartSnapshotSet` and `DoSnapshotSet`
-  (fault-injection hook) → first retries, then succeeds or fails with attempts and
-  `prior_failures` recorded;
-- msdb check: after a create/complete on a SQL host fixture, record whether
-  `msdb.dbo.backupset` gained a row (settles the open question in the introduction);
-- on the configured VM fixture: inventory contains `System Writer` (fixture assertion,
-  not a general truth).
+Windows-only integration coverage is defined by `crates/hodd-vss/tests/windows.rs`. The
+tests are ignored, require an elevated disposable VM, and declare their fixture
+requirements alongside the cases. This section describes current automated coverage only;
+scenarios not present in that source are not claimed as implemented. Tests that inject
+faults set them on the `SnapshotOptions` of their own request (`fault-injection`
+feature), so one test's faults cannot leak into another running in the same process.
 
 ## 11. Review record
 
@@ -773,4 +633,4 @@ Open / unverified, to settle on the first Windows run:
 - Whether SQL Server writes msdb backup history in non-component `VSS_BT_COPY` mode.
 - Whether an outstanding async operation after a timeout settles cleanly on release
   alone (§4.3 assumes so; not documented by Microsoft).
-- Whether a 1.85 toolchain really builds the crate on Windows (MSRV claim).
+- Whether the toolchain targeted for the eventual MSRV builds the crate on Windows.

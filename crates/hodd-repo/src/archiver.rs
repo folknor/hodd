@@ -3,7 +3,6 @@ pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
 
@@ -29,7 +28,10 @@ use crate::{
         ReadGlobalIndex,
         indexer::{Indexer, SharedIndexer},
     },
-    repofile::{configfile::ConfigFile, snapshotfile::SnapshotFile},
+    repofile::{
+        configfile::ConfigFile,
+        snapshotfile::{SnapshotFile, UNREPAIRED_TREES_TAG},
+    },
 };
 
 /// Report a source-file error, count it, and continue the backup.
@@ -138,11 +140,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ///
     /// # Arguments
     ///
-    /// * `index` - The index to read from.
     /// * `src` - The source to archive.
-    /// * `backup_path` - The path to the backup.
-    /// * `as_path` - The path to archive the backup as.
-    /// * `skip_identical_parent` - skip saving of snapshot if tree is identical to parent tree.
+    /// * `skip_identical_parent` - Skip saving an identical tree when no trees are unrepaired.
     /// * `p` - The progress bar.
     ///
     /// # Errors
@@ -153,15 +152,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ///
     /// A fatal error stops the backup promptly: no source entry is pulled after the stop
     /// is seen, a file being read stops at its next chunk, and no pack write starts (see
-    /// [`Cancel`]). Reads already under way finish, and a size scan (`no_scan = false`)
-    /// runs to its end before the error is returned.
+    /// [`Cancel`]). Reads already under way finish before the error is returned.
     pub fn archive<R>(
         self,
         src: &R,
-        backup_path: &Path,
-        as_path: Option<&PathBuf>,
         skip_identical_parent: bool,
-        no_scan: bool,
         p: &Progress,
     ) -> RusticResult<SnapshotFile>
     where
@@ -170,21 +165,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let cancel = self.cancel.clone();
-        let result = self.run(src, backup_path, as_path, skip_identical_parent, no_scan, p);
+        let result = self.run(src, skip_identical_parent, p);
         // `self` is gone with every packer joined, so nothing records a cause any more.
         result.map_err(|err| cancel.take_cause().unwrap_or(err))
     }
 
     /// Reads the source and builds its trees; stops early once `self.cancel` is set.
-    fn walk<R>(
-        &mut self,
-        src: &R,
-        backup_path: &Path,
-        as_path: Option<&PathBuf>,
-        no_scan: bool,
-        p: &Progress,
-        error_count: &AtomicU64,
-    ) -> Result<(), Cancelled>
+    fn walk<R>(&mut self, src: &R, p: &Progress, error_count: &AtomicU64) -> Result<(), Cancelled>
     where
         R: ReadSource + 'static,
         <R as ReadSource>::Open: Send,
@@ -192,17 +179,6 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         scope(|s| -> Result<(), Cancelled> {
-            // determine backup size in parallel to running backup
-            let src_size_handle = s.spawn(|| {
-                if !no_scan && !p.is_hidden() {
-                    match src.size() {
-                        Ok(Some(size)) => p.set_length(size),
-                        Ok(None) => {}
-                        Err(err) => warn!("error determining backup size: {}", err.display_log()),
-                    }
-                }
-            });
-
             // no entry is read once the backup is stopped
             let mut entries = src.entries();
             let source_cancel = cancel.clone();
@@ -213,32 +189,28 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     entries.next()
                 }
             });
-            // filter out errors and handle as_path
-            let iter = entries.filter_map(|item| match item {
+            let path_cancel = cancel.clone();
+            let iter = entries.filter_map(move |item| match item {
                 Err(err) => {
                     report_source_error(p, error_count, "scan", &err);
                     None
                 }
                 Ok(ReadSourceEntry { path, node, open }) => {
-                    let snapshot_path = if let Some(as_path) = as_path {
-                        as_path
-                            .clone()
-                            .join(path.strip_prefix(backup_path).unwrap())
-                    } else {
+                    let directory = if node.is_dir() {
                         path
-                    };
-                    Some(if node.is_dir() {
-                        (snapshot_path, node, open)
+                    } else if let Some(parent) = path.parent() {
+                        parent.to_path_buf()
                     } else {
-                        (
-                            snapshot_path
-                                .parent()
-                                .expect("file path should have a parent!")
-                                .to_path_buf(),
-                            node,
-                            open,
-                        )
-                    })
+                        path_cancel.fail(
+                            RusticError::new(
+                                ErrorKind::InvalidInput,
+                                "Source entry `{path}` has no parent directory.",
+                            )
+                            .attach_context("path", path.display().to_string()),
+                        );
+                        return None;
+                    };
+                    Some((directory, node, open))
                 }
             });
             // handle beginning and ending of trees
@@ -248,43 +220,36 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // walk's contract, so the backup stops rather than drop the entry
             let parent_cancel = cancel.clone();
             let (parent, be, index) = (&mut self.parent, &self.be, self.index);
-            let walk = iter
-                .map_while(move |item| {
-                    parent.process(be, index, item).ok().or_else(|| {
-                        parent_cancel.fail(RusticError::new(
-                            ErrorKind::Internal,
-                            "The backup walk closed a directory it had not opened.",
-                        ));
-                        None
-                    })
+            iter.map_while(move |item| {
+                parent.process(be, index, item).ok().or_else(|| {
+                    parent_cancel.fail(RusticError::new(
+                        ErrorKind::Internal,
+                        "The backup walk closed a directory it had not opened.",
+                    ));
+                    None
                 })
-                // archive files in parallel
-                .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
-                .readahead_scoped(s)
-                .filter_map(|item| match item {
-                    Ok(item) => Some(item),
-                    // not a property of the file: the cause is recorded in `cancel`
-                    Err(FileError::Cancelled) => None,
-                    Err(FileError::Source(err)) => {
-                        report_source_error(p, error_count, "archival", &err);
-                        None
-                    }
+            })
+            // archive files in parallel
+            .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
+            .readahead_scoped(s)
+            .filter_map(|item| match item {
+                Ok(item) => Some(item),
+                // not a property of the file: the cause is recorded in `cancel`
+                Err(FileError::Cancelled) => None,
+                Err(FileError::Source(err)) => {
+                    report_source_error(p, error_count, "archival", &err);
+                    None
+                }
+            })
+            .try_for_each(|item| {
+                if cancel.is_set() {
+                    return Err(Cancelled);
+                }
+                self.tree_archiver.add(item).map_err(|err| {
+                    cancel.fail(err);
+                    Cancelled
                 })
-                .try_for_each(|item| {
-                    if cancel.is_set() {
-                        return Err(Cancelled);
-                    }
-                    self.tree_archiver.add(item).map_err(|err| {
-                        cancel.fail(err);
-                        Cancelled
-                    })
-                });
-
-            src_size_handle
-                .join()
-                .expect("Scoped Size Handler thread should not panic!");
-
-            walk
+            })
         })
     }
 
@@ -292,10 +257,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     fn run<R>(
         mut self,
         src: &R,
-        backup_path: &Path,
-        as_path: Option<&PathBuf>,
         skip_identical_parent: bool,
-        no_scan: bool,
         p: &Progress,
     ) -> RusticResult<SnapshotFile>
     where
@@ -306,7 +268,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let error_count = AtomicU64::new(0);
         let cancel = self.cancel.clone();
 
-        let walked = self.walk(src, backup_path, as_path, no_scan, p, &error_count);
+        let walked = self.walk(src, p, &error_count);
         // A stopped walk may end like a complete one (the source returned no more
         // entries), so the flag decides, here and before each later step.
         let stopped = || -> RusticResult<()> {
@@ -329,6 +291,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             .map_err(|err| cancel.record(err))?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
+        summary.unrepaired_trees = unrepaired.len() as u64;
         self.snap.tree = id;
         stopped()?;
 
@@ -342,10 +305,19 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
 
         summary.finalize(&self.snap.time);
         self.snap.summary = Some(summary);
+        if unrepaired.is_empty() {
+            _ = self.snap.tags.0.remove(UNREPAIRED_TREES_TAG);
+        } else {
+            _ = self.snap.tags.0.insert(UNREPAIRED_TREES_TAG.to_owned());
+        }
 
         // Only against a root that was read: a parent whose root failed compared
         // nothing, so an identical rebuilt root is still published.
-        if !skip_identical_parent || Some(self.snap.tree) != self.parent.loaded_root() {
+        // Publish the diagnostic marker even when the tree matches the parent.
+        if !skip_identical_parent
+            || !unrepaired.is_empty()
+            || Some(self.snap.tree) != self.parent.loaded_root()
+        {
             let id = self
                 .be
                 .save_file(&self.snap)
@@ -374,6 +346,7 @@ mod tests {
     use std::{
         ffi::OsString,
         io::Cursor,
+        path::PathBuf,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize},
@@ -469,10 +442,6 @@ mod tests {
         type Open = Cursor<Vec<u8>>;
         type Iter = Box<dyn Iterator<Item = RusticResult<ReadSourceEntry<Self::Open>>> + Send>;
 
-        fn size(&self) -> RusticResult<Option<u64>> {
-            Ok(None)
-        }
-
         fn entries(&self) -> Self::Iter {
             let (len, distinct, pulled) = (self.len, self.distinct, self.pulled.clone());
             let failed = self.failed.clone();
@@ -544,7 +513,7 @@ mod tests {
             failed: backend.failed.clone(),
         };
         let snap = SnapshotOptions::default().to_snapshot().unwrap();
-        let opts = BackupOptions::default().no_scan(true);
+        let opts = BackupOptions::default();
         let err = repo
             .archive(&opts, None, &src, snap, &[PathBuf::from("/src")])
             .unwrap_err();
@@ -602,7 +571,7 @@ mod tests {
             failed: Arc::new(AtomicUsize::new(1)),
         };
         let paths = [PathBuf::from("/src")];
-        let opts = BackupOptions::default().no_scan(true);
+        let opts = BackupOptions::default();
         let first = repo
             .archive(
                 &opts,

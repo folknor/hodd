@@ -60,18 +60,6 @@ backstop margin is known only to the script and design §6.5. Proposed fix: `che
 emits the effective `max-runtime` in seconds (or `--json`), and the script reads that.
 **Enforce:** structural, since the script then holds no copy. (hodd-operator)
 
-## VAL-007 - Install paths and the event source name are spelled in the script and the binary
-
-`C:\ProgramData\hodd\hodd.toml` appears in `config::default_path`, `register-task.ps1:30`
-and design. `C:\Program Files\hodd\hodd.exe` appears only in the script, and nothing installs
-it there. The `config.rs` module doc states the state-dir default as a path, while the code
-derives it from the config's parent. The event source `hodd` is spelled at `eventlog.rs:55`,
-twice in `register-task.ps1:96-97`, and in design. Drift there is silent, because
-`RegisterEventSourceW` succeeds for an unregistered source. Event ids 1000-1003 live only in
-`eventlog.rs` and design, and whistle consumes them with no shared definition. Proposed fix:
-the script asks the binary for paths; `const SOURCE` in `eventlog.rs`. **Enforce:** grep test
-only, across languages. (hodd-operator)
-
 ## VAL-008 - Run-tag vocabulary spelled at four or more sites
 
 `"hodd"` and `"hodd-run="` appear in `supervisor.rs` `main` (format and the `*t != "hodd"`
@@ -90,17 +78,6 @@ every cap; `Notes` takes its cap from hodd; one bounded collection type with an 
 count. See the bugs document for the truncation defect. **Enforce:** the type.
 (hodd-operator, hodd-run, hodd-source)
 
-## VAL-010 - `vss-test` hard-codes 600 s, copying hodd-vss's default create timeout
-
-`commands.rs:200` uses `Duration::from_secs(600)`, a copy of `SnapshotOptions::new`'s
-timeout. Design §6.2 is a third copy. `backup` derives the same knob from the soft deadline.
-Proposed fix: take hodd-vss's default, or own it in `Config`. (hodd-operator, hodd-run)
-
-## VAL-011 - The hook poll interval duplicates `supervisor::POLL`
-
-`hooks.rs:105` (100 ms) and `supervisor::POLL` (100 ms) are independent literals in two
-loops of the same shape. See the POL entry on supervision loops. (hodd-operator)
-
 ## VAL-012 - REST option resolution has three rules for one map
 
 `rest::client_with` warns on and ignores an unparsable `timeout`/`http-connect-timeout`, and
@@ -113,27 +90,6 @@ aborts after the journal entry is written. None of this is checked by `check-con
 Proposed fix: typed `RestOptions`/`LocalOptions`, parsed at config load with unknown keys an
 error, and passed through the `Job`. **Enforce:** type with `deny_unknown_fields`.
 (hodd-run, repo-storage, hodd-operator)
-
-## VAL-013 - Backend dispatch parses the URL string twice, at use
-
-`repo::backends` and `repo::probe` each do `strip_prefix("rest:")` and fall back to a local
-path. The scheme and the URL are validated nowhere at load, so `rset:http://...` fails after
-the lock and the journal entry. **Enforce:** `enum RepoLocation { Rest(Url), Local(PathBuf) }`
-parsed in `Config::parse`. (hodd-run, hodd-operator)
-
-## VAL-014 - Config validated at use rather than at load
-
-- `password-file` existence and readability are not checked by `check-config`.
-- Hook `command[0]` existence is not checked.
-- `vss-writers` names are not validated.
-- No relation is checked between `vss-cleanup-timeout` and `cleanup-budget` (after-hooks can
-  get zero time), or between a hook `timeout` and `max-runtime`.
-- `parse_duration` accepts `0s`, `"1h1h"` and `"30m1h"`.
-- Defaults are stored as unparsed strings (`d_max_runtime() -> "6h"`) and re-parsed on every
-  load. A `deserialize_with = parse_duration` would let `RawConfig` hold `Duration` and
-  shrink the `RawConfig`/`Config` duplication.
-
-(hodd-operator)
 
 ## VAL-015 - The set of tunables has no home in any crate
 
@@ -179,26 +135,6 @@ intent question. (repo-storage, repo-datapath)
 types are sharded is decided separately: local shards only packs, the cache lists every type
 as sharded. **Enforce:** a `RepoLayout` type as the only path producer and `Id::shard()`,
 plus a text rule against the literals. (repo-storage)
-
-## VAL-019 - One site still spells the crypto overhead as `32`
-
-`crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}` now exist in `crypto.rs`, and the AEAD, decrypt and
-packfile sites use them. `BlobLocation::data_length` in `crates/hodd-repo/src/blob.rs` (around
-line 112) still writes the overhead as a bare `32`. (repo-storage)
-
-## VAL-020 - Error codes have no registry
-
-`C001` is a literal at `aespoly1305.rs:118`. `C002` is a literal where it is set
-(`keyfile.rs:411`) and where it is tested (`error.rs:340`). `C003` is a literal twice in
-`decrypt.rs`. The rest are `pub const`s split over `backend.rs` and `keyfile.rs`. hodd keys
-exit codes off them (`repo.rs:78`), so they are an operator contract. **Enforce:**
-`#[non_exhaustive] enum ErrorCode` in the `attach_error_code`/`is_code` signatures.
-(repo-storage)
-
-## VAL-021 - The "key files passed over" line format has two owners
-
-`keyfile.rs:469` and `hodd/src/repo.rs:115` both write `"\n  key {}: {problem}"`. Proposed
-fix: one exported formatter. **Enforce:** convention only. (repo-storage)
 
 ## VAL-022 - Cache admission is decided per call site
 
@@ -279,26 +215,12 @@ with `size == 0` archives empty content, and only `validate` prevents it. **Enfo
 pre-validated `ChunkerParams` (`NonZeroUsize`) makes `ChunkIter::new` infallible.
 (repo-datapath)
 
-## VAL-033 - "Is this path drive-absolute?" implemented four times, already diverged
-
-The four are `excludes::normalise` (letter + `:`), `roots::is_windows_shaped` (letter + `:`,
-or a leading `\`), `fntb::entry_to_glob` (letter + `:\`) and `hodd_vss::path::parse`.
-`normalise` treats FNTB's `?:/x` as relative and turns it into `**/?:/x`. **Enforce:** one
-helper in hodd-vss `path`, plus a text rule on the byte pattern elsewhere. (hodd-source)
-
 ## VAL-035 - Preset names: list and match kept in step by hand; `"windows-system"` has three owners
 
 `PRESET_NAMES` and the `match` in `preset()` duplicate each other. `"windows-system"` is in
 `excludes.rs`, `supervisor.rs:284` (gating FNTB) and design, so renaming the preset silently
 turns off FNTB. **Enforce:** one table; a `pub const`, or fold FNTB into the preset's own
 expansion with the registry read injected. (hodd-source)
-
-## VAL-036 - The `\\?\` prefix is built three times
-
-`resolve::verbatim`, `sys/windows.rs::identity_chain` and hodd-vss `ParsedPath::verbatim`
-each build it. `resolve::verbatim` passes any `\\` path through unchanged, including UNC
-paths that root parsing rejects. **Enforce:** hodd-vss owns it, plus a text rule.
-(hodd-source)
 
 ## VAL-037 - Windows attribute, tag and reparse-layout constants re-declared
 
@@ -310,12 +232,6 @@ is decoded twice (`hodd-vss/src/path.rs:527` and `hodd-source/src/reparse.rs:87`
 hodd-source already depends on hodd-vss, so no cycle forces it. **Enforce:**
 `const _: () = assert!(X == windows_sys::X)` in `windows.rs` (the sweep compiles it), and one
 portable reparse decoder. (hodd-source, vss-tooling)
-
-## VAL-038 - Identity-check comparisons and error strings duplicated per OS
-
-`check_file`/`open_dir_at` on Windows and `open`/`open_dir_at` on Unix each compare
-`FileId`s with duplicated strings. Proposed fix: one `sys::verify(expect, got)` with a typed
-error. (hodd-source)
 
 ## VAL-039 - `ExcludeRules` compiled three times; the wire type is unvalidated
 
@@ -340,18 +256,6 @@ unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner
 `WriterState::from_raw` hard-codes 0..15 against `VSS_WS_*`, with no comparing test. That
 copy is forced by the portable/Windows boundary. Proposed fix: the generator emits portable
 named constants and a `VSS_WS_*` table. (vss-tooling)
-
-## VAL-042 - The design doc carries code and config that have diverged
-
-design-vss §2.2 reproduces `FILTERS` and `generate()` and already differs from the code
-(`rustfmt(names)`, a literal `max_width`). §2.3 shows `packages = ["hodd-vss"]`, while
-`brokkr.toml` has four packages and a different feature spelling. The regeneration command
-is `brokkr run -p vss-bindgen` in the drift test and `brokkr run vss-bindgen` in the doc;
-the hunter could not tell which brokkr accepts. Design §2 (hodd-source) has also gone stale:
-`ShadowSource.opts`, `BackupFile { read_path, expect }`, `FindFirstFileExW` enumeration, the
-tag from `dwReserved0`, and "neither sets `links`" all contradict the "As built (M2)"
-paragraph beneath them. Reword the docs to point at the code. **Enforce:** not mechanically.
-(vss-tooling, hodd-source)
 
 ## VAL-043 - rustfmt settings and the lint package list restated
 
@@ -392,3 +296,45 @@ budget. hodd also clamps `phase_timeout.min(timeout)` itself (`vss.rs:330`), res
 rule `SnapshotOptions` should own. **Enforce:** private `SnapshotOptions` fields with a
 validating builder, a single `Budget` constructor, and hodd's bound derived from it.
 (vss-tooling)
+
+## VAL-007 - The event source name is still spelled in the registration script
+
+`eventlog.rs` owns the binary's event source name as `const SOURCE`. `ps/register-task.ps1`
+still has its own `hodd` literals, and the install paths are still restated there (see the
+`register-task.ps1` entry on max-runtime). Cross-language ownership needs a way for the script
+to ask the binary, for example via `check-config` output. (hodd-operator)
+
+## VAL-014 - `check-config` does not check that the password file is readable
+
+Durations now load as positive `Duration`s, and blank writer selectors and empty hook commands
+are refused at load. The static timeout comparisons were declined with reasons: hooks already
+use the remaining budget. The remaining gap: `check-config` does not check that the password
+file exists and is readable. That check belongs in `check-config` rather than in shared
+loading, because `password set` must be able to create the file. (hodd-operator)
+
+## VAL-033 - The drive-absolute helper has one owner, but no rule keeps it so
+
+VSS parsing, FNTB, excludes and roots now share `is_drive_absolute`/`has_drive_prefix` in
+hodd-vss `path.rs`. The proposed text rule against re-implementing the byte pattern elsewhere
+is not in place. (hodd-source)
+
+## VAL-036 - The `\\?\` prefix has one owner, but no rule keeps it so
+
+hodd-vss `path.rs` owns verbatim-prefix construction, and `resolve::verbatim` returns
+`Option` to represent rejection. The proposed text rule against spelling the prefix outside
+hodd-vss is not in place. (hodd-source)
+
+## VAL-042 - Design docs: intent questions the code cannot answer
+
+The copied code and config blocks are gone, and the docs now point at the owning files. Still
+open:
+- The exact brokkr invocation for regenerating bindings (`brokkr run -p vss-bindgen` versus
+  `brokkr run vss-bindgen`). Both spellings were omitted.
+- Whether the block-mount, contention and msdb Windows tests are still planned. The docs
+  describe only current coverage.
+- design.md still describes `systemstate.ps1` (only `sql-backup.ps1` exists), and its
+  repository-probe text references `rustic_backend` (the probe is in `crates/hodd/src/repo.rs`
+  and `rest.rs`).
+- The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
+
+(vss-tooling, hodd-source, wave-2 docs pass)

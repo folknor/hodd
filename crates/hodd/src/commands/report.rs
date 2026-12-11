@@ -1,0 +1,215 @@
+//! Command output for operators and monitoring consumers.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use anyhow::Result;
+use hodd_repo::repofile::SnapshotFile;
+use hodd_source::ExcludeSet;
+
+use crate::config::Config;
+use crate::exit::Exit;
+use crate::protocol::ResolverSpec;
+use crate::status::Status;
+use crate::vss::{Created, Failure, Release};
+
+fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    writeln!(io::stdout().lock(), "{text}")?;
+    Ok(())
+}
+
+pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(st);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "host       {}", st.host)?;
+    writeln!(
+        out,
+        "run        {} ({} .. {})",
+        st.run_id, st.started, st.finished
+    )?;
+    writeln!(
+        out,
+        "result     exit {} commit {:?} quality {:?} cleanup {}",
+        st.exit_code, st.commit, st.quality, st.cleanup
+    )?;
+    writeln!(
+        out,
+        "snapshot   {}",
+        st.snapshot_id.as_deref().unwrap_or("-")
+    )?;
+    match &st.last_success {
+        Some(l) => writeln!(
+            out,
+            "last ok    {} {}",
+            l.time,
+            l.snapshot_id.as_deref().unwrap_or("-")
+        )?,
+        None => writeln!(out, "last ok    never")?,
+    }
+    for e in &st.errors {
+        writeln!(out, "error      {e}")?;
+    }
+    for w in &st.warnings {
+        writeln!(out, "warning    {w}")?;
+    }
+    for r in &st.unresolved_runs {
+        writeln!(out, "unresolved {r}")?;
+    }
+    Ok(())
+}
+
+pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
+    if as_json {
+        return json(snaps);
+    }
+    let mut out = io::stdout().lock();
+    for s in snaps {
+        let errors = s.summary.as_ref().map_or(0, |x| x.error_count);
+        writeln!(
+            out,
+            "{}  {}  {:<12} errors={:<3} {}  [{}]",
+            &s.id.to_string()[..8],
+            s.time.timestamp(),
+            s.hostname,
+            errors,
+            s.paths.iter().cloned().collect::<Vec<_>>().join(" "),
+            s.tags.iter().cloned().collect::<Vec<_>>().join(",")
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> io::Result<()> {
+    const CONFIG_LABEL_WIDTH: usize = "larger-than".len();
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{:<CONFIG_LABEL_WIDTH$} {}",
+        "config",
+        cfg.path.display()
+    )?;
+    writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "host", cfg.host)?;
+    writeln!(
+        out,
+        "{:<CONFIG_LABEL_WIDTH$} {}",
+        "state dir",
+        cfg.state_dir.display()
+    )?;
+    writeln!(
+        out,
+        "{:<CONFIG_LABEL_WIDTH$} {}",
+        "status",
+        cfg.status_file.display()
+    )?;
+    for r in &cfg.roots {
+        writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "root", r.display())?;
+    }
+    for (origin, glob) in set.patterns() {
+        writeln!(
+            out,
+            "{:<CONFIG_LABEL_WIDTH$} {glob:<60} ({origin})",
+            "exclude"
+        )?;
+    }
+    for m in set.if_present() {
+        writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {m}", "if-present")?;
+    }
+    if let Some(n) = set.larger_than() {
+        writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {n} bytes", "larger-than")?;
+    }
+    for h in &cfg.hooks {
+        writeln!(
+            out,
+            "{:<CONFIG_LABEL_WIDTH$} {} {} {:?} timeout {}s",
+            "hook",
+            h.name,
+            crate::hooks::phase(h.when),
+            h.command,
+            h.timeout.as_secs()
+        )?;
+    }
+    for t in tests {
+        let m = set.matching(t);
+        if m.is_empty() {
+            writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {t}: included", "test")?;
+        } else {
+            for (origin, glob) in m {
+                writeln!(
+                    out,
+                    "{:<CONFIG_LABEL_WIDTH$} {t}: excluded by {glob} ({origin})",
+                    "test"
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn vss_created(c: &Created) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    match &c.resolver {
+        ResolverSpec::Shadow { map } => {
+            writeln!(
+                out,
+                "shadow map  {}",
+                serde_json::to_string(map).unwrap_or_default()
+            )?;
+        }
+        r => writeln!(out, "resolver    {r:?}")?,
+    }
+    for w in &c.writers {
+        writeln!(
+            out,
+            "writer      {:<40} {:<28} {}{}",
+            w.name,
+            w.state,
+            w.phase.as_deref().unwrap_or(""),
+            w.failure
+                .as_deref()
+                .map(|f| format!(" failure {f}"))
+                .unwrap_or_default()
+        )?;
+    }
+    for f in &c.findings {
+        writeln!(out, "finding     {f}")?;
+    }
+    for w in &c.warnings {
+        writeln!(out, "warning     {w}")?;
+    }
+    Ok(())
+}
+
+pub(super) fn vss_failure(failure: &Failure) {
+    // Keep the findings and the failure together on stderr when stdout is redirected.
+    for finding in &failure.findings {
+        log::error!("finding: {finding}");
+    }
+    log::error!("VSS snapshot set failed: {}", failure.message);
+}
+
+pub(super) fn vss_release(release: Release, timeout: Duration) -> Result<Exit> {
+    let mut out = io::stdout().lock();
+    match release {
+        Release::Aborted(f) if f.ok => {
+            writeln!(out, "aborted     ok")?;
+            Ok(Exit::Ok)
+        }
+        Release::Aborted(f) | Release::Completed(f) => {
+            for message in &f.messages {
+                writeln!(out, "cleanup     {message}")?;
+            }
+            Ok(Exit::Fatal)
+        }
+        Release::Unfinished { .. } => {
+            writeln!(
+                out,
+                "cleanup     abort did not return within {}s",
+                timeout.as_secs()
+            )?;
+            Ok(Exit::Fatal)
+        }
+    }
+}

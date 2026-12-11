@@ -116,11 +116,12 @@ pub fn read_new() -> Result<String> {
     };
     let mut line = String::new();
     let r = stdin.lock().read_line(&mut line);
-    // Restores terminal echo before printing the prompt's newline.
+    // Restore terminal echo before ending the interactive stderr prompt. The newline
+    // belongs to the prompt, so a log prefix here would interrupt the terminal interaction.
     #[allow(clippy::drop_non_drop)]
     drop(guard);
     if tty {
-        eprintln!();
+        _ = writeln!(std::io::stderr().lock());
     }
     r.context("reading password")?;
     let p = line.trim_end_matches(['\r', '\n']).to_string();

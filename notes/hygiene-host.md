@@ -127,10 +127,3 @@ also need `sh`. **Enforce:** a text rule against `env::temp_dir()` in `src/`. Re
 and hodd-source note that `tempfile::tempdir()` uses the system temp directory and suggest
 `CARGO_TARGET_TMPDIR`, which `hodd-vss/tests/windows.rs` already uses. (repo-storage,
 repo-datapath, hodd-source, vss-tooling)
-
-## HOST-017 - design-vss still promises "one meaning" with the narrower device list
-
-The parser keeps its narrower DOS-device list on purpose: hodd's own I/O uses extended paths,
-which bypass DOS-device parsing, and a comment in `path.rs` now says so. `docs/design-vss.md`
-(around line 485) still states the broad "one meaning to both Win32 and the mapper" claim
-alongside that narrower list. Reword it to match the comment. (vss-tooling)

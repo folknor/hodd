@@ -1,12 +1,12 @@
 pub(crate) mod packer;
 pub(crate) mod tree;
 
-use std::{cmp::Ordering, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use enum_map::{Enum, EnumMap};
 use serde_derive::{Deserialize, Serialize};
 
-use crate::define_new_id_struct;
+use crate::{crypto::OVERHEAD, define_new_id_struct};
 
 /// All [`BlobType`]s which are supported by the repository
 pub const ALL_BLOB_TYPES: [BlobType; 2] = [BlobType::Tree, BlobType::Data];
@@ -84,7 +84,7 @@ macro_rules! impl_blobid {
 impl_blobid!(DataId, BlobType::Data);
 
 /// `BlobLocation` contains information about a blob within a pack
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BlobLocation {
     /// The offset of the blob within the pack
     pub offset: u32,
@@ -94,27 +94,15 @@ pub struct BlobLocation {
     pub uncompressed_length: Option<NonZeroU32>,
 }
 
-impl PartialOrd<Self> for BlobLocation {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for BlobLocation {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.offset.cmp(&other.offset)
-    }
-}
-
 impl BlobLocation {
     /// Get the length of the data contained in this blob
     ///
     /// The `length` originates from repository metadata and may be corrupt. A blob that is
-    /// shorter than the encryption overhead of 32 bytes is reported as empty instead of
+    /// shorter than the encryption overhead is reported as empty instead of
     /// underflowing; reading such a blob fails later when decrypting.
     pub const fn data_length(&self) -> u32 {
         match self.uncompressed_length {
-            None => self.length.saturating_sub(32),
+            None => self.length.saturating_sub(OVERHEAD),
             Some(length) => NonZeroU32::get(length),
         }
     }
@@ -124,6 +112,7 @@ impl BlobLocation {
 mod tests {
     use super::*;
     use rstest::rstest;
+    use std::cmp::Ordering;
 
     #[rstest]
     #[case(0, None, 0)] // corrupt: shorter than the encryption overhead
@@ -153,5 +142,30 @@ mod tests {
             serde_json::from_str(r#"{"offset":0,"length":5}"#).expect("valid json");
         assert_eq!(location.uncompressed_length, None);
         assert_eq!(location.data_length(), 0);
+    }
+
+    #[test]
+    fn test_blob_location_order_matches_equality() {
+        let first = BlobLocation {
+            offset: 10,
+            length: 20,
+            uncompressed_length: None,
+        };
+        let same_offset_different_length = BlobLocation {
+            length: 21,
+            ..first
+        };
+        let same_offset_different_uncompressed_length = BlobLocation {
+            uncompressed_length: NonZeroU32::new(1),
+            ..first
+        };
+
+        assert_ne!(first, same_offset_different_length);
+        assert_ne!(first.cmp(&same_offset_different_length), Ordering::Equal);
+        assert_ne!(first, same_offset_different_uncompressed_length);
+        assert_ne!(
+            first.cmp(&same_offset_different_uncompressed_length),
+            Ordering::Equal
+        );
     }
 }

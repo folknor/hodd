@@ -98,8 +98,18 @@ fn two_hop_mount_resolves_to_child_shadow() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn failure_after_prepare_aborts() {
-    hodd_vss::fault::set_fail_after_prepare(true);
-    let err = SnapshotSet::for_paths(&[temp_root()], &opts()).expect_err("injected");
-    hodd_vss::fault::set_fail_after_prepare(false);
+    let mut options = opts();
+    options.fault_injection.fail_after_prepare = true;
+    let err = SnapshotSet::for_paths(&[temp_root()], &options).expect_err("injected");
+    assert!(
+        matches!(
+            &err.kind,
+            hodd_vss::ErrorKind::Com {
+                op: "fault-injection: after PrepareForBackup",
+                ..
+            }
+        ),
+        "expected injected failure, got {err:?}"
+    );
     assert!(err.cleanup.is_empty(), "{:?}", err.cleanup);
 }

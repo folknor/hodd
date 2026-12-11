@@ -5,13 +5,14 @@
 //! (`C:\ProgramData\hodd`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, ExcludeSet, parse_roots};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
+use crate::repo::RepoLocation;
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
 pub fn default_path() -> PathBuf {
@@ -56,7 +57,8 @@ pub enum PasswordFormat {
     /// DPAPI machine-scope blob (Windows).
     #[default]
     Dpapi,
-    /// Plain text, first line (tests only).
+    /// Restic-style plain text (tests only). Trims surrounding whitespace and
+    /// keeps interior newlines.
     Plain,
 }
 
@@ -99,26 +101,35 @@ pub struct BackupConfig {
     pub vss: VssMode,
     #[serde(default)]
     pub vss_writers: VssWriters,
-    #[serde(default = "d_max_runtime")]
-    pub max_runtime: String,
-    #[serde(default = "d_cleanup_budget")]
-    pub cleanup_budget: String,
-    #[serde(default = "d_vss_cleanup")]
-    pub vss_cleanup_timeout: String,
+    #[serde(
+        default = "d_max_runtime",
+        deserialize_with = "deserialize_positive_duration"
+    )]
+    pub max_runtime: Duration,
+    #[serde(
+        default = "d_cleanup_budget",
+        deserialize_with = "deserialize_positive_duration"
+    )]
+    pub cleanup_budget: Duration,
+    #[serde(
+        default = "d_vss_cleanup",
+        deserialize_with = "deserialize_positive_duration"
+    )]
+    pub vss_cleanup_timeout: Duration,
     pub no_start_after: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub state_dir: Option<PathBuf>,
 }
 
-fn d_max_runtime() -> String {
-    "6h".into()
+fn d_max_runtime() -> Duration {
+    Duration::from_secs(6 * 3600)
 }
-fn d_cleanup_budget() -> String {
-    "15m".into()
+fn d_cleanup_budget() -> Duration {
+    Duration::from_secs(15 * 60)
 }
-fn d_vss_cleanup() -> String {
-    "5m".into()
+fn d_vss_cleanup() -> Duration {
+    Duration::from_secs(5 * 60)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -156,16 +167,19 @@ pub struct HookConfig {
     pub when: HookWhen,
     /// argv, never a shell string.
     pub command: Vec<String>,
-    #[serde(default = "d_hook_timeout")]
-    pub timeout: String,
+    #[serde(
+        default = "d_hook_timeout",
+        deserialize_with = "deserialize_positive_duration"
+    )]
+    pub timeout: Duration,
     #[serde(default)]
     pub on_failure: OnFailure,
     #[serde(default)]
     pub manifest: bool,
 }
 
-fn d_hook_timeout() -> String {
-    "1h".into()
+fn d_hook_timeout() -> Duration {
+    Duration::from_secs(3600)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -193,7 +207,10 @@ pub struct Hook {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
+    /// `url` is rewritten to name a resolved local directory.
     pub repository: RepositoryConfig,
+    /// The validated form of `repository.url`.
+    pub repository_location: RepoLocation,
     pub host: String,
     pub roots: Vec<PathBuf>,
     pub vss: VssMode,
@@ -212,23 +229,37 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
+        // Not canonicalize: on Windows that yields a `\\?\` verbatim path, under which
+        // config-relative paths joined with `/` stop being separated. `parse` makes the
+        // path absolute.
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         Self::parse(&text, path)
     }
 
     pub fn parse(text: &str, path: &Path) -> Result<Self> {
-        let raw: RawConfig =
+        let path = std::path::absolute(path)
+            .with_context(|| format!("resolving config {}", path.display()))?;
+        let config_dir = path
+            .parent()
+            .context("config path has no parent directory")?;
+        let mut raw: RawConfig =
             toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
         let roots = parse_roots(&raw.backup.paths).context("[backup] paths")?;
-        let max_runtime = parse_duration(&raw.backup.max_runtime).context("max-runtime")?;
-        let cleanup_budget =
-            parse_duration(&raw.backup.cleanup_budget).context("cleanup-budget")?;
+        let max_runtime = raw.backup.max_runtime;
+        let cleanup_budget = raw.backup.cleanup_budget;
         if cleanup_budget >= max_runtime {
             bail!("cleanup-budget must be shorter than max-runtime");
         }
-        let vss_cleanup_timeout =
-            parse_duration(&raw.backup.vss_cleanup_timeout).context("vss-cleanup-timeout")?;
+        // The VSS timeout caps one wait. Actual release time and worker reap time
+        // determine the remaining after-hook budget, regardless of the two configured caps.
+        let vss_cleanup_timeout = raw.backup.vss_cleanup_timeout;
+        // Writer names and class IDs are checked against the live VSS inventory.
+        if let VssWriters::List(names) = &raw.backup.vss_writers
+            && names.iter().any(|name| name.trim().is_empty())
+        {
+            bail!("vss-writers entries must be nonblank");
+        }
         let no_start_after = raw
             .backup
             .no_start_after
@@ -258,7 +289,7 @@ impl Config {
         }
         let mut hooks = Vec::new();
         for h in &raw.hooks {
-            if h.command.is_empty() {
+            if h.command.first().is_none_or(String::is_empty) {
                 bail!("hook `{}`: empty command", h.name);
             }
             if h.name.is_empty()
@@ -272,31 +303,73 @@ impl Config {
             if hooks.iter().any(|x: &Hook| x.name == h.name) {
                 bail!("hook `{}` defined twice", h.name);
             }
+            let mut command = h.command.clone();
+            let executable = Path::new(&command[0]);
+            // Bare program names use the platform's executable search. Files may be
+            // provisioned by the time a hook runs, and spawn failures follow on-failure.
+            if !executable.is_absolute()
+                && (!matches!(executable.components().next(), Some(Component::Normal(_)))
+                    || command[0].contains(['/', '\\']))
+            {
+                let resolved = resolve_config_path(config_dir, executable)
+                    .with_context(|| format!("hook `{}` executable", h.name))?;
+                command[0] = resolved.into_os_string().into_string().map_err(|_| {
+                    anyhow::anyhow!("hook `{}` executable path is not UTF-8", h.name)
+                })?;
+            }
+            // The other arguments belong to the executable. Hooks are capped by
+            // the remaining run budget at spawn time.
             hooks.push(Hook {
                 name: h.name.clone(),
                 when: h.when,
-                command: h.command.clone(),
-                timeout: parse_duration(&h.timeout)
-                    .with_context(|| format!("hook `{}` timeout", h.name))?,
+                command,
+                timeout: h.timeout,
                 on_failure: h.on_failure,
                 manifest: h.manifest,
             });
         }
-        let state_dir = match &raw.backup.state_dir {
-            Some(d) => d.clone(),
-            None => path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-        };
+        let state_dir = raw
+            .backup
+            .state_dir
+            .as_deref()
+            .map(|dir| resolve_config_path(config_dir, dir))
+            .transpose()
+            .context("[backup] state-dir")?
+            .unwrap_or_else(|| config_dir.to_path_buf());
         let status_file = raw
             .status
             .file
-            .clone()
+            .as_deref()
+            .map(|file| resolve_config_path(config_dir, file))
+            .transpose()
+            .context("[status] file")?
             .unwrap_or_else(|| state_dir.join("status.json"));
+        // Password setup loads this config before creating the file. Any
+        // check-config readability check belongs in that command's preflight.
+        raw.repository.password_file =
+            resolve_config_path(config_dir, &raw.repository.password_file)
+                .context("[repository] password-file")?;
+        let mut repository_location =
+            RepoLocation::parse(&raw.repository.url).context("[repository] url")?;
+        let relative = match &repository_location {
+            RepoLocation::Local(dir) if !dir.is_absolute() => Some(dir.clone()),
+            _ => None,
+        };
+        if let Some(dir) = relative {
+            let resolved = resolve_config_path(config_dir, &dir).context("[repository] url")?;
+            // The worker job and the other commands carry the string form, so it must
+            // name the resolved directory too. `local:` accepts any path verbatim.
+            raw.repository.url = format!(
+                "local:{}",
+                resolved
+                    .to_str()
+                    .context("[repository] url: local repository path must be valid UTF-8")?
+            );
+            repository_location = RepoLocation::Local(resolved);
+        }
         let host = raw.repository.host.clone().unwrap_or_else(default_host);
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             host,
             roots,
             vss: raw.backup.vss,
@@ -312,6 +385,7 @@ impl Config {
             status_file,
             event_log: raw.status.event_log,
             repository: raw.repository,
+            repository_location,
         })
     }
 
@@ -338,6 +412,34 @@ impl Config {
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
     }
+}
+
+/// Resolve a configured file or directory against the config directory.
+fn resolve_config_path(config_dir: &Path, path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+        bail!(
+            "use a fully qualified or config-relative path: {}",
+            path.display()
+        );
+    }
+    Ok(config_dir.join(path))
+}
+
+fn deserialize_positive_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    let duration = parse_duration(&value).map_err(serde::de::Error::custom)?;
+    if duration.is_zero() {
+        return Err(serde::de::Error::custom(
+            "duration must be greater than zero",
+        ));
+    }
+    Ok(duration)
 }
 
 /// Computer name, lower-case.
@@ -397,7 +499,8 @@ event-log = true
 
     #[test]
     fn design_example_parses() {
-        let c = Config::parse(EXAMPLE, Path::new("/etc/hodd/hodd.toml")).unwrap();
+        let dir = std::env::current_dir().unwrap().join("example");
+        let c = Config::parse(EXAMPLE, &dir.join("hodd.toml")).unwrap();
         assert_eq!(c.host, "db");
         assert_eq!(c.roots.len(), 2);
         assert_eq!(c.max_runtime, Duration::from_secs(6 * 3600));
@@ -405,7 +508,46 @@ event-log = true
         assert_eq!(c.hooks.len(), 1);
         assert!(c.hooks[0].manifest);
         assert_eq!(c.vss_writers, VssWriters::Named(WriterPreset::Strict));
-        assert_eq!(c.state_dir, PathBuf::from("/etc/hodd"));
+        assert_eq!(c.state_dir, dir);
+    }
+
+    #[test]
+    fn relative_paths_use_the_config_directory() {
+        let dir = std::env::current_dir().unwrap().join("example");
+        let text = r#"
+[repository]
+url = "rest:https://example.com/repo"
+password-file = "secrets/password"
+
+[backup]
+paths = ['C:\']
+state-dir = "state"
+
+[[hook]]
+name = "export"
+when = "before-snapshot"
+command = ["./hooks/export.exe", "relative-argument"]
+
+[[hook]]
+name = "shell"
+when = "always-after"
+command = ["pwsh", "-NoProfile"]
+
+[status]
+file = "reports/status.json"
+"#;
+        let path = dir.join("hodd.toml");
+        let c = Config::parse(text, &path).unwrap();
+        assert_eq!(c.path, path);
+        assert_eq!(c.state_dir, dir.join("state"));
+        assert_eq!(c.status_file, dir.join("reports/status.json"));
+        assert_eq!(c.repository.password_file, dir.join("secrets/password"));
+        assert_eq!(
+            Path::new(&c.hooks[0].command[0]),
+            dir.join("hooks/export.exe")
+        );
+        assert_eq!(c.hooks[0].command[1], "relative-argument");
+        assert_eq!(c.hooks[1].command[0], "pwsh");
     }
 
     #[test]
@@ -433,6 +575,11 @@ event-log = true
         assert!(
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "reserved tag"
+        );
+        let bad = EXAMPLE.replace(r#"timeout = "1h""#, r#"timeout = "0s""#);
+        assert!(
+            Config::parse(&bad, Path::new("x.toml")).is_err(),
+            "zero timeout"
         );
     }
 }

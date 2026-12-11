@@ -1,19 +1,93 @@
-//! OS side of the supervisor and worker: worker containment (job object) and privileges.
+//! Child supervision, Windows job-object containment, and privileges.
 //!
-//! Windows: the worker is assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-//! whose handle only the supervisor holds (not inheritable), so the worker cannot outlive
-//! a crashed supervisor. Deviation from design §6.1: std's `Command` has no stable
-//! `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so the worker is assigned right after spawn; it runs
-//! a few instructions outside the job, and a supervisor crash in exactly that window would
-//! leave it running until it finishes or the task's `ExecutionTimeLimit` hits. std creates
-//! the stdio pipes non-inheritable except for the child's ends.
+//! Windows: workers and hooks are assigned to jobs with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+//! The supervisor owns the non-inheritable job handles. As in design §6.1, std's
+//! `Command` starts the child before it can be assigned, so a crash or a descendant
+//! spawned in that window can escape containment.
 //!
-//! Linux (tests): no containment; the worker is reaped or killed by the supervisor.
+//! Off Windows, supervision can only kill and reap the direct child.
 
-#[cfg(not(windows))]
-use std::process::Child;
+use std::io;
+use std::process::{Child, ExitStatus};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-/// Keeps the worker contained while alive; dropping it kills the worker on Windows.
+const CHILD_POLL: Duration = Duration::from_millis(100);
+
+pub enum ChildStop {
+    Deadline,
+    Interrupt,
+    WaitFailed(io::Error),
+}
+
+pub enum ChildOutcome {
+    Exited(ExitStatus),
+    Stopped {
+        reason: ChildStop,
+        /// True only when the direct child's exit was observed.
+        reaped: io::Result<bool>,
+    },
+}
+
+/// Polls the child, letting the caller process messages before each poll.
+/// Consumes the job guard so descendants are stopped before returning.
+pub fn supervise_child(
+    child: &mut Child,
+    containment: Containment,
+    start: Instant,
+    limit: Duration,
+    reap_timeout: Duration,
+    mut before_poll: impl FnMut(),
+) -> ChildOutcome {
+    let reason = loop {
+        before_poll();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                close_containment(containment);
+                return ChildOutcome::Exited(status);
+            }
+            Ok(None) => {}
+            Err(e) => break ChildStop::WaitFailed(e),
+        }
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break ChildStop::Deadline;
+        }
+        if crate::interrupt::requested() {
+            break ChildStop::Interrupt;
+        }
+        sleep(CHILD_POLL.min(remaining));
+    };
+    close_containment(containment);
+    ChildOutcome::Stopped {
+        reason,
+        reaped: terminate_and_reap(child, reap_timeout),
+    }
+}
+
+fn close_containment(containment: Containment) {
+    #[allow(clippy::drop_non_drop)] // Drop closes the job handle on Windows.
+    drop(containment);
+}
+
+/// Also used when job assignment fails and there is no guard to close.
+pub fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bool> {
+    let start = Instant::now();
+    // A concurrent exit can make kill fail. Confirm exit through try_wait.
+    _ = child.kill();
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        sleep(CHILD_POLL.min(remaining));
+    }
+}
+
+/// Keeps the child contained while alive. Dropping it closes the job on Windows.
 pub struct Containment {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
@@ -66,7 +140,7 @@ mod win {
 
     impl Drop for Containment {
         fn drop(&mut self) {
-            // SAFETY: the job handle is owned and closed once; closing kills the worker.
+            // SAFETY: the job handle is owned and closed once. Closing terminates the job.
             unsafe { CloseHandle(self.job) };
         }
     }

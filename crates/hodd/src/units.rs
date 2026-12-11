@@ -6,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 /// `1h30m`, `90s`, `15m`, `2d`. At least one `<number><unit>` group.
+/// Groups add in any order, including repeated units. Callers set any minimum
+/// required by the field (for example, `status --max-age` can request zero age).
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     if s.is_empty() {

@@ -5,7 +5,6 @@ use log::{info, warn};
 
 use std::path::PathBuf;
 
-use path_dedot::ParseDot;
 use serde_derive::{Deserialize, Serialize};
 
 use crate::{
@@ -41,12 +40,6 @@ pub struct ParentOptions {
 #[non_exhaustive]
 /// Options for the `backup` command.
 pub struct BackupOptions {
-    /// Manually set backup path in snapshot
-    pub as_path: Option<PathBuf>,
-
-    /// Don't scan the backup source for its size - this disables ETA estimation for backup.
-    pub no_scan: bool,
-
     /// Dry-run mode: Don't write any data or snapshot
     pub dry_run: bool,
 
@@ -91,30 +84,15 @@ where
     <S as ReadSource>::Open: Send,
     <S as ReadSource>::Iter: Send,
 {
+    if backup_paths.is_empty() {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "At least one backup root is required.",
+        ));
+    }
+
     let index = repo.index();
-
-    let as_path = opts
-        .as_path
-        .as_ref()
-        .map(|p| -> RusticResult<_> {
-            Ok(p.parse_dot()
-                .map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::InvalidInput,
-                        "Failed to parse dotted path `{path}`",
-                        err,
-                    )
-                    .attach_context("path", p.display().to_string())
-                })?
-                .to_path_buf())
-        })
-        .transpose()?;
-
-    let paths = as_path
-        .as_ref()
-        .map_or(backup_paths, |p| std::slice::from_ref(p));
-
-    snap.paths.set_paths(paths).map_err(|err| {
+    snap.paths.set_paths(backup_paths).map_err(|err| {
         RusticError::with_source(
             ErrorKind::Internal,
             "Failed to set paths `{paths}` in snapshot.",
@@ -158,12 +136,5 @@ where
     let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
     let p = repo.progress_bytes("backing up...");
 
-    archiver.archive(
-        src,
-        &backup_paths[0],
-        as_path.as_ref(),
-        opts.parent_opts.skip_if_unchanged,
-        opts.no_scan,
-        &p,
-    )
+    archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)
 }

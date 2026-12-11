@@ -46,9 +46,6 @@ serde_json.workspace = true
 # which puts chrono in Cargo.lock although it is never built; base64 is our own adapter
 serde_with = { version = "3.21.0", default-features = false, features = ["macros"] }
 
-# archive path handling
-path-dedot = "4.0.1"
-
 # local backend (from rustic_backend)
 aho-corasick = "1.1.3"
 

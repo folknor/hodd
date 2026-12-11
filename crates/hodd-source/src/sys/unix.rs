@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hodd_repo::repofile::NodeType;
 
-use super::{FileId, Kind, Names, Stat};
+use super::{FileId, IdentityChanged, Kind, Names, Stat, verify};
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
 };
@@ -34,11 +34,12 @@ pub fn open_dir(path: &Path) -> io::Result<Dir> {
 pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir> {
     let path = parent.0.join(name);
     let st = stat(&path)?;
-    if st.kind != Kind::Dir || st.id != expect {
-        return Err(io::Error::other(
-            "directory changed identity between stat and open",
-        ));
-    }
+    verify(
+        expect,
+        st.id,
+        st.kind == Kind::Dir,
+        IdentityChanged::Directory,
+    )?;
     Ok(Dir(Arc::new(path)))
 }
 
@@ -140,11 +141,7 @@ pub fn open(path: &Path, expect: FileId) -> io::Result<File> {
         volume: m.dev(),
         index: m.ino(),
     };
-    if got != expect || !m.is_file() {
-        return Err(io::Error::other(
-            "file changed identity between enumeration and open",
-        ));
-    }
+    verify(expect, got, m.is_file(), IdentityChanged::File)?;
     Ok(f)
 }
 
