@@ -69,9 +69,9 @@ pub use jiff;
 
 pub use crate::{
     backend::{
-        ALL_FILE_TYPES, BytesList, FILE_EXISTS, FileSink, FileType, ReadBackend, ReadSource,
-        ReadSourceEntry, ReadSourceOpen, RepositoryBackends, WriteBackend, check_at_most,
-        check_existing,
+        ALL_FILE_TYPES, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, ReadBackend,
+        ReadSource, ReadSourceEntry, ReadSourceOpen, RepositoryBackends, WriteBackend,
+        check_at_most, check_existing,
         decrypt::{compression_level_range, max_compression_level},
     },
     blob::{BlobId, DataId, PackedId, tree::TreeId},

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hodd_repo::{
-    BytesList, ErrorKind, FileSink, FileType, Id, ReadBackend, RusticError, RusticResult,
-    WriteBackend, check_at_most, check_existing,
+    BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend, RusticError,
+    RusticResult, WriteBackend, check_at_most, check_existing,
 };
 use log::{trace, warn};
 use reqwest::StatusCode;
@@ -395,9 +395,12 @@ fn read_file_body(
             break;
         }
         if len + n as u64 > max {
-            return Err(Attempt::Refused(refused_file(&format!(
-                "a body of more than {max} bytes"
-            ))));
+            let err = refused_file(&format!("a body of more than {max} bytes"));
+            return Err(Attempt::Refused(if exact {
+                err
+            } else {
+                err.attach_error_code(FILE_TOO_LARGE)
+            }));
         }
         sink(&chunk[..n]).map_err(Attempt::Refused)?;
         len += n as u64;
@@ -1340,11 +1343,11 @@ mod tests {
         assert_eq!(at_most(ok, 10).0.unwrap(), Bytes::from_static(b"abcd"));
         // a longer Content-Length is refused, not retried
         let (read, reqs) = at_most(ok, 3);
-        assert!(read.is_err());
+        assert!(read.unwrap_err().is_code(FILE_TOO_LARGE));
         assert_eq!(reqs, 1);
         // without a Content-Length the ceiling bounds the body
         let (read, reqs) = at_most("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcd", 3);
-        assert!(read.is_err());
+        assert!(read.unwrap_err().is_code(FILE_TOO_LARGE));
         assert_eq!(reqs, 1);
     }
 

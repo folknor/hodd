@@ -7,7 +7,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_with::{serde_as, skip_serializing_none};
 
 use crate::{
-    backend::{FILE_ID_MISMATCH, FileType, ReadBackend},
+    backend::{FILE_ID_MISMATCH, FILE_TOO_LARGE, FileType, ReadBackend},
     crypto::{
         CryptoKey,
         aespoly1305::{Key, framing_problem},
@@ -323,10 +323,10 @@ impl MasterKey {
 /// Every listed key file is considered, not only the first one the password opens: a
 /// stray key (left by an interrupted or losing `init` of an older version, or written by
 /// another tool) can hold another master key. Key files are read checked against their id
-/// (as restic does), and a file that cannot be a key whatever the password (misnamed,
-/// malformed, unsupported parameters, a master key that is not valid) is skipped and
-/// reported rather than ending the search. Backend errors end it: a transient failure must
-/// not turn into a verdict about the password.
+/// (as restic does), with their listed size as a ceiling. Unusable files (misnamed, malformed,
+/// over the ceiling, with unsupported parameters or an invalid master key) are skipped and
+/// reported. Other backend errors end the search: a transient failure must not turn into a
+/// verdict about the password.
 ///
 /// The key files passed over on the way are returned; `Repository::open` keeps them for
 /// its caller (`Repository::passed_over_keys`).
@@ -347,12 +347,12 @@ pub(crate) fn find_key<B: ReadBackend>(
 ) -> RusticResult<FoundKey> {
     check_config_framing(config)?;
 
-    let ids = be.list(FileType::Key)?;
+    let listed = be.list_with_size(FileType::Key)?;
     // key files passed over, with why
     let mut findings: Vec<(Id, String)> = Vec::new();
     let mut opened_wrong_master = false;
-    for id in &ids {
-        let unwrapped = match read_key_file(be, id)? {
+    for (id, size) in &listed {
+        let unwrapped = match read_key_file(be, id, *size)? {
             Ok(keyfile) => keyfile.unwrap_master_key(passwd)?,
             Err(problem) => Unwrapped::Unusable(problem),
         };
@@ -388,7 +388,7 @@ pub(crate) fn find_key<B: ReadBackend>(
         .attach_context("findings", findings_text)
         .attach_error_code(CONFIG_UNDER_NO_KEY));
     }
-    if ids.is_empty() {
+    if listed.is_empty() {
         return Err(RusticError::new(
             ErrorKind::Key,
             "The repository has a config but no key files, so no password can open it.",
@@ -439,18 +439,24 @@ pub(crate) fn check_config_framing(config: &[u8]) -> RusticResult<()> {
 
 /// Reads and parses a key file, checked against its id.
 ///
-/// Returns `Ok(Err(problem))` for a file that cannot be a key: misnamed (its content does
-/// not hash to its id; such a key could open here under a name restic rejects) or not
-/// a key file.
+/// Returns `Ok(Err(problem))` for an unusable file: longer than its listed size, misnamed
+/// (its content does not hash to its id), or invalid JSON for a key file.
 ///
 /// # Errors
 ///
 /// * If the backend fails to read it.
-fn read_key_file<B: ReadBackend>(be: &B, id: &Id) -> RusticResult<Result<KeyFile, String>> {
-    let data = match be.read_full_verified(FileType::Key, id) {
+fn read_key_file<B: ReadBackend>(
+    be: &B,
+    id: &Id,
+    size: u32,
+) -> RusticResult<Result<KeyFile, String>> {
+    let data = match be.read_full_verified_at_most(FileType::Key, id, size) {
         Ok(data) => data,
         Err(err) if err.is_code(FILE_ID_MISMATCH) => {
             return Ok(Err("its content does not hash to its name".to_string()));
+        }
+        Err(err) if err.is_code(FILE_TOO_LARGE) => {
+            return Ok(Err(format!("it exceeds its listed size of {size} bytes")));
         }
         Err(err) => return Err(err),
     };
@@ -472,7 +478,11 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::{backend::WriteBackend, backends::LocalBackend, crypto::hasher::hash};
+    use crate::{
+        backend::{MockBackend, WriteBackend},
+        backends::LocalBackend,
+        crypto::hasher::hash,
+    };
 
     /// Bytes are written as padded standard base64 and read with or without padding.
     #[test]
@@ -553,6 +563,42 @@ mod tests {
         let before: Vec<Id> = listed.into_iter().take_while(|id| *id != good).collect();
         let passed: Vec<Id> = found.passed_over.iter().map(|(id, _)| *id).collect();
         assert_eq!(passed, before);
+    }
+
+    #[test]
+    fn listed_sizes_bound_reads_and_allow_shorter_keys() {
+        let master = Key::new();
+        let config = master.encrypt_data(b"{}").unwrap();
+        let key = Bytes::from(serde_json::to_vec(&keyfile(master, "pw")).unwrap());
+        let good = hash(&key);
+        let size = u32::try_from(key.len()).unwrap();
+        let oversized = Id::random();
+        let mut be = MockBackend::new();
+        _ = be
+            .expect_list_with_size()
+            .withf(|tpe| *tpe == FileType::Key)
+            .once()
+            .return_once(move |_| Ok(vec![(oversized, 2), (good, size + 1)]));
+        _ = be
+            .expect_read_full()
+            .withf(move |tpe, id| *tpe == FileType::Key && *id == oversized)
+            .once()
+            .return_once(|_, _| Ok(Bytes::from_static(b"oversized")));
+        _ = be
+            .expect_read_full()
+            .withf(move |tpe, id| *tpe == FileType::Key && *id == good)
+            .once()
+            .return_once(move |_, _| Ok(key));
+
+        let found = find_key(&be, &"pw", &config).unwrap();
+        assert_eq!(*found.id, good);
+        assert_eq!(
+            found.passed_over,
+            vec![(
+                oversized,
+                "it exceeds its listed size of 2 bytes".to_string()
+            )]
+        );
     }
 
     #[test]

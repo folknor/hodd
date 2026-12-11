@@ -37,6 +37,8 @@ pub const FILE_EXISTS: &str = "C008";
 /// Error code of a repository file that was read but cannot be decrypted, decompressed or
 /// parsed.
 pub const FILE_UNDECODABLE: &str = "C009";
+/// Error code of a repository file that exceeds its read ceiling.
+pub const FILE_TOO_LARGE: &str = "C010";
 
 /// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
 ///
@@ -157,12 +159,13 @@ pub fn check_at_most(tpe: FileType, id: &Id, len: u64, limit: u32) -> RusticResu
     }
     Err(RusticError::new(
         ErrorKind::Backend,
-        "Repository file {tpe}:{id} is {len} bytes, more than the {limit} expected of it.",
+        "Repository file {tpe}:{id} is {len} bytes, above the {limit}-byte read ceiling.",
     )
     .attach_context("tpe", tpe.to_string())
     .attach_context("id", id.to_string())
     .attach_context("len", len.to_string())
-    .attach_context("limit", limit.to_string()))
+    .attach_context("limit", limit.to_string())
+    .attach_error_code(FILE_TOO_LARGE))
 }
 
 /// Receives a file read by [`ReadBackend::read_full_into`] in pieces.
@@ -405,7 +408,7 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// # Errors
     ///
     /// * If the file could not be read.
-    /// * If it is longer than `limit`.
+    /// * If it is longer than `limit` (code [`FILE_TOO_LARGE`]).
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
         let data = self.read_full(tpe, id)?;
         check_at_most(tpe, id, data.len() as u64, limit)?;
