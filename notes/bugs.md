@@ -70,19 +70,13 @@ folder outside the scope that fails to open fails planning. Discovering mounts b
 from the scope roots would avoid that. A Windows run to confirm the normalization is still
 outstanding. (vss-tooling)
 
-## BUG-093 - An exact root can be redirected through another scope's mount edge
+## BUG-093 - A root's ancestry can change into an unplanned reparse point unnoticed
 
-A root that is itself a mount folder at discovery is refused (`RootIsReparsePoint`), and
-on the live path its own stat meets `visit_stat`'s recall veto, so `ShadowWalk::root`
-needs no stat of its own. The residue is in `ShadowMap::resolve`: select `C:\Data\M` and
-`D:\Backup`, where `D:\Backup\ToC` mounts `C:\`. If `M` turns into a mount folder to E
-after discovery and before mount enumeration, the `D:\Backup` scope plans the edge
-`Data\M -> E` in C's shared edge table, and resolving the root `C:\Data\M` matches its
-stored `rel` against that edge and returns E's shadow. The walker reads E in place of the
-discovered directory, never seeing the mount entry or its recall state. The same holds for
-lookups below the root (`root\child`). Fix in the resolver: an edge equal to `root.rel`
-returns the parent-shadow entry for the root's no-follow stat and authorises no
-descendants; an edge that is a strict prefix of `root.rel` fails the root (its ancestry
-changed); a `Blocked(MountChanged)` edge at a prefix rejects conservatively. A new
-ancestor reparse point absent from the map is not caught by edge checks at all and would
-need shadow-path validation in hodd-vss. (vss-tooling)
+`ShadowMap::resolve` now fails a root (`Blocked(MountChanged)`) when any mount edge of its
+volume sits at or above its handle-derived `rel`. What no edge check can see is an
+ancestor of a root (or the root itself) that became a junction, symlink or mount folder
+after discovery when no scope planned it as an edge: the shadow path `device + rel` is
+then followed by the OS in the snapshot to wherever the new reparse point leads. Catching
+it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow and check
+it is not a reparse point and has the discovered file id), not more resolver logic.
+(vss-tooling)

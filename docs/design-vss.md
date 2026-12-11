@@ -447,7 +447,14 @@ Rules:
   components: exact (the walker builds paths from the registered root spelling plus names
   it enumerated, so no folding is needed and case-sensitive directories stay correct).
 - Shadow path = `device` (owned, one trailing `\`) + root `rel` + suffix; on crossing a
-  mount folder within `rel`+suffix, continue in the child volume (or return `Blocked`).
+  mount folder within the suffix, continue in the child volume (or return `Blocked`).
+  A mount folder of the root's volume at or above `rel` is never crossed: `rel` came from
+  the root's handle, so such an edge (planned by another scope sharing the volume's edge
+  table) means the namespace changed after discovery. The root and every path that selects
+  it resolve to `Blocked(MountChanged)` at the root, as discovery would have refused a
+  root that is a mount folder. Operator spellings of edges (`edge_spellings`) follow the
+  same rule and credit an edge only to a root `resolve` would select for that spelling. A new ancestor
+  reparse point that no scope planned as an edge is not caught here.
   A volume's mount folders are prefix-free (planning and `validate`, which deserialisation
   runs, reject overlap), so each hop has at most one matching edge: from the same starting
   root, a stateless lookup takes the edge the walk crossed. (Roots may overlap in a map, and

@@ -471,8 +471,8 @@ impl ShadowMap {
     }
 
     /// The original-path spelling of every mount edge reachable from a source root, by
-    /// (volume, edge) index. Follows the same longest-root, folder-prefix walk as
-    /// [`ShadowMap::resolve`].
+    /// (volume, edge) index. Follows the same root selection and folder-prefix walk as
+    /// [`ShadowMap::resolve`], so a spelling is only ever credited to the root that reads it.
     fn edge_spellings(&self) -> std::collections::BTreeMap<(usize, usize), Vec<u16>> {
         struct Visit {
             volume: usize,
@@ -482,17 +482,21 @@ impl ShadowMap {
             rel: Vec<Vec<u16>>,
             drive: u16,
             depth: usize,
+            /// Index of the originating root.
+            root: usize,
         }
         let mut out = std::collections::BTreeMap::new();
         let mut stack: Vec<Visit> = self
             .roots
             .iter()
-            .map(|r| Visit {
+            .enumerate()
+            .map(|(i, r)| Visit {
                 volume: r.volume,
                 original: r.original.clone(),
                 rel: r.rel.clone(),
                 drive: r.drive,
                 depth: 0,
+                root: i,
             })
             .collect();
         while let Some(Visit {
@@ -501,6 +505,7 @@ impl ShadowMap {
             rel,
             drive,
             depth,
+            root,
         }) = stack.pop()
         {
             // Mounts form a tree; the bound only guards against a malformed map.
@@ -508,11 +513,18 @@ impl ShadowMap {
                 continue;
             }
             for (ei, e) in self.volumes[vol].mounts.iter().enumerate() {
-                if e.folder.is_empty() || !e.folder.starts_with(&rel) {
+                // Only edges strictly below `rel`: `resolve` fails a root with an edge at or
+                // above its `rel` rather than crossing it.
+                if e.folder.len() <= rel.len() || !e.folder.starts_with(&rel) {
                     continue;
                 }
                 let mut comps = original.clone();
                 comps.extend_from_slice(&e.folder[rel.len()..]);
+                // A spelling that `resolve` reads through another root is that root's to
+                // reach, not this one's.
+                if self.select_root(drive, &comps) != Some(root) {
+                    continue;
+                }
                 let mut spelling = vec![drive, COLON, BACKSLASH];
                 join_into(&mut spelling, &comps);
                 _ = out.entry((vol, ei)).or_insert(spelling);
@@ -522,6 +534,7 @@ impl ShadowMap {
                     rel: Vec::new(),
                     drive,
                     depth: depth + 1,
+                    root,
                 });
             }
         }
@@ -577,6 +590,17 @@ impl ShadowMap {
         Ok(())
     }
 
+    /// The index of the root [`ShadowMap::resolve`] reads `comps` (on `drive`) through: the
+    /// longest matching `original`, the last one on a tie.
+    fn select_root(&self, drive: u16, comps: &[Vec<u16>]) -> Option<usize> {
+        self.roots
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.drive == drive && comps.starts_with(&r.original))
+            .max_by_key(|(_, r)| r.original.len())
+            .map(|(i, _)| i)
+    }
+
     /// Resolves an original path (spelled as the caller registered the root, plus names the
     /// walker enumerated) into its shadow path.
     ///
@@ -592,14 +616,10 @@ impl ShadowMap {
         let comps = p.components();
         // Longest matching root: drive letter ASCII-folded (parse upper-cases it), other
         // components exact.
-        let root = self
-            .roots
-            .iter()
-            .filter(|r| r.drive == p.drive() && comps.starts_with(&r.original))
-            .max_by_key(|r| r.original.len());
-        let Some(root) = root else {
+        let Some(root) = self.select_root(p.drive(), comps) else {
             return Ok(Resolution::Outside);
         };
+        let root = &self.roots[root];
         let suffix = &comps[root.original.len()..];
         let spelling = |consumed_suffix: usize| {
             let mut out = vec![root.drive, COLON, BACKSLASH];
@@ -613,6 +633,23 @@ impl ShadowMap {
             return Ok(Resolution::Blocked {
                 mount: spelling(0),
                 reason: self.volumes[vol].skip_reason,
+            });
+        }
+        // `root.rel` is the handle-derived location of the root on its own volume, so the
+        // path to it cannot end at or pass through a mount folder of that volume: the handle
+        // would have been on the child. An edge there (planned by another scope sharing the
+        // volume's edge table, whatever its state) means the namespace changed after
+        // discovery, and crossing it would read another volume in place of the discovered
+        // directory. Discovery refuses a root that is a mount folder, so failing the root and
+        // every path that selects it is the same outcome, not a link entry.
+        if self.volumes[vol]
+            .mounts
+            .iter()
+            .any(|e| root.rel.starts_with(&e.folder))
+        {
+            return Ok(Resolution::Blocked {
+                mount: spelling(0),
+                reason: BlockReason::MountChanged,
             });
         }
         let mut rem: Vec<Vec<u16>> = root.rel.clone();
@@ -1225,6 +1262,75 @@ mod tests {
                 reason: BlockReason::VolumeSkipped
             }
         );
+    }
+
+    #[test]
+    fn root_at_or_under_a_shared_edge_fails_instead_of_crossing() {
+        // Another scope planned `Data\m1 -> V2` on C; these roots were discovered on C at
+        // or under that folder, so the folder became a mount after discovery.
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let mut m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        let comps = |s: &str| s.split('\\').map(w).collect::<Vec<_>>();
+        for (orig, rel) in [(r"X\M", r"Data\m1"), (r"Y", r"Data\m1\deep")] {
+            m.roots.push(RootEntry {
+                drive: u16::from(b'C'),
+                original: comps(orig),
+                volume: 0,
+                rel: comps(rel),
+            });
+        }
+        assert_eq!(m.validate(), Ok(()));
+        let blocked = |mount: &str| Resolution::Blocked {
+            mount: w(mount),
+            reason: BlockReason::MountChanged,
+        };
+        assert_eq!(res(&m, r"C:\X\M"), blocked(r"C:\X\M"));
+        assert_eq!(res(&m, r"C:\X\M\child"), blocked(r"C:\X\M"));
+        assert_eq!(res(&m, r"C:\Y\f"), blocked(r"C:\Y"));
+        // The same holds for a blocked edge, whatever its own reason.
+        let mut b = m.clone();
+        b.block_edge(0, 0, BlockReason::MountPolicy);
+        assert_eq!(res(&b, r"C:\Y"), blocked(r"C:\Y"));
+        // The root that legitimately reaches the edge still crosses it, and only it spells it.
+        assert_eq!(
+            res(&m, r"C:\Data\m1\f"),
+            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\f")
+        );
+        assert_eq!(m.crossable_edges()[0].operator, Some(w(r"C:\Data\m1")));
+    }
+
+    #[test]
+    fn edge_spelling_belongs_to_the_longest_root() {
+        // `C:\Data\m1` overlaps `C:\Data` and owns the spelling; its own `rel` is the edge,
+        // so it resolves to an error and no root spells the edge.
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let mut m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Include,
+            UnsupportedVolume::Fail,
+        );
+        m.roots.push(RootEntry {
+            drive: u16::from(b'C'),
+            original: vec![w("Data"), w("m1")],
+            volume: 0,
+            rel: vec![w("Data"), w("m1")],
+        });
+        assert_eq!(
+            res(&m, r"C:\Data\m1"),
+            Resolution::Blocked {
+                mount: w(r"C:\Data\m1"),
+                reason: BlockReason::MountChanged,
+            }
+        );
+        assert_eq!(m.crossable_edges()[0].operator, None);
     }
 
     #[test]
