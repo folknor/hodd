@@ -9,12 +9,9 @@ project = "hodd"
 # tools/lint-stub-ar.sh (creates an empty archive): the build scripts "succeed" without
 # objects, and clippy only needs Rust metadata. A real Windows build uses MSVC
 # (docs/design.md §9).
-# `CC=true` relies on the host's POSIX utility. brokkr passes lint-sweep env values literally
-# (`{root}` expands only in fixture_lint env), cc-rs needs the archive file to exist (so AR
-# cannot be `true`), and build scripts run in the dependency's directory (so a relative path
-# fails). AR stays absolute by choice until brokkr expands a project-root variable here
-# (brokkr#253); routing it through a cargo `[env]` relative variable and `sh -c` would work
-# around brokkr rather than fix it.
+# The compiler stub uses the host's POSIX `true`. cc-rs needs the archive file to exist.
+# Brokkr expands `{root}` to the build root, so the archiver resolves from each
+# dependency's build-script directory.
 # This sweep selects the whole workspace, so a new member is linted without editing this
 # file. That includes the host-side generator vss-bindgen, which lints clean for the target,
 # so there is nothing to exclude.
@@ -22,7 +19,7 @@ project = "hodd"
 name = "windows-msvc"
 target = "x86_64-pc-windows-msvc"
 features = ["hodd-vss/fault-injection"]
-env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }
+env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "{root}/tools/lint-stub-ar.sh" }
 
 # Resolve each package on its own: this checks bare hodd-vss and hodd's shipped serde edge.
 # The list is a policy, the shipped binary and its libraries, not a restatement of the
@@ -32,7 +29,7 @@ name = "windows-msvc-shipped"
 packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
-env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "/home/folk/Programs/hodd/tools/lint-stub-ar.sh" }
+env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "{root}/tools/lint-stub-ar.sh" }
 
 [[textlint]]
 name = "drive-prefix-owner"
