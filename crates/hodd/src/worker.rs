@@ -190,6 +190,8 @@ fn execute(job: &Job) -> Exit {
         Some(job.cache_dir.clone()),
         errors.clone(),
         std::sync::Arc::new(send_read_warning),
+        // The supervisor bounds the worker by killing it.
+        None,
     ) {
         Ok(r) => r,
         Err((code, msg)) => return fatal(FatalKind::from_exit(code), msg),
@@ -403,6 +405,7 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
         Some(job.cache_dir.clone()),
         hodd_repo::NoProgressBars,
         std::sync::Arc::new(send_read_warning),
+        None,
     )
     .map_err(|(_, m)| m)
     .and_then(|r| {

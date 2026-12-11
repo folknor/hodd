@@ -267,29 +267,20 @@ pub fn run(
         if crate::interrupt::requested() {
             bail!("interrupted");
         }
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("starting `{program}`"))?;
-        // The job covers local processes assigned to it. It cannot cancel work
-        // already submitted to a service such as SQL Server.
-        let containment = match platform::contain(&child) {
-            Ok(containment) => containment,
+        // The hook's process tree is killed when it ends or is stopped. Work it handed to
+        // a service, such as a SQL Server BACKUP, is not cancelled.
+        let child = match platform::spawn_contained(&mut cmd, HOOK_REAP_TIMEOUT) {
+            Ok(child) => child,
             Err(e) => {
-                let error = anyhow!(e).context("containing hook process");
-                return Err(stop_error(
-                    error,
-                    platform::terminate_and_reap(&mut child, HOOK_REAP_TIMEOUT),
-                ));
+                let error = anyhow!(e.error).context(format!("starting `{program}`"));
+                return Err(if e.gone {
+                    error
+                } else {
+                    stop_error(error, Ok(false))
+                });
             }
         };
-        let status = match platform::supervise_child(
-            &mut child,
-            containment,
-            start,
-            limit,
-            HOOK_REAP_TIMEOUT,
-            || {},
-        ) {
+        let status = match child.supervise(start, limit, HOOK_REAP_TIMEOUT, || {}) {
             ChildOutcome::Exited(status) => status,
             ChildOutcome::Stopped { reason, reaped } => {
                 let error = match reason {
@@ -456,6 +447,56 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         assert!(!within_roots(Path::new("/data/dbx/b.bak"), &roots));
         assert!(!within_roots(Path::new("/s/../etc/passwd"), &roots));
         assert!(!within_roots(Path::new("/t/x.bak"), &roots));
+    }
+
+    /// Waits for `pid` to disappear. A killed orphan is reaped by init, briefly a zombie.
+    fn gone(pid: u32) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            let probe = Command::new("/bin/sh")
+                .args(["-c", &format!("kill -0 {pid}")])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            if !probe.success() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn background_pid(dir: &Path) -> u32 {
+        let text = std::fs::read_to_string(dir.join("bg.pid")).unwrap();
+        text.trim().parse().unwrap()
+    }
+
+    #[test]
+    fn descendants_die_with_the_hook() {
+        // Stopped at the deadline: the background sleep is in the hook's group.
+        let d = tempfile::tempdir().unwrap();
+        let t = run(
+            &hook("t", "sleep 30 & echo $! > bg.pid; wait", false, 10),
+            "r",
+            d.path(),
+            "",
+            Duration::from_millis(500),
+            &roots(),
+        );
+        assert!(t.status.error.unwrap().contains("timed out"));
+        assert!(gone(background_pid(d.path())));
+        // Exited first: what it left running is killed too.
+        let d = tempfile::tempdir().unwrap();
+        let o = run(
+            &hook("o", "sleep 30 & echo $! > bg.pid", false, 10),
+            "r",
+            d.path(),
+            "",
+            Duration::from_secs(10),
+            &roots(),
+        );
+        assert!(o.status.ok, "{:?}", o.status);
+        assert!(gone(background_pid(d.path())));
     }
 
     #[test]

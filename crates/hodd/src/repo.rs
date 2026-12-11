@@ -13,7 +13,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::exit::Exit;
-use crate::rest::{Probe, RestBackend, RestOptions, probe_config, redact};
+use crate::rest::{Budget, Probe, RestBackend, RestOptions, probe_config, redact};
 
 /// Resolved options for the selected repository backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,17 +59,18 @@ impl RepoLocation {
     }
 
     pub fn backends(&self, options: &BackendOptions) -> Result<RepositoryBackends> {
-        self.backends_with_read_warnings(options, None)
+        self.backends_with_read_warnings(options, None, None)
     }
 
     fn backends_with_read_warnings(
         &self,
         options: &BackendOptions,
         read_warnings: Option<ReadWarningSink>,
+        budget: Option<Budget>,
     ) -> Result<RepositoryBackends> {
         let backend: Arc<dyn WriteBackend> = match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => Arc::new(
-                RestBackend::new(url.as_str(), options)
+                RestBackend::new(url.as_str(), options, budget)
                     .map_err(|e| anyhow!(e.display_log()))?
                     .with_read_warnings(read_warnings),
             ),
@@ -85,15 +86,17 @@ impl RepoLocation {
         Ok(RepositoryBackends::new(backend))
     }
 
-    /// Repository existence, classified for exit codes (docs/design.md §7).
+    /// Repository existence, classified for exit codes (docs/design.md §7). A `budget`
+    /// bounds REST waits; a local repository ignores it.
     pub fn probe(
         &self,
         options: &BackendOptions,
         read_warnings: Option<&ReadWarningSink>,
+        budget: Option<&Budget>,
     ) -> Result<(), (Exit, String)> {
         match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => {
-                match probe_config(url.as_str(), options, read_warnings) {
+                match probe_config(url.as_str(), options, read_warnings, budget) {
                     Probe::Exists => Ok(()),
                     Probe::Missing => Err((
                         Exit::RepoMissing,
@@ -192,10 +195,11 @@ pub fn open<P: ProgressBars>(
     cache_dir: Option<PathBuf>,
     pb: P,
     read_warnings: ReadWarningSink,
+    budget: Option<Budget>,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
     let be = RepoLocation::parse(url)
         .and_then(|location| {
-            location.backends_with_read_warnings(options, Some(read_warnings.clone()))
+            location.backends_with_read_warnings(options, Some(read_warnings.clone()), budget)
         })
         .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
@@ -274,14 +278,14 @@ mod tests {
         let options = BackendOptions::Local(LocalOptions::default());
 
         assert!(matches!(
-            location.probe(&options, None),
+            location.probe(&options, None, None),
             Err((Exit::RepoMissing, _))
         ));
         #[cfg(unix)]
         {
             std::fs::write(&path, b"not a directory").unwrap();
             assert!(matches!(
-                location.probe(&options, None),
+                location.probe(&options, None, None),
                 Err((Exit::Fatal, _))
             ));
             std::fs::remove_file(&path).unwrap();
@@ -290,12 +294,12 @@ mod tests {
         let config = path.join(FileType::CONFIG_NAME);
         std::fs::create_dir_all(&config).unwrap();
         assert!(matches!(
-            location.probe(&options, None),
+            location.probe(&options, None, None),
             Err((Exit::Fatal, _))
         ));
 
         std::fs::remove_dir(&config).unwrap();
         std::fs::write(&config, b"config").unwrap();
-        assert!(location.probe(&options, None).is_ok());
+        assert!(location.probe(&options, None, None).is_ok());
     }
 }

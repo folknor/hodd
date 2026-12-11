@@ -8,7 +8,8 @@
 //! throws away (docs/design.md §7).
 
 use std::io::Read;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -117,15 +118,61 @@ pub fn redact(url: &str) -> String {
     }
 }
 
+/// The supervisor's bound on REST work before the worker starts: give up at `deadline`
+/// or on an interrupt. Caller-owned, never configured or sent to the worker (which the
+/// supervisor kills instead); clones share [`Budget::exhausted`].
+#[derive(Clone, Debug)]
+pub struct Budget {
+    deadline: Instant,
+    exhausted: Arc<AtomicBool>,
+}
+
+impl Budget {
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            exhausted: Arc::default(),
+        }
+    }
+
+    /// Whether some request gave up because the deadline left no room for it.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::SeqCst)
+    }
+
+    /// The request timeout: `timeout`, cut to what is left. Never zero, so an exhausted
+    /// budget fails a request as a timeout rather than as a configuration error.
+    fn clamp(&self, timeout: Duration) -> Duration {
+        timeout.min(
+            self.deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+        )
+    }
+}
+
+/// Bounds a request by the budget, if any. Clamps both the client's per-request timeout,
+/// which in reqwest also covers reading the body, and hodd's own whole-body check.
+fn bounded(budget: Option<&Budget>, timeout: Duration) -> Duration {
+    budget.map_or(timeout, |b| b.clamp(timeout))
+}
+
 /// Holds the repository URL after reqwest has moved its userinfo into Basic Auth.
 #[derive(Clone, Debug)]
 struct Endpoint {
     url: Url,
     authorization: Option<HeaderValue>,
+    budget: Option<Budget>,
+    timeout: Duration,
 }
 
 impl Endpoint {
-    fn new(mut url: Url, client: &Client) -> RusticResult<Self> {
+    fn new(
+        mut url: Url,
+        client: &Client,
+        options: &RestOptions,
+        budget: Option<Budget>,
+    ) -> RusticResult<Self> {
         // Relative repository routes replace the base query and fragment.
         url.set_query(None);
         url.set_fragment(None);
@@ -138,7 +185,14 @@ impl Endpoint {
         Ok(Self {
             url: url.clone(),
             authorization: request.headers().get(AUTHORIZATION).cloned(),
+            budget,
+            timeout: options.timeout,
         })
+    }
+
+    /// The client timeout, cut to the budget: per request and for a whole body.
+    fn timeout(&self) -> Duration {
+        bounded(self.budget.as_ref(), self.timeout)
     }
 
     fn invalid_auth() -> Box<RusticError> {
@@ -149,7 +203,10 @@ impl Endpoint {
     }
 
     fn request(&self, client: &Client, method: Method, url: Url) -> RequestBuilder {
-        let request = client.request(method, url);
+        let mut request = client.request(method, url);
+        if self.budget.is_some() {
+            request = request.timeout(self.timeout());
+        }
         match &self.authorization {
             Some(value) => request.header(AUTHORIZATION, value.clone()),
             None => request,
@@ -171,15 +228,16 @@ pub fn probe_config(
     url: &str,
     options: &RestOptions,
     read_warnings: Option<&ReadWarningSink>,
+    budget: Option<&Budget>,
 ) -> Probe {
     let probe = || -> RusticResult<Probe> {
         let url = normalise(url)?;
         let client = client(options)?;
-        let endpoint = Endpoint::new(url, &client)?;
+        let endpoint = Endpoint::new(url, &client, options, budget.cloned())?;
         let url = endpoint.url.join(FileType::CONFIG_NAME).map_err(|e| {
             RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
         })?;
-        let result = retry(options.retry, read_warnings, || {
+        let result = retry(options.retry, read_warnings, budget, || {
             endpoint
                 .request(&client, Method::HEAD, url.clone())
                 .send()?
@@ -209,8 +267,6 @@ pub struct RestBackend {
     publish_client: Client,
     retries: usize,
     read_warnings: Option<ReadWarningSink>,
-    /// The client's request timeout, also applied by `read_partial` to a whole body.
-    timeout: Duration,
 }
 
 fn backoff_error(err: reqwest::Error) -> Box<RusticError> {
@@ -844,9 +900,15 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
 /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
 /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
 /// file back and accepts matching bytes (docs/design.md §7).
+///
+/// With a [`Budget`], it gives up at once (returning the last error) on an interrupt, or
+/// when the next attempt could not start before the deadline, which marks the budget
+/// exhausted. The backoff sleep watches for an interrupt. A request already in flight is
+/// bounded only by its (clamped) timeout.
 fn retry<T, E: Transient + std::fmt::Display>(
     retries: usize,
     read_warnings: Option<&ReadWarningSink>,
+    budget: Option<&Budget>,
     mut op: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
     let mut delay = Duration::from_secs(1);
@@ -858,11 +920,23 @@ fn retry<T, E: Transient + std::fmt::Display>(
                 if e.permanent() || attempt >= retries {
                     return Err(e);
                 }
+                if let Some(budget) = budget {
+                    if crate::interrupt::requested() {
+                        return Err(e);
+                    }
+                    if Instant::now() + delay >= budget.deadline {
+                        budget.exhausted.store(true, Ordering::SeqCst);
+                        warn!("REST error {e}; no time left before the deadline to retry");
+                        return Err(e);
+                    }
+                }
                 warn!("REST error {e}, retrying in {delay:?}");
                 if let Some(read_warnings) = read_warnings {
                     read_warnings(RepositoryWarning::RestRetry);
                 }
-                sleep(delay);
+                if !backoff(delay, budget.is_some()) {
+                    return Err(e);
+                }
                 delay = (delay * 2).min(Duration::from_secs(60));
                 attempt += 1;
             }
@@ -870,18 +944,42 @@ fn retry<T, E: Transient + std::fmt::Display>(
     }
 }
 
+/// Sleeps `delay`; when `interruptible`, in slices, returning false on an interrupt.
+fn backoff(delay: Duration, interruptible: bool) -> bool {
+    const SLICE: Duration = Duration::from_millis(100);
+    if !interruptible {
+        sleep(delay);
+        return true;
+    }
+    let end = Instant::now() + delay;
+    loop {
+        if crate::interrupt::requested() {
+            return false;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        sleep(left.min(SLICE));
+    }
+}
+
 impl RestBackend {
-    pub fn new(url: &str, options: &RestOptions) -> RusticResult<Self> {
+    pub fn new(url: &str, options: &RestOptions, budget: Option<Budget>) -> RusticResult<Self> {
         let url = normalise(url)?;
         let client = client(options)?;
         Ok(Self {
-            endpoint: Endpoint::new(url, &client)?,
+            endpoint: Endpoint::new(url, &client, options, budget)?,
             client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries: options.retry,
             read_warnings: None,
-            timeout: options.timeout,
         })
+    }
+
+    /// The client timeout, cut to the budget, for hodd's whole-body checks.
+    fn timeout(&self) -> Duration {
+        self.endpoint.timeout()
     }
 
     pub fn with_read_warnings(mut self, read_warnings: Option<ReadWarningSink>) -> Self {
@@ -893,7 +991,12 @@ impl RestBackend {
         &self,
         op: impl FnMut() -> Result<T, E>,
     ) -> Result<T, E> {
-        retry(self.retries, self.read_warnings.as_ref(), op)
+        retry(
+            self.retries,
+            self.read_warnings.as_ref(),
+            self.endpoint.budget.as_ref(),
+            op,
+        )
     }
 
     /// Reads back a file `write_new` published and compares it with `content`.
@@ -916,7 +1019,7 @@ impl RestBackend {
                 return Ok(Err(reply.status()));
             }
             check_file_reply(&reply).map_err(Attempt::Refused)?;
-            body_differs(&mut reply, content, self.timeout).map(Ok)
+            body_differs(&mut reply, content, self.timeout()).map(Ok)
         });
         match stored {
             Ok(Err(StatusCode::NOT_FOUND)) => ReadBack::Missing,
@@ -991,7 +1094,7 @@ impl ReadBackend for RestBackend {
                 .send()?
                 .error_for_status()?;
             let declared = check_whole_reply(&reply, refused_listing).map_err(Attempt::Refused)?;
-            read_listing(&mut reply, declared, self.timeout, tpe)
+            read_listing(&mut reply, declared, self.timeout(), tpe)
         })
         .map_err(|failure| failure.into_error().attach_context("tpe", tpe.to_string()))
     }
@@ -1014,7 +1117,7 @@ impl ReadBackend for RestBackend {
             let (max, exact) = check_file_limit(&reply, tpe, id, limit)?;
             #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
             let mut body = Vec::with_capacity(max.min(MAX_INITIAL_CAPACITY) as usize);
-            read_file_body(&mut reply, max, exact, self.timeout, &mut |data| {
+            read_file_body(&mut reply, max, exact, self.timeout(), &mut |data| {
                 body.extend_from_slice(data);
                 Ok(())
             })?;
@@ -1042,7 +1145,7 @@ impl ReadBackend for RestBackend {
                 .error_for_status()?;
             let (max, exact) = check_file_limit(&reply, tpe, id, u32::MAX)?;
             sink.restart().map_err(Attempt::Refused)?;
-            read_file_body(&mut reply, max, exact, self.timeout, &mut |data| {
+            read_file_body(&mut reply, max, exact, self.timeout(), &mut |data| {
                 sink.write(data)
             })
         })
@@ -1086,7 +1189,7 @@ impl ReadBackend for RestBackend {
                 .send()?
                 .error_for_status()?;
             check_range_reply(&reply, u64::from(offset), end, length).map_err(Attempt::Refused)?;
-            read_body(&mut reply, length, self.timeout)
+            read_body(&mut reply, length, self.timeout())
         })
         .map_err(|failure| {
             failure
@@ -1254,6 +1357,47 @@ mod tests {
 
     use super::*;
 
+    struct Flaky;
+
+    impl std::fmt::Display for Flaky {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("flaky")
+        }
+    }
+
+    impl Transient for Flaky {
+        fn permanent(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn retry_gives_up_when_no_attempt_fits_the_budget() {
+        let budget = Budget::new(Instant::now() + Duration::from_millis(500));
+        let mut attempts = 0;
+        let started = Instant::now();
+        let result: Result<(), Flaky> = retry(5, None, Some(&budget), || {
+            attempts += 1;
+            Err(Flaky)
+        });
+        assert!(result.is_err());
+        // The first backoff (1 s) already passes the deadline: no sleep, no retry.
+        assert_eq!(attempts, 1);
+        assert!(budget.exhausted());
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn budget_clamps_the_request_timeout_but_never_to_zero() {
+        let budget = Budget::new(Instant::now());
+        assert_eq!(budget.clamp(DEFAULT_TIMEOUT), Duration::from_millis(1));
+        let later = Budget::new(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(
+            later.clamp(Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+    }
+
     #[test]
     fn bounded_body_reads_only_one_byte_past_the_limit() {
         let mut input = &b"abcdef"[..];
@@ -1387,7 +1531,10 @@ mod tests {
             let read_warnings: ReadWarningSink = std::sync::Arc::new(move |warning| {
                 warnings_tx.send(warning).unwrap();
             });
-            assert_eq!(probe_config(&url, &options, Some(&read_warnings)), expected);
+            assert_eq!(
+                probe_config(&url, &options, Some(&read_warnings), None),
+                expected
+            );
             assert_eq!(rx.try_iter().count(), requests);
             assert_eq!(
                 warnings_rx.try_iter().collect::<Vec<_>>(),
@@ -1403,7 +1550,7 @@ mod tests {
             retry: 3,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts).unwrap();
+        let be = RestBackend::new(&url, &opts, None).unwrap();
         let mut content = BytesList::from(vec![1u8; 1000]);
         content.add(Bytes::from(vec![2u8; 24]));
         assert!(
@@ -1424,7 +1571,7 @@ mod tests {
             retry: 2,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts).unwrap();
+        let be = RestBackend::new(&url, &opts, None).unwrap();
         let read = be.read_partial(FileType::Pack, &Id::default(), 2, 4);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
@@ -1512,7 +1659,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts).unwrap();
+        let be = RestBackend::new(&url, &opts, None).unwrap();
         let read = read(&be);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
@@ -1633,7 +1780,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts).unwrap();
+        let be = RestBackend::new(&url, &opts, None).unwrap();
         let listed = be.list_with_size(FileType::Snapshot);
         let reqs: Vec<_> = rx.try_iter().collect();
         (listed, reqs.len())
@@ -1690,7 +1837,7 @@ mod tests {
             retry: 0,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts).unwrap();
+        let be = RestBackend::new(&url, &opts, None).unwrap();
         be.write_new(
             FileType::Snapshot,
             &Id::default(),
@@ -1711,7 +1858,8 @@ mod tests {
 
     #[test]
     fn read_partial_refuses_an_empty_range() {
-        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default()).unwrap();
+        let be =
+            RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None).unwrap();
         assert!(
             be.read_partial(FileType::Pack, &Id::default(), 0, 0)
                 .is_err()
@@ -1720,7 +1868,8 @@ mod tests {
 
     #[test]
     fn file_urls_follow_the_rest_layout() {
-        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default()).unwrap();
+        let be =
+            RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None).unwrap();
         assert_eq!(
             be.url(FileType::Config, &Id::default()).unwrap().as_str(),
             "http://127.0.0.1:9/repo/config"
@@ -1752,7 +1901,7 @@ mod tests {
         let options = RestOptions::default();
         let client = client(&options).unwrap();
         let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor").unwrap();
-        let endpoint = Endpoint::new(url, &client).unwrap();
+        let endpoint = Endpoint::new(url, &client, &options, None).unwrap();
         let request = endpoint
             .request(
                 &client,
@@ -1771,7 +1920,7 @@ mod tests {
     fn probe_rejects_undecodable_userinfo_without_exposing_it() {
         let (url, rx) = server("200 OK");
         let url = url.replacen("http://", "http://%FF:password-marker@", 1);
-        let Probe::Other(message) = probe_config(&url, &RestOptions::default(), None) else {
+        let Probe::Other(message) = probe_config(&url, &RestOptions::default(), None, None) else {
             panic!("the probe accepted invalid userinfo");
         };
         assert!(message.contains("Invalid REST repository URL userinfo"));

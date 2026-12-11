@@ -147,6 +147,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         Some(cfg.cache_dir()),
         hodd_repo::NoProgressBars,
         std::sync::Arc::new(hodd_repo::log_read_warning),
+        None,
     ) {
         Ok(r) => r,
         Err((code, msg)) => {

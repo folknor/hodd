@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildOutcome, ChildStop, Containment};
+use crate::platform::{ChildOutcome, ChildStop, ContainedChild};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, FatalKind, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
@@ -33,6 +33,8 @@ use diagnostics::Diagnostics;
 
 /// How long a killed worker may take to actually exit (design §6.2 step 7).
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the wait for the worker's output to end re-reads the console close deadline.
+const READER_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Args {
@@ -179,6 +181,28 @@ impl Run<'_> {
         Exit::Timeout
     }
 
+    /// After a REST step before the worker: exit 130 on Ctrl-C, exit 20 when the soft
+    /// deadline passed or a request gave up for it. `error` (if any) is kept as a warning.
+    fn preflight_stopped(
+        &mut self,
+        budget: &crate::rest::Budget,
+        step: &str,
+        error: &str,
+    ) -> Option<Exit> {
+        let interrupted = interrupt::requested();
+        if !interrupted && !budget.exhausted() && Instant::now() < self.soft_deadline() {
+            return None;
+        }
+        if !error.is_empty() {
+            self.diagnostics.warn(format!("{step}: {error}"));
+        }
+        Some(if interrupted {
+            self.interrupted()
+        } else {
+            self.deadline_before(step)
+        })
+    }
+
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
         // Aliases the lexical check at config time could not see (design §2).
@@ -208,12 +232,19 @@ impl Run<'_> {
         let read_warnings: hodd_repo::ReadWarningSink = std::sync::Arc::new(move |warning| {
             _ = read_warnings_tx.send(warning);
         });
-        if let Err((code, msg)) = cfg
-            .repository_location
-            .probe(&cfg.repository.options, Some(&read_warnings))
-        {
-            for warning in read_warnings_rx.try_iter() {
-                self.diagnostics.repository_warning(warning);
+        // REST waits before the worker end at the soft deadline or on Ctrl-C (design §6.2).
+        let budget = crate::rest::Budget::new(self.soft_deadline());
+        let probed = cfg.repository_location.probe(
+            &cfg.repository.options,
+            Some(&read_warnings),
+            Some(&budget),
+        );
+        for warning in read_warnings_rx.try_iter() {
+            self.diagnostics.repository_warning(warning);
+        }
+        if let Err((code, msg)) = probed {
+            if let Some(exit) = self.preflight_stopped(&budget, "the repository probe", &msg) {
+                return exit;
             }
             self.diagnostics.error(msg);
             return code;
@@ -227,6 +258,7 @@ impl Run<'_> {
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
             read_warnings,
+            Some(budget.clone()),
         )
         .map(|repo| {
             // Taken before anything else can fail, so it reaches status whatever follows.
@@ -237,6 +269,15 @@ impl Run<'_> {
         });
         for warning in read_warnings_rx.try_iter() {
             self.diagnostics.repository_warning(warning);
+        }
+        // Checked before the outcome: a listing cut short by the budget is not evidence.
+        let cut = match &listed {
+            Err((_, msg)) => msg.clone(),
+            Ok(Err(e)) => e.display_log(),
+            Ok(Ok(_)) => String::new(),
+        };
+        if let Some(exit) = self.preflight_stopped(&budget, "the snapshot listing", &cut) {
+            return exit;
         }
         let snaps = match listed {
             Ok(listing) => match listing {
@@ -478,6 +519,16 @@ impl Run<'_> {
                 .warn(format!("{label} not released: the worker did not exit"));
             return;
         }
+        let close = interrupt::close_deadline();
+        if close.is_some_and(|c| c <= Instant::now()) {
+            // A console close left no time. Dropping the set would signal abort, the wrong
+            // operation for a committed run; process exit releases it (design-vss.md §3.4).
+            std::mem::forget(set);
+            self.vss_release = Some(VssRelease::Left);
+            self.diagnostics
+                .warn(format!("{label} not released: the console is closing"));
+            return;
+        }
         let committed = self.commit == Commit::Committed;
         match vss::release(set, committed, self.cfg.vss_cleanup_timeout) {
             Release::Completed(f) | Release::Aborted(f) => {
@@ -506,10 +557,14 @@ impl Run<'_> {
             Release::Unfinished { completing } => {
                 self.vss_release = Some(VssRelease::Unfinished);
                 self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
+                let bound = if interrupt::close_deadline().is_some() {
+                    "the console close grace".to_string()
+                } else {
+                    format!("{}s", self.cfg.vss_cleanup_timeout.as_secs())
+                };
                 self.diagnostics.warn(format!(
-                    "{label}: {} did not return within {}s; process exit releases the set",
+                    "{label}: {} did not return within {bound}; process exit releases the set",
                     if completing { "complete" } else { "abort" },
-                    self.cfg.vss_cleanup_timeout.as_secs()
                 ));
             }
         }
@@ -604,6 +659,12 @@ impl Run<'_> {
         let cfg = self.cfg;
         let run_dir = cfg.run_dir(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
+            if interrupt::close_deadline().is_some() {
+                // A console close: no new hook gets the little time left.
+                self.diagnostics
+                    .warn(format!("hook {} not run: the console is closing", h.name));
+                continue;
+            }
             let limit = match when {
                 HookWhen::BeforeSnapshot => self.soft_deadline(),
                 _ => self.deadline(),
@@ -636,43 +697,35 @@ impl Run<'_> {
     }
 
     /// On failure, also says whether no worker process can still be running.
-    fn spawn_worker(job: &Job) -> Result<(Child, Containment), (std::io::Error, bool)> {
+    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, bool)> {
         // The serialized job holds the password; wipe it once written to the worker.
         let text = zeroize::Zeroizing::new(
             serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), true))?,
         );
         let exe = std::env::current_exe().map_err(|e| (e, true))?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| (e, true))?;
-        let guard = match crate::platform::contain(&child) {
-            Ok(g) => g,
-            Err(e) => {
-                let gone = crate::platform::terminate_and_reap(&mut child, REAP_TIMEOUT);
-                return Err((e, matches!(gone, Ok(true))));
-            }
-        };
-        let mut stdin = child.stdin.take().expect("piped");
+            .stderr(Stdio::inherit());
+        let mut child = crate::platform::spawn_contained(&mut command, REAP_TIMEOUT)
+            .map_err(|e| (e.error, e.gone))?;
+        let mut stdin = child.take_stdin().expect("piped");
         if let Err(e) = stdin.write_all(&text) {
             drop(stdin);
-            #[allow(clippy::drop_non_drop)] // Drop closes the job on Windows.
-            drop(guard);
-            let gone = crate::platform::terminate_and_reap(&mut child, REAP_TIMEOUT);
+            let gone = child.stop(REAP_TIMEOUT);
             return Err((e, matches!(gone, Ok(true))));
         }
         drop(stdin);
-        Ok((child, guard))
+        Ok(child)
     }
 
     fn run_worker(&mut self, job: &Job) -> Exit {
         if Instant::now() >= self.soft_deadline() {
             return self.deadline_before("worker start");
         }
-        let (mut child, guard) = match Self::spawn_worker(job) {
+        let mut child = match Self::spawn_worker(job) {
             Ok(c) => c,
             Err((e, gone)) => {
                 self.diagnostics
@@ -687,7 +740,7 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        let stdout = child.stdout.take().expect("piped");
+        let stdout = child.take_stdout().expect("piped");
         let (tx, rx) = mpsc::channel();
         let reader = thread::spawn(move || {
             // Longest prefix of an unreadable line echoed to the log.
@@ -731,12 +784,11 @@ impl Run<'_> {
         let mut stopped: Option<Stop> = None;
         let now = Instant::now();
         let limit = self.soft_deadline().saturating_duration_since(now);
-        // The helper closes the job (killing anything left in it) before it returns,
-        // whether the worker exited or was stopped.
-        let outcome =
-            crate::platform::supervise_child(&mut child, guard, now, limit, REAP_TIMEOUT, || {
-                self.drain(&rx, &mut started, &mut fatal)
-            });
+        // Supervision kills the worker's process group (anything left in it) before it
+        // returns, whether the worker exited or was stopped.
+        let outcome = child.supervise(now, limit, REAP_TIMEOUT, || {
+            self.drain(&rx, &mut started, &mut fatal)
+        });
         let mut exit_status = None;
         let stuck = match outcome {
             ChildOutcome::Exited(status) => {
@@ -755,10 +807,14 @@ impl Run<'_> {
                 match reaped {
                     Ok(true) => false,
                     Ok(false) => {
+                        let bound = if interrupt::close_deadline().is_some() {
+                            "within the console close grace".to_string()
+                        } else {
+                            format!("after {}s", REAP_TIMEOUT.as_secs())
+                        };
                         self.diagnostics.error(format!(
-                            "run {}: worker exit unconfirmed after {}s",
-                            self.run_id,
-                            REAP_TIMEOUT.as_secs()
+                            "run {}: worker exit unconfirmed {bound}",
+                            self.run_id
                         ));
                         true
                     }
@@ -773,9 +829,18 @@ impl Run<'_> {
             }
         };
         // Joining the reader waits for the worker's stdout to close, so only after a
-        // confirmed exit.
+        // confirmed exit, and never past a console close's grace.
+        let mut report_complete = false;
         if !stuck {
-            _ = reader.join();
+            while !reader.is_finished()
+                && interrupt::close_deadline().is_none_or(|c| Instant::now() < c)
+            {
+                thread::sleep(READER_POLL);
+            }
+            if reader.is_finished() {
+                _ = reader.join();
+                report_complete = true;
+            }
         }
         self.drain(&rx, &mut started, &mut fatal);
         if stuck {
@@ -791,8 +856,10 @@ impl Run<'_> {
         }
         if let Some(stop) = stopped {
             if self.commit != Commit::Committed {
-                // Before `started` the worker cannot have posted a snapshot.
-                self.commit = if started {
+                // Before `started` the worker cannot have posted a snapshot; but without
+                // its whole output (exit unconfirmed, or reading cut short by a console
+                // close) a `started` may still be unread.
+                self.commit = if started || !report_complete {
                     Commit::Unknown
                 } else {
                     Commit::Not

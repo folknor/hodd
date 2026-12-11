@@ -1,16 +1,23 @@
 //! OS interfaces and child supervision.
 //!
-//! Windows: workers and hooks are assigned to jobs with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-//! The supervisor owns the non-inheritable job handles. As in design §6.1, std's
-//! `Command` starts the child before it can be assigned, so a crash or a descendant
-//! spawned in that window can escape containment.
+//! Workers and hooks start through [`spawn_contained`], which puts the child and every
+//! process it starts in one group that hodd kills when supervision ends:
 //!
-//! Off Windows, supervision can only kill and reap the direct child.
+//! - Windows: a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, whose non-inheritable
+//!   handle the supervisor owns. The child is created suspended and its primary thread is
+//!   resumed only after it is in the job, so it cannot start anything outside it. A
+//!   supervisor crash between creation and assignment leaves a suspended process holding
+//!   its image and inherited handles; it never runs.
+//! - Unix: a new process group led by the child, killed with `SIGKILL`. Descendants that
+//!   leave the group (`setsid`, `setpgid`) escape. A supervisor crash sends the group no
+//!   signal; on Linux the direct child alone gets a parent-death `SIGKILL`.
+//!
+//! Neither covers work the child handed to a service, such as a SQL Server `BACKUP`.
 
 #![allow(unsafe_code)]
 
 use std::io;
-use std::process::{Child, ExitStatus};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -31,49 +38,106 @@ pub enum ChildOutcome {
     },
 }
 
-/// Polls the child, letting the caller process messages before each poll.
-/// Consumes the job guard so descendants are stopped before returning.
-pub fn supervise_child(
-    child: &mut Child,
-    containment: Containment,
-    start: Instant,
-    limit: Duration,
+/// A failed [`spawn_contained`].
+pub struct SpawnError {
+    pub error: io::Error,
+    /// True when no process from this spawn can still be running: it never started, or
+    /// its exit was observed after the kill.
+    pub gone: bool,
+}
+
+/// A child and the group that holds it and its descendants. Owning both keeps the
+/// ordering rule in one place: the group is killed before the direct child is reaped, so
+/// on Unix the group id cannot have been reused when it is signalled.
+pub struct ContainedChild {
+    child: Child,
+    group: Group,
+}
+
+/// Spawns `cmd` with the child and its descendants contained (module docs). Sets the
+/// command's Windows creation flags and Unix process group, replacing any set before.
+pub fn spawn_contained(
+    cmd: &mut Command,
     reap_timeout: Duration,
-    mut before_poll: impl FnMut(),
-) -> ChildOutcome {
-    let reason = loop {
-        before_poll();
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                close_containment(containment);
-                return ChildOutcome::Exited(status);
-            }
-            Ok(None) => {}
-            Err(e) => break ChildStop::WaitFailed(e),
+) -> Result<ContainedChild, SpawnError> {
+    prepare(cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| SpawnError { error, gone: true })?;
+    match Group::adopt(&child) {
+        Ok(group) => Ok(ContainedChild { child, group }),
+        Err(error) => {
+            let gone = matches!(terminate_and_reap(&mut child, reap_timeout), Ok(true));
+            Err(SpawnError { error, gone })
         }
-        let remaining = limit.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            break ChildStop::Deadline;
-        }
-        if interrupt_requested() {
-            break ChildStop::Interrupt;
-        }
-        sleep(CHILD_POLL.min(remaining));
-    };
-    close_containment(containment);
-    ChildOutcome::Stopped {
-        reason,
-        reaped: terminate_and_reap(child, reap_timeout),
     }
 }
 
-fn close_containment(containment: Containment) {
-    #[allow(clippy::drop_non_drop)] // Drop closes the job handle on Windows.
-    drop(containment);
+impl ContainedChild {
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Kills the group, then the direct child, and waits up to `reap_timeout` for its exit.
+    pub fn stop(mut self, reap_timeout: Duration) -> io::Result<bool> {
+        self.group.kill();
+        terminate_and_reap(&mut self.child, reap_timeout)
+    }
+
+    /// Polls the child, letting the caller process messages before each poll. Kills the
+    /// group before returning, whether the child exited or was stopped.
+    pub fn supervise(
+        mut self,
+        start: Instant,
+        limit: Duration,
+        reap_timeout: Duration,
+        mut before_poll: impl FnMut(),
+    ) -> ChildOutcome {
+        let reason = loop {
+            before_poll();
+            match exited_unreaped(&mut self.child) {
+                Ok(true) => {
+                    self.group.kill();
+                    // The exit was observed, so this returns at once.
+                    return match self.child.wait() {
+                        Ok(status) => ChildOutcome::Exited(status),
+                        Err(e) => ChildOutcome::Stopped {
+                            reason: ChildStop::WaitFailed(e),
+                            reaped: Ok(false),
+                        },
+                    };
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // The wait premise failed (on Unix, ECHILD: someone else reaped it),
+                    // so the group id may already name another group.
+                    self.group.disarm();
+                    break ChildStop::WaitFailed(e);
+                }
+            }
+            let remaining = limit.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break ChildStop::Deadline;
+            }
+            if interrupt_requested() {
+                break ChildStop::Interrupt;
+            }
+            sleep(CHILD_POLL.min(remaining));
+        };
+        ChildOutcome::Stopped {
+            reason,
+            reaped: self.stop(reap_timeout),
+        }
+    }
 }
 
-/// Also used when job assignment fails and there is no guard to close.
-pub fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bool> {
+/// Kills the direct child and waits up to `timeout` for its exit, or less once a console
+/// close leaves less time ([`interrupt_close_deadline`]); every stop path reaps here.
+fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bool> {
     let start = Instant::now();
     // A concurrent exit can make kill fail. Confirm exit through try_wait.
     _ = child.kill();
@@ -81,7 +145,10 @@ pub fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bo
         if child.try_wait()?.is_some() {
             return Ok(true);
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
+        let mut remaining = timeout.saturating_sub(start.elapsed());
+        if let Some(close) = interrupt_close_deadline() {
+            remaining = remaining.min(close.saturating_duration_since(Instant::now()));
+        }
         if remaining.is_zero() {
             return Ok(false);
         }
@@ -89,15 +156,135 @@ pub fn terminate_and_reap(child: &mut Child, timeout: Duration) -> io::Result<bo
     }
 }
 
-/// Keeps the child contained while alive. Dropping it closes the job on Windows.
-pub struct Containment {
-    #[cfg(windows)]
-    job: windows_sys::Win32::Foundation::HANDLE,
+#[cfg(unix)]
+fn prepare(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+    // Linux: the child gets SIGKILL when the spawning thread dies, so a supervisor hard
+    // stop (a second SIGINT/SIGTERM, `_exit(130)`) does not orphan a worker that could
+    // publish after the next run reconciled it. The spawning thread is the supervisor's
+    // main thread, which lives for the whole supervision. Only the direct child: hook
+    // descendants and setuid executables (which clear the setting) can survive.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getpid is a plain syscall, taken before the fork.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the closure only makes async-signal-safe syscalls.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The parent may have died before prctl took effect.
+                if libc::getppid() != parent {
+                    // No allocation after fork: a raw errno, ESRCH for "parent gone".
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
-#[cfg(not(windows))]
-pub fn contain(_child: &Child) -> std::io::Result<Containment> {
-    Ok(Containment {})
+/// Whether the child has exited, without reaping it: until it is reaped its pid pins the
+/// process group id, so the group can still be signalled safely.
+#[cfg(unix)]
+fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
+    let pid = libc::id_t::from(child.id());
+    loop {
+        // SAFETY: zeroed siginfo is a valid out-buffer; si_pid stays 0 when no child has
+        // changed state.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer; WNOWAIT leaves the child waitable for std.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            // SAFETY: waitid filled the structure for a child event or left it zeroed.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// The child's process group (Unix). `pgid` is cleared once the group was signalled, or
+/// when it must not be: see [`ContainedChild`].
+#[cfg(unix)]
+struct Group {
+    pgid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl Group {
+    fn adopt(child: &Child) -> io::Result<Self> {
+        let pgid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+        Ok(Self { pgid: Some(pgid) })
+    }
+
+    /// Only called while the leader is unreaped, so the id is still this group's.
+    fn kill(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        // SAFETY: plain syscall. ESRCH means the group is already empty.
+        if unsafe { libc::killpg(pgid, libc::SIGKILL) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                log::warn!("could not kill process group {pgid}: {e}");
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(windows)]
+fn prepare(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+}
+
+/// Windows keeps the exit status in the process handle std holds, so observing the exit
+/// here pins nothing that matters; the job handle names the group.
+#[cfg(windows)]
+fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
+    child.try_wait().map(|s| s.is_some())
+}
+
+#[cfg(windows)]
+use self::win::Group;
+
+#[cfg(not(any(unix, windows)))]
+fn prepare(_cmd: &mut Command) {}
+
+#[cfg(not(any(unix, windows)))]
+fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
+    child.try_wait().map(|s| s.is_some())
+}
+
+/// No grouping exists here: only the direct child is killed.
+#[cfg(not(any(unix, windows)))]
+struct Group;
+
+#[cfg(not(any(unix, windows)))]
+impl Group {
+    fn adopt(_child: &Child) -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn kill(&mut self) {}
+
+    fn disarm(&mut self) {}
 }
 
 /// Privileges are a Windows concept. Off Windows there is nothing to enable, so no name
@@ -121,7 +308,7 @@ pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
 }
 
 #[cfg(windows)]
-pub use self::win::{contain, enable_privileges, exclude_host_paths, files_not_to_backup};
+pub use self::win::{enable_privileges, exclude_host_paths, files_not_to_backup};
 
 #[cfg(windows)]
 mod win {
@@ -145,22 +332,127 @@ mod win {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    use super::Containment;
+    /// The child's kill-on-close job. Closing the handle kills every process in it.
+    pub(super) struct Group {
+        job: HANDLE,
+    }
 
-    impl Drop for Containment {
+    impl Drop for Group {
         fn drop(&mut self) {
-            // SAFETY: the job handle is owned and closed once. Closing terminates the job.
-            unsafe { CloseHandle(self.job) };
+            self.kill();
         }
     }
 
-    pub fn contain(child: &Child) -> std::io::Result<Containment> {
+    impl Group {
+        /// Assigns the suspended child to a new job, then resumes it.
+        pub(super) fn adopt(child: &Child) -> std::io::Result<Self> {
+            let group = contain(child)?;
+            resume(child)?;
+            Ok(group)
+        }
+
+        pub(super) fn kill(&mut self) {
+            if !self.job.is_null() {
+                // SAFETY: the job handle is owned and closed once. Closing terminates the job.
+                unsafe { CloseHandle(self.job) };
+                self.job = std::ptr::null_mut();
+            }
+        }
+
+        /// The job handle names the group, so there is nothing to go stale.
+        pub(super) fn disarm(&mut self) {}
+    }
+
+    /// Resumes the primary thread of a child created suspended. The fresh process has
+    /// exactly one thread; anything else is refused rather than guessed at.
+    fn resume(child: &Child) -> std::io::Result<()> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        };
+
+        let pid = child.id();
+        // SAFETY: the thread snapshot ignores the process id argument.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let size = u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(u32::MAX);
+        // SAFETY: zeroed POD with its size set, as Thread32First requires.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = size;
+        let mut threads = Vec::new();
+        // SAFETY: open snapshot, valid entry.
+        let mut ok = unsafe { Thread32First(snap, &raw mut entry) };
+        while ok != 0 {
+            // Entries shorter than the owner field cannot be attributed.
+            let owner_end =
+                std::mem::offset_of!(THREADENTRY32, th32OwnerProcessID) + size_of::<u32>();
+            if entry.dwSize as usize >= owner_end && entry.th32OwnerProcessID == pid {
+                threads.push(entry.th32ThreadID);
+            }
+            entry.dwSize = size;
+            // SAFETY: as above.
+            ok = unsafe { Thread32Next(snap, &raw mut entry) };
+        }
+        let end = std::io::Error::last_os_error();
+        // SAFETY: snapshot handle owned, closed once.
+        unsafe { CloseHandle(snap) };
+        if end.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32) {
+            return Err(std::io::Error::new(
+                end.kind(),
+                format!("enumerating threads: {end}"),
+            ));
+        }
+        let [tid] = threads[..] else {
+            return Err(std::io::Error::other(format!(
+                "expected one thread in the suspended child, found {}",
+                threads.len()
+            )));
+        };
+        // SAFETY: plain call; the handle is checked and closed below.
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        if thread.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The thread id could have been reused if the child died since the snapshot.
+        // SAFETY: live thread handle.
+        let result = if unsafe { GetProcessIdOfThread(thread) } != pid {
+            Err(std::io::Error::other(
+                "the child's thread changed owner before resume",
+            ))
+        } else {
+            // SAFETY: live thread handle with resume rights.
+            match unsafe { ResumeThread(thread) } {
+                1 => Ok(()),
+                u32::MAX => Err(std::io::Error::last_os_error()),
+                n => Err(std::io::Error::other(format!(
+                    "unexpected suspend count {n} on the child's thread"
+                ))),
+            }
+        };
+        // SAFETY: owned thread handle, closed once.
+        unsafe { CloseHandle(thread) };
+        result
+    }
+
+    fn contain(child: &Child) -> std::io::Result<Group> {
         // SAFETY: default security (not inheritable), unnamed.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        let guard = Containment { job };
+        let guard = Group { job };
         // SAFETY: zeroed POD, then the one flag we need.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -800,23 +1092,45 @@ pub fn write_event(
 }
 
 pub use self::interrupt_handler::{
-    done as interrupt_done, install as install_interrupt, requested as interrupt_requested,
+    close_deadline as interrupt_close_deadline, done as interrupt_done,
+    install as install_interrupt, requested as interrupt_requested,
 };
 
 mod interrupt_handler {
     use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::{Duration, Instant};
 
     const IDLE: u8 = 0;
     const ACTIVE: u8 = 1;
     const REQUESTED: u8 = 2;
+    /// Requested by a console close, logoff or shutdown: Windows ends the process soon.
+    const CLOSING: u8 = 3;
+
+    /// How long a close-class console handler holds the process open. Windows allows a
+    /// close event about 5 s before it ends the process anyway.
+    const CLOSE_GRACE: Duration = Duration::from_secs(4);
+    /// The part of [`CLOSE_GRACE`] kept for the journal and status writes: cleanup waits
+    /// end this long before the handler returns.
+    const CLOSE_RESERVE: Duration = Duration::from_secs(1);
 
     static STATE: AtomicU8 = AtomicU8::new(IDLE);
     static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
+    /// When the first close-class event arrived; set before the state turns `CLOSING`.
+    static CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
     pub fn requested() -> bool {
-        STATE.load(Ordering::SeqCst) == REQUESTED
+        matches!(STATE.load(Ordering::SeqCst), REQUESTED | CLOSING)
+    }
+
+    /// After a console close, logoff or shutdown: the instant by which cleanup waits must
+    /// end so status can still be written before Windows ends the process.
+    pub fn close_deadline() -> Option<Instant> {
+        CLOSE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|at| at + CLOSE_GRACE - CLOSE_RESERVE)
     }
 
     // Command dispatch owns one interruptible operation at a time.
@@ -842,14 +1156,29 @@ mod interrupt_handler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         STATE.store(IDLE, Ordering::SeqCst);
+        *CLOSE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         drop(registration.take());
     }
 
     #[cfg(any(unix, windows))]
-    fn request() -> bool {
-        match STATE.compare_exchange(ACTIVE, REQUESTED, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) | Err(REQUESTED) => true,
-            Err(_) => false,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Request {
+        First,
+        Repeat,
+        Inactive,
+    }
+
+    /// Raises the state to at least `to`. Lock-free, so safe in a signal handler.
+    #[cfg(any(unix, windows))]
+    fn request(to: u8) -> Request {
+        match STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+            (s != IDLE).then_some(s.max(to))
+        }) {
+            Ok(ACTIVE) => Request::First,
+            Ok(_) => Request::Repeat,
+            Err(_) => Request::Inactive,
         }
     }
 
@@ -860,7 +1189,13 @@ mod interrupt_handler {
     impl Registration {
         fn install() -> io::Result<Self> {
             extern "C" fn on_signal(_sig: libc::c_int) {
-                request();
+                // A second SIGINT/SIGTERM (any mix) is a hard stop: the journal entry stays
+                // `started` for the next run to reconcile. On Linux the worker and hook
+                // leaders carry a parent-death SIGKILL (`prepare`), so they go too.
+                if request(REQUESTED) == Request::Repeat {
+                    // SAFETY: _exit is async-signal-safe.
+                    unsafe { libc::_exit(130) };
+                }
             }
 
             let handler: extern "C" fn(libc::c_int) = on_signal;
@@ -903,25 +1238,35 @@ mod interrupt_handler {
 
     #[cfg(windows)]
     unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
-        use std::time::{Duration, Instant};
         use windows_sys::Win32::System::Console::{
             CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
         };
 
-        if !request() {
-            return 0;
-        }
-        if matches!(
+        if !matches!(
             kind,
             CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
         ) {
-            // Windows ends the process when the handler returns or its deadline expires.
-            let start = Instant::now();
-            while STATE.load(Ordering::SeqCst) == REQUESTED
-                && start.elapsed() < Duration::from_secs(4)
-            {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            // Ctrl-C/Break: the first is handled; a repeat falls through to the system's
+            // default handler, which ends the process (best effort: the exit code is the
+            // system's, not 130). Closing the job at exit takes the worker.
+            return match request(REQUESTED) {
+                Request::First => 1,
+                Request::Repeat | Request::Inactive => 0,
+            };
+        }
+        // The first close-class event fixes the grace; repeats share it. The time is
+        // published before the state turns CLOSING, so consumers see both together.
+        let at = *CLOSE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Instant::now);
+        if request(CLOSING) == Request::Inactive {
+            return 0;
+        }
+        // Windows ends the process when the handler returns or its own deadline expires.
+        let end = at + CLOSE_GRACE;
+        while requested() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
         }
         1
     }
