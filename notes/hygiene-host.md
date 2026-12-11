@@ -28,15 +28,6 @@ are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
 resolution. This is blocked on that brokkr capability; once brokkr has it, switch to a
 relative path. (vss-tooling, hodd-operator, repo-storage)
 
-## HOST-002 - The library's default cache is rustic's cache directory
-
-`Cache::new` (`cache.rs:463-474`) falls back to `dirs::cache_dir()/rustic/<repo id>`, with the
-same layout as rustic. With `RepositoryOptions::default()` hodd-repo writes into another
-tool's state and evicts from it: it removes snapshots and indexes not listed, and deletes
-day-old `*-tmp-*` files, which may be a live rustic writer's. hodd is safe only because every
-caller passes its own `cache_dir`. **Enforce:** `CacheChoice::{Off, At(PathBuf)}` with no
-ambient default. (repo-storage)
-
 ## HOST-003 - Tree blobs depend on the host time zone
 
 `RusticTime` serialises node times with `TimeZone::system()` (`repofile.rs:170`), so the same
@@ -126,3 +117,10 @@ Microsoft's documented FilesNotToBackup syntax allows wildcards only in the fina
 hodd's parser (`fntb.rs` around line 138) also accepts them in directory components, which can
 produce broader exclusions than Windows' own backup would apply to the same registry value.
 (wave-3 lateral finding)
+
+## HOST-002 - The cache choice is still two loosely related fields
+
+The library no longer falls back to rustic's cache directory: the disk cache is off unless a
+directory is given. `RepositoryOptions` still expresses this as `cache_dir: Option<PathBuf>`
+plus a separate `no_cache` flag, with `no_cache` taking precedence. A single
+`CacheChoice::{Off, At(PathBuf)}` would make the combination unambiguous. (repo-storage)

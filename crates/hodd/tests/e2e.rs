@@ -133,6 +133,68 @@ timeout = "30s"
 }
 
 #[test]
+fn reconciled_success_uses_snapshot_time() {
+    let e = Env::new();
+    let (code, err) = e.hodd(&["init"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, err) = e.hodd(&["backup"]);
+    assert_eq!(code, 0, "{err}");
+    let committed = e.status();
+
+    let output = hodd_command()
+        .args(["snapshots", "--json", "--config"])
+        .arg(e.config())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshots: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let snapshot_time = snapshots[0]["time"]
+        .as_str()
+        .unwrap()
+        .parse::<hodd_repo::jiff::Timestamp>()
+        .unwrap()
+        .to_string();
+
+    // Simulate a worker that published the snapshot but left its run unresolved.
+    let started = serde_json::json!({
+        "run_id": committed["run_id"],
+        "state": "started",
+        "time": "2026-01-01T00:00:00Z",
+    });
+    fs::write(e.path("state/runs.jsonl"), format!("{started}\n")).unwrap();
+
+    // Stop the next backup after reconciliation so it cannot supersede the recovered run.
+    e.write_config(
+        "off",
+        r#"
+[[hook]]
+name = "stop"
+when = "before-snapshot"
+command = ["/bin/false"]
+on-failure = "abort"
+"#,
+    );
+    let (code, err) = e.hodd(&["backup"]);
+    assert_eq!(code, 21, "{err}");
+    let reconciled = e
+        .journal()
+        .into_iter()
+        .find(|entry| entry["reconciled"] == true)
+        .unwrap();
+    assert_eq!(reconciled["time"], snapshot_time.as_str());
+    let status = e.status();
+    assert_eq!(status["last_success"]["time"], snapshot_time.as_str());
+    assert_eq!(
+        status["last_success"]["snapshot_id"],
+        committed["snapshot_id"]
+    );
+}
+
+#[test]
 fn full_cycle() {
     let e = Env::new();
 

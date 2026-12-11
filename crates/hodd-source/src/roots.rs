@@ -35,7 +35,8 @@ pub enum RootError {
 }
 
 /// Pure part of [`check_aliases`]: `chains[i]` is root `i`'s own id followed by its
-/// ancestors' ids (`None` if the root could not be resolved, e.g. it is missing). Returns
+/// lexical and resolved ancestors' available ids (`None` if the root itself could not
+/// be resolved, e.g. it is missing). Returns
 /// the first pair `(i, j)` where root `i` is root `j` or one of `j`'s ancestors.
 #[must_use]
 pub fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
@@ -52,7 +53,7 @@ pub fn find_alias(chains: &[Option<Vec<FileId>>]) -> Option<(usize, usize)> {
     None
 }
 
-/// A root whose identity chain could not be checked for overlaps.
+/// A root whose identity chain could not be checked in full.
 #[derive(Debug)]
 pub struct SkippedRoot {
     pub path: PathBuf,
@@ -63,7 +64,7 @@ impl std::fmt::Display for SkippedRoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "root `{}`: alias check skipped: {}",
+            "root `{}`: alias check incomplete: {}",
             self.path.display(),
             self.cause
         )
@@ -76,15 +77,15 @@ pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
     let mut skipped = Vec::new();
     let chains: Vec<Option<Vec<FileId>>> = roots
         .iter()
-        .map(|root| match sys::identity_chain(root) {
-            Ok(chain) => Some(chain),
-            Err(cause) => {
+        .map(|root| {
+            let mut chain = Vec::new();
+            if let Err(cause) = sys::identity_chain(root, &mut chain) {
                 skipped.push(SkippedRoot {
                     path: root.clone(),
                     cause,
                 });
-                None
             }
+            (!chain.is_empty()).then_some(chain)
         })
         .collect();
     match find_alias(&chains) {
@@ -248,6 +249,16 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
+        // The configured parents of `direct` contain no reference to `data`.
+        let direct = d.path().join("direct");
+        std::os::unix::fs::symlink(data.join("sub"), &direct).unwrap();
+        assert!(matches!(
+            check_aliases(&[data.clone(), direct.clone()]),
+            Err(RootError::Alias(..))
+        ));
+        let sibling = data.join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        assert!(check_aliases(&[direct, sibling]).unwrap().is_empty());
         let ok = parse_roots(&[
             data.join("sub").to_str().unwrap(),
             d.path().join("missing").to_str().unwrap(),

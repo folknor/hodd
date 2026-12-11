@@ -62,6 +62,12 @@ currentness check lives in `tools/vss-bindgen/tests/current.rs`. Generated files
 checked in with hodd-vss. Use brokkr's current invocation for this workspace tool package;
 the exact generator command is not duplicated here.
 
+Besides the HRESULT name table, the generator writes into `src/hresult_names.rs` the
+named constants portable code compares against (writer states and the few HRESULTs it
+tests for by name), taken from the same metadata, so portable code never repeats a
+numeric value from the bindings. The table refers to those constants where they exist.
+Which names get a constant is chosen in `names_table` in the generator.
+
 Metadata quirk: `DeleteSnapshots` and `IsVolumeSupported` declare their out parameters
 `*const`; callers pass `(&raw mut x).cast_const()`.
 

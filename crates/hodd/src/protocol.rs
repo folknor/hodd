@@ -3,20 +3,59 @@
 //! The job goes to the worker's stdin as one JSON document (the password travels here,
 //! never in argv or env). The worker answers with newline-delimited JSON [`Msg`]s on stdout.
 
-use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use hodd_source::ExcludeRules;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
+
+use crate::exit::Exit;
+use crate::repo::BackendOptions;
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The repository password as bytes, wiped when dropped and redacted in debug output.
+/// On the wire it is a JSON array of byte values, so non-UTF-8 passwords survive.
+pub struct Password(Zeroizing<Vec<u8>>);
+
+impl Password {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl AsRef<[u8]> for Password {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Serialize for Password {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Password {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(Self::new)
+    }
+}
+
+/// Deliberately not `Clone`: the password should exist once per process.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Job {
     pub protocol_version: u32,
@@ -26,8 +65,9 @@ pub struct Job {
     // Require a different key so legacy workers reject the job before opening the repo.
     #[serde(rename = "repository-url")]
     pub repository: String,
-    pub repository_options: BTreeMap<String, String>,
-    pub password: String,
+    /// Typed and validated at config load (docs/design.md §4).
+    pub repository_options: BackendOptions,
+    pub password: Password,
     pub cache_dir: PathBuf,
     /// Original roots, sorted, validated.
     pub roots: Vec<PathBuf>,
@@ -105,6 +145,34 @@ pub enum FatalKind {
     Other,
 }
 
+impl From<FatalKind> for Exit {
+    fn from(kind: FatalKind) -> Self {
+        match kind {
+            FatalKind::WrongPassword => Self::WrongPassword,
+            FatalKind::RepoMissing => Self::RepoMissing,
+            FatalKind::Other => Self::Fatal,
+        }
+    }
+}
+
+impl FatalKind {
+    /// Project an open error onto the fatal reasons the worker can report.
+    pub fn from_exit(exit: Exit) -> Self {
+        match exit {
+            Exit::WrongPassword => Self::WrongPassword,
+            Exit::RepoMissing => Self::RepoMissing,
+            Exit::Fatal
+            | Exit::Ok
+            | Exit::Partial
+            | Exit::Locked
+            | Exit::Timeout
+            | Exit::HookAbort
+            | Exit::VssFailed
+            | Exit::Interrupted => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResult {
@@ -146,6 +214,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fatal_kind_roundtrip() {
+        for kind in [
+            FatalKind::WrongPassword,
+            FatalKind::RepoMissing,
+            FatalKind::Other,
+        ] {
+            assert_eq!(FatalKind::from_exit(Exit::from(kind)), kind);
+        }
+    }
+
+    #[test]
     fn resolver_specs_roundtrip() {
         for r in [
             ResolverSpec::Live,
@@ -170,8 +249,8 @@ mod tests {
             verbosity: 2,
             run_id: "run".into(),
             repository: "local-repo".into(),
-            repository_options: BTreeMap::new(),
-            password: "example".into(),
+            repository_options: BackendOptions::Rest(crate::rest::RestOptions::default()),
+            password: Password::new(b"exa\xffmple".to_vec()),
             cache_dir: "cache".into(),
             roots: vec!["root".into()],
             resolver: ResolverSpec::Live,
@@ -182,9 +261,29 @@ mod tests {
             artifacts: Vec::new(),
             dry_run: false,
         };
-        let value = serde_json::to_value(job).unwrap();
+        let debug = format!("{job:?}");
+        assert!(debug.contains("password: [redacted]"), "{debug}");
+        let value = serde_json::to_value(&job).unwrap();
         let decoded: Job = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.password.as_ref(), b"exa\xffmple");
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+
+        let mut local = value.clone();
+        local["repository-options"] =
+            serde_json::to_value(BackendOptions::Local(crate::repo::LocalOptions {
+                post_create_command: Some("notify".into()),
+                post_delete_command: None,
+            }))
+            .unwrap();
+        let decoded: Job = serde_json::from_value(local.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), local);
+
+        let mut untyped = value.clone();
+        untyped["repository-options"] = serde_json::json!({ "timeout": "10s" });
+        assert!(serde_json::from_value::<Job>(untyped).is_err());
+        let mut string_password = value.clone();
+        string_password["password"] = serde_json::json!("example");
+        assert!(serde_json::from_value::<Job>(string_password).is_err());
 
         for field in value.as_object().unwrap().keys() {
             let mut incomplete = value.clone();

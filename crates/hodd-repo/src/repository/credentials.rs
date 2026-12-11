@@ -1,17 +1,28 @@
-use crate::repofile::MasterKey;
+use crate::{crypto::aespoly1305::secret::Secret, repofile::MasterKey};
 
 #[derive(Debug, Clone)]
 /// Credential to open a repository
 pub enum Credentials {
     /// credentials are given directly by specifying the masterkey
     Masterkey(MasterKey),
-    /// credentials are given by a password
-    Password(String),
+    /// credentials are given by password bytes
+    Password(Secret<Vec<u8>>),
 }
 
 impl Credentials {
-    /// Convenience constructor for password
-    pub fn password(pass: impl AsRef<str>) -> Self {
-        Self::Password(pass.as_ref().to_string())
+    /// Copies password bytes as supplied, with no decoding or trimming.
+    pub fn password(pass: impl AsRef<[u8]>) -> Self {
+        Self::Password(Secret(pass.as_ref().to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Credentials;
+
+    #[test]
+    fn password_debug_redacts_bytes() {
+        let credentials = Credentials::password(b"secret\xff");
+        assert_eq!(format!("{credentials:?}"), "Password([redacted])");
     }
 }

@@ -77,6 +77,7 @@ fn walk_order_excludes_and_blocked() {
         ("/orig/data/a/odd name \u{e6}\u{f8}\u{e5} \"q\".txt", "file"),
         ("/orig/data/b", "dir"),
         ("/orig/data/b/empty", "dir"),
+        ("/orig/data/b/pagefile.sys", "file"),
         ("/orig/data/blocked", "dir"),
         ("/orig/data/link", "symlink:a/1.txt"),
         ("/orig/other.txt", "file"),
@@ -155,7 +156,11 @@ fn roots_are_exempt_from_excludes_but_children_are_not() {
 fn archive_records_original_paths() {
     let fix = fixture();
     let repo_dir = tempfile::tempdir().unwrap();
-    let backend = LocalBackend::new(repo_dir.path().to_str().unwrap(), []).unwrap();
+    let backend = LocalBackend::new(
+        repo_dir.path().to_str().unwrap(),
+        hodd_repo::backends::LocalHooks::default(),
+    )
+    .unwrap();
     let backends = RepositoryBackends::new(Arc::new(backend));
     let creds = Credentials::password("test");
     let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
@@ -199,10 +204,11 @@ fn archive_records_original_paths() {
         n.meta.mtime.is_some(),
         "subdirectory root keeps its metadata"
     );
-    assert!(
-        repo.node_from_snapshot_and_path(&snap, "/orig/data/b/pagefile.sys")
-            .is_err()
-    );
+    let n = repo
+        .node_from_snapshot_and_path(&snap, "/orig/data/b/pagefile.sys")
+        .unwrap();
+    assert_eq!(n.node_type, NodeType::File);
+    assert_eq!(n.meta.size, 4);
     let n = repo
         .node_from_snapshot_and_path(&snap, "/orig/data/blocked")
         .unwrap();

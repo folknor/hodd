@@ -16,6 +16,11 @@ pub const MODE_CHAR_DEVICE: u32 = 1 << 21;
 /// `FILE_ATTRIBUTE_READONLY`.
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 
+#[cfg(windows)]
+const _: () = assert!(
+    FILE_ATTRIBUTE_READONLY == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY
+);
+
 /// What restic on Windows records: files `0o666` (`0o444` if read-only), directories
 /// `ModeDir | 0o777`, symlinks `ModeSymlink | 0o777` (Go's `syscall` Windows stat).
 #[must_use]

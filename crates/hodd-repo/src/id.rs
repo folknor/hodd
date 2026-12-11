@@ -142,6 +142,16 @@ impl Id {
         hex_id
     }
 
+    /// Returns the lowercase hexadecimal shard name for this id.
+    #[must_use]
+    pub fn shard(self) -> String {
+        Self::shard_from_byte(self.0[0])
+    }
+
+    pub(crate) fn shard_from_byte(byte: u8) -> String {
+        hex::encode([byte])
+    }
+
     /// Checks if the [`Id`] is zero
     ///
     /// # Examples

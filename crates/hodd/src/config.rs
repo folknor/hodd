@@ -4,7 +4,6 @@
 //! cache) live in `[backup] state-dir`, by default the config file's directory
 //! (`C:\ProgramData\hodd`).
 
-use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -12,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, ExcludeSet, parse_roots};
 use serde::{Deserialize, Deserializer};
 
-use crate::repo::RepoLocation;
+use crate::repo::{BackendOptions, RepoLocation};
+use crate::rest::RestOptions;
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
 pub fn default_path() -> PathBuf {
@@ -25,8 +25,8 @@ pub fn default_path() -> PathBuf {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct RawConfig {
-    pub repository: RepositoryConfig,
+struct RawConfig {
+    pub repository: RepositoryConfig<toml::Table>,
     pub backup: BackupConfig,
     #[serde(default)]
     pub exclude: ExcludeConfig,
@@ -38,7 +38,7 @@ pub struct RawConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct RepositoryConfig {
+pub struct RepositoryConfig<O = BackendOptions> {
     /// `rest:https://...` or a local path (tests).
     pub url: String,
     pub password_file: PathBuf,
@@ -48,7 +48,50 @@ pub struct RepositoryConfig {
     pub host: Option<String>,
     /// Backend options (`timeout`, `retry`, `http-connect-timeout`, ...).
     #[serde(default)]
-    pub options: BTreeMap<String, String>,
+    pub options: O,
+}
+
+/// The quoted option values accepted in hodd.toml.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RawRestOptions {
+    timeout: Option<String>,
+    http_connect_timeout: Option<String>,
+    retry: Option<String>,
+}
+
+fn resolve_backend_options(location: &RepoLocation, table: toml::Table) -> Result<BackendOptions> {
+    let value = toml::Value::Table(table);
+    match location {
+        RepoLocation::Rest(_) => {
+            let raw: RawRestOptions = value.try_into()?;
+            let defaults = RestOptions::default();
+            let retry = match raw.retry.as_deref() {
+                None | Some("default") => defaults.retry,
+                Some("false" | "off") => 0,
+                Some(value) => value
+                    .parse()
+                    .with_context(|| format!("invalid value `{value}` for option `retry`"))?,
+            };
+            Ok(BackendOptions::Rest(RestOptions {
+                retry,
+                timeout: raw
+                    .timeout
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()
+                    .context("timeout")?
+                    .unwrap_or(defaults.timeout),
+                http_connect_timeout: raw
+                    .http_connect_timeout
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()
+                    .context("http-connect-timeout")?,
+            }))
+        }
+        RepoLocation::Local(_) => Ok(BackendOptions::Local(value.try_into()?)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -368,7 +411,16 @@ impl Config {
             );
             repository_location = RepoLocation::Local(resolved);
         }
-        let host = raw.repository.host.clone().unwrap_or_else(default_host);
+        let RepositoryConfig {
+            url,
+            password_file,
+            password_format,
+            host: configured_host,
+            options,
+        } = raw.repository;
+        let options = resolve_backend_options(&repository_location, options)
+            .context("[repository.options]")?;
+        let host = configured_host.clone().unwrap_or_else(default_host);
         Ok(Self {
             path,
             host,
@@ -385,7 +437,13 @@ impl Config {
             state_dir,
             status_file,
             event_log: raw.status.event_log,
-            repository: raw.repository,
+            repository: RepositoryConfig {
+                url,
+                password_file,
+                password_format,
+                host: configured_host,
+                options,
+            },
             repository_location,
         })
     }
@@ -497,6 +555,55 @@ manifest = true
 file = 'C:\ProgramData\hodd\status.json'
 event-log = true
 "#;
+
+    #[test]
+    fn backend_options_are_checked_by_config_parse() {
+        let path = Path::new("hodd.toml");
+        let rest = format!(
+            "{EXAMPLE}\n[repository.options]\ntimeout = '1m30s'\nhttp-connect-timeout = '2s'\nretry = 'off'\n"
+        );
+        let config = Config::parse(&rest, path).unwrap();
+        let BackendOptions::Rest(options) = config.repository.options else {
+            panic!("expected REST options");
+        };
+        assert_eq!(options.timeout, Duration::from_secs(90));
+        assert_eq!(options.http_connect_timeout, Some(Duration::from_secs(2)));
+        assert_eq!(options.retry, 0);
+
+        let local = EXAMPLE.replace(
+            "rest:https://speilegg.example.ts.net:8000/db/",
+            "local:repo",
+        );
+        for (config, option, key) in [
+            (EXAMPLE, "timout = '10s'", "timout"),
+            (EXAMPLE, "timeout = '10'", "timeout"),
+            (
+                EXAMPLE,
+                "http-connect-timeout = 'bad'",
+                "http-connect-timeout",
+            ),
+            (EXAMPLE, "retry = 'many'", "retry"),
+            (
+                EXAMPLE,
+                "post-create-command = 'notify'",
+                "post-create-command",
+            ),
+            (&local, "timeout = '10s'", "timeout"),
+        ] {
+            let text = format!("{config}\n[repository.options]\n{option}\n");
+            let error = Config::parse(&text, path).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("[repository.options]"), "{message}");
+            assert!(message.contains(key), "{message}");
+        }
+
+        let local = format!("{local}\n[repository.options]\npost-delete-command = 'notify'\n");
+        let config = Config::parse(&local, path).unwrap();
+        let BackendOptions::Local(options) = config.repository.options else {
+            panic!("expected local options");
+        };
+        assert_eq!(options.post_delete_command.as_deref(), Some("notify"));
+    }
 
     #[test]
     fn design_example_parses() {

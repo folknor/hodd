@@ -1,7 +1,7 @@
 //! Repository password file (docs/design.md §8).
 //!
 //! `dpapi`: a `CryptProtectData` blob, machine scope, no entropy (Windows only). `plain`:
-//! a restic-compatible text password (tests). Writing goes through a temp file that already
+//! a restic-compatible password file. Writing goes through a temp file that already
 //! has the restrictive ACL (Windows) or mode 0600 (Unix) and is then renamed into place.
 
 use std::path::Path;
@@ -10,11 +10,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::PasswordFormat;
 
-pub fn load(path: &Path, format: PasswordFormat) -> Result<String> {
+pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
     let bytes =
         std::fs::read(path).with_context(|| format!("reading password file {}", path.display()))?;
     let password = match format {
-        PasswordFormat::Plain => decode_plain(&bytes)?.trim().to_string(),
+        PasswordFormat::Plain => {
+            let decoded = decode_plain(&bytes)?;
+            trim_plain(&decoded).to_vec()
+        }
         PasswordFormat::Dpapi => {
             let text = platform::unprotect(&bytes)
                 .with_context(|| format!("decrypting password file {}", path.display()))?;
@@ -23,7 +26,8 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<String> {
                 .lines()
                 .next()
                 .unwrap_or("")
-                .to_string()
+                .as_bytes()
+                .to_vec()
         }
     };
     if password.is_empty() {
@@ -32,18 +36,35 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<String> {
     Ok(password)
 }
 
-/// Decode restic's text-file encodings: UTF-8 by default, or BOM-marked UTF-8/UTF-16.
-fn decode_plain(bytes: &[u8]) -> Result<String> {
+/// Strip the UTF-8 BOM or decode BOM-marked UTF-16. Unmarked bytes pass through.
+fn decode_plain(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        return String::from_utf8(bytes.to_vec()).context("password is not UTF-8");
+        return Ok(bytes.into());
     }
     if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
-        return decode_utf16(bytes, true);
+        return Ok(decode_utf16(bytes, true)?.into_bytes().into());
     }
     if let Some(bytes) = bytes.strip_prefix(b"\xfe\xff") {
-        return decode_utf16(bytes, false);
+        return Ok(decode_utf16(bytes, false)?.into_bytes().into());
     }
-    String::from_utf8(bytes.to_vec()).context("password is not UTF-8")
+    Ok(bytes.into())
+}
+
+/// Match Go's strings.TrimSpace: invalid UTF-8 stops trimming at either end.
+fn trim_plain(bytes: &[u8]) -> &[u8] {
+    let Some(first) = bytes.utf8_chunks().next() else {
+        return bytes;
+    };
+    let start = first.valid().len() - first.valid().trim_start().len();
+    let bytes = &bytes[start..];
+    let Some(last) = bytes.utf8_chunks().last() else {
+        return bytes;
+    };
+    if !last.invalid().is_empty() {
+        return bytes;
+    }
+    let trailing = last.valid().len() - last.valid().trim_end().len();
+    &bytes[..bytes.len() - trailing]
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
@@ -429,7 +450,10 @@ mod tests {
         let p = d.path().join("new").join("nested").join("pw");
         // `store` creates the missing parent directories.
         store(&p, PasswordFormat::Plain, "s3cret").unwrap();
-        assert_eq!(load(&p, PasswordFormat::Plain).unwrap(), "s3cret");
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"s3cret"
+        );
         // A temp file named the old pid-based way must not be clobbered by a later store.
         let stale_tmp = p
             .parent()
@@ -438,7 +462,10 @@ mod tests {
         std::fs::write(&stale_tmp, b"left by earlier run").unwrap();
         store(&p, PasswordFormat::Plain, "other").unwrap();
         assert_eq!(std::fs::read(&stale_tmp).unwrap(), b"left by earlier run");
-        assert_eq!(load(&p, PasswordFormat::Plain).unwrap(), "other");
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"other"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -452,12 +479,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("pw");
         std::fs::write(&p, b"\xef\xbb\xbf \tsecret\r\n").unwrap();
-        assert_eq!(load(&p, PasswordFormat::Plain).unwrap(), "secret");
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"secret"
+        );
 
         std::fs::write(&p, b" first line\nsecond line ").unwrap();
         assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap(),
-            "first line\nsecond line"
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"first line\nsecond line"
         );
 
         std::fs::write(
@@ -467,7 +497,27 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(load(&p, PasswordFormat::Plain).unwrap(), "secret");
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn plain_password_preserves_invalid_utf8_after_trimming() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("pw");
+        std::fs::write(&p, b"\t\xc2\xa0\xff secret \xfe\xe3\x80\x80\r\n").unwrap();
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"\xff secret \xfe"
+        );
+
+        std::fs::write(&p, b"\xef\xbb\xbf\t\xf0\x9f ").unwrap();
+        assert_eq!(
+            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            b"\xf0\x9f"
+        );
     }
 
     #[cfg(not(windows))]

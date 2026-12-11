@@ -9,6 +9,10 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
 };
 
+pub(crate) mod secret;
+
+use secret::Secret;
+
 pub(crate) type Nonce = aead::Nonce<Aes256CtrPoly1305Aes>;
 pub(crate) type AeadKey = aes256ctr_poly1305aes::Key;
 
@@ -34,16 +38,17 @@ pub(crate) fn framing_problem(data: &[u8]) -> Option<&'static str> {
 ///
 /// The last 16 bytes are used for the number `r` of `Poly1305AES`.
 ///
-#[derive(Clone, Default, Debug, Copy)]
-pub struct Key(AeadKey);
+#[derive(Clone, Debug, Copy)]
+pub struct Key(Secret<AeadKey>);
 
 impl Key {
     /// Create a new random [`Key`] using a suitable entropy source.
     #[must_use]
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut key = AeadKey::default();
         rng().fill_bytes(&mut key);
-        Self(key)
+        Self(Secret(key))
     }
 
     /// Create a new [`Key`] from a slice.
@@ -53,7 +58,7 @@ impl Key {
     /// * `key` - The slice to create the [`Key`] from.
     #[must_use]
     pub fn from_slice(key: &[u8]) -> Self {
-        Self(*AeadKey::from_slice(key))
+        Self(Secret(*AeadKey::from_slice(key)))
     }
 
     /// Create a new [`Key`] from the AES key and numbers `k` and `r` for `Poly1305AES`.
@@ -70,7 +75,7 @@ impl Key {
         key[32..48].copy_from_slice(k);
         key[48..64].copy_from_slice(r);
 
-        Self(key)
+        Self(Secret(key))
     }
 
     /// Returns the AES key and numbers `k`and `r` for `Poly1305AES`.
@@ -79,9 +84,10 @@ impl Key {
         let mut encrypt = vec![0; 32];
         let mut k = vec![0; 16];
         let mut r = vec![0; 16];
-        encrypt[0..32].copy_from_slice(&self.0[0..32]);
-        k[0..16].copy_from_slice(&self.0[32..48]);
-        r[0..16].copy_from_slice(&self.0[48..64]);
+        let Secret(key) = &self.0;
+        encrypt[0..32].copy_from_slice(&key[0..32]);
+        k[0..16].copy_from_slice(&key[32..48]);
+        r[0..16].copy_from_slice(&key[48..64]);
 
         (encrypt, k, r)
     }
@@ -106,7 +112,8 @@ impl CryptoKey for Key {
         }
 
         let nonce = Nonce::from_slice(&data[..NONCE_LEN as usize]);
-        Aes256CtrPoly1305Aes::new(&self.0)
+        let Secret(key) = &self.0;
+        Aes256CtrPoly1305Aes::new(key)
             .decrypt(nonce, &data[NONCE_LEN as usize..])
             .map_err(|err| {
                 RusticError::with_source(
@@ -135,7 +142,8 @@ impl CryptoKey for Key {
         let mut res = Vec::with_capacity(data.len().saturating_add(OVERHEAD as usize));
         res.extend_from_slice(&nonce);
         res.extend_from_slice(data);
-        let tag = Aes256CtrPoly1305Aes::new(&self.0)
+        let Secret(key) = &self.0;
+        let tag = Aes256CtrPoly1305Aes::new(key)
             .encrypt_in_place_detached(&nonce, &[], &mut res[NONCE_LEN as usize..])
             .map_err(|err| {
                 RusticError::with_source(ErrorKind::Cryptography, "Data encryption failed.", err)
@@ -151,8 +159,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_debug_redacts_bytes() {
+        let key = Key::from_slice(&[42; 64]);
+        assert_eq!(format!("{key:?}"), "Key([redacted])");
+    }
+
+    #[test]
     fn encrypt_decrypt_hello() {
-        let key = Key::default();
+        let key = Key::new();
         let data: Vec<u8> = b"Hello!".to_vec();
         let enc = key.encrypt_data(&data).unwrap();
         let dec = key.decrypt_data(&enc).unwrap();
@@ -161,7 +175,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_empty() {
-        let key = Key::default();
+        let key = Key::new();
         let data = Vec::<u8>::new();
         let enc = key.encrypt_data(&data).unwrap();
         let dec = key.decrypt_data(&enc).unwrap();
@@ -170,7 +184,7 @@ mod tests {
 
     #[test]
     fn decrypt_empty() {
-        let key = Key::default();
+        let key = Key::new();
         let data = Vec::<u8>::new();
         let res = key.decrypt_data(&data);
         assert!(res.is_err());

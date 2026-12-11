@@ -28,11 +28,11 @@ implement [`serde::Serialize`] and [`serde::Deserialize`].
 use std::sync::Arc;
 use hodd_repo::{
     ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-    backends::LocalBackend,
+    backends::{LocalBackend, LocalHooks},
 };
 
 let dir = tempfile::tempdir().unwrap();
-let backend = LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap();
+let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap();
 let backends = RepositoryBackends::new(Arc::new(backend));
 
 let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
@@ -63,6 +63,7 @@ pub(crate) mod progress;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
 pub(crate) mod repository;
+mod units;
 
 // re-export jiff
 pub use jiff;

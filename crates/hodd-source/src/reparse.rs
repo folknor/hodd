@@ -15,6 +15,23 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 /// `SYMLINK_FLAG_RELATIVE`.
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
 
+#[cfg(windows)]
+const _: () = {
+    use windows_sys::Wdk::Storage::FileSystem as wdk;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    use windows_sys::Win32::System::SystemServices as sys;
+
+    assert!(IO_REPARSE_TAG_MOUNT_POINT == sys::IO_REPARSE_TAG_MOUNT_POINT);
+    assert!(IO_REPARSE_TAG_SYMLINK == sys::IO_REPARSE_TAG_SYMLINK);
+    assert!(CLOUD_MASK == !sys::IO_REPARSE_TAG_CLOUD_MASK);
+    assert!(CLOUD_BASE == sys::IO_REPARSE_TAG_CLOUD);
+    assert!(FILE_ATTRIBUTE_DIRECTORY == fs::FILE_ATTRIBUTE_DIRECTORY);
+    assert!(FILE_ATTRIBUTE_REPARSE_POINT == fs::FILE_ATTRIBUTE_REPARSE_POINT);
+    assert!(FILE_ATTRIBUTE_RECALL_ON_OPEN == fs::FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
+    assert!(SYMLINK_FLAG_RELATIVE == wdk::SYMLINK_FLAG_RELATIVE);
+};
+
 /// How the walker treats an entry, from its attributes and reparse tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReparseClass {

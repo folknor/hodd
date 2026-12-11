@@ -49,4 +49,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 bytes = "1"
 tempfile = "3"
 libc = "0.2"
+zeroize = "1.9.2"
 

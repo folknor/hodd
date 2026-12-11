@@ -362,7 +362,7 @@ mod tests {
         BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions, ReadBackend, Repository,
         RepositoryBackends, RepositoryOptions, SnapshotOptions, WriteBackend,
         backend::node::{Metadata, Node, NodeType},
-        backends::LocalBackend,
+        backends::{LocalBackend, LocalHooks},
         error::ErrorKind,
     };
 
@@ -485,7 +485,7 @@ mod tests {
     fn assert_backup_stops(files: usize, distinct: usize) {
         let dir = tempfile::tempdir().unwrap();
         let backend = Arc::new(FailingPacks {
-            inner: LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap(),
+            inner: LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
             fail: AtomicBool::new(false),
             failed: Arc::new(AtomicUsize::new(0)),
         });
@@ -546,7 +546,7 @@ mod tests {
     fn a_parent_whose_root_cannot_be_read_is_not_the_parent() {
         let dir = tempfile::tempdir().unwrap();
         let backends = RepositoryBackends::new(Arc::new(
-            LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap(),
+            LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
         ));
         let options = RepositoryOptions::default().no_cache(true);
         let open = || {

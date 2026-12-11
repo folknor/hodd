@@ -12,7 +12,7 @@ use log::{debug, trace, warn};
 use crate::{
     backend::{
         FILE_EXISTS, check_existing,
-        layout::{ensure_shard_dir, has_entry_named, list_files, sync_dir},
+        layout::{RepoLayout, ensure_shard_dir, has_entry_named, sync_dir},
         write_atomically,
     },
     repository::command_input::CommandInput,
@@ -34,90 +34,40 @@ pub struct LocalBackend {
     post_delete_command: Option<String>,
 }
 
+/// Commands a [`LocalBackend`] runs after it creates or deletes a repository file.
+#[derive(Clone, Debug, Default)]
+pub struct LocalHooks {
+    /// The command to call after a file was created.
+    pub post_create_command: Option<String>,
+    /// The command to call after a file was deleted.
+    pub post_delete_command: Option<String>,
+}
+
 impl LocalBackend {
     /// Create a new [`LocalBackend`]
     ///
     /// # Arguments
     ///
     /// * `path` - The base path of the backend
-    /// * `options` - Additional options for the backend
+    /// * `hooks` - The commands to run after files are created or deleted
     ///
     /// # Errors
     ///
     /// * If the directory could not be created.
-    ///
-    /// # Options
-    ///
-    /// * `post-create-command` - The command to call after a file was created.
-    /// * `post-delete-command` - The command to call after a file was deleted.
-    pub fn new(
-        path: impl AsRef<str>,
-        options: impl IntoIterator<Item = (String, String)>,
-    ) -> RusticResult<Self> {
-        let path = path.as_ref().into();
-        let mut post_create_command = None;
-        let mut post_delete_command = None;
-        for (option, value) in options {
-            match option.as_str() {
-                "post-create-command" => {
-                    post_create_command = Some(value);
-                }
-                "post-delete-command" => {
-                    post_delete_command = Some(value);
-                }
-                opt => {
-                    warn!("Option {opt} is not supported! Ignoring it.");
-                }
-            }
-        }
-
+    pub fn new(path: impl AsRef<str>, hooks: LocalHooks) -> RusticResult<Self> {
+        let LocalHooks {
+            post_create_command,
+            post_delete_command,
+        } = hooks;
         Ok(Self {
-            path,
+            path: path.as_ref().into(),
             post_create_command,
             post_delete_command,
         })
     }
 
-    /// Base path of the given file type and id.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Returns
-    ///
-    /// The base path of the file.
-    fn base_path(&self, tpe: FileType, id: &Id) -> PathBuf {
-        let hex_id = id.to_hex();
-        match tpe {
-            FileType::Config => self.path.clone(),
-            FileType::Pack => self.path.join("data").join(&hex_id[0..2]),
-            _ => self.path.join(tpe.dirname()),
-        }
-    }
-
-    fn filename(tpe: FileType, id: &Id) -> String {
-        match tpe {
-            FileType::Config => "config".to_string(),
-            _ => id.to_hex().to_string(),
-        }
-    }
-
-    /// Path to the given file type and id.
-    ///
-    /// If the file type is `FileType::Pack`, the id will be used to determine the subdirectory.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Returns
-    ///
-    /// The path to the file.
     fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
-        self.base_path(tpe, id).join(Self::filename(tpe, id))
+        RepoLayout::Local.file_path(&self.path, tpe, id)
     }
 
     /// Call the given command.
@@ -203,15 +153,10 @@ impl LocalBackend {
     fn list_with_size_inner(&self, tpe: FileType, sized: bool) -> RusticResult<Vec<(Id, u32)>> {
         trace!("listing tpe: {tpe:?}");
         if tpe != FileType::Config {
-            return list_files(
-                &self.path.join(tpe.dirname()),
-                tpe,
-                tpe == FileType::Pack,
-                sized,
-            );
+            return RepoLayout::Local.list(&self.path, tpe, sized);
         }
         // The config may be a symbolic link to a file; a dangling one counts as absent.
-        let path = self.path.join("config");
+        let path = self.path(FileType::Config, &Id::default());
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -257,7 +202,7 @@ impl ReadBackend for LocalBackend {
 
     /// Lists all files of the given type.
     ///
-    /// The listing is strict (see [`list_files`]): a type folder that cannot be read is an
+    /// The listing is strict (see [`RepoLayout::list`]): a type folder that cannot be read is an
     /// error, never a short or empty list; only a missing folder lists empty.
     ///
     /// # Arguments
@@ -428,12 +373,12 @@ impl LocalBackend {
             && tpe == FileType::Config
             && self.post_delete_command.is_some()
             && filename.exists();
-        let parent = self.base_path(tpe, id);
+        let parent = RepoLayout::Local.file_dir(&self.path, tpe, id);
 
         // Create the type (and for packs the shard) directory if it is missing, but never
         // the repository itself: its durability is `create`'s job, and a missing root is
         // an error. A shard must be a real directory, where the listing looks.
-        let type_dir = self.path.join(tpe.dirname());
+        let type_dir = RepoLayout::Local.type_dir(&self.path, tpe);
         if tpe != FileType::Config {
             match fs::create_dir(&type_dir) {
                 Ok(()) => {}
@@ -448,14 +393,15 @@ impl LocalBackend {
                 }
             }
         }
-        if tpe == FileType::Pack {
+        if RepoLayout::Local.is_sharded(tpe) {
             ensure_shard_dir(&parent)?;
         }
 
+        let basename = RepoLayout::Local.filename(tpe, id);
         let size = content.size();
         let published = write_atomically(
             &parent,
-            &Self::filename(tpe, id),
+            &basename,
             &filename,
             content.reader(),
             Some(size.try_into().expect("size too large for u64")), // should not happen
@@ -471,8 +417,8 @@ impl LocalBackend {
                 RusticError::with_source(ErrorKind::InputOutput, "Failed to query `{path}`.", err)
                     .attach_context("path", filename.display().to_string())
             })?;
-            let listed = meta.is_file()
-                && has_entry_named(&parent, std::ffi::OsStr::new(&Self::filename(tpe, id)))?;
+            let listed =
+                meta.is_file() && has_entry_named(&parent, std::ffi::OsStr::new(&basename))?;
             if !listed {
                 return Err(RusticError::new(
                     ErrorKind::Backend,
@@ -539,7 +485,7 @@ impl WriteBackend for LocalBackend {
         })?;
 
         for tpe in ALL_FILE_TYPES {
-            let path = self.path.join(tpe.dirname());
+            let path = RepoLayout::Local.type_dir(&self.path, tpe);
             fs::create_dir_all(path.clone()).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -550,14 +496,15 @@ impl WriteBackend for LocalBackend {
             })?;
         }
 
-        for i in 0u8..=255 {
-            ensure_shard_dir(&self.path.join("data").join(hex::encode([i])))?;
+        let pack_dir = RepoLayout::Local.type_dir(&self.path, FileType::Pack);
+        for i in 0..=u8::MAX {
+            ensure_shard_dir(&RepoLayout::shard_dir(&pack_dir, i))?;
         }
 
         // Make the layout durable: `data/` holds the shard entries, the root the type
         // directories, and every ancestor the entry of the next (any may have just been
         // created, here or by an earlier failed attempt).
-        sync_dir(&self.path.join("data"))?;
+        sync_dir(&pack_dir)?;
         let root = fs::canonicalize(&self.path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -653,7 +600,7 @@ mod tests {
     use crate::{FileType, Id, ReadBackend, WriteBackend};
     use bytes::Bytes;
 
-    use super::LocalBackend;
+    use super::{LocalBackend, LocalHooks};
 
     #[test]
     fn replacing_config_runs_delete_hook_before_create_hook() {
@@ -667,17 +614,11 @@ mod tests {
         ));
         fs::create_dir(&repo).unwrap();
         let marker = repo.join("hooks-ran");
-        let options = [
-            (
-                "post-create-command".to_string(),
-                format!("sh -c 'printf create >> {}'", marker.display()),
-            ),
-            (
-                "post-delete-command".to_string(),
-                format!("sh -c 'printf delete >> {}'", marker.display()),
-            ),
-        ];
-        let backend = LocalBackend::new(repo.to_string_lossy(), options).unwrap();
+        let hooks = LocalHooks {
+            post_create_command: Some(format!("sh -c 'printf create >> {}'", marker.display())),
+            post_delete_command: Some(format!("sh -c 'printf delete >> {}'", marker.display())),
+        };
+        let backend = LocalBackend::new(repo.to_string_lossy(), hooks).unwrap();
         backend.create().unwrap();
 
         backend
@@ -713,7 +654,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&repo).unwrap();
-        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        let backend = LocalBackend::new(repo.to_string_lossy(), LocalHooks::default()).unwrap();
         backend.create().unwrap();
         let id = Id::random();
         backend

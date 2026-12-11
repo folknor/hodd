@@ -29,8 +29,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   The archive path still writes the same format. It retains both chunkers, parent
   resolution, tree lookup, and the node attribute fields.
 - Removed the upstream backend selector. hodd chooses REST or local storage and passes
-  local options directly to `LocalBackend`. The post-create and post-delete hooks still
-  parse shell words and run the resulting command directly.
+  the local hook commands to `LocalBackend::new` as a typed `LocalHooks` instead of an
+  option list. The post-create and post-delete hooks still parse shell words and run the
+  resulting command directly.
+- Passwords are bytes: `Credentials::password` and `Repository::init` take
+  `AsRef<[u8]>`, so plain password files preserve non-UTF-8 password bytes after
+  restic-style trimming and BOM handling (done by hodd). Repository credentials and key
+  material redact secret bytes in debug output, including `DecryptBackend` whatever its
+  key type. The AES key type has no all-zero default.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
 - `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
@@ -41,9 +47,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   hex string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
 - The Rabin iterator constructs the rolling hash from the same window definition used
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
-- Pack and chunk sizes use `bytesize::KIB` and `bytesize::MIB` for binary units.
-  Use the `bytesize` definitions throughout the crate. Do not declare local `const KB`
-  or `const MB` constants.
+- Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
+  definitions there and import the constant matching the byte count's integer type.
+- Both chunker iterators take checked sizes. The fixed-size iterator requires a
+  nonzero size, and the Rabin iterator takes validated sizes and their derived split mask.
+- Config size options share a checked conversion with field-specific diagnostics.
+  Packed blob statistics widen the stored length already checked for the index.
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
@@ -67,9 +76,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - A compressed whole file (index, snapshot, config) decodes to at most 16 GiB, restic's
   own zstd decoder limit; past it the read fails (C009 through `read_encrypted_full`), and
   writing a compressed file larger than that is refused.
-- `get_all_snapshots` returns a `SnapshotListing`: snapshot files read but bad (C004,
-  C009) are reported in `unreadable` with their errors instead of failing the listing,
-  while a file the backend cannot deliver still fails it. Lookups by id stay strict. The
+- Repository decoding errors distinguish damaged stored data (`ErrorKind::RepositoryDamage`)
+  from internal failures while preserving stable operator error codes. Index loading
+  requires every listed index to be readable.
+- `get_all_snapshots` returns a `SnapshotListing`: readable snapshots alongside files whose
+  bytes failed verification or decoding (C004, C009), reported in `unreadable` with their
+  errors instead of failing the listing, while a file the backend cannot deliver still
+  fails it. Lookups by id stay strict. The
   filtered and incremental listing variants (`get_matching_snapshots`,
   `update_all_snapshots`, `update_matching_snapshots`) are removed.
 - Removed prefix-ID resolution, snapshot batch lookup and incremental refresh, and the
@@ -118,7 +131,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   The key search reports keys that exceed it through the same path as other unusable keys.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
-- The local backend and the cache list strictly (`backend::layout::list_files`): a type
+- Centralized local repository and cache paths (`backend::layout::RepoLayout`) while
+  preserving the restic on-disk layout and existing cache directory structure. The disk
+  cache defaults to off and requires an explicit directory (`RepositoryOptions::cache_dir`;
+  the `dirs` dependency is gone). Buffered full reads can reuse verified cached packs, and
+  pack listings evict stale cached copies.
+- The local backend and the cache list strictly (`backend::layout::RepoLayout::list`): a type
   folder that is missing lists empty, but one that cannot be read, a shard that is not a
   directory, a file in the wrong shard, or a size that cannot be read or does not fit `u32`
   is an error, never a short list or a size of 0. Only files under their canonical name
@@ -172,9 +190,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - A parent-matched directory is no longer assumed present: `backup_tree` still writes the
   rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
   parent tree, each later emission of that id is written again regardless of `has_tree`.
-  An emission skipped before the failure was seen is written at the end from a
-  marked-pack copy's bytes if one read; otherwise the backup warns that its tree still
-  references the id. Trees never read during the backup are trusted to the index, like
+  Backups retain up to 64 MiB of rebuilt tree payloads to repair trees found unreadable
+  later in the same run: an emission skipped before the failure was seen is written at
+  the end from its retained bytes, or else from a marked-pack copy's bytes if one read;
+  the snapshot records any trees left unrepaired, and the backup warns that its tree
+  still references them. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
 - Backups record the number of distinct unrepaired tree references in
@@ -186,7 +206,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   only the scan used.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
-- `PackSizer` computes target pack sizes with saturating `u64` arithmetic and applies both size caps before narrowing to `u32`.
+- `PackSizer` computes target pack sizes with saturating `u64` arithmetic. Its
+  `PackSizeLimit` caps the target before narrowing to `u32` and defines the default
+  ceiling for both tree and data packs.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
   stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without

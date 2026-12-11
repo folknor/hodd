@@ -54,15 +54,17 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, SYNCHRONIZE,
+    FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
 
-use super::{FileId, IdentityChanged, Kind, Names, Stat, verify};
+use super::{FileId, IdentityChanged, Kind, Names, Stat, append_resolved_ancestors, verify};
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{FILE_ATTRIBUTE_DIRECTORY, ReparseClass, classify, parse_link};
@@ -323,9 +325,6 @@ fn stat_basic(f: &File) -> io::Result<(Stat, FILE_BASIC_INFO)> {
 
 // ---- Windows metadata for the node (design §3) ----------------------------------------
 
-/// `ACCESS_SYSTEM_SECURITY` (SACL access; winnt.h), not worth a windows-sys feature.
-const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
-
 /// restic's `highBackupSecurityFlags` (`internal/fs/sd_windows.go`).
 const HIGH_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
     | GROUP_SECURITY_INFORMATION
@@ -559,20 +558,58 @@ pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
     )
 }
 
-/// Volume serial + file id of `path` and of each ancestor, resolved by the OS (links
-/// followed), for the run-time root alias check (design §2).
-pub fn identity_chain(path: &Path) -> io::Result<Vec<FileId>> {
+fn open_for_identity(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+fn identity(path: &Path) -> io::Result<FileId> {
+    Ok(file_id(&by_handle(&open_for_identity(path)?)?))
+}
+
+fn final_path(file: &File, volume_format: u32) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let capacity =
+            u32::try_from(buf.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // SAFETY: the file is live and the buffer holds `capacity` UTF-16 code units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | volume_format,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        // The required capacity includes the terminating NUL.
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// Appends the root identity, then identities along the lexical and resolved paths.
+pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let parsed = hodd_vss::path::parse(&wide)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let mut out = Vec::with_capacity(parsed.components().len() + 1);
-    for p in parsed.verbatim_ancestors() {
-        let f = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(PathBuf::from(OsString::from_wide(&p)))?;
-        out.push(file_id(&by_handle(&f)?));
-    }
-    Ok(out)
+    let root = open_for_identity(Path::new(&OsString::from_wide(&parsed.verbatim())))?;
+    chain.push(file_id(&by_handle(&root)?));
+    let lexical = parsed.verbatim_ancestors().skip(1).try_for_each(|p| {
+        chain.push(identity(Path::new(&OsString::from_wide(&p)))?);
+        Ok(())
+    });
+    // GUID paths give the target volume's ancestry even when it has no drive letter.
+    // Use DOS naming for targets such as SMB shares that have no volume GUID path.
+    let resolved = final_path(&root, VOLUME_NAME_GUID)
+        .or_else(|_| final_path(&root, VOLUME_NAME_DOS))
+        .and_then(|resolved| append_resolved_ancestors(chain, &resolved, identity));
+    lexical.and(resolved)
 }

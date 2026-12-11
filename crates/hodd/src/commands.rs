@@ -6,10 +6,12 @@
 
 mod report;
 
+use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use hodd_repo::{ConfigOptions, KeyOptions, Repository, jiff::SignedDuration};
 
 use crate::cli::{Cli, Command, PasswordAction};
@@ -49,12 +51,16 @@ pub fn dispatch(cli: Cli) -> Exit {
             test_paths,
             task_time_limit,
             task_max_runtime,
-        } => check_config(
-            &config.config,
-            &test_paths,
-            task_time_limit,
-            task_max_runtime,
-        ),
+            event_source,
+        } => {
+            if event_source {
+                check_config(&config.config, &[], Report::EventSource, None)
+            } else if task_time_limit {
+                check_config(&config.config, &[], Report::TaskTimeLimit, task_max_runtime)
+            } else {
+                check_config(&config.config, &test_paths, Report::Config, None)
+            }
+        }
         Command::VssTest { config } => vss_test(&config.config),
     };
     match r {
@@ -67,7 +73,9 @@ pub fn dispatch(cli: Cli) -> Exit {
 }
 
 /// Monitoring checks use exit 1 if the status file is unreadable or if `--max-age`
-/// is set and the last complete backup is missing or too old.
+/// is set and the last complete backup is missing, too old, or dated in the future.
+/// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
+/// run reconciled later, the snapshot's own time (docs/design.md §6.4).
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let st = crate::status::read(&cfg.status_file)?;
@@ -83,6 +91,14 @@ fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Ex
         .parse()
         .with_context(|| format!("last_success time `{}`", last.time))?;
     let age = hodd_repo::jiff::Timestamp::now().duration_since(t);
+    if age.is_negative() {
+        // A clock that went backwards, or a snapshot stamped ahead: freshness is unknown.
+        log::error!(
+            "last_success time {} is in the future; cannot judge --max-age",
+            last.time
+        );
+        return Ok(Exit::Fatal);
+    }
     Ok(if age <= max { Exit::Ok } else { Exit::Fatal })
 }
 
@@ -100,16 +116,16 @@ fn password_set(path: &Path) -> Result<Exit> {
 
 fn init(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
-    let pw = crate::password::load(
+    let pw = zeroize::Zeroizing::new(crate::password::load(
         &cfg.repository.password_file,
         cfg.repository.password_format,
-    )?;
+    )?);
     let be = cfg.repository_location.backends(&cfg.repository.options)?;
     let repo =
         Repository::new(&crate::repo::options(None), &be).map_err(|e| anyhow!(e.display_log()))?;
     let repo = repo
         .init(
-            &pw,
+            pw.as_slice(),
             &KeyOptions::default().hostname(cfg.host.clone()),
             &ConfigOptions::default(),
         )
@@ -120,10 +136,10 @@ fn init(path: &Path) -> Result<Exit> {
 
 fn snapshots(path: &Path, json: bool) -> Result<Exit> {
     let cfg = Config::load(path)?;
-    let pw = crate::password::load(
+    let pw = zeroize::Zeroizing::new(crate::password::load(
         &cfg.repository.password_file,
         cfg.repository.password_format,
-    )?;
+    )?);
     let repo = match crate::repo::open(
         &cfg.repository.url,
         &cfg.repository.options,
@@ -181,27 +197,53 @@ fn vss_test(path: &Path) -> Result<Exit> {
     report::vss_release(release, cfg.vss_cleanup_timeout)
 }
 
+/// What `check-config` prints after validating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// The human-readable config and exclude report.
+    Config,
+    /// One integer: the scheduled task's time limit in minutes.
+    TaskTimeLimit,
+    /// One line: the event log source name.
+    EventSource,
+}
+
 fn check_config(
     path: &Path,
     tests: &[String],
-    task_time_limit: bool,
+    output: Report,
     task_max_runtime: Option<Duration>,
 ) -> Result<Exit> {
+    // Machine-readable output stays a single line: no exclude warnings.
+    let machine_output = output != Report::Config;
     let cfg = Config::load(path)?;
+    let password_file = &cfg.repository.password_file;
+    File::open(password_file)
+        .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
+        .with_context(|| format!("reading password file {}", password_file.display()))?;
+
+    let task_runtime = task_max_runtime.unwrap_or(cfg.max_runtime);
+    if task_runtime < cfg.max_runtime {
+        bail!(
+            "--task-max-runtime ({task_runtime:?}) must be at least the configured max-runtime ({:?})",
+            cfg.max_runtime
+        );
+    }
+
     // Resolve host-rooted preset patterns as a backup on this host would, so the
     // exclude report matches the real run.
     let mut rules = cfg.excludes.clone();
     rules.host_paths = crate::platform::exclude_host_paths();
-    if cfg!(windows) && !task_time_limit {
+    if cfg!(windows) && !machine_output {
         for warning in crate::supervisor::lost_host_patterns(&rules) {
             log::warn!("{warning}");
         }
     }
     let set = hodd_source::ExcludeSet::compile(&rules)?;
-    if task_time_limit {
-        report::task_time_limit(task_max_runtime.unwrap_or(cfg.max_runtime))?;
-    } else {
-        report::check_config(&cfg, &set, tests)?;
+    match output {
+        Report::Config => report::check_config(&cfg, &set, tests)?,
+        Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
+        Report::EventSource => report::event_source()?,
     }
     Ok(Exit::Ok)
 }

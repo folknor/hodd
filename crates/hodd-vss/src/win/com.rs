@@ -196,7 +196,7 @@ pub(crate) fn run_async(
     let hr = start(&mut async_op);
     log::debug!("{op}: initiating call returned {}", hres(hr));
     check(op, hr)?;
-    let async_op = async_op.ok_or_else(|| com_err(op, HRESULT(0x8000_4003_u32 as i32)))?;
+    let async_op = async_op.ok_or_else(|| com_err(op, E_POINTER))?;
     Ok(wait(&async_op, op, phase_deadline))
     // `async_op` is released here, on every path.
 }

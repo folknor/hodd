@@ -99,21 +99,30 @@ fn send(m: &Msg) {
 fn fatal(kind: FatalKind, message: String) -> Exit {
     log::error!("{message}");
     send(&Msg::Fatal { kind, message });
-    match kind {
-        FatalKind::WrongPassword => Exit::WrongPassword,
-        FatalKind::RepoMissing => Exit::RepoMissing,
-        FatalKind::Other => Exit::Fatal,
-    }
+    kind.into()
 }
 
 pub fn run() -> Exit {
-    let mut input = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+    // The job text holds the password: wiped on drop. Bytes left behind by the buffer's
+    // growth while reading are not.
+    let mut input = zeroize::Zeroizing::new(Vec::new());
+    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
         return fatal(FatalKind::Other, format!("reading job: {e}"));
     }
-    let job: Job = match serde_json::from_str(&input) {
+    let job: Job = match serde_json::from_slice(&input) {
         Ok(j) => j,
-        Err(e) => return fatal(FatalKind::Other, format!("parsing job: {e}")),
+        // serde_json's message can quote the input; report only its category and position.
+        Err(e) => {
+            return fatal(
+                FatalKind::Other,
+                format!(
+                    "parsing job: {:?} error at line {} column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                ),
+            );
+        }
     };
     drop(input);
     if job.protocol_version != protocol::VERSION || job.release != protocol::RELEASE {
@@ -146,19 +155,12 @@ fn execute(job: &Job) -> Exit {
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
-        &job.password,
+        job.password.as_ref(),
         Some(job.cache_dir.clone()),
         errors.clone(),
     ) {
         Ok(r) => r,
-        Err((code, msg)) => {
-            let kind = match code {
-                Exit::WrongPassword => FatalKind::WrongPassword,
-                Exit::RepoMissing => FatalKind::RepoMissing,
-                _ => FatalKind::Other,
-            };
-            return fatal(kind, msg);
-        }
+        Err((code, msg)) => return fatal(FatalKind::from_exit(code), msg),
     };
     // Log only: the supervisor's own open puts its findings in status.
     if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
@@ -351,7 +353,7 @@ fn check_artifacts(job: &Job, snap: &hodd_repo::repofile::SnapshotFile) -> Vec<A
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
-        &job.password,
+        job.password.as_ref(),
         Some(job.cache_dir.clone()),
         hodd_repo::NoProgressBars,
     )

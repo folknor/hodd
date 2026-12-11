@@ -16,9 +16,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use hodd_vss::{
-    Guid, OtherWriters, Phase, WriterFinding, WriterPolicy, WriterSelector, WriterState,
-};
+use hodd_vss::{Guid, OtherWriters, Phase, WriterPolicy, WriterSelector};
 
 use crate::config::{VssMode, VssWriters, WriterPreset};
 use crate::protocol::ResolverSpec;
@@ -102,10 +100,10 @@ impl Failure {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn from_error(e: &hodd_vss::Error) -> Self {
         Self {
-            message: error_text(e),
+            message: e.to_string(),
             findings: match &e.kind {
                 hodd_vss::ErrorKind::Writers { findings, .. } => {
-                    findings.iter().map(finding_text).collect()
+                    findings.iter().map(ToString::to_string).collect()
                 }
                 _ => Vec::new(),
             },
@@ -232,85 +230,15 @@ pub fn writer_policy(w: &VssWriters) -> WriterPolicy {
     }
 }
 
-/// `WaitingForBackupComplete` → `waiting-for-backup-complete`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn state_name(s: WriterState) -> String {
-    if let WriterState::Other(v) = s {
-        return format!("other({v})");
-    }
-    let mut out = String::new();
-    for (i, c) in format!("{s:?}").chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 {
-                out.push('-');
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn writer_status(s: &hodd_vss::WriterStatus) -> WriterStatus {
     WriterStatus {
         name: s.identity.name.clone(),
-        state: state_name(s.state),
+        state: s.state.to_string(),
         phase: Some(s.phase.to_string()),
         failure: (!s.failure.is_ok()).then(|| s.failure.to_string()),
         consistency_unverified: s.consistency_unverified,
     }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn selector_text(s: &WriterSelector) -> String {
-    match s {
-        WriterSelector::Class(g) => format!("class {g}"),
-        WriterSelector::Name(n) => format!("`{n}`"),
-    }
-}
-
-/// One line per writer finding, for status.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn finding_text(f: &WriterFinding) -> String {
-    match f {
-        WriterFinding::MissingSelector(s) => {
-            format!("required writer {} not present", selector_text(s))
-        }
-        WriterFinding::MissingInstance { identity, phase } => {
-            format!("writer `{}` missing from the {phase} status", identity.name)
-        }
-        WriterFinding::Failed(s) => format!(
-            "writer `{}` {} at {} (failure {})",
-            s.identity.name,
-            state_name(s.state),
-            s.phase,
-            s.failure
-        ),
-        WriterFinding::StatusUnavailable { phase, error } => {
-            format!("writer status unavailable at {phase}: {error}")
-        }
-    }
-}
-
-/// Full text of a hodd-vss error: kind, writer findings, cleanup issues, earlier attempts.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn error_text(e: &hodd_vss::Error) -> String {
-    let mut s = e.to_string();
-    if let hodd_vss::ErrorKind::Writers { findings, .. } = &e.kind {
-        for f in findings {
-            s.push_str("; ");
-            s.push_str(&finding_text(f));
-        }
-    }
-    for c in &e.cleanup {
-        s.push_str(&format!("; cleanup: {c}"));
-    }
-    for p in &e.prior_failures {
-        s.push_str(&format!("; earlier attempt: {p}"));
-    }
-    s
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -342,8 +270,7 @@ mod win {
     };
 
     use super::{
-        Created, Failure, Finished, Options, Provider, ShadowSet, error_text, finding_text,
-        phase_is_creation, writer_status,
+        Created, Failure, Finished, Options, Provider, ShadowSet, phase_is_creation, writer_status,
     };
     use crate::protocol::ResolverSpec;
 
@@ -359,12 +286,12 @@ mod win {
             warnings.extend(
                 set.prior_failures()
                     .iter()
-                    .map(|e| format!("VSS attempt failed and was retried: {}", error_text(e))),
+                    .map(|e| format!("VSS attempt failed and was retried: {e}")),
             );
             warnings.extend(
                 set.skipped()
                     .iter()
-                    .map(|(v, r)| format!("volume {v} not snapshotted: {r:?}")),
+                    .map(|(v, r)| format!("volume {v} not snapshotted: {r}")),
             );
             let created = Created {
                 resolver: ResolverSpec::Shadow {
@@ -376,7 +303,11 @@ mod win {
                     .filter(|w| phase_is_creation(w.phase))
                     .map(writer_status)
                     .collect(),
-                findings: set.writer_warnings().iter().map(finding_text).collect(),
+                findings: set
+                    .writer_warnings()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
                 warnings,
             };
             for s in set.snapshots() {
@@ -418,7 +349,7 @@ mod win {
                 Err(e) => Finished {
                     ok: false,
                     writers: Vec::new(),
-                    messages: vec![format!("abort: {}", error_text(&e))],
+                    messages: vec![format!("abort: {e}")],
                 },
             }
         }
@@ -427,15 +358,12 @@ mod win {
     fn finished(c: Completion) -> Finished {
         let mut messages = Vec::new();
         if let Err(e) = &c.notify {
-            messages.push(format!("BackupComplete: {}", error_text(e)));
+            messages.push(format!("BackupComplete: {e}"));
         }
         let writers = match &c.writers {
             StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
-            StatusReport::Unavailable(e) => {
-                messages.push(format!(
-                    "writer status after BackupComplete unavailable: {}",
-                    error_text(e)
-                ));
+            report @ StatusReport::Unavailable(_) => {
+                messages.push(format!("after BackupComplete: {report}"));
                 Vec::new()
             }
             StatusReport::NotCollected => Vec::new(),
@@ -446,7 +374,7 @@ mod win {
             // first undeleted id; rendering them here too would say it twice.
             DeletionOutcome::Partial { .. } => false,
             DeletionOutcome::NotAttempted => {
-                messages.push("shadow copy deletion not attempted".into());
+                messages.push(c.deletion.to_string());
                 false
             }
         };
@@ -758,20 +686,61 @@ mod tests {
     }
 
     #[test]
-    fn names_and_findings() {
-        assert_eq!(
-            state_name(WriterState::WaitingForBackupComplete),
-            "waiting-for-backup-complete"
-        );
-        assert_eq!(state_name(WriterState::Stable), "stable");
-        assert_eq!(state_name(WriterState::Other(42)), "other(42)");
+    fn writer_state_names_in_status_json() {
+        use hodd_vss::WriterState::*;
+
+        let cases = [
+            (Unknown, "unknown"),
+            (Stable, "stable"),
+            (WaitingForFreeze, "waiting-for-freeze"),
+            (WaitingForThaw, "waiting-for-thaw"),
+            (WaitingForPostSnapshot, "waiting-for-post-snapshot"),
+            (WaitingForBackupComplete, "waiting-for-backup-complete"),
+            (FailedAtIdentify, "failed-at-identify"),
+            (FailedAtPrepareBackup, "failed-at-prepare-backup"),
+            (FailedAtPrepareSnapshot, "failed-at-prepare-snapshot"),
+            (FailedAtFreeze, "failed-at-freeze"),
+            (FailedAtThaw, "failed-at-thaw"),
+            (FailedAtPostSnapshot, "failed-at-post-snapshot"),
+            (FailedAtBackupComplete, "failed-at-backup-complete"),
+            (FailedAtPreRestore, "failed-at-pre-restore"),
+            (FailedAtPostRestore, "failed-at-post-restore"),
+            (FailedAtBackupShutdown, "failed-at-backup-shutdown"),
+            (Other(42), "other(42)"),
+            (Other(-1), "other(-1)"),
+        ];
+        for (state, name) in cases {
+            let status = writer_status(&hodd_vss::WriterStatus {
+                phase: Phase::Snapshot,
+                identity: hodd_vss::WriterIdentity {
+                    instance_id: Guid::NIL,
+                    class_id: Guid::NIL,
+                    name: "Test Writer".into(),
+                },
+                state,
+                raw_state: 0,
+                failure: hodd_vss::HResult::S_OK,
+                consistency_unverified: false,
+            });
+            assert_eq!(serde_json::to_value(status).unwrap()["state"], name);
+        }
+    }
+
+    #[test]
+    fn writer_error_names_the_missing_writer() {
+        use hodd_vss::WriterFinding;
+
         let f = WriterFinding::MissingSelector(WriterSelector::Name("NTDS".into()));
-        assert_eq!(finding_text(&f), "required writer `NTDS` not present");
+        assert_eq!(f.to_string(), "required writer `NTDS` not present");
         let e = hodd_vss::Error::new(hodd_vss::ErrorKind::Writers {
             phase: Phase::Prepare,
             findings: vec![f],
         });
-        assert!(error_text(&e).contains("required writer `NTDS` not present"));
+        assert!(
+            e.kind
+                .to_string()
+                .contains("required writer `NTDS` not present")
+        );
         let fail = Failure::from_error(&e);
         assert_eq!(fail.findings, vec!["required writer `NTDS` not present"]);
     }

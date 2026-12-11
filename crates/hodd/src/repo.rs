@@ -1,19 +1,34 @@
 //! Opening the repository: backend choice, hodd's own existence probe, error mapping.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use hodd_repo::backends::LocalBackend;
+use hodd_repo::backends::{LocalBackend, LocalHooks};
 use hodd_repo::{
     Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, Repository,
     RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
 };
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 
 use crate::exit::Exit;
-use crate::rest::{Probe, RestBackend, probe_config, redact};
+use crate::rest::{Probe, RestBackend, RestOptions, probe_config, redact};
+
+/// Resolved options for the selected repository backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BackendOptions {
+    Rest(RestOptions),
+    Local(LocalOptions),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LocalOptions {
+    pub post_create_command: Option<String>,
+    pub post_delete_command: Option<String>,
+}
 
 /// A validated repository location from configuration or a worker job.
 #[derive(Clone)]
@@ -43,34 +58,43 @@ impl RepoLocation {
         Ok(Self::Local(local_path(location)?.into()))
     }
 
-    pub fn backends(&self, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
-        let backend: Arc<dyn WriteBackend> = match self {
-            Self::Rest(url) => Arc::new(
+    pub fn backends(&self, options: &BackendOptions) -> Result<RepositoryBackends> {
+        let backend: Arc<dyn WriteBackend> = match (self, options) {
+            (Self::Rest(url), BackendOptions::Rest(options)) => Arc::new(
                 RestBackend::new(url.as_str(), options).map_err(|e| anyhow!(e.display_log()))?,
             ),
-            Self::Local(path) => Arc::new(local_backend(path, options)?),
+            (Self::Local(path), BackendOptions::Local(options)) => {
+                Arc::new(local_backend(path, options)?)
+            }
+            _ => {
+                return Err(anyhow!(
+                    "repository options do not match the repository backend"
+                ));
+            }
         };
         Ok(RepositoryBackends::new(backend))
     }
 
     /// Repository existence, classified for exit codes (docs/design.md §7).
-    pub fn probe(&self, options: &BTreeMap<String, String>) -> Result<(), (Exit, String)> {
-        match self {
-            Self::Rest(url) => match probe_config(url.as_str(), options) {
-                Probe::Exists => Ok(()),
-                Probe::Missing => Err((
-                    Exit::RepoMissing,
-                    format!(
-                        "repository {} does not exist (404 on config)",
-                        redact(url.as_str())
-                    ),
-                )),
-                Probe::Denied(s) => {
-                    Err((Exit::Fatal, format!("repository access denied (HTTP {s})")))
+    pub fn probe(&self, options: &BackendOptions) -> Result<(), (Exit, String)> {
+        match (self, options) {
+            (Self::Rest(url), BackendOptions::Rest(options)) => {
+                match probe_config(url.as_str(), options) {
+                    Probe::Exists => Ok(()),
+                    Probe::Missing => Err((
+                        Exit::RepoMissing,
+                        format!(
+                            "repository {} does not exist (404 on config)",
+                            redact(url.as_str())
+                        ),
+                    )),
+                    Probe::Denied(s) => {
+                        Err((Exit::Fatal, format!("repository access denied (HTTP {s})")))
+                    }
+                    Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
                 }
-                Probe::Other(e) => Err((Exit::Fatal, format!("repository probe failed: {e}"))),
-            },
-            Self::Local(path) => {
+            }
+            (Self::Local(path), BackendOptions::Local(options)) => {
                 let backend =
                     local_backend(path, options).map_err(|e| (Exit::Fatal, e.to_string()))?;
                 let configs = backend
@@ -84,18 +108,26 @@ impl RepoLocation {
                 }
                 Ok(())
             }
+            _ => Err((
+                Exit::Fatal,
+                "repository options do not match the repository backend".into(),
+            )),
         }
     }
 }
 
-fn local_backend(path: &Path, options: &BTreeMap<String, String>) -> Result<LocalBackend> {
+fn local_backend(path: &Path, options: &LocalOptions) -> Result<LocalBackend> {
     let path = path
         .to_str()
         .ok_or_else(|| anyhow!("local repository path must be valid UTF-8"))?;
-    LocalBackend::new(path, options.clone()).map_err(|e| anyhow!(e.display_log()))
+    let hooks = LocalHooks {
+        post_create_command: options.post_create_command.clone(),
+        post_delete_command: options.post_delete_command.clone(),
+    };
+    LocalBackend::new(path, hooks).map_err(|e| anyhow!(e.display_log()))
 }
 
-pub fn backends(url: &str, options: &BTreeMap<String, String>) -> Result<RepositoryBackends> {
+pub fn backends(url: &str, options: &BackendOptions) -> Result<RepositoryBackends> {
     RepoLocation::parse(url)?.backends(options)
 }
 
@@ -133,8 +165,8 @@ pub fn classify(e: &RusticError) -> Exit {
 
 pub fn open<P: ProgressBars>(
     url: &str,
-    options: &BTreeMap<String, String>,
-    password: &str,
+    options: &BackendOptions,
+    password: &[u8],
     cache_dir: Option<PathBuf>,
     pb: P,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
@@ -191,7 +223,7 @@ mod tests {
 
     #[test]
     fn unsupported_schemes_are_rejected() {
-        let options = BTreeMap::new();
+        let options = BackendOptions::Local(LocalOptions::default());
         for url in ["s3:bucket", "s3:/bucket", "s3://bucket", "repo:daily"] {
             assert!(RepoLocation::parse(url).is_err());
             assert!(backends(url, &options).is_err());
@@ -214,7 +246,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("repo");
         let location = RepoLocation::Local(path.clone());
-        let options = BTreeMap::new();
+        let options = BackendOptions::Local(LocalOptions::default());
 
         assert!(matches!(
             location.probe(&options),
@@ -227,7 +259,7 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
 
-        let config = path.join("config");
+        let config = path.join(FileType::CONFIG_NAME);
         std::fs::create_dir_all(&config).unwrap();
         assert!(matches!(location.probe(&options), Err((Exit::Fatal, _))));
 

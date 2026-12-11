@@ -7,7 +7,6 @@
 //! Also [`probe_config`], which keeps the HTTP status that rustic_backend's config probe
 //! throws away (docs/design.md §7).
 
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Once;
 use std::thread::sleep;
@@ -25,7 +24,7 @@ use reqwest::header::{
     TRANSFER_ENCODING,
 };
 use reqwest::{Method, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -42,36 +41,40 @@ pub fn install_tls_provider() {
     });
 }
 
-fn parse_secs(s: &str) -> Option<Duration> {
-    crate::units::parse_duration(s).ok()
+/// Resolved REST settings shared by the probe, clients, and body readers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RestOptions {
+    pub timeout: Duration,
+    pub http_connect_timeout: Option<Duration>,
+    pub retry: usize,
 }
 
-fn client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+impl Default for RestOptions {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+            http_connect_timeout: None,
+            retry: DEFAULT_RETRY,
+        }
+    }
+}
+
+fn client(options: &RestOptions) -> RusticResult<Client> {
     client_with(options, reqwest::redirect::Policy::default())
 }
 
 fn client_with(
-    options: &BTreeMap<String, String>,
+    options: &RestOptions,
     redirects: reqwest::redirect::Policy,
 ) -> RusticResult<Client> {
     install_tls_provider();
     let mut b = Client::builder()
         .user_agent(concat!("hodd/", env!("CARGO_PKG_VERSION")))
-        .timeout(DEFAULT_TIMEOUT)
+        .timeout(options.timeout)
         .redirect(redirects);
-    for (k, v) in options {
-        match k.as_str() {
-            "timeout" => match parse_secs(v) {
-                Some(d) => b = b.timeout(d),
-                None => warn!("cannot use timeout `{v}`"),
-            },
-            "http-connect-timeout" => match parse_secs(v) {
-                Some(d) => b = b.connect_timeout(d),
-                None => warn!("cannot use http-connect-timeout `{v}`"),
-            },
-            "retry" => {}
-            other => warn!("unknown repository option `{other}` ignored"),
-        }
+    if let Some(timeout) = options.http_connect_timeout {
+        b = b.connect_timeout(timeout);
     }
     b.build().map_err(|e| {
         RusticError::with_source(ErrorKind::Backend, "building the HTTP client failed", e)
@@ -163,16 +166,15 @@ pub enum Probe {
 }
 
 /// hodd's own repository probe: only a definitive 404 means "missing" (exit 10).
-pub fn probe_config(url: &str, options: &BTreeMap<String, String>) -> Probe {
+pub fn probe_config(url: &str, options: &RestOptions) -> Probe {
     let probe = || -> RusticResult<Probe> {
         let url = normalise(url)?;
-        let retries = retry_count(options)?;
         let client = client(options)?;
         let endpoint = Endpoint::new(url, &client)?;
-        let url = endpoint.url.join("config").map_err(|e| {
+        let url = endpoint.url.join(FileType::CONFIG_NAME).map_err(|e| {
             RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
         })?;
-        let result = retry(retries, || {
+        let result = retry(options.retry, || {
             endpoint
                 .request(&client, Method::HEAD, url.clone())
                 .send()?
@@ -492,6 +494,7 @@ fn read_file_body(
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
+            body.check_deadline().map_err(Attempt::Body)?;
             break;
         }
         if body.over_limit() {
@@ -752,6 +755,7 @@ fn body_differs(
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
+            body.check_deadline().map_err(Attempt::Body)?;
             return Ok((pos != content.len()).then(|| (pos, Vec::new())));
         }
         if content.get(pos..pos + n) != Some(&body.chunk[..n]) {
@@ -829,21 +833,6 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
     }
 }
 
-fn retry_count(options: &BTreeMap<String, String>) -> RusticResult<usize> {
-    match options.get("retry").map(String::as_str) {
-        None | Some("default") => Ok(DEFAULT_RETRY),
-        Some("false" | "off") => Ok(0),
-        Some(v) => v.parse().map_err(|e| {
-            RusticError::with_source(
-                ErrorKind::InvalidInput,
-                "invalid value `{value}` for option `retry`",
-                e,
-            )
-            .attach_context("value", v.to_string())
-        }),
-    }
-}
-
 /// Retries transient failures with exponential backoff from 1 s.
 /// A retried POST that the server already stored answers 403 under
 /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
@@ -872,19 +861,15 @@ fn retry<T, E: Transient + std::fmt::Display>(
 }
 
 impl RestBackend {
-    pub fn new(url: &str, options: &BTreeMap<String, String>) -> RusticResult<Self> {
+    pub fn new(url: &str, options: &RestOptions) -> RusticResult<Self> {
         let url = normalise(url)?;
-        let retries = retry_count(options)?;
         let client = client(options)?;
         Ok(Self {
             endpoint: Endpoint::new(url, &client)?,
             client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
-            retries,
-            timeout: options
-                .get("timeout")
-                .and_then(|v| parse_secs(v))
-                .unwrap_or(DEFAULT_TIMEOUT),
+            retries: options.retry,
+            timeout: options.timeout,
         })
     }
 
@@ -930,7 +915,7 @@ impl RestBackend {
 
     fn url(&self, tpe: FileType, id: &Id) -> RusticResult<Url> {
         let path = if tpe == FileType::Config {
-            "config".to_string()
+            FileType::CONFIG_NAME.to_string()
         } else {
             format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
         };
@@ -1363,7 +1348,10 @@ mod tests {
 
     #[test]
     fn probe_classifies_status() {
-        let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
+        let options = RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        };
         for (status, expected, requests) in [
             ("404 Not Found", Probe::Missing, 1),
             ("401 Unauthorized", Probe::Denied(401), 1),
@@ -1384,7 +1372,10 @@ mod tests {
     #[test]
     fn append_only_403_on_write_is_not_retried() {
         let (url, rx) = server("403 Forbidden");
-        let opts = BTreeMap::from([("retry".to_string(), "3".to_string())]);
+        let opts = RestOptions {
+            retry: 3,
+            ..RestOptions::default()
+        };
         let be = RestBackend::new(&url, &opts).unwrap();
         let mut content = BytesList::from(vec![1u8; 1000]);
         content.add(Bytes::from(vec![2u8; 24]));
@@ -1402,7 +1393,10 @@ mod tests {
     /// number of requests made.
     fn read_range(reply: &str) -> (RusticResult<Bytes>, usize) {
         let (url, rx) = serve(reply.to_string());
-        let opts = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let opts = RestOptions {
+            retry: 2,
+            ..RestOptions::default()
+        };
         let be = RestBackend::new(&url, &opts).unwrap();
         let read = be.read_partial(FileType::Pack, &Id::default(), false, 2, 4);
         let reqs: Vec<_> = rx.try_iter().collect();
@@ -1484,10 +1478,11 @@ mod tests {
     /// requests made.
     fn read_file_with<T>(reply: &str, read: impl FnOnce(&RestBackend) -> T) -> (T, usize) {
         let (url, rx) = serve(reply.to_string());
-        let opts = BTreeMap::from([
-            ("retry".to_string(), "2".to_string()),
-            ("timeout".to_string(), "5s".to_string()),
-        ]);
+        let opts = RestOptions {
+            retry: 2,
+            timeout: Duration::from_secs(5),
+            ..RestOptions::default()
+        };
         let be = RestBackend::new(&url, &opts).unwrap();
         let read = read(&be);
         let reqs: Vec<_> = rx.try_iter().collect();
@@ -1604,10 +1599,11 @@ mod tests {
             )
         };
         let (url, rx) = serve(reply);
-        let opts = BTreeMap::from([
-            ("retry".to_string(), "1".to_string()),
-            ("timeout".to_string(), "5s".to_string()),
-        ]);
+        let opts = RestOptions {
+            retry: 1,
+            timeout: Duration::from_secs(5),
+            ..RestOptions::default()
+        };
         let be = RestBackend::new(&url, &opts).unwrap();
         let listed = be.list_with_size(FileType::Snapshot);
         let reqs: Vec<_> = rx.try_iter().collect();
@@ -1661,7 +1657,10 @@ mod tests {
     /// is acknowledged when `reply` is a 200) and reads it back.
     fn publish(reply: &str) -> RusticResult<()> {
         let (url, _rx) = serve(reply.to_string());
-        let opts = BTreeMap::from([("retry".to_string(), "0".to_string())]);
+        let opts = RestOptions {
+            retry: 0,
+            ..RestOptions::default()
+        };
         let be = RestBackend::new(&url, &opts).unwrap();
         be.write_new(
             FileType::Snapshot,
@@ -1683,10 +1682,24 @@ mod tests {
 
     #[test]
     fn read_partial_refuses_an_empty_range() {
-        let be = RestBackend::new("http://127.0.0.1:9/repo/", &BTreeMap::new()).unwrap();
+        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default()).unwrap();
         assert!(
             be.read_partial(FileType::Pack, &Id::default(), false, 0, 0)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn file_urls_follow_the_rest_layout() {
+        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default()).unwrap();
+        assert_eq!(
+            be.url(FileType::Config, &Id::default()).unwrap().as_str(),
+            "http://127.0.0.1:9/repo/config"
+        );
+        let id = Id::default();
+        assert_eq!(
+            be.url(FileType::Pack, &id).unwrap().as_str(),
+            format!("http://127.0.0.1:9/repo/data/{}", id.to_hex().as_str())
         );
     }
 
@@ -1698,7 +1711,7 @@ mod tests {
             "https://example.test/team%2Fdb/?token=secret#anchor"
         );
         assert_eq!(
-            url.join("config").unwrap().as_str(),
+            url.join(FileType::CONFIG_NAME).unwrap().as_str(),
             "https://example.test/team%2Fdb/config"
         );
         let url = normalise("https://example.test/db/?token=secret#anchor").unwrap();
@@ -1707,12 +1720,16 @@ mod tests {
 
     #[test]
     fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() {
-        let options = BTreeMap::new();
+        let options = RestOptions::default();
         let client = client(&options).unwrap();
         let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor").unwrap();
         let endpoint = Endpoint::new(url, &client).unwrap();
         let request = endpoint
-            .request(&client, Method::HEAD, endpoint.url.join("config").unwrap())
+            .request(
+                &client,
+                Method::HEAD,
+                endpoint.url.join(FileType::CONFIG_NAME).unwrap(),
+            )
             .build()
             .unwrap();
         assert_eq!(request.url().as_str(), "https://example.test/db/config");
@@ -1725,7 +1742,7 @@ mod tests {
     fn probe_rejects_undecodable_userinfo_without_exposing_it() {
         let (url, rx) = server("200 OK");
         let url = url.replacen("http://", "http://%FF:password-marker@", 1);
-        let Probe::Other(message) = probe_config(&url, &BTreeMap::new()) else {
+        let Probe::Other(message) = probe_config(&url, &RestOptions::default()) else {
             panic!("the probe accepted invalid userinfo");
         };
         assert!(message.contains("Invalid REST repository URL userinfo"));

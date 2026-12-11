@@ -64,10 +64,13 @@ pub(crate) enum LiveRead {
     Failed { marked: Option<Bytes> },
 }
 
-#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
 fn not_in_index(id: TreeId) -> Box<RusticError> {
     RusticError::new(
-        ErrorKind::Internal,
+        ErrorKind::RepositoryDamage,
         "Tree ID `{tree_id}` not found in index",
     )
     .attach_context("tree_id", id.to_string())
@@ -179,16 +182,13 @@ impl Tree {
     }
 
     fn from_json(data: &[u8]) -> RusticResult<Self> {
-        let tree = serde_json::from_slice(data).map_err(|err| {
+        serde_json::from_slice(data).map_err(|err| {
             RusticError::with_source(
-                ErrorKind::Internal,
+                ErrorKind::RepositoryDamage,
                 "Failed to deserialize tree from JSON.",
                 err,
             )
-            .ask_report()
-        })?;
-
-        Ok(tree)
+        })
     }
 
     /// Creates a new node from a path.
@@ -216,17 +216,15 @@ impl Tree {
         for p in path.components() {
             if let Some(p) = comp_to_osstr(p).map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Internal,
+                    ErrorKind::InvalidInput,
                     "Failed to convert Path component `{path}` to OsString.",
                     err,
                 )
                 .attach_context("path", path.display().to_string())
-                .ask_report()
             })? {
                 let id = node.subtree.ok_or_else(|| {
-                    RusticError::new(ErrorKind::Internal, "Node `{node}` is not a directory.")
+                    RusticError::new(ErrorKind::InvalidInput, "Node `{node}` is not a directory.")
                         .attach_context("node", p.to_string_lossy())
-                        .ask_report()
                 })?;
                 let tree = Self::from_backend(be, index, id)?;
                 node = tree
@@ -234,9 +232,11 @@ impl Tree {
                     .into_iter()
                     .find(|node| node.name() == p)
                     .ok_or_else(|| {
-                        RusticError::new(ErrorKind::Internal, "Node `{node}` not found in tree.")
-                            .attach_context("node", p.to_string_lossy())
-                            .ask_report()
+                        RusticError::new(
+                            ErrorKind::InvalidInput,
+                            "Node `{node}` not found in tree.",
+                        )
+                        .attach_context("node", p.to_string_lossy())
                     })?;
             }
         }

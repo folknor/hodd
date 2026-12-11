@@ -141,26 +141,52 @@ pub enum WriterState {
 impl WriterState {
     /// From the raw `VSS_WRITER_STATE` value.
     pub fn from_raw(v: i32) -> Self {
+        use crate::hresult_names::*;
         use WriterState::*;
         match v {
-            0 => Unknown,
-            1 => Stable,
-            2 => WaitingForFreeze,
-            3 => WaitingForThaw,
-            4 => WaitingForPostSnapshot,
-            5 => WaitingForBackupComplete,
-            6 => FailedAtIdentify,
-            7 => FailedAtPrepareBackup,
-            8 => FailedAtPrepareSnapshot,
-            9 => FailedAtFreeze,
-            10 => FailedAtThaw,
-            11 => FailedAtPostSnapshot,
-            12 => FailedAtBackupComplete,
-            13 => FailedAtPreRestore,
-            14 => FailedAtPostRestore,
-            15 => FailedAtBackupShutdown,
+            VSS_WS_UNKNOWN => Unknown,
+            VSS_WS_STABLE => Stable,
+            VSS_WS_WAITING_FOR_FREEZE => WaitingForFreeze,
+            VSS_WS_WAITING_FOR_THAW => WaitingForThaw,
+            VSS_WS_WAITING_FOR_POST_SNAPSHOT => WaitingForPostSnapshot,
+            VSS_WS_WAITING_FOR_BACKUP_COMPLETE => WaitingForBackupComplete,
+            VSS_WS_FAILED_AT_IDENTIFY => FailedAtIdentify,
+            VSS_WS_FAILED_AT_PREPARE_BACKUP => FailedAtPrepareBackup,
+            VSS_WS_FAILED_AT_PREPARE_SNAPSHOT => FailedAtPrepareSnapshot,
+            VSS_WS_FAILED_AT_FREEZE => FailedAtFreeze,
+            VSS_WS_FAILED_AT_THAW => FailedAtThaw,
+            VSS_WS_FAILED_AT_POST_SNAPSHOT => FailedAtPostSnapshot,
+            VSS_WS_FAILED_AT_BACKUP_COMPLETE => FailedAtBackupComplete,
+            VSS_WS_FAILED_AT_PRE_RESTORE => FailedAtPreRestore,
+            VSS_WS_FAILED_AT_POST_RESTORE => FailedAtPostRestore,
+            VSS_WS_FAILED_AT_BACKUPSHUTDOWN => FailedAtBackupShutdown,
             other => Other(other),
         }
+    }
+}
+
+// These spellings are used in hodd's status.json.
+impl fmt::Display for WriterState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown",
+            Self::Stable => "stable",
+            Self::WaitingForFreeze => "waiting-for-freeze",
+            Self::WaitingForThaw => "waiting-for-thaw",
+            Self::WaitingForPostSnapshot => "waiting-for-post-snapshot",
+            Self::WaitingForBackupComplete => "waiting-for-backup-complete",
+            Self::FailedAtIdentify => "failed-at-identify",
+            Self::FailedAtPrepareBackup => "failed-at-prepare-backup",
+            Self::FailedAtPrepareSnapshot => "failed-at-prepare-snapshot",
+            Self::FailedAtFreeze => "failed-at-freeze",
+            Self::FailedAtThaw => "failed-at-thaw",
+            Self::FailedAtPostSnapshot => "failed-at-post-snapshot",
+            Self::FailedAtBackupComplete => "failed-at-backup-complete",
+            Self::FailedAtPreRestore => "failed-at-pre-restore",
+            Self::FailedAtPostRestore => "failed-at-post-restore",
+            Self::FailedAtBackupShutdown => "failed-at-backup-shutdown",
+            Self::Other(raw) => return write!(f, "other({raw})"),
+        })
     }
 }
 
@@ -353,6 +379,18 @@ pub enum StatusReport {
     Unavailable(Error),
 }
 
+impl fmt::Display for StatusReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCollected => f.write_str("writer status not collected"),
+            Self::Collected(statuses) => {
+                write!(f, "collected {} writer status record(s)", statuses.len())
+            }
+            Self::Unavailable(error) => write!(f, "writer status unavailable: {error}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeletionOutcome {
     Deleted {
@@ -365,6 +403,29 @@ pub enum DeletionOutcome {
     },
     /// e.g. the worker was lost or panicked before deleting.
     NotAttempted,
+}
+
+impl fmt::Display for DeletionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deleted { deleted } => write!(f, "deleted {deleted} shadow copy/copies"),
+            Self::Partial {
+                hr,
+                deleted,
+                first_undeleted,
+            } => {
+                write!(
+                    f,
+                    "shadow copy deletion incomplete: {hr} (deleted {deleted})"
+                )?;
+                if let Some(id) = first_undeleted {
+                    write!(f, ", first undeleted {id}")?;
+                }
+                Ok(())
+            }
+            Self::NotAttempted => f.write_str("shadow copy deletion not attempted"),
+        }
+    }
 }
 
 /// Outcome of [`SnapshotSet::complete`](crate::SnapshotSet).

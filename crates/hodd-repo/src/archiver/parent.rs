@@ -373,7 +373,11 @@ mod tests {
             false,
         );
         let tmp = tempfile::tempdir().unwrap();
-        let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap(), []).unwrap();
+        let backend = crate::backends::LocalBackend::new(
+            tmp.path().to_str().unwrap(),
+            crate::backends::LocalHooks::default(),
+        )
+        .unwrap();
         let backends = crate::RepositoryBackends::new(Arc::new(backend));
         let repo = crate::Repository::new(
             &crate::RepositoryOptions::default().no_cache(true),

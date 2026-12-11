@@ -8,7 +8,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use dirs::cache_dir;
 use lockable::LockPool;
 use log::{trace, warn};
 
@@ -16,7 +15,7 @@ use crate::{
     backend::{
         AtomicFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
         check_id,
-        layout::{STALE_TEMP_AGE, ensure_shard_dir, list_files, remove_stale_cache_temps},
+        layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
     crypto::hasher::Hasher,
@@ -73,6 +72,68 @@ impl CachedBackend {
             lock_pool,
         })
     }
+
+    fn read_full_cached(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        limit: u32,
+        verify_store: bool,
+    ) -> RusticResult<Bytes> {
+        let from_store = || {
+            if verify_store {
+                self.be.read_full_verified_at_most(tpe, id, limit)
+            } else {
+                self.be.read_full_at_most(tpe, id, limit)
+            }
+        };
+        if !tpe.admits_cache(true) {
+            return from_store();
+        }
+        let from_cache = || match self.cache.read_full_at_most(tpe, id, limit) {
+            Ok(Some(data)) => verify_file_id(tpe, id, &data).map(|()| Some(data)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
+        // A full read has no pack hint. A verified existing pack is usable, but a
+        // miss cannot admit another pack without knowing its blob type.
+        match from_cache() {
+            Ok(Some(data)) => return Ok(data),
+            result if !tpe.admits_cache(false) => {
+                let cached_failure = result.err();
+                if let Some(err) = &cached_failure {
+                    warn!(
+                        "cached {tpe:?},{id} is unusable, reading it from the repository: {}",
+                        err.display_log()
+                    );
+                }
+                return from_store()
+                    .map_err(|err| with_cached_failure(err, cached_failure.as_deref()));
+            }
+            _ => {}
+        }
+        // Under the lock, look again: another thread may have refilled it meanwhile.
+        let _guard = self.lock_pool.blocking_lock(*id);
+        let cached_failure = match from_cache() {
+            Ok(Some(data)) => return Ok(data),
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
+        if let Some(err) = &cached_failure {
+            warn!(
+                "cached {tpe:?},{id} is unusable, reading it from the repository: {}",
+                err.display_log()
+            );
+        }
+        let data = self
+            .be
+            .read_full_at_most(tpe, id, limit)
+            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+        verify_file_id(tpe, id, &data)
+            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+        self.publish(tpe, id, &data);
+        Ok(data)
+    }
 }
 
 impl ReadBackend for CachedBackend {
@@ -97,7 +158,7 @@ impl ReadBackend for CachedBackend {
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         let list = self.be.list_with_size(tpe)?;
 
-        if tpe.is_cacheable()
+        if tpe.admits_cache(true)
             && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
         {
             warn!(
@@ -128,12 +189,7 @@ impl ReadBackend for CachedBackend {
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        if tpe.is_cacheable() {
-            // Never serve or cache unverified data under a content id.
-            self.read_full_verified_at_most(tpe, id, limit)
-        } else {
-            self.be.read_full_at_most(tpe, id, limit)
-        }
+        self.read_full_cached(tpe, id, limit, false)
     }
 
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
@@ -170,39 +226,7 @@ impl ReadBackend for CachedBackend {
         id: &Id,
         limit: u32,
     ) -> RusticResult<Bytes> {
-        if !tpe.is_cacheable() {
-            return self.be.read_full_verified_at_most(tpe, id, limit);
-        }
-        let from_cache = || match self.cache.read_full_at_most(tpe, id, limit) {
-            Ok(Some(data)) => verify_file_id(tpe, id, &data).map(|()| Some(data)),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        };
-        // Hits are read without the lock: publishing is an atomic replace.
-        if let Ok(Some(data)) = from_cache() {
-            return Ok(data);
-        }
-        // Under the lock, look again: another thread may have refilled it meanwhile.
-        let _guard = self.lock_pool.blocking_lock(*id);
-        let cached_failure = match from_cache() {
-            Ok(Some(data)) => return Ok(data),
-            Ok(None) => None,
-            Err(err) => Some(err),
-        };
-        if let Some(err) = &cached_failure {
-            warn!(
-                "cached {tpe:?},{id} is unusable, reading it from the repository: {}",
-                err.display_log()
-            );
-        }
-        let data = self
-            .be
-            .read_full_at_most(tpe, id, limit)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        verify_file_id(tpe, id, &data)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        self.publish(tpe, id, &data);
-        Ok(data)
+        self.read_full_cached(tpe, id, limit, true)
     }
 
     /// Reads a range through `check`, from the cache if the cached range passes it.
@@ -220,7 +244,7 @@ impl ReadBackend for CachedBackend {
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
     ) -> RusticResult<Bytes> {
-        if !(cacheable || tpe.is_cacheable()) {
+        if !tpe.admits_cache(cacheable) {
             return self
                 .be
                 .read_partial_checked(tpe, id, cacheable, offset, length, check);
@@ -266,11 +290,8 @@ impl ReadBackend for CachedBackend {
         // A store copy that fails its id is refused as a whole, even if the requested
         // range would pass `check`: the caller's check is not required to prove anything.
         // The temporary file is dropped, and so removed, unpublished.
-        // (the config has a fixed name and is exempt, as in `verify_file_id`)
-        if tpe != FileType::Config {
-            check_id(tpe, id, fill.hasher.finalize())
-                .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        }
+        check_id(tpe, id, fill.hasher.finalize())
+            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
         if let Some(file) = fill.file.take()
             && let Err(err) = self.cache.commit(tpe, id, file)
         {
@@ -374,7 +395,10 @@ impl CachedBackend {
 }
 
 /// Adds the failure of the cached copy to the error of the store copy.
-#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
 fn with_cached_failure(err: Box<RusticError>, cached: Option<&RusticError>) -> Box<RusticError> {
     match cached {
         Some(cached) => err.append_guidance_line(format!(
@@ -410,7 +434,7 @@ impl WriteBackend for CachedBackend {
         cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        if !(cacheable || tpe.is_cacheable()) {
+        if !tpe.admits_cache(cacheable) {
             return self.be.write_bytes(tpe, id, cacheable, content);
         }
         self.be.write_bytes(tpe, id, cacheable, content.clone())?;
@@ -435,14 +459,14 @@ impl WriteBackend for CachedBackend {
 
     /// Removes the given file.
     ///
-    /// If the file is cacheable, it will also be removed from the cache.
+    /// Evicts any copy the cache could have admitted, regardless of this call's hint.
     ///
     /// # Arguments
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-        if cacheable || tpe.is_cacheable() {
+        if tpe.admits_cache(true) {
             let _guard = self.lock_pool.blocking_lock(*id);
             if let Err(err) = self.cache.remove(tpe, id) {
                 warn!(
@@ -465,8 +489,6 @@ pub struct Cache {
 impl Cache {
     /// Creates a new [`Cache`] with the given id.
     ///
-    /// If no path is given, the cache will be created in the default cache directory.
-    ///
     /// # Arguments
     ///
     /// * `id` - The id of the cache.
@@ -474,22 +496,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// * If no path is given and the default cache directory could not be determined.
     /// * If the cache directory could not be created.
-    pub fn new(id: RepositoryId, path: Option<PathBuf>) -> RusticResult<Self> {
-        let mut path = if let Some(p) = path {
-            p
-        } else {
-            let mut dir = cache_dir().ok_or_else(||
-                RusticError::new(
-                    ErrorKind::Backend,
-                    "Cache directory could not be determined, please set the environment variable XDG_CACHE_HOME or HOME!" 
-                )
-            )?;
-            dir.push("rustic");
-            dir
-        };
-
+    pub fn new(id: RepositoryId, mut path: PathBuf) -> RusticResult<Self> {
         fs::create_dir_all(&path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -523,7 +531,7 @@ impl Cache {
         })?;
 
         // Best-effort eviction of temporary files of killed writers: nothing else ever
-        // removes them, and the per-type purge does not cover cached packs.
+        // removes them.
         remove_stale_cache_temps(&path, STALE_TEMP_AGE);
 
         Ok(Self { path })
@@ -548,8 +556,7 @@ impl Cache {
     /// * `id` - The id of the directory.
     #[must_use]
     pub fn dir(&self, tpe: FileType, id: &Id) -> PathBuf {
-        let hex_id = id.to_hex();
-        self.path.join(tpe.dirname()).join(&hex_id[0..2])
+        RepoLayout::Cache.file_dir(&self.path, tpe, id)
     }
 
     /// Returns the path to the given file.
@@ -560,16 +567,12 @@ impl Cache {
     /// * `id` - The id of the file.
     #[must_use]
     pub fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
-        let hex_id = id.to_hex();
-        self.path
-            .join(tpe.dirname())
-            .join(&hex_id[0..2])
-            .join(hex_id)
+        RepoLayout::Cache.file_path(&self.path, tpe, id)
     }
 
     /// Lists all files with their size of the given type.
     ///
-    /// Strict like the repository listing ([`list_files`]): a cache folder that cannot be
+    /// Strict like the repository listing ([`RepoLayout::list`]): a cache folder that cannot be
     /// read, or a file whose size cannot be, is an error rather than a short list or a size
     /// of 0, so [`Cache::remove_not_in_list`] never removes a file on a failed observation.
     ///
@@ -581,7 +584,8 @@ impl Cache {
     ///
     /// * If the cache directory could not be listed completely.
     pub fn list_with_size(&self, tpe: FileType) -> RusticResult<HashMap<Id, u32>> {
-        Ok(list_files(&self.path.join(tpe.dirname()), tpe, true, true)?
+        Ok(RepoLayout::Cache
+            .list(&self.path, tpe, true)?
             .into_iter()
             .collect())
     }
@@ -804,7 +808,7 @@ impl Cache {
         let filename = self.path(tpe, id);
         write_atomically(
             &dir,
-            id.to_hex().as_str(),
+            &RepoLayout::Cache.filename(tpe, id),
             &filename,
             content.clone().reader(),
             None,
@@ -816,7 +820,7 @@ impl Cache {
     /// Creates the directory of the given file if it does not exist, and returns it.
     fn create_dir(&self, tpe: FileType, id: &Id) -> RusticResult<PathBuf> {
         let dir = self.dir(tpe, id);
-        let type_dir = self.path.join(tpe.dirname());
+        let type_dir = RepoLayout::Cache.type_dir(&self.path, tpe);
         fs::create_dir_all(&type_dir).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
@@ -841,7 +845,10 @@ impl Cache {
     ///
     /// * If the temporary file could not be created.
     fn begin_write(&self, tpe: FileType, id: &Id) -> RusticResult<AtomicFile> {
-        AtomicFile::new(&self.create_dir(tpe, id)?, id.to_hex().as_str())
+        AtomicFile::new(
+            &self.create_dir(tpe, id)?,
+            &RepoLayout::Cache.filename(tpe, id),
+        )
     }
 
     /// Publishes a file started with [`Cache::begin_write`], replacing any cached copy.
@@ -893,11 +900,7 @@ mod tests {
 
     fn cache() -> (tempfile::TempDir, Cache) {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(
-            RepositoryId::from(Id::random()),
-            Some(dir.path().to_path_buf()),
-        )
-        .unwrap();
+        let cache = Cache::new(RepositoryId::from(Id::random()), dir.path().to_path_buf()).unwrap();
         (dir, cache)
     }
 
@@ -944,6 +947,43 @@ mod tests {
         let err = be.read_full_verified(FileType::Index, &id).unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Index, &id).unwrap(), None);
+    }
+
+    #[test]
+    fn full_pack_reads_use_an_existing_copy_without_filling_on_a_miss() {
+        let (_dir, cache) = cache();
+        let pack = Bytes::from_static(b"a pack");
+        let id = hash(&pack);
+        let be = cached(&cache, pack.clone(), 1);
+
+        assert_eq!(be.read_full(FileType::Pack, &id).unwrap(), pack);
+        assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
+
+        cache
+            .write_bytes(FileType::Pack, &id, &pack.clone().into())
+            .unwrap();
+        assert_eq!(be.read_full(FileType::Pack, &id).unwrap(), pack);
+    }
+
+    #[test]
+    fn pack_listing_evicts_a_cached_pack_missing_from_the_store() {
+        let (_dir, cache) = cache();
+        let pack = Bytes::from_static(b"a pack");
+        let id = hash(&pack);
+        cache
+            .write_bytes(FileType::Pack, &id, &pack.into())
+            .unwrap();
+
+        let mut mock = MockBackend::new();
+        _ = mock
+            .expect_list_with_size()
+            .withf(|tpe| *tpe == FileType::Pack)
+            .once()
+            .returning(|_| Ok(Vec::new()));
+        let be = CachedBackend::new_cache(Arc::new(mock), cache.clone());
+
+        assert_eq!(be.list_with_size(FileType::Pack).unwrap(), Vec::new());
+        assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
     }
 
     #[test]
@@ -1097,7 +1137,7 @@ mod tests {
     #[test]
     fn concurrent_writes_of_one_file_all_succeed_and_leave_the_content() {
         let (_dir, cache) = cache();
-        let content: Bytes = (0..1 << 20)
+        let content: Bytes = (0..crate::units::MIB_U32)
             .map(|i: u32| (i % 251) as u8)
             .collect::<Vec<_>>()
             .into();

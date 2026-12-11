@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use jiff::ZonedDateTime;
 use rand::{Rng, rng};
@@ -240,7 +240,7 @@ impl KeyFile {
 ///
 /// This is used to verify the integrity of the key
 #[serde_as]
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Mac {
     /// The key used for the mac
     #[serde_as(as = "Base64")]
@@ -251,17 +251,29 @@ pub struct Mac {
     pub r: Vec<u8>,
 }
 
+impl fmt::Debug for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mac([redacted])")
+    }
+}
+
 /// The master key of a [`Key`]
 ///
 /// This is used to encrypt the key
 #[serde_as]
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct MasterKey {
     /// The mac of the key
     pub mac: Mac,
     /// The encrypted key
     #[serde_as(as = "Base64")]
     pub encrypt: Vec<u8>,
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey([redacted])")
+    }
 }
 
 impl Default for MasterKey {
@@ -481,7 +493,7 @@ mod tests {
     use super::*;
     use crate::{
         backend::{MockBackend, WriteBackend},
-        backends::LocalBackend,
+        backends::{LocalBackend, LocalHooks},
         crypto::hasher::hash,
     };
 
@@ -500,12 +512,12 @@ mod tests {
     }
 
     /// A key file for `master` under `passwd`, with cheap scrypt parameters.
-    fn keyfile(master: Key, passwd: &str) -> KeyFile {
+    fn keyfile(master: Key, passwd: impl AsRef<[u8]>) -> KeyFile {
         let mut salt = vec![0; constants::SALT_LEN];
         rng().fill_bytes(&mut salt);
         let params = Params::new(4, 8, 1).unwrap();
         let mut user_key = [0; 64];
-        scrypt::scrypt(passwd.as_bytes(), &salt, &params, &mut user_key).unwrap();
+        scrypt::scrypt(passwd.as_ref(), &salt, &params, &mut user_key).unwrap();
         let json = serde_json::to_vec(&MasterKey::from_key(master)).unwrap();
         KeyFile {
             hostname: None,
@@ -518,6 +530,22 @@ mod tests {
             data: Key::from_slice(&user_key).encrypt_data(&json).unwrap(),
             salt,
         }
+    }
+
+    #[test]
+    fn opens_keyfile_with_non_utf8_password() {
+        use crate::repository::credentials::Credentials;
+
+        let master = Key::new();
+        let password = b"plain\xffpassword";
+        let file = keyfile(master, password);
+        let Credentials::Password(password) = Credentials::password(password) else {
+            unreachable!();
+        };
+        let Unwrapped::Opened(opened) = file.unwrap_master_key(&password).unwrap() else {
+            panic!("password bytes should open the key file");
+        };
+        assert_eq!(opened.to_keys(), master.to_keys());
     }
 
     fn store(be: &Arc<dyn WriteBackend>, keyfile: &KeyFile) -> Id {
@@ -536,8 +564,9 @@ mod tests {
 
     fn repo() -> Repo {
         let dir = tempfile::tempdir().unwrap();
-        let be: Arc<dyn WriteBackend> =
-            Arc::new(LocalBackend::new(dir.path().to_str().unwrap(), []).unwrap());
+        let be: Arc<dyn WriteBackend> = Arc::new(
+            LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
+        );
         be.create().unwrap();
         let master = Key::new();
         let config = master.encrypt_data(b"{}").unwrap();

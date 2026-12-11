@@ -4,7 +4,7 @@
 use std::{
     fs::{self, DirEntry},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -16,7 +16,65 @@ use crate::{
     id::{Id, constants::HEX_LEN},
 };
 
-#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+/// The filesystem layouts used by the repository and its cache.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RepoLayout {
+    Local,
+    Cache,
+}
+
+impl RepoLayout {
+    pub(crate) fn is_sharded(self, tpe: FileType) -> bool {
+        matches!(self, Self::Cache) || tpe == FileType::Pack
+    }
+
+    pub(crate) fn type_dir(self, root: &Path, tpe: FileType) -> PathBuf {
+        if matches!(self, Self::Local) && tpe == FileType::Config {
+            root.to_path_buf()
+        } else {
+            root.join(tpe.dirname())
+        }
+    }
+
+    pub(crate) fn shard_dir(type_dir: &Path, byte: u8) -> PathBuf {
+        type_dir.join(Id::shard_from_byte(byte))
+    }
+
+    pub(crate) fn file_dir(self, root: &Path, tpe: FileType, id: &Id) -> PathBuf {
+        let dir = self.type_dir(root, tpe);
+        if self.is_sharded(tpe) {
+            dir.join(id.shard())
+        } else {
+            dir
+        }
+    }
+
+    pub(crate) fn filename(self, tpe: FileType, id: &Id) -> String {
+        if matches!(self, Self::Local) && tpe == FileType::Config {
+            FileType::CONFIG_NAME.to_owned()
+        } else {
+            id.to_hex().to_string()
+        }
+    }
+
+    pub(crate) fn file_path(self, root: &Path, tpe: FileType, id: &Id) -> PathBuf {
+        self.file_dir(root, tpe, id).join(self.filename(tpe, id))
+    }
+
+    pub(crate) fn list(
+        self,
+        root: &Path,
+        tpe: FileType,
+        sized: bool,
+    ) -> RusticResult<Vec<(Id, u32)>> {
+        list_files(&self.type_dir(root, tpe), tpe, self.is_sharded(tpe), sized)
+    }
+}
+
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
 fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())
@@ -56,7 +114,7 @@ fn entries(dir: &Path, rd: fs::ReadDir) -> RusticResult<Vec<DirEntry>> {
 /// # Errors
 ///
 /// * As above.
-pub(crate) fn list_files(
+fn list_files(
     dir: &Path,
     tpe: FileType,
     sharded: bool,
@@ -72,10 +130,7 @@ pub(crate) fn list_files(
     }
     for entry in entries(dir, rd)? {
         let name = entry.file_name();
-        let Some(shard) = name
-            .to_str()
-            .filter(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
+        let Some(shard) = name.to_str().filter(|n| is_hex_byte(n)) else {
             continue;
         };
         let path = entry.path();
@@ -162,10 +217,11 @@ pub(crate) fn has_entry_named(dir: &Path, name: &std::ffi::OsStr) -> RusticResul
 }
 
 fn is_shard_name(name: &str) -> bool {
-    name.len() == 2
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    is_hex_byte(name) && !name.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_hex_byte(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn list_flat(
@@ -198,7 +254,7 @@ fn list_flat(
             Err(err) => return Err(io_err("Failed to query the type of `{path}`.", &path, err)),
         }
         if let Some(shard) = shard
-            && &hex[0..2] != shard
+            && id.shard() != shard
         {
             return Err(RusticError::new(
                 ErrorKind::Backend,
@@ -306,7 +362,7 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
     };
     let now = SystemTime::now();
     for tpe in crate::ALL_FILE_TYPES {
-        let tdir = root.join(tpe.dirname());
+        let tdir = RepoLayout::Cache.type_dir(root, tpe);
         if !real_dir(&tdir) {
             continue;
         }

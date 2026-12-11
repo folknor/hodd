@@ -2,6 +2,8 @@
 //!
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
 
+use std::fmt;
+
 pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
 const COLON: u16 = b':' as u16;
@@ -285,6 +287,17 @@ pub enum BlockReason {
     VolumeUnsupported,
     /// The mount point in the parent shadow did not match the live topology.
     MountChanged,
+}
+
+impl fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MountPolicy => "MountPolicy",
+            Self::VolumeSkipped => "VolumeSkipped",
+            Self::VolumeUnsupported => "VolumeUnsupported",
+            Self::MountChanged => "MountChanged",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +666,19 @@ mod tests {
 
     fn err(s: &str) -> PathError {
         parse(&w(s)).expect_err(s)
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn block_reason_display_matches_serde() {
+        for reason in [
+            BlockReason::MountPolicy,
+            BlockReason::VolumeSkipped,
+            BlockReason::VolumeUnsupported,
+            BlockReason::MountChanged,
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), reason.to_string());
+        }
     }
 
     #[test]

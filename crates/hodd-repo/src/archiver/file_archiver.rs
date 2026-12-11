@@ -156,7 +156,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         .ok_or_else(
                             || RusticError::new(
                                 ErrorKind::Internal,
-                                "Failed to unpack tree type optional at `{path}`. Option should contain a value, but contained `None`.",
+                                "Backup traversal did not provide a reader for source file `{path}`.",
                             )
                             .attach_context("path", path.display().to_string())
                             .ask_report(),
@@ -165,7 +165,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         .map_err(|err| {
                             err
                             .overwrite_kind(ErrorKind::InputOutput)
-                            .prepend_guidance_line("Failed to open ReadSourceOpen at `{path}`")
+                            .prepend_guidance_line("Failed to open source file `{path}`")
                             .attach_context("path", path.display().to_string())
                         })?;
 

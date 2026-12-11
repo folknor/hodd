@@ -1,9 +1,9 @@
 //! Windows event log output (docs/design.md §6.4): Application log, one
-//! event per run with the status JSON as the message. The source is registered by
-//! `ps/register-task.ps1` (`New-EventLog`, message file `EventLogMessages.dll`, whose
-//! messages are `%1` for every id).
+//! event per run with the status JSON as the message. The source ([`SOURCE`]) is
+//! registered by `ps/register-task.ps1` (`New-EventLog`, message file
+//! `EventLogMessages.dll`, whose messages are `%1` for every id).
 
-use crate::exit::Exit;
+use crate::exit::{Exit, Outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -15,16 +15,17 @@ pub enum Level {
 /// Event id and level per exit: 1000 ok, 1001 partial, 1003 timeout, 1002 everything else
 /// (failed, interrupted).
 pub fn event_for(exit: Exit) -> (u32, Level) {
-    match exit {
-        Exit::Ok => (1000, Level::Information),
-        Exit::Partial => (1001, Level::Warning),
-        Exit::Timeout => (1003, Level::Error),
-        _ => (1002, Level::Error),
+    match exit.outcome() {
+        Outcome::Complete => (1000, Level::Information),
+        Outcome::Partial => (1001, Level::Warning),
+        Outcome::Timeout => (1003, Level::Error),
+        Outcome::Failed => (1002, Level::Error),
     }
 }
 
-#[cfg(windows)]
-const SOURCE: &str = "hodd";
+/// The Application log event source. `ps/register-task.ps1` registers it under the name
+/// `hodd check-config --event-source` prints.
+pub const SOURCE: &str = "hodd";
 
 /// UTF-16 budget for one insertion string, with room for its terminating NUL.
 #[cfg(any(windows, test))]

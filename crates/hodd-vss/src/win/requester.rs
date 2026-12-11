@@ -223,10 +223,7 @@ fn steps(
     .into_result("PrepareForBackup")?;
     #[cfg(feature = "fault-injection")]
     if opts.fault_injection().fail_after_prepare {
-        return Err(com_err(
-            "fault-injection: after PrepareForBackup",
-            windows_core::HRESULT(0x8000_4005_u32 as i32),
-        ));
+        return Err(com_err("fault-injection: after PrepareForBackup", E_FAIL));
     }
     let mut writers = Vec::new();
     let report = status::check_status(&c, budget, Phase::Prepare);

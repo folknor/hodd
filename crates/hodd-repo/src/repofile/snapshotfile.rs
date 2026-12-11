@@ -17,7 +17,10 @@ use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
 use crate::{
     Id,
-    backend::{FileType, decrypt::DecryptReadBackend},
+    backend::{
+        FileType,
+        decrypt::{DecryptReadBackend, ListedFile},
+    },
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
@@ -587,9 +590,9 @@ impl SnapshotFile {
             .into_par_iter()
             .map(|id| {
                 let id = SnapshotId::from(id);
-                let res = be.get_file_checked::<Self>(&id);
+                let res = be.read_listed::<Self>(id, u32::MAX);
                 p.inc(1);
-                res.map(|file| (id, file)).map_err(|err| {
+                res.map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::Backend,
                         "Could not read snapshot file {id}.",
@@ -600,10 +603,10 @@ impl SnapshotFile {
             })
             .collect::<RusticResult<Vec<_>>>()?;
         let mut listing = SnapshotListing::default();
-        for (id, file) in outcomes {
+        for file in outcomes {
             match file {
-                Ok(snap) => listing.snapshots.push(Self::set_id((id, snap))),
-                Err(err) => listing.unreadable.push((id, err)),
+                ListedFile::Read(id, snap) => listing.snapshots.push(Self::set_id((id, snap))),
+                ListedFile::Unreadable(id, err) => listing.unreadable.push((id, err)),
             }
         }
         Ok(listing)
@@ -850,10 +853,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{
-            MockBackend,
-            decrypt::DecryptBackend,
-        },
+        backend::{MockBackend, decrypt::DecryptBackend},
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };

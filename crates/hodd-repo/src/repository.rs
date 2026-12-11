@@ -50,10 +50,10 @@ mod constants {
 #[setters(into, strip_option)]
 #[non_exhaustive]
 pub struct RepositoryOptions {
-    /// Don't use a cache.
+    /// Disable the on-disk cache even if an explicit directory was supplied.
     pub no_cache: bool,
 
-    /// Use this dir as cache dir instead of the standard cache dir
+    /// Use this directory for the on-disk cache. Defaults to no on-disk cache.
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -246,7 +246,7 @@ impl<S> Repository<S> {
     ///
     /// # Arguments
     ///
-    /// * `password` - The password for the repository's key
+    /// * `password` - The password bytes for the repository's key, used as supplied
     /// * `key_opts` - The options to use for the key
     /// * `config_opts` - The options to use for the config
     ///
@@ -257,11 +257,11 @@ impl<S> Repository<S> {
     /// * If writing fails, or another writer published a config or key first
     pub fn init(
         self,
-        password: &str,
+        password: impl AsRef<[u8]>,
         key_opts: &KeyOptions,
         config_opts: &ConfigOptions,
     ) -> RusticResult<Repository<OpenStatus>> {
-        let (key, config) = commands::init::init(&self, password, key_opts, config_opts)?;
+        let (key, config) = commands::init::init(&self, password.as_ref(), key_opts, config_opts)?;
         self.open_raw(key, config)
     }
 
@@ -282,9 +282,12 @@ impl<S> Repository<S> {
     fn open_raw(mut self, key: Key, config: ConfigFile) -> RusticResult<Repository<OpenStatus>> {
         config.validate()?;
 
-        let cache = (!self.opts.no_cache)
-            .then(|| Cache::new(config.id, self.opts.cache_dir.clone()).ok())
-            .flatten();
+        let cache = self
+            .opts
+            .cache_dir
+            .as_ref()
+            .filter(|_| !self.opts.no_cache)
+            .and_then(|path| Cache::new(config.id, path.clone()).ok());
 
         if let Some(cache) = &cache {
             self.be = CachedBackend::new_cache(self.be.clone(), cache.clone());
@@ -604,7 +607,7 @@ mod tests {
     use super::*;
     use crate::{
         Id,
-        backends::LocalBackend,
+        backends::{LocalBackend, LocalHooks},
         crypto::{CryptoKey, hasher::hash},
         repofile::{MasterKey, configfile::RepositoryId},
     };
@@ -615,7 +618,7 @@ mod tests {
     /// The error `open` gives for a repository holding only `config`.
     fn open_error(config: &ConfigFile) -> RusticResult<String> {
         let dir = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(dir.path().to_str().unwrap(), [])?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?;
         let master = MasterKey::new();

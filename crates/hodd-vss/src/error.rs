@@ -1,9 +1,12 @@
 //! Errors and HRESULT display. Portable.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::path::PathBuf;
 
+use crate::hresult_names::{
+    NAMES, S_OK, VSS_E_SNAPSHOT_SET_IN_PROGRESS, VSS_E_WRITERERROR_RETRYABLE,
+};
 use crate::path::PathError;
 use crate::types::{CancelResult, Phase};
 use crate::writer::WriterFinding;
@@ -13,23 +16,21 @@ use crate::writer::WriterFinding;
 pub struct HResult(pub i32);
 
 impl HResult {
-    pub const S_OK: HResult = HResult(0);
+    pub const S_OK: HResult = HResult(S_OK);
 
     pub fn is_ok(self) -> bool {
         self.0 >= 0
     }
 
     pub fn name(self) -> Option<&'static str> {
-        crate::hresult_names::NAMES
-            .iter()
-            .find(|(v, _)| *v == self.0)
-            .map(|(_, n)| *n)
+        NAMES.iter().find(|(v, _)| *v == self.0).map(|(_, n)| *n)
     }
 
     /// `0x800423xx`/`0x800424xx`: VSS's own error range (`VSS_E_*`).
     pub fn is_vss_error(self) -> bool {
-        let u = self.0 as u32;
-        (0x8004_2300..0x8004_2500).contains(&u)
+        const VSS_ERROR_START: u32 = 0x8004_2300;
+        const VSS_ERROR_END_EXCLUSIVE: u32 = 0x8004_2500;
+        (VSS_ERROR_START..VSS_ERROR_END_EXCLUSIVE).contains(&(self.0 as u32))
     }
 }
 
@@ -41,12 +42,6 @@ impl fmt::Display for HResult {
             None => write!(f, "0x{hex:08X}"),
         }
     }
-}
-
-/// HRESULT values the portable code needs (cross-checked against the generated table).
-pub(crate) mod codes {
-    pub const VSS_E_SNAPSHOT_SET_IN_PROGRESS: i32 = 0x8004_2316_u32 as i32;
-    pub const VSS_E_WRITERERROR_RETRYABLE: i32 = 0x8004_23F3_u32 as i32;
 }
 
 /// A problem during teardown. Attached to the primary result; never replaces it.
@@ -108,7 +103,7 @@ pub enum ErrorKind {
     },
     #[error("{op} was cancelled")]
     Cancelled { op: &'static str },
-    #[error("writer check failed at {phase}: {} finding(s)", findings.len())]
+    #[error("writer check failed at {phase}: {}", writer_findings(.findings))]
     Writers {
         phase: Phase,
         findings: Vec<WriterFinding>,
@@ -125,19 +120,25 @@ pub enum ErrorKind {
     WorkerPanicked,
 }
 
+fn writer_findings(findings: &[WriterFinding]) -> String {
+    let mut text = format!("{} finding(s)", findings.len());
+    for finding in findings {
+        let _ = write!(text, "; {finding}");
+    }
+    text
+}
+
 impl ErrorKind {
     /// Whether a fresh attempt may succeed (§4.4).
     pub fn is_retryable(&self) -> bool {
         match self {
             ErrorKind::Com { hr, .. } | ErrorKind::Async { hr, .. } => {
-                hr.0 == codes::VSS_E_SNAPSHOT_SET_IN_PROGRESS
+                hr.0 == VSS_E_SNAPSHOT_SET_IN_PROGRESS
             }
             ErrorKind::Writers { findings, .. } => {
                 !findings.is_empty()
                     && findings.iter().all(|f| match f {
-                        WriterFinding::Failed(s) => {
-                            s.failure.0 == codes::VSS_E_WRITERERROR_RETRYABLE
-                        }
+                        WriterFinding::Failed(s) => s.failure.0 == VSS_E_WRITERERROR_RETRYABLE,
                         _ => false,
                     })
             }
@@ -181,6 +182,12 @@ impl fmt::Display for Error {
         if !self.cleanup.is_empty() {
             write!(f, "; {} cleanup issue(s)", self.cleanup.len())?;
         }
+        for issue in &self.cleanup {
+            write!(f, "; cleanup: {issue}")?;
+        }
+        for prior in &self.prior_failures {
+            write!(f, "; earlier attempt: {prior}")?;
+        }
         Ok(())
     }
 }
@@ -201,30 +208,32 @@ mod tests {
             HResult(0x8004_2301_u32 as i32).to_string(),
             "VSS_E_BAD_STATE (0x80042301)"
         );
-        assert_eq!(HResult(0).to_string(), "S_OK (0x00000000)");
+        assert_eq!(HResult::S_OK.to_string(), "S_OK (0x00000000)");
+        assert_eq!(
+            HResult(0x8000_4003_u32 as i32).to_string(),
+            "E_POINTER (0x80004003)"
+        );
+        assert_eq!(
+            HResult(0x8000_4005_u32 as i32).to_string(),
+            "E_FAIL (0x80004005)"
+        );
         assert_eq!(HResult(0x1234_5678).to_string(), "0x12345678");
         assert_eq!(HResult(-1).to_string(), "0xFFFFFFFF");
     }
 
     #[test]
-    fn codes_match_generated_table() {
-        assert_eq!(
-            HResult(codes::VSS_E_SNAPSHOT_SET_IN_PROGRESS).name(),
-            Some("VSS_E_SNAPSHOT_SET_IN_PROGRESS")
-        );
-        assert_eq!(
-            HResult(codes::VSS_E_WRITERERROR_RETRYABLE).name(),
-            Some("VSS_E_WRITERERROR_RETRYABLE")
-        );
-        assert!(HResult(codes::VSS_E_WRITERERROR_RETRYABLE).is_vss_error());
-        assert!(!HResult(0x8007_0005_u32 as i32).is_vss_error());
+    fn vss_error_range_includes_codes_missing_from_the_name_table() {
+        assert!(HResult(VSS_E_WRITERERROR_RETRYABLE).is_vss_error());
+        assert!(HResult(0x8004_24FF_u32 as i32).is_vss_error());
+        assert!(!HResult(0x8004_22FF_u32 as i32).is_vss_error());
+        assert!(!HResult(0x8004_2500_u32 as i32).is_vss_error());
     }
 
     #[test]
     fn retry_classification() {
         let k = ErrorKind::Com {
             op: "StartSnapshotSet",
-            hr: HResult(codes::VSS_E_SNAPSHOT_SET_IN_PROGRESS),
+            hr: HResult(VSS_E_SNAPSHOT_SET_IN_PROGRESS),
         };
         assert!(k.is_retryable());
         let k = ErrorKind::Com {

@@ -1,3 +1,5 @@
+#![deny(clippy::wildcard_enum_match_arm)]
+
 //! Exit codes (docs/design.md §6.3), restic-compatible where restic defines one.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,19 +26,79 @@ pub enum Exit {
     Interrupted,
 }
 
-impl Exit {
-    pub fn code(self) -> u8 {
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Complete,
+    Partial,
+    Failed,
+    Timeout,
+}
+
+impl Outcome {
+    pub fn hook_result(self) -> &'static str {
         match self {
-            Self::Ok => 0,
-            Self::Fatal => 1,
-            Self::Partial => 3,
-            Self::RepoMissing => 10,
-            Self::Locked => 11,
-            Self::WrongPassword => 12,
-            Self::Timeout => 20,
-            Self::HookAbort => 21,
-            Self::VssFailed => 22,
-            Self::Interrupted => 130,
+            Self::Complete => "ok",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
         }
+    }
+}
+
+impl Exit {
+    fn classification(self) -> (u8, Outcome) {
+        match self {
+            Self::Ok => (0, Outcome::Complete),
+            Self::Fatal => (1, Outcome::Failed),
+            Self::Partial => (3, Outcome::Partial),
+            Self::RepoMissing => (10, Outcome::Failed),
+            Self::Locked => (11, Outcome::Failed),
+            Self::WrongPassword => (12, Outcome::Failed),
+            Self::Timeout => (20, Outcome::Timeout),
+            Self::HookAbort => (21, Outcome::Failed),
+            Self::VssFailed => (22, Outcome::Failed),
+            Self::Interrupted => (130, Outcome::Failed),
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        self.classification().0
+    }
+
+    pub fn outcome(self) -> Outcome {
+        self.classification().1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Exit;
+
+    #[test]
+    fn design_exit_codes_match() {
+        let design = include_str!("../../../docs/design.md");
+        let (_, section) = design.split_once("### 6.3 Exit codes").unwrap();
+        let (section, _) = section.split_once("### 6.4").unwrap();
+        let documented: Vec<_> = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("| ")?.split_once(" |"))
+            .filter_map(|(cell, _)| cell.parse::<u8>().ok())
+            .collect();
+        assert_eq!(
+            documented,
+            [
+                Exit::Ok,
+                Exit::Fatal,
+                Exit::Partial,
+                Exit::RepoMissing,
+                Exit::Locked,
+                Exit::WrongPassword,
+                Exit::Timeout,
+                Exit::HookAbort,
+                Exit::VssFailed,
+                Exit::Interrupted,
+            ]
+            .map(Exit::code)
+        );
     }
 }

@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
+use bytes::Bytes;
 use bytesize::ByteSize;
 use log::{debug, trace};
 
@@ -21,6 +22,9 @@ use crate::{
     index::{ReadGlobalIndex, indexer::SharedIndexer},
     repofile::{configfile::ConfigFile, snapshotfile::SnapshotSummary},
 };
+
+// Retaining every rebuilt tree could hold all of a backup's metadata in memory.
+const MAX_SKIPPED_TREE_BYTES: usize = 64 * crate::units::MIB_USIZE;
 
 pub(crate) type TreeItem = TreeType<(ParentResult<()>, u64), ParentResult<TreeId>>;
 
@@ -46,9 +50,10 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     failures: LiveReadFailures,
     /// Ids written because they were in `failures`.
     rewritten: HashSet<TreeId>,
-    /// Ids not written because the index has them. Kept so that a failure
-    /// found after an id was skipped can still be repaired or reported.
-    skipped: HashSet<TreeId>,
+    /// Trees skipped because the index lists them, with rebuilt bytes where
+    /// the retention budget allowed.
+    skipped: HashMap<TreeId, Option<Bytes>>,
+    skipped_bytes: usize,
 }
 
 impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
@@ -94,7 +99,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             summary,
             failures,
             rewritten: HashSet::new(),
-            skipped: HashSet::new(),
+            skipped: HashMap::new(),
+            skipped_bytes: 0,
         })
     }
 
@@ -219,12 +225,19 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         // snapshot would reference the unreadable blob.
         if self.failures.contains(&id) {
             if self.rewritten.insert(id) {
+                if let Some(Some(retained)) = self.skipped.remove(&id) {
+                    self.skipped_bytes -= retained.len();
+                }
                 self.tree_packer
                     .add(chunk.into(), id.into())
                     .map_err(|_| Cancel::stopped())?;
             }
         } else if self.index.has_tree(&id) {
-            _ = self.skipped.insert(id);
+            let retained = self.skipped.entry(id).or_insert(None);
+            if retained.is_none() && chunk.len() <= MAX_SKIPPED_TREE_BYTES - self.skipped_bytes {
+                self.skipped_bytes += chunk.len();
+                *retained = Some(chunk.into_boxed_slice().into());
+            }
         } else {
             self.tree_packer
                 .add(chunk.into(), id.into())
@@ -235,8 +248,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
 
     /// Handle trees skipped because the index listed them, whose every live
     /// copy the parent failed to read only afterwards (another directory with
-    /// the same content was archived first). A marked-pack copy that read is
-    /// written again from its exact bytes.
+    /// the same content was archived first). Use the retained rebuilt bytes,
+    /// or the exact bytes of a readable marked-pack copy.
     ///
     /// # Errors
     ///
@@ -246,17 +259,17 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// The skipped ids left unrepaired: the tree still references them.
     fn repair_skipped_failures(&mut self) -> RusticResult<Vec<TreeId>> {
+        let mut skipped = std::mem::take(&mut self.skipped);
         let mut unrepaired = Vec::new();
         for (id, marked) in self.failures.take() {
-            if !self.skipped.contains(&id) || self.rewritten.contains(&id) {
+            let Some(rebuilt) = skipped.remove(&id) else {
                 continue;
-            }
-            match marked {
+            };
+            match rebuilt.or(marked) {
                 Some(data) => {
                     self.tree_packer
                         .add(data, id.into())
                         .map_err(|_| Cancel::stopped())?;
-                    _ = self.rewritten.insert(id);
                 }
                 None => unrepaired.push(id),
             }
@@ -304,7 +317,9 @@ mod tests {
     use super::*;
     use crate::{
         ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-        archiver::parent::Parent, backends::LocalBackend, index::ReadIndex,
+        archiver::parent::Parent,
+        backends::{LocalBackend, LocalHooks},
+        index::ReadIndex,
         index::indexer::Indexer,
     };
 
@@ -312,7 +327,7 @@ mod tests {
     #[test]
     fn unchanged_tree_missing_from_index_is_saved() -> RusticResult<()> {
         let dir = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(dir.path().to_str().unwrap(), [])?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default().no_cache(true);
         let creds = Credentials::password("test");
@@ -352,7 +367,7 @@ mod tests {
     type TestRepo = Repository<crate::repository::status::IndexedIdsStatus>;
 
     fn test_repo(dir: &Path) -> RusticResult<(RepositoryBackends, TestRepo)> {
-        let backend = LocalBackend::new(dir.to_str().unwrap(), [])?;
+        let backend = LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default())?;
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
@@ -429,10 +444,17 @@ mod tests {
         Ok(())
     }
 
-    /// A tree skipped because the index listed it, whose failure is recorded
-    /// only afterwards, is written from the marked copy's bytes at the end.
     #[test]
-    fn skipped_tree_failing_later_is_written_from_marked_bytes() -> RusticResult<()> {
+    fn skipped_tree_failing_later_is_written_from_rebuilt_bytes() -> RusticResult<()> {
+        assert_late_tree_repair(false)
+    }
+
+    #[test]
+    fn skipped_tree_without_retained_bytes_is_written_from_marked_bytes() -> RusticResult<()> {
+        assert_late_tree_repair(true)
+    }
+
+    fn assert_late_tree_repair(use_marked: bool) -> RusticResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let (backends, repo) = test_repo(dir.path())?;
         let root = archive_root(&repo, None, &LiveReadFailures::default())?;
@@ -464,9 +486,13 @@ mod tests {
         )))?;
         archiver.add(TreeType::EndTree)?;
         // Only now does the parent find every live copy unreadable.
-        let (chunk, _) = Tree::new().serialize().unwrap();
-        failures.record(empty, Some(chunk.into()));
-        // A later lookup that reads nothing keeps the bytes.
+        if use_marked {
+            // Model a tree skipped after the retention budget was exhausted.
+            let retained = archiver.skipped.get_mut(&empty).unwrap().take().unwrap();
+            archiver.skipped_bytes -= retained.len();
+            failures.record(empty, Some(retained));
+        }
+        // A later lookup that reads nothing keeps any marked bytes.
         failures.record(empty, None);
         let (new_root, _, unrepaired) = archiver.finalize(None)?;
         assert_eq!(unrepaired, []);

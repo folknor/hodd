@@ -42,7 +42,7 @@ use crate::{
 /// The master key and the config.
 pub(crate) fn init<S>(
     repo: &Repository<S>,
-    password: &str,
+    password: &[u8],
     key_opts: &KeyOptions,
     config_opts: &ConfigOptions,
 ) -> RusticResult<(Key, ConfigFile)> {
@@ -92,7 +92,7 @@ mod tests {
     use crate::{
         Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
         backend::{FILE_EXISTS, WriteBackend},
-        backends::LocalBackend,
+        backends::{LocalBackend, LocalHooks},
         commands::config::ConfigOptions,
         id::Id,
     };
@@ -101,7 +101,7 @@ mod tests {
 
     fn repo(dir: &std::path::Path) -> Repository<()> {
         let be: Arc<dyn WriteBackend> =
-            Arc::new(LocalBackend::new(dir.to_str().unwrap(), []).unwrap());
+            Arc::new(LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default()).unwrap());
         Repository::new(
             &RepositoryOptions::default().no_cache(true),
             &RepositoryBackends::new(be),
@@ -116,7 +116,7 @@ mod tests {
         r.be.create().unwrap();
         r.be.write_new(FileType::Key, &Id::random(), b"{}".to_vec().into())
             .unwrap();
-        let err = init(&r, "pw", &KeyOptions::default(), &ConfigOptions::default()).unwrap_err();
+        let err = init(&r, b"pw", &KeyOptions::default(), &ConfigOptions::default()).unwrap_err();
         assert!(err.display_log().contains("holds `keys` files"), "{err}");
         assert_eq!(r.be.list(FileType::Config).unwrap(), Vec::<Id>::new());
     }
@@ -126,7 +126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, config) = init(
             &repo(dir.path()),
-            "pw",
+            b"pw",
             &KeyOptions::default(),
             &ConfigOptions::default(),
         )

@@ -1,15 +1,46 @@
-use std::io::Read;
+use std::{io::Read, num::NonZeroUsize};
 
 mod fixed_size;
 pub mod rabin;
 
 use fixed_size::ChunkIter as FixedSizeChunkIter;
-use rabin::ChunkIter as RabinChunkIter;
+use rabin::{ChunkIter as RabinChunkIter, RabinParams};
 
 use crate::{
-    RusticResult,
+    error::{ErrorKind, RusticError, RusticResult},
     repofile::{ConfigFile, configfile::Chunker},
 };
+
+/// Checked sizes for the selected chunker.
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkerParams {
+    Rabin { poly: u64, sizes: RabinParams },
+    FixedSize(NonZeroUsize),
+}
+
+impl ChunkerParams {
+    pub(crate) fn from_config(config: &ConfigFile) -> RusticResult<Self> {
+        match config.chunker() {
+            Chunker::Rabin => RabinParams::new(
+                config.chunk_size(),
+                config.chunk_min_size(),
+                config.chunk_max_size(),
+            )
+            .map(|sizes| Self::Rabin {
+                poly: config.poly(),
+                sizes,
+            }),
+            Chunker::FixedSize => NonZeroUsize::new(config.chunk_size())
+                .map(Self::FixedSize)
+                .ok_or_else(|| {
+                    RusticError::new(
+                        ErrorKind::Unsupported,
+                        "The fixed-size chunker needs a chunk size above zero.",
+                    )
+                }),
+        }
+    }
+}
 
 /// `ChunkIter` is an iterator that chunks data.
 pub(crate) enum ChunkIter<R: Read + Send> {
@@ -23,22 +54,19 @@ impl<R: Read + Send> ChunkIter<R> {
         reader: R,
         size_hint: usize,
     ) -> RusticResult<Self> {
-        let iter = match config.chunker() {
-            Chunker::Rabin => Self::Rabin(Box::new(RabinChunkIter::new(
-                config.poly(),
-                config.chunk_size(),
-                config.chunk_min_size(),
-                config.chunk_max_size(),
-                reader,
-                size_hint,
-            )?)),
-            Chunker::FixedSize => Self::FixedSize(FixedSizeChunkIter::new(
-                config.chunk_size(),
-                reader,
-                size_hint,
-            )),
-        };
-        Ok(iter)
+        let params = ChunkerParams::from_config(config)?;
+        Ok(Self::new(params, reader, size_hint))
+    }
+
+    pub(crate) fn new(params: ChunkerParams, reader: R, size_hint: usize) -> Self {
+        match params {
+            ChunkerParams::Rabin { poly, sizes } => Self::Rabin(Box::new(RabinChunkIter::new(
+                poly, sizes, reader, size_hint,
+            ))),
+            ChunkerParams::FixedSize(size) => {
+                Self::FixedSize(FixedSizeChunkIter::new(size, reader, size_hint))
+            }
+        }
     }
 }
 

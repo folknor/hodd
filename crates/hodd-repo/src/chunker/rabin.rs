@@ -6,8 +6,10 @@ use rustic_cdc::{Polynom, Polynom64, Rabin64, RollingHash64};
 use crate::error::{ErrorKind, RusticError, RusticResult};
 
 pub(super) mod constants {
+    use crate::units::KIB_USIZE;
+
     /// Buffer size used for reading - TODO: Find out optimal size for best performance!
-    pub(super) const BUF_SIZE: usize = 4 << 10;
+    pub(super) const BUF_SIZE: usize = 4 * KIB_USIZE;
     /// The 64-byte window is part of the chunk boundaries used by existing backups.
     pub(super) const WINDOW_BITS: u32 = 6;
     /// Size of the rolling hash window, which the data of a chunk has to fill.
@@ -16,38 +18,52 @@ pub(super) mod constants {
     pub(super) const RAND_POLY_MAX_TRIES: i32 = 1_000_000;
 }
 
-pub(crate) fn check_rabin_params(
-    chunk_size: usize,
-    chunk_min_size: usize,
-    chunk_max_size: usize,
-) -> RusticResult<()> {
-    if !chunk_size.is_power_of_two() {
-        return Err(RusticError::new(
-            ErrorKind::Unsupported,
-            "Chunk size must be a power of 2 for the rabin chunker. chunk size = {chunk_size}.",
-        )
-        .attach_context("chunk_size", chunk_size.to_string()));
+/// Checked Rabin sizes and their derived split mask.
+#[derive(Clone, Copy)]
+pub(crate) struct RabinParams {
+    split_mask: u64,
+    min_size: usize,
+    max_size: usize,
+}
+
+impl RabinParams {
+    pub(super) fn new(
+        chunk_size: usize,
+        chunk_min_size: usize,
+        chunk_max_size: usize,
+    ) -> RusticResult<Self> {
+        if !chunk_size.is_power_of_two() {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Chunk size must be a power of 2 for the rabin chunker. chunk size = {chunk_size}.",
+            )
+            .attach_context("chunk_size", chunk_size.to_string()));
+        }
+        if chunk_min_size < constants::WINDOW_SIZE {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Chunk min size must be at least the rolling hash window. window size = {window_size}.",
+            )
+            .attach_context("window_size", constants::WINDOW_SIZE.to_string()));
+        }
+        if chunk_min_size > chunk_size {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Chunk min size must be smaller or equal than the chunk size.",
+            ));
+        }
+        if chunk_max_size < chunk_size {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Chunk max size must be larger or equal than the chunk size.",
+            ));
+        }
+        Ok(Self {
+            split_mask: chunk_size as u64 - 1,
+            min_size: chunk_min_size,
+            max_size: chunk_max_size,
+        })
     }
-    if chunk_min_size < constants::WINDOW_SIZE {
-        return Err(RusticError::new(
-            ErrorKind::Unsupported,
-            "Chunk min size must be at least the rolling hash window. window size = {window_size}.",
-        )
-        .attach_context("window_size", constants::WINDOW_SIZE.to_string()));
-    }
-    if chunk_min_size > chunk_size {
-        return Err(RusticError::new(
-            ErrorKind::Unsupported,
-            "Chunk min size must be smaller or equal than the chunk size.",
-        ));
-    }
-    if chunk_max_size < chunk_size {
-        return Err(RusticError::new(
-            ErrorKind::Unsupported,
-            "Chunk max size must be larger or equal than the chunk size.",
-        ));
-    }
-    Ok(())
 }
 
 /// Checks a repository's chunker polynomial.
@@ -115,28 +131,18 @@ impl<R: Read + Send> ChunkIter<R> {
     /// * `reader` - The reader to read from.
     /// * `size_hint` - The size hint is used to optimize memory allocation; this should be an upper bound on the size.
     /// * `poly` - The polynomial for the rolling hash.
-    pub(crate) fn new(
-        poly: Polynom64,
-        chunk_size: usize,
-        chunk_min_size: usize,
-        chunk_max_size: usize,
-        reader: R,
-        size_hint: usize,
-    ) -> RusticResult<Self> {
-        check_rabin_params(chunk_size, chunk_min_size, chunk_max_size)?;
-        let chunk_size: u64 = chunk_size.try_into().unwrap();
-        let split_mask: u64 = chunk_size - 1;
-        Ok(Self {
+    pub(super) fn new(poly: Polynom64, params: RabinParams, reader: R, size_hint: usize) -> Self {
+        Self {
             buf: vec![0; constants::BUF_SIZE],
             pos: constants::BUF_SIZE,
             reader,
-            split_mask,
+            split_mask: params.split_mask,
             rabin: Rabin64::new_with_polynom(constants::WINDOW_BITS, &poly),
             size_hint, // size hint is used to optimize memory allocation; this should be an upper bound on the size
-            min_size: chunk_min_size,
-            max_size: chunk_max_size,
+            min_size: params.min_size,
+            max_size: params.max_size,
             finished: false,
-        })
+        }
     }
 }
 
@@ -352,31 +358,30 @@ fn qp(p: i32, g: Polynom64) -> Polynom64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::hasher::hash;
+    use crate::{
+        crypto::hasher::hash,
+        units::{KIB_USIZE, MIB_USIZE},
+    };
     use insta::assert_ron_snapshot;
     use rand::prelude::*;
     use std::io::{Cursor, repeat};
 
-    /// One kibibyte.
-    const KIB: usize = 1 << 10;
-    /// One mebibyte.
-    const MIB: usize = 1 << 20;
-
     /// The Splitmask is used to determine if a chunk is a chunk boundary.
-    const SIZE: usize = MIB;
+    const SIZE: usize = MIB_USIZE;
     /// The minimum size of a chunk.
-    const MIN_SIZE: usize = 512 * KIB;
+    const MIN_SIZE: usize = 512 * KIB_USIZE;
     /// The maximum size of a chunk.
-    const MAX_SIZE: usize = 8 * MIB;
+    const MAX_SIZE: usize = 8 * MIB_USIZE;
 
     fn chunker<R: Read + Send>(reader: R, size_hint: usize) -> ChunkIter<R> {
         let poly = 0x003D_A335_8B4D_C173;
-        ChunkIter::new(poly, SIZE, MIN_SIZE, MAX_SIZE, reader, size_hint).unwrap()
+        let params = RabinParams::new(SIZE, MIN_SIZE, MAX_SIZE).unwrap();
+        ChunkIter::new(poly, params, reader, size_hint)
     }
 
     #[test]
     fn chunk_random() {
-        const RANDOM_DATA_SIZE: usize = 32 * MIB;
+        const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
         const SEED: u64 = 23;
         let mut rng = StdRng::seed_from_u64(SEED);
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
@@ -395,23 +400,16 @@ mod tests {
 
     #[test]
     fn min_size_below_the_read_buffer_keeps_chunks_within_max_size() {
-        const SMALL_SIZE: usize = 8 * KIB;
-        const SMALL_MIN_SIZE: usize = 2 * KIB;
-        const SMALL_MAX_SIZE: usize = 32 * KIB;
-        let mut data = vec![0u8; MIB];
+        const SMALL_SIZE: usize = 8 * KIB_USIZE;
+        const SMALL_MIN_SIZE: usize = 2 * KIB_USIZE;
+        const SMALL_MAX_SIZE: usize = 32 * KIB_USIZE;
+        let mut data = vec![0u8; MIB_USIZE];
         StdRng::seed_from_u64(23).fill_bytes(&mut data);
 
-        let chunks = ChunkIter::new(
-            0x003D_A335_8B4D_C173,
-            SMALL_SIZE,
-            SMALL_MIN_SIZE,
-            SMALL_MAX_SIZE,
-            Cursor::new(&data),
-            0,
-        )
-        .unwrap()
-        .collect::<RusticResult<Vec<_>>>()
-        .unwrap();
+        let params = RabinParams::new(SMALL_SIZE, SMALL_MIN_SIZE, SMALL_MAX_SIZE).unwrap();
+        let chunks = ChunkIter::new(0x003D_A335_8B4D_C173, params, Cursor::new(&data), 0)
+            .collect::<RusticResult<Vec<_>>>()
+            .unwrap();
 
         assert!(chunks.iter().all(|chunk| chunk.len() <= SMALL_MAX_SIZE));
         assert_eq!(chunks.concat(), data);
@@ -421,8 +419,8 @@ mod tests {
     fn min_size_has_to_fill_the_rolling_hash_window() {
         let window = constants::WINDOW_SIZE;
 
-        assert!(check_rabin_params(SIZE, window - 1, MAX_SIZE).is_err());
-        assert!(check_rabin_params(SIZE, window, MAX_SIZE).is_ok());
+        assert!(RabinParams::new(SIZE, window - 1, MAX_SIZE).is_err());
+        assert!(RabinParams::new(SIZE, window, MAX_SIZE).is_ok());
     }
 
     #[test]

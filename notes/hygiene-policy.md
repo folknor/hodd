@@ -48,13 +48,6 @@ the uncapped methods are removed or deprecated. (repo-storage)
 (`backend.rs:195`, `layout.rs:19`). Proposed fix: `check_range` beside `check_at_most`, and
 one `io_err`. (repo-storage)
 
-## POL-007 - "A listed file whose bytes are bad" decided per call site
-
-`GlobalIndex::new_from_collector` fails the whole load on one bad index file, while
-`SnapshotFile::list_all` tolerates bad snapshot files. Each choice may be right, but there is
-no shared vocabulary. Proposed fix: `stream_all` returns a `Listing<T> { ok, unreadable }`.
-(repo-storage)
-
 ## POL-008 - Damaged parent data handled four ways
 
 `parent.rs` turns a dir node without a subtree into `NotFound`, a non-dir node into a
@@ -67,12 +60,6 @@ degraded count in the summary. (repo-datapath)
 Cancellation is checked in the source iterator, the walk, `run` (four times), the file
 archiver, `Packer::add`, the packer loop and the Actor. Proposed fix: a `cancel.guard(iter)`
 adaptor so a stage cannot forget. (repo-datapath)
-
-## POL-010 - Size conversions with per-site errors
-
-`config.rs` repeats `.as_u64().try_into().map_err(construct_size_too_large_error)` eight
-times. `BasicPacker` converts usize→u64→u32 through separate error kinds. **Enforce:** typed
-`PackSize`/`ChunkSize` fields. (repo-datapath)
 
 ## POL-011 - Hand-written little-endian parsers with different bounds rules
 

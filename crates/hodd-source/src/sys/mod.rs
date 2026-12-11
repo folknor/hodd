@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hodd_repo::repofile::NodeType;
@@ -33,6 +33,20 @@ pub use self::unix::{
 pub struct FileId {
     pub volume: u64,
     pub index: u64,
+}
+
+fn append_resolved_ancestors(
+    chain: &mut Vec<FileId>,
+    resolved: &Path,
+    identity: impl Fn(&Path) -> io::Result<FileId>,
+) -> io::Result<()> {
+    if chain.first() != Some(&identity(resolved)?) {
+        return Err(io::Error::other("root changed identity during alias check"));
+    }
+    for parent in resolved.ancestors().skip(1).take_while(|p| p.has_root()) {
+        chain.push(identity(parent)?);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

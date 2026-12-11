@@ -1,4 +1,4 @@
-use std::{io::Read, num::NonZeroU32, sync::Arc};
+use std::{fmt, io::Read, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
@@ -42,12 +42,12 @@ pub(crate) const MAX_DECODED_FILE: u64 = 16 << 30;
 /// extra byte, not to `limit`, still makes an exact-length stream prove it ends cleanly
 /// (no truncated frame or trailing garbage).
 fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
-    const MAX_INITIAL_CAPACITY: u64 = 1 << 20;
+    const MAX_INITIAL_CAPACITY: u64 = crate::units::MIB_U64;
     #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
     let mut out = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);
     let undecodable = |err| {
         RusticError::with_source(
-            ErrorKind::Internal,
+            ErrorKind::RepositoryDamage,
             "Failed to decode zstd compressed data. The data may be corrupted.",
             err,
         )
@@ -59,7 +59,7 @@ fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
         .map_err(undecodable)?;
     if out.len() as u64 > limit {
         return Err(RusticError::new(
-            ErrorKind::Internal,
+            ErrorKind::RepositoryDamage,
             "Uncompressed data exceeds the given length `{expected_length}`.",
         )
         .attach_context("expected_length", limit.to_string()));
@@ -75,7 +75,16 @@ pub trait DecryptFullBackend: DecryptWriteBackend + DecryptReadBackend {}
 
 impl<T: DecryptWriteBackend + DecryptReadBackend> DecryptFullBackend for T {}
 
-type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<(Id, F)>>>;
+/// The outcome of reading a listed repository file whose bytes were returned.
+#[derive(Debug)]
+pub enum ListedFile<Id, F> {
+    /// The file passed verification and decoding.
+    Read(Id, F),
+    /// The bytes failed verification or decoding.
+    Unreadable(Id, Box<RusticError>),
+}
+
+type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<ListedFile<Id, F>>>>;
 
 pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Decrypts the given data.
@@ -125,12 +134,11 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
 
             if data.len() != length.get() as usize {
                 return Err(RusticError::new(
-                    ErrorKind::Internal,
+                    ErrorKind::RepositoryDamage,
                     "Length of uncompressed data `{actual_length}` does not match the given length `{expected_length}`.",
                 )
                 .attach_context("expected_length", length.get().to_string())
-                .attach_context("actual_length", data.len().to_string())
-                .ask_report());
+                .attach_context("actual_length", data.len().to_string()));
             }
         }
         Ok(data.into())
@@ -167,7 +175,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         // nonce and MAC; anything shorter is a corrupt index entry
         if location.length < OVERHEAD {
             return Err(RusticError::new(
-                ErrorKind::Verification,
+                ErrorKind::RepositoryDamage,
                 "Blob {blob_id} in {tpe}:{id} at {location} is shorter than the encryption overhead. The index is damaged.",
             )
             .attach_context("blob_id", blob_id.to_string())
@@ -191,7 +199,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
                 .read_encrypted_from_partial(&data, location.uncompressed_length)
                 .map_err(|err| {
                     RusticError::with_source(
-                        ErrorKind::Cryptography,
+                        err.kind(),
                         "error processing {tpe}:{id} at {location}",
                         err,
                     )
@@ -202,7 +210,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             let actual = hash(&plain);
             if actual != *blob_id {
                 return Err(RusticError::new(
-                    ErrorKind::Verification,
+                    ErrorKind::RepositoryDamage,
                     "Blob {blob_id} in {tpe}:{id} at {location} does not match its id: its plaintext hashes to {actual}.",
                 )
                 .attach_context("blob_id", blob_id.to_string())
@@ -246,7 +254,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         };
         serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(
-                ErrorKind::Internal,
+                ErrorKind::RepositoryDamage,
                 "Failed to deserialize {tpe}:{id} from JSON.",
                 err,
             )
@@ -256,24 +264,24 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         })
     }
 
-    /// Gets the given file, keeping apart the two ways that can fail.
-    ///
-    /// The outer error is a read that did not return the file's bytes (the backend failed
-    /// or is unreachable); it says nothing about the file. The inner error is bytes that
-    /// were read and are bad: they do not hash to `id` ([`FILE_ID_MISMATCH`]) or cannot be
-    /// decrypted, decompressed or parsed ([`FILE_UNDECODABLE`]). A caching backend has
-    /// already retried such bytes from the store, so the inner error describes the stored
-    /// copy (or a response that was well framed but wrong).
+    /// Reads a listed file, separating bad bytes from failures to obtain bytes.
     ///
     /// # Errors
     ///
-    /// * If the file could not be read.
-    fn get_file_checked<F: RepoFile>(&self, id: &F::Id) -> RusticResult<RusticResult<F>> {
-        match self.get_file(id) {
+    /// A failed read returns an error without making a claim about the stored file.
+    /// Bytes that fail the id check or decoding become an unreadable entry. A caching
+    /// backend already retries a cached id mismatch from the store.
+    fn read_listed<F: RepoFile>(
+        &self,
+        id: F::Id,
+        limit: u32,
+    ) -> RusticResult<ListedFile<F::Id, F>> {
+        match self.get_file_at_most::<F>(&id, limit) {
+            Ok(file) => Ok(ListedFile::Read(id, file)),
             Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
-                Ok(Err(err))
+                Ok(ListedFile::Unreadable(id, err))
             }
-            res => res.map(Ok),
+            Err(err) => Err(err),
         }
     }
 
@@ -287,7 +295,8 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// # Errors
     ///
-    /// If the files could not be read.
+    /// Fails if the backend cannot list the files. Individual read outcomes are sent
+    /// through the receiver.
     ///
     /// Each file is read with the size its listing gave as a ceiling, so a reply that
     /// claims more than the listing did is refused before it is buffered. The listing comes
@@ -313,9 +322,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Streams files with a size ceiling per file (see
     /// [`ReadBackend::read_full_at_most`]).
     ///
-    /// # Errors
-    ///
-    /// If the files could not be read.
+    /// Failed reads and unreadable files are sent through the receiver.
     fn stream_sized<F: RepoFile>(
         &self,
         list: Vec<(F::Id, u32)>,
@@ -329,7 +336,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
 
         spawn(move || {
             _ = list.into_par_iter().try_for_each(|(id, limit)| {
-                let file = be.get_file_at_most::<F>(&id, limit).map(|file| (id, file));
+                let file = be.read_listed::<F>(id, limit);
                 p.inc(1);
                 tx.send(file).ok() // abort as soon as possible if sending fails, i.e. if the receiver is dropped
             });
@@ -408,7 +415,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
 /// # Type Parameters
 ///
 /// * `C` - The type of the key to decrypt the backend with.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecryptBackend<C: CryptoKey> {
     /// The backend to decrypt.
     be: Arc<dyn WriteBackend>,
@@ -418,6 +425,18 @@ pub struct DecryptBackend<C: CryptoKey> {
     zstd: Option<i32>,
     /// Whether to do an extra verification by decompressing and decrypting the data
     extra_verify: bool,
+}
+
+/// Redacts the key whatever `C`'s own `Debug` prints.
+impl<C: CryptoKey> fmt::Debug for DecryptBackend<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptBackend")
+            .field("be", &self.be)
+            .field("key", &format_args!("[redacted]"))
+            .field("zstd", &self.zstd)
+            .field("extra_verify", &self.extra_verify)
+            .finish()
+    }
 }
 
 impl<C: CryptoKey> DecryptBackend<C> {
@@ -465,9 +484,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
             Some(2) => decode_at_most(&decrypted[1..], MAX_DECODED_FILE)?, // 2 indicates compressed data following
             _ => {
                 return Err(RusticError::new(
-                    ErrorKind::Unsupported,
-                    "Decryption not supported. The data is not in a supported format.",
-                ))?;
+                    ErrorKind::RepositoryDamage,
+                    "Repository file has an unrecognized encoding.",
+                ));
             }
         })
     }
@@ -503,7 +522,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
 
     fn very_file(&self, data_encrypted: &[u8], data: &[u8]) -> RusticResult<()> {
         if self.extra_verify {
-            let check_data = self.decrypt_file(data_encrypted)?;
+            let check_data = self
+                .decrypt_file(data_encrypted)
+                .map_err(|err| err.overwrite_kind(ErrorKind::Verification))?;
             if data != check_data {
                 return Err(
                     RusticError::new(
@@ -554,8 +575,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
         data: &[u8],
     ) -> RusticResult<()> {
         if self.extra_verify {
-            let data_check =
-                self.read_encrypted_from_partial(data_encrypted, uncompressed_length)?;
+            let data_check = self
+                .read_encrypted_from_partial(data_encrypted, uncompressed_length)
+                .map_err(|err| err.overwrite_kind(ErrorKind::Verification))?;
 
             if data != data_check {
                 return Err(
@@ -644,7 +666,7 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
         self.decrypt_file(&self.be.read_full_verified_at_most(tpe, id, limit)?)
             .map_err(|err| {
                 RusticError::with_source(
-                    ErrorKind::Cryptography,
+                    ErrorKind::RepositoryDamage,
                     "error processing {tpe}:{id}",
                     err,
                 )

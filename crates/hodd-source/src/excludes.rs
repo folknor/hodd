@@ -88,11 +88,11 @@ pub enum ExcludeError {
 }
 
 const WINDOWS_SYSTEM: &[&str] = &[
-    "pagefile.sys",
-    "hiberfil.sys",
-    "swapfile.sys",
-    r"*\$Recycle.Bin",
-    r"*\System Volume Information",
+    r"?:\pagefile.sys",
+    r"?:\hiberfil.sys",
+    r"?:\swapfile.sys",
+    r"?:\$Recycle.Bin",
+    r"?:\System Volume Information",
 ];
 
 const USER_CACHES: &[&str] = &[
@@ -335,6 +335,17 @@ mod tests {
         assert!(hit(&s, r"e:\win[server]\temp"));
         assert!(hit(&s, r"C:\$Recycle.Bin"));
         assert!(hit(&s, r"D:\System Volume Information"));
+        for name in [
+            "pagefile.sys",
+            "hiberfil.sys",
+            "swapfile.sys",
+            "$Recycle.Bin",
+            "System Volume Information",
+        ] {
+            assert!(hit(&s, &format!(r"D:\{name}")));
+            assert!(!hit(&s, &format!(r"D:\Shares\{name}")));
+            assert!(!hit(&s, &format!(r"D:\Shares\Nested\{name}")));
+        }
         assert!(!hit(&s, r"E:\Win[Server]\System32"));
         assert!(!hit(&s, r"E:\Win[Server]\TempX"));
         assert!(!hit(&s, r"C:\Windows\Temp"));
@@ -394,15 +405,29 @@ mod tests {
     fn matching_and_is_excluded_share_the_key_for_presets() {
         for preset in PRESETS {
             let name = preset.name;
-            let s = set(&[name], &[]);
-            for (_, pattern) in s.patterns() {
-                let sample = pattern.replace("**", "sample").replace('*', "candidate");
+            let s = ExcludeSet::compile(&ExcludeRules {
+                presets: vec![name.into()],
+                host_paths: ExcludeHostPaths {
+                    system_root: Some(r"E:\Windows".into()),
+                    profiles_directory: Some(r"D:\Local Profiles".into()),
+                },
+                ..ExcludeRules::default()
+            })
+            .unwrap();
+            assert!(!s.patterns().is_empty(), "preset {name}");
+            for entry in s.patterns() {
+                let pattern = &entry.1;
+                let sample = pattern
+                    .replacen("?:/", "C:/", 1)
+                    .replace("**", "sample")
+                    .replace('*', "candidate")
+                    .replace('/', "\\");
                 let path = Path::new(&sample);
-                assert_eq!(
-                    s.matching(path).is_empty(),
-                    !s.is_excluded(path),
-                    "preset {name}, pattern {pattern}"
+                assert!(
+                    s.matching(path).contains(entry),
+                    "{name}: {pattern} missed {sample}"
                 );
+                assert!(s.is_excluded(path), "{name}: {pattern} missed {sample}");
             }
         }
     }
@@ -419,7 +444,7 @@ mod tests {
     #[test]
     fn unix_shaped_paths_for_linux_tests() {
         let s = set(&["windows-system"], &["/orig/skip"]);
-        assert!(s.is_excluded(Path::new("/orig/a/pagefile.sys")));
+        assert!(!s.is_excluded(Path::new("/orig/a/pagefile.sys")));
         assert!(s.is_excluded(Path::new("/orig/skip")));
         assert!(!s.is_excluded(Path::new("/orig/keep")));
     }

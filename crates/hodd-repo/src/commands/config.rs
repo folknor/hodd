@@ -20,22 +20,22 @@ pub struct ConfigOptions {
     pub set_version: Option<u32>,
 
     /// Set chunker to use. Allowed chunkers: ``rabin``, ``fixed_size``.
-    /// Defaults to ``rabin`` if not set.
+    /// See [`ConfigFile::chunker`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunker: Option<Chunker>,
 
     /// Set the chunk size. For the rabin chunker this is the average chunk size.
-    /// Defaults to `1 MiB` if not set.
+    /// See [`ConfigFile::chunk_size`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_size: Option<ByteSize>,
 
     /// Set the minimum chunk size. Only used for the rabin chunker.
-    /// Defaults to `512 kiB` if not set.
+    /// See [`ConfigFile::chunk_min_size`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_min_size: Option<ByteSize>,
 
     /// Set the maximum chunk size. Only used for the rabin chunker.
-    /// Defaults to `8 MiB` if not set.
+    /// See [`ConfigFile::chunk_max_size`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_chunk_max_size: Option<ByteSize>,
 
@@ -46,44 +46,36 @@ pub struct ConfigOptions {
     /// Record the append-only setting in the repository config.
     pub set_append_only: Option<bool>,
 
-    /// Set default packsize for tree packs. rustic tries to always produce packs greater than this value.
-    /// Note that for large repos, this value is grown by the grown factor.
-    /// Defaults to `4 MiB` if not set.
+    /// Set the base target size for tree packs. The target grows with the repository.
+    /// See [`ConfigFile::packsize`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_treepack_size: Option<ByteSize>,
 
-    /// Set upper limit for default packsize for tree packs.
-    /// Note that packs actually can get a bit larger.
-    /// If not set, pack sizes can grow up to approximately `4 GiB`.
+    /// Set the target size ceiling for tree packs. A written pack can exceed its target.
+    /// See [`ConfigFile::packsize`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_treepack_size_limit: Option<ByteSize>,
 
-    /// Set grow factor for tree packs. The default packsize grows by the square root of the total size of all
-    /// tree packs multiplied with this factor. This means 32 kiB times this factor per square root of total
-    /// treesize in GiB.
-    /// Defaults to `32` (= 1MB per square root of total treesize in GiB) if not set.
+    /// Set the factor multiplied by the square root of the total tree pack size in bytes.
+    /// See [`ConfigFile::packsize`] for the default.
     pub set_treepack_growfactor: Option<u32>,
 
-    /// Set default packsize for data packs. rustic tries to always produce packs greater than this value.
-    /// Note that for large repos, this value is grown by the grown factor.
-    /// Defaults to `32 MiB` if not set.
+    /// Set the base target size for data packs. The target grows with the repository.
+    /// See [`ConfigFile::packsize`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_datapack_size: Option<ByteSize>,
 
-    /// Set grow factor for data packs. The default packsize grows by the square root of the total size of all
-    /// data packs multiplied with this factor. This means 32 kiB times this factor per square root of total
-    /// datasize in GiB.
-    /// Defaults to `32` (= 1MB per square root of total datasize in GiB) if not set.
+    /// Set the factor multiplied by the square root of the total data pack size in bytes.
+    /// See [`ConfigFile::packsize`] for the default.
     pub set_datapack_growfactor: Option<u32>,
 
-    /// Set upper limit for default packsize for tree packs.
-    /// Note that packs actually can get a bit larger.
-    /// If not set, pack sizes can grow up to approximately `4 GiB`.
+    /// Set the target size ceiling for data packs. A written pack can exceed its target.
+    /// See [`ConfigFile::packsize`] for the default.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub set_datapack_size_limit: Option<ByteSize>,
 
     /// Do an extra verification by decompressing/decrypting all data before uploading to the repository.
-    /// Default: true
+    /// See [`ConfigFile::extra_verify`] for the default.
     pub set_extra_verify: Option<bool>,
 }
 
@@ -142,27 +134,15 @@ impl ConfigOptions {
         }
 
         if let Some(size) = self.set_chunk_size {
-            let chunk_size: usize = size
-                .as_u64()
-                .try_into()
-                .map_err(|err| construct_size_too_large_error(err, size))?;
-            config.chunk_size = Some(chunk_size);
+            config.chunk_size = Some(checked_size(size, "chunk_size")?);
         }
 
         if let Some(size) = self.set_chunk_min_size {
-            let chunk_min_size = size
-                .as_u64()
-                .try_into()
-                .map_err(|err| construct_size_too_large_error(err, size))?;
-            config.chunk_min_size = Some(chunk_min_size);
+            config.chunk_min_size = Some(checked_size(size, "chunk_min_size")?);
         }
 
         if let Some(size) = self.set_chunk_max_size {
-            let chunk_max_size = size
-                .as_u64()
-                .try_into()
-                .map_err(|err| construct_size_too_large_error(err, size))?;
-            config.chunk_max_size = Some(chunk_max_size);
+            config.chunk_max_size = Some(checked_size(size, "chunk_max_size")?);
         }
 
         if let Some(compression) = self.set_compression {
@@ -191,39 +171,23 @@ impl ConfigOptions {
         }
 
         if let Some(size) = self.set_treepack_size {
-            config.treepack_size = Some(
-                size.as_u64()
-                    .try_into()
-                    .map_err(|err| construct_size_too_large_error(err, size))?,
-            );
+            config.treepack_size = Some(checked_size(size, "treepack_size")?);
         }
         if let Some(factor) = self.set_treepack_growfactor {
             config.treepack_growfactor = Some(factor);
         }
         if let Some(size) = self.set_treepack_size_limit {
-            config.treepack_size_limit = Some(
-                size.as_u64()
-                    .try_into()
-                    .map_err(|err| construct_size_too_large_error(err, size))?,
-            );
+            config.treepack_size_limit = Some(checked_size(size, "treepack_size_limit")?);
         }
 
         if let Some(size) = self.set_datapack_size {
-            config.datapack_size = Some(
-                size.as_u64()
-                    .try_into()
-                    .map_err(|err| construct_size_too_large_error(err, size))?,
-            );
+            config.datapack_size = Some(checked_size(size, "datapack_size")?);
         }
         if let Some(factor) = self.set_datapack_growfactor {
             config.datapack_growfactor = Some(factor);
         }
         if let Some(size) = self.set_datapack_size_limit {
-            config.datapack_size_limit = Some(
-                size.as_u64()
-                    .try_into()
-                    .map_err(|err| construct_size_too_large_error(err, size))?,
-            );
+            config.datapack_size_limit = Some(checked_size(size, "datapack_size_limit")?);
         }
 
         if let Some(extra_verify) = self.set_extra_verify {
@@ -234,15 +198,17 @@ impl ConfigOptions {
     }
 }
 
-#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
-fn construct_size_too_large_error(
-    err: std::num::TryFromIntError,
-    size: ByteSize,
-) -> Box<RusticError> {
-    RusticError::with_source(
-        ErrorKind::Internal,
-        "Failed to convert ByteSize `{size}` to u64. Size is too large.",
-        err,
-    )
-    .attach_context("size", size.to_string())
+fn checked_size<T>(size: ByteSize, field: &'static str) -> RusticResult<T>
+where
+    T: TryFrom<u64, Error = std::num::TryFromIntError>,
+{
+    T::try_from(size.as_u64()).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::Internal,
+            "Size `{size}` is too large for config field `{field}`.",
+            err,
+        )
+        .attach_context("size", size.to_string())
+        .attach_context("field", field)
+    })
 }

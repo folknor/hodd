@@ -23,6 +23,8 @@ pub const EOAC_NONE: EOLE_AUTHENTICATION_CAPABILITIES = 0;
 pub type EOLE_AUTHENTICATION_CAPABILITIES = i32;
 pub const ERROR_NO_MORE_FILES: i32 = 18;
 pub const E_ACCESSDENIED: windows_core::HRESULT = windows_core::HRESULT(0x80070005_u32 as _);
+pub const E_FAIL: windows_core::HRESULT = windows_core::HRESULT(0x80004005_u32 as _);
+pub const E_POINTER: windows_core::HRESULT = windows_core::HRESULT(0x80004003_u32 as _);
 pub const FILE_ATTRIBUTE_REPARSE_POINT: i32 = 1024;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

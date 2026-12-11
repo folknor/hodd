@@ -64,20 +64,6 @@ terminated mid-release and status is never written. Proposed fix: the handler re
 event class, and a pure "budget for stop reason" function shortens or skips the release.
 (hodd-run)
 
-## BUG-019 - Reconciled runs report reconciliation time as `last_success.time`
-
-`Entry::new` stamps `now`. A run that committed days ago but is reconciled today gets
-today's time, so `status --max-age` reports it as fresh. Proposed fix: take the time from the
-snapshot (`s.time`) when reconciling. A future-dated `last_success` (clock skew) also gives a
-negative age, which passes the check. (hodd-operator)
-
-## BUG-024 - Plain password files with invalid UTF-8 are rejected, while restic accepts them
-
-Whitespace trimming, BOM stripping and UTF-16 decoding now match restic. hodd still rejects a
-plain password file containing invalid UTF-8 bytes, which restic passes through as raw bytes,
-because hodd's password API is `String`. Such a repository opens in restic and not in hodd.
-(hodd-run)
-
 ## BUG-032 - On Windows, names with unpaired surrogates collapse to the same node name
 
 `escape_filename` under `cfg(windows)` is a lossy identity: an unpaired UTF-16 surrogate
@@ -116,13 +102,6 @@ gaps remain:
 Job assignment under Task Scheduler, descendant termination and pending-I/O behaviour are
 unproven until run on Windows. (hodd-operator)
 
-## BUG-049 - Rebuilt tree bytes are discarded when the index claims the tree exists
-
-`crates/hodd-repo/src/archiver/tree_archiver.rs` (around line 218) drops the rebuilt bytes of a
-tree the index says is stored. If every live copy of that tree then fails to read later in the
-same backup, the bytes are no longer available for repair, unless the tree was emitted again or
-a marked-pack copy happened to read. (wave-2 lateral finding)
-
 ## BUG-003 - Profile presets assume every profile sits directly under the profiles directory
 
 The `user-caches` and `onedrive` presets and the FNTB `$UserProfile$` mapping now anchor to the
@@ -135,39 +114,3 @@ individually through `ProfileList\<SID>\ProfileImagePath` is not matched. (hodd-
 Status writes now use a unique temporary file, clean it up on failure, and fsync the parent
 directory on Unix. On Windows the atomic replacement has no equivalent durability step for the
 directory entry. (hodd-operator)
-
-## BUG-050 - The alias check misses a root that links into a subdirectory of another root
-
-Both identity implementations (`hodd-source/src/sys/unix.rs` around line 61, `sys/windows.rs`
-around line 564) resolve each lexical ancestor independently. Take roots `/data` and `/alias`,
-where `/alias` points directly at `/data/sub`. The chain for `/alias` holds the identities of
-`/data/sub` and `/`, but not `/data`. The overlap escapes detection even though both chains
-resolve successfully. (wave-3 lateral finding)
-
-## BUG-051 - REST whole-file reads and publish read-back accept a clean EOF after the body deadline
-
-In `crates/hodd/src/rest.rs`, the whole-file read (around line 477) and the publish read-back
-(around line 738) return on a clean EOF before checking the body deadline. A response that
-finishes late is accepted rather than refused as a timeout. (wave-3 lateral finding)
-
-## BUG-052 - Relative `windows-system` patterns can still match customer data at any depth
-
-The remaining relative patterns in the `windows-system` preset (`excludes.rs` around line 90),
-for example `pagefile.sys`, become `**/...` globs. They match at any depth, so they can exclude
-something like `D:\Shares\pagefile.sys` on a file server. Anchor them to the volume roots or the
-system root the way the host-rooted patterns now are. (wave-3 lateral finding)
-
-## BUG-054 - The preset key-matching test passes vacuously for host-rooted patterns
-
-`matching_and_is_excluded_share_the_key_for_presets` in `crates/hodd-source/src/excludes.rs`
-uses host paths like `E:\Win[Server]`. The compiled patterns then contain glob escapes (`[[]`),
-and turning them back into a sample path by text replacement yields a path that matches
-nothing. So for host-rooted patterns the assertion holds only trivially. Use host paths free of
-glob metacharacters, or build the sample paths from the host paths directly. (wave-3 review)
-
-## BUG-053 - `register-task.ps1`: a short `-MaxRuntime` and relative config paths
-
-An explicit `-MaxRuntime` shorter than the config's `max-runtime` makes Task Scheduler stop
-hodd before hodd's own deadline. The script also passes a relative config path through to the
-scheduled action without setting the action's working directory. Validation at registration
-and the scheduled run can therefore resolve it differently. (wave-3 lateral finding)

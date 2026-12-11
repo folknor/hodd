@@ -1,5 +1,5 @@
-# Registers the scheduled task that runs `hodd backup` as SYSTEM, and the `hodd` event log
-# source (docs/design.md sections 6.4, 6.5). Run elevated in Windows PowerShell 5.1 (the
+# Registers the scheduled task that runs `hodd backup` as SYSTEM, and hodd's event log
+# source in the Application log (docs/design.md sections 6.4, 6.5). Run elevated in Windows PowerShell 5.1 (the
 # ScheduledTasks module and New-EventLog ship with it). Idempotent: re-running replaces the
 # task with the given settings.
 #
@@ -30,7 +30,7 @@ param(
     [string]$Config = 'C:\ProgramData\hodd\hodd.toml',
     [string]$TaskName = 'hodd backup',
     [string]$TaskPath = '\hodd\',
-    # Overrides the runtime used to calculate the task limit only.
+    # Overrides the runtime used to calculate the task limit only (at least the configured max-runtime).
     [string]$MaxRuntime = ''
 )
 
@@ -63,8 +63,12 @@ function Quote-WindowsCommandLineArgument([string]$Argument) {
     $quoted.ToString()
 }
 
-if (-not (Test-Path -LiteralPath $Exe)) { throw "hodd not found at $Exe" }
-if (-not (Test-Path -LiteralPath $Config)) { throw "config not found at $Config" }
+$exeFile = Get-Item -LiteralPath $Exe -Force
+if ($exeFile -isnot [System.IO.FileInfo]) { throw "hodd is not a file: $Exe" }
+$Exe = $exeFile.FullName
+$configFile = Get-Item -LiteralPath $Config -Force
+if ($configFile -isnot [System.IO.FileInfo]) { throw "config is not a file: $Config" }
+$Config = $configFile.FullName
 
 # Validate the config and ask hodd for the complete Task Scheduler limit.
 $checkArgs = @('check-config', '--config', $Config, '--task-time-limit')
@@ -100,7 +104,19 @@ Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limi
 # Event source for `[status] event-log = true`. New-EventLog registers
 # EventLogMessages.dll as the message file, whose text for every event id is the
 # insertion string, so hodd's status JSON shows up as the message.
-if (-not [System.Diagnostics.EventLog]::SourceExists('hodd')) {
-    New-EventLog -LogName Application -Source 'hodd'
-    Write-Host "registered event source hodd (Application log)"
+# The source name comes from hodd itself so the two cannot drift apart.
+$sourceOutput = & $Exe check-config --config $Config --event-source
+if ($LASTEXITCODE -ne 0) { throw "hodd check-config --event-source failed ($LASTEXITCODE)" }
+$source = ([string]$sourceOutput).Trim()
+if ($source -eq '') { throw 'hodd check-config did not return an event source name' }
+if ([System.Diagnostics.EventLog]::SourceExists($source)) {
+    # A source belongs to exactly one log; hodd writes to Application. A source of the same
+    # name under another log would take hodd's events there, so refuse rather than guess.
+    $log = [System.Diagnostics.EventLog]::LogNameFromSourceName($source, '.')
+    if ($log -ne 'Application') {
+        throw "event source $source is registered under the $log log, not Application; remove it (Remove-EventLog -Source $source) and re-run"
+    }
+} else {
+    New-EventLog -LogName Application -Source $source
+    Write-Host "registered event source $source (Application log)"
 }

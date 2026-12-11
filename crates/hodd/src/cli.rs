@@ -66,7 +66,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Parse the config, show compiled excludes and test paths against them.
+    /// Validate the config and password file readability, and show compiled excludes.
     CheckConfig {
         #[command(flatten)]
         config: ConfigArg,
@@ -76,9 +76,12 @@ pub enum Command {
         /// Print the scheduled task's execution time limit as a single integer in minutes.
         #[arg(long, conflicts_with = "test_paths")]
         task_time_limit: bool,
-        /// Override the runtime used to calculate the task limit (e.g. `6h`).
+        /// Override the runtime used to calculate the task limit (at least the configured max-runtime).
         #[arg(long, requires = "task_time_limit", value_parser = crate::units::parse_duration)]
         task_max_runtime: Option<Duration>,
+        /// Print the Application event log source name on a single line.
+        #[arg(long, conflicts_with_all = ["test_paths", "task_time_limit"])]
+        event_source: bool,
     },
     /// Create and abort a VSS snapshot set and print writers.
     VssTest {

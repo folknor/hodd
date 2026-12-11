@@ -28,6 +28,7 @@ use crate::{
         packfile::{PackHeaderLength, PackHeaderRef, PackId},
         snapshotfile::SnapshotSummary,
     },
+    units::MIB_U32,
 };
 
 /// [`PackerErrorKind`] describes the errors that can be returned for a Packer
@@ -47,12 +48,27 @@ pub(crate) type PackerResult<T> = Result<T, Box<PackerErrorKind>>;
 pub(super) mod constants {
     use std::time::Duration;
 
-    /// The absolute maximum size of a pack: including headers it should not exceed 4 GB
-    pub(super) const MAX_SIZE: u32 = 4076 << 20;
     /// The maximum number of blobs in a pack
     pub(super) const MAX_COUNT: u32 = 10_000;
     /// The maximum age of a pack
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
+}
+
+/// A pack target ceiling that leaves room for the last blob and pack framing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackSizeLimit(u32);
+
+impl PackSizeLimit {
+    pub(crate) const MAX: u32 = 4076 * MIB_U32;
+
+    fn new(configured: u32) -> Self {
+        Self(configured.min(Self::MAX))
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "the limit fits in u32")]
+    fn clamp(self, size: u64) -> u32 {
+        size.min(u64::from(self.0)) as u32
+    }
 }
 
 /// The pack sizer is responsible for computing the size of the pack file.
@@ -63,7 +79,7 @@ pub struct PackSizer {
     /// The grow factor of a pack file.
     grow_factor: u32,
     /// The size limit of a pack file.
-    size_limit: u32,
+    size_limit: PackSizeLimit,
     /// The current size of a pack file.
     current_size: u64,
 }
@@ -86,14 +102,13 @@ impl PackSizer {
         Self {
             default_size,
             grow_factor,
-            size_limit,
+            size_limit: PackSizeLimit::new(size_limit),
             current_size,
         }
     }
 
     /// Computes the size of the pack file.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn pack_size(&self) -> u32 {
         let size = if self.grow_factor == 0 {
             u64::from(self.default_size)
@@ -103,8 +118,7 @@ impl PackSizer {
                 .saturating_mul(u64::from(self.grow_factor))
                 .saturating_add(u64::from(self.default_size))
         };
-        // Both limits fit in u32, so narrowing after clamping is lossless.
-        size.min(u64::from(self.size_limit.min(constants::MAX_SIZE))) as u32
+        self.size_limit.clamp(size)
     }
 
     /// Adds the given size to the current size.
@@ -176,7 +190,10 @@ impl Cancel {
     }
 
     /// Records `err` (see [`Cancel::fail`]) and returns the error a stopped stage returns.
-    #[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+    #[allow(
+        clippy::unnecessary_box_returns,
+        reason = "RusticResult boxes its error"
+    )]
     pub(crate) fn record(&self, err: Box<RusticError>) -> Box<RusticError> {
         self.fail(err);
         Self::stopped()
@@ -192,7 +209,10 @@ impl Cancel {
     }
 
     /// The error returned by a stage that stopped because of a recorded cause.
-    #[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+    #[allow(
+        clippy::unnecessary_box_returns,
+        reason = "RusticResult boxes its error"
+    )]
     pub(crate) fn stopped() -> Box<RusticError> {
         RusticError::new(ErrorKind::Internal, STOPPED)
     }
@@ -690,7 +710,7 @@ impl BasicPacker {
     ///
     /// # Errors
     ///
-    /// * If converting the data length to u64 fails
+    /// * If the stored blob length does not fit in the pack index
     pub fn add_raw(
         &mut self,
         data: Bytes,
@@ -701,23 +721,8 @@ impl BasicPacker {
         if self.has(id) {
             return Ok(());
         }
-        self.stats.blobs += 1;
-
-        self.stats.data += data_len;
-
-        let data_len_packed: u64 = data.len().try_into().map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to convert data length `{length}` to u64.",
-                err,
-            )
-            .attach_context("length", data.len().to_string())
-        })?;
-
-        self.stats.data_packed += data_len_packed;
-
         let offset = self.size;
-
+        let data_len_packed = data.len();
         let len = self.write_data(data).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
@@ -727,6 +732,10 @@ impl BasicPacker {
             .attach_context("id", id.to_string())
             .attach_context("data_length_packed", data_len_packed.to_string())
         })?;
+
+        self.stats.blobs += 1;
+        self.stats.data += data_len;
+        self.stats.data_packed += u64::from(len);
 
         self.index
             .add(*id, self.blob_type, offset, len, uncompressed_length);
@@ -1071,13 +1080,13 @@ mod tests {
         let mut sizer = PackSizer {
             default_size: u32::MAX,
             grow_factor: u32::MAX,
-            size_limit: 1000,
+            size_limit: PackSizeLimit::new(1000),
             current_size: u64::MAX,
         };
         assert_eq!(sizer.pack_size(), 1000);
 
-        sizer.size_limit = u32::MAX;
-        assert_eq!(sizer.pack_size(), constants::MAX_SIZE);
+        sizer.size_limit = PackSizeLimit::new(u32::MAX);
+        assert_eq!(sizer.pack_size(), PackSizeLimit::MAX);
     }
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
@@ -1087,7 +1096,7 @@ mod tests {
         let sizer = PackSizer {
             default_size: 1000,
             grow_factor: 0,
-            size_limit: 1000,
+            size_limit: PackSizeLimit::new(1000),
             current_size: 0,
         };
         let cancel = Cancel::default();

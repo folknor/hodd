@@ -6,8 +6,8 @@ use strum::Display;
 
 use crate::{
     backend::FileType,
-    blob::BlobType,
-    chunker::rabin::{check_polynomial, check_rabin_params},
+    blob::{BlobType, packer::PackSizeLimit},
+    chunker::{ChunkerParams, rabin::check_polynomial},
     define_new_id_struct,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
@@ -15,30 +15,24 @@ use crate::{
 };
 
 pub(super) mod constants {
-    /// One kibibyte.
-    const KIB: usize = 1 << 10;
-    /// One mebibyte.
-    const MIB: usize = 1 << 20;
+    use crate::units::{KIB_USIZE, MIB_U32, MIB_USIZE};
 
     /// Default Tree size
-    pub(super) const DEFAULT_TREE_SIZE: u32 = 4 << 20;
+    pub(super) const DEFAULT_TREE_SIZE: u32 = 4 * MIB_U32;
 
     /// Default Data size
-    pub(super) const DEFAULT_DATA_SIZE: u32 = 32 << 20;
+    pub(super) const DEFAULT_DATA_SIZE: u32 = 32 * MIB_U32;
 
     /// the default factor used for repo-size dependent pack size.
     /// 32 * sqrt(reposize in bytes) = 1 MB * sqrt(reposize in GB)
     pub(super) const DEFAULT_GROW_FACTOR: u32 = 32;
 
-    /// The default maximum targeted pack size.
-    pub(super) const DEFAULT_SIZE_LIMIT: u32 = u32::MAX;
-
     /// The default (average) size of a chunk = 1 MiB.
-    pub(super) const DEFAULT_CHUNK_SIZE: usize = MIB;
+    pub(super) const DEFAULT_CHUNK_SIZE: usize = MIB_USIZE;
     /// The default minimum size of a chunk = 512 kiB.
-    pub(super) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * KIB;
+    pub(super) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * KIB_USIZE;
     /// The default maximum size of a chunk = 8 MiB.
-    pub(super) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * MIB;
+    pub(super) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * MIB_USIZE;
 }
 
 define_new_id_struct!(RepositoryId, "repository");
@@ -191,18 +185,7 @@ impl ConfigFile {
         _ = self.zstd()?;
         let rabin = self.chunker() == Chunker::Rabin;
         check_polynomial(self.chunker_polynomial, rabin)?;
-        if rabin {
-            check_rabin_params(
-                self.chunk_size(),
-                self.chunk_min_size(),
-                self.chunk_max_size(),
-            )?;
-        } else if self.chunk_size() == 0 {
-            return Err(RusticError::new(
-                ErrorKind::Unsupported,
-                "The fixed-size chunker needs a chunk size above zero.",
-            ));
-        }
+        _ = ChunkerParams::from_config(self)?;
         Ok(())
     }
 
@@ -230,13 +213,17 @@ impl ConfigFile {
         }
     }
 
-    /// Get whether an extra verification (decompressing/decrypting data before writing to the repository) should be performed.
+    /// Whether to verify data by decompressing and decrypting it before writing. Defaults to true.
     #[must_use]
     pub fn extra_verify(&self) -> bool {
         self.extra_verify.unwrap_or(true) // default is to do the extra check
     }
 
-    /// Get pack size parameter
+    /// Get the repository's pack sizing parameters.
+    ///
+    /// The default base target is 4 MiB for tree packs and 32 MiB for data packs.
+    /// Both default to a grow factor of 32 and a target ceiling of 4076 MiB.
+    /// The pack sizer also caps explicitly configured ceilings at that maximum.
     ///
     /// # Arguments
     ///
@@ -252,38 +239,36 @@ impl ConfigFile {
                 self.treepack_size.unwrap_or(constants::DEFAULT_TREE_SIZE),
                 self.treepack_growfactor
                     .unwrap_or(constants::DEFAULT_GROW_FACTOR),
-                self.treepack_size_limit
-                    .unwrap_or(constants::DEFAULT_SIZE_LIMIT),
+                self.treepack_size_limit.unwrap_or(PackSizeLimit::MAX),
             ),
             BlobType::Data => (
                 self.datapack_size.unwrap_or(constants::DEFAULT_DATA_SIZE),
                 self.datapack_growfactor
                     .unwrap_or(constants::DEFAULT_GROW_FACTOR),
-                self.datapack_size_limit
-                    .unwrap_or(constants::DEFAULT_SIZE_LIMIT),
+                self.datapack_size_limit.unwrap_or(PackSizeLimit::MAX),
             ),
         }
     }
 
-    /// Get the chunker
+    /// Get the chunker. Defaults to Rabin.
     #[must_use]
     pub fn chunker(&self) -> Chunker {
         self.chunker.unwrap_or_default()
     }
 
-    /// Get the (average) chunk size
+    /// Get the (average) chunk size. Defaults to 1 MiB.
     #[must_use]
     pub fn chunk_size(&self) -> usize {
         self.chunk_size.unwrap_or(constants::DEFAULT_CHUNK_SIZE)
     }
-    /// Get the min chunk size
+    /// Get the minimum Rabin chunk size. Defaults to 512 KiB.
     #[must_use]
     pub fn chunk_min_size(&self) -> usize {
         self.chunk_min_size
             .unwrap_or(constants::DEFAULT_CHUNK_MIN_SIZE)
     }
 
-    /// Get the max chunk size
+    /// Get the maximum Rabin chunk size. Defaults to 8 MiB.
     #[must_use]
     pub fn chunk_max_size(&self) -> usize {
         self.chunk_max_size

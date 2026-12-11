@@ -3,7 +3,10 @@ use std::{sync::Arc, thread::sleep, time::Duration};
 use bytes::Bytes;
 
 use crate::{
-    backend::{FileType, decrypt::DecryptReadBackend},
+    backend::{
+        FileType,
+        decrypt::{DecryptReadBackend, ListedFile},
+    },
     blob::{BlobId, BlobLocation, BlobType, DataId, tree::TreeId},
     error::{ErrorKind, RusticError, RusticResult},
     index::binarysorted::{Index, IndexCollector, IndexType},
@@ -171,7 +174,7 @@ pub trait ReadIndex {
     ) -> RusticResult<Bytes> {
         read_first(be, &self.get_ids(tpe, id), id).unwrap_or_else(|| {
             Err(RusticError::new(
-                ErrorKind::Internal,
+                ErrorKind::RepositoryDamage,
                 "Blob `{id}` with type `{type}` not found in index",
             )
             .attach_context("id", id.to_string())
@@ -300,7 +303,11 @@ impl GlobalIndex {
     ) -> RusticResult<Self> {
         p.set_title("reading index...");
         for index in be.stream_all::<IndexFile>(p)? {
-            let index = index?.1;
+            let index = match index? {
+                ListedFile::Read(_, file) => file,
+                // Missing index entries can change which blobs are trusted for backup.
+                ListedFile::Unreadable(_, err) => return Err(err),
+            };
             collector.extend(index.packs);
             // Packs a pruner (rustic) marked stay out of the index proper;
             // their trees are kept only as parent read hints.

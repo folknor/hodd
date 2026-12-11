@@ -26,7 +26,7 @@ pub struct KeyOptions {
 /// # Returns
 ///
 /// The id of the key file and its bytes.
-pub(crate) fn key_file(opts: &KeyOptions, pass: &str, key: Key) -> RusticResult<(KeyId, Bytes)> {
+pub(crate) fn key_file(opts: &KeyOptions, pass: &[u8], key: Key) -> RusticResult<(KeyId, Bytes)> {
     let keyfile = KeyFile::generate(key, &pass, opts.hostname.clone())?;
 
     let data = serde_json::to_vec(&keyfile).map_err(|err| {

@@ -88,7 +88,7 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
         return Ok(());
     }
     Err(RusticError::new(
-        ErrorKind::Verification,
+        ErrorKind::RepositoryDamage,
         "Repository file {tpe}:{id} does not match its id: its content hashes to {actual}. The file is damaged or misplaced.",
     )
     .attach_context("tpe", tpe.to_string())
@@ -191,7 +191,10 @@ pub(crate) struct AtomicFile {
     tmp: tempfile::NamedTempFile,
 }
 
-#[allow(clippy::unnecessary_box_returns, reason = "RusticResult boxes its error")]
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
 fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())
@@ -295,11 +298,14 @@ pub enum FileType {
 }
 
 impl FileType {
-    /// Returns the directory name of the file type.
+    /// Fixed filename for the repository configuration.
+    pub const CONFIG_NAME: &'static str = "config";
+
+    /// Returns the directory name of the file type (the fixed filename for config).
     #[must_use]
     pub const fn dirname(self) -> &'static str {
         match self {
-            Self::Config => "config",
+            Self::Config => Self::CONFIG_NAME,
             Self::Snapshot => "snapshots",
             Self::Index => "index",
             Self::Key => "keys",
@@ -307,10 +313,11 @@ impl FileType {
         }
     }
 
-    /// Returns if the file type is cacheable.
-    const fn is_cacheable(self) -> bool {
+    /// Whether a file may be admitted to the cache given its pack hint.
+    const fn admits_cache(self, tree_pack_hint: bool) -> bool {
         match self {
-            Self::Config | Self::Key | Self::Pack => false,
+            Self::Config | Self::Key => false,
+            Self::Pack => tree_pack_hint,
             Self::Snapshot | Self::Index => true,
         }
     }

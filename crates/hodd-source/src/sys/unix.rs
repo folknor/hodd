@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hodd_repo::repofile::NodeType;
 
-use super::{FileId, IdentityChanged, Kind, Names, Stat, verify};
+use super::{FileId, IdentityChanged, Kind, Names, Stat, append_resolved_ancestors, verify};
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
 };
@@ -57,16 +57,23 @@ pub fn open_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<File> {
     open(&parent.0.join(name), expect)
 }
 
-/// Identity of `path` and of each ancestor, following links (as the OS resolves the path).
-pub fn identity_chain(path: &Path) -> io::Result<Vec<FileId>> {
-    path.ancestors()
-        .map(|p| {
-            fs::metadata(p).map(|m| FileId {
-                volume: m.dev(),
-                index: m.ino(),
-            })
+/// Appends the root identity, then identities along the lexical and resolved paths.
+pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
+    fn identity(path: &Path) -> io::Result<FileId> {
+        fs::metadata(path).map(|m| FileId {
+            volume: m.dev(),
+            index: m.ino(),
         })
-        .collect()
+    }
+
+    chain.push(identity(path)?);
+    let lexical = path.ancestors().skip(1).try_for_each(|p| {
+        chain.push(identity(p)?);
+        Ok(())
+    });
+    let resolved = fs::canonicalize(path)
+        .and_then(|resolved| append_resolved_ancestors(chain, &resolved, identity));
+    lexical.and(resolved)
 }
 
 fn time(secs: i64, nsecs: i64) -> Option<SystemTime> {

@@ -98,10 +98,13 @@ Consequences:
   8.3 names) that string comparison can't see. Overlaps are never coalesced. As built:
   `hodd_source::check_aliases`, run by the supervisor before anything else; the ids come
   from opening each root and each ancestor with the OS resolving links (on Unix
-  `stat`, so the check also runs, and is tested, on Linux with symlinks). When a root or
-  one of its ancestors can't be resolved, the supervisor warns that the alias check for
-  that root was skipped; overlap detection covers the chains it could resolve. An alias
-  is exit 1.
+  `stat`, so the check also runs, and is tested, on Linux with symlinks). A root's chain
+  holds both its lexical ancestors (the configured path's parents) and the ancestors of
+  its resolved path, so a root that is a link into another root is caught even when no
+  configured parent refers to that root. When a root or one of its ancestors can't be
+  resolved, the supervisor warns that the alias check for that root is incomplete;
+  overlap detection uses whatever ids it did collect. An incomplete check is a warning,
+  not an error. An alias is exit 1.
 - A subdirectory root (`D:\Shares\Timpex`) is emitted as a dir entry before its children,
   so its ACL is kept. A drive root (`C:\`) is left to the synthesised `C` node. Test this
   representation explicitly. Like restic, volume roots get no generic attributes.
@@ -331,7 +334,9 @@ event-log = true
   argv). A hook starts from a cleared environment: only an allowlist of the supervisor's
   variables is passed through (the list lives in `crates/hodd/src/hooks.rs`), plus
   `HODD_RUN_ID`, `HODD_PHASE` and `HODD_RESULT`, and `HODD_MANIFEST` only for a hook with
-  `manifest = true`; never the password. A hook runs with its run directory
+  `manifest = true`; never the password. `HODD_RESULT` is set but empty for
+  before-snapshot hooks; after hooks get the run's outcome as one of `ok`, `partial`,
+  `failed` or `timeout` (`Outcome::hook_result` in `crates/hodd/src/exit.rs`). A hook runs with its run directory
   (`<state-dir>\runs\<run_id>`) as working directory, and `HODD_MANIFEST` is an absolute
   path. On Windows each hook runs
   in a kill-on-close job, so processes it starts are stopped with it (work already handed
@@ -344,15 +349,23 @@ event-log = true
   "Timpex"}]}` to `HODD_MANIFEST`. The hook knows which databases it was meant to back up,
   so a missing database is the hook's failure, not something a glob would notice. A
   missing or wrong-`run_id` manifest counts as a hook failure.
-- `hodd check-config` prints the compiled excludes and tests given paths against them.
-  It resolves the host directories (§4.1) as a backup on the same host would, so the
-  host-rooted preset patterns it shows are the run's. `--task-time-limit [--task-max-runtime
-  DURATION]` instead prints the scheduled task's limit in whole minutes (§6.5).
+- `hodd check-config` validates the config, checks that the password file can be read
+  under the calling account (it reads the bytes but does not decrypt or use them), prints
+  the compiled excludes and tests given paths against them. It resolves the host
+  directories (§4.1) as a backup on the same host would, so the host-rooted preset
+  patterns it shows are the run's. `--task-time-limit [--task-max-runtime DURATION]`
+  instead prints the scheduled task's limit in whole minutes (§6.5), and
+  `--event-source` prints the event log source name (§6.4); both print a single line for
+  scripts.
 - Glob anchoring: a pattern with a drive (`D:\...`) or a leading separator is absolute;
   any other pattern matches at any depth (`pagefile.sys` = `**\pagefile.sys`). `*` stops
   at a separator, `**` does not.
-- Keys beyond the example: `[repository] options` (backend options such as `timeout`,
-  `retry`, `http-connect-timeout`), `[backup] state-dir` (default: the config file's
+- Keys beyond the example: `[repository.options]` (backend-specific, string values: a
+  `rest:` repository takes `timeout`, `http-connect-timeout` and `retry`; a local one
+  takes `post-create-command` and `post-delete-command`; the accepted keys are defined in
+  `crates/hodd/src/config.rs`). They are parsed into typed options at load, and an
+  unknown key, a key of the other backend or a bad value is a load error naming
+  `[repository.options]` and the key. `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
   and the repository cache), `[status] file` defaults to `<state-dir>\status.json`.
 - Relative paths resolve against the directory of the config file, not the working
@@ -375,8 +388,11 @@ Windows) the patterns that depend on it are omitted, and on Windows the run warn
 preset, how many were dropped. The preset lists themselves live in
 `crates/hodd-source/src/excludes.rs`.
 
-- `windows-system`: `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `*\$Recycle.Bin`,
-  `*\System Volume Information` anywhere, and `Installer`, `WinSxS`,
+- `windows-system`: the volume-level system entries (the paging, hibernation and swap
+  files, the recycle bin and `System Volume Information`; the list is `WINDOWS_SYSTEM` in
+  `excludes.rs`), matched only at the root of a drive (`?:\name`), so a same-named entry
+  deeper in a tree, such as a copied `pagefile.sys` in a share, is backed up. Also
+  `Installer`, `WinSxS`,
   `SoftwareDistribution\Download`, `Temp` under the system root. On Windows also the
   entries of `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup`, read
   at run time by the supervisor and sent in the job as `system_globs`. Mapping
@@ -441,7 +457,14 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   refuses a job whose version or release differs from its own, and unknown or missing
   fields fail parsing (`crates/hodd/src/protocol.rs`). The worker owns its privilege list
   (§6.5); it is not in the job.
-  The password goes through the anonymous pipe, never argv or env. As built (M2): the
+  The password goes through the anonymous pipe, never argv or env. It travels as bytes
+  (a JSON array, so a non-UTF-8 password survives), is redacted in the job's debug
+  output, and the job is not `Clone`; the supervisor's serialised job, the worker's read
+  buffer and the job's password are wiped when dropped (`zeroize`; copies a growing
+  buffer leaves behind are not). A job that fails to parse is reported by error category
+  and position only, never with serde's text, which can quote the input. Repository
+  options travel already typed and validated (the `BackendOptions` of §4), not as
+  key/value strings. As built (M2): the
   resolver is `{"kind":"live"}`, `{"kind":"shadow","map":...}` (the `ShadowMap` itself,
   serialised through hodd-vss's optional `serde` feature; deserialising it runs
   `ShadowMap::validate`, so a job with an inconsistent map is refused) or
@@ -654,12 +677,18 @@ ones of a failed set). Cleanup retains the most severe outcome in increasing ord
 `ok`, `warnings`, `vss-unfinished`, `worker-stuck`. Problems of `complete()` /
 `abort()` (failed `BackupComplete`, shadow copies left) contribute `warnings` to cleanup.
 
-`last_success` moves only for `commit = committed` and `quality = complete`. `hodd status
---json [--max-age 24h]` prints the file for an external management-side freshness check;
-that check is maintained outside this repository. For a valid invocation `hodd status`
-exits 0 or 1: 1 when the config or status file cannot be read, or when `--max-age` is
-given and the last complete backup is missing or older. Arguments clap refuses (an
-unknown flag, a `--max-age` that is not a duration) exit 2 before any of that.
+`last_success` moves only for `commit = committed` and `quality = complete`. Its `time`
+is the journal time of that run: when a run recorded its own commit, or, for a run
+reconciled later (step 2), the snapshot's own time rather than the time of discovery, so
+a hard-killed run found days later does not look fresh. `--max-age` measures age from
+that time. `hodd status --json [--max-age 24h]` prints the file for an external
+management-side freshness check; that check is maintained outside this repository. For
+a valid invocation `hodd status` exits 0 or 1: 1 when the config or status file cannot
+be read, or when `--max-age` is given and the last complete backup is missing, older,
+or dated in the future (a clock that went backwards, or a snapshot stamped ahead: its
+freshness is unknown, so the check fails with an error naming the time). Arguments clap
+refuses (an unknown flag, a `--max-age` that is not a duration) exit 2 before any of
+that.
 
 The **authoritative** freshness check runs on speilegg against the repository, because a
 compromised host can fake its own status file. `restic snapshots --json` drops rustic's
@@ -681,9 +710,15 @@ information / warning / error, interrupted runs are 1002; runs that return befor
 code units, below `ReportEventW`'s per-string limit. An oversized status is shortened by
 dropping whole `warnings` entries, then whole `errors` entries, the latest first, so it
 stays valid JSON; if the other fields alone exceed the bound, the message is a short JSON
-notice pointing to `status.json`. The source is registered by
-`ps/register-task.ps1` with `New-EventLog`, whose default message file prints the
-insertion string for any id.
+notice pointing to `status.json`. If writing `status.json` fails after an otherwise
+successful run, the exit becomes 1 and the event is 1002, and its payload carries that
+exit code and the write error, so the event agrees with the process exit; after hooks
+have already run by then and saw the earlier result. The source name is
+`eventlog::SOURCE`; `hodd check-config --event-source` prints it, and
+`ps/register-task.ps1` asks for it that way and registers it in the Application log with
+`New-EventLog`, whose default message file prints the insertion string for any id. A
+source of that name already registered under another log makes the script fail rather
+than leave hodd's events in that log.
 
 ### 6.5 Privileges and task
 
@@ -699,9 +734,12 @@ insertion string for any id.
   (Windows PowerShell 5.1, elevated). It validates the config and takes the task limit
   from `hodd check-config --task-time-limit` (whole minutes, rounded up, including the
   backstop margin). `-MaxRuntime` is passed on as `--task-max-runtime` and only changes
-  that limit: the run itself still stops at the config's `max-runtime`. The script
-  registers the task under `\hodd\` with the settings above and `backup --config
-  "<path>"` as the only arguments, and registers the event source.
+  that limit: the run itself still stops at the config's `max-runtime`, so a value below
+  it is refused (the task would kill runs the config allows). check-config also reads
+  the password file, so it must exist before the script runs. The script resolves `-Exe`
+  and `-Config` to absolute paths of existing files and registers the task under
+  `\hodd\` with the settings above, that absolute exe, and `backup --config "<absolute
+  path>"` as the only arguments, and registers the event source (§6.4).
 - Acceptance: enumeration, metadata and reads under SYSTEM on a deny-ACL fixture
   (Everyone: deny on a folder). The privileged open has to cover the directory walk too,
   not just content reads.

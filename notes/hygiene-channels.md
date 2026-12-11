@@ -48,17 +48,6 @@ different text. Cache failures use `warn!` in three text shapes plus a fourth pr
 `layout.rs:287` (repo-storage proposes one `cache_warn(op, tpe, id, err)`). (hodd-operator,
 vss-tooling, repo-storage)
 
-## CHN-007 - Rust `Debug` output in operator text
-
-`commands::status` prints `commit {:?} quality {:?}` (`Committed`, `Some(Partial)`), while
-the JSON says kebab-case. `resolve.rs:97` formats `Blocked` reasons with `{reason:?}`.
-`hodd/src/vss.rs:341` prints `BlockReason` with `{r:?}`. hodd-vss's `WriterFinding`,
-`WriterSelector`, `WriterState`, `BlockReason`, `StatusReport` and `DeletionOutcome` have no
-`Display`, so hodd invents `finding_text`, `selector_text`, `state_name` and `error_text`.
-`ErrorKind::Writers` names no writer. **Enforce:** `Display` impls owned by the type's crate,
-with a test that `Display == serde name` for every variant. (hodd-operator, hodd-source,
-vss-tooling)
-
 ## CHN-008 - Lines that omit the identifier needed to act
 
 - `Id`'s `Display` prints 8 hex characters (`id.rs:78`), so every
@@ -103,15 +92,6 @@ vss-tooling)
   return within Ns".
 
 (vss-tooling, hodd-operator, repo-datapath, hodd-source, hodd-run)
-
-## CHN-010 - Repository damage labelled as an internal bug
-
-`decrypt.rs:127-133` (length mismatch, `Internal` + `ask_report`), `:49-65` (zstd
-corruption), `:247` (bad JSON) and `:526-529` (unknown format byte as `Unsupported`) are all
-caused by storage. `Tree::serialize` and "Failed to unpack tree type optional" also use
-`ask_report`, which may still name upstream's tracker. `file_archiver.rs:168,174` names the
-internal type `ReadSourceOpen`. **Enforce:** an `ErrorKind` for storage damage, with
-`ask_report` reserved for hodd-owned invariants. (repo-storage, repo-datapath)
 
 ## CHN-011 - Stale or foreign guidance in error text
 
@@ -171,16 +151,6 @@ delete the `allow`. (repo-datapath, repo-storage)
 panic on it, which cascades and buries the original panic. **Enforce:** one wrapper type, or
 `disallowed-methods`. (repo-datapath)
 
-## CHN-020 - Key material and passwords have derived `Debug`
-
-`aespoly1305::Key`, `MasterKey`, `Mac`, `DecryptBackend`, `OpenStatus`, the `Indexed*Status`
-types, `Repository<S>`, `FoundKey`, `Indexer` and `Credentials` (the password in clear) all
-derive `Debug`, and so does hodd's `Job` (with the password). `Job` is also `Clone`, and the
-JSON buffer and the worker's input are dropped without zeroing. No `{:?}` of these exists
-today. `Key` also derives `Default`, which is the all-zero key, while `MasterKey::default()`
-is random. **Enforce:** a `Secret<T>` newtype with redacting `Debug`, plus a test; remove
-`Default` from `Key`. (repo-storage, hodd-run)
-
 ## CHN-021 - Personal data flows undocumented
 
 The event-log message is the full status JSON. It carries paths (so user names), hook error
@@ -218,3 +188,24 @@ run-level. Two gaps remain:
   `WorkerResult`.
 
 (hodd-source)
+
+## CHN-007 - `Debug` output still reaches operator text in a few places
+
+The hodd-vss types now have `Display`, and hodd's VSS text uses it. `Debug` formatting still
+reaches operator-facing text in hodd-source `resolve.rs` (blocked reasons), hodd
+`commands/report.rs`, hodd `supervisor.rs`, and the VSS timeout error's optional cancellation
+result in hodd-vss `error.rs`. (wave-4 lateral finding)
+
+## CHN-020 - Password buffers are not wiped when they grow
+
+Secrets now have redacting `Debug` throughout: `Credentials`, the AES key, `MasterKey`, `Mac`,
+`DecryptBackend`, and the worker `Job` through a `Password` newtype. The job password and the
+serialized job are held in `Zeroizing`. Two gaps remain:
+- Buffers reallocated away from while a `Vec` grows (serde's deserialize, `read_to_end`) are
+  not wiped.
+- `password::load` returns a plain `Vec<u8>`, and its intermediate buffers are not wiped either.
+- `repo::open` copies the bytes into hodd-repo's `Credentials` (`Secret<Vec<u8>>`), which is
+  redacted but not zeroized, because hodd-repo has no zeroize dependency.
+
+Pre-sizing the buffers or reading into a zeroizing fixed buffer would close this.
+(repo-storage, hodd-run)

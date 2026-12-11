@@ -25,24 +25,6 @@ targets, so adding that config is the cheapest enforcement available.
    inline instead.
 ```
 
-## VAL-001 - The `Exit` classification is restated in three matches with wildcards
-
-`Exit::code()` owns the numbers. `eventlog::event_for` (1000/1001/1003, `_ => 1002`),
-`supervisor::finish` (`HODD_RESULT` ok/partial/timeout, `_ => "failed"`) and
-`status.exit_code` (a bare `u8`) each re-derive from it. A new variant silently falls into
-"failed"/1002. Design §6.3 is a third copy of the numbers. The `HODD_RESULT` values are
-spelled only in `finish` and design §4. For before-snapshot hooks the value is `""`, which
-is undocumented. Proposed fix: `Exit::outcome()`, from which `event()` and `hook_result()`
-(an `Option`, unset before the snapshot) derive, using exhaustive matches.
-**Enforce:** no `_` arms (`wildcard_enum_match_arm` on the module), plus a test that renders
-the design table from `Exit`. (hodd-operator, hodd-run)
-
-## VAL-002 - `FatalKind` ↔ `Exit` mapping written three times
-
-`worker::fatal`, the open-error arm of `worker::execute` and the end of
-`supervisor::run_worker` each carry the same `match`. **Enforce:** `impl From<FatalKind>
-for Exit` and `FatalKind::from_exit`, plus a round-trip test. (hodd-run)
-
 ## VAL-008 - Run-tag vocabulary spelled at four or more sites
 
 `"hodd"` and `"hodd-run="` appear in `supervisor.rs` `main` (format and the `*t != "hodd"`
@@ -60,19 +42,6 @@ unrelated cap on the same status document, set inside the library. Proposed fix:
 every cap; `Notes` takes its cap from hodd; one bounded collection type with an overflow
 count. See the bugs document for the truncation defect. **Enforce:** the type.
 (hodd-operator, hodd-run, hodd-source)
-
-## VAL-012 - REST option resolution has three rules for one map
-
-`rest::client_with` warns on and ignores an unparsable `timeout`/`http-connect-timeout`, and
-warns on unknown keys. `RestBackend::new` hard-errors on a bad `retry` and parses `timeout`
-a second time, silently falling back to `DEFAULT_TIMEOUT`. `LocalBackend::new` has an
-entirely different key set (`post-create-command`, `post-delete-command`) and warns on
-everything else, so an option meant for REST is "not supported" on local and the reverse.
-The unknown-key warning prints once per client built, about 7 times per run. A bad `retry`
-aborts after the journal entry is written. None of this is checked by `check-config`.
-Proposed fix: typed `RestOptions`/`LocalOptions`, parsed at config load with unknown keys an
-error, and passed through the `Job`. **Enforce:** type with `deny_unknown_fields`.
-(hodd-run, repo-storage, hodd-operator)
 
 ## VAL-015 - The set of tunables has no home in any crate
 
@@ -109,25 +78,6 @@ and vss-tooling propose it). (all six scopes)
 the "flush every 5 minutes" idea and agree by coincidence. Whether they should be tied is an
 intent question. (repo-storage, repo-datapath)
 
-## VAL-017 - Repository layout names and the shard rule have several owners
-
-`FileType::dirname()` is meant to own the names, but `"data"` is spelled at
-`local.rs:95,554,560`, and `"config"` at `local.rs:102,214`, `hodd/src/rest.rs:118,865` and
-`hodd/src/repo.rs:43`. The `hex[0..2]` shard rule is in `cache.rs:535,549`, `local.rs:95` and
-`layout.rs:200`. Its predicate exists twice (`layout.rs:76` loose, `:163` strict). Which
-types are sharded is decided separately: local shards only packs, the cache lists every type
-as sharded. **Enforce:** a `RepoLayout` type as the only path producer and `Id::shard()`,
-plus a text rule against the literals. (repo-storage)
-
-## VAL-022 - Cache admission is decided per call site
-
-`FileType::is_cacheable` and `BlobType::is_cacheable` are combined differently:
-`cache.rs:84,115,157` use the file type only, while `:207,396,428` use
-`cacheable || tpe.is_cacheable()`. That gives three policies for one cache. Consequences:
-`list_with_size` never purges cached packs, and a full read of a tree pack bypasses the
-cache. The loose `bool` is ignored by most implementations (`_cacheable`). **Enforce:** one
-predicate, or cacheability carried in the request type (`Pack(BlobType)`). (repo-storage)
-
 ## VAL-023 - scrypt generator parameters and reader limits are separate owners
 
 `KeyFile::generate` uses `scrypt::Params::RECOMMENDED`, while the reader refuses above
@@ -150,30 +100,6 @@ backend at `repository.rs:240`, `commands/config.rs::save_config`) runs without 
 `DryRunBackend::set_zstd`/`set_extra_verify` decide nothing. **Enforce:** constructor
 arguments (taking the `ConfigFile`), not setters. (repo-storage, repo-datapath)
 
-## VAL-026 - Binary size units are spelled locally again
-
-The KB/MB definitions in `packer.rs`, `configfile.rs` and `rabin.rs` were replaced with
-`bytesize::{KIB, MIB}`. Those are `u64`, though, and casting them to `u32`/`usize` trips
-`clippy::cast_possible_truncation`. To clear the lint, the gate fix reintroduced local
-`usize` `KIB`/`MIB` constants in `repofile/configfile.rs` and in the `chunker/rabin.rs` test
-module, and spelled other sizes as shifts (`4076 << 20` in `packer.rs`, `4 << 20`, `32 << 20`,
-`4 << 10`). One home for binary units of the right integer types is still owed. One option is
-a small crate-level `units` module with typed `const`s. **Enforce:** a text rule against local
-`const KIB`/`MIB` declarations outside it. (repo-datapath)
-
-## VAL-027 - The pack-size ceiling has two owners
-
-`packer::MAX_SIZE = 4076 MiB` and `configfile::DEFAULT_SIZE_LIMIT = u32::MAX` are reconciled
-by `size_limit.min(MAX_SIZE)`. The `ConfigOptions` doc says "approximately 4 GiB", so the
-configured default is effectively dead. **Enforce:** a `PackSize` newtype that clamps.
-(repo-datapath)
-
-## VAL-029 - `ConfigOptions` docs restate the defaults in prose
-
-The docs say "1 MiB", "512 kiB", "8 MiB" and so on. One has already diverged:
-`set_datapack_size_limit` says "tree packs". Reword to point at the `ConfigFile` defaults
-via intra-doc links. **Enforce:** not mechanically. (repo-datapath)
-
 ## VAL-030 - Parent-lineage warning has two owners, and they have diverged
 
 `commands/backup.rs:146` warns with the short id, and `hodd/src/worker.rs:207-211`
@@ -188,26 +114,6 @@ packer's `has` (the current pack), and the tree archiver's `has_tree` plus
 the `TODO: duplicate blobs` at `packer.rs:291`. Proposed fix: one admission owner with an
 in-flight set. **Enforce:** a test across a pack boundary with a slow writer.
 (repo-datapath)
-
-## VAL-032 - Chunker parameters validated at open and again per file, with a misclassified failure
-
-`ConfigFile::validate` runs `check_rabin_params`, and `ChunkIter::new` runs it again for
-every file. A failure there would surface as a per-file `FileError::Source`, and the backup
-would publish a snapshot of empty directories instead of failing. `fixed_size::ChunkIter`
-with `size == 0` archives empty content, and only `validate` prevents it. **Enforce:** a
-pre-validated `ChunkerParams` (`NonZeroUsize`) makes `ChunkIter::new` infallible.
-(repo-datapath)
-
-## VAL-037 - Windows attribute, tag and reparse-layout constants re-declared
-
-`reparse.rs` and `mode.rs` re-declare `FILE_ATTRIBUTE_*` (in two homes) and
-`IO_REPARSE_TAG_*`. `windows.rs` re-declares `ACCESS_SYSTEM_SECURITY`. The portability
-reason is real, but nothing keeps the copies in step. `IO_REPARSE_TAG_MOUNT_POINT` is
-defined three times (bindings, hodd-source, a hodd-vss test literal). `REPARSE_DATA_BUFFER`
-is decoded twice (`hodd-vss/src/path.rs:527` and `hodd-source/src/reparse.rs:87`), and
-hodd-source already depends on hodd-vss, so no cycle forces it. **Enforce:**
-`const _: () = assert!(X == windows_sys::X)` in `windows.rs` (the sweep compiles it), and one
-portable reparse decoder. (hodd-source, vss-tooling)
 
 ## VAL-039 - `ExcludeRules` compiled three times; the wire type is unvalidated
 
@@ -224,15 +130,6 @@ windows-sys. That gives two `HANDLE`s and two constant types (`as u32` everywher
 unpublished pre-1.0 crate. **Enforce:** a dependency or text rule once one owner is chosen.
 (vss-tooling)
 
-## VAL-041 - HRESULTs and writer states restated next to generated tables
-
-`error.rs::codes` hand-writes two `VSS_E_*` values, kept in step by
-`codes_match_generated_table`. The `is_vss_error` range and `0x8000_4003`/`0x8000_4005`
-(E_POINTER/E_FAIL, absent from `NAMES`, so they display as bare hex) are unnamed.
-`WriterState::from_raw` hard-codes 0..15 against `VSS_WS_*`, with no comparing test. That
-copy is forced by the portable/Windows boundary. Proposed fix: the generator emits portable
-named constants and a `VSS_WS_*` table. (vss-tooling)
-
 ## VAL-043 - rustfmt settings and the lint package list restated
 
 `vss-bindgen` passes `--edition 2024` (a copy of the workspace edition) and
@@ -240,28 +137,6 @@ named constants and a `VSS_WS_*` table. (vss-tooling)
 would make `bindings_are_current` fail with no pointer to the cause. `brokkr.toml`'s
 `packages` lists every member except `vss-bindgen` by hand. **Enforce:** run rustfmt with the
 workspace config; use an exclude form if brokkr has one. (vss-tooling)
-
-## VAL-047 - `state_name` derives status strings from `Debug`
-
-`vss::state_name` kebab-cases `format!("{s:?}")` of `WriterState`, so a variant rename
-changes `status.json`. The test covers two variants. **Enforce:** an explicit table or serde
-names in hodd-vss, plus an exhaustive test. See also the `Display` entry in
-`hygiene-channels.md`. (hodd-run, vss-tooling)
-
-## VAL-007 - The event source name is still spelled in the registration script
-
-`eventlog.rs` owns the binary's event source name as `const SOURCE`. `ps/register-task.ps1`
-still has its own `hodd` literals, and the install paths are still restated there (see the
-`register-task.ps1` entry on max-runtime). Cross-language ownership needs a way for the script
-to ask the binary, for example via `check-config` output. (hodd-operator)
-
-## VAL-014 - `check-config` does not check that the password file is readable
-
-Durations now load as positive `Duration`s, and blank writer selectors and empty hook commands
-are refused at load. The static timeout comparisons were declined with reasons: hooks already
-use the remaining budget. The remaining gap: `check-config` does not check that the password
-file exists and is readable. That check belongs in `check-config` rather than in shared
-loading, because `password set` must be able to create the file. (hodd-operator)
 
 ## VAL-033 - The drive-absolute helper has one owner, but no rule keeps it so
 
@@ -279,8 +154,9 @@ hodd-vss is not in place. (hodd-source)
 
 The copied code and config blocks are gone, and the docs now point at the owning files. Still
 open:
-- The exact brokkr invocation for regenerating bindings (`brokkr run -p vss-bindgen` versus
-  `brokkr run vss-bindgen`). Both spellings were omitted.
+- The brokkr invocation for regenerating bindings is now known: `brokkr run vss-bindgen`
+  works (verified in wave 4). The docs and the drift test's message should say so; the docs
+  currently omit it, and the drift test message may still carry the `-p` form.
 - Whether the block-mount, contention and msdb Windows tests are still planned. The docs
   describe only current coverage.
 - design.md still describes `systemstate.ps1` (only `sql-backup.ps1` exists), and its
@@ -296,3 +172,34 @@ open:
 Two rebuilds with the same protocol and package versions but different code can still
 interoperate, because there is no embedded build id. The reason is noted at the constants in
 `protocol.rs`. (hodd-run)
+
+## VAL-017 - Repository layout names have one owner, but no rule keeps them so
+
+`RepoLayout` (hodd-repo `backend/layout.rs`) now builds every local and cache path, `Id::shard()`
+owns the shard rule, and hodd uses `FileType::CONFIG_NAME`. The proposed text rule against
+spelling the layout names (`"data"`, `"config"`, `"keys"`, ...) outside the layout owner is not
+in place. (repo-storage)
+
+## VAL-022 - Cache admission still rides on a loose `bool` hint
+
+One admission predicate now governs cache fills, buffered full reads reuse verified cached
+packs, and pack listings evict stale copies. The backend traits still pass cacheability as a
+`bool` that most implementations ignore. New pack fills need a tree-pack hint, and streaming
+full reads and unchecked range reads bypass the cache. Carrying cacheability in the request
+type (`Pack(BlobType)`) would remove the loose flag. (repo-storage)
+
+## VAL-032 - Chunker parameters are still validated per file
+
+The chunker iterators now take checked `ChunkerParams` (with `NonZeroUsize` for fixed-size
+chunks). `FileArchiver::backup_reader` still calls the fallible config wrapper for every file,
+so a failure there is still classified as a per-file source error. Build the params once at
+archive setup and pass them down. (repo-datapath)
+
+## VAL-037 - Two reparse-buffer decoders, neither checking `ReparseDataLength`
+
+The constants are now compile-checked against `windows-sys`, and `ACCESS_SYSTEM_SECURITY` comes
+from it directly. `REPARSE_DATA_BUFFER` is still decoded twice: in hodd-source `reparse.rs`
+and in hodd-vss `path.rs`. Neither checks the declared `ReparseDataLength` against what it
+reads. Merging them needs a portable hodd-vss API that exposes the raw substitute name, the
+print name and the symlink flags. VSS uses the raw substitute name for mount verification,
+while the walker prefers the print name. (hodd-source, vss-tooling)

@@ -1,5 +1,7 @@
 //! Writer policy and its evaluation (§5). Portable and pure.
 
+use std::fmt;
+
 use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
 
 /// Which writers matter. No default: the caller decides per host before the run.
@@ -15,6 +17,15 @@ pub enum WriterSelector {
     Class(Guid),
     /// Exact writer name (e.g. `"NTDS"`).
     Name(String),
+}
+
+impl fmt::Display for WriterSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Class(id) => write!(f, "class {id}"),
+            Self::Name(name) => write!(f, "`{name}`"),
+        }
+    }
 }
 
 impl WriterSelector {
@@ -46,6 +57,29 @@ pub enum WriterFinding {
     Failed(WriterStatus),
     /// `GatherWriterStatus` (or reading its records) failed: health unknown.
     StatusUnavailable { phase: Phase, error: String },
+}
+
+impl fmt::Display for WriterFinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingSelector(selector) => write!(f, "required writer {selector} not present"),
+            Self::MissingInstance { identity, phase } => {
+                write!(
+                    f,
+                    "writer `{}` missing from the {phase} status",
+                    identity.name
+                )
+            }
+            Self::Failed(status) => write!(
+                f,
+                "writer `{}` {} at {} (failure {})",
+                status.identity.name, status.state, status.phase, status.failure
+            ),
+            Self::StatusUnavailable { phase, error } => {
+                write!(f, "writer status unavailable at {phase}: {error}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

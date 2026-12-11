@@ -89,6 +89,10 @@ pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
     writeln!(io::stdout().lock(), "{minutes}")
 }
 
+pub(super) fn event_source() -> io::Result<()> {
+    writeln!(io::stdout().lock(), "{}", crate::eventlog::SOURCE)
+}
+
 pub(super) fn check_config(cfg: &Config, set: &ExcludeSet, tests: &[String]) -> io::Result<()> {
     const CONFIG_LABEL_WIDTH: usize = "larger-than".len();
     let mut out = io::stdout().lock();

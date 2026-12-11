@@ -148,6 +148,8 @@ pub enum ErrorKind {
     Credentials,
     /// the repository
     Repository,
+    /// damaged repository data
+    RepositoryDamage,
     /// unsupported operations
     Unsupported,
     /// verification
@@ -263,6 +265,12 @@ impl RusticError {
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Box<Self> {
         Self::new(kind, guidance).attach_source(source)
+    }
+
+    /// Returns the error classification.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
     }
 
     /// Checks if the error has a specific error code.

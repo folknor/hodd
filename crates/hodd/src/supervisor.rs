@@ -171,7 +171,7 @@ impl Run<'_> {
             &cfg.repository.password_file,
             cfg.repository.password_format,
         ) {
-            Ok(p) => p,
+            Ok(p) => protocol::Password::new(p),
             Err(e) => {
                 self.diagnostics.error(format!("{e:#}"));
                 return Exit::Fatal;
@@ -186,7 +186,7 @@ impl Run<'_> {
         let snaps = match crate::repo::open(
             &cfg.repository.url,
             &cfg.repository.options,
-            &password,
+            password.as_ref(),
             Some(cfg.cache_dir()),
             hodd_repo::NoProgressBars,
         ) {
@@ -249,6 +249,7 @@ impl Run<'_> {
         let excludes = self.excludes();
 
         // Step 3: before-snapshot hooks.
+        // Keep HODD_RESULT set to an empty string for before-snapshot hook scripts.
         let hook_abort = self.run_hooks(HookWhen::BeforeSnapshot, "");
         if interrupt::requested() {
             return self.interrupted();
@@ -452,7 +453,9 @@ impl Run<'_> {
             let found = snaps.iter().find(|s| s.tags.contains(&tag));
             let mut e = match found {
                 Some(s) => {
-                    let mut e = Entry::new(&id, State::Committed);
+                    // Freshness must use the snapshot time even if we discover it
+                    // much later.
+                    let mut e = Entry::at(&id, State::Committed, s.time.timestamp());
                     e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
                     e.quality = Some(match &s.summary {
                         Some(sum)
@@ -548,7 +551,10 @@ impl Run<'_> {
 
     /// On failure, also says whether no worker process can still be running.
     fn spawn_worker(job: &Job) -> Result<(Child, Containment), (std::io::Error, bool)> {
-        let text = serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), true))?;
+        // The serialized job holds the password; wipe it once written to the worker.
+        let text = zeroize::Zeroizing::new(
+            serde_json::to_vec(job).map_err(|e| (std::io::Error::other(e), true))?,
+        );
         let exe = std::env::current_exe().map_err(|e| (e, true))?;
         let mut child = Command::new(exe)
             .arg("worker")
@@ -701,11 +707,7 @@ impl Run<'_> {
             } else {
                 Commit::Not
             };
-            return match kind {
-                FatalKind::WrongPassword => Exit::WrongPassword,
-                FatalKind::RepoMissing => Exit::RepoMissing,
-                FatalKind::Other => Exit::Fatal,
-            };
+            return kind.into();
         }
         let Some(r) = self.result.as_ref() else {
             if self.commit == Commit::Committed {
@@ -789,12 +791,7 @@ impl Run<'_> {
 
     /// Steps 10-11: after hooks, journal, status.
     fn finish(mut self, mut exit: Exit) -> Exit {
-        let result = match exit {
-            Exit::Ok => "ok",
-            Exit::Partial => "partial",
-            Exit::Timeout => "timeout",
-            _ => "failed",
-        };
+        let result = exit.outcome().hook_result();
         if exit == Exit::Interrupted {
             if self
                 .cfg
@@ -882,6 +879,10 @@ impl Run<'_> {
             if exit == Exit::Ok {
                 exit = Exit::Fatal;
             }
+            // The event log is now the only record of this run: make its payload agree
+            // with the process exit. After hooks already ran and saw the earlier result.
+            st.exit_code = exit.code();
+            st.errors.push(format!("writing status: {err:#}"));
         }
         if self.cfg.event_log {
             let json = serde_json::to_string(&st).unwrap_or_default();

@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use hodd_repo::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,10 +47,14 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(run_id: &str, state: State) -> Self {
+        Self::at(run_id, state, Timestamp::now())
+    }
+
+    pub fn at(run_id: &str, state: State, time: Timestamp) -> Self {
         Self {
             run_id: run_id.to_string(),
             state,
-            time: hodd_repo::jiff::Timestamp::now().to_string(),
+            time: time.to_string(),
             snapshot_id: None,
             quality: None,
             reconciled: false,
