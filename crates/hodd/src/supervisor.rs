@@ -230,12 +230,28 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         return Exit::Fatal;
     }
     log::info!("run {run_id} started");
+    // Clocks first, so the journal read counts against max-runtime.
+    let started = Timestamp::now();
+    let start = Instant::now();
+    // History is read here, before any step that can fail, so every status this run
+    // writes keeps `last_success` and `unresolved_runs`: a repository that cannot be
+    // reached says nothing about earlier runs. Reconciliation and parent selection
+    // still wait for a usable snapshot listing.
+    let (entries, journal_warnings) = match journal.latest() {
+        Ok(read) => (read.entries, read.warnings),
+        Err(e) => (
+            Vec::new(),
+            vec![format!(
+                "reading journal failed; run history, reconciliation and parent selection are unavailable: {e:#}"
+            )],
+        ),
+    };
     let mut run = Run {
         cfg,
         args,
         run_id,
-        started: Timestamp::now(),
-        start: Instant::now(),
+        started,
+        start,
         roots: hodd_source::canonical_roots(&cfg.roots),
         journal,
         commit: Commit::Not,
@@ -248,13 +264,16 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         diagnostics: Diagnostics::default(),
         hooks: Vec::new(),
         artifacts: Vec::new(),
-        entries: Vec::new(),
+        entries,
         vss_set: None,
         vss_release: None,
         writers: Vec::new(),
         writer_findings: Vec::new(),
         worker: Worker::NotSpawned,
     };
+    for warning in journal_warnings {
+        run.diagnostics.warn(warning);
+    }
     let exit = run.main();
     if matches!(run.worker, Worker::Unconfirmed) {
         run.cleanup = run.cleanup.max(Cleanup::WorkerStuck);
@@ -402,20 +421,6 @@ impl Run<'_> {
             Err((code, msg)) => {
                 self.diagnostics.error(msg);
                 return code;
-            }
-        };
-        self.entries = match self.journal.latest() {
-            Ok(read) => {
-                for warning in read.warnings {
-                    self.diagnostics.warn(warning);
-                }
-                read.entries
-            }
-            Err(e) => {
-                self.diagnostics.warn(format!(
-                    "reading journal failed; skipping reconciliation and parent selection: {e:#}"
-                ));
-                Vec::new()
             }
         };
         if let Some(snaps) = &snaps {

@@ -400,6 +400,38 @@ fn missing_artifact_survives_file_error_cap() {
     assert_eq!(errors[21], "2 more file errors not shown");
 }
 
+/// A run that fails before it reaches the repository still reports the history the
+/// journal holds: an unreachable repository says nothing about earlier runs.
+#[test]
+fn repository_failure_keeps_run_history_in_status() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    assert_eq!(e.hodd(&["backup"]).0, 0);
+    let good = e.status()["last_success"].clone();
+    assert!(good.is_object(), "{good}");
+
+    // An older run left `started` (a hard kill), which only a listing can resolve.
+    let journal = e.path("state/runs.jsonl");
+    let text = fs::read_to_string(&journal).unwrap();
+    let mut stale: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    stale["run_id"] = "stale-run".into();
+    stale["state"] = "started".into();
+    stale.as_object_mut().unwrap().remove("snapshot_id");
+    stale.as_object_mut().unwrap().remove("quality");
+    fs::write(&journal, format!("{text}{stale}\n")).unwrap();
+
+    // Wrong password: opening the repository fails before any listing.
+    fs::write(e.path("pw"), b"wrong\n").unwrap();
+    assert_eq!(e.hodd(&["backup"]).0, 12);
+    let s = e.status();
+    assert_eq!(s["last_success"], good, "{s}");
+    assert_eq!(
+        s["unresolved_runs"],
+        serde_json::json!(["stale-run"]),
+        "{s}"
+    );
+}
+
 #[test]
 fn journal_read_failure_reaches_log_and_status() {
     let e = Env::new();
