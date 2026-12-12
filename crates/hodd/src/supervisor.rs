@@ -42,6 +42,20 @@ const READER_POLL: Duration = Duration::from_millis(50);
 pub struct Args {
     pub dry_run: bool,
     pub no_vss: bool,
+    /// The registered task's `ExecutionTimeLimit` from its command line; `None` for a
+    /// manual run, which is not checked.
+    pub task_time_limit_minutes: Option<u64>,
+}
+
+/// Task Scheduler's outer backstop for a run of `max_runtime` (design §6.5), in whole
+/// minutes rounded up. `check-config --task-time-limit` prints it for register-task.ps1,
+/// which puts it both in the task's `ExecutionTimeLimit` and on its command line, and a
+/// run started with a smaller value refuses before any work. The margin is outer slack:
+/// every configured wait of the run ends by `max-runtime`; the margin absorbs only the
+/// fixed bounds and the work that cannot be cut (design §6.2, §6.5).
+pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
+    const BACKSTOP_MARGIN_MINUTES: u64 = 30;
+    max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
 }
 
 /// Mutable state of one run, turned into `status.json` at the end.
@@ -275,15 +289,34 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         ),
     };
     let history_clean = journal_intact && journal_warnings.is_empty();
-    let host = cfg.snapshot_host();
+    // Admission against the registered task limit (design §6.5), before the host lookup
+    // and the roots are touched: a refused run does nothing but publish its status.
+    let refusal = args.task_time_limit_minutes.and_then(|registered| {
+        let needed = task_time_limit_minutes(cfg.max_runtime);
+        (needed > registered).then(|| {
+            format!(
+                "refusing to start: max-runtime {}s needs a task time limit of at least {needed} min, but the task was registered with {registered} min; re-run register-task.ps1",
+                cfg.max_runtime.as_secs()
+            )
+        })
+    });
+    let host = if refusal.is_some() {
+        Ok(None)
+    } else {
+        cfg.snapshot_host().map(Some)
+    };
     let mut run = Run {
         cfg,
         args,
         run_id,
-        host: host.as_ref().ok().cloned(),
+        host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
-        roots: hodd_source::canonical_roots(&cfg.roots),
+        roots: if refusal.is_some() {
+            Vec::new()
+        } else {
+            hodd_source::canonical_roots(&cfg.roots)
+        },
         journal,
         commit: Commit::Not,
         quality: None,
@@ -308,6 +341,11 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     };
     for warning in journal_warnings {
         run.diagnostics.warn(warning);
+    }
+    if let Some(refusal) = refusal {
+        // No after hooks: they are budgeted to the max-runtime the task cannot hold.
+        run.diagnostics.error(refusal);
+        return run.publish(Exit::Fatal);
     }
     if let Err(e) = host {
         run.diagnostics.error(format!("{e:#}"));
@@ -695,7 +733,7 @@ impl Run<'_> {
     }
 
     /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`,
-    /// bounded by `vss-cleanup-timeout`. Never while the worker may still read (step 7).
+    /// bounded by `vss-cleanup-timeout` and the run deadline. Never while the worker may still read (step 7).
     fn release_vss(&mut self) {
         let Some(set) = self.vss_set.take() else {
             return;
@@ -721,7 +759,13 @@ impl Run<'_> {
             return;
         }
         let committed = self.commit == Commit::Committed;
-        match vss::release(set, committed, self.cfg.vss_cleanup_timeout) {
+        // Never past max-runtime: the task's margin beyond it is outer slack (design §6.5).
+        match vss::release(
+            set,
+            committed,
+            self.cfg.vss_cleanup_timeout,
+            Some(self.deadline()),
+        ) {
             Release::Completed(f) | Release::Aborted(f) => {
                 self.vss_release = Some(if committed {
                     VssRelease::Completed
@@ -751,6 +795,9 @@ impl Run<'_> {
                 let bound = match cutoff {
                     Cutoff::ConsoleClose => "the console close grace".to_string(),
                     Cutoff::Timeout => format!("{}s", self.cfg.vss_cleanup_timeout.as_secs()),
+                    Cutoff::RunDeadline => {
+                        format!("the run's {}s max-runtime", self.cfg.max_runtime.as_secs())
+                    }
                 };
                 self.diagnostics.warn(format!(
                     "{label}: {} did not return within {bound}; process exit releases the set",
@@ -1223,7 +1270,7 @@ impl Run<'_> {
     }
 
     /// Steps 10-11: after hooks, journal, status.
-    fn finish(mut self, mut exit: Exit) -> Exit {
+    fn finish(mut self, exit: Exit) -> Exit {
         let result = exit.outcome().hook_result();
         if exit == Exit::Interrupted {
             if self
@@ -1241,7 +1288,12 @@ impl Run<'_> {
             }
             _ = self.run_hooks(HookWhen::AlwaysAfter, result);
         }
+        self.publish(exit)
+    }
 
+    /// Step 11 alone: journal, status, event and housekeeping, with no hooks. `finish`
+    /// ends here, and so does a run refused before any of its work.
+    fn publish(mut self, mut exit: Exit) -> Exit {
         let mut e = Entry::new(
             &self.run_id,
             match self.commit {

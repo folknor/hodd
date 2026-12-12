@@ -206,7 +206,7 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
 pub const KEPT_RUN_DIRS: usize = 30;
 
 /// Keeps the [`KEPT_RUN_DIRS`] hook directories with the newest modification time, always
-/// including `current`'s, and removes the rest (design §4: their logs and manifests are
+/// including `current`'s when it exists, and removes the rest (design §4: their logs and manifests are
 /// disposable). Only real directories named by a run id are touched; a `runs` that is
 /// itself a link or junction is left alone. Best effort: failures are logged.
 pub fn prune_run_dirs(runs: &Path, current: &str) {
@@ -245,7 +245,10 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
                 .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
         })
         .collect();
-    let keep = KEPT_RUN_DIRS.saturating_sub(1);
+    // The current run takes a slot only when it made a directory (a run without hooks,
+    // or one refused at admission, makes none).
+    let own = usize::from(std::fs::symlink_metadata(runs.join(current)).is_ok_and(|m| m.is_dir()));
+    let keep = KEPT_RUN_DIRS.saturating_sub(own);
     if dirs.len() <= keep {
         return;
     }
@@ -461,6 +464,12 @@ mod tests {
         assert!(runs.join(&current).is_dir());
         assert!(runs.join("not-a-run").is_dir());
         // The oldest four go; the newest KEPT_RUN_DIRS - 1 stay beside the current run.
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
+        }
+        // A run that made no directory takes no slot: the remaining KEPT_RUN_DIRS stay.
+        std::fs::remove_dir(runs.join(&current)).unwrap();
+        prune_run_dirs(&runs, &uuid::Uuid::new_v4().to_string());
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }

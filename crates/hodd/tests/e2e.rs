@@ -785,6 +785,51 @@ fn worker_deadline_stop() {
     }
 }
 
+/// A registered task limit below what `max-runtime` needs refuses the run at admission:
+/// exit 1, a status saying why with the earlier success kept, no hooks; a limit that
+/// covers it runs normally.
+#[test]
+fn task_time_limit_refuses_an_outgrown_registration() {
+    let e = Env::new();
+    assert_eq!(e.hodd(&["init"]).0, 0);
+    let marker = e.path("after-ran");
+    e.write_config(
+        "off",
+        &format!(
+            r#"
+[[hook]]
+name = "after"
+when = "always-after"
+command = ["/bin/sh", "-c", 'touch {}']
+timeout = "30s"
+"#,
+            marker.display()
+        ),
+    );
+    // max-runtime 10m needs 10 + 30 minutes; a covering limit runs normally.
+    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "40"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(marker.exists(), "always-after did not run");
+    let good = e.status()["snapshot_id"].clone();
+    assert!(good.is_string(), "{good}");
+    fs::remove_file(&marker).unwrap();
+
+    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "39"]);
+    assert_eq!(code, 1, "{err}");
+    let s = e.status();
+    assert_eq!(s["commit"], "not", "{s}");
+    assert_eq!(s["last_success"]["snapshot_id"], good, "{s}");
+    assert!(s["host"].is_null(), "{s}");
+    assert!(s["hooks"].as_array().is_none_or(Vec::is_empty), "{s}");
+    let text = s.to_string();
+    assert!(
+        text.contains("at least 40 min") && text.contains("39 min"),
+        "{s}"
+    );
+    assert!(!marker.exists(), "always-after ran on a refusal");
+    assert_eq!(e.journal().last().unwrap()["state"], "not");
+}
+
 /// SIGINT to the supervisor while the worker walks: killed, reaped, exit 130, `unknown`.
 #[test]
 fn interrupt_during_worker() {

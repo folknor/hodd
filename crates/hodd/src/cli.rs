@@ -36,6 +36,10 @@ pub enum Command {
         /// Read live files even if the config asks for VSS.
         #[arg(long)]
         no_vss: bool,
+        /// The scheduled task's execution time limit in minutes, as registered by
+        /// register-task.ps1; the run refuses to start when the config needs more.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        task_time_limit_minutes: Option<u64>,
     },
     /// Show the last run's status.
     Status {

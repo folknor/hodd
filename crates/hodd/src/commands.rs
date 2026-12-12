@@ -25,11 +25,17 @@ pub fn dispatch(cli: Cli) -> Exit {
             config,
             dry_run,
             no_vss,
+            task_time_limit_minutes,
         } => {
             return match Config::load(&config.config) {
-                Ok(cfg) => {
-                    crate::supervisor::backup(&cfg, crate::supervisor::Args { dry_run, no_vss })
-                }
+                Ok(cfg) => crate::supervisor::backup(
+                    &cfg,
+                    crate::supervisor::Args {
+                        dry_run,
+                        no_vss,
+                        task_time_limit_minutes,
+                    },
+                ),
                 Err(e) => {
                     log::error!("{e:#}");
                     Exit::Fatal
@@ -221,13 +227,13 @@ fn vss_test_inner(cfg: &Config) -> Result<Exit> {
     if crate::interrupt::requested() {
         // Skip the report; the set is still released.
         return report::vss_release(
-            crate::vss::release(set, false, cfg.vss_cleanup_timeout),
+            crate::vss::release(set, false, cfg.vss_cleanup_timeout, None),
             &label,
             cfg.vss_cleanup_timeout,
         );
     }
     let output = report::vss_created(set.created());
-    let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout);
+    let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout, None);
     output?;
     report::vss_release(release, &label, cfg.vss_cleanup_timeout)
 }

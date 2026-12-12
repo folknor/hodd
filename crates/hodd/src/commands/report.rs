@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::exit::Exit;
 use crate::protocol::ResolverSpec;
 use crate::status::Status;
+use crate::supervisor::task_time_limit_minutes;
 use crate::vss::{Created, Cutoff, Failure, Release};
 
 fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
@@ -90,19 +91,6 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-/// Task Scheduler's outer backstop for a run of `max_runtime` (design §6.5), in whole
-/// minutes rounded up.
-///
-/// The registered task holds this value from the moment it was registered; `backup`
-/// rereads the config every run and never sees the task's setting. Raising `max-runtime`
-/// past what the registered limit covers lets Task Scheduler kill runs the config allows,
-/// so the operator re-registers (design §6.5). A run-start check against a limit passed
-/// on the task's command line would enforce this; it does not exist yet.
-fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
-    const BACKSTOP_MARGIN_MINUTES: u64 = 30;
-    max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
 }
 
 pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
@@ -277,7 +265,8 @@ pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> R
         Release::Unfinished { cutoff, .. } => {
             let bound = match cutoff {
                 Cutoff::ConsoleClose => "the console close grace".to_string(),
-                Cutoff::Timeout => format!("{}s", timeout.as_secs()),
+                // `vss-test` passes no run deadline.
+                Cutoff::Timeout | Cutoff::RunDeadline => format!("{}s", timeout.as_secs()),
             };
             writeln!(
                 out,

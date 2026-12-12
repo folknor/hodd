@@ -431,7 +431,8 @@ event-log = true
   reads it; `backup`, `init` and `check-config` resolve it. A name that cannot be read
   or is empty fails them rather than becoming a placeholder, because the host selects the
   parent chain (§6.2 step 5). A backup that fails this way ends after its journal start,
-  with `"host": null` in its status.
+  with `"host": null` in its status, as does a run refused against the registered task
+  limit, which is decided before the lookup (§6.5).
 - Exclude globs are Windows paths. They are matched case-insensitively against the
   original path with `globset` after normalising `\` → `/`. Matching is pure string code,
   so it is tested on Linux.
@@ -769,7 +770,8 @@ stop is safe because the recorded error, not the EOF, decides the result.)
    worker reads every shadow path itself and starts no processes.
 8. VSS: `complete()` if the worker reported a committed snapshot, else `abort()`. Both
    join the VSS worker thread, which can hang in COM, so the supervisor calls them on a
-   helper thread and waits at most `vss-cleanup-timeout` (default 5 min). On expiry it
+   helper thread and waits at most `vss-cleanup-timeout` (default 5 min), and never past
+   the run's `max-runtime` deadline, whichever comes first. On expiry it
    records `cleanup = "vss-unfinished"` and carries on. Process exit is the backstop.
 9. Worker-side, before reporting: verify the manifest files in the committed snapshot's
    tree (§5). A dry run commits nothing and checks no artifacts.
@@ -778,7 +780,9 @@ stop is safe because the recorded error, not the EOF, decides the result.)
 11. Write status and the event log entry, then exit.
 
 The scheduled task's `ExecutionTimeLimit` = max-runtime + 30 min is the outer backstop
-(Task Scheduler kills the tree; the job object takes the worker with it).
+(Task Scheduler kills the tree; the job object takes the worker with it). The margin is
+best-effort slack for what no deadline cuts; a run refuses at admission when its config
+outgrew the registered limit (§6.5).
 
 As built (M1):
 
@@ -855,8 +859,11 @@ As built (M2):
 - The set is released after the worker has exited or been killed and reaped, for every
   exit path after step 4 (worker failure, deadline, Ctrl-C), before the after hooks:
   `complete()` only if the worker reported `committed` (so never for a dry run), else
-  `abort()`, on a helper thread bounded by `vss-cleanup-timeout`. One deadline is taken
-  before the helper starts; the supervisor waits for the remaining time to it, and
+  `abort()`, on a helper thread bounded by `vss-cleanup-timeout` and the run's
+  `max-runtime` deadline, whichever is earlier (the status warning names which ended an
+  unfinished wait). One deadline is taken before the helper starts, which is started
+  even when that deadline has already passed (an expired completion skips
+  `BackupComplete` but still releases the set); the supervisor waits for the remaining time to it, and
   `complete(deadline)` receives it as its whole finish budget, so hodd-vss's own
   asynchronous waits end by then too and no limit from the create (whose budget was cut
   to the time left in the run) shortens them (design-vss.md §4.2). A console close cuts
@@ -1056,12 +1063,37 @@ than leave hodd's events in that log.
   reach the task: after raising `max-runtime`, the script is re-run unless the registered
   limit still covers the new value plus the margin (the human `check-config` report
   prints the limit required; it does not read the task). Lowering `max-runtime` leaves
-  the old, looser backstop in place. Nothing enforces this yet: the run does not know
-  the task's limit. check-config also reads
+  the old, looser backstop in place. The script puts the same minute count on the task's
+  command line (`backup --task-time-limit-minutes N`), and a run started with it checks
+  it at admission: after the lock, `no-start-after` and the `started` append, before the
+  host lookup, the roots, hooks, the repository, VSS or the worker, a run whose
+  config needs more than N (the same rounded value `check-config` prints) refuses with
+  exit 1, an error naming both values and the re-registration step, and a status written
+  with its history (`commit = "not"`, `last_success` kept). It runs no hooks, not even
+  `always-after`: they are budgeted to the `max-runtime` the task cannot hold. Runs
+  without the flag (manual runs, a task registered before it) are unchecked, and an
+  `ExecutionTimeLimit` edited by hand can disagree with the argument; re-running the
+  script restores the pair. The check is on the configured budget; config loading, the
+  lock and the journal append come before the `max-runtime` clock starts and also fall
+  inside the margin. check-config also reads
   the password file, so it must exist before the script runs. The script resolves `-Exe`
   and `-Config` to absolute paths of existing files and registers the task under
   `\hodd\` with the settings above, that absolute exe, and `backup --config "<absolute
-  path>"` as the only arguments, and registers the event source (§6.4).
+  path>" --task-time-limit-minutes N` as the only arguments, and registers the event
+  source (§6.4).
+- The 30-minute margin is outer slack, not a cleanup budget: `cleanup-budget` sits inside
+  `max-runtime`, and every configured wait of the run ends by `max-runtime` (the VSS
+  release wait is cut there, §6.2 step 8; after hooks get the time left to it). What the
+  margin absorbs is best effort: fixed bounds that do not follow the run deadline (the
+  worker reap of up to 120 s after a stop, up to 5 s of reap per after hook killed at its
+  limit), reading out the worker's remaining output after its exit is confirmed (no time
+  bound outside a console close), synchronous work that cannot be cut
+  (a COM call outlasting its deadline in the detached release helper no longer holds the
+  supervisor, but one in the supervisor's own thread would), and the journal, status,
+  event and housekeeping writes. A Task Scheduler kill past it loses what had not run: a
+  kill before the final journal append leaves `started` for the next run to reconcile; a
+  kill after it but before the status write leaves the previous status in place; a later
+  one loses only the event or housekeeping.
 - Acceptance: enumeration, metadata and reads under SYSTEM on a deny-ACL fixture
   (Everyone: deny on a folder). The privileged open has to cover the directory walk too,
   not just content reads.
@@ -1190,7 +1222,8 @@ is the proof after any change to it.
 ## 10. CLI
 
 ```
-hodd backup        [--config PATH] [--dry-run] [--no-vss]     # the scheduled run (supervisor)
+hodd backup        [--config PATH] [--dry-run] [--no-vss] [--task-time-limit-minutes N]
+                                                              # the scheduled run (supervisor)
 hodd status        [--config PATH] [--json] [--max-age 24h]
 hodd password set  [--config PATH]                            # stdin/console -> DPAPI blob
 hodd init          [--config PATH]                            # owner only: init repo

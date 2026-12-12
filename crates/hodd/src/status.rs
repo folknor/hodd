@@ -101,7 +101,8 @@ pub struct LastSuccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     version: u32,
-    /// The snapshot host; `null` when the run could not read the machine's host name.
+    /// The snapshot host; `null` when the run could not read the machine's host name, or
+    /// was refused at admission before looking it up (the registered task limit).
     pub host: Option<String>,
     pub run_id: String,
     pub started: String,

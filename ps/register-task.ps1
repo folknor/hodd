@@ -5,8 +5,8 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 22:00
 #
-# The task's command line holds only the exe and the config path: no secrets (event 4688
-# logs command lines). The repository password stays in the DPAPI blob named by the config.
+# The task's command line holds only the exe, the config path and the task time limit: no
+# secrets (event 4688 logs command lines). The repository password stays in the DPAPI blob named by the config.
 #
 # Settings, per design 6.5:
 # - principal SYSTEM (ServiceAccount logon);
@@ -15,9 +15,9 @@
 #   the maintenance window;
 # - ExecutionTimeLimit = max-runtime + 30 min: the outer backstop. Task Scheduler then ends
 #   hodd without notice; the job object takes the worker with it and the next run
-#   reconciles the journal. The limit is fixed at registration, while `backup` rereads the
-#   config every run: after raising max-runtime, re-run this script unless the registered
-#   limit still covers the new value plus 30 min (`hodd check-config` shows the limit
+#   reconciles the journal. The limit is fixed at registration and also passed to `backup`
+#   as --task-time-limit-minutes; a run whose config needs more refuses to start (fatal
+#   status, no hooks) until this script is re-run (`hodd check-config` shows the limit
 #   needed). Lowering max-runtime leaves the old, looser backstop in place;
 # - battery conditions off.
 #
@@ -88,7 +88,9 @@ if (-not [int]::TryParse([string]$limitOutput, [System.Globalization.NumberStyle
 $limit = New-TimeSpan -Minutes $limitMinutes
 
 $configArgument = Quote-WindowsCommandLineArgument $Config
-$action = New-ScheduledTaskAction -Execute $Exe -Argument "backup --config $configArgument"
+# The same minutes go on the command line, so `backup` can refuse a config that outgrew them.
+$action = New-ScheduledTaskAction -Execute $Exe `
+    -Argument "backup --config $configArgument --task-time-limit-minutes $limitMinutes"
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount
 $settings = New-ScheduledTaskSettingsSet `
@@ -102,7 +104,7 @@ $settings.StartWhenAvailable = $false
 Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `
     -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limit"
-Write-Host 'the limit does not follow config edits: re-run this script after raising max-runtime'
+Write-Host 'the limit does not follow config edits: runs refuse to start after max-runtime outgrows it, until this script is re-run'
 
 # Event source for `[status] event-log = true`. New-EventLog registers
 # EventLogMessages.dll as the message file, whose text for every event id is the

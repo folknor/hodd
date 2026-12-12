@@ -166,6 +166,8 @@ pub enum Release {
 pub enum Cutoff {
     /// `vss-cleanup-timeout`.
     Timeout,
+    /// The run's `max-runtime` deadline, when it came before `vss-cleanup-timeout`.
+    RunDeadline,
     /// The console-close deadline (design §6.2), which leaves the rest of the close grace
     /// for the journal and status writes.
     ConsoleClose,
@@ -176,14 +178,28 @@ pub enum Cutoff {
 const CLOSE_POLL: Duration = Duration::from_millis(100);
 
 /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`, on a
-/// helper thread, waiting at most `timeout`, and no later than the console-close deadline
+/// helper thread, waiting at most `timeout`, never past `run_deadline` (a backup's
+/// `max-runtime`; `None` for `vss-test`), and no later than the console-close deadline
 /// once a close is recorded, even mid-wait. The caller must have stopped and reaped the
 /// worker first (step 7). One deadline, taken before the helper starts, bounds both the
 /// wait here and the completion's own asynchronous waits (it is the completion's whole
 /// budget, independent of the create's time-left cap); a close cuts only the wait, and
-/// the helper keeps what is left of the process's life.
-pub fn release(set: Box<dyn ShadowSet>, committed: bool, timeout: Duration) -> Release {
-    release_until(set, committed, timeout, crate::interrupt::close_deadline)
+/// the helper keeps what is left of the process's life. The helper is started even when
+/// the deadline has already passed: a completion handed an expired deadline skips
+/// `BackupComplete` but still releases the set, and the wait here ends at once.
+pub fn release(
+    set: Box<dyn ShadowSet>,
+    committed: bool,
+    timeout: Duration,
+    run_deadline: Option<Instant>,
+) -> Release {
+    release_until(
+        set,
+        committed,
+        timeout,
+        run_deadline,
+        crate::interrupt::close_deadline,
+    )
 }
 
 /// [`release`] with the close deadline read through `close`, so tests can close.
@@ -191,13 +207,19 @@ fn release_until(
     set: Box<dyn ShadowSet>,
     committed: bool,
     timeout: Duration,
+    run_deadline: Option<Instant>,
     close: impl Fn() -> Option<Instant>,
 ) -> Release {
     let now = Instant::now();
     // An unrepresentable instant (a `Duration::MAX`-like timeout) means "a year from now".
-    let deadline = now
+    let watchdog = now
         .checked_add(timeout)
         .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
+    // The configured timeout wins a tie, as it does against a close.
+    let (deadline, expiry) = match run_deadline {
+        Some(run) if run < watchdog => (run, Cutoff::RunDeadline),
+        _ => (watchdog, Cutoff::Timeout),
+    };
     let (tx, rx) = mpsc::channel();
     let work = move || {
         let r = if committed {
@@ -219,7 +241,7 @@ fn release_until(
         // The configured deadline wins a tie, so a close seen at the same moment does not
         // relabel a wait the timeout already ended.
         if now >= deadline {
-            break Err(Cutoff::Timeout);
+            break Err(expiry);
         }
         let mut slice = deadline - now;
         if let Some(c) = close() {
@@ -711,7 +733,7 @@ mod tests {
         // The completion's own budget is the release deadline, not anything from the create.
         let before = Instant::now();
         assert!(matches!(
-            release(set(false), true, Duration::from_secs(5)),
+            release(set(false), true, Duration::from_secs(5), None),
             Release::Completed(f) if f.ok
         ));
         let after = Instant::now();
@@ -720,20 +742,80 @@ mod tests {
         assert!(deadlines[0] >= before + Duration::from_secs(5));
         assert!(deadlines[0] <= after + Duration::from_secs(5));
         assert!(matches!(
-            release(set(false), false, Duration::from_secs(5)),
+            release(set(false), false, Duration::from_secs(5), None),
             Release::Aborted(f) if f.ok
         ));
         assert_eq!(log.get(), vec!["complete", "abort"]);
 
         let t = Instant::now();
         assert!(matches!(
-            release(set(true), false, Duration::from_millis(200)),
+            release(set(true), false, Duration::from_millis(200), None),
             Release::Unfinished {
                 completing: false,
                 cutoff: Cutoff::Timeout
             }
         ));
         assert!(t.elapsed() < Duration::from_secs(5), "bounded");
+    }
+
+    #[test]
+    fn release_never_waits_past_the_run_deadline() {
+        let log = Log::default();
+        let set = |hang| -> Box<dyn ShadowSet> {
+            Box::new(TestSet {
+                log: log.clone(),
+                hang,
+                created: created(),
+            })
+        };
+        // A run deadline before the watchdog is the completion's budget and ends the wait.
+        let t = Instant::now();
+        let run = t + Duration::from_millis(200);
+        assert!(matches!(
+            release(set(true), true, Duration::from_secs(60), Some(run)),
+            Release::Unfinished {
+                completing: true,
+                cutoff: Cutoff::RunDeadline
+            }
+        ));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "ended at the run deadline"
+        );
+        let waited = Instant::now();
+        while log.deadlines().is_empty() && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log.deadlines(), vec![run]);
+        // An already expired run deadline still dispatches the release.
+        assert!(matches!(
+            release(set(false), true, Duration::from_secs(60), Some(t)),
+            Release::Completed(_)
+                | Release::Unfinished {
+                    cutoff: Cutoff::RunDeadline,
+                    ..
+                }
+        ));
+        // The wait may end before the helper runs; give it time to record its deadline.
+        let waited = Instant::now();
+        while log.deadlines().len() < 2 && waited.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log.deadlines(), vec![run, t]);
+        // A later run deadline leaves the watchdog in charge.
+        let t = Instant::now();
+        assert!(matches!(
+            release(
+                set(true),
+                false,
+                Duration::from_millis(200),
+                Some(t + Duration::from_secs(60))
+            ),
+            Release::Unfinished {
+                cutoff: Cutoff::Timeout,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -749,7 +831,7 @@ mod tests {
             (t.elapsed() >= Duration::from_millis(300)).then(|| t + Duration::from_millis(500))
         };
         assert!(matches!(
-            release_until(set, true, Duration::from_secs(60), close),
+            release_until(set, true, Duration::from_secs(60), None, close),
             Release::Unfinished {
                 completing: true,
                 cutoff: Cutoff::ConsoleClose
