@@ -24,6 +24,10 @@ VSS requester design is in `docs/design-vss.md`. Everything under
   an existing cache or local file while another process has it open for reading: not
   exercised on Windows. Run the concurrent-write and cache-repair tests of `hodd-repo`
   there, with a second process reading the same cache file.
+- Worker creation inside the job (`CreateProcessW` with `PROC_THREAD_ATTRIBUTE_JOB_LIST`,
+  Windows Server 2016 or later): hard-kill the supervisor around worker creation and
+  check any created worker is already in the job and exits with it; check stdin
+  handoff, stdout to EOF, inherited stderr, environment and handle inheritance.
 - Open questions from the VSS design: does SQL Server write msdb history in
   `VSS_BT_COPY` non-component mode; does a timed-out async op settle cleanly on release.
 
@@ -50,8 +54,8 @@ Steps 1 to 3 are done, except `proptest`, which waits for seeded generators that
 replay failures.
 
 4. `globset` against a differential corpus; one secure randomness and ID source
-   (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`); trim `jiff`
-   features first; then `clap` and `toml`.
+   (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`). `jiff`,
+   `clap` and `toml` are undecided: the owner has not settled on replacing them.
 
 Steps 5 and 6 are undecided; they may not happen at all.
 
@@ -65,19 +69,18 @@ Open laterals:
 
 - Metadata reads allow 256 MiB stored and 16 GiB decoded per file, four readers per
   enumeration: format limits, not a memory budget.
-- `Key` is `Copy`, so call-site zeroizing cannot wipe every copy.
+- The supervisor's worker-job serializer can grow its buffer (copying the exported
+  key) before the buffer is wrapped for wiping; serialize into a pre-sized zeroizing
+  buffer.
+- `scrypt` keeps password-derived work buffers without wiping them; only owning the
+  KDF (step 6) fixes that.
+- A file whose read length differs from its stat size: the archiver's diagnostic hook
+  writes to `status.errors`; a warning needs a path through `hodd-repo`'s
+  `progress.rs` and hodd's `worker.rs` to `status.warnings`.
 - `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
   reuse them per worker (no codec rewrite needed). Measure first.
-- A file read whose length differs from its stat size records the actual length
-  silently, with no warning.
-- `hodd-source` still round-trips extended attributes through JSON (failures are now
-  warnings); passing raw bytes needs hodd-repo to re-export `ExtendedAttribute` from
-  `hodd_repo::repofile`.
-- A Windows supervisor crash between creating the suspended worker and assigning it to
-  the job object leaves the suspended child behind. Closing it atomically needs
-  `PROC_THREAD_ATTRIBUTE_JOB_LIST` at process creation.
-- The human `check-config` report resolves root spelling a second time for display;
-  it could take the validated roots instead.
+- Hook launches on Windows still have a gap between process creation and job
+  assignment; the worker now uses `PROC_THREAD_ATTRIBUTE_JOB_LIST`, hooks should too.
 - The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
   --hotpath` refuses it.
 

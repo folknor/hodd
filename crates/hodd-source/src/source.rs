@@ -313,25 +313,9 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
         notes.windows_metadata(original, note);
     }
     let name = original.file_name().unwrap_or(original.as_os_str());
-    let extended_attributes = if st.win.eas.is_empty() {
-        Vec::new()
-    } else {
-        // Construct directly once hodd-repo exports ExtendedAttribute.
-        match serde_json::from_value(st.win.extended_attributes_json()) {
-            Ok(attributes) => attributes,
-            Err(e) => {
-                notes.warn(
-                    WalkNoteKind::ExtendedAttributes,
-                    Some(original),
-                    &format!("extended attributes could not be encoded in the node: {e}"),
-                );
-                Vec::new()
-            }
-        }
-    };
     let mtime = timestamp(st.mtime, original, "mtime", notes);
     let meta = Metadata {
-        extended_attributes,
+        extended_attributes: st.win.extended_attributes(),
         mode: Some(st.mode),
         mtime,
         // Match restic's default: reading files and listing directories can change atime.

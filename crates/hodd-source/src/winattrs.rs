@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use hodd_repo::repofile::ExtendedAttribute;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -104,14 +105,15 @@ pub(crate) struct WinMeta {
 }
 
 impl WinMeta {
-    /// The EAs in node JSON form (restic: name plus base64 value). hodd-repo does not
-    /// export its `ExtendedAttribute` type, so `Metadata::extended_attributes` is filled by
-    /// deserialising this.
+    /// The extended attributes to store on the node.
     #[must_use]
-    pub fn extended_attributes_json(&self) -> serde_json::Value {
+    pub fn extended_attributes(&self) -> Vec<ExtendedAttribute> {
         self.eas
             .iter()
-            .map(|(name, value)| serde_json::json!({"name": name, "value": STANDARD.encode(value)}))
+            .map(|(name, value)| ExtendedAttribute {
+                name: name.clone(),
+                value: Some(value.clone()),
+            })
             .collect()
     }
 }
@@ -233,16 +235,12 @@ mod tests {
             eas: parse_full_ea(&buf).ok_or_else(|| anyhow::anyhow!("EA chain parses"))?,
             ..WinMeta::default()
         };
+        let attributes = meta.extended_attributes();
+        assert_eq!(attributes[0].value.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(attributes[1].value.as_deref(), Some(&[][..]));
         assert_eq!(
-            meta.extended_attributes_json().to_string(),
-            r#"[{"name":"USER.A","value":"aGVsbG8="},{"name":"B�","value":""}]"#
-        );
-        let m: hodd_repo::repofile::Metadata = serde_json::from_value(
-            serde_json::json!({"extended_attributes": meta.extended_attributes_json()}),
-        )?;
-        assert_eq!(
-            m.extended_attributes[0].value.as_deref(),
-            Some(&b"hello"[..])
+            serde_json::to_string(&attributes)?,
+            "[{\"name\":\"USER.A\",\"value\":\"aGVsbG8=\"},{\"name\":\"B\u{fffd}\",\"value\":\"\"}]"
         );
         Ok(())
     }

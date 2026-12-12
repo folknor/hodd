@@ -67,12 +67,17 @@ in this directory, copied from upstream). hodd's changes are under the same term
   preserve the supplied bytes, redact them in Debug output, and zeroize each owned
   password buffer on drop. Key material is redacted in debug output too, including
   `DecryptBackend` whatever its key type. The AES key type has no all-zero default.
-- `Credentials::Masterkey` holds 64 raw key bytes in a zeroizing buffer, constructed by
-  `Credentials::master_key`, replacing the restic `MasterKey` JSON shape for credentials.
-  `Key::from_bytes_checked` (`crypto/aespoly1305.rs`) still rejects an all-zero AES key,
-  MAC `k` or MAC `r`. `Repository::master_key()` returns a zeroizing copy via
-  `Key::bytes` so a caller can reopen the repository without reading key files or running
-  the KDF. The open still authenticates the config.
+- `Credentials::Masterkey` holds a `Key`, constructed by `Credentials::master_key` from
+  64 raw bytes, replacing the restic `MasterKey` JSON shape for credentials.
+  `Key::validate` (`crypto/aespoly1305.rs`) rejects an all-zero AES key, MAC `k` or
+  MAC `r`. `Repository::master_key()` returns a handle to the repository's key so a
+  caller can reopen the repository without reading key files or running the KDF; the
+  open still authenticates the config. `Key::copy_bytes_to` exports the bytes into a
+  caller's zeroizing buffer for the worker handoff.
+- `Key` is not `Copy`. Repository handles and credentials share one redacted allocation
+  that is zeroized when its last owner drops; key generation and scrypt write straight
+  into it. Key-file plaintext and base64 buffers are zeroized, and AES, CTR and Poly1305
+  state is scoped to each operation. The on-disk key format is unchanged.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
 - `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
@@ -402,6 +407,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - zstd comes from `mzstd`, a safe Rust port whose single-threaded encoder writes the
   bytes of zstd 1.6.0, instead of the `zstd` bindings to the C library. No C is compiled
   for compression. `compression_level_range` is now defined in `backend/decrypt.rs`.
+  Compressor and decompressor state is reused per thread instead of built per call and
+  per frame.
+- Concurrent metadata decoding has a budget: each enumeration may hold 512 MiB of
+  decompressed buffers at once, through JSON parsing. A file that fills its reader's
+  share discards its partial output and retries alone, under the unchanged per-file
+  format ceiling. Stored input, codec scratch and parsed objects are outside the budget.
+- `ExtendedAttribute` is re-exported from `hodd_repo::repofile`, so a source can build
+  node attributes from raw bytes; the serializer keeps restic's base64 form.
 - Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the
   maintained `aes`, `ctr` and `poly1305` crates, replacing `aes256ctr_poly1305aes`. The
   counter is 128-bit big-endian like Go's `cipher.NewCTR`; the old crate's 64-bit counter

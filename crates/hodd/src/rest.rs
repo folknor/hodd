@@ -45,7 +45,11 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// An earlier installation has unknown provenance, so only accept our own installation.
 fn install_tls_provider() -> RusticResult<()> {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
-    if *INSTALLED.get_or_init(|| rustls_graviola::default_provider().install_default().is_ok()) {
+    if *INSTALLED.get_or_init(|| {
+        rustls_graviola::default_provider()
+            .install_default()
+            .is_ok()
+    }) {
         Ok(())
     } else {
         Err(RusticError::new(
