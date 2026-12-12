@@ -12,30 +12,26 @@ use crate::{
     crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
-    repofile::{ConfigFile, configfile::RepositoryId},
+    repofile::{
+        ConfigFile,
+        configfile::RepositoryId,
+        keyfile::{Unwrapped, read_key_file},
+    },
     repository::Repository,
 };
 
 /// Initialize a new repository with a password.
 ///
-/// Everything is built and checked in memory first. Then the repository must be empty (no
-/// config, key or snapshot files, as restic requires), and the config is published before
-/// the key, each only if its name is free:
-///
-/// * An `init` that loses a race with another one fails at the config and leaves no key
-///   behind. A key the config was not written with would make the repository unopenable
-///   for stock restic, which stops at the first key the password opens.
-/// * A crash between the two writes leaves a config without a key: an empty repository no
-///   one can open, which `init` refuses to reuse. Nothing was backed up into it.
-/// * A write whose reply was lost is recognised on retry by its identical bytes
-///   ([`WriteBackend::write_new`]).
+/// The key is published before the config. A retry can finish an interrupted init
+/// with the same password when exactly one usable key was left behind.
+/// Concurrent initialization of the same backend requires external serialization.
 ///
 /// # Errors
 ///
 /// * If no polynomial could be found in one million tries.
 /// * If the config options are invalid or give a config this version cannot use.
-/// * If the repository is not empty.
-/// * If writing fails, or another writer published a config or key first.
+/// * If config or snapshot files exist, or an existing key cannot be resumed.
+/// * If writing fails, or another writer published a conflicting config or key.
 ///
 /// # Returns
 ///
@@ -52,20 +48,15 @@ pub(crate) fn init<S>(
     // validates the result: what `open` would refuse must not be published
     config_opts.apply(&mut config)?;
 
-    let key = Key::new()?;
     let config_json = serde_json::to_vec(&config).map_err(|err| {
         RusticError::with_source(ErrorKind::Internal, "Failed to serialize the config.", err)
             .ask_report()
     })?;
-    let config_data = key.encrypt_data(&config_json)?;
-    let (key_id, key_data) = key_file(key_opts, password, &key)?;
 
     repo.be.create()?;
-    // Checks what hodd's listing sees. On a local repository that excludes entries stock
-    // restic would still enumerate (symbolic links, non-canonical names, e.g. from a
-    // `cp -as` staged copy), so init over such a directory can leave restic a key it
-    // tries first; hodd keeps one listing policy rather than a second one for init.
-    for tpe in [FileType::Config, FileType::Key, FileType::Snapshot] {
+    // Use the same listing policy as open. For local repositories this excludes
+    // symbolic links and non-canonical names that stock restic may enumerate.
+    for tpe in [FileType::Config, FileType::Snapshot] {
         if !repo.be.list(tpe)?.is_empty() {
             return Err(RusticError::new(
                 ErrorKind::Configuration,
@@ -76,10 +67,48 @@ pub(crate) fn init<S>(
         }
     }
 
+    let keys = repo.be.list_with_size(FileType::Key)?;
+    let invalid_keys = || {
+        RusticError::new(
+            ErrorKind::Configuration,
+            "`{name}` already holds `keys` files. Resuming init requires a single key that opens with this password and an empty backup store.",
+        )
+        .attach_context("name", repo.name.clone())
+    };
+    let (key, key_id, key_data) = match keys.as_slice() {
+        [] => {
+            let key = Key::new()?;
+            let (id, data) = key_file(key_opts, password, &key)?;
+            (key, *id, data)
+        }
+        [(id, size)] => {
+            // A missing config in a repository with backup data is not an interrupted init.
+            if !repo.be.list(FileType::Index)?.is_empty()
+                || !repo.be.list(FileType::Pack)?.is_empty()
+            {
+                return Err(invalid_keys());
+            }
+            let (key_file, data) =
+                read_key_file(&repo.be, id, *size)?.map_err(|_| invalid_keys())?;
+            let Unwrapped::Opened(key) = key_file.unwrap_master_key(&password)? else {
+                return Err(invalid_keys());
+            };
+            (key, *id, data)
+        }
+        _ => return Err(invalid_keys()),
+    };
+    let config_data = key.encrypt_data(&config_json)?;
+
+    // Re-publish identical bytes on resume so the local backend repeats any failed
+    // directory sync before we make the config visible.
+    repo.be.write_new(FileType::Key, &key_id, key_data)?;
+    info!("key {key_id} successfully published.");
+    // A different key here can make stock restic pick the wrong master key.
+    if repo.be.list(FileType::Key)? != [key_id] {
+        return Err(invalid_keys());
+    }
     repo.be
         .write_new(FileType::Config, &hash(&config_data), config_data.into())?;
-    repo.be.write_new(FileType::Key, &key_id, key_data)?;
-    info!("key {key_id} successfully added.");
     info!("repository {repo_id} successfully created.");
 
     Ok((key, config))
@@ -102,6 +131,67 @@ mod tests {
     fn repo(dir: &std::path::Path) -> Repository<()> {
         let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.to_str().unwrap()));
         Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be)).unwrap()
+    }
+
+    #[test]
+    fn init_key_write_failure_leaves_no_config_and_can_be_retried() -> anyhow::Result<()> {
+        use crate::backend::scripted::{Call, Reply, ScriptedBackend};
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let local = Arc::new(LocalBackend::new(
+            dir.path()
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test directory"))?,
+        ));
+        let target = local.clone();
+        let failing = ScriptedBackend::new(move |call| match call {
+            Call::Create => target.create().map(|()| Reply::Written),
+            Call::List(tpe) => {
+                crate::backend::ReadBackend::list_with_size(&*target, *tpe).map(Reply::List)
+            }
+            Call::WriteNew(FileType::Key, _, _) => Err(RusticError::new(
+                ErrorKind::InputOutput,
+                "injected key write failure",
+            )),
+            Call::WriteNew(tpe, id, data) => target
+                .write_new(*tpe, id, data.clone())
+                .map(|()| Reply::Written),
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
+        let failing = Repository::new(
+            &RepositoryOptions::default(),
+            &RepositoryBackends::new(Arc::new(failing)),
+        )?;
+        let opts = KeyOptions::default();
+        let config = ConfigOptions::default();
+        let err = init(&failing, b"pw", &opts, &config).unwrap_err();
+        assert!(err.display_log().contains("injected key write failure"));
+        let local = Repository::new(
+            &RepositoryOptions::default(),
+            &RepositoryBackends::new(local),
+        )?;
+        assert_eq!(local.be.list(FileType::Config)?, Vec::<Id>::new());
+        let _ = init(&local, b"pw", &opts, &config)?;
+        let _open = local.open(&Credentials::password("pw"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_init_resumes_with_the_published_key() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let r = repo(dir.path());
+        r.be.create()?;
+        let opts = KeyOptions::default();
+        let config_opts = ConfigOptions::default();
+        let (id, bytes) = key_file(&opts, b"pw", &Key::new()?)?;
+        r.be.write_new(FileType::Key, &id, bytes)?;
+
+        assert!(init(&r, b"wrong", &opts, &config_opts).is_err());
+        assert_eq!(r.be.list(FileType::Config)?, Vec::<Id>::new());
+        let (_, config) = init(&r, b"pw", &opts, &config_opts)?;
+        assert_eq!(r.be.list(FileType::Key)?, [*id]);
+        assert_eq!(r.open(&Credentials::password("pw"))?.config(), &config);
+        Ok(())
     }
 
     #[test]

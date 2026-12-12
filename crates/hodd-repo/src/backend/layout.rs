@@ -8,10 +8,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[cfg(any(target_os = "linux", windows))]
 use log::{debug, warn};
 
+#[cfg(any(target_os = "linux", windows, test))]
+use crate::backend::TEMP_INFIX;
+
 use crate::{
-    backend::{FileType, TEMP_INFIX, io_err},
+    backend::{FileType, io_err},
     error::{ErrorKind, RusticError, RusticResult},
     id::{Id, constants::HEX_LEN},
 };
@@ -306,6 +310,7 @@ pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_hours(24);
 
 /// Whether `name` is a temporary file name `write_atomically` gives a cache file:
 /// `<64 lowercase hex>-tmp-<suffix>`.
+#[cfg(any(target_os = "linux", windows, test))]
 fn is_cache_temp_name(name: &str) -> bool {
     name.len() > HEX_LEN + TEMP_INFIX.len()
         && name.as_bytes()[..HEX_LEN]
@@ -314,28 +319,159 @@ fn is_cache_temp_name(name: &str) -> bool {
         && name.as_bytes()[HEX_LEN..].starts_with(TEMP_INFIX.as_bytes())
 }
 
-/// Best-effort eviction of stale temporary files in a cache laid out as
-/// `<root>/<type>/<xx>/`: removes regular files named like a cache temporary file whose
-/// modification time is older than `max_age`, in the two-hex-digit shard folders of each
-/// type folder only.
-///
-/// Writers are not coordinated with: a writer that has not touched its temporary file for
-/// `max_age` loses it, and its rename (the cache fill) fails. A forward wall-clock step
-/// can trigger that early. The store copy is unaffected, so eviction remains best-effort.
-/// Type and shard folders that are symbolic links are skipped and links are never removed;
-/// `root` itself is taken as given, and a folder swapped for a link between the check and
-/// the descent is not guarded against. Errors other than a vanished entry only warn.
+/// Includes Windows junctions and volume mount points.
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+struct CleanupDir {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    handle: fs::File,
+    #[cfg(windows)]
+    _handle: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl CleanupDir {
+    fn root(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = std::path::absolute(parent)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = Self::open(libc::AT_FDCWD, parent.as_os_str(), 0)?;
+        parent.child(name)
+    }
+
+    fn child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+
+        Self::open(self.handle.as_raw_fd(), name, libc::RESOLVE_NO_XDEV)
+    }
+
+    // Linux resolves the entire path without links. Below the cache base it also
+    // refuses mount crossings, including bind mounts on the same device. Listing
+    // and unlinking use the opened directory even if its original name changes.
+    #[allow(unsafe_code)]
+    fn open(dir: std::os::fd::RawFd, name: &std::ffi::OsStr, resolve: u64) -> io::Result<Self> {
+        use std::{ffi::CString, os::fd::FromRawFd};
+
+        let name = CString::new(name.as_encoded_bytes())?;
+        // Zero initializes mode and any fields the kernel adds to the ABI.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = u64::try_from(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .map_err(io::Error::other)?;
+        how.resolve = resolve | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: Both pointers remain valid for the syscall and the size matches how.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir,
+                name.as_ptr(),
+                &raw const how,
+                size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let raw = i32::try_from(fd).map_err(io::Error::other)?;
+        // SAFETY: A successful openat2 returns a new owned file descriptor.
+        let handle = unsafe { fs::File::from_raw_fd(raw) };
+        Ok(Self {
+            path: PathBuf::from(format!("/proc/self/fd/{raw}")),
+            handle,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl CleanupDir {
+    fn child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        Self::open(self.path.join(name))
+    }
+
+    fn open(path: PathBuf) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+
+        // Keep the handle open without write or delete sharing to pin this path component
+        // while its descendants are opened, enumerated or used for removal.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let meta = handle.metadata()?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            path,
+            _handle: handle,
+        })
+    }
+}
+
+/// Best-effort eviction of stale regular temporary files in cache shards.
+/// A cache writer stalled beyond the cutoff can lose its temporary file. The
+/// store copy is unaffected. Skip eviction when safe traversal is unavailable.
 pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
+    #[cfg(target_os = "linux")]
+    if let Ok(root) = CleanupDir::root(root) {
+        remove_stale_in_root(&root, max_age);
+    }
+    #[cfg(windows)]
+    {
+        let Ok(root) = std::path::absolute(root) else {
+            return;
+        };
+        #[expect(
+            clippy::needless_collect,
+            reason = "ancestor traversal must start at the drive root"
+        )]
+        let ancestors: Vec<_> = root.ancestors().collect();
+        let Ok(dirs) = ancestors
+            .into_iter()
+            .rev()
+            .filter(|p| p.has_root())
+            .map(|p| CleanupDir::open(p.to_path_buf()))
+            .collect::<io::Result<Vec<_>>>()
+        else {
+            return;
+        };
+        if let Some(root) = dirs.last() {
+            remove_stale_in_root(root, max_age);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (root, max_age);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn remove_stale_in_root(root: &CleanupDir, max_age: Duration) {
+    // A local repository has a flat config file. This also covers an alias
+    // established above the cache base or a cache path that names the store directly.
+    if !matches!(
+        fs::symlink_metadata(root.path.join(FileType::CONFIG_NAME)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    ) {
+        return;
+    }
     let warn_err = |what: &str, path: &Path, err: &io::Error| {
         if err.kind() != io::ErrorKind::NotFound {
             warn!("cache: cannot {what} {}: {err}", path.display());
-        }
-    };
-    let real_dir = |path: &Path| match fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir(),
-        Err(err) => {
-            warn_err("query", path, &err);
-            false
         }
     };
     let read = |path: &Path| match fs::read_dir(path) {
@@ -353,21 +489,18 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
     )]
     let now = SystemTime::now();
     for tpe in crate::ALL_FILE_TYPES {
-        let tdir = RepoLayout::Cache.type_dir(root, tpe);
-        if !real_dir(&tdir) {
+        let Ok(tdir) = root.child(tpe.dirname().as_ref()) else {
             continue;
-        }
-        for shard in read(&tdir) {
-            let shard = shard.path();
-            if !shard
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(is_shard_name)
-                || !real_dir(&shard)
-            {
+        };
+        for shard in read(&tdir.path) {
+            let name = shard.file_name();
+            if !name.to_str().is_some_and(is_shard_name) {
                 continue;
             }
-            for entry in read(&shard) {
+            let Ok(shard) = tdir.child(&name) else {
+                continue;
+            };
+            for entry in read(&shard.path) {
                 if !entry.file_name().to_str().is_some_and(is_cache_temp_name) {
                     continue;
                 }
@@ -380,7 +513,7 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
                         continue;
                     }
                 };
-                if !meta.is_file() {
+                if !meta.is_file() || is_link(&meta) {
                     continue;
                 }
                 let age = match meta.modified() {
@@ -480,6 +613,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn only_stale_cache_temps_are_removed() -> anyhow::Result<()> {
         let tmp = hodd_test_fixture::TestDir::new()?;
@@ -500,6 +634,46 @@ mod tests {
         assert!(!leftover.exists());
         assert!(file.exists());
         assert!(other.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_cache_cleanup_skips_links_at_every_level() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let store = dir.path().join("store");
+        let data = RepoLayout::Local.type_dir(&store, FileType::Pack);
+        let shard = data.join("aa");
+        fs::create_dir_all(&shard)?;
+        let temp = shard.join(format!("{}-tmp-live", hex('a')));
+        fs::write(&temp, b"writer")?;
+
+        let alias = dir.path().join("alias");
+        symlink(&store, &alias)?;
+        remove_stale_cache_temps(&alias, Duration::ZERO);
+        assert!(temp.exists());
+
+        let cache = dir.path().join("cache");
+        fs::create_dir(&cache)?;
+        symlink(&data, RepoLayout::Cache.type_dir(&cache, FileType::Pack))?;
+        let index = RepoLayout::Cache.type_dir(&cache, FileType::Index);
+        fs::create_dir(&index)?;
+        symlink(&shard, index.join("aa"))?;
+        let snapshots = RepoLayout::Cache
+            .type_dir(&cache, FileType::Snapshot)
+            .join("aa");
+        fs::create_dir_all(&snapshots)?;
+        let file_link = snapshots.join(format!("{}-tmp-link", hex('a')));
+        symlink(&temp, &file_link)?;
+        remove_stale_cache_temps(&cache, Duration::ZERO);
+        assert_eq!(fs::read(&temp)?, b"writer");
+        assert!(fs::symlink_metadata(&file_link)?.file_type().is_symlink());
+
+        fs::write(store.join(FileType::CONFIG_NAME), b"repository")?;
+        remove_stale_cache_temps(&store, Duration::ZERO);
+        assert!(temp.exists());
         Ok(())
     }
 

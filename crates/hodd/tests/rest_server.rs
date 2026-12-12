@@ -318,7 +318,6 @@ fn restic_reads_what_hodd_wrote() -> Result<()> {
     fs::write(d.join("pw"), b"secret\n")?;
     let (_server, url) = start_server(&d.join("server"))?;
     let restic_url = url.clone();
-    restic(&restic_url, &d.join("pw"), &["init"]);
 
     let config = d.join("state/hodd.toml");
     fs::write(
@@ -353,6 +352,7 @@ vss = "off"
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    hodd(&["init"]);
     hodd(&["backup"]);
     fs::write(d.join("data/a.txt"), b"alpha2")?;
     hodd(&["backup"]);

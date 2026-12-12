@@ -4,6 +4,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use bytes::Bytes;
 
 use jiff::ZonedDateTime;
 use scrypt::Params;
@@ -100,7 +101,7 @@ impl RepoFile for KeyFile {
 }
 
 /// What a password does to one key file.
-enum Unwrapped {
+pub(crate) enum Unwrapped {
     /// The password opens it; the master key it holds.
     Opened(Key),
     /// The file is well-formed and the password does not authenticate it.
@@ -152,7 +153,7 @@ impl KeyFile {
     /// # Errors
     ///
     /// * If `scrypt` fails on parameters that passed the checks (an internal error).
-    fn unwrap_master_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Unwrapped> {
+    pub(crate) fn unwrap_master_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Unwrapped> {
         if let Some(problem) = self.envelope_problem() {
             return Ok(Unwrapped::Unusable(problem));
         }
@@ -455,7 +456,7 @@ pub(crate) fn find_key<B: ReadBackend>(
     let mut opened_wrong_master = false;
     for (id, size) in &listed {
         let unwrapped = match read_key_file(be, id, *size)? {
-            Ok(keyfile) => keyfile.unwrap_master_key(passwd)?,
+            Ok((keyfile, _)) => keyfile.unwrap_master_key(passwd)?,
             Err(problem) => Unwrapped::Unusable(problem),
         };
         match unwrapped {
@@ -541,7 +542,7 @@ pub(crate) fn check_config_framing(config: &[u8]) -> RusticResult<()> {
     })
 }
 
-/// Reads and parses a key file, checked against its id.
+/// Reads and parses a key file, checked against its id, and retains its original bytes.
 ///
 /// Returns `Ok(Err(problem))` for an unusable file: longer than its listed size, misnamed
 /// (its content does not hash to its id), or invalid JSON for a key file.
@@ -549,11 +550,11 @@ pub(crate) fn check_config_framing(config: &[u8]) -> RusticResult<()> {
 /// # Errors
 ///
 /// * If the backend fails to read it.
-fn read_key_file<B: ReadBackend>(
+pub(crate) fn read_key_file<B: ReadBackend>(
     be: &B,
     id: &Id,
     size: u32,
-) -> RusticResult<Result<KeyFile, String>> {
+) -> RusticResult<Result<(KeyFile, Bytes), String>> {
     // The listed size comes from the server; it bounds the read only below our own ceiling.
     if size > constants::MAX_KEY_FILE_SIZE {
         return Ok(Err(format!(
@@ -571,7 +572,9 @@ fn read_key_file<B: ReadBackend>(
         }
         Err(err) => return Err(err),
     };
-    Ok(serde_json::from_slice(&data).map_err(|err| format!("is not a key file ({err})")))
+    Ok(serde_json::from_slice(&data)
+        .map(|key| (key, data))
+        .map_err(|err| format!("is not a key file ({err})")))
 }
 
 /// Formats skipped key files as indented lines, each with a leading newline.
@@ -587,8 +590,6 @@ pub fn format_passed_over_keys(findings: &[(Id, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-
-    use bytes::Bytes;
 
     use super::*;
     use crate::{

@@ -16,7 +16,7 @@ use crate::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         check_at_most, check_id, check_range, io_err,
         keyed_lock::KeyedLock,
-        layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, remove_stale_cache_temps},
+        layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
     crypto::hasher::Hasher,
@@ -505,23 +505,13 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// * If the cache directory could not be created.
+    /// * If the cache directory could not be prepared or is a link or repository root.
     pub fn new(id: RepositoryId, mut path: PathBuf) -> RusticResult<Self> {
         // Inherited directory ACLs are acceptable for the encrypted cache files.
         fs::create_dir_all(&path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to create cache directory at `{path}`",
-                err,
-            )
-            .attach_context("path", path.display().to_string())
-            .attach_context("id", id.to_string())
-        })?;
-
-        ensure_cachedir_tag(&path).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to ensure cache directory tag at `{path}`",
                 err,
             )
             .attach_context("path", path.display().to_string())
@@ -535,15 +525,49 @@ impl Cache {
         // They grow per repository ever opened here, not per run.
         path.push(id.to_hex());
 
-        fs::create_dir_all(&path).map_err(|err| {
+        let check_root = || {
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() || is_link(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache root must be a directory without a symlink or reparse point",
+                ));
+            }
+            match fs::symlink_metadata(path.join(FileType::CONFIG_NAME)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache root contains a local repository config",
+                )),
+            }
+        };
+        check_root().map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
-                "Failed to create cache directory with id `{id}` at `{path}`",
+                "Failed to prepare cache directory with id `{id}` at `{path}`",
                 err,
             )
             .attach_context("path", path.display().to_string())
             .attach_context("id", id.to_string())
         })?;
+
+        if let Some(cache_base) = path.parent() {
+            ensure_cachedir_tag(cache_base).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to ensure cache directory tag at `{path}`",
+                    err,
+                )
+                .attach_context("path", cache_base.display().to_string())
+                .attach_context("id", id.to_string())
+            })?;
+        }
 
         // Best-effort eviction of temporary files of killed writers: nothing else ever
         // removes them.
@@ -870,6 +894,27 @@ mod tests {
         },
         crypto::hasher::hash,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_root_refuses_a_symlink_to_a_repository() -> anyhow::Result<()> {
+        use std::{fs::FileTimes, os::unix::fs::symlink, time::SystemTime};
+
+        let cache = hodd_test_fixture::TestDir::new()?;
+        let repo = hodd_test_fixture::TestDir::new()?;
+        let shard = RepoLayout::Local
+            .type_dir(repo.path(), FileType::Pack)
+            .join("aa");
+        fs::create_dir_all(&shard)?;
+        let temp = shard.join(format!("{}-tmp-live", "a".repeat(64)));
+        File::create(&temp)?.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))?;
+        let id = RepositoryId::default();
+        symlink(repo.path(), cache.path().join(id.to_hex()))?;
+
+        assert!(Cache::new(id, cache.path().to_path_buf()).is_err());
+        assert!(temp.exists());
+        Ok(())
+    }
 
     fn cache() -> anyhow::Result<(hodd_test_fixture::TestDir, Cache)> {
         let dir = hodd_test_fixture::TestDir::new()?;

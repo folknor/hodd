@@ -313,22 +313,23 @@ impl<S> Repository<S> {
     /// Initialize a new repository with a password and options.
     ///
     /// The repository gets one key, for `password`: a repository stock restic can open
-    /// needs one, so there is no master-key-only init. See `commands::init::init` for the
-    /// write order and what an interrupted or concurrent init leaves behind.
+    /// needs one. Init publishes the key before the config. If init stops after publishing
+    /// the key, retry with the same password to reuse that key. Run only one initializer
+    /// at a time for a given backend.
     ///
     /// This returns an open repository which can be directly used.
     ///
     /// # Arguments
     ///
     /// * `password` - The password bytes for the repository's key, used as supplied
-    /// * `key_opts` - The options to use for the key
+    /// * `key_opts` - The options for a newly created key
     /// * `config_opts` - The options to use for the config
     ///
     /// # Errors
     ///
-    /// * If the repository already holds config, key or snapshot files
+    /// * If config or snapshot files exist, or an existing key cannot be resumed
     /// * If the config options are invalid
-    /// * If writing fails, or another writer published a config or key first
+    /// * If writing fails, or another writer published a conflicting config or key
     pub fn init(
         self,
         password: impl AsRef<[u8]>,
