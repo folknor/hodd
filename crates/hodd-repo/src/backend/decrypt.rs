@@ -1,10 +1,11 @@
 use std::{
+    cell::RefCell,
     fmt,
-    io::Read,
+    io::{self, Read},
     num::NonZeroU32,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, sync_channel},
     },
@@ -12,7 +13,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use mzstd::{Compressor, Decompressor, EncoderConfig, Level};
+use mzstd::{
+    Compressor, Decompressor, EncoderConfig, Level, RetentionPolicy,
+    decompressor::io::DecoderReader,
+};
 
 use crate::{
     BackendFile, BytesList, Progress, ReadWarningSink,
@@ -40,15 +44,25 @@ pub fn max_compression_level() -> i32 {
     Level::MAX.get()
 }
 
+thread_local! {
+    static ENCODER: RefCell<Compressor> = RefCell::new(Compressor::default());
+    static DECODER: RefCell<Decompressor> = RefCell::new(Decompressor::default());
+}
+
 /// Appends the zstd frame for `data` at `level` to `out`.
 fn zstd_encode_into(
     data: &[u8],
     level: i32,
     out: &mut Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = EncoderConfig::default().with_level(Level::try_from(level)?);
-    _ = Compressor::new(config)?.compress_into(data, out)?;
-    Ok(())
+    let level = Level::try_from(level)?;
+    ENCODER.with_borrow_mut(|encoder| {
+        if encoder.config().level() != level {
+            encoder.reconfigure(EncoderConfig::default().with_level(level))?;
+        }
+        _ = encoder.compress_into(data, out)?;
+        Ok(())
+    })
 }
 
 /// The most a compressed whole repository file (index, snapshot, config) may decode to.
@@ -78,24 +92,12 @@ fn stored_file_limit(tpe: FileType) -> u32 {
 /// extra byte, not to `limit`, still makes an exact-length stream prove it ends cleanly
 /// (no truncated frame or trailing garbage).
 fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
-    // Bounds only the decoder's first output allocation. It equals hodd's REST body
-    // reservation by coincidence, not by contract: the two may be tuned apart.
     const MAX_INITIAL_CAPACITY: u64 = crate::units::MIB_U64;
     #[allow(clippy::cast_possible_truncation)] // at most MAX_INITIAL_CAPACITY
     let mut out = Vec::with_capacity(limit.min(MAX_INITIAL_CAPACITY) as usize);
-    let undecodable = |err| {
-        RusticError::with_source(
-            ErrorKind::RepositoryDamage,
-            "Failed to decode zstd compressed data. The data may be corrupted.",
-            err,
-        )
-    };
-    let mut decoder = Decompressor::default();
-    _ = decoder
-        .reader(data)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(undecodable)?;
+    _ = read_zstd(data, |reader| {
+        reader.take(limit.saturating_add(1)).read_to_end(&mut out)
+    })?;
     if out.len() as u64 > limit {
         return Err(RusticError::new(
             ErrorKind::RepositoryDamage,
@@ -106,14 +108,62 @@ fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
     Ok(out)
 }
 
+fn read_zstd<T>(
+    data: &[u8],
+    read: impl FnOnce(DecoderReader<'_, &[u8]>) -> io::Result<T>,
+) -> RusticResult<T> {
+    DECODER
+        .with_borrow_mut(|decoder| {
+            let result = read(decoder.reader(data));
+            decoder.trim(RetentionPolicy::Bounded { max_bytes: 8 << 20 });
+            result
+        })
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::RepositoryDamage,
+                "Failed to decode zstd compressed data. The data may be corrupted.",
+                err,
+            )
+        })
+}
+
+/// Reads at most one share, growing the output buffer within that allowance.
+fn read_metadata_prefix(mut reader: impl Read, share: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut block = [0; 8192];
+    while out.len() < share {
+        let request = (share - out.len()).min(block.len());
+        let count = reader.read(&mut block[..request])?;
+        if count == 0 {
+            break;
+        }
+        let needed = out.len() + count;
+        if needed > out.capacity() {
+            let capacity = needed.max(out.capacity() * 2).min(share);
+            out.try_reserve_exact(capacity - out.len())
+                .map_err(io::Error::other)?;
+        }
+        out.extend_from_slice(&block[..count]);
+    }
+    Ok(out)
+}
+
 /// Decrypt and potentially decompress an already read repository file. A compressed
 /// file decodes to at most [`MAX_DECODED_FILE`] bytes; an uncompressed one is as large
 /// as what was read.
 pub(crate) fn decrypt_file(key: &impl CryptoKey, data: &[u8]) -> RusticResult<Vec<u8>> {
-    let decrypted = key.decrypt_data(data)?;
+    decode_file(key.decrypt_data(data)?, |frame| {
+        decode_at_most(frame, MAX_DECODED_FILE)
+    })
+}
+
+fn decode_file(
+    decrypted: Vec<u8>,
+    decode: impl FnOnce(&[u8]) -> RusticResult<Vec<u8>>,
+) -> RusticResult<Vec<u8>> {
     Ok(match decrypted.first() {
-        Some(b'{' | b'[') => decrypted, // not compressed
-        Some(2) => decode_at_most(&decrypted[1..], MAX_DECODED_FILE)?, // 2 indicates compressed data following
+        Some(b'{' | b'[') => decrypted,      // not compressed
+        Some(2) => decode(&decrypted[1..])?, // 2 indicates compressed data following
         _ => {
             return Err(RusticError::new(
                 ErrorKind::RepositoryDamage,
@@ -330,16 +380,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         } else {
             self.read_full_at_most(F::TYPE, id, limit)?
         };
-        serde_json::from_slice(&data).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::RepositoryDamage,
-                "Failed to deserialize {tpe}:{id} from JSON.",
-                err,
-            )
-            .attach_context("tpe", F::TYPE.to_string())
-            .attach_context("id", id.to_hex().as_str())
-            .attach_error_code(FILE_UNDECODABLE)
-        })
+        parse_file::<F>(&data, id)
     }
 
     /// Reads a listed file, separating bad bytes from failures to obtain bytes.
@@ -355,13 +396,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         limit: u32,
     ) -> RusticResult<ListedFile<F::Id, F>> {
         let limit = limit.min(stored_file_limit(F::TYPE));
-        match self.get_file_at_most::<F>(&id, limit) {
-            Ok(file) => Ok(ListedFile::Read(id, file)),
-            Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
-                Ok(ListedFile::Unreadable(id, err))
-            }
-            Err(err) => Err(err),
-        }
+        listed_result(id, self.get_file_at_most::<F>(&id, limit))
     }
 
     /// Streams all files.
@@ -425,6 +460,10 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         let coordinator = thread::Builder::new()
             .name("hodd-read-listed".into())
             .spawn(move || {
+                let budget = MetadataBudget {
+                    share: METADATA_DECODE_BUDGET / workers,
+                    access: RwLock::default(),
+                };
                 let worker = || loop {
                     let mut queue = work.lock().unwrap_or_else(PoisonError::into_inner);
                     if stopped.load(Ordering::Acquire) {
@@ -434,7 +473,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
                         break;
                     };
                     drop(queue);
-                    let file = be.read_listed::<F>(id, limit);
+                    let file = listed_result(id, budget.read::<F>(&be, &id, limit));
                     p.inc(1);
                     if tx.send(file).is_err() {
                         break;
@@ -467,6 +506,104 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             stop,
             coordinator: Some(coordinator),
         })
+    }
+}
+
+fn undecodable_file(
+    tpe: FileType,
+    id: &Id,
+) -> impl FnOnce(Box<RusticError>) -> Box<RusticError> + '_ {
+    move |err| {
+        RusticError::with_source(
+            ErrorKind::RepositoryDamage,
+            "error processing {tpe}:{id}",
+            err,
+        )
+        .attach_context("tpe", tpe.to_string())
+        .attach_context("id", id.to_string())
+        .attach_error_code(FILE_UNDECODABLE)
+    }
+}
+
+fn parse_file<F: RepoFile>(data: &[u8], id: &F::Id) -> RusticResult<F> {
+    serde_json::from_slice(data).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::RepositoryDamage,
+            "Failed to deserialize {tpe}:{id} from JSON.",
+            err,
+        )
+        .attach_context("tpe", F::TYPE.to_string())
+        .attach_context("id", id.to_hex().as_str())
+        .attach_error_code(FILE_UNDECODABLE)
+    })
+}
+
+fn listed_result<I, F>(id: I, result: RusticResult<F>) -> RusticResult<ListedFile<I, F>> {
+    match result {
+        Ok(file) => Ok(ListedFile::Read(id, file)),
+        Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
+            Ok(ListedFile::Unreadable(id, err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Aggregate zstd output allowance when an enumeration decodes in parallel.
+const METADATA_DECODE_BUDGET: usize = 512 << 20;
+
+/// Reserves one share per reader through JSON parsing. A reader that exhausts
+/// its share discards its output and retries with exclusive access. The budget
+/// accounts for decoded payloads. Stored buffers, codec scratch and parsed
+/// objects are outside that accounting.
+struct MetadataBudget {
+    share: usize,
+    access: RwLock<()>,
+}
+
+impl MetadataBudget {
+    fn read<F: RepoFile>(
+        &self,
+        be: &impl DecryptReadBackend,
+        id: &F::Id,
+        limit: u32,
+    ) -> RusticResult<F> {
+        let limit = limit.min(stored_file_limit(F::TYPE));
+        if !F::ENCRYPTED {
+            return be.get_file_at_most::<F>(id, limit);
+        }
+        let stored = be.read_full_verified_at_most(F::TYPE, id, limit)?;
+        let decrypted = be.decrypt(&stored).map_err(undecodable_file(F::TYPE, id))?;
+        drop(stored);
+        self.decode_and_parse(
+            decrypted,
+            |plain| parse_file::<F>(plain, id),
+            undecodable_file(F::TYPE, id),
+        )
+    }
+
+    fn decode_and_parse<T>(
+        &self,
+        decrypted: Vec<u8>,
+        parse: impl FnOnce(&[u8]) -> RusticResult<T>,
+        wrap_decode_error: impl FnOnce(Box<RusticError>) -> Box<RusticError>,
+    ) -> RusticResult<T> {
+        let mut shared = Some(self.access.read().unwrap_or_else(PoisonError::into_inner));
+        let mut exclusive = None;
+        let plain = decode_file(decrypted, |frame| {
+            let prefix = read_zstd(frame, |reader| read_metadata_prefix(reader, self.share))?;
+            if prefix.len() < self.share {
+                return Ok(prefix);
+            }
+            drop(prefix);
+            drop(shared.take());
+            exclusive = Some(self.access.write().unwrap_or_else(PoisonError::into_inner));
+            decode_at_most(frame, MAX_DECODED_FILE)
+        })
+        .map_err(wrap_decode_error)?;
+        let result = parse(&plain);
+        drop(plain);
+        drop(exclusive);
+        result
     }
 }
 
@@ -790,16 +927,7 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
             &self.key,
             &self.be.read_full_verified_at_most(tpe, id, limit)?,
         )
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::RepositoryDamage,
-                "error processing {tpe}:{id}",
-                err,
-            )
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-            .attach_error_code(FILE_UNDECODABLE)
-        })
+        .map_err(undecodable_file(tpe, id))
         .map(Into::into)
     }
 }
@@ -1061,6 +1189,72 @@ mod tests {
         let mut garbage = frame;
         garbage.extend_from_slice(b"garbage");
         assert!(decode_at_most(&garbage, 100_000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_prefix_caps_the_buffer_capacity() -> Result<()> {
+        let share = 21_000;
+        let output = read_metadata_prefix(io::repeat(b'x'), share)?;
+        assert_eq!(output.len(), share);
+        assert!(output.capacity() <= share);
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_decode_uses_exclusive_access_only_above_its_share() -> Result<()> {
+        let budget = MetadataBudget {
+            share: 64,
+            access: RwLock::default(),
+        };
+        for (length, exclusive) in [(63, false), (64, true), (1_000, true)] {
+            let data = vec![b'['; length];
+            let mut frame = vec![2];
+            zstd_encode_into(&data, 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
+            budget.decode_and_parse(
+                frame,
+                |decoded| {
+                    assert_eq!(decoded, data);
+                    assert_eq!(budget.access.try_read().is_err(), exclusive);
+                    assert!(budget.access.try_write().is_err());
+                    Ok(())
+                },
+                std::convert::identity,
+            )?;
+            assert!(budget.access.try_write().is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_decode_releases_exclusive_access_after_bad_input() -> Result<()> {
+        let budget = MetadataBudget {
+            share: 64,
+            access: RwLock::default(),
+        };
+        let mut frame = vec![2];
+        zstd_encode_into(&[b'['; 1000], 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
+        frame.extend_from_slice(b"garbage");
+        assert!(
+            budget
+                .decode_and_parse(frame, |_| Ok(()), std::convert::identity)
+                .is_err()
+        );
+        assert!(budget.access.try_write().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn reused_codec_handles_level_changes_and_interrupted_decodes() -> Result<()> {
+        let data = b"reusable zstd state".repeat(8192);
+        for level in [0, -3, 6, 0] {
+            let mut frame = Vec::new();
+            zstd_encode_into(&data, level, &mut frame).map_err(anyhow::Error::from_boxed)?;
+            let config = EncoderConfig::default().with_level(Level::try_from(level)?);
+            assert_eq!(frame, Compressor::new(config)?.compress(&data)?);
+            assert!(decode_at_most(&frame, 1).is_err());
+            assert_eq!(decode_at_most(&frame, data.len() as u64)?, data);
+        }
         Ok(())
     }
 
