@@ -7,6 +7,7 @@
 //! The worker answers with newline-delimited JSON [`Msg`]s on stdout.
 
 use std::fmt;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use hodd_source::ValidatedExcludes;
@@ -45,6 +46,16 @@ pub(crate) fn encode_job(job: &Job) -> serde_json::Result<Zeroizing<Vec<u8>>> {
         )));
     }
     Ok(encoded)
+}
+
+/// Wipe the encoded master key before closing stdin and letting the worker proceed.
+pub(crate) fn write_job<T: AsRef<[u8]> + zeroize::Zeroize>(
+    mut stdin: impl Write,
+    encoded: Zeroizing<T>,
+) -> io::Result<()> {
+    let result = stdin.write_all(encoded.as_ref());
+    drop(encoded);
+    result
 }
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
@@ -259,6 +270,70 @@ mod tests {
     use anyhow::{Context, Result};
 
     use super::*;
+
+    #[test]
+    fn handoff_wipes_job_before_closing_stdin() -> Result<()> {
+        use std::cell::Cell;
+        use zeroize::Zeroize;
+
+        struct JobBytes<'a> {
+            bytes: [u8; 4],
+            wiped: &'a Cell<bool>,
+        }
+
+        impl AsRef<[u8]> for JobBytes<'_> {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        impl Zeroize for JobBytes<'_> {
+            fn zeroize(&mut self) {
+                self.bytes.zeroize();
+                self.wiped.set(true);
+            }
+        }
+
+        struct Stdin<'a> {
+            fail: bool,
+            wiped: &'a Cell<bool>,
+        }
+
+        impl Write for Stdin<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(bytes, &[1, 2, 3, 4]);
+                assert!(!self.wiped.get());
+                if self.fail {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for Stdin<'_> {
+            fn drop(&mut self) {
+                assert!(self.wiped.get());
+            }
+        }
+
+        for fail in [false, true] {
+            let wiped = Cell::new(false);
+            let stdin = Stdin {
+                fail,
+                wiped: &wiped,
+            };
+            let bytes = Zeroizing::new(JobBytes {
+                bytes: [1, 2, 3, 4],
+                wiped: &wiped,
+            });
+            assert_eq!(write_job(stdin, bytes).is_err(), fail);
+        }
+        Ok(())
+    }
 
     #[test]
     fn resolver_specs_roundtrip() -> Result<()> {

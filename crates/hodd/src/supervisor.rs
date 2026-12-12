@@ -11,7 +11,7 @@
 //! releasing VSS, then run eligible after hooks and publish the final status.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -29,7 +29,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconfirmed, Wake};
+use crate::platform::{ChildGone, ChildOutcome, ChildStop, Unconfirmed, Wake};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
@@ -763,7 +763,7 @@ impl Run<'_> {
         if interrupt::requested() {
             return self.interrupted();
         }
-        self.run_worker(&job)
+        self.run_worker(job)
     }
 
     fn interrupted(&mut self) -> Exit {
@@ -1155,33 +1155,13 @@ impl Run<'_> {
         false
     }
 
-    /// On failure, also says whether a worker process may still be running and whether
-    /// the worker was started (the failure was handing it the job).
-    fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker, bool)> {
-        let text = protocol::encode_job(job)
-            .map_err(|e| (std::io::Error::other(e), Worker::NotSpawned, false))?;
-        let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned, false))?;
-        let mut child = crate::platform::spawn_worker(&exe, REAP_TIMEOUT)
-            .map_err(|e| (e.error, Worker::from(e.gone), false))?;
-        let Some(mut stdin) = child.take_stdin() else {
-            return Err((
-                std::io::Error::other("worker stdin was not piped"),
-                Worker::from(child.stop(REAP_TIMEOUT)),
-                false,
-            ));
-        };
-        if let Err(e) = stdin.write_all(&text) {
-            drop(stdin);
-            return Err((e, Worker::from(child.stop(REAP_TIMEOUT)), true));
-        }
-        drop(stdin);
-        Ok(child)
-    }
-
-    fn run_worker(&mut self, job: &Job) -> Exit {
+    fn run_worker(&mut self, job: Job) -> Exit {
         if Instant::now() >= self.soft_deadline() {
             return self.deadline_before("worker start");
         }
+        let dry_run = job.dry_run;
+        let encoded = protocol::encode_job(&job);
+        drop(job);
         let output = match Wake::new() {
             Ok(wake) => Arc::new(wake),
             Err(err) => {
@@ -1190,31 +1170,45 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
+        let spawn = || {
+            let encoded = encoded.map_err(|e| (io::Error::other(e), Worker::NotSpawned))?;
+            let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
+            let mut child = crate::platform::spawn_worker(&exe, REAP_TIMEOUT)
+                .map_err(|e| (e.error, Worker::from(e.gone)))?;
+            let Some(stdin) = child.take_stdin() else {
+                drop(encoded);
+                return Err((
+                    io::Error::other("worker stdin was not piped"),
+                    Worker::from(child.stop(REAP_TIMEOUT)),
+                ));
+            };
+            let (tx, rx) = mpsc::channel();
+            let wake = Arc::clone(&output);
+            // Killing the worker closes its read end and releases a blocked write.
+            // The supervisor must keep its deadline and reap bounds even if exit
+            // cannot be confirmed, so only the sender owns stdin and the job bytes.
+            if let Err(e) = thread::Builder::new().spawn(move || {
+                let result = protocol::write_job(stdin, encoded);
+                _ = tx.send(result);
+                wake.notify();
+            }) {
+                return Err((e, Worker::from(child.stop(REAP_TIMEOUT))));
+            }
+            Ok((child, rx))
+        };
         // Fail closed: only evidence moves this on.
         self.worker = Worker::Unconfirmed;
-        let mut child = match Self::spawn_worker(job) {
-            Ok(c) => c,
-            Err((e, worker, handoff)) => {
-                // The same Ctrl-C reaches the worker (it shares the console) and can kill it
-                // before it has read the job. By policy a failed hand-off with an interrupt
-                // pending is the interrupt's; a failure to start the worker at all is not.
-                let interrupted = handoff && interrupt::requested();
-                let msg = format!("run {}: starting worker: {e}", self.run_id);
-                if interrupted {
-                    self.diagnostics.warn(msg);
-                } else {
-                    self.diagnostics.error(msg);
-                }
+        let (mut child, handoff) = match spawn() {
+            Ok(started) => started,
+            Err((e, worker)) => {
+                self.diagnostics
+                    .error(format!("run {}: starting worker: {e}", self.run_id));
                 if let Worker::Unconfirmed = worker {
                     self.diagnostics
                         .error("worker exit unconfirmed after a failed start".into());
                 }
                 self.worker = worker;
-                return if interrupted {
-                    self.interrupted()
-                } else {
-                    Exit::Fatal
-                };
+                return Exit::Fatal;
             }
         };
         let stdout = child.take_stdout().expect("piped");
@@ -1249,6 +1243,13 @@ impl Run<'_> {
         // returns, whether the worker exited or was stopped.
         let outcome = child.supervise_with_output(now, limit, REAP_TIMEOUT, Some(&output), || {
             self.drain(&rx, &mut started, &mut fatal);
+            if let Ok(Err(err)) = handoff.try_recv() {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("sending worker job: {err}"),
+                ));
+            }
+            Ok(())
         });
         let mut exit_status = None;
         let mut stop = None;
@@ -1328,7 +1329,7 @@ impl Run<'_> {
         let settled = settle(&WorkerOutcome {
             stop,
             interrupted: interrupt::requested(),
-            dry_run: job.dry_run,
+            dry_run,
             started,
             committed: self.commit == Commit::Committed,
             report_complete,

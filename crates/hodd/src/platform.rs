@@ -89,7 +89,7 @@ pub fn spawn_contained(
     match group {
         Ok(group) => Ok(ContainedChild { child, group }),
         Err(error) => {
-            let gone = terminate_and_reap(&mut child, reap_timeout);
+            let gone = terminate_and_reap(&mut child, reap_timeout, None);
             Err(SpawnError { error, gone })
         }
     }
@@ -138,9 +138,17 @@ impl ContainedChild {
     }
 
     /// Kills the group, then the direct child, and waits up to `reap_timeout` for its exit.
-    pub fn stop(mut self, reap_timeout: Duration) -> Result<ChildGone, Unconfirmed> {
+    pub fn stop(self, reap_timeout: Duration) -> Result<ChildGone, Unconfirmed> {
+        self.stop_with_wait(reap_timeout, None)
+    }
+
+    fn stop_with_wait(
+        mut self,
+        reap_timeout: Duration,
+        watch: Option<&ProcessWait>,
+    ) -> Result<ChildGone, Unconfirmed> {
         self.group.kill();
-        terminate_and_reap(&mut self.child, reap_timeout)
+        terminate_and_reap(&mut self.child, reap_timeout, watch)
     }
 
     pub fn supervise(
@@ -148,9 +156,12 @@ impl ContainedChild {
         start: Instant,
         limit: Duration,
         reap_timeout: Duration,
-        drain: impl FnMut(),
+        mut drain: impl FnMut(),
     ) -> ChildOutcome {
-        self.supervise_with_output(start, limit, reap_timeout, None, drain)
+        self.supervise_with_output(start, limit, reap_timeout, None, || {
+            drain();
+            Ok(())
+        })
     }
 
     /// Waits for process exit, interrupt, output, or deadline. The group is killed
@@ -161,7 +172,7 @@ impl ContainedChild {
         limit: Duration,
         reap_timeout: Duration,
         output: Option<&Wake>,
-        mut drain: impl FnMut(),
+        mut drain: impl FnMut() -> io::Result<()>,
     ) -> ChildOutcome {
         let watch = match ProcessWait::new(&self.child) {
             Ok(watch) => watch,
@@ -173,7 +184,7 @@ impl ContainedChild {
             }
         };
         let reason = loop {
-            drain();
+            let drained = drain();
             match exited_unreaped(&mut self.child) {
                 Ok(true) => {
                     self.group.kill();
@@ -202,24 +213,35 @@ impl ContainedChild {
             if interrupt_requested() {
                 break ChildStop::Interrupt;
             }
-            if let Err(error) = wait_ready(Some(&watch), output, remaining) {
+            if let Err(error) = drained.and_then(|()| wait_ready(Some(&watch), output, remaining)) {
                 break ChildStop::WaitFailed(error);
             }
         };
         ChildOutcome::Stopped {
             reason,
-            gone: self.stop(reap_timeout),
+            gone: self.stop_with_wait(reap_timeout, Some(&watch)),
         }
     }
 }
 
 /// Kills the direct child and waits up to `timeout` for its exit, or less once a console
 /// close leaves less time ([`interrupt_close_deadline`]); every stop path reaps here.
-fn terminate_and_reap(child: &mut Child, timeout: Duration) -> Result<ChildGone, Unconfirmed> {
+fn terminate_and_reap(
+    child: &mut Child,
+    timeout: Duration,
+    watch: Option<&ProcessWait>,
+) -> Result<ChildGone, Unconfirmed> {
     let start = Instant::now();
     // A concurrent exit can make kill fail. Confirm exit through try_wait.
     _ = child.kill();
-    let watch = ProcessWait::new(child);
+    let owned_watch;
+    let watch = match watch {
+        Some(watch) => Ok(watch),
+        None => {
+            owned_watch = ProcessWait::new(child);
+            owned_watch.as_ref()
+        }
+    };
     loop {
         if child.try_wait().map_err(Unconfirmed::Failed)?.is_some() {
             return Ok(ChildGone(()));
@@ -234,7 +256,7 @@ fn terminate_and_reap(child: &mut Child, timeout: Duration) -> Result<ChildGone,
         let watch = watch.as_ref().map_err(|error| {
             Unconfirmed::Failed(io::Error::new(error.kind(), error.to_string()))
         })?;
-        wait_ready(Some(watch), None, remaining).map_err(Unconfirmed::Failed)?;
+        wait_ready(Some(*watch), None, remaining).map_err(Unconfirmed::Failed)?;
     }
 }
 
@@ -311,12 +333,26 @@ impl Wake {
     pub fn notify(&self) {}
 }
 
+/// A missing pidfd selects bounded polling through supervision and reap.
 #[cfg(target_os = "linux")]
-struct ProcessWait(std::os::fd::OwnedFd);
+struct ProcessWait(Option<std::os::fd::OwnedFd>);
 
 #[cfg(target_os = "linux")]
 impl ProcessWait {
     fn new(child: &Child) -> io::Result<Self> {
+        Ok(Self(match Self::open_pidfd(child) {
+            Ok(fd) => Some(fd),
+            Err(err) => {
+                log::warn!(
+                    "pidfd_open for child {} failed, polling for exit: {err}",
+                    child.id()
+                );
+                None
+            }
+        }))
+    }
+
+    fn open_pidfd(child: &Child) -> io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
         // SAFETY: the unreaped child still owns this pid. Flags must be zero.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_long::from(child.id()), 0) };
@@ -325,7 +361,7 @@ impl ProcessWait {
         }
         let fd = libc::c_int::try_from(fd).map_err(io::Error::other)?;
         // SAFETY: pidfd_open returned a fresh owned descriptor.
-        Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 }
 
@@ -366,16 +402,16 @@ fn wait_ready(
     let interrupt = interrupt_handler::wake();
     let fd = |wake: Option<&Wake>| wake.map_or(-1, |wake| wake.read.as_raw_fd());
     #[cfg(target_os = "linux")]
-    let process_fd = child.map_or(-1, |watch| watch.0.as_raw_fd());
+    let process_fd = child
+        .and_then(|watch| watch.0.as_ref())
+        .map_or(-1, AsRawFd::as_raw_fd);
     #[cfg(not(target_os = "linux"))]
-    let (process_fd, remaining) = (
-        -1,
-        if child.is_some() {
-            remaining.min(Duration::from_millis(100))
-        } else {
-            remaining
-        },
-    );
+    let process_fd = -1;
+    let remaining = if child.is_some() && process_fd == -1 {
+        remaining.min(Duration::from_millis(100))
+    } else {
+        remaining
+    };
     let mut fds = [process_fd, fd(interrupt), fd(output)].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -754,8 +790,8 @@ mod win {
     pub(super) fn spawn_worker(exe: &Path) -> io::Result<super::ContainedChild> {
         let application = wide_string(exe.as_os_str())?;
         let command = command_line(exe.as_os_str(), [OsStr::new("worker")])?;
-        // The supervisor writes the job synchronously and reads output on its own
-        // thread, so neither stream needs overlapped I/O.
+        // The supervisor uses separate threads for the job and output, so neither
+        // stream needs overlapped I/O.
         let (stdin_read, stdin) = io::pipe()?;
         let (stdout, stdout_write) = io::pipe()?;
         // SAFETY: GetStdHandle borrows the process standard error handle.

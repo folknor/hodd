@@ -165,6 +165,7 @@ fn fatal(message: String) -> Exit {
 }
 
 pub fn run() -> Exit {
+    fake_hang("before-read");
     // The job text holds the master key: every buffer it passes through is wiped on drop.
     let input = match read_job(&mut std::io::stdin().lock()) {
         Ok(input) => input,

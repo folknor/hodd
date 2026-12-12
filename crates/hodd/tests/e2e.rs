@@ -807,6 +807,135 @@ fn interrupt_exits_130_with_status() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn deny_pidfd_open(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: the pre-exec callback uses only stack data and syscalls. The filter
+    // is copied by the kernel and changes only this subprocess and its children.
+    unsafe {
+        command.pre_exec(|| {
+            let pidfd_open = u32::try_from(libc::SYS_pidfd_open)
+                .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+            let mut filter = [
+                instruction(0x20, 0, 0, 0), // BPF_LD | BPF_W | BPF_ABS: seccomp_data.nr
+                instruction(0x15, 0, 1, pidfd_open), // BPF_JMP | BPF_JEQ | BPF_K
+                instruction(0x06, 0, 0, libc::SECCOMP_RET_ERRNO | 1), // BPF_RET | BPF_K: EPERM
+                instruction(0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let mut program = libc::sock_fprog {
+                len: 4,
+                filter: filter.as_mut_ptr(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw mut program,
+                ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_can_finish_without_pidfd() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    let mut cmd = hodd_command();
+    cmd.args(["backup", "--config"]).arg(e.config());
+    deny_pidfd_open(&mut cmd);
+    let out = cmd.output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("polling for exit").count(), 1, "{stderr}");
+    assert_eq!(e.status()?["commit"], "committed");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_worker_stdin_is_supervised() -> Result<()> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    // A serialized job larger than a Linux pipe, with valid distinct globs.
+    let globs: Vec<_> = (0..2048)
+        .map(|n| format!("**/{}-{n}.skip", "x".repeat(500)))
+        .collect();
+    e.write_config(
+        "required",
+        &format!("globs = {}", serde_json::to_string(&globs)?),
+    )?;
+    let cfg = fs::read_to_string(e.config())?
+        .replace(r#"max-runtime = "10m""#, r#"max-runtime = "8s""#)
+        .replace(r#"cleanup-budget = "1m""#, r#"cleanup-budget = "1s""#);
+    fs::write(e.config(), cfg)?;
+
+    for interrupt in [false, true] {
+        let marker = e.path("before-read");
+        let log = e.path("vss.log");
+        if interrupt {
+            fs::remove_file(&marker)?;
+            fs::remove_file(&log)?;
+        }
+        let mut cmd = hodd_command();
+        cmd.args(["backup", "--config"])
+            .arg(e.config())
+            .env("HODD_FAKE_VSS", "ok")
+            .env("HODD_FAKE_VSS_LOG", &log)
+            .env("HODD_FAKE_WORKER_HANG", "before-read")
+            .env("HODD_FAKE_WORKER_MARKER", &marker)
+            .stderr(Stdio::piped());
+        deny_pidfd_open(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let start = Instant::now();
+        let mut signaled = false;
+        while child.try_wait()?.is_none() {
+            if interrupt && !signaled && marker.exists() {
+                // Give the parent time to attempt the oversized write.
+                std::thread::sleep(Duration::from_millis(100));
+                signaled = Command::new("kill")
+                    .args(["-INT", &child.id().to_string()])
+                    .status()?
+                    .success();
+            }
+            if start.elapsed() >= Duration::from_secs(15) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("supervisor stalled handing off the worker job");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            marker.exists(),
+            "worker never reached stdin handoff: {stderr}"
+        );
+        assert_eq!(signaled, interrupt);
+        assert_eq!(
+            out.status.code(),
+            Some(if interrupt { 130 } else { 20 }),
+            "{stderr}"
+        );
+        assert_eq!(stderr.matches("polling for exit").count(), 1, "{stderr}");
+        let status = e.status()?;
+        assert_eq!(status["commit"], "not", "{status}");
+        assert_eq!(status["cleanup"], "ok", "{status}");
+        assert_eq!(status["vss_release"], "aborted", "{status}");
+        assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    }
+    Ok(())
+}
+
 /// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
 #[test]
