@@ -1,30 +1,32 @@
+use std::sync::Arc;
+
 use zeroize::Zeroizing;
 
-use crate::crypto::aespoly1305::secret::Secret;
+use crate::crypto::aespoly1305::{Key, secret::Secret};
 
 #[derive(Debug, Clone)]
 /// Credential to open a repository
 pub enum Credentials {
-    /// The repository's 64-byte master key, as [`Repository::master_key`] returns it: the
-    /// open skips the key files (no KDF, no passed-over keys) and checks the key against
-    /// the config.
+    /// The shared master key returned by [`Repository::master_key`]. An open
+    /// with this credential checks the key directly against the config and skips
+    /// the key files and KDF.
     ///
     /// [`Repository::master_key`]: crate::Repository::master_key
-    Masterkey(Secret<Zeroizing<[u8; 64]>>),
+    Masterkey(Key),
     /// credentials are given by password bytes
-    Password(Secret<Zeroizing<Vec<u8>>>),
+    Password(Arc<Secret<Zeroizing<Vec<u8>>>>),
 }
 
 impl Credentials {
     /// Copies password bytes as supplied, with no decoding or trimming.
     pub fn password(pass: impl AsRef<[u8]>) -> Self {
-        Self::Password(Secret(Zeroizing::new(pass.as_ref().to_vec())))
+        Self::Password(Arc::new(Secret(Zeroizing::new(pass.as_ref().to_vec()))))
     }
 
     /// Copies the 64 master key bytes into a buffer wiped on drop.
     #[must_use]
     pub fn master_key(key: &[u8; 64]) -> Self {
-        Self::Masterkey(Secret(Zeroizing::new(*key)))
+        Self::Masterkey(Key::from_slice(key))
     }
 }
 
@@ -41,6 +43,6 @@ mod tests {
     #[test]
     fn master_key_debug_redacts_bytes() {
         let credentials = Credentials::master_key(&[7; 64]);
-        assert_eq!(format!("{credentials:?}"), "Masterkey([redacted])");
+        assert_eq!(format!("{credentials:?}"), "Masterkey(Key([redacted]))");
     }
 }

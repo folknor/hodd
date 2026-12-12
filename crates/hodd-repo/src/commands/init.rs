@@ -58,7 +58,7 @@ pub(crate) fn init<S>(
             .ask_report()
     })?;
     let config_data = key.encrypt_data(&config_json)?;
-    let (key_id, key_data) = key_file(key_opts, password, key)?;
+    let (key_id, key_data) = key_file(key_opts, password, &key)?;
 
     repo.be.create()?;
     // Checks what hodd's listing sees. On a local repository that excludes entries stock

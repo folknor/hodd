@@ -282,17 +282,17 @@ impl<S> Repository<S> {
         check_config_framing(&stored)?;
         let (key, passed_over) = match credentials {
             Credentials::Password(password) => {
-                let found = find_key(&self.be, password, &stored)?;
+                let found = find_key(&self.be, password.as_ref(), &stored)?;
                 info!("repository {}: password is correct.", self.name);
                 (found.key, found.passed_over)
             }
-            Credentials::Masterkey(key) => (
-                Key::from_bytes_checked(&key.0).map_err(|problem| {
+            Credentials::Masterkey(key) => {
+                key.validate().map_err(|problem| {
                     RusticError::new(ErrorKind::Credentials, "The master key {problem}.")
                         .attach_context("problem", problem)
-                })?,
-                Vec::new(),
-            ),
+                })?;
+                (key.clone(), Vec::new())
+            }
         };
         let config = decrypt_file(&key, &stored)
             .and_then(|plain| {
@@ -427,13 +427,12 @@ impl<S: Open> Repository<S> {
         &self.status.open_status().passed_over
     }
 
-    /// The master key this repository is open with, in a buffer wiped on drop, for
-    /// [`Credentials::master_key`]: another process can open the repository with it
-    /// without a key file or a KDF. It is the repository's whole secret; a leaked copy
-    /// stays valid whatever is done to the key files.
+    /// Share the master key this repository is open with. It can reopen the
+    /// repository without a key file or a KDF, and remains valid regardless of
+    /// changes to the key files.
     #[must_use]
-    pub fn master_key(&self) -> zeroize::Zeroizing<[u8; 64]> {
-        self.dbe().key().bytes()
+    pub fn master_key(&self) -> Key {
+        self.dbe().key().clone()
     }
 
     /// Reads the snapshot with exactly this id and a ceiling on its stored size.
@@ -628,7 +627,7 @@ mod tests {
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
         let key = Key::new();
-        let credentials = Credentials::master_key(&key.bytes());
+        let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
         let plain = serde_json::to_vec(config).unwrap();
         let stored = key.encrypt_data(&plain)?;
@@ -646,7 +645,7 @@ mod tests {
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
         let repo = Repository::new(&opts, &backends)?;
         let key = Key::new();
-        let credentials = Credentials::master_key(&key.bytes());
+        let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
         let config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY);
         let stored = key.encrypt_data(&serde_json::to_vec(&config).unwrap())?;

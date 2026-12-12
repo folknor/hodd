@@ -325,7 +325,7 @@ impl Harness {
             config: repo.config().clone(),
             backend: repo.dbe().clone(),
             backends,
-            credentials: Credentials::master_key(&repo.master_key()),
+            credentials: Credentials::Masterkey(repo.master_key()),
         })
     }
 

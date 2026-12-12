@@ -11,7 +11,7 @@ pub(crate) const MAC_LEN: u32 = 16;
 pub(crate) const OVERHEAD: u32 = NONCE_LEN.saturating_add(MAC_LEN);
 
 /// A trait for encrypting and decrypting data.
-pub trait CryptoKey: Clone + Copy + Sized + Send + Sync + 'static {
+pub trait CryptoKey: Clone + Sized + Send + Sync + 'static {
     /// Decrypt the given data.
     ///
     /// # Arguments

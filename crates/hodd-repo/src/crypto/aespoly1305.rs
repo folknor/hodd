@@ -1,12 +1,14 @@
+use std::{mem, sync::Arc};
+
 use aes::{
-    Aes128, Aes256,
-    cipher::{Array, BlockCipherEncrypt, KeyInit as _, KeyIvInit, StreamCipher},
+    Aes128Enc, Aes256Enc,
+    cipher::{BlockCipherEncrypt, KeyInit as _, KeyIvInit, StreamCipher},
 };
 use ctr::Ctr128BE;
 use poly1305::Poly1305;
-use rand::{Rng, rng};
+use rand::{Rng, TryRng, rng, rngs::SysRng};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
     crypto::{CryptoKey, MAC_LEN, NONCE_LEN, OVERHEAD},
@@ -19,45 +21,31 @@ pub(crate) mod secret;
 use secret::Secret;
 
 pub(crate) type Nonce = [u8; 16];
-pub(crate) type AeadKey = [u8; 64];
+type AeadKey = [u8; 64];
 type Tag = [u8; 16];
 type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 /// AES-256-CTR as Go's `cipher.NewCTR` does it: the whole 16 byte IV is a big-endian
 /// counter, so a carry out of the low 64 bits reaches the high ones. (`Ctr64BE`, which the
 /// old `aes256ctr_poly1305aes` crate used, drops that carry and would diverge from restic.)
-type Aes256Ctr = Ctr128BE<Aes256>;
+type Aes256Ctr = Ctr128BE<Aes256Enc>;
 
 /// Restic's Poly1305-AES: the one-time key is `r || AES-128_k(nonce)`. The `poly1305` crate
 /// clamps `r` itself, as the algorithm requires, so `r` is passed through as stored.
 fn poly1305_aes(k: &[u8], r: &[u8], nonce: &Nonce) -> Result<Poly1305, BoxedError> {
-    let aes = Aes128::new_from_slice(k)?;
-    let mut pad = Array::from(*nonce);
-    aes.encrypt_block(&mut pad);
-
     let mut mac_key = Zeroizing::new([0u8; 32]);
-    mac_key[..16].copy_from_slice(r);
-    mac_key[16..].copy_from_slice(pad.as_slice());
-    pad.as_mut_slice().zeroize();
+    let (polynomial, pad) = mac_key.split_at_mut(16);
+    polynomial.copy_from_slice(r);
+    pad.copy_from_slice(nonce);
+    Aes128Enc::new_from_slice(k)?.encrypt_block(pad.try_into()?);
 
     Ok(Poly1305::new_from_slice(mac_key.as_slice())?)
 }
 
-/// The CTR stream and MAC state for one message under `key` and `nonce`.
-fn init(key: &AeadKey, nonce: &Nonce) -> Result<(Aes256Ctr, Poly1305), BoxedError> {
-    let mac = poly1305_aes(&key[32..48], &key[48..64], nonce)?;
-    let ctr = Aes256Ctr::new_from_slices(&key[..32], nonce)?;
-    Ok((ctr, mac))
-}
-
 /// Encrypts `buf` in place and returns the tag over the ciphertext.
-pub(crate) fn seal_detached(
-    key: &AeadKey,
-    nonce: &Nonce,
-    buf: &mut [u8],
-) -> Result<Tag, BoxedError> {
-    let (mut ctr, mac) = init(key, nonce)?;
-    ctr.try_apply_keystream(buf)?;
+fn seal_detached(key: &AeadKey, nonce: &Nonce, buf: &mut [u8]) -> Result<Tag, BoxedError> {
+    Aes256Ctr::new_from_slices(&key[..32], nonce)?.try_apply_keystream(buf)?;
+    let mac = poly1305_aes(&key[32..48], &key[48..64], nonce)?;
     let mut tag = [0u8; 16];
     tag.copy_from_slice(mac.compute_unpadded(buf).as_slice());
     Ok(tag)
@@ -65,18 +53,18 @@ pub(crate) fn seal_detached(
 
 /// Verifies `tag` over the ciphertext `buf` in constant time, and only then decrypts it in
 /// place.
-pub(crate) fn open_detached(
+fn open_detached(
     key: &AeadKey,
     nonce: &Nonce,
     buf: &mut [u8],
     tag: &[u8],
 ) -> Result<(), BoxedError> {
-    let (mut ctr, mac) = init(key, nonce)?;
+    let mac = poly1305_aes(&key[32..48], &key[48..64], nonce)?;
     let expected = mac.compute_unpadded(buf);
     if !bool::from(expected.as_slice().ct_eq(tag)) {
         return Err("MAC mismatch".into());
     }
-    ctr.try_apply_keystream(buf)?;
+    Aes256Ctr::new_from_slices(&key[..32], nonce)?.try_apply_keystream(buf)?;
     Ok(())
 }
 
@@ -102,17 +90,25 @@ pub(crate) fn framing_problem(data: &[u8]) -> Option<&'static str> {
 ///
 /// The last 16 bytes are used for the number `r` of `Poly1305AES`.
 ///
-#[derive(Clone, Debug, Copy)]
-pub struct Key(Secret<AeadKey>);
+/// Cloning a key shares its allocation. The last owner wipes it in place.
+#[derive(Clone, Debug)]
+pub struct Key(Arc<Secret<Zeroizing<AeadKey>>>);
 
 impl Key {
-    /// Create a new random [`Key`] using a suitable entropy source.
+    /// Create a new random [`Key`] using the operating system's entropy source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system fails to provide randomness.
     #[must_use]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        let mut key = [0u8; 64];
-        rng().fill_bytes(&mut key);
-        Self(Secret(key))
+        let mut key = Self::zeroed();
+        // Avoid retaining generated master key bytes in the thread RNG's cache.
+        SysRng
+            .try_fill_bytes(key.fresh_bytes())
+            .expect("operating system randomness for repository key");
+        key
     }
 
     /// Create a new [`Key`] from a slice.
@@ -122,9 +118,9 @@ impl Key {
     /// * `key` - The slice to create the [`Key`] from.
     #[must_use]
     pub fn from_slice(key: &[u8]) -> Self {
-        let mut bytes = [0u8; 64];
-        bytes.copy_from_slice(key);
-        Self(Secret(bytes))
+        let mut out = Self::zeroed();
+        out.fresh_bytes().copy_from_slice(key);
+        out
     }
 
     /// Create a new [`Key`] from the AES key and numbers `k` and `r` for `Poly1305AES`.
@@ -136,25 +132,48 @@ impl Key {
     /// * `r` - The number r for `Poly1305AES`.
     #[must_use]
     pub fn from_keys(encrypt: &[u8], k: &[u8], r: &[u8]) -> Self {
-        let mut key = [0u8; 64];
-        key[0..32].copy_from_slice(encrypt);
-        key[32..48].copy_from_slice(k);
-        key[48..64].copy_from_slice(r);
-
-        Self(Secret(key))
+        let mut key = Self::zeroed();
+        let bytes = key.fresh_bytes();
+        bytes[..32].copy_from_slice(encrypt);
+        bytes[32..48].copy_from_slice(k);
+        bytes[48..].copy_from_slice(r);
+        key
     }
 
-    /// The 64 key bytes in a buffer wiped on drop.
-    #[must_use]
-    pub(crate) fn bytes(&self) -> Zeroizing<[u8; 64]> {
-        let mut out = Zeroizing::new([0u8; 64]);
-        out.copy_from_slice(self.0.0.as_slice());
-        out
+    fn zeroed() -> Self {
+        Self(Arc::new(Secret(Zeroizing::new([0; 64]))))
     }
 
-    /// The key from its 64 bytes, or why they are not a valid key: none of the AES key,
-    /// MAC `k` or MAC `r` may be all zero (restic's validity rule, as for key files).
-    pub(crate) fn from_bytes_checked(bytes: &[u8; 64]) -> Result<Self, String> {
+    fn fresh_bytes(&mut self) -> &mut AeadKey {
+        &mut Arc::get_mut(&mut self.0)
+            .expect("fresh key has one owner")
+            .0
+    }
+
+    /// Derive directly into the final key allocation.
+    pub(crate) fn derive(
+        password: &[u8],
+        salt: &[u8],
+        params: &scrypt::Params,
+    ) -> Result<Self, scrypt::errors::InvalidOutputLen> {
+        let mut key = Self::zeroed();
+        scrypt::scrypt(password, salt, params, key.fresh_bytes())?;
+        Ok(key)
+    }
+
+    fn bytes(&self) -> &AeadKey {
+        &self.0.0
+    }
+
+    /// Copy the key into the caller's zeroizing buffer for process transfer.
+    pub fn copy_bytes_to(&self, out: &mut Zeroizing<[u8; 64]>) {
+        out.copy_from_slice(self.bytes());
+    }
+
+    /// Check restic's validity rule: none of the AES key, MAC `k` or MAC `r`
+    /// may be all zero.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let bytes = self.bytes();
         let parts = [
             ("encryption key", &bytes[0..32]),
             ("MAC k", &bytes[32..48]),
@@ -165,25 +184,15 @@ impl Key {
                 return Err(format!("has an all-zero {name}"));
             }
         }
-        Ok(Self::from_slice(bytes))
+        Ok(())
     }
 
-    /// Returns the AES key and numbers `k`and `r` for `Poly1305AES`.
-    #[must_use]
-    pub fn to_keys(self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let mut encrypt = vec![0; 32];
-        let mut k = vec![0; 16];
-        let mut r = vec![0; 16];
-        let Secret(key) = &self.0;
-        encrypt[0..32].copy_from_slice(&key[0..32]);
-        k[0..16].copy_from_slice(&key[32..48]);
-        r[0..16].copy_from_slice(&key[48..64]);
-
-        (encrypt, k, r)
+    /// Borrow the AES key and numbers `k` and `r` for `Poly1305AES`.
+    pub(crate) fn to_keys(&self) -> (&[u8], &[u8], &[u8]) {
+        let key = self.bytes();
+        (&key[..32], &key[32..48], &key[48..])
     }
-}
 
-impl CryptoKey for Key {
     /// Returns the decrypted data from the given encrypted/MACed data.
     ///
     /// # Arguments
@@ -193,7 +202,7 @@ impl CryptoKey for Key {
     /// # Errors
     ///
     /// * If the MAC couldn't be checked.
-    fn decrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+    pub(crate) fn decrypt_secret(&self, data: &[u8]) -> RusticResult<Zeroizing<Vec<u8>>> {
         let Some((nonce, rest)) = data.split_first_chunk::<{ NONCE_LEN as usize }>() else {
             return Err(RusticError::new(
                 ErrorKind::Cryptography,
@@ -214,40 +223,46 @@ impl CryptoKey for Key {
         let Some((ciphertext, tag)) = rest.split_last_chunk::<{ MAC_LEN as usize }>() else {
             return Err(fail("data is shorter than its MAC".into()));
         };
-        let Secret(key) = &self.0;
-        let mut out = ciphertext.to_vec();
-        open_detached(key, nonce, &mut out, tag).map_err(fail)?;
+        let mut out = Zeroizing::new(ciphertext.to_vec());
+        open_detached(self.bytes(), nonce, &mut out, tag).map_err(fail)?;
         Ok(out)
     }
 
-    /// Returns the encrypted+MACed data from the given data.
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - The data to encrypt.
-    ///
-    /// # Errors
-    ///
-    /// * If the data could not be encrypted.
-    fn encrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+    /// Encrypt a buffer whose first 16 bytes are reserved for the nonce and
+    /// whose capacity includes space for the tag.
+    pub(crate) fn seal_framed(&self, res: &mut Vec<u8>) -> RusticResult<()> {
         let mut nonce: Nonce = [0; 16];
         rng().fill_bytes(&mut nonce);
-
-        let mut res = Vec::with_capacity(data.len().saturating_add(OVERHEAD as usize));
-        res.extend_from_slice(&nonce);
-        res.extend_from_slice(data);
-        let Secret(key) = &self.0;
-        let tag = seal_detached(key, &nonce, &mut res[NONCE_LEN as usize..]).map_err(|err| {
-            RusticError::with_source(ErrorKind::Cryptography, "Data encryption failed.", err)
-                .attach_context("nonce", hex::encode(nonce))
-        })?;
+        res[..NONCE_LEN as usize].copy_from_slice(&nonce);
+        let tag =
+            seal_detached(self.bytes(), &nonce, &mut res[NONCE_LEN as usize..]).map_err(|err| {
+                RusticError::with_source(ErrorKind::Cryptography, "Data encryption failed.", err)
+                    .attach_context("nonce", hex::encode(nonce))
+            })?;
         res.extend_from_slice(&tag);
-        Ok(res)
+        Ok(())
+    }
+}
+
+impl CryptoKey for Key {
+    fn decrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+        Ok(mem::take(&mut *self.decrypt_secret(data)?))
+    }
+
+    fn encrypt_data(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+        let mut res = Zeroizing::new(Vec::with_capacity(
+            data.len().saturating_add(OVERHEAD as usize),
+        ));
+        res.resize(NONCE_LEN as usize, 0);
+        res.extend_from_slice(data);
+        self.seal_framed(&mut res)?;
+        Ok(mem::take(&mut *res))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use aes::cipher::Array;
     use anyhow::{Result, anyhow};
 
     use super::*;
@@ -341,7 +356,7 @@ mod tests {
             .split_first_chunk::<16>()
             .ok_or_else(|| anyhow!("vector too short"))?;
         let mut buf = plaintext.to_vec();
-        let tag = boxed(seal_detached(&key.0.0, nonce, &mut buf))?;
+        let tag = boxed(seal_detached(key.bytes(), nonce, &mut buf))?;
         buf.extend_from_slice(&tag);
         assert_eq!(buf, rest);
         Ok(())
@@ -393,7 +408,7 @@ mod tests {
 
     /// XORs the AES-256 keystream with a plain big-endian 128-bit counter, as Go does.
     fn manual_ctr128(key: &[u8], nonce: &Nonce, data: &mut [u8]) -> Result<()> {
-        let aes = Aes256::new_from_slice(key)?;
+        let aes = Aes256Enc::new_from_slice(key)?;
         let mut counter = u128::from_be_bytes(*nonce);
         for chunk in data.chunks_mut(16) {
             let mut block = Array::from(counter.to_be_bytes());
@@ -408,16 +423,16 @@ mod tests {
 
     #[test]
     fn counter_carries_into_high_64_bits() -> Result<()> {
-        let key = Key::new().0.0;
+        let key = Key::new();
         let mut nonce: Nonce = [0x5a; 16];
         nonce[8..].fill(0xff);
         let plain: Vec<u8> = (0..100u8).collect();
 
         let mut expected = plain.clone();
-        manual_ctr128(&key[..32], &nonce, &mut expected)?;
+        manual_ctr128(&key.bytes()[..32], &nonce, &mut expected)?;
 
         let mut sealed = plain;
-        _ = boxed(seal_detached(&key, &nonce, &mut sealed))?;
+        _ = boxed(seal_detached(key.bytes(), &nonce, &mut sealed))?;
         assert_eq!(sealed, expected);
         Ok(())
     }

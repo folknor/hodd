@@ -12,7 +12,9 @@ use hodd_source::source::{WalkNoteGroup, WalkNoteKind};
 use hodd_source::{LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
-use crate::protocol::{self, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
+use crate::protocol::{
+    self, Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult,
+};
 
 const MAX_FILE_ERRORS: usize = 20;
 
@@ -167,7 +169,7 @@ pub fn run() -> Exit {
     if std::env::var_os("HODD_BENCH_WORKER_REPORT").is_some() {
         hodd_repo::bench::count_source_work();
     }
-    execute(&job)
+    execute(job)
 }
 
 /// Reads all of `input` without leaving unwiped copies: growth copies into a new zeroizing
@@ -193,7 +195,7 @@ fn read_job(input: &mut impl Read) -> std::io::Result<zeroize::Zeroizing<Vec<u8>
     }
 }
 
-fn execute(job: &Job) -> Exit {
+fn execute(job: Job) -> Exit {
     let privileges: [String; 2] = ["SeBackupPrivilege".into(), "SeSecurityPrivilege".into()];
     let failed = crate::platform::enable_privileges(&privileges);
     if !failed.is_empty() {
@@ -206,9 +208,12 @@ fn execute(job: &Job) -> Exit {
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
-        // The supervisor's password open recovered the key: no key files, no KDF here,
-        // and no passed-over keys to report (the supervisor put those in status).
-        &hodd_repo::Credentials::master_key(job.master_key.bytes()),
+        // Opening with the supervisor's key skips key files and the KDF.
+        &{
+            let credentials = hodd_repo::Credentials::master_key(job.master_key.bytes());
+            drop(job.master_key);
+            credentials
+        },
         Some(job.cache_dir.clone()),
         errors.clone(),
         std::sync::Arc::new(send_read_warning),
@@ -336,7 +341,7 @@ fn execute(job: &Job) -> Exit {
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
         Vec::new()
     } else {
-        check_artifacts(job, repo, &snap)
+        check_artifacts(&job.artifacts, repo, &snap)
     };
 
     let s = snap.summary.clone().unwrap_or_default();
@@ -456,12 +461,12 @@ fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
 /// before the snapshot, so reloading the whole index on the same open repository (same
 /// key, backend, cache and warning sink) sees the new trees; no second open is needed.
 fn check_artifacts(
-    job: &Job,
+    artifacts: &[Artifact],
     repo: Repository<IndexedIdsStatus>,
     snap: &hodd_repo::repofile::SnapshotFile,
 ) -> Vec<ArtifactCheck> {
     let fail = |problem: String| -> Vec<ArtifactCheck> {
-        job.artifacts
+        artifacts
             .iter()
             .map(|a| ArtifactCheck {
                 path: a.path.clone(),
@@ -479,7 +484,7 @@ fn check_artifacts(
             ));
         }
     };
-    job.artifacts
+    artifacts
         .iter()
         .map(|a| {
             let problem = match repo.node_from_snapshot_and_path(snap, &a.path) {

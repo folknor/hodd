@@ -1,15 +1,21 @@
-use std::fmt::{self, Write as _};
+use std::{
+    fmt::{self, Write as _},
+    mem,
+};
+
+use base64::Engine as _;
 
 use jiff::ZonedDateTime;
 use rand::{Rng, rng};
 use scrypt::Params;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de, ser};
+use zeroize::Zeroizing;
 
 use crate::{
     backend::{FILE_ID_MISMATCH, FILE_TOO_LARGE, FileType, ReadBackend},
     crypto::{
-        CryptoKey,
-        aespoly1305::{Key, framing_problem},
+        CryptoKey, MAC_LEN, NONCE_LEN,
+        aespoly1305::{Key, framing_problem, secret::Secret},
     },
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -158,18 +164,27 @@ impl KeyFile {
         let params = Params::new(log_n, self.r, self.p).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Invalid scrypt parameters.", err)
         })?;
-        let mut user_key = [0; 64];
-        scrypt::scrypt(passwd.as_ref(), &self.salt, &params, &mut user_key).map_err(|err| {
-            RusticError::with_source(ErrorKind::Internal, "scrypt output length invalid.", err)
-        })?;
+        let plain = {
+            let user_key = Key::derive(passwd.as_ref(), &self.salt, &params).map_err(|err| {
+                RusticError::with_source(ErrorKind::Internal, "scrypt output length invalid.", err)
+            })?;
 
-        // The framing was checked, so the only failure left is authentication (C001).
-        let Ok(plain) = Key::from_slice(&user_key).decrypt_data(&self.data) else {
+            // The framing was checked, so the only failure left is authentication (C001).
+            user_key.decrypt_secret(&self.data)
+        };
+        let Ok(plain) = plain else {
             return Ok(Unwrapped::Rejected);
         };
-        let master = match serde_json::from_slice::<MasterKey>(&plain) {
+        let master = serde_json::from_slice::<MasterKey>(&plain);
+        drop(plain);
+        let master = match master {
             Ok(master) => master.key(),
-            Err(err) => Err(format!("is not valid JSON ({err})")),
+            // Serde errors can quote decrypted input, including field names and values.
+            Err(err) => Err(format!(
+                "is not valid master key JSON (line {}, column {})",
+                err.line(),
+                err.column()
+            )),
         };
         Ok(match master {
             Ok(key) => Unwrapped::Opened(key),
@@ -196,11 +211,10 @@ impl KeyFile {
     ///
     /// The generated [`KeyFile`]
     pub fn generate(
-        key: Key,
+        key: &Key,
         passwd: &impl AsRef<[u8]>,
         hostname: Option<String>,
     ) -> RusticResult<Self> {
-        let masterkey = MasterKey::from_key(key);
         // Keep the writer at 128 MiB even if scrypt raises its recommended cost.
         let params = Params::new(17, 8, 1).map_err(|err| {
             RusticError::with_source(
@@ -212,27 +226,21 @@ impl KeyFile {
         let mut salt = vec![0; constants::SALT_LEN];
         rng().fill_bytes(&mut salt);
 
-        let mut key = [0; 64];
-        scrypt::scrypt(passwd.as_ref(), &salt, &params, &mut key).map_err(|err| {
+        let wrapping_key = Key::derive(passwd.as_ref(), &salt, &params).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Key,
                 "Output length invalid. Please check the key file and password.",
                 err,
             )
         })?;
-
-        let key = Key::from_slice(&key);
-
-        let json_byte_vec = serde_json::to_vec(&masterkey).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Key,
-                "Could not serialize as JSON byte vector.",
-                err,
-            )
-            .ask_report()
-        })?;
-
-        let data = key.encrypt_data(&json_byte_vec)?;
+        let (encrypt, k, r) = key.to_keys();
+        let data = seal_master_key(
+            &wrapping_key,
+            &MasterKey {
+                encrypt,
+                mac: Mac { k, r },
+            },
+        )?;
 
         Ok(Self {
             hostname,
@@ -248,21 +256,98 @@ impl KeyFile {
     }
 }
 
+// Restic's key fields use padded standard base64 on write and accept omitted padding.
+const KEY_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+fn serialize_secret<S: serde::Serializer>(
+    bytes: &impl AsRef<[u8]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let bytes = bytes.as_ref();
+    let len = base64::encoded_len(bytes.len(), true)
+        .ok_or_else(|| ser::Error::custom("key field is too large"))?;
+    let mut encoded = Zeroizing::new(vec![0; len]);
+    let len = KEY_BASE64
+        .encode_slice(bytes, &mut encoded)
+        .map_err(ser::Error::custom)?;
+    serializer.serialize_str(std::str::from_utf8(&encoded[..len]).map_err(ser::Error::custom)?)
+}
+
+fn deserialize_secret<'de, D: serde::Deserializer<'de>, T: From<Zeroizing<Vec<u8>>>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct Base64Key;
+
+    impl de::Visitor<'_> for Base64Key {
+        type Value = Zeroizing<Vec<u8>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a base64 key field")
+        }
+
+        fn visit_str<E: de::Error>(self, encoded: &str) -> Result<Self::Value, E> {
+            let mut decoded = Zeroizing::new(vec![0; base64::decoded_len_estimate(encoded.len())]);
+            let len = KEY_BASE64
+                .decode_slice(encoded, &mut decoded)
+                .map_err(|_| E::custom("invalid base64 key field"))?;
+            decoded.truncate(len);
+            Ok(decoded)
+        }
+    }
+
+    deserializer.deserialize_str(Base64Key).map(T::from)
+}
+
+fn seal_master_key(
+    wrapping_key: &Key,
+    master: &MasterKey<impl AsRef<[u8]>>,
+) -> RusticResult<Vec<u8>> {
+    // The compact JSON has 36 structural bytes and at most 92 bytes of base64
+    // for a 32-byte encryption key and two 16-byte MAC keys.
+    let capacity = NONCE_LEN as usize + 36 + 92 + MAC_LEN as usize;
+    let mut framed = Zeroizing::new(Vec::with_capacity(capacity));
+    let end = capacity - MAC_LEN as usize;
+    framed.resize(end, 0);
+    // Limit the writer so plaintext can never trigger a buffer reallocation.
+    let mut output = &mut framed[NONCE_LEN as usize..end];
+    serde_json::to_writer(&mut output, master).map_err(|err| {
+        RusticError::with_source(ErrorKind::Key, "Could not serialize master key.", err)
+    })?;
+    let unused = output.len();
+    framed.truncate(end - unused);
+    wrapping_key.seal_framed(&mut framed)?;
+    Ok(mem::take(&mut *framed))
+}
+
 /// The mac of a [`Key`]
 ///
 /// This is used to verify the integrity of the key
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Mac {
+#[derive(Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "T: AsRef<[u8]>",
+    deserialize = "T: From<Zeroizing<Vec<u8>>>"
+))]
+pub struct Mac<T = Secret<Zeroizing<Vec<u8>>>> {
     /// The key used for the mac
-    #[serde(with = "crate::repofile::base64_bytes")]
-    pub k: Vec<u8>,
+    #[serde(
+        serialize_with = "serialize_secret",
+        deserialize_with = "deserialize_secret"
+    )]
+    pub k: T,
 
     /// The random value used for the mac
-    #[serde(with = "crate::repofile::base64_bytes")]
-    pub r: Vec<u8>,
+    #[serde(
+        serialize_with = "serialize_secret",
+        deserialize_with = "deserialize_secret"
+    )]
+    pub r: T,
 }
 
-impl fmt::Debug for Mac {
+impl<T> fmt::Debug for Mac<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Mac([redacted])")
     }
@@ -271,16 +356,23 @@ impl fmt::Debug for Mac {
 /// The master key of a [`Key`]
 ///
 /// This is used to encrypt the key
-#[derive(Serialize, Deserialize, Clone)]
-pub struct MasterKey {
+#[derive(Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "T: AsRef<[u8]>",
+    deserialize = "T: From<Zeroizing<Vec<u8>>>"
+))]
+pub struct MasterKey<T = Secret<Zeroizing<Vec<u8>>>> {
     /// The mac of the key
-    pub mac: Mac,
+    pub mac: Mac<T>,
     /// The encrypted key
-    #[serde(with = "crate::repofile::base64_bytes")]
-    pub encrypt: Vec<u8>,
+    #[serde(
+        serialize_with = "serialize_secret",
+        deserialize_with = "deserialize_secret"
+    )]
+    pub encrypt: T,
 }
 
-impl fmt::Debug for MasterKey {
+impl<T> fmt::Debug for MasterKey<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MasterKey([redacted])")
     }
@@ -288,7 +380,15 @@ impl fmt::Debug for MasterKey {
 
 impl Default for MasterKey {
     fn default() -> Self {
-        Self::from_key(Key::new())
+        let key = Key::new();
+        let (encrypt, k, r) = key.to_keys();
+        Self {
+            encrypt: Secret(Zeroizing::new(encrypt.to_vec())),
+            mac: Mac {
+                k: Secret(Zeroizing::new(k.to_vec())),
+                r: Secret(Zeroizing::new(r.to_vec())),
+            },
+        }
     }
 }
 
@@ -299,30 +399,13 @@ impl MasterKey {
         Self::default()
     }
 
-    /// Create a [`MasterKey`] from a [`Key`]
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key to create the [`MasterKey`] from
-    ///
-    /// # Returns
-    ///
-    /// The created [`MasterKey`]
-    pub(crate) fn from_key(key: Key) -> Self {
-        let (encrypt, k, r) = key.to_keys();
-        Self {
-            encrypt,
-            mac: Mac { k, r },
-        }
-    }
-
     /// Get the [`Key`] from the [`MasterKey`], or why it is not a valid key: its parts
     /// must be 32, 16 and 16 bytes, and none all zero (restic's validity rule).
     pub(crate) fn key(&self) -> Result<Key, String> {
         let parts = [
-            ("encryption key", &self.encrypt, 32),
-            ("MAC k", &self.mac.k, 16),
-            ("MAC r", &self.mac.r, 16),
+            ("encryption key", self.encrypt.as_ref(), 32),
+            ("MAC k", self.mac.k.as_ref(), 16),
+            ("MAC r", self.mac.r.as_ref(), 16),
         ];
         for (name, part, len) in parts {
             if part.len() != len {
@@ -332,7 +415,11 @@ impl MasterKey {
                 return Err(format!("has an all-zero {name}"));
             }
         }
-        Ok(Key::from_keys(&self.encrypt, &self.mac.k, &self.mac.r))
+        Ok(Key::from_keys(
+            self.encrypt.as_ref(),
+            self.mac.k.as_ref(),
+            self.mac.r.as_ref(),
+        ))
     }
 }
 
@@ -521,24 +608,32 @@ mod tests {
     #[test]
     fn base64_fields_are_padded_and_read_either_way() {
         let mac = Mac {
-            k: vec![0xfb, 0xff],
-            r: vec![1, 2, 3],
+            k: &[0xfb, 0xff][..],
+            r: &[1, 2, 3][..],
         };
         let json = serde_json::to_string(&mac).unwrap();
         assert_eq!(json, r#"{"k":"+/8=","r":"AQID"}"#);
         let read: Mac = serde_json::from_str(r#"{"k":"+/8","r":"AQID"}"#).unwrap();
-        assert_eq!((read.k, read.r), (vec![0xfb, 0xff], vec![1, 2, 3]));
+        assert_eq!(read.k.as_ref(), &[0xfb, 0xff]);
+        assert_eq!(read.r.as_ref(), &[1, 2, 3]);
         assert!(serde_json::from_str::<Mac>(r#"{"k":"-_8=","r":""}"#).is_err());
     }
 
     /// A key file for `master` under `passwd`, with cheap scrypt parameters.
-    fn keyfile(master: Key, passwd: impl AsRef<[u8]>) -> KeyFile {
+    fn keyfile(master: &Key, passwd: impl AsRef<[u8]>) -> KeyFile {
         let mut salt = vec![0; constants::SALT_LEN];
         rng().fill_bytes(&mut salt);
         let params = Params::new(4, 8, 1).unwrap();
-        let mut user_key = [0; 64];
-        scrypt::scrypt(passwd.as_ref(), &salt, &params, &mut user_key).unwrap();
-        let json = serde_json::to_vec(&MasterKey::from_key(master)).unwrap();
+        let user_key = Key::derive(passwd.as_ref(), &salt, &params).expect("valid output length");
+        let (encrypt, k, r) = master.to_keys();
+        let data = seal_master_key(
+            &user_key,
+            &MasterKey {
+                encrypt,
+                mac: Mac { k, r },
+            },
+        )
+        .expect("valid master key");
         KeyFile {
             hostname: None,
             username: None,
@@ -547,7 +642,7 @@ mod tests {
             n: 16,
             r: 8,
             p: 1,
-            data: Key::from_slice(&user_key).encrypt_data(&json).unwrap(),
+            data,
             salt,
         }
     }
@@ -558,11 +653,11 @@ mod tests {
 
         let master = Key::new();
         let password = b"plain\xffpassword";
-        let file = keyfile(master, password);
+        let file = keyfile(&master, password);
         let Credentials::Password(password) = Credentials::password(password) else {
             unreachable!();
         };
-        let Unwrapped::Opened(opened) = file.unwrap_master_key(&password).unwrap() else {
+        let Unwrapped::Opened(opened) = file.unwrap_master_key(password.as_ref()).unwrap() else {
             panic!("password bytes should open the key file");
         };
         assert_eq!(opened.to_keys(), master.to_keys());
@@ -600,9 +695,9 @@ mod tests {
     fn a_stray_key_before_the_right_one_is_passed_over() {
         let r = repo();
         // two strays the password opens, holding other master keys, and the real key
-        _ = store(&r.be, &keyfile(Key::new(), "pw"));
-        _ = store(&r.be, &keyfile(Key::new(), "pw"));
-        let good = store(&r.be, &keyfile(r.master, "pw"));
+        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
+        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
+        let good = store(&r.be, &keyfile(&r.master, "pw"));
         let found = find_key(&r.be, &"pw", &r.config).unwrap();
         assert_eq!(*found.id, good);
         assert!(found.key.decrypt_data(&r.config).is_ok());
@@ -617,7 +712,7 @@ mod tests {
     fn listed_sizes_bound_reads_and_allow_shorter_keys() -> anyhow::Result<()> {
         let master = Key::new();
         let config = master.encrypt_data(b"{}")?;
-        let key = Bytes::from(serde_json::to_vec(&keyfile(master, "pw"))?);
+        let key = Bytes::from(serde_json::to_vec(&keyfile(&master, "pw"))?);
         let good = hash(&key);
         let size = u32::try_from(key.len())?;
         let oversized = Id::random();
@@ -660,7 +755,7 @@ mod tests {
     #[test]
     fn only_strays_report_the_config_mismatch() {
         let r = repo();
-        _ = store(&r.be, &keyfile(Key::new(), "pw"));
+        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
         let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
         assert!(err.is_code(CONFIG_UNDER_NO_KEY), "{err}");
         assert!(!err.is_incorrect_password());
@@ -669,7 +764,7 @@ mod tests {
     #[test]
     fn a_wrong_password_is_c002() {
         let r = repo();
-        _ = store(&r.be, &keyfile(r.master, "pw"));
+        _ = store(&r.be, &keyfile(&r.master, "pw"));
         let err = find_key(&r.be, &"other", &r.config).unwrap_err();
         assert!(err.is_incorrect_password(), "{err}");
     }
@@ -678,10 +773,10 @@ mod tests {
     fn truncated_keys_are_reported_not_blamed_on_the_password() {
         for len in [0, 15, 20, 31] {
             let r = repo();
-            let mut damaged = keyfile(r.master, "pw");
+            let mut damaged = keyfile(&r.master, "pw");
             damaged.data.truncate(len);
             let damaged_id = store(&r.be, &damaged);
-            _ = store(&r.be, &keyfile(Key::new(), "other"));
+            _ = store(&r.be, &keyfile(&Key::new(), "other"));
             let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
             assert!(err.is_code(KEY_FILES_UNUSABLE), "{len}: {err}");
             assert!(
@@ -694,10 +789,10 @@ mod tests {
     #[test]
     fn a_truncated_key_beside_the_right_one_does_not_stop_the_search() {
         let r = repo();
-        let mut damaged = keyfile(Key::new(), "pw");
+        let mut damaged = keyfile(&Key::new(), "pw");
         damaged.data.truncate(20);
         _ = store(&r.be, &damaged);
-        let good = store(&r.be, &keyfile(r.master, "pw"));
+        let good = store(&r.be, &keyfile(&r.master, "pw"));
         assert_eq!(*find_key(&r.be, &"pw", &r.config).unwrap().id, good);
     }
 
@@ -711,7 +806,7 @@ mod tests {
             |k| k.data[..16].fill(0),
         ];
         for (i, edit) in cases.into_iter().enumerate() {
-            let mut keyfile = keyfile(Key::new(), "pw");
+            let mut keyfile = keyfile(&Key::new(), "pw");
             edit(&mut keyfile);
             assert!(
                 matches!(
@@ -724,21 +819,31 @@ mod tests {
     }
 
     #[test]
+    fn malformed_master_key_diagnostic_omits_plaintext() -> anyhow::Result<()> {
+        let mut file = keyfile(&Key::new(), "pw");
+        let params = Params::new(4, 8, 1)?;
+        let wrapping_key = Key::derive(b"pw", &file.salt, &params)?;
+        file.data = wrapping_key.encrypt_data(br#"{"mac":"secret-value"}"#)?;
+        let Unwrapped::Unusable(problem) = file.unwrap_master_key(&"pw")? else {
+            anyhow::bail!("expected unusable key file");
+        };
+        assert!(problem.contains("master key JSON"));
+        assert!(!problem.contains("secret-value"));
+        Ok(())
+    }
+
+    #[test]
     fn an_invalid_master_key_payload_is_unusable_not_a_panic() {
-        let mut keyfile = keyfile(Key::new(), "pw");
-        let mut params_key = [0; 64];
-        scrypt::scrypt(
-            b"pw",
-            &keyfile.salt,
-            &Params::new(4, 8, 1).unwrap(),
-            &mut params_key,
-        )
-        .unwrap();
-        let mut master = MasterKey::new();
-        master.encrypt.truncate(31);
-        keyfile.data = Key::from_slice(&params_key)
-            .encrypt_data(&serde_json::to_vec(&master).unwrap())
-            .unwrap();
+        let mut keyfile = keyfile(&Key::new(), "pw");
+        let params = Params::new(4, 8, 1).expect("valid test parameters");
+        let params_key = Key::derive(b"pw", &keyfile.salt, &params).expect("valid output length");
+        let master = Key::new();
+        let (encrypt, k, r) = master.to_keys();
+        let invalid = MasterKey {
+            encrypt: &encrypt[..31],
+            mac: Mac { k, r },
+        };
+        keyfile.data = seal_master_key(&params_key, &invalid).expect("valid framing");
         let Unwrapped::Unusable(problem) = keyfile.unwrap_master_key(&"pw").unwrap() else {
             panic!("a 31-byte encryption key must be unusable");
         };
@@ -748,7 +853,7 @@ mod tests {
     #[test]
     fn a_misnamed_key_is_skipped_and_reported() {
         let r = repo();
-        let data = serde_json::to_vec(&keyfile(r.master, "pw")).unwrap();
+        let data = serde_json::to_vec(&keyfile(&r.master, "pw")).unwrap();
         let wrong = Id::random();
         r.be.write_new(FileType::Key, &wrong, Bytes::from(data))
             .unwrap();
@@ -767,7 +872,7 @@ mod tests {
     #[test]
     fn a_truncated_config_fails_before_any_key() {
         let r = repo();
-        _ = store(&r.be, &keyfile(r.master, "pw"));
+        _ = store(&r.be, &keyfile(&r.master, "pw"));
         assert!(find_key(&r.be, &"pw", &r.config[..20]).is_err());
     }
 }

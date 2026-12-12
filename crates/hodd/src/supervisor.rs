@@ -742,7 +742,12 @@ impl Run<'_> {
             // `check_binding` passed, so the journal names exactly this one.
             repository_id: self.repositories.concat(),
             repository_options: cfg.repository.options.clone(),
-            master_key: protocol::MasterKey::new(master_key),
+            master_key: {
+                let mut bytes = zeroize::Zeroizing::new([0; 64]);
+                master_key.copy_bytes_to(&mut bytes);
+                drop(master_key);
+                protocol::MasterKey::new(bytes)
+            },
             cache_dir: cfg.cache_dir(),
             roots: self.roots.clone(),
             resolver,
