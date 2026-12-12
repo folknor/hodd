@@ -236,7 +236,7 @@ impl fmt::Display for CancelResult {
     }
 }
 
-/// How the process-wide COM security is set up (§3). No default: the caller must choose.
+/// How the process-wide COM security is set up. No default: the caller must choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComSecurity {
     /// The crate calls `CoInitializeSecurity` with Microsoft's local-requester profile

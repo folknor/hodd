@@ -1,4 +1,4 @@
-//! Original-path parsing and translation into shadow device paths (§6.3). Portable.
+//! Original-path parsing and translation into shadow device paths. Portable.
 //!
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
 
@@ -179,7 +179,7 @@ pub fn verbatim_disk_path(path: &[u16]) -> Option<Vec<u16>> {
     }
 }
 
-/// Parses a caller-supplied source root or walker path (§6.3).
+/// Parses a caller-supplied source root or walker path.
 pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
     if p.is_empty() {
         return Err(PathError::Empty);
@@ -259,6 +259,8 @@ fn check_component(c: &[u16]) -> Result<(), PathError> {
     if matches!(c.last(), Some(&DOT) | Some(&SPACE)) {
         return Err(PathError::TrailingDotOrSpace);
     }
+    // Reject common DOS device spellings. Root opens use verbatim paths and
+    // shadow paths use GLOBALROOT, so this need not emulate all DOS parsing.
     let stem_end = c.iter().position(|&ch| ch == DOT).unwrap_or(c.len());
     let stem = &c[..stem_end];
     let stem_trimmed = {
@@ -392,7 +394,7 @@ impl TryFrom<UncheckedShadowMap> for ShadowMap {
     }
 }
 
-/// A crossable mount edge to be verified in the parent shadow (§6.2).
+/// A crossable mount edge to be verified in the parent shadow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(any(windows, test))]
 pub(crate) struct EdgeCheck {
@@ -641,7 +643,8 @@ impl ShadowMap {
         // volume's edge table, whatever its state) means the namespace changed after
         // discovery, and crossing it would read another volume in place of the discovered
         // directory. Discovery refuses a root that is a mount folder, so failing the root and
-        // every path that selects it is the same outcome, not a link entry.
+        // every path that selects it is the same outcome, not a link entry. This
+        // detects only mount edges present in the plan.
         if self.volumes[vol]
             .mounts
             .iter()

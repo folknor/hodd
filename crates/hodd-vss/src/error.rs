@@ -142,7 +142,8 @@ fn writer_findings(findings: &[WriterFinding]) -> String {
 }
 
 impl ErrorKind {
-    /// Whether a fresh attempt may succeed (§4.4).
+    /// Retries set contention (another requester is building a set), or a writer
+    /// error whose blocking findings all explicitly request a retry.
     pub fn is_retryable(&self) -> bool {
         match self {
             ErrorKind::Com { hr, .. } | ErrorKind::Async { hr, .. } => {

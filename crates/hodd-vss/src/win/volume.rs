@@ -1,5 +1,4 @@
-//! Source-root discovery, live mount topology, and mount verification in the shadow
-//! (§6.1, §6.2). Wide-string helpers.
+//! Source-root discovery, live mount topology, and mount verification in the shadow.
 
 use std::ffi::OsString;
 use std::io;
@@ -108,7 +107,10 @@ fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
     Ok(Handle(h))
 }
 
-/// §6.1: resolves one parsed root to its volume GUID path and volume-relative components.
+/// The no-follow open tests the final component, and Windows resolves any ancestor
+/// junctions or drive aliases. The opened handle gives the actual volume and relative
+/// path. A drive or mount prefix query cannot recover the relative path through an
+/// alias such as `W:\Alias` pointing to `C:\Data`.
 pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot, Error> {
     let original = root.original();
     let drive = nul_terminated(&root.drive_root());
@@ -201,7 +203,8 @@ pub(crate) struct LiveTopology<'a> {
 }
 
 /// Gets the mount directory's own normalized name. In particular, the final component
-/// must be opened without following the reparse point into the mounted volume.
+/// must be opened without following the reparse point into the mounted volume. Trim
+/// the trailing separator and require the normalized folder to be on the parent volume.
 fn normalized_mount_folder(
     volume: &[u16],
     folder: &[u16],
@@ -315,8 +318,10 @@ impl Topology for LiveTopology<'_> {
     }
 }
 
-/// §6.2: verifies every crossable edge in its parent shadow; mismatches become
-/// `Blocked(MountChanged)` with a warning.
+/// Planning sees live mounts. Before handing the map to the caller, inspect each
+/// crossable edge in the parent shadow without following it. Verify the mount-point
+/// tag and the raw substitute name against the expected child volume GUID. Missing,
+/// changed or unreadable mounts block crossing and produce a warning.
 pub(crate) fn verify_edges(
     map: &mut ShadowMap,
     warnings: &mut Vec<String>,

@@ -1,4 +1,4 @@
-//! COM apartment guard, process-wide security, and waiting on `IVssAsync` (§3, §4.3).
+//! COM apartment guard, process-wide security, and waiting on `IVssAsync`.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -93,7 +93,9 @@ pub(crate) fn security(choice: ComSecurity) -> Result<Option<String>, Error> {
     }
 }
 
-/// A shared soft time budget with a per-operation limit.
+/// A shared soft time budget with a per-operation limit. It gates entry into synchronous
+/// calls at explicit checkpoints and sizes async waits. Synchronous COM calls, cancellation
+/// and teardown can overrun it. A hard cutoff requires a process boundary.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Budget {
     started: Instant,
@@ -205,7 +207,11 @@ pub(crate) fn run_async(
     // `async_op` is released here, on every path.
 }
 
-/// §4.3.
+/// Distinguishes the operation status from failures of the methods that report it.
+/// A pending operation gets one cancellation attempt. If Cancel reports FINISHED, the
+/// operation completed before cancellation. Otherwise the follow-up status is diagnostic:
+/// even FINISHED after S_OK would contradict the reported cancellation. The caller releases
+/// the async interface without a second wait.
 pub(crate) fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> WaitOutcome {
     // SAFETY: `a` is a live IVssAsync on this thread.
     let hr = unsafe { a.Wait(millis_until(phase_deadline)) };

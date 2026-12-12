@@ -1,18 +1,25 @@
 //! Generator for `crates/hodd-vss/src/win/sys/bindings.rs` and
-//! `crates/hodd-vss/src/hresult_names.rs`. See `docs/design-vss.md` §2.2.
+//! `crates/hodd-vss/src/hresult_names.rs`. Regenerate with `brokkr run vss-bindgen`.
+//! The checked-in output lets hodd-vss build without bindgen and puts API changes
+//! in review. The portable names and constants come from the same metadata as
+//! the Windows bindings, so portable code can share their values without COM.
+//! Keep `windows-bindgen` and `windows-core` on the same release in the workspace.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The requester's VSS and COM surface only. Plain Win32 calls, in hodd-vss as in every
-/// other crate, come from `windows-sys` (`docs/design-vss.md` §2.1); the `generated-imports`
-/// text rule in `brokkr.toml` holds the generated imports to `vssapi.dll` and `ole32.dll`.
+/// Generate the requester interfaces from Win32 metadata with `windows-core` as
+/// their runtime. Plain file, volume and process APIs share `windows-sys` declarations
+/// and handle types with the rest of the workspace. The `generated-imports` text
+/// rule holds the generated imports to `vssapi.dll` and `ole32.dll`.
 pub const FILTERS: &[&str] = &[
     // VSS requester
     "CreateVssBackupComponentsInternal",
     "VssFreeSnapshotPropertiesInternal",
     "IVssBackupComponents",
     "IVssAsync",
+    // An interface reached only through another method's signature gets a name-only
+    // declaration. Select GetIdentity explicitly for the writer inventory.
     "IVssExamineWriterMetadata::GetIdentity",
     "VSS_SNAPSHOT_PROP",
     "VSS_OBJECT_TYPE",
@@ -69,8 +76,8 @@ pub const FILTERS: &[&str] = &[
 
 /// Workspace root (two levels above this crate's manifest).
 ///
-/// Intentionally targets the checkout Cargo is compiling and uses that toolchain's `rustfmt`;
-/// the design accepts version-dependent formatting output.
+/// Targets the checkout Cargo is compiling. Output formatting follows that toolchain's
+/// `rustfmt` and the workspace settings.
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()

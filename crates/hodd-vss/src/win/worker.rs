@@ -1,4 +1,4 @@
-//! The worker thread: COM setup, command loop, cleanup state and the abort path (§3, §4).
+//! The worker thread: COM setup, command loop, cleanup state and the abort path.
 
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Instant;
@@ -46,8 +46,10 @@ impl Session {
         self.components.clone().expect("session already torn down")
     }
 
-    /// Abort path: `AbortBackup` if Prepare was attempted, `DeleteSnapshots` unless creation
-    /// is known not to have happened, then release. Idempotent.
+    /// Taking the requester makes this idempotent. Abort if Prepare was attempted, even if
+    /// VSS may already have notified writers, then explicitly delete a successful or
+    /// unresolved snapshot set. Releasing the requester backs up explicit deletion for
+    /// auto-release sets.
     pub fn teardown(&mut self) -> Vec<CleanupIssue> {
         let Some(c) = self.components.take() else {
             return Vec::new();
@@ -83,7 +85,9 @@ fn abort_backup(c: &IVssBackupComponents) -> Option<CleanupIssue> {
     })
 }
 
-/// `DeleteSnapshots(set, VSS_OBJECT_SNAPSHOT_SET, TRUE)`.
+/// Deletes the whole set explicitly so that leftover shadows are reported. VSS deletes
+/// sequentially and can stop at the first failure even with forced deletion. Keep the
+/// count and first undeleted snapshot ID together with the HRESULT.
 fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, Option<CleanupIssue>) {
     let mut deleted = 0i32;
     let mut nondeleted = GUID::zeroed();
@@ -121,7 +125,11 @@ fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, Optio
     )
 }
 
-/// §4.2.
+/// A confirmed BackupComplete permits diagnostic writer-status collection. An expired
+/// deadline before initiation or a definite notification failure takes the abort path.
+/// A timeout or ambiguous wait leaves delivery uncertain, so skip further writer calls.
+/// Every returned outcome still attempts deletion and releases the requester. The caller's
+/// repository commit already happened and stands regardless of notification outcome.
 fn complete(mut session: Session, budget: Budget) -> Completion {
     let c = session.components();
     let mut cleanup = Vec::new();
@@ -169,6 +177,8 @@ pub(crate) enum Exit {
     Failed,
 }
 
+// Reject all emulation, including x64 on ARM64. The project requires a native
+// requester even on WOW layers beyond the restriction on 32-bit requesters.
 fn native_only() -> Result<(), Error> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: pseudo-handle of this process; valid out pointers.

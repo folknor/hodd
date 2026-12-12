@@ -1,4 +1,4 @@
-//! §4.1 create steps and the §4.4 retry loop.
+//! Discovers source roots and creates a writer-coordinated shadow set.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -35,8 +35,8 @@ pub(crate) struct Created {
     pub prior_failures: Vec<Error>,
 }
 
-/// Discovery, then attempts with retry (the portable [`retry::run`]), all within
-/// `opts.timeout()`.
+/// Discovers roots once, then runs fresh requester attempts under the same soft budget
+/// using [`retry::run`]. The budget starts here, after worker and COM setup.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
@@ -128,7 +128,7 @@ fn steps(
     budget: &Budget,
 ) -> Result<Created, Error> {
     let c = session.components();
-    // 2-4
+    // Use the auto-release backup context and declare a non-component copy backup.
     budget.check("InitializeForBackup")?;
     // SAFETY (all calls below): `c` is a live requester on its owning thread; out pointers are
     // valid for the duration of each call.
@@ -142,7 +142,7 @@ fn steps(
         c.SetBackupState(false, false, VSS_BT_COPY, false)
     })?;
 
-    // 5-6
+    // Establish the required writer inventory before planning volumes.
     let inventory = status::inventory(&c, budget)?;
     let verdict = decide(
         opts.writers(),
@@ -158,7 +158,7 @@ fn steps(
     }
     let mut writer_warnings = verdict.warnings;
 
-    // 7-8: mount enumeration and support probing, per scope.
+    // Plan mount traversal and probe volume support before starting a set.
     let plan = plan::plan(
         sources,
         opts.mounts(),
@@ -193,7 +193,6 @@ fn steps(
         return Err(Error::new(ErrorKind::NothingToSnapshot));
     }
 
-    // 9
     budget.check("StartSnapshotSet")?;
     let mut set_id = GUID::zeroed();
     check("StartSnapshotSet", unsafe {
@@ -201,7 +200,6 @@ fn steps(
     })?;
     session.set_id = set_id;
 
-    // 10
     let mut snap_ids = Vec::with_capacity(volumes.len());
     for &v in &volumes {
         budget.check("AddToSnapshotSet")?;
@@ -212,7 +210,8 @@ fn steps(
         })?;
         snap_ids.push((v, id));
     }
-    // 11-12
+    // Arm abort at the Prepare call, when writers can first see this backup session.
+    // An expired budget before the call leaves abort unarmed.
     run_async(budget, "PrepareForBackup", |p| {
         session.prepare_attempted = true;
         unsafe { c.PrepareForBackup(p) }
@@ -233,7 +232,9 @@ fn steps(
         &mut writer_warnings,
     )?;
 
-    // 13
+    // Arm deletion as soon as creation is attempted. Even an initiating call error
+    // can leave a set behind. Skip explicit deletion only on a definite operation
+    // failure or cancellation. Cancel returning S_OK leaves creation unresolved.
     let outcome = run_async(budget, "DoSnapshotSet", |p| {
         session.creation = Creation::Unresolved;
         unsafe { c.DoSnapshotSet(p) }
@@ -249,7 +250,6 @@ fn steps(
     };
     outcome.into_result("DoSnapshotSet")?;
 
-    // 14
     let report = status::check_status(&c, budget, Phase::Snapshot);
     apply_status(
         opts.writers(),
@@ -260,7 +260,7 @@ fn steps(
         &mut writer_warnings,
     )?;
 
-    // 15
+    // Properties use each snapshot ID. The set ID is for teardown.
     let mut snapshots = Vec::with_capacity(snap_ids.len());
     let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
     for (v, id) in snap_ids {

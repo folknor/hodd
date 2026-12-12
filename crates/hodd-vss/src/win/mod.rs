@@ -142,10 +142,11 @@ impl SnapshotSet {
             .map_err(|payload| worker_panic(payload.as_ref()))
     }
 
-    /// Signals `BackupComplete`, deletes the set and releases the requester. Never "fails":
-    /// every outcome is inside the [`Completion`]. `deadline` alone bounds the asynchronous
-    /// waits (design-vss §4.2); synchronous COM calls, cancellation and teardown may finish
-    /// after it.
+    /// Signals `BackupComplete`, deletes the set and releases the requester. The
+    /// [`Completion`] reports each outcome. `deadline` alone bounds the asynchronous
+    /// waits for notification and writer status. Both share the remaining time, independently
+    /// of the creation options. Synchronous COM calls, cancellation and teardown may overrun
+    /// the deadline.
     pub fn complete(mut self, deadline: Instant) -> Completion {
         let lost = |kind| Completion {
             notify: Err(Error::new(kind)),

@@ -1,4 +1,4 @@
-//! The §4.4 retry loop, portable so its decisions are tested on Linux. The Windows
+//! The create retry loop, portable so its decisions are tested on Linux. The Windows
 //! requester supplies the attempt (which tears its requester down before failing), the
 //! shared budget's remaining time, the jitter source and the real sleep.
 

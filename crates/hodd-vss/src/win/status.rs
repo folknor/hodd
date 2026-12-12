@@ -1,4 +1,4 @@
-//! Writer inventory and status gathering (§4.1 step 6, §5).
+//! Writer inventory and status gathering.
 
 use windows_core::{BSTR, GUID, HRESULT};
 
@@ -41,7 +41,8 @@ fn with_free<T>(
     f()
 }
 
-/// GatherWriterMetadata → identities (step 6).
+/// Build the inventory from writer metadata. A writer that failed Identify can drop
+/// out before a status gather, so check required selectors against the inventory.
 pub(crate) fn inventory(
     c: &IVssBackupComponents,
     budget: &Budget,

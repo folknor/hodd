@@ -1,8 +1,8 @@
 //! Windows integration tests. Every test is `#[ignore]`: run explicitly with
-//! `-- --ignored` on an elevated test VM, never first on a production server.
-//! Fixtures (VHDX mounts, exclusive-open files, SQL host) are described in
-//! docs/design-vss.md §10; fixture-dependent tests require their environment paths when
-//! explicitly run with `-- --ignored`.
+//! `-- --ignored` on a disposable, elevated Windows VM. The two-hop mount case
+//! requires `HODD_VSS_MOUNT_FIXTURE` to name the root of the nested VHDX fixture
+//! containing `v1\v2\probe.txt`. Enable `fault-injection` for the abort case;
+//! the injected failure is scoped to its request. Linux only lint-checks this file.
 #![cfg(windows)]
 
 use std::path::PathBuf;

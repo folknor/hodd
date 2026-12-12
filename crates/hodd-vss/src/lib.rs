@@ -9,8 +9,10 @@
 //!
 //! # Walker contract
 //!
-//! - Keep the original path alongside the translated one: there is no reverse translation.
-//! - Never read a [`path::Resolution::Blocked`] subtree, and never fall back to the live path.
+//! - Keep the original path for backup identity. Multiple aliases can reach the same shadow path.
+//! - Never fall back to the live path. A [`path::Resolution::Blocked`] root is unreadable.
+//!   At a blocked mount edge, classify the entry in the parent shadow without following it.
+//!   An ordinary directory there stays on the parent shadow.
 //! - Reparse points other than the verified mount edges the map crosses itself are stored as
 //!   links and never followed in the shadow.
 //! - Shadow device paths expire with the set: signal [`SnapshotSet::complete`] only after the

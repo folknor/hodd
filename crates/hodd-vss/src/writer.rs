@@ -1,4 +1,4 @@
-//! Writer policy and its evaluation (§5). Portable and pure.
+//! Writer policy and its evaluation. Portable and pure.
 
 use std::fmt;
 
@@ -121,7 +121,12 @@ fn healthy(phase: Phase, s: &WriterStatus) -> bool {
 }
 
 /// Evaluates writer health for one phase. At `Phase::Inventory`, `statuses` is ignored and
-/// only the required selectors are checked against the inventory.
+/// only the required selectors are checked against the inventory. Later phases
+/// track every matching instance by ID, including multiple instances of one class.
+/// A missing or unhealthy required instance blocks creation. Other instances
+/// follow [`OtherWriters`]. An unavailable status is potentially a failure of
+/// every inventoried writer. The requester still treats failed backup operations
+/// such as PrepareForBackup as errors under any writer policy.
 pub fn decide(
     policy: &WriterPolicy,
     phase: Phase,

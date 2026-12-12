@@ -1,10 +1,12 @@
-//! Volume planning (§6.2): a scope worklist over a mount topology. Portable and pure over a
-//! [`Topology`]; the Windows layer supplies the real one.
+//! Volume planning over a [`Topology`]. Each source root supplies a scope on its
+//! volume. Expansion visits mount folders strictly below that scope using exact
+//! components. A supported, crossable child adds its entire volume as a scope, so
+//! nested mounts are found by walking the child's own topology.
 
 use crate::path::{BACKSLASH, BlockReason, EdgeState, ParsedPath};
 use crate::{MountPolicy, UnsupportedVolume};
 
-/// A source root after discovery (§6.1).
+/// A parsed source root and its handle-derived location on the live volume.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceRoot {
     pub original: ParsedPath,
@@ -214,6 +216,8 @@ impl<T: Topology> Planner<'_, T> {
                 .mount_target(&parent_name, &folder_text)
                 .map_err(PlanError::Topology)?;
             let child = self.plan.volume_index(&child_name);
+            // A back edge indicates an inconsistent topology. Failing the plan makes
+            // the risk of omitting data visible to the caller.
             if ancestry.contains(&child) {
                 return Err(PlanError::MountCycle { volume: child_name });
             }
