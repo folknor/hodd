@@ -199,7 +199,7 @@ pub fn open<P: ProgressBars>(
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
     let be = RepoLocation::parse(url)
         .and_then(|location| {
-            location.backends_with_read_warnings(options, Some(read_warnings.clone()), budget)
+            location.backends_with_read_warnings(options, Some(Arc::clone(&read_warnings)), budget)
         })
         .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
     Repository::new_with_progress(&self::options(cache_dir), &be, pb)
@@ -232,7 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_repository_paths() {
+    fn local_repository_paths() -> Result<()> {
         for path in [
             "repo",
             r"C:\repo",
@@ -242,14 +242,15 @@ mod tests {
             "./repo:daily",
         ] {
             assert!(matches!(
-                RepoLocation::parse(path).unwrap(),
+                RepoLocation::parse(path)?,
                 RepoLocation::Local(p) if p == Path::new(path)
             ));
         }
         assert!(matches!(
-            RepoLocation::parse("local:repo:daily").unwrap(),
+            RepoLocation::parse("local:repo:daily")?,
             RepoLocation::Local(p) if p == Path::new("repo:daily")
         ));
+        Ok(())
     }
 
     #[test]
@@ -260,19 +261,20 @@ mod tests {
     }
 
     #[test]
-    fn rest_locations_require_an_http_url() {
+    fn rest_locations_require_an_http_url() -> Result<()> {
         assert!(matches!(
-            RepoLocation::parse("rest:https://example.test/db").unwrap(),
+            RepoLocation::parse("rest:https://example.test/db")?,
             RepoLocation::Rest(url) if url.path() == "/db"
         ));
         for location in ["rest:", "rest:https://", "rest:ftp://example.test/db"] {
             assert!(RepoLocation::parse(location).is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn local_probe_distinguishes_missing_config_from_filesystem_errors() {
-        let root = tempfile::tempdir().unwrap();
+    fn local_probe_distinguishes_missing_config_from_filesystem_errors() -> Result<()> {
+        let root = tempfile::tempdir()?;
         let path = root.path().join("repo");
         let location = RepoLocation::Local(path.clone());
         let options = BackendOptions::Local(LocalOptions::default());
@@ -283,23 +285,24 @@ mod tests {
         ));
         #[cfg(unix)]
         {
-            std::fs::write(&path, b"not a directory").unwrap();
+            std::fs::write(&path, b"not a directory")?;
             assert!(matches!(
                 location.probe(&options, None, None),
                 Err((Exit::Fatal, _))
             ));
-            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_file(&path)?;
         }
 
         let config = path.join(FileType::CONFIG_NAME);
-        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&config)?;
         assert!(matches!(
             location.probe(&options, None, None),
             Err((Exit::Fatal, _))
         ));
 
-        std::fs::remove_dir(&config).unwrap();
-        std::fs::write(&config, b"config").unwrap();
+        std::fs::remove_dir(&config)?;
+        std::fs::write(&config, b"config")?;
         assert!(location.probe(&options, None, None).is_ok());
+        Ok(())
     }
 }

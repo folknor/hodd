@@ -233,48 +233,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_roundtrip() {
-        let d = tempfile::tempdir().unwrap();
+    fn plain_roundtrip() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("new").join("nested").join("pw");
         // `store` creates the missing parent directories.
-        store(&p, PasswordFormat::Plain, "s3cret").unwrap();
-        assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
-            b"s3cret"
-        );
+        store(&p, PasswordFormat::Plain, "s3cret")?;
+        assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"s3cret");
         // A temp file named the old pid-based way must not be clobbered by a later store.
         let stale_tmp = p
             .parent()
-            .unwrap()
+            .context("has parent")?
             .join(format!(".pw.tmp-{}", std::process::id()));
-        std::fs::write(&stale_tmp, b"left by earlier run").unwrap();
-        store(&p, PasswordFormat::Plain, "other").unwrap();
-        assert_eq!(std::fs::read(&stale_tmp).unwrap(), b"left by earlier run");
-        assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
-            b"other"
-        );
+        std::fs::write(&stale_tmp, b"left by earlier run")?;
+        store(&p, PasswordFormat::Plain, "other")?;
+        assert_eq!(std::fs::read(&stale_tmp)?, b"left by earlier run");
+        assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"other");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&p)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        Ok(())
     }
 
     #[test]
-    fn plain_password_matches_restic_text_file_semantics() {
-        let d = tempfile::tempdir().unwrap();
+    fn plain_password_matches_restic_text_file_semantics() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("pw");
-        std::fs::write(&p, b"\xef\xbb\xbf \tsecret\r\n").unwrap();
-        assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
-            b"secret"
-        );
+        std::fs::write(&p, b"\xef\xbb\xbf \tsecret\r\n")?;
+        assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"secret");
 
-        std::fs::write(&p, b" first line\nsecond line ").unwrap();
+        std::fs::write(&p, b" first line\nsecond line ")?;
         assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            load(&p, PasswordFormat::Plain)?.as_slice(),
             b"first line\nsecond line"
         );
 
@@ -283,37 +275,33 @@ mod tests {
             [
                 0xff, 0xfe, b's', 0, b'e', 0, b'c', 0, b'r', 0, b'e', 0, b't', 0,
             ],
-        )
-        .unwrap();
-        assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
-            b"secret"
-        );
+        )?;
+        assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"secret");
+        Ok(())
     }
 
     #[test]
-    fn plain_password_preserves_invalid_utf8_after_trimming() {
-        let d = tempfile::tempdir().unwrap();
+    fn plain_password_preserves_invalid_utf8_after_trimming() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("pw");
-        std::fs::write(&p, b"\t\xc2\xa0\xff secret \xfe\xe3\x80\x80\r\n").unwrap();
+        std::fs::write(&p, b"\t\xc2\xa0\xff secret \xfe\xe3\x80\x80\r\n")?;
         assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
+            load(&p, PasswordFormat::Plain)?.as_slice(),
             b"\xff secret \xfe"
         );
 
-        std::fs::write(&p, b"\xef\xbb\xbf\t\xf0\x9f ").unwrap();
-        assert_eq!(
-            load(&p, PasswordFormat::Plain).unwrap().as_slice(),
-            b"\xf0\x9f"
-        );
+        std::fs::write(&p, b"\xef\xbb\xbf\t\xf0\x9f ")?;
+        assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"\xf0\x9f");
+        Ok(())
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn dpapi_needs_windows() {
-        let d = tempfile::tempdir().unwrap();
+    fn dpapi_needs_windows() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("pw");
-        std::fs::write(&p, b"x").unwrap();
+        std::fs::write(&p, b"x")?;
         assert!(load(&p, PasswordFormat::Dpapi).is_err());
+        Ok(())
     }
 }

@@ -430,7 +430,10 @@ mod tests {
         Hook {
             name: name.into(),
             when: HookWhen::BeforeSnapshot,
-            command: HookCommand::new("/bin/sh".into(), vec!["-c".into(), script.into()]).unwrap(),
+            command: HookCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
             timeout: Duration::from_secs(timeout),
             on_failure: OnFailure::Abort,
             manifest,
@@ -439,27 +442,24 @@ mod tests {
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test fixture ids and mtimes")]
-    fn old_run_dirs_are_pruned_keeping_the_current_one() {
-        let d = tempfile::tempdir().unwrap();
+    fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let runs = d.path().join("runs");
         let current = uuid::Uuid::new_v4().to_string();
-        std::fs::create_dir_all(runs.join(&current)).unwrap();
-        let file = std::fs::File::open(runs.join(&current)).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        std::fs::create_dir_all(runs.join(&current))?;
+        let file = std::fs::File::open(runs.join(&current))?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
         let mut ids = Vec::new();
         for n in 0..KEPT_RUN_DIRS + 3 {
             let id = uuid::Uuid::new_v4().to_string();
             let dir = runs.join(&id);
-            std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join("h.log"), b"x").unwrap();
-            let age = std::time::Duration::from_secs(1000 - n as u64);
-            std::fs::File::open(&dir)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() - age)
-                .unwrap();
+            std::fs::create_dir(&dir)?;
+            std::fs::write(dir.join("h.log"), b"x")?;
+            let age = std::time::Duration::from_secs(1000 - u64::try_from(n)?);
+            std::fs::File::open(&dir)?.set_modified(std::time::SystemTime::now() - age)?;
             ids.push(id);
         }
-        std::fs::create_dir(runs.join("not-a-run")).unwrap();
+        std::fs::create_dir(runs.join("not-a-run"))?;
         prune_run_dirs(&runs, &current);
         assert!(runs.join(&current).is_dir());
         assert!(runs.join("not-a-run").is_dir());
@@ -468,16 +468,17 @@ mod tests {
             assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }
         // A run that made no directory takes no slot: the remaining KEPT_RUN_DIRS stay.
-        std::fs::remove_dir(runs.join(&current)).unwrap();
+        std::fs::remove_dir(runs.join(&current))?;
         prune_run_dirs(&runs, &uuid::Uuid::new_v4().to_string());
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }
+        Ok(())
     }
 
     #[test]
-    fn manifest_checked() {
-        let d = tempfile::tempdir().unwrap();
+    fn manifest_checked() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let script = r#"
 test "$HODD_RUN_ID" = r1 &&
 test "$HODD_PHASE" = before-snapshot &&
@@ -494,7 +495,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_secs(10),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(o.status.ok, "{:?}", o.status);
         assert_eq!(
             o.artifacts,
@@ -518,7 +519,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots()
             )
-            .expect("not interrupted")
+            .context("hook was interrupted")?
             .status
             .ok
         );
@@ -532,7 +533,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots()
             )
-            .expect("not interrupted")
+            .context("hook was interrupted")?
             .status
             .ok
         );
@@ -550,14 +551,15 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_secs(10),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(!o.status.ok);
         assert!(
             o.status
                 .error
-                .unwrap()
+                .context("hook has an error")?
                 .contains("outside every configured root")
         );
+        Ok(())
     }
 
     #[test]
@@ -571,31 +573,30 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
     }
 
     /// Waits for `pid` to disappear. A killed orphan is reaped by init, briefly a zombie.
-    fn gone(pid: u32) -> bool {
+    fn gone(pid: u32) -> std::io::Result<bool> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             let probe = Command::new("/bin/sh")
                 .args(["-c", &format!("kill -0 {pid}")])
                 .stderr(Stdio::null())
-                .status()
-                .unwrap();
+                .status()?;
             if !probe.success() {
-                return true;
+                return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        false
+        Ok(false)
     }
 
-    fn background_pid(dir: &Path) -> u32 {
-        let text = std::fs::read_to_string(dir.join("bg.pid")).unwrap();
-        text.trim().parse().unwrap()
+    fn background_pid(dir: &Path) -> Result<u32> {
+        let text = std::fs::read_to_string(dir.join("bg.pid"))?;
+        Ok(text.trim().parse()?)
     }
 
     #[test]
-    fn descendants_die_with_the_hook() {
+    fn descendants_die_with_the_hook() -> Result<()> {
         // Stopped at the deadline: the background sleep is in the hook's group.
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir()?;
         let t = run(
             &hook("t", "sleep 30 & echo $! > bg.pid; wait", false, 10),
             "r",
@@ -604,11 +605,16 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_millis(500),
             &roots(),
         )
-        .expect("not interrupted");
-        assert!(t.status.error.unwrap().contains("timed out"));
-        assert!(gone(background_pid(d.path())));
+        .context("hook was interrupted")?;
+        assert!(
+            t.status
+                .error
+                .context("hook has an error")?
+                .contains("timed out")
+        );
+        assert!(gone(background_pid(d.path())?)?);
         // Exited first: what it left running is killed too.
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir()?;
         let o = run(
             &hook("o", "sleep 30 & echo $! > bg.pid", false, 10),
             "r",
@@ -617,14 +623,15 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_secs(10),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(o.status.ok, "{:?}", o.status);
-        assert!(gone(background_pid(d.path())));
+        assert!(gone(background_pid(d.path())?)?);
+        Ok(())
     }
 
     #[test]
-    fn failure_and_timeout() {
-        let d = tempfile::tempdir().unwrap();
+    fn failure_and_timeout() -> Result<()> {
+        let d = tempfile::tempdir()?;
         assert!(
             !run(
                 &hook("f", "exit 2", false, 10),
@@ -634,7 +641,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 Duration::from_secs(10),
                 &roots(),
             )
-            .expect("not interrupted")
+            .context("hook was interrupted")?
             .status
             .ok
         );
@@ -646,9 +653,14 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_millis(300),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(!t.status.ok);
-        assert!(t.status.error.unwrap().contains("timed out"));
+        assert!(
+            t.status
+                .error
+                .context("hook has an error")?
+                .contains("timed out")
+        );
         let env = run(
             &hook(
                 "e",
@@ -662,15 +674,19 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_secs(10),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(env.status.ok);
+        Ok(())
     }
 
     #[test]
-    fn hook_environment_is_allowlisted() {
-        let d = tempfile::tempdir().unwrap();
+    fn hook_environment_is_allowlisted() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let mut env_hook = hook("env", "", false, 10);
-        env_hook.command = HookCommand::new("/usr/bin/env".into(), Vec::new()).unwrap();
+        env_hook.command = HookCommand {
+            program: "/usr/bin/env".into(),
+            args: Vec::new(),
+        };
         let outcome = run(
             &env_hook,
             "r1",
@@ -679,10 +695,10 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             Duration::from_secs(10),
             &roots(),
         )
-        .expect("not interrupted");
+        .context("hook was interrupted")?;
         assert!(outcome.status.ok, "{:?}", outcome.status);
 
-        let output = std::fs::read_to_string(d.path().join("env.log")).unwrap();
+        let output = std::fs::read_to_string(d.path().join("env.log"))?;
         let actual: BTreeSet<String> = output
             .lines()
             .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
@@ -699,18 +715,19 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         assert_eq!(actual, expected);
         assert!(!actual.contains("RESTIC_PASSWORD"));
         assert!(!actual.contains(ENV_HODD_MANIFEST));
+        Ok(())
     }
 
     #[test]
-    fn hook_context_names_match_power_shell_hooks() {
+    fn hook_context_names_match_power_shell_hooks() -> Result<()> {
         let hooks_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
         let mut referenced = BTreeSet::new();
-        for entry in std::fs::read_dir(hooks_dir).unwrap() {
-            let path = entry.unwrap().path();
+        for entry in std::fs::read_dir(hooks_dir)? {
+            let path = entry?.path();
             if path.extension().and_then(OsStr::to_str) != Some("ps1") {
                 continue;
             }
-            let script = std::fs::read_to_string(&path).unwrap();
+            let script = std::fs::read_to_string(&path)?;
             let mut remaining = script.as_str();
             while let Some(start) = remaining.find("$env:HODD_") {
                 let suffix = &remaining[start + "$env:".len()..];
@@ -730,6 +747,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         }
         assert!(referenced.contains(ENV_HODD_RUN_ID));
         assert!(referenced.contains(ENV_HODD_MANIFEST));
+        Ok(())
     }
 
     #[test]

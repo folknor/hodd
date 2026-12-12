@@ -73,12 +73,17 @@ impl Exit {
 #[cfg(test)]
 mod tests {
     use super::Exit;
+    use anyhow::Context as _;
 
     #[test]
-    fn design_exit_codes_match() {
+    fn design_exit_codes_match() -> anyhow::Result<()> {
         let design = include_str!("../../../docs/design.md");
-        let (_, section) = design.split_once("### 6.3 Exit codes").unwrap();
-        let (section, _) = section.split_once("### 6.4").unwrap();
+        let (_, section) = design
+            .split_once("### 6.3 Exit codes")
+            .context("missing 6.3 heading")?;
+        let (section, _) = section
+            .split_once("### 6.4")
+            .context("missing 6.4 heading")?;
         let documented: Vec<_> = section
             .lines()
             .filter_map(|line| line.strip_prefix("| ")?.split_once(" |"))
@@ -100,5 +105,6 @@ mod tests {
             ]
             .map(Exit::code)
         );
+        Ok(())
     }
 }

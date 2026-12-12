@@ -270,19 +270,20 @@ mod tests {
     use crate::sys::IdScheme;
 
     #[test]
-    fn windows_roots_parse_and_sort() {
-        let r = parse_roots(&[r"d:\Shares\Timpex", r"C:\"]).unwrap();
+    fn windows_roots_parse_and_sort() -> anyhow::Result<()> {
+        let r = parse_roots(&[r"d:\Shares\Timpex", r"C:\"])?;
         assert_eq!(
             r.iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
             vec![r"C:\".to_string(), r"D:\Shares\Timpex".to_string()]
         );
+        Ok(())
     }
 
     #[test]
-    fn root_casing_uses_each_entry_name_in_its_configured_path() {
-        let root = parse(&r"C:\shares\junction\økt".encode_utf16().collect::<Vec<_>>()).unwrap();
+    fn root_casing_uses_each_entry_name_in_its_configured_path() -> anyhow::Result<()> {
+        let root = parse(&r"C:\shares\junction\økt".encode_utf16().collect::<Vec<_>>())?;
         let mut lookups = [
             (r"C:\shares", "Shares"),
             (r"C:\Shares\junction", "Junction"),
@@ -290,53 +291,46 @@ mod tests {
         ]
         .into_iter();
         let path = canonical_spelling(&root, |path| {
-            let (expected, entry_name) = lookups.next().unwrap();
-            assert_eq!(String::from_utf16(path).unwrap(), expected);
+            let (expected, entry_name) = lookups.next()?;
+            assert_eq!(String::from_utf16(path).ok()?, expected);
             Some(entry_name.encode_utf16().collect())
         });
-        assert_eq!(
-            String::from_utf16(&path).unwrap(),
-            r"C:\Shares\Junction\Økt"
-        );
+        assert_eq!(String::from_utf16(&path)?, r"C:\Shares\Junction\Økt");
         assert!(lookups.next().is_none());
+        Ok(())
     }
 
     #[test]
-    fn root_casing_keeps_the_suffix_after_a_miss_or_non_case_match() {
+    fn root_casing_keeps_the_suffix_after_a_miss_or_non_case_match() -> anyhow::Result<()> {
         let root = parse(
             &r"C:\shares\PROGRA~1\leaf"
                 .encode_utf16()
                 .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        )?;
         for entry_name in [None, Some("Program Files")] {
             let mut lookups = [Some("Shares"), entry_name].into_iter();
             let path = canonical_spelling(&root, |_| {
-                lookups
-                    .next()
-                    .unwrap()
-                    .map(|name| name.encode_utf16().collect())
+                lookups.next()?.map(|name| name.encode_utf16().collect())
             });
-            assert_eq!(
-                String::from_utf16(&path).unwrap(),
-                r"C:\Shares\PROGRA~1\leaf"
-            );
+            assert_eq!(String::from_utf16(&path)?, r"C:\Shares\PROGRA~1\leaf");
             assert!(lookups.next().is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn root_casing_skips_drive_roots_and_keeps_exact_sibling_spellings() {
-        let drive = parse(&r"C:\".encode_utf16().collect::<Vec<_>>()).unwrap();
+    fn root_casing_skips_drive_roots_and_keeps_exact_sibling_spellings() -> anyhow::Result<()> {
+        let drive = parse(&r"C:\".encode_utf16().collect::<Vec<_>>())?;
         assert_eq!(
             canonical_spelling(&drive, |_| unreachable!()),
             drive.original()
         );
         for path in [r"C:\data", r"C:\Data"] {
-            let parsed = parse(&path.encode_utf16().collect::<Vec<_>>()).unwrap();
+            let parsed = parse(&path.encode_utf16().collect::<Vec<_>>())?;
             let canonical = canonical_spelling(&parsed, |_| Some(parsed.components()[0].clone()));
             assert_eq!(canonical, parsed.original());
         }
+        Ok(())
     }
 
     #[test]
@@ -415,42 +409,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn alias_through_symlink_is_rejected_at_run_time() {
-        let d = tempfile::tempdir().unwrap();
+    fn alias_through_symlink_is_rejected_at_run_time() -> anyhow::Result<()> {
+        fn utf8(path: &Path) -> anyhow::Result<&str> {
+            path.to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))
+        }
+
+        let d = tempfile::tempdir()?;
         let data = d.path().join("data");
-        std::fs::create_dir_all(data.join("sub")).unwrap();
-        std::os::unix::fs::symlink(&data, d.path().join("alias")).unwrap();
-        let roots = parse_roots(&[
-            data.to_str().unwrap(),
-            d.path().join("alias/sub").to_str().unwrap(),
-        ])
-        .unwrap();
+        std::fs::create_dir_all(data.join("sub"))?;
+        std::os::unix::fs::symlink(&data, d.path().join("alias"))?;
+        let roots = parse_roots(&[utf8(&data)?, utf8(&d.path().join("alias/sub"))?])?;
         assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
         // The configured parents of `direct` contain no reference to `data`.
         let direct = d.path().join("direct");
-        std::os::unix::fs::symlink(data.join("sub"), &direct).unwrap();
+        std::os::unix::fs::symlink(data.join("sub"), &direct)?;
         assert!(matches!(
             check_aliases(&[data.clone(), direct.clone()]),
             Err(RootError::Alias(..))
         ));
         let sibling = data.join("sibling");
-        std::fs::create_dir(&sibling).unwrap();
-        assert!(check_aliases(&[direct, sibling]).unwrap().is_empty());
-        let ok = parse_roots(&[
-            data.join("sub").to_str().unwrap(),
-            d.path().join("missing").to_str().unwrap(),
-        ])
-        .unwrap();
-        let skipped = check_aliases(&ok).unwrap();
+        std::fs::create_dir(&sibling)?;
+        assert!(check_aliases(&[direct, sibling])?.is_empty());
+        let ok = parse_roots(&[utf8(&data.join("sub"))?, utf8(&d.path().join("missing"))?])?;
+        let skipped = check_aliases(&ok)?;
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].path, d.path().join("missing"));
         assert_eq!(skipped[0].cause.kind(), std::io::ErrorKind::NotFound);
+        Ok(())
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn unix_roots() {
-        let r = parse_roots(&["/b/", "/a/x"]).unwrap();
+    fn unix_roots() -> anyhow::Result<()> {
+        let r = parse_roots(&["/b/", "/a/x"])?;
         assert_eq!(r, vec![PathBuf::from("/a/x"), PathBuf::from("/b")]);
         assert!(matches!(
             parse_roots(&["/a", "/a/b"]),
@@ -462,22 +454,21 @@ mod tests {
             parse_roots(&["/a/./b"]),
             Err(RootError::Dots("/a/./b".into()))
         );
-        assert_eq!(
-            parse_roots(&["/a//b/"]).unwrap(),
-            vec![PathBuf::from("/a/b")]
-        );
+        assert_eq!(parse_roots(&["/a//b/"])?, vec![PathBuf::from("/a/b")]);
         assert!(parse_roots(&["/a/.git", "/a..b"]).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn windows_rules_reject_unix_roots() {
+    fn windows_rules_reject_unix_roots() -> anyhow::Result<()> {
         assert!(matches!(
             parse_roots_in(&["/data"], RootGrammar::Windows),
             Err(RootError::Invalid { .. })
         ));
         assert_eq!(
-            parse_roots_in(&[r"d:\x"], RootGrammar::Windows).unwrap(),
+            parse_roots_in(&[r"d:\x"], RootGrammar::Windows)?,
             vec![PathBuf::from(r"D:\x")]
         );
+        Ok(())
     }
 }

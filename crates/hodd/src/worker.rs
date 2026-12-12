@@ -410,7 +410,7 @@ fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
     if samples.is_empty() {
         return format!("{what}: {}", group.count);
     }
-    let partial = if (samples.len() as u64) < group.count {
+    let partial = if u64::try_from(samples.len()).is_ok_and(|shown| shown < group.count) {
         "e.g. "
     } else {
         ""

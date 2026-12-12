@@ -221,10 +221,12 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::{Context, Result};
+
     use super::*;
 
     #[test]
-    fn resolver_specs_roundtrip() {
+    fn resolver_specs_roundtrip() -> Result<()> {
         for r in [
             ResolverSpec::Live,
             ResolverSpec::Shadow {
@@ -234,14 +236,16 @@ mod tests {
                 maps: vec![("/a".into(), "/b".into())],
             },
         ] {
-            let text = serde_json::to_string(&r).unwrap();
-            let back: ResolverSpec = serde_json::from_str(&text).unwrap();
+            let text = serde_json::to_string(&r)?;
+            let back: ResolverSpec = serde_json::from_str(&text)?;
             assert_eq!(format!("{back:?}"), format!("{r:?}"));
         }
+        Ok(())
     }
 
     #[test]
-    fn job_roundtrip_and_required_fields() {
+    fn job_roundtrip_and_required_fields() -> Result<()> {
+        #[expect(clippy::cast_possible_truncation, reason = "i < 64 in the loop")]
         const KEY: [u8; 64] = {
             let mut key = [0u8; 64];
             let mut i = 0;
@@ -263,7 +267,7 @@ mod tests {
             cache_dir: "cache".into(),
             roots: vec!["root".into()],
             resolver: ResolverSpec::Live,
-            excludes: ValidatedExcludes::try_from(hodd_source::ExcludeRules::default()).unwrap(),
+            excludes: ValidatedExcludes::try_from(hodd_source::ExcludeRules::default())?,
             host: "host".into(),
             tags: vec![tags::HODD_TAG.into()],
             parent: None,
@@ -272,20 +276,19 @@ mod tests {
         };
         let debug = format!("{job:?}");
         assert!(debug.contains("master_key: [redacted]"), "{debug}");
-        let value = serde_json::to_value(&job).unwrap();
-        let decoded: Job = serde_json::from_value(value.clone()).unwrap();
+        let value = serde_json::to_value(&job)?;
+        let decoded: Job = serde_json::from_value(value.clone())?;
         assert_eq!(decoded.master_key.bytes(), &KEY);
-        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        assert_eq!(serde_json::to_value(decoded)?, value);
 
         let mut local = value.clone();
         local["repository-options"] =
             serde_json::to_value(BackendOptions::Local(crate::repo::LocalOptions {
                 post_create_command: Some("notify".into()),
                 post_delete_command: None,
-            }))
-            .unwrap();
-        let decoded: Job = serde_json::from_value(local.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), local);
+            }))?;
+        let decoded: Job = serde_json::from_value(local.clone())?;
+        assert_eq!(serde_json::to_value(decoded)?, local);
 
         let mut untyped = value.clone();
         untyped["repository-options"] = serde_json::json!({ "timeout": "10s" });
@@ -301,9 +304,12 @@ mod tests {
             assert!(serde_json::from_value::<Job>(bad_key).is_err());
         }
 
-        for field in value.as_object().unwrap().keys() {
+        for field in value.as_object().context("job is an object")?.keys() {
             let mut incomplete = value.clone();
-            incomplete.as_object_mut().unwrap().remove(field);
+            incomplete
+                .as_object_mut()
+                .context("job is an object")?
+                .remove(field);
             assert!(
                 serde_json::from_value::<Job>(incomplete).is_err(),
                 "{field}"
@@ -312,10 +318,11 @@ mod tests {
         let mut with_unknown = value;
         with_unknown["privileges"] = serde_json::json!([]);
         assert!(serde_json::from_value::<Job>(with_unknown).is_err());
+        Ok(())
     }
 
     #[test]
-    fn msg_lines_roundtrip() {
+    fn msg_lines_roundtrip() -> Result<()> {
         for m in [
             Msg::Started {},
             Msg::Warning {
@@ -345,21 +352,23 @@ mod tests {
                 message: "x".into(),
             },
         ] {
-            let line = serde_json::to_string(&m).unwrap();
+            let line = serde_json::to_string(&m)?;
             assert!(!line.contains('\n'));
-            assert_eq!(serde_json::from_str::<Msg>(&line).unwrap(), m);
+            assert_eq!(serde_json::from_str::<Msg>(&line)?, m);
         }
+        Ok(())
     }
 
     #[test]
-    fn msg_rejects_unknown_fields_and_missing_omitted_errors() {
-        let mut value = serde_json::to_value(Msg::Result(WorkerResult::default())).unwrap();
+    fn msg_rejects_unknown_fields_and_missing_omitted_errors() -> Result<()> {
+        let mut value = serde_json::to_value(Msg::Result(WorkerResult::default()))?;
         value["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<Msg>(value.clone()).is_err());
-        let fields = value.as_object_mut().unwrap();
+        let fields = value.as_object_mut().context("message is an object")?;
         fields.remove("extra");
         fields.remove("omitted_errors");
         assert!(serde_json::from_value::<Msg>(value).is_err());
         assert!(serde_json::from_str::<Msg>(r#"{"type":"started","extra":true}"#).is_err());
+        Ok(())
     }
 }

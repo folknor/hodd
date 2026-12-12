@@ -413,7 +413,7 @@ mod win {
         }
 
         fn complete(self: Box<Self>, deadline: Instant) -> Finished {
-            finished(self.set.complete(deadline))
+            finished(&self.set.complete(deadline))
         }
 
         fn abort(self: Box<Self>) -> Finished {
@@ -431,7 +431,7 @@ mod win {
         }
     }
 
-    fn finished(c: Completion) -> Finished {
+    fn finished(c: &Completion) -> Finished {
         let mut messages = Vec::new();
         if let Err(e) = &c.notify {
             messages.push(format!("BackupComplete: {e}"));
@@ -600,7 +600,7 @@ mod fake {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Instant;
 
     use super::*;
@@ -610,13 +610,22 @@ mod tests {
 
     impl Log {
         fn push(&self, e: &'static str) {
-            self.0.lock().unwrap().push(e);
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(e);
         }
         fn deadlines(&self) -> Vec<Instant> {
-            self.1.lock().unwrap().clone()
+            self.1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
         fn get(&self) -> Vec<&'static str> {
-            self.0.lock().unwrap().clone()
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
     }
 
@@ -632,7 +641,11 @@ mod tests {
         }
         fn complete(self: Box<Self>, deadline: Instant) -> Finished {
             self.log.push("complete");
-            self.log.1.lock().unwrap().push(deadline);
+            self.log
+                .1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(deadline);
             if self.hang {
                 std::thread::sleep(Duration::from_secs(30));
             }
@@ -860,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_state_names_in_status_json() {
+    fn writer_state_names_in_status_json() -> anyhow::Result<()> {
         use hodd_vss::WriterState::*;
 
         let cases = [
@@ -896,8 +909,9 @@ mod tests {
                 failure: hodd_vss::HResult::S_OK,
                 consistency_unverified: false,
             });
-            assert_eq!(serde_json::to_value(status).unwrap()["state"], name);
+            assert_eq!(serde_json::to_value(status)?["state"], name);
         }
+        Ok(())
     }
 
     #[test]

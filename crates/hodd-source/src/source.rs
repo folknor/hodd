@@ -151,7 +151,7 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
 
     fn entries(&self) -> Self::Iter {
         ShadowWalk {
-            shared: self.shared.clone(),
+            shared: Arc::clone(&self.shared),
             roots: self.shared.roots.clone().into(),
             stack: Vec::new(),
             sd: sys::SdPolicy::default(),
@@ -387,7 +387,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     Ok(Some((dir, names))) => {
                         let item = emit(st);
                         self.stack.push(Frame {
-                            original: original.clone(),
+                            original,
                             read,
                             dir,
                             names: names.into_iter(),
@@ -449,7 +449,7 @@ impl<R: Resolver> ShadowWalk<R> {
             Ok(st) => st,
             Err(e) => return Some(failed(&original, e)),
         };
-        self.visit_stat(original, read, at, is_root, st)
+        self.visit_stat(original, read, at, is_root, &st)
     }
 
     fn visit_stat(
@@ -458,7 +458,7 @@ impl<R: Resolver> ShadowWalk<R> {
         read: &Path,
         at: At<'_>,
         is_root: bool,
-        st: Stat,
+        st: &Stat,
     ) -> Option<Item> {
         let (node_type, open) = match &st.kind {
             // An ordinary directory is read where its parent led, never through the mapping.
@@ -468,15 +468,15 @@ impl<R: Resolver> ShadowWalk<R> {
             Kind::Dir => {
                 return self.dir(
                     original,
-                    Some(&st),
+                    Some(st),
                     Resolved::Read(read.to_path_buf()),
                     is_root,
                     at.map(|(d, e)| (d, e.name.as_os_str())),
                 );
             }
-            Kind::File => self.file(&original, read, at, is_root, &st, None)?,
+            Kind::File => self.file(&original, read, at, is_root, st, None)?,
             #[cfg(any(windows, test))]
-            Kind::FilterFile(tag) => self.file(&original, read, at, is_root, &st, Some(*tag))?,
+            Kind::FilterFile(tag) => self.file(&original, read, at, is_root, st, Some(*tag))?,
             #[cfg(any(windows, test))]
             Kind::OpaqueDir(why) => {
                 if is_root {
@@ -513,7 +513,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     return Some(Ok(ReadSourceEntry {
                         node: node(
                             &original,
-                            &st,
+                            st,
                             NodeType::from_link(target),
                             &self.shared.notes,
                         ),
@@ -526,7 +526,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     && let Some(resolved) =
                         crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
                 {
-                    return self.mount(original, st, resolved);
+                    return self.mount(original, st.clone(), resolved);
                 }
                 if *is_volume_mount {
                     self.shared.notes.warn(
@@ -559,7 +559,7 @@ impl<R: Resolver> ShadowWalk<R> {
             Kind::Special(t) => (t.clone(), None),
         };
         Some(Ok(ReadSourceEntry {
-            node: node(&original, &st, node_type, &self.shared.notes),
+            node: node(&original, st, node_type, &self.shared.notes),
             path: original,
             open,
         }))
@@ -711,8 +711,25 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
+        result.map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
+
+    #[cfg(unix)]
+    fn next_entry<T, E: std::fmt::Debug>(item: Option<Result<T, E>>) -> anyhow::Result<T> {
+        ok(item.ok_or_else(|| anyhow::anyhow!("the walk ended early"))?)
+    }
+
+    #[cfg(unix)]
+    fn open_file(file: Option<BackupFile>) -> anyhow::Result<BackupReader> {
+        ok(file
+            .ok_or_else(|| anyhow::anyhow!("the entry has no open handle"))?
+            .open())
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn mount_points_use_the_mapping_and_keep_their_original_paths() {
+    fn mount_points_use_the_mapping_and_keep_their_original_paths() -> anyhow::Result<()> {
         #[derive(Debug)]
         struct MountResolver(Resolved);
 
@@ -722,14 +739,14 @@ mod tests {
             }
         }
 
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir()?;
         let mount = fixture.path().join("mount");
         let shadow = fixture.path().join("shadow");
-        std::fs::create_dir(&shadow).unwrap();
-        std::fs::write(shadow.join("file"), b"shadow data").unwrap();
+        std::fs::create_dir(&shadow)?;
+        std::fs::write(shadow.join("file"), b"shadow data")?;
         let link = PathBuf::from("must-not-open-this-target");
-        std::os::unix::fs::symlink(&link, &mount).unwrap();
-        let st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
+        std::os::unix::fs::symlink(&link, &mount)?;
+        let st = sys::stat(&mount, &sys::SdPolicy::default())?;
         let original = PathBuf::from("/original/mount");
 
         for (is_volume_mount, resolution, expected, crosses, note) in [
@@ -786,28 +803,25 @@ mod tests {
             let source = ShadowSource::new(
                 Vec::new(),
                 MountResolver(resolution),
-                ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+                ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
             );
             let mut walk = source.entries();
-            let entry = walk
-                .visit_stat(original.clone(), &mount, None, false, st)
-                .unwrap()
-                .unwrap();
+            let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
             assert_eq!(entry.path, original);
             assert_eq!(entry.node.node_type, expected);
             if crosses {
-                let child = walk.next().unwrap().unwrap();
+                let child = next_entry(walk.next())?;
                 assert_eq!(child.path, original.join("file"));
-                let mut reader = child.open.unwrap().open().unwrap();
+                let mut reader = open_file(child.open)?;
                 let mut content = String::new();
-                io::Read::read_to_string(&mut reader, &mut content).unwrap();
+                io::Read::read_to_string(&mut reader, &mut content)?;
                 assert_eq!(content, "shadow data");
             }
             assert!(walk.next().is_none());
             let groups = source.notes().groups();
             let group = groups.get(&WalkNoteKind::BlockedMount);
             if let Some(detail) = note {
-                let group = group.unwrap();
+                let group = group.ok_or_else(|| anyhow::anyhow!("note group present"))?;
                 assert_eq!(group.count, 1);
                 assert_eq!(group.samples.len(), 1);
                 assert_eq!(group.samples[0].path.as_deref(), Some(original.as_path()));
@@ -816,13 +830,14 @@ mod tests {
                 assert!(group.is_none());
             }
         }
+        Ok(())
     }
 
     /// A mount point with a recall attribute is never crossed, even where the resolver
     /// would read it.
     #[cfg(unix)]
     #[test]
-    fn recall_vetoes_crossing_a_mount() {
+    fn recall_vetoes_crossing_a_mount() -> anyhow::Result<()> {
         #[derive(Debug)]
         struct Crossing(PathBuf);
 
@@ -832,16 +847,16 @@ mod tests {
             }
         }
 
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir()?;
         let shadow = fixture.path().join("shadow");
-        std::fs::create_dir(&shadow).unwrap();
-        std::fs::write(shadow.join("file"), b"must not be read").unwrap();
+        std::fs::create_dir(&shadow)?;
+        std::fs::write(shadow.join("file"), b"must not be read")?;
         // The entry's own read path differs from the mapped target, so the resolver would
         // cross it.
         let mount = fixture.path().join("mount");
-        std::fs::create_dir(&mount).unwrap();
+        std::fs::create_dir(&mount)?;
         let link = PathBuf::from("target");
-        let mut st = sys::stat(&mount, &sys::SdPolicy::default()).unwrap();
+        let mut st = sys::stat(&mount, &sys::SdPolicy::default())?;
         st.kind = Kind::MountPoint {
             target: link.clone(),
             is_volume_mount: true,
@@ -850,57 +865,53 @@ mod tests {
         let source = ShadowSource::new(
             Vec::new(),
             Crossing(shadow.clone()),
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
         let mut walk = source.entries();
         let original = PathBuf::from("/original/mount");
-        let entry = walk
-            .visit_stat(original.clone(), &mount, None, false, st.clone())
-            .unwrap()
-            .unwrap();
+        let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::from_link(&link));
         assert!(walk.next().is_none());
         // Without the recall attribute the same entry is crossed.
         if let Kind::MountPoint { recall, .. } = &mut st.kind {
             *recall = false;
         }
-        let entry = walk
-            .visit_stat(original.clone(), &mount, None, false, st)
-            .unwrap()
-            .unwrap();
+        let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::Dir);
-        assert_eq!(walk.next().unwrap().unwrap().path, original.join("file"));
+        assert_eq!(next_entry(walk.next())?.path, original.join("file"));
         assert!(walk.next().is_none());
         let groups = source.notes().groups();
         assert_eq!(groups[&WalkNoteKind::BlockedMount].count, 1);
+        Ok(())
     }
 
     /// A directory opened by path (a root, a crossed mount's target) must still be the one
     /// its stat saw.
     #[cfg(unix)]
     #[test]
-    fn path_opened_directories_keep_their_identity() {
-        let fixture = tempfile::tempdir().unwrap();
+    fn path_opened_directories_keep_their_identity() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
         let dir = fixture.path().join("dir");
-        std::fs::create_dir(&dir).unwrap();
-        let st = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        std::fs::create_dir(&dir)?;
+        let st = sys::stat(&dir, &sys::SdPolicy::default())?;
         let source = ShadowSource::new(
             Vec::new(),
             crate::LiveResolver,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
         let walk = source.entries();
         assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_ok());
         // The original stays alive under another name, so its inode cannot be reused.
-        std::fs::rename(&dir, fixture.path().join("aside")).unwrap();
-        std::fs::create_dir(&dir).unwrap();
-        let swapped = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        std::fs::rename(&dir, fixture.path().join("aside"))?;
+        std::fs::create_dir(&dir)?;
+        let swapped = sys::stat(&dir, &sys::SdPolicy::default())?;
         assert_ne!(
             swapped.id, st.id,
             "the fixture must give the new directory a new id"
         );
         assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_err());
         assert!(walk.list(&dir, &dir, None, None, true).is_ok());
+        Ok(())
     }
 
     /// Unread entries keep their kind: a directory is a directory node with no children
@@ -908,71 +919,58 @@ mod tests {
     /// and an unread directory as a root is an error, not an empty backup.
     #[cfg(unix)]
     #[test]
-    fn unread_entries_keep_their_kind() {
-        let fixture = tempfile::tempdir().unwrap();
+    fn unread_entries_keep_their_kind() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
         let dir = fixture.path().join("dir");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("child"), b"must not be listed").unwrap();
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("child"), b"must not be listed")?;
         let file = fixture.path().join("file");
-        std::fs::write(&file, b"file content").unwrap();
+        std::fs::write(&file, b"file content")?;
         let source = ShadowSource::new(
             Vec::new(),
             crate::LiveResolver,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
         let mut walk = source.entries();
 
-        let mut st = sys::stat(&dir, &sys::SdPolicy::default()).unwrap();
+        let mut st = sys::stat(&dir, &sys::SdPolicy::default())?;
         st.kind = Kind::OpaqueDir("cloud placeholder (not hydrated)".into());
         let original = PathBuf::from("/original/dir");
-        let entry = walk
-            .visit_stat(original.clone(), &dir, None, false, st.clone())
-            .unwrap()
-            .unwrap();
+        let entry = next_entry(walk.visit_stat(original.clone(), &dir, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::Dir);
         assert!(entry.open.is_none());
         assert!(walk.next().is_none());
-        assert!(
-            walk.visit_stat(original, &dir, None, true, st)
-                .unwrap()
-                .is_err()
-        );
+        assert!(matches!(
+            walk.visit_stat(original, &dir, None, true, &st),
+            Some(Err(_))
+        ));
 
         // A filter-backed file is a file whose content is read (through the filter on
         // Windows; the Unix layer has no filters).
-        let mut st = sys::stat(&file, &sys::SdPolicy::default()).unwrap();
+        let mut st = sys::stat(&file, &sys::SdPolicy::default())?;
         st.kind = Kind::FilterFile(crate::reparse::IO_REPARSE_TAG_DEDUP);
-        let entry = walk
-            .visit_stat(PathBuf::from("/original/file"), &file, None, false, st)
-            .unwrap()
-            .unwrap();
+        let entry =
+            next_entry(walk.visit_stat(PathBuf::from("/original/file"), &file, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::File);
         assert_eq!(entry.node.meta.size, 12);
         let mut content = String::new();
-        io::Read::read_to_string(&mut entry.open.unwrap().open().unwrap(), &mut content).unwrap();
+        io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "file content");
 
-        let mut st = sys::stat(&file, &sys::SdPolicy::default()).unwrap();
+        let mut st = sys::stat(&file, &sys::SdPolicy::default())?;
         st.kind = Kind::MetadataOnly("unsupported reparse tag 0xc0000004".into());
         assert!(
-            walk.visit_stat(
-                PathBuf::from("/original/file"),
-                &file,
-                None,
-                true,
-                st.clone()
-            )
-            .unwrap()
-            .is_err(),
+            matches!(
+                walk.visit_stat(PathBuf::from("/original/file"), &file, None, true, &st),
+                Some(Err(_))
+            ),
             "a root whose content is not read is an error"
         );
-        let entry = walk
-            .visit_stat(PathBuf::from("/original/file"), &file, None, false, st)
-            .unwrap()
-            .unwrap();
+        let entry =
+            next_entry(walk.visit_stat(PathBuf::from("/original/file"), &file, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::File);
         let mut content = String::new();
-        io::Read::read_to_string(&mut entry.open.unwrap().open().unwrap(), &mut content).unwrap();
+        io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "");
 
         let groups = source.notes().groups();
@@ -982,11 +980,12 @@ mod tests {
             group.samples[0].detail,
             "directory recorded empty, children not read (cloud placeholder (not hydrated))"
         );
+        Ok(())
     }
 
     #[cfg(windows)]
     #[test]
-    fn rejects_nonlogical_windows_roots_before_resolution() {
+    fn rejects_nonlogical_windows_roots_before_resolution() -> anyhow::Result<()> {
         #[derive(Debug)]
         struct MustNotResolve;
 
@@ -1005,11 +1004,12 @@ mod tests {
             .map(PathBuf::from)
             .into(),
             MustNotResolve,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default()).unwrap(),
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
         let entries: Vec<_> = source.entries().collect();
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().all(Result::is_err));
+        Ok(())
     }
 
     #[test]

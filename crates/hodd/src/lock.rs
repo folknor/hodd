@@ -84,22 +84,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creates_missing_ancestors_and_resolves_the_path() {
-        let d = tempfile::tempdir().unwrap();
+    fn creates_missing_ancestors_and_resolves_the_path() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let nested = d.path().join("a").join("b").join("state");
-        let lock = acquire(&nested).unwrap().unwrap();
+        let lock = acquire(&nested)?.context("lock is free")?;
         assert!(nested.join("run.lock").is_file());
-        assert_eq!(lock.state_dir(), std::fs::canonicalize(&nested).unwrap());
+        assert_eq!(lock.state_dir(), std::fs::canonicalize(&nested)?);
+        Ok(())
     }
 
     #[test]
-    fn second_acquire_fails_until_released() {
-        let d = tempfile::tempdir().unwrap();
+    fn second_acquire_fails_until_released() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path();
-        let a = acquire(p).unwrap();
+        let a = acquire(p)?;
         assert!(a.is_some());
-        assert!(acquire(p).unwrap().is_none());
+        assert!(acquire(p)?.is_none());
         drop(a);
-        assert!(acquire(p).unwrap().is_some());
+        assert!(acquire(p)?.is_some());
+        Ok(())
     }
 }

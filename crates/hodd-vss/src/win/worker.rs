@@ -198,10 +198,10 @@ fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
 
 /// Thread body.
 pub(crate) fn run(
-    roots: Vec<ParsedPath>,
-    opts: SnapshotOptions,
-    ready: SyncSender<Result<Created, Error>>,
-    commands: Receiver<Command>,
+    roots: &[ParsedPath],
+    opts: &SnapshotOptions,
+    ready: &SyncSender<Result<Created, Error>>,
+    commands: &Receiver<Command>,
 ) -> Exit {
     let mut warnings = Vec::new();
     let setup = (|| {
@@ -220,7 +220,7 @@ pub(crate) fn run(
             return Exit::Failed;
         }
     };
-    let (mut session, created) = match requester::create(&roots, &opts, warnings) {
+    let (mut session, created) = match requester::create(roots, opts, warnings) {
         Ok(ok) => ok,
         Err(e) => {
             let _ = ready.send(Err(e));

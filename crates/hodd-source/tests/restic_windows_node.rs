@@ -24,8 +24,8 @@ const RESTIC_TIME: &str = "2024-05-06T07:08:09.1234567+02:00";
 const HODD_TIME: &str = "2024-05-06T05:08:09.1234567Z";
 
 #[test]
-fn restic_windows_nodes_round_trip() {
-    let tree: Tree<'_> = serde_json::from_str(TREE).unwrap();
+fn restic_windows_nodes_round_trip() -> anyhow::Result<()> {
+    let tree: Tree<'_> = serde_json::from_str(TREE)?;
     assert_eq!(tree.nodes.len(), 3);
     let fields = [
         (0x0123_4567_89ab_cdef, 0x10),
@@ -34,23 +34,24 @@ fn restic_windows_nodes_round_trip() {
     ];
     for (raw, (creation_time, file_attributes)) in tree.nodes.into_iter().zip(fields) {
         let raw = raw.get();
-        let node: Node = serde_json::from_str(raw).unwrap();
+        let node: Node = serde_json::from_str(raw)?;
         assert!(!node.generic_attributes.is_empty(), "{raw}");
 
         // hodd-repo keeps restic's field order and raw values: byte-identical, apart from
         // times, which it writes in UTC.
-        let out = serde_json::to_string(&node).unwrap();
+        let out = serde_json::to_string(&node)?;
         assert_eq!(out, raw.replace(RESTIC_TIME, HODD_TIME));
-        let again: Node = serde_json::from_str(&out).unwrap();
+        let again: Node = serde_json::from_str(&out)?;
         assert_eq!(again, node);
 
         let security_descriptor = node
             .generic_attributes
             .get("windows.security_descriptor")
-            .map(|raw| {
-                let encoded: String = serde_json::from_str(raw.get()).unwrap();
-                STANDARD.decode(encoded).unwrap()
-            });
+            .map(|raw| -> anyhow::Result<Vec<u8>> {
+                let encoded: String = serde_json::from_str(raw.get())?;
+                Ok(STANDARD.decode(encoded)?)
+            })
+            .transpose()?;
         let attrs = WindowsAttributes {
             creation_time: Some(creation_time),
             file_attributes: Some(file_attributes),
@@ -64,4 +65,5 @@ fn restic_windows_nodes_round_trip() {
         };
         assert_eq!(texts(&ours), texts(&node.generic_attributes));
     }
+    Ok(())
 }

@@ -57,9 +57,9 @@ mod tests {
     use crate::{dirinfo, reparse, winattrs};
 
     #[test]
-    fn record_bounds_hold_across_payload_lengths() {
+    fn record_bounds_hold_across_payload_lengths() -> anyhow::Result<()> {
         for len in 1usize..=128 {
-            let wide_bytes = u16::try_from(len * 2).unwrap();
+            let wide_bytes = u16::try_from(len * 2)?;
             let name = vec![u16::from(b'x'); len];
 
             let mut dir = vec![0; dirinfo::FILE_NAME];
@@ -80,7 +80,8 @@ mod tests {
             link.extend_from_slice(&wide_bytes.to_le_bytes()); // Empty print name at end.
             link.extend_from_slice(&0u16.to_le_bytes());
             link.extend(name.iter().flat_map(|c| c.to_le_bytes()));
-            let parsed = reparse::parse_link(&link).unwrap();
+            let parsed =
+                reparse::parse_link(&link).ok_or_else(|| anyhow::anyhow!("link must parse"))?;
             assert_eq!(parsed.target, name);
             assert!(!parsed.is_volume_mount);
             for end in 0..link.len() {
@@ -89,7 +90,7 @@ mod tests {
 
             let mut ea = vec![0; 5]; // Last record, flags unset.
             ea.push(1); // One-byte name.
-            ea.extend_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+            ea.extend_from_slice(&u16::try_from(len)?.to_le_bytes());
             ea.extend_from_slice(b"X\0");
             ea.resize(ea.len() + len, 0x55);
             assert_eq!(
@@ -107,21 +108,27 @@ mod tests {
             dir.extend_from_slice(&dir_last);
             ea.extend_from_slice(&ea_last);
 
-            dir[..4].copy_from_slice(&u32::try_from(dir_end).unwrap().to_le_bytes());
-            ea[..4].copy_from_slice(&u32::try_from(ea_end).unwrap().to_le_bytes());
+            dir[..4].copy_from_slice(&u32::try_from(dir_end)?.to_le_bytes());
+            ea[..4].copy_from_slice(&u32::try_from(ea_end)?.to_le_bytes());
             assert_eq!(
                 dirinfo::tests::parse_names(&dir),
                 Some(vec![name.clone(), name])
             );
-            assert_eq!(winattrs::parse_full_ea(&ea).unwrap().len(), 2);
+            assert_eq!(
+                winattrs::parse_full_ea(&ea)
+                    .ok_or_else(|| anyhow::anyhow!("ea must parse"))?
+                    .len(),
+                2
+            );
 
             // The next record can be valid in isolation and still overlap its predecessor.
             dir.remove(dir_end - 1);
             ea.remove(ea_end - 1);
-            dir[..4].copy_from_slice(&u32::try_from(dir_end - 1).unwrap().to_le_bytes());
-            ea[..4].copy_from_slice(&u32::try_from(ea_end - 1).unwrap().to_le_bytes());
+            dir[..4].copy_from_slice(&u32::try_from(dir_end - 1)?.to_le_bytes());
+            ea[..4].copy_from_slice(&u32::try_from(ea_end - 1)?.to_le_bytes());
             assert!(dirinfo::tests::parse_names(&dir).is_none());
             assert!(winattrs::parse_full_ea(&ea).is_none());
         }
+        Ok(())
     }
 }

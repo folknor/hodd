@@ -43,6 +43,7 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 
 - Shared dependencies are defined in root `Cargo.toml` under `[workspace.dependencies]` and referenced via `.workspace = true` in member crates
 - `[workspace.package]` sets shared edition (2024) and license (MIT OR Apache-2.0)
+- `[workspace.lints.clippy]` enforces strict lints (`unwrap_used`, `unwrap_in_result`, the cast lints and more, all deny) on every member except `hodd-repo`, which keeps upstream rustic's lint set in its own manifest. No `.unwrap()`; in a function returning `Result` or `Option`, not even `.expect()` - use `?`. Tests return `anyhow::Result<()>`
 - Project-specific textlint rules in `brokkr.toml` route repeated patterns (drive prefixes, verbatim paths, repository layout names, run tags, temporary paths) to their owning helpers. Use the helper the message names rather than adding an exception
 
 ## Rules

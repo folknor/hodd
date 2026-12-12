@@ -119,38 +119,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durations() {
-        assert_eq!(parse_duration("6h").unwrap(), Duration::from_secs(6 * 3600));
-        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5400));
-        assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
-        assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
+    fn durations() -> Result<()> {
+        assert_eq!(parse_duration("6h")?, Duration::from_secs(6 * 3600));
+        assert_eq!(parse_duration("1h30m")?, Duration::from_secs(5400));
+        assert_eq!(parse_duration("90s")?, Duration::from_secs(90));
+        assert_eq!(parse_duration("2d")?, Duration::from_secs(172_800));
         for bad in ["", "6", "h", "6x", "1h3"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
+        Ok(())
     }
 
     #[test]
-    fn sizes() {
-        assert_eq!(parse_size("50GiB").unwrap(), 50 << 30);
-        assert_eq!(parse_size("10MB").unwrap(), 10_000_000);
-        assert_eq!(parse_size("123").unwrap(), 123);
-        assert_eq!(parse_size("1 kib").unwrap(), 1024);
+    fn sizes() -> Result<()> {
+        assert_eq!(parse_size("50GiB")?, 50 << 30);
+        assert_eq!(parse_size("10MB")?, 10_000_000);
+        assert_eq!(parse_size("123")?, 123);
+        assert_eq!(parse_size("1 kib")?, 1024);
         assert!(parse_size("1XB").is_err());
         assert!(parse_size("GiB").is_err());
+        Ok(())
     }
 
     #[test]
-    fn windows() {
-        let w = TimeWindow::parse("04:00-07:00").unwrap();
+    fn windows() -> Result<()> {
+        let w = TimeWindow::parse("04:00-07:00")?;
         assert!(w.contains(4, 0));
         assert!(w.contains(6, 59));
         assert!(!w.contains(7, 0));
         assert!(!w.contains(3, 59));
-        let wrap = TimeWindow::parse("23:00-01:00").unwrap();
+        let wrap = TimeWindow::parse("23:00-01:00")?;
         assert!(wrap.contains(23, 30));
         assert!(wrap.contains(0, 30));
         assert!(!wrap.contains(1, 0));
         assert!(TimeWindow::parse("04:00-04:00").is_err());
         assert!(TimeWindow::parse("25:00-04:00").is_err());
+        Ok(())
     }
 }

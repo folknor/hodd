@@ -33,7 +33,8 @@ pub(crate) struct ComGuard(());
 impl ComGuard {
     pub fn init() -> Result<Self, Error> {
         // SAFETY: plain FFI call on this thread; reserved pointer must be null.
-        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
+        let hr =
+            unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED.cast_unsigned()) };
         if hr == S_OK || hr == S_FALSE {
             Ok(ComGuard(()))
         } else {
@@ -68,10 +69,10 @@ pub(crate) fn security(choice: ComSecurity) -> Result<Option<String>, Error> {
                         -1,
                         std::ptr::null(),
                         std::ptr::null(),
-                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY as u32,
-                        RPC_C_IMP_LEVEL_IDENTIFY as u32,
+                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY.cast_unsigned(),
+                        RPC_C_IMP_LEVEL_IDENTIFY.cast_unsigned(),
                         std::ptr::null(),
-                        EOAC_NONE as u32,
+                        EOAC_NONE.cast_unsigned(),
                         std::ptr::null(),
                     )
                 }

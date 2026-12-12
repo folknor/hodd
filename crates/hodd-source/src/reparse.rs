@@ -190,11 +190,11 @@ mod tests {
         let mut b = Vec::new();
         b.extend_from_slice(&tag.to_le_bytes());
         let header_len = if flags.is_some() { 12 } else { 8 };
-        let data_len = u16::try_from(header_len + path.len()).unwrap();
+        let data_len = u16::try_from(header_len + path.len()).expect("test buffer fits u16");
         b.extend_from_slice(&data_len.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
-        let sl = u16::try_from(sub.len() * 2).unwrap();
-        let pl = u16::try_from(print.len() * 2).unwrap();
+        let sl = u16::try_from(sub.len() * 2).expect("test name fits u16");
+        let pl = u16::try_from(print.len() * 2).expect("test name fits u16");
         b.extend_from_slice(&0u16.to_le_bytes());
         b.extend_from_slice(&sl.to_le_bytes());
         b.extend_from_slice(&sl.to_le_bytes());
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn s(w: &[u16]) -> String {
-        String::from_utf16(w).unwrap()
+        String::from_utf16(w).expect("valid UTF-16")
     }
 
     #[test]
@@ -218,7 +218,7 @@ mod tests {
             r"C:\target",
             Some(0),
         );
-        let t = parse_link(&b).unwrap();
+        let t = parse_link(&b).expect("link parses");
         assert_eq!(s(&t.target), r"C:\target");
         assert!(!t.is_volume_mount);
     }
@@ -226,15 +226,18 @@ mod tests {
     #[test]
     fn relative_symlink() {
         let b = buf(IO_REPARSE_TAG_SYMLINK, r"..\x", r"..\x", Some(1));
-        assert_eq!(parse_reparse_link(&b).unwrap().symlink_flags, Some(1));
-        let t = parse_link(&b).unwrap();
+        assert_eq!(
+            parse_reparse_link(&b).expect("link parses").symlink_flags,
+            Some(1)
+        );
+        let t = parse_link(&b).expect("link parses");
         assert_eq!(s(&t.target), r"..\x");
     }
 
     #[test]
     fn junction_without_print_name() {
         let b = buf(IO_REPARSE_TAG_MOUNT_POINT, r"\??\D:\data", "", None);
-        let t = parse_link(&b).unwrap();
+        let t = parse_link(&b).expect("link parses");
         assert_eq!(s(&t.target), r"D:\data");
         assert!(!t.is_volume_mount);
     }
@@ -259,7 +262,8 @@ mod tests {
             ),
             (IO_REPARSE_TAG_SYMLINK, format!(r"{root}\"), Some(0), false),
         ] {
-            let link = parse_link(&buf(tag, &substitute, r"D:\display", flags)).unwrap();
+            let link =
+                parse_link(&buf(tag, &substitute, r"D:\display", flags)).expect("link parses");
             assert_eq!(link.is_volume_mount, expected, "{substitute}");
             assert_eq!(s(&link.target), r"D:\display");
         }

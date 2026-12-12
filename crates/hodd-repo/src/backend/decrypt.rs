@@ -630,7 +630,10 @@ impl<C: CryptoKey> DecryptBackend<C> {
                     )
                     .attach_context("compression_level", level.to_string())
                 })?;
-                (self.key.encrypt_data(&compressed)?, NonZeroU32::new(data_len))
+                (
+                    self.key.encrypt_data(&compressed)?,
+                    NonZeroU32::new(data_len),
+                )
             }
         };
         Ok((data_encrypted, data_len, uncompressed_length))

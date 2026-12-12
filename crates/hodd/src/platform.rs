@@ -455,7 +455,9 @@ mod win {
         let end = std::io::Error::last_os_error();
         // SAFETY: snapshot handle owned, closed once.
         unsafe { CloseHandle(snap) };
-        if end.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32) {
+        if end.raw_os_error().map(i32::cast_unsigned)
+            != Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES)
+        {
             return Err(std::io::Error::new(
                 end.kind(),
                 format!("enumerating threads: {end}"),
@@ -621,7 +623,7 @@ mod win {
             return Ok(Vec::new());
         }
         if r != ERROR_SUCCESS {
-            return Err(std::io::Error::from_raw_os_error(r as i32));
+            return Err(std::io::Error::from_raw_os_error(r.cast_signed()));
         }
         let mut out = Vec::new();
         let mut result = Ok(());
@@ -662,7 +664,7 @@ mod win {
                 break;
             }
             if r != ERROR_SUCCESS {
-                result = Err(std::io::Error::from_raw_os_error(r as i32));
+                result = Err(std::io::Error::from_raw_os_error(r.cast_signed()));
                 break;
             }
         }

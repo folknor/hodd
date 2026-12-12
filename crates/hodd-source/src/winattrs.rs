@@ -157,11 +157,11 @@ mod tests {
     }
 
     #[test]
-    fn encodes_like_restic() {
+    fn encodes_like_restic() -> anyhow::Result<()> {
         let a = WindowsAttributes {
             creation_time: Some(0x0123_4567_89ab_cdef),
             file_attributes: Some(0x20),
-            security_descriptor: Some(STANDARD.decode(FILE_SD).unwrap()),
+            security_descriptor: Some(STANDARD.decode(FILE_SD)?),
         };
         let sd = format!("\"{FILE_SD}\"");
         assert_eq!(
@@ -175,6 +175,7 @@ mod tests {
                 (SECURITY_DESCRIPTOR, sd.as_str()),
             ]
         );
+        Ok(())
     }
 
     #[test]
@@ -190,8 +191,12 @@ mod tests {
     fn ea_record(next: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
         let mut r = next.to_le_bytes().to_vec();
         r.push(0);
-        r.push(u8::try_from(name.len()).unwrap());
-        r.extend(u16::try_from(value.len()).unwrap().to_le_bytes());
+        r.push(u8::try_from(name.len()).expect("test name fits u8"));
+        r.extend(
+            u16::try_from(value.len())
+                .expect("test value fits u16")
+                .to_le_bytes(),
+        );
         r.extend(name);
         r.push(0);
         r.extend(value);
@@ -199,29 +204,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_ea_chain() {
+    fn parses_full_ea_chain() -> anyhow::Result<()> {
         let mut first = ea_record(0, b"USER.A", b"hello");
         // Records are 4-byte aligned; NextEntryOffset skips the padding.
         while first.len() % 4 != 0 {
             first.push(0);
         }
-        let next = u32::try_from(first.len()).unwrap();
+        let next = u32::try_from(first.len())?;
         first[0..4].copy_from_slice(&next.to_le_bytes());
         let mut buf = first;
         buf.extend(ea_record(0, b"B\xff", b""));
         // Trailing zeros (an over-sized buffer) are ignored after the last record.
         buf.extend([0; 16]);
         assert_eq!(
-            parse_full_ea(&buf).unwrap(),
+            parse_full_ea(&buf).ok_or_else(|| anyhow::anyhow!("EA chain parses"))?,
             [
                 ("USER.A".to_owned(), b"hello".to_vec()),
                 ("B\u{fffd}".to_owned(), Vec::new()),
             ]
         );
-        assert_eq!(parse_full_ea(&[]).unwrap(), []);
+        assert_eq!(
+            parse_full_ea(&[]).ok_or_else(|| anyhow::anyhow!("empty chain parses"))?,
+            []
+        );
         assert!(parse_full_ea(&buf[..10]).is_none());
         let meta = WinMeta {
-            eas: parse_full_ea(&buf).unwrap(),
+            eas: parse_full_ea(&buf).ok_or_else(|| anyhow::anyhow!("EA chain parses"))?,
             ..WinMeta::default()
         };
         assert_eq!(
@@ -230,11 +238,11 @@ mod tests {
         );
         let m: hodd_repo::repofile::Metadata = serde_json::from_value(
             serde_json::json!({"extended_attributes": meta.extended_attributes_json()}),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             m.extended_attributes[0].value.as_deref(),
             Some(&b"hello"[..])
         );
+        Ok(())
     }
 }

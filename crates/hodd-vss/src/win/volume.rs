@@ -31,6 +31,12 @@ use crate::path::{
 };
 use crate::plan::{SourceRoot, Topology};
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a small fixed-size struct, far below u32::MAX"
+)]
+const TAG_INFO_SIZE: u32 = size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+
 pub(crate) fn nul_terminated(s: &[u16]) -> Vec<u16> {
     let mut v = s.to_vec();
     v.push(0);
@@ -123,7 +129,7 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
             h.0,
             FileAttributeTagInfo,
             (&raw mut info).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            TAG_INFO_SIZE,
         )
     };
     if ok == 0 {
@@ -170,20 +176,21 @@ fn query_final_path(
     flags: u32,
     budget: &Budget,
 ) -> Result<Vec<u16>, Error> {
-    let mut buf = vec![0u16; 512];
+    let mut capacity: u32 = 512;
+    let mut buf = vec![0u16; capacity as usize];
     loop {
         budget.check("GetFinalPathNameByHandleW")?;
         // SAFETY: buffer length passed in characters.
-        let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), buf.len() as u32, flags) }
-            as usize;
+        let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), capacity, flags) };
         if n == 0 {
             return Err(win32_err("GetFinalPathNameByHandleW", original));
         }
-        if n < buf.len() {
-            buf.truncate(n);
+        if n < capacity {
+            buf.truncate(n as usize);
             return Ok(buf);
         }
-        buf.resize(n + 1, 0);
+        capacity = n.saturating_add(1);
+        buf.resize(capacity as usize, 0);
     }
 }
 
@@ -217,7 +224,9 @@ fn normalized_mount_folder(
     })
 }
 
-const MOUNT_BUF: usize = 32_768;
+const MOUNT_BUF: u32 = 32_768;
+/// Characters for a volume GUID path (49 with the NUL).
+const VOLUME_NAME_BUF: u32 = 64;
 
 impl Topology for LiveTopology<'_> {
     type Error = Error;
@@ -225,13 +234,12 @@ impl Topology for LiveTopology<'_> {
     fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, Error> {
         self.budget.check("FindFirstVolumeMountPointW")?;
         let z = nul_terminated(volume);
-        let mut buf = vec![0u16; MOUNT_BUF];
+        let mut buf = vec![0u16; MOUNT_BUF as usize];
         // SAFETY: NUL-terminated root, buffer length in characters.
-        let h =
-            unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF as u32) };
+        let h = unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF) };
         if h == INVALID_HANDLE_VALUE {
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                 return Ok(Vec::new());
             }
             return Err(Error::new(ErrorKind::Win32 {
@@ -255,11 +263,10 @@ impl Topology for LiveTopology<'_> {
             out.push(normalized_mount_folder(volume, &folder, self.budget)?);
             self.budget.check("FindNextVolumeMountPointW")?;
             // SAFETY: as above.
-            let ok =
-                unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF as u32) };
+            let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };
             if ok == 0 {
                 let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                     return Ok(out);
                 }
                 return Err(Error::new(ErrorKind::Win32 {
@@ -279,10 +286,10 @@ impl Topology for LiveTopology<'_> {
             full.push(BACKSLASH);
         }
         let z = nul_terminated(&full);
-        let mut buf = vec![0u16; 64];
+        let mut buf = vec![0u16; VOLUME_NAME_BUF as usize];
         // SAFETY: NUL-terminated input; buffer length in characters.
         let ok = unsafe {
-            GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+            GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), VOLUME_NAME_BUF)
         };
         if ok == 0 {
             return Err(win32_err("GetVolumeNameForVolumeMountPointW", &full));
@@ -342,10 +349,13 @@ pub(crate) fn verify_edges(
     Ok(())
 }
 
+/// The reparse buffer length in `u32` words.
+const REPARSE_WORDS: u32 = MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 4;
+
 /// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
 fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
     let h = open_no_follow(path)?;
-    let mut buf = vec![0u32; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / 4];
+    let mut buf = vec![0u32; REPARSE_WORDS as usize];
     let mut returned = 0u32;
     // SAFETY: output buffer of the given byte size; synchronous handle, no OVERLAPPED.
     let ok = unsafe {
@@ -355,7 +365,7 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
             std::ptr::null(),
             0,
             buf.as_mut_ptr().cast(),
-            (buf.len() * 4) as u32,
+            REPARSE_WORDS * 4,
             &mut returned,
             std::ptr::null_mut(),
         )
@@ -364,7 +374,7 @@ fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
         let source = io::Error::last_os_error();
         // An ordinary directory (a mount folder replaced before the snapshot) carries no
         // reparse point at all.
-        if source.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT as i32) {
+        if source.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT.cast_signed()) {
             return Ok(None);
         }
         return Err(Error::new(ErrorKind::Win32 {

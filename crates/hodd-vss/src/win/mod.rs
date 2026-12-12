@@ -24,7 +24,7 @@ use crate::writer::WriterFinding;
 use requester::Created;
 use worker::{Command, Exit};
 
-fn worker_panic(payload: Box<dyn Any + Send>) -> ErrorKind {
+fn worker_panic(payload: &(dyn Any + Send)) -> ErrorKind {
     let message = if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
     } else if let Some(message) = payload.downcast_ref::<&str>() {
@@ -66,7 +66,7 @@ impl SnapshotSet {
         let opts = opts.clone();
         let worker = std::thread::Builder::new()
             .name("hodd-vss".into())
-            .spawn(move || worker::run(parsed, opts, ready_tx, command_rx))
+            .spawn(move || worker::run(&parsed, &opts, &ready_tx, &command_rx))
             .map_err(|e| Error::new(ErrorKind::WorkerSpawn(e)))?;
         match ready_rx.recv() {
             Ok(Ok(data)) => Ok(SnapshotSet {
@@ -77,12 +77,12 @@ impl SnapshotSet {
             Ok(Err(e)) => {
                 // The worker exits right after reporting a failed create.
                 if let Err(payload) = worker.join() {
-                    log::warn!("{}", worker_panic(payload));
+                    log::warn!("{}", worker_panic(payload.as_ref()));
                 }
                 Err(e)
             }
             Err(_) => Err(Error::new(match worker.join() {
-                Err(payload) => worker_panic(payload),
+                Err(payload) => worker_panic(payload.as_ref()),
                 Ok(_) => ErrorKind::WorkerLost,
             })),
         }
@@ -132,10 +132,14 @@ impl SnapshotSet {
     }
 
     fn finish(&mut self, cmd: Command) -> Result<Exit, ErrorKind> {
-        let commands = self.commands.take().expect("finished once");
-        let worker = self.worker.take().expect("finished once");
+        // `complete` and `abort` consume the handle, so both are present.
+        let (Some(commands), Some(worker)) = (self.commands.take(), self.worker.take()) else {
+            return Err(ErrorKind::WorkerLost);
+        };
         let _ = commands.send(cmd);
-        worker.join().map_err(worker_panic)
+        worker
+            .join()
+            .map_err(|payload| worker_panic(payload.as_ref()))
     }
 
     /// Signals `BackupComplete`, deletes the set and releases the requester. Never "fails":

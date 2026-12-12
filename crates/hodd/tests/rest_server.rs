@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 /// Release versions shared with `scripts/fetch-interop-bins.sh`.
@@ -59,19 +60,19 @@ impl Drop for Server {
 }
 
 fn start_server(data: &Path) -> (Server, String) {
-    let log = tempfile::NamedTempFile::new().unwrap();
+    let log = tempfile::NamedTempFile::new().expect("create rest-server log");
     let child = Command::new(tool(&rest_server_binary()))
         .env_clear()
         .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
         .arg("--path")
         .arg(data)
-        .stderr(Stdio::from(log.reopen().unwrap()))
+        .stderr(Stdio::from(log.reopen().expect("reopen rest-server log")))
         .spawn()
         .expect("spawn rest-server");
     let mut server = Server(child);
     let t = Instant::now();
     loop {
-        let output = fs::read_to_string(log.path()).unwrap();
+        let output = fs::read_to_string(log.path()).expect("read rest-server log");
         if let Some(status) = server.0.try_wait().expect("poll rest-server") {
             panic!("rest-server exited with {status}: {output}");
         }
@@ -113,10 +114,10 @@ fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
 /// has stored the snapshot, the client never hears so (design §7, "lost reply").
 /// Returns the proxy port and a flag that is set once a reply was dropped.
 fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let port = listener.local_addr().expect("proxy address").port();
     let dropped = Arc::new(AtomicBool::new(false));
-    let flag = dropped.clone();
+    let flag = Arc::clone(&dropped);
     thread::spawn(move || {
         for client in listener.incoming() {
             let Ok(client) = client else { break };
@@ -127,8 +128,11 @@ fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
             // client -> server, watching for the snapshot POST. HTTP/1.1 without
             // pipelining: once a request is seen, the next server bytes answer it.
             {
-                let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-                let (armed, flag) = (armed.clone(), flag.clone());
+                let (mut from, mut to) = (
+                    client.try_clone().expect("clone client"),
+                    server.try_clone().expect("clone server"),
+                );
+                let (armed, flag) = (Arc::clone(&armed), Arc::clone(&flag));
                 thread::spawn(move || {
                     let mut window: Vec<u8> = Vec::new();
                     let mut buf = [0u8; 64 * 1024];
@@ -157,7 +161,7 @@ fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
             // server -> client, dropping the armed reply.
             {
                 let (mut from, mut to) = (server, client);
-                let flag = flag.clone();
+                let flag = Arc::clone(&flag);
                 thread::spawn(move || {
                     let mut buf = [0u8; 64 * 1024];
                     loop {
@@ -189,23 +193,22 @@ const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
 /// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
 /// finds the run tag and reconciles it as committed (design §7, §12).
 #[test]
-fn lost_snapshot_reply_is_reconciled() {
-    let dir = tempfile::tempdir().unwrap();
+fn lost_snapshot_reply_is_reconciled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
     let d = dir.path();
-    fs::create_dir_all(d.join("server")).unwrap();
-    fs::create_dir_all(d.join("data")).unwrap();
-    fs::create_dir_all(d.join("state")).unwrap();
-    fs::write(d.join("data/a.txt"), b"alpha").unwrap();
-    fs::write(d.join("pw"), b"secret\n").unwrap();
+    fs::create_dir_all(d.join("server"))?;
+    fs::create_dir_all(d.join("data"))?;
+    fs::create_dir_all(d.join("state"))?;
+    fs::write(d.join("data/a.txt"), b"alpha")?;
+    fs::write(d.join("pw"), b"secret\n")?;
     let (_server, url) = start_server(&d.join("server"));
     restic(&url, &d.join("pw"), &["init"]);
     let upstream: u16 = url
         .trim_start_matches("rest:http://127.0.0.1:")
         .split('/')
         .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+        .context("no port in url")?
+        .parse()?;
     let (proxy, dropped) = lossy_proxy(upstream);
 
     let config = d.join("state/hodd.toml");
@@ -226,22 +229,24 @@ vss = "off"
             pw = d.join("pw").display(),
             data = d.join("data").display()
         ),
-    )
-    .unwrap();
+    )?;
     let hodd = || {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
             .env_clear()
             .args(["backup", "--config"])
             .arg(&config)
             .output()
-            .unwrap();
+            .expect("run hodd");
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
     let status = || -> Value {
-        serde_json::from_str(&fs::read_to_string(d.join("state/status.json")).unwrap()).unwrap()
+        serde_json::from_str(
+            &fs::read_to_string(d.join("state/status.json")).expect("read status.json"),
+        )
+        .expect("parse status.json")
     };
 
     let (code, err) = hodd();
@@ -250,28 +255,33 @@ vss = "off"
     let s1 = status();
     assert_eq!(s1["commit"], "unknown", "{s1}");
     assert!(s1["snapshot_id"].is_null());
-    let run1 = s1["run_id"].as_str().unwrap().to_string();
-    assert_eq!(s1["unresolved_runs"].as_array().unwrap().len(), 0);
+    let run1 = s1["run_id"].as_str().context("run_id")?.to_string();
+    assert_eq!(
+        s1["unresolved_runs"]
+            .as_array()
+            .context("unresolved_runs")?
+            .len(),
+        0
+    );
 
     // The server has it anyway.
     let snaps = restic(&url, &d.join("pw"), &["snapshots", "--json"]);
-    let snaps: Value = serde_json::from_slice(&snaps.stdout).unwrap();
-    assert_eq!(snaps.as_array().unwrap().len(), 1);
-    let stored = snaps[0]["id"].as_str().unwrap().to_string();
+    let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
+    assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
+    let stored = snaps[0]["id"].as_str().context("snapshot id")?.to_string();
 
     let (code, err) = hodd();
     assert_eq!(code, Some(0), "{err}");
     let s2 = status();
-    let journal: Vec<Value> = fs::read_to_string(d.join("state/runs.jsonl"))
-        .unwrap()
+    let journal = fs::read_to_string(d.join("state/runs.jsonl"))?
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
     let rec = journal
         .iter()
         .rev()
         .find(|j| j["run_id"] == run1.as_str())
-        .unwrap();
+        .context("run1 in journal")?;
     assert_eq!(rec["state"], "committed", "{rec}");
     assert_eq!(rec["reconciled"], true);
     assert_eq!(rec["snapshot_id"], stored.as_str());
@@ -280,20 +290,27 @@ vss = "off"
         stored.as_str(),
         "the reconciled run is the parent"
     );
-    assert_eq!(s2["unresolved_runs"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        s2["unresolved_runs"]
+            .as_array()
+            .context("unresolved_runs")?
+            .len(),
+        0
+    );
     restic(&url, &d.join("pw"), &["check"]);
+    Ok(())
 }
 
 #[test]
-fn restic_reads_what_hodd_wrote() {
-    let dir = tempfile::tempdir().unwrap();
+fn restic_reads_what_hodd_wrote() -> Result<()> {
+    let dir = tempfile::tempdir()?;
     let d = dir.path();
-    fs::create_dir_all(d.join("server")).unwrap();
-    fs::create_dir_all(d.join("data/sub")).unwrap();
-    fs::create_dir_all(d.join("state")).unwrap();
-    fs::write(d.join("data/a.txt"), b"alpha").unwrap();
-    fs::write(d.join("data/sub/b.bin"), vec![7u8; 3 << 20]).unwrap();
-    fs::write(d.join("pw"), b"secret\n").unwrap();
+    fs::create_dir_all(d.join("server"))?;
+    fs::create_dir_all(d.join("data/sub"))?;
+    fs::create_dir_all(d.join("state"))?;
+    fs::write(d.join("data/a.txt"), b"alpha")?;
+    fs::write(d.join("data/sub/b.bin"), vec![7u8; 3 << 20])?;
+    fs::write(d.join("pw"), b"secret\n")?;
     let (_server, url) = start_server(&d.join("server"));
     let restic_url = url.clone();
     restic(&restic_url, &d.join("pw"), &["init"]);
@@ -316,8 +333,7 @@ vss = "off"
             pw = d.join("pw").display(),
             data = d.join("data").display()
         ),
-    )
-    .unwrap();
+    )?;
     let hodd = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
             .env_clear()
@@ -325,7 +341,7 @@ vss = "off"
             .arg("--config")
             .arg(&config)
             .output()
-            .unwrap();
+            .expect("run hodd");
         assert!(
             out.status.success(),
             "hodd {args:?}: {}",
@@ -333,11 +349,10 @@ vss = "off"
         );
     };
     hodd(&["backup"]);
-    fs::write(d.join("data/a.txt"), b"alpha2").unwrap();
+    fs::write(d.join("data/a.txt"), b"alpha2")?;
     hodd(&["backup"]);
-    let status: Value =
-        serde_json::from_str(&fs::read_to_string(d.join("state/status.json")).unwrap()).unwrap();
-    let id = status["snapshot_id"].as_str().unwrap();
+    let status: Value = serde_json::from_str(&fs::read_to_string(d.join("state/status.json"))?)?;
+    let id = status["snapshot_id"].as_str().context("snapshot_id")?;
     assert!(status["parent_id"].is_string(), "second run is incremental");
 
     restic(&restic_url, &d.join("pw"), &["check", "--read-data"]);
@@ -345,7 +360,7 @@ vss = "off"
     // The raw snapshot file keeps the run tag. hodd-repo omits
     // summary.error_count when it is zero, so a clean run has no such field.
     let raw = restic(&restic_url, &d.join("pw"), &["cat", "snapshot", id]);
-    let snap: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    let snap: Value = serde_json::from_slice(&raw.stdout)?;
     assert_eq!(
         snap["program_version"],
         concat!("hodd ", env!("CARGO_PKG_VERSION"))
@@ -354,20 +369,26 @@ vss = "off"
     assert!(snap["summary"].get("error_count").is_none());
     let tags: Vec<&str> = snap["tags"]
         .as_array()
-        .unwrap()
+        .context("tags")?
         .iter()
-        .map(|t| t.as_str().unwrap())
+        .filter_map(Value::as_str)
         .collect();
-    assert!(tags.contains(&format!("hodd-run={}", status["run_id"].as_str().unwrap()).as_str()));
+    assert_eq!(
+        tags.len(),
+        snap["tags"].as_array().context("tags")?.len(),
+        "all tags are strings"
+    );
+    let run_id = status["run_id"].as_str().context("run_id")?;
+    let run_tag = format!("hodd-run={run_id}");
+    assert!(tags.contains(&run_tag.as_str()));
 
     // restic parses every tree hodd wrote (hodd-repo's Node carries generic_attributes);
     // on Linux nodes carry no generic attributes.
     let ls = restic(&restic_url, &d.join("pw"), &["ls", "--json", id]);
-    let lines: Vec<Value> = String::from_utf8(ls.stdout)
-        .unwrap()
+    let lines = String::from_utf8(ls.stdout)?
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
     assert!(
         lines
             .iter()
@@ -376,8 +397,8 @@ vss = "off"
     );
     let tree_ref = format!("{id}:{}", d.join("data").display());
     let tree = restic(&restic_url, &d.join("pw"), &["cat", "tree", &tree_ref]);
-    let tree: Value = serde_json::from_slice(&tree.stdout).unwrap();
-    let nodes = tree["nodes"].as_array().unwrap();
+    let tree: Value = serde_json::from_slice(&tree.stdout)?;
+    let nodes = tree["nodes"].as_array().context("nodes")?;
     assert_eq!(nodes.len(), 2, "{tree}");
     assert!(nodes.iter().all(|n| n.get("generic_attributes").is_none()));
 
@@ -387,11 +408,14 @@ vss = "off"
     restic(
         &restic_url,
         &d.join("pw"),
-        &["restore", &tree_ref, "--target", target.to_str().unwrap()],
+        &[
+            "restore",
+            &tree_ref,
+            "--target",
+            target.to_str().context("target path is utf-8")?,
+        ],
     );
-    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"alpha2");
-    assert_eq!(
-        fs::read(target.join("sub/b.bin")).unwrap(),
-        vec![7u8; 3 << 20]
-    );
+    assert_eq!(fs::read(target.join("a.txt"))?, b"alpha2");
+    assert_eq!(fs::read(target.join("sub/b.bin"))?, vec![7u8; 3 << 20]);
+    Ok(())
 }

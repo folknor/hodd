@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn first_success_makes_one_attempt() {
         let (out, slept) = script(3, Duration::from_mins(1), Duration::ZERO, vec![Ok(7)]);
-        let r = out.unwrap();
+        let r = out.expect("the first attempt succeeds");
         assert_eq!((r.value, r.attempts, r.prior.len()), (7, 1, 0));
         assert!(slept.is_empty());
     }
@@ -141,7 +141,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable()), Err(retryable()), Ok(1)],
         );
-        let r = out.unwrap();
+        let r = out.expect("the third attempt succeeds");
         assert_eq!((r.attempts, r.prior.len()), (3, 2));
         assert_eq!(slept.len(), 2);
     }
@@ -154,7 +154,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(fatal())],
         );
-        let e = out.unwrap_err();
+        let e = out.expect_err("a non-retryable failure is final");
         assert_eq!(e.attempts, 1);
         assert!(!e.retry_skipped_for_budget);
         assert!(slept.is_empty());
@@ -168,7 +168,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable()), Err(fatal())],
         );
-        let e = out.unwrap_err();
+        let e = out.expect_err("the terminal failure is returned");
         assert!(matches!(e.kind, ErrorKind::NothingToSnapshot));
         assert_eq!(e.attempts, 2);
         assert_eq!(e.prior_failures.len(), 1);
@@ -183,7 +183,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable()), Err(retryable()), Err(retryable())],
         );
-        let e = out.unwrap_err();
+        let e = out.expect_err("the retries run out");
         assert_eq!((e.attempts, e.prior_failures.len()), (3, 2));
         assert!(!e.retry_skipped_for_budget);
         assert_eq!(slept.len(), 2);
@@ -193,7 +193,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable())],
         );
-        assert_eq!(out.unwrap_err().attempts, 1);
+        assert_eq!(out.expect_err("no retries allowed").attempts, 1);
     }
 
     #[test]
@@ -205,7 +205,7 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable())],
         );
-        let e = out.unwrap_err();
+        let e = out.expect_err("the retry is skipped");
         assert!(e.retry_skipped_for_budget);
         assert_eq!(e.attempts, 1);
         assert!(slept.is_empty());
@@ -219,7 +219,7 @@ mod tests {
             Duration::from_secs(2),
             vec![Err(retryable())],
         );
-        let e = out.unwrap_err();
+        let e = out.expect_err("the last failure is returned");
         assert!(e.kind.is_retryable());
         assert!(e.retry_skipped_for_budget);
         assert_eq!((e.attempts, e.prior_failures.len()), (1, 0));

@@ -226,7 +226,7 @@ mod tests {
     /// A blocked edge at `C:\Data\M` blocks `M` itself, but a path below it (reached only
     /// because `M` is an ordinary directory in the snapshot) is not blocked at its own entry.
     #[test]
-    fn shadow_map_block_is_at_the_edge_only() {
+    fn shadow_map_block_is_at_the_edge_only() -> anyhow::Result<()> {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
         let map: ShadowMap = serde_json::from_value(serde_json::json!({
             "roots": [{
@@ -253,8 +253,7 @@ mod tests {
                     "mounts": [],
                 },
             ],
-        }))
-        .unwrap();
+        }))?;
         assert!(matches!(
             Resolver::resolve(&map, Path::new(r"c:\Data\M")),
             Resolved::Blocked { at_entry: true, .. }
@@ -273,6 +272,7 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
     }
 
     #[test]

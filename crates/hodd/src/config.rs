@@ -582,12 +582,12 @@ event-log = true
 "#;
 
     #[test]
-    fn backend_options_are_checked_by_config_parse() {
+    fn backend_options_are_checked_by_config_parse() -> Result<()> {
         let path = Path::new("hodd.toml");
         let rest = format!(
             "{EXAMPLE}\n[repository.options]\ntimeout = '1m30s'\nhttp-connect-timeout = '2s'\nretry = 'off'\n"
         );
-        let config = Config::parse(&rest, path).unwrap();
+        let config = Config::parse(&rest, path)?;
         let BackendOptions::Rest(options) = config.repository.options else {
             panic!("expected REST options");
         };
@@ -616,28 +616,33 @@ event-log = true
             (&local, "timeout = '10s'", "timeout"),
         ] {
             let text = format!("{config}\n[repository.options]\n{option}\n");
-            let error = Config::parse(&text, path).unwrap_err();
+            let Err(error) = Config::parse(&text, path) else {
+                panic!("`{option}` should be rejected");
+            };
             let message = format!("{error:#}");
             assert!(message.contains("[repository.options]"), "{message}");
             assert!(message.contains(key), "{message}");
         }
 
         let local = format!("{local}\n[repository.options]\npost-delete-command = 'notify'\n");
-        let config = Config::parse(&local, path).unwrap();
+        let config = Config::parse(&local, path)?;
         let BackendOptions::Local(options) = config.repository.options else {
             panic!("expected local options");
         };
         assert_eq!(options.post_delete_command.as_deref(), Some("notify"));
+        Ok(())
     }
 
     #[test]
-    fn design_example_parses() {
-        let dir = std::env::current_dir().unwrap().join("example");
-        let c = Config::parse(EXAMPLE, &dir.join("hodd.toml")).unwrap();
-        assert_eq!(c.snapshot_host().unwrap(), "db");
+    fn design_example_parses() -> Result<()> {
+        let dir = std::env::current_dir()?.join("example");
+        let c = Config::parse(EXAMPLE, &dir.join("hodd.toml"))?;
+        assert_eq!(c.snapshot_host()?, "db");
         let blank = EXAMPLE.replace("host = \"db\"", "host = \" \"");
         assert_ne!(blank, EXAMPLE);
-        let err = Config::parse(&blank, &dir.join("hodd.toml")).unwrap_err();
+        let Err(err) = Config::parse(&blank, &dir.join("hodd.toml")) else {
+            panic!("a blank host should be rejected");
+        };
         assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
         assert_eq!(c.roots.len(), 2);
         assert_eq!(c.max_runtime, Duration::from_secs(6 * 3600));
@@ -646,11 +651,12 @@ event-log = true
         assert!(c.hooks[0].manifest);
         assert_eq!(c.vss_writers, VssWriters::Named(WriterPreset::Strict));
         assert_eq!(c.state_dir, dir);
+        Ok(())
     }
 
     #[test]
-    fn relative_paths_use_the_config_directory() {
-        let dir = std::env::current_dir().unwrap().join("example");
+    fn relative_paths_use_the_config_directory() -> Result<()> {
+        let dir = std::env::current_dir()?.join("example");
         let text = r#"
 [repository]
 url = "rest:https://example.com/repo"
@@ -674,7 +680,7 @@ command = ["pwsh", "-NoProfile"]
 file = "reports/status.json"
 "#;
         let path = dir.join("hodd.toml");
-        let c = Config::parse(text, &path).unwrap();
+        let c = Config::parse(text, &path)?;
         assert_eq!(c.path, path);
         assert_eq!(c.state_dir, dir.join("state"));
         assert_eq!(c.status_file, dir.join("reports/status.json"));
@@ -685,11 +691,12 @@ file = "reports/status.json"
         );
         assert_eq!(c.hooks[0].command.args()[0], "relative-argument");
         assert_eq!(c.hooks[1].command.program(), "pwsh");
+        Ok(())
     }
 
     #[test]
-    fn status_lock_namespace_is_reserved() {
-        let dir = std::env::current_dir().unwrap().join("example");
+    fn status_lock_namespace_is_reserved() -> Result<()> {
+        let dir = std::env::current_dir()?.join("example");
         let base = r#"
 [repository]
 url = "rest:https://example.com/repo"
@@ -704,26 +711,32 @@ paths = ['C:\']
         ] {
             let text =
                 base.replace("PASSWORD", password) + &format!("\n[status]\nfile = \"{status}\"\n");
-            let err = Config::parse(&text, &dir.join("hodd.toml")).unwrap_err();
+            let Err(err) = Config::parse(&text, &dir.join("hodd.toml")) else {
+                panic!("a reserved name should be rejected");
+            };
             assert!(format!("{err:#}").contains("reserved"), "{err:#}");
         }
+        Ok(())
     }
 
     #[test]
-    fn manifest_needs_a_before_snapshot_hook() {
-        let dir = std::env::current_dir().unwrap().join("example");
+    fn manifest_needs_a_before_snapshot_hook() -> Result<()> {
+        let dir = std::env::current_dir()?.join("example");
         let text = EXAMPLE.replace(r#"when = "before-snapshot""#, r#"when = "after-success""#);
-        let err = Config::parse(&text, &dir.join("hodd.toml")).unwrap_err();
+        let Err(err) = Config::parse(&text, &dir.join("hodd.toml")) else {
+            panic!("a manifest on an after-success hook should be rejected");
+        };
         assert!(format!("{err:#}").contains("before-snapshot"), "{err:#}");
+        Ok(())
     }
 
     #[test]
-    fn writer_list_and_errors() {
+    fn writer_list_and_errors() -> Result<()> {
         let t = EXAMPLE.replace(
             r#"vss-writers = "strict""#,
             r#"vss-writers = ["SqlServerWriter"]"#,
         );
-        let c = Config::parse(&t, Path::new("x.toml")).unwrap();
+        let c = Config::parse(&t, Path::new("x.toml"))?;
         assert_eq!(
             c.vss_writers,
             VssWriters::List(vec!["SqlServerWriter".into()])
@@ -751,5 +764,6 @@ paths = ['C:\']
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "zero timeout"
         );
+        Ok(())
     }
 }

@@ -1153,7 +1153,13 @@ impl Run<'_> {
             .stderr(Stdio::inherit());
         let mut child = crate::platform::spawn_contained(&mut command, REAP_TIMEOUT)
             .map_err(|e| (e.error, Worker::from(e.gone), false))?;
-        let mut stdin = child.take_stdin().expect("piped");
+        let Some(mut stdin) = child.take_stdin() else {
+            return Err((
+                std::io::Error::other("worker stdin was not piped"),
+                Worker::from(child.stop(REAP_TIMEOUT)),
+                false,
+            ));
+        };
         if let Err(e) = stdin.write_all(&text) {
             drop(stdin);
             return Err((e, Worker::from(child.stop(REAP_TIMEOUT)), true));
@@ -1205,7 +1211,7 @@ impl Run<'_> {
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
         let outcome = child.supervise(now, limit, REAP_TIMEOUT, || {
-            self.drain(&rx, &mut started, &mut fatal)
+            self.drain(&rx, &mut started, &mut fatal);
         });
         let mut exit_status = None;
         let mut stop = None;
@@ -1683,7 +1689,7 @@ mod diagnostics {
         pub(super) fn journal_lines_omitted(&mut self, count: usize) {
             if count > 0 {
                 log::warn!("{count} more unreadable journal lines not described");
-                self.omitted_journal_lines += count as u64;
+                self.omitted_journal_lines += u64::try_from(count).unwrap_or(u64::MAX);
             }
         }
 
@@ -1759,14 +1765,14 @@ mod tests {
     }
 
     #[test]
-    fn reader_decodes_lines_and_an_unterminated_last_one() {
+    fn reader_decodes_lines_and_an_unterminated_last_one() -> anyhow::Result<()> {
         let warning = Msg::Warning {
             message: "w".into(),
         };
         let input = format!(
             "{}\r\n{}",
-            serde_json::to_string(&Msg::Started {}).unwrap(),
-            serde_json::to_string(&warning).unwrap()
+            serde_json::to_string(&Msg::Started {})?,
+            serde_json::to_string(&warning)?
         )
         .into_bytes();
         for capacity in [3, 8192] {
@@ -1780,11 +1786,12 @@ mod tests {
         let (clean, msgs) = read_all(b"not json\n".to_vec(), 8192);
         assert!(!clean);
         assert!(msgs.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn reader_skips_an_over_long_line_and_reads_the_next() {
-        let started = serde_json::to_string(&Msg::Started {}).unwrap();
+    fn reader_skips_an_over_long_line_and_reads_the_next() -> anyhow::Result<()> {
+        let started = serde_json::to_string(&Msg::Started {})?;
         let mut input = vec![b'x'; FRAME_MAX + 1];
         input.push(b'\n');
         input.extend_from_slice(started.as_bytes());
@@ -1795,6 +1802,7 @@ mod tests {
             assert!(!clean);
             assert!(matches!(msgs[..], [Msg::Started {}]), "{msgs:?}");
         }
+        Ok(())
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn opts() -> SnapshotOptions {
 
 fn temp_root() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vss-fixture");
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
     dir
 }
 
@@ -35,19 +35,24 @@ fn exclusive_file_reads_frozen_content() {
     use std::os::windows::fs::OpenOptionsExt;
     let root = temp_root();
     let file = root.join("locked.txt");
-    std::fs::write(&file, b"frozen").unwrap();
+    std::fs::write(&file, b"frozen").expect("write the fixture file");
     let mut held = std::fs::OpenOptions::new()
         .write(true)
         .share_mode(0)
         .open(&file)
-        .unwrap();
+        .expect("hold the file open exclusively");
     let set = SnapshotSet::for_paths(&[&root], &opts()).expect("create");
-    held.write_all(b"-changed-after").unwrap();
-    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).unwrap() else {
+    held.write_all(b"-changed-after")
+        .expect("write through the held handle");
+    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("the file resolves")
+    else {
         panic!("not resolved into the shadow");
     };
-    assert_eq!(std::fs::read(&shadow).unwrap(), b"frozen");
-    let n = set.snapshots().len() as i32;
+    assert_eq!(
+        std::fs::read(&shadow).expect("read the shadow copy"),
+        b"frozen"
+    );
+    let n = i32::try_from(set.snapshots().len()).expect("snapshot count fits i32");
     let done = set.complete(std::time::Instant::now() + std::time::Duration::from_secs(300));
     done.notify.expect("BackupComplete");
     assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
@@ -87,7 +92,7 @@ fn two_hop_mount_resolves_to_child_shadow() {
     let set = SnapshotSet::for_paths(&[&dir], &opts()).expect("create");
     assert!(set.snapshots().len() >= 3);
     let inner = dir.join("v1").join("v2").join("probe.txt");
-    match set.map().resolve_path(&inner).unwrap() {
+    match set.map().resolve_path(&inner).expect("the probe resolves") {
         ResolvedPath::Shadow(p) => assert!(std::fs::metadata(p).is_ok()),
         other => panic!("{other:?}"),
     }

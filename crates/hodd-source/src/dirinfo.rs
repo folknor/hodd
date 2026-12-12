@@ -58,9 +58,14 @@ pub(crate) mod tests {
         // Entries are 8-byte aligned in real buffers.
         let size = (FILE_NAME + len).div_ceil(8) * 8;
         let mut e = vec![0u8; size];
-        let next = if last { 0 } else { size as u32 };
+        let next = if last {
+            0
+        } else {
+            u32::try_from(size).expect("test entry fits u32")
+        };
         e[NEXT_ENTRY_OFFSET..4].copy_from_slice(&next.to_le_bytes());
-        e[FILE_NAME_LENGTH..FILE_NAME_LENGTH + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        let len = u32::try_from(len).expect("test name fits u32");
+        e[FILE_NAME_LENGTH..FILE_NAME_LENGTH + 4].copy_from_slice(&len.to_le_bytes());
         for (i, c) in name.iter().enumerate() {
             e[FILE_NAME + 2 * i..FILE_NAME + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
         }

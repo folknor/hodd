@@ -3,8 +3,9 @@ name = "hodd-vss"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-# See docs/design-vss.md §2.1: 1.85 (windows-core's and windows-sys's MSRV) is the target, but it is not
-# claimed until a package-scoped Windows build with 1.85 has passed.
+# No MSRV is claimed. windows-core's and windows-sys's MSRV is 1.85 (docs/design-vss.md §2.1), but
+# this crate uses `cast_signed`/`cast_unsigned` (Rust 1.87), and nothing is claimed until a
+# package-scoped Windows build with the claimed version has passed.
 description = "Windows Volume Shadow Copy (VSS) requester: writer-coordinated snapshots"
 
 [features]
@@ -39,3 +40,6 @@ windows-sys = { workspace = true, features = [
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
+
+[lints]
+workspace = true

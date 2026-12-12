@@ -468,21 +468,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn last_line_wins_and_torn_lines_skipped() {
-        let d = tempfile::tempdir().unwrap();
+    fn last_line_wins_and_torn_lines_skipped() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.append(&Entry::new("a", State::Started)).unwrap();
-        j.append(&Entry::new("b", State::Started)).unwrap();
+        j.append(&Entry::new("a", State::Started))?;
+        j.append(&Entry::new("b", State::Started))?;
         let mut done = Entry::new("a", State::Committed);
         done.quality = Some(Quality::Complete);
         done.snapshot_id = Some("s1".into());
-        j.append(&done).unwrap();
-        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(b"{\"run_id\":\"c\",\"sta").unwrap();
-        j.append(&Entry::new("d", State::Not)).unwrap();
-        let read = j.latest().unwrap();
+        j.append(&done)?;
+        let mut f = OpenOptions::new().append(true).open(&p)?;
+        f.write_all(b"{\"run_id\":\"c\",\"sta")?;
+        j.append(&Entry::new("d", State::Not))?;
+        let read = j.latest()?;
         assert_eq!(read.warnings.len(), 1);
         assert!(read.warnings[0].starts_with("journal line 4 unreadable:"));
         let l = read.entries;
@@ -490,157 +490,166 @@ mod tests {
         assert_eq!(l[2].run_id, "d");
         assert!(l[0].is_good());
         assert!(l[1].is_unresolved());
+        Ok(())
     }
 
     #[test]
-    fn unreadable_lines_beyond_the_sample_are_counted() {
-        let d = tempfile::tempdir().unwrap();
+    fn unreadable_lines_beyond_the_sample_are_counted() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.append(&Entry::new("a", State::Started)).unwrap();
-        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        j.append(&Entry::new("a", State::Started))?;
+        let mut f = OpenOptions::new().append(true).open(&p)?;
         for _ in 0..WARNING_SAMPLE + 5 {
-            f.write_all(b"garbage\n").unwrap();
+            f.write_all(b"garbage\n")?;
         }
-        let read = j.latest().unwrap();
+        let read = j.latest()?;
         assert_eq!(read.warnings.len(), WARNING_SAMPLE);
         assert_eq!(read.omitted_warnings, 5);
         assert!(read.damaged());
         assert_eq!(read.entries.len(), 1);
         assert_eq!(read.lines, WARNING_SAMPLE + 6);
+        Ok(())
     }
 
     #[test]
-    fn compaction_keeps_unresolved_and_good_runs_in_order() {
-        let d = tempfile::tempdir().unwrap();
+    fn compaction_keeps_unresolved_and_good_runs_in_order() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("runs.jsonl");
         #[expect(clippy::disallowed_methods, reason = "test fixture name")]
         let leftover = d
             .path()
             .join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
-        std::fs::write(&leftover, b"x").unwrap();
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        std::fs::write(&leftover, b"x")?;
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         let good = |id: &str| {
             let mut e = Entry::new(id, State::Committed);
             e.quality = Some(Quality::Complete);
             e
         };
-        j.append(&Entry::new("old-good", State::Started)).unwrap();
-        j.append(&good("old-good")).unwrap();
-        j.append(&Entry::new("open", State::Started)).unwrap();
-        j.bind("repo-a").unwrap();
+        j.append(&Entry::new("old-good", State::Started))?;
+        j.append(&good("old-good"))?;
+        j.append(&Entry::new("open", State::Started))?;
+        j.bind("repo-a")?;
         // Below the slack nothing is rewritten.
-        assert!(!j.compact(None, "new-good").unwrap());
+        assert!(!j.compact(None, "new-good")?);
         for n in 0..COMPACT_SLACK {
             let id = format!("not-{n}");
-            j.append(&Entry::new(&id, State::Started)).unwrap();
-            j.append(&Entry::new(&id, State::Not)).unwrap();
+            j.append(&Entry::new(&id, State::Started))?;
+            j.append(&Entry::new(&id, State::Not))?;
         }
         let mut partial = Entry::new("partial", State::Committed);
         partial.quality = Some(Quality::Partial);
-        j.append(&partial).unwrap();
-        j.append(&good("new-good")).unwrap();
-        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(b"torn\n").unwrap();
-        assert!(j.compact(None, "new-good").unwrap());
-        let read = j.latest().unwrap();
+        j.append(&partial)?;
+        j.append(&good("new-good"))?;
+        let mut f = OpenOptions::new().append(true).open(&p)?;
+        f.write_all(b"torn\n")?;
+        assert!(j.compact(None, "new-good")?);
+        let read = j.latest()?;
         assert!(read.warnings.is_empty());
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
         assert_eq!(ids, ["old-good", "open", "new-good"]);
         assert_eq!(read.lines, 4);
         assert_eq!(read.repositories, ["repo-a"]);
-        let text = std::fs::read_to_string(&p).unwrap();
+        let text = std::fs::read_to_string(&p)?;
         assert!(text.starts_with("{\"repository\":\"repo-a\"}\n"), "{text}");
         assert!(!leftover.exists());
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(d.path())?.count(), 2);
+        Ok(())
     }
 
     /// With a complete listing, a good run whose snapshot is gone is dropped unless it
     /// is the newest good run or the current one.
     #[test]
-    fn compaction_prunes_good_runs_missing_from_a_complete_listing() {
-        let d = tempfile::tempdir().unwrap();
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+    fn compaction_prunes_good_runs_missing_from_a_complete_listing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.bind("repo-a").unwrap();
+        j.bind("repo-a")?;
         let good = |id: &str| {
             let mut e = Entry::new(id, State::Committed);
             e.quality = Some(Quality::Complete);
             e
         };
         for id in ["forgotten", "listed", "current", "newest"] {
-            j.append(&good(id)).unwrap();
+            j.append(&good(id))?;
         }
         for n in 0..COMPACT_SLACK {
-            j.append(&Entry::new(&format!("not-{n}"), State::Not))
-                .unwrap();
+            j.append(&Entry::new(&format!("not-{n}"), State::Not))?;
         }
         let listed: BTreeSet<String> = ["listed".to_string()].into();
-        assert!(j.compact(Some(&listed), "current").unwrap());
-        let read = j.latest().unwrap();
+        assert!(j.compact(Some(&listed), "current")?);
+        let read = j.latest()?;
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
         assert_eq!(ids, ["listed", "current", "newest"]);
         assert_eq!(read.repositories, ["repo-a"]);
+        Ok(())
     }
 
     /// The binding is the first line, so no prefix of a bound journal reads as unbound.
     #[test]
-    fn binding_is_written_first_and_keeps_earlier_runs() {
-        let d = tempfile::tempdir().unwrap();
+    fn binding_is_written_first_and_keeps_earlier_runs() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.append(&Entry::new("before", State::Started)).unwrap();
-        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(b"{\"run_id\":\"torn").unwrap();
-        j.bind("repo-a").unwrap();
-        j.append(&Entry::new("after", State::Started)).unwrap();
-        let text = std::fs::read_to_string(&p).unwrap();
+        j.append(&Entry::new("before", State::Started))?;
+        let mut f = OpenOptions::new().append(true).open(&p)?;
+        f.write_all(b"{\"run_id\":\"torn")?;
+        j.bind("repo-a")?;
+        j.append(&Entry::new("after", State::Started))?;
+        let text = std::fs::read_to_string(&p)?;
         assert!(text.starts_with("{\"repository\":\"repo-a\"}\n"), "{text}");
-        let read = j.latest().unwrap();
+        let read = j.latest()?;
         assert_eq!(read.repositories, ["repo-a"]);
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
         assert_eq!(ids, ["before", "after"]);
         assert_eq!(read.warnings.len(), 1);
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(d.path())?.count(), 2);
+        Ok(())
     }
 
     #[test]
-    fn differing_bindings_are_reported_not_merged() {
-        let d = tempfile::tempdir().unwrap();
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+    fn differing_bindings_are_reported_not_merged() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.bind("repo-a").unwrap();
-        j.bind("repo-a").unwrap();
-        assert_eq!(j.latest().unwrap().repositories, ["repo-a"]);
-        j.bind("repo-b").unwrap();
-        let read = j.latest().unwrap();
+        j.bind("repo-a")?;
+        j.bind("repo-a")?;
+        assert_eq!(j.latest()?.repositories, ["repo-a"]);
+        j.bind("repo-b")?;
+        let read = j.latest()?;
         assert_eq!(read.repositories, ["repo-b", "repo-a"]);
         assert!(read.entries.is_empty());
+        Ok(())
     }
 
     /// A trusted binding is confirmed by syncing the state directory, and a directory that
     /// cannot be synced is an error rather than a silent pass.
     #[cfg(unix)]
     #[test]
-    fn confirming_a_binding_syncs_the_state_directory() {
+    fn confirming_a_binding_syncs_the_state_directory() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let d = tempfile::tempdir()?;
+        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
-        j.bind("repo-a").unwrap();
-        j.confirm_binding().unwrap();
+        j.bind("repo-a")?;
+        j.confirm_binding()?;
         let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
-        mode(0o300).unwrap();
+        mode(0o300)?;
         // Privileged users open the directory regardless; nothing to observe then.
         let unreadable = std::fs::File::open(d.path()).is_err();
         let confirmed = j.confirm_binding();
-        mode(0o700).unwrap();
+        mode(0o700)?;
         if unreadable {
-            let err = format!("{:#}", confirmed.unwrap_err());
+            let err = format!(
+                "{:#}",
+                confirmed.err().context("confirm_binding must fail")?
+            );
             assert!(err.contains("syncing the directory"), "{err}");
         }
+        Ok(())
     }
 }

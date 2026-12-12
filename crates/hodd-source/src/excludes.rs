@@ -386,14 +386,13 @@ mod tests {
         }
     }
 
-    fn set(presets: &[&str], globs: &[&str]) -> ExcludeSet {
+    fn set(presets: &[&str], globs: &[&str]) -> Result<ExcludeSet, ExcludeError> {
         ExcludeSet::compile(&ExcludeRules {
-            presets: presets.iter().map(|s| s.to_string()).collect(),
-            globs: globs.iter().map(|s| s.to_string()).collect(),
+            presets: presets.iter().map(|&s| s.to_owned()).collect(),
+            globs: globs.iter().map(|&s| s.to_owned()).collect(),
             host_paths: host_paths(),
             ..ExcludeRules::default()
         })
-        .unwrap()
     }
 
     fn hit(s: &ExcludeSet, p: &str) -> bool {
@@ -401,8 +400,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_system_preset() {
-        let s = set(&["windows-system"], &[]);
+    fn windows_system_preset() -> anyhow::Result<()> {
+        let s = set(&["windows-system"], &[])?;
         assert!(hit(&s, r"C:\pagefile.sys"));
         assert!(hit(&s, r"D:\PAGEFILE.SYS"));
         assert!(hit(&s, r"E:\Win[Server]\WinSxS"));
@@ -424,11 +423,12 @@ mod tests {
         assert!(!hit(&s, r"E:\Win[Server]\TempX"));
         assert!(!hit(&s, r"C:\Windows\Temp"));
         assert!(!hit(&s, r"E:\WinS\Temp"));
+        Ok(())
     }
 
     #[test]
-    fn user_caches_and_onedrive() {
-        let s = set(&["user-caches", "onedrive"], &[]);
+    fn user_caches_and_onedrive() -> anyhow::Result<()> {
+        let s = set(&["user-caches", "onedrive"], &[])?;
         assert!(hit(&s, r"D:\Local Profiles\anna\AppData\Local\Temp"));
         assert!(hit(
             &s,
@@ -446,10 +446,11 @@ mod tests {
             !hit(&s, r"D:\Local Profiles\anna\x\AppData\Local\Temp"),
             "* is one level"
         );
+        Ok(())
     }
 
     #[test]
-    fn unusable_host_paths_keep_only_host_independent_patterns() {
+    fn unusable_host_paths_keep_only_host_independent_patterns() -> anyhow::Result<()> {
         for path in [None, Some(r"Users"), Some(r"C:\"), Some(r"C:\Users\..")] {
             let s = ExcludeSet::compile(&ExcludeRules {
                 presets: [WINDOWS_SYSTEM_PRESET, "user-caches", "onedrive"]
@@ -461,27 +462,28 @@ mod tests {
                     profile_image_paths: path.into_iter().map(str::to_owned).collect(),
                 },
                 ..ExcludeRules::default()
-            })
-            .unwrap();
+            })?;
             assert_eq!(s.patterns().len(), WINDOWS_SYSTEM.len());
             assert!(hit(&s, r"C:\pagefile.sys"));
             assert!(!hit(&s, r"C:\Windows\Temp"));
             assert!(!hit(&s, r"C:\Users\anna\OneDrive - Firma"));
         }
+        Ok(())
     }
 
     #[test]
-    fn pst_and_sql_any_depth() {
-        let s = set(&["pst", "sql-data"], &[]);
+    fn pst_and_sql_any_depth() -> anyhow::Result<()> {
+        let s = set(&["pst", "sql-data"], &[])?;
         assert!(hit(&s, r"C:\a.pst"));
         assert!(hit(&s, r"C:\Users\x\Documents\Outlook\Mail.PST"));
         assert!(hit(&s, r"D:\SQL\Data\Timpex.mdf"));
         assert!(hit(&s, r"D:\SQL\Log\Timpex_log.LDF"));
         assert!(!hit(&s, r"D:\HoddStage\sql\Timpex.bak"));
+        Ok(())
     }
 
     #[test]
-    fn matching_and_is_excluded_share_the_key_for_presets() {
+    fn matching_and_is_excluded_share_the_key_for_presets() -> anyhow::Result<()> {
         for preset in PRESETS {
             let name = preset.name;
             let s = ExcludeSet::compile(&ExcludeRules {
@@ -492,8 +494,7 @@ mod tests {
                     ..ExcludeHostPaths::default()
                 },
                 ..ExcludeRules::default()
-            })
-            .unwrap();
+            })?;
             assert!(!s.patterns().is_empty(), "preset {name}");
             for entry in s.patterns() {
                 let pattern = &entry.1;
@@ -510,59 +511,64 @@ mod tests {
                 assert!(s.is_excluded(path), "{name}: {pattern} missed {sample}");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn user_globs_absolute_and_relative() {
-        let s = set(&[], &[r"D:\Timpex\Temp\**", r"D:\Timpex\Temp", "*.tmp"]);
+    fn user_globs_absolute_and_relative() -> anyhow::Result<()> {
+        let s = set(&[], &[r"D:\Timpex\Temp\**", r"D:\Timpex\Temp", "*.tmp"])?;
         assert!(hit(&s, r"D:\Timpex\Temp"));
         assert!(hit(&s, r"d:\timpex\temp\a\b"));
         assert!(hit(&s, r"C:\x\y.TMP"));
         assert!(!hit(&s, r"C:\Timpex\Temp"));
+        Ok(())
     }
 
     #[test]
-    fn unix_shaped_paths_for_linux_tests() {
-        let s = set(&["windows-system"], &["/orig/skip"]);
+    fn unix_shaped_paths_for_linux_tests() -> anyhow::Result<()> {
+        let s = set(&["windows-system"], &["/orig/skip"])?;
         assert!(!s.is_excluded(Path::new("/orig/a/pagefile.sys")));
         assert!(s.is_excluded(Path::new("/orig/skip")));
         assert!(!s.is_excluded(Path::new("/orig/keep")));
+        Ok(())
     }
 
     #[test]
-    fn unknown_preset_is_an_error() {
+    fn unknown_preset_is_an_error() -> anyhow::Result<()> {
         let r = ExcludeSet::compile(&ExcludeRules {
             presets: vec!["nope".into()],
             ..ExcludeRules::default()
         });
         assert!(matches!(r, Err(ExcludeError::UnknownPreset(_))));
+        Ok(())
     }
 
     #[test]
-    fn wire_excludes_validate_and_keep_the_matcher() {
+    fn wire_excludes_validate_and_keep_the_matcher() -> anyhow::Result<()> {
         let rules = ExcludeRules {
             globs: vec!["*.tmp".into()],
             ..ExcludeRules::default()
         };
-        let validated = ValidatedExcludes::try_from(rules.clone()).unwrap();
-        let wire = serde_json::to_value(&validated).unwrap();
-        assert_eq!(wire, serde_json::to_value(&rules).unwrap());
-        let received: ValidatedExcludes = serde_json::from_value(wire).unwrap();
+        let validated = ValidatedExcludes::try_from(rules.clone())?;
+        let wire = serde_json::to_value(&validated)?;
+        assert_eq!(wire, serde_json::to_value(&rules)?);
+        let received: ValidatedExcludes = serde_json::from_value(wire)?;
         assert_eq!(received.rules(), &rules);
         assert!(hit(&received.into_set(), r"D:\Shares\cache.tmp"));
         assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"globs":["["]}"#).is_err());
         assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"presets":["nope"]}"#).is_err());
+        Ok(())
     }
 
     #[test]
-    fn marker() {
+    fn marker() -> anyhow::Result<()> {
         let s = ExcludeSet::compile(&ExcludeRules {
             if_present: vec![".nobackup".into()],
             ..ExcludeRules::default()
-        })
-        .unwrap();
+        })?;
         let names = [std::ffi::OsStr::new("a"), std::ffi::OsStr::new(".NoBackup")];
         assert!(s.excluded_by_marker(names.into_iter()));
         assert!(!s.excluded_by_marker([std::ffi::OsStr::new("a")].into_iter()));
+        Ok(())
     }
 }

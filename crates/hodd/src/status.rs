@@ -361,8 +361,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_read_roundtrip() {
-        let d = tempfile::tempdir().unwrap();
+    fn write_read_roundtrip() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
         let mut s = Status::new(
             Some("db".into()),
@@ -375,24 +375,24 @@ mod tests {
         s.quality = Some(crate::journal::Quality::Partial);
         s.snapshot_id = Some("s".into());
         s.errors.push("e".into());
-        write(&p, &s).unwrap();
-        write(&p, &s).unwrap();
-        assert_eq!(read(&p).unwrap(), s);
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        write(&p, &s)?;
+        write(&p, &s)?;
+        assert_eq!(read(&p)?, s);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
         assert_eq!(v["commit"], "committed");
         assert_eq!(v["quality"], "partial");
         assert_eq!(v["vss"], "off");
         assert_eq!(v["version"], STATUS_VERSION);
         assert_eq!(v["cleanup"], "ok");
         assert!(v.get("vss_release").is_none());
+        Ok(())
     }
 
     #[test]
-    fn failed_replace_removes_temporary_status() {
-        let d = tempfile::tempdir().unwrap();
+    fn failed_replace_removes_temporary_status() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
-        std::fs::create_dir(&p).unwrap();
+        std::fs::create_dir(&p)?;
         let s = Status::new(
             Some("db".into()),
             "r".into(),
@@ -402,20 +402,20 @@ mod tests {
             Commit::Committed,
         );
 
-        let err = write(&p, &s).unwrap_err();
+        let err = write(&p, &s).err().context("write must fail")?;
         assert!(err.to_string().contains("replacing"), "{err:#}");
         assert!(p.is_dir());
-        let mut names: Vec<_> = std::fs::read_dir(d.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        let mut names = std::fs::read_dir(d.path())?
+            .map(|e| e.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
         names.sort();
         assert_eq!(names, [LOCK_NAME, "status.json"]);
+        Ok(())
     }
 
     #[test]
-    fn write_sweeps_only_its_own_leftover_temporaries() {
-        let d = tempfile::tempdir().unwrap();
+    fn write_sweeps_only_its_own_leftover_temporaries() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
         let leftover = format!("{TEMP_PREFIX}{}", uuid::Uuid::nil().hyphenated());
         let kept = [
@@ -425,32 +425,34 @@ mod tests {
             ".runs.jsonl.tmp-00000000-0000-0000-0000-000000000000".to_string(),
             ".status.json.tmp-00000000-0000-0000-0000-000000000000".to_string(),
         ];
-        std::fs::write(d.path().join(&leftover), "").unwrap();
+        std::fs::write(d.path().join(&leftover), "")?;
         for k in &kept {
-            std::fs::write(d.path().join(k), "").unwrap();
+            std::fs::write(d.path().join(k), "")?;
         }
         let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
-        write(&p, &s).unwrap();
+        write(&p, &s)?;
         assert!(!d.path().join(&leftover).exists());
         for k in &kept {
             assert!(d.path().join(k).exists(), "{k}");
         }
+        Ok(())
     }
 
     #[test]
-    fn write_waits_for_the_status_lock_and_then_fails() {
-        let d = tempfile::tempdir().unwrap();
+    fn write_waits_for_the_status_lock_and_then_fails() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
-        let held = lock_status_dir(d.path()).unwrap();
+        let held = lock_status_dir(d.path())?;
         let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
-        let err = write(&p, &s).unwrap_err();
+        let err = write(&p, &s).err().context("write must fail")?;
         assert!(
             err.to_string().contains("held by another writer"),
             "{err:#}"
         );
         assert!(!p.exists());
         drop(held);
-        write(&p, &s).unwrap();
+        write(&p, &s)?;
+        Ok(())
     }
 
     #[test]
@@ -462,15 +464,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unknown_version_before_reading_fields() {
-        let d = tempfile::tempdir().unwrap();
+    fn refuses_unknown_version_before_reading_fields() -> Result<()> {
+        let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
         let version = STATUS_VERSION + 1;
-        std::fs::write(&p, format!(r#"{{"version":{version}}}"#)).unwrap();
-        let err = read(&p).unwrap_err().to_string();
+        std::fs::write(&p, format!(r#"{{"version":{version}}}"#))?;
+        let err = read(&p).err().context("read must fail")?.to_string();
         assert!(
             err.contains(&format!("unsupported status version {version}")),
             "{err}"
         );
+        Ok(())
     }
 }

@@ -1410,18 +1410,27 @@ mod tests {
     }
 
     #[test]
-    fn bounded_body_reads_only_one_byte_past_the_limit() {
+    fn bounded_body_reads_only_one_byte_past_the_limit() -> anyhow::Result<()> {
         let mut input = &b"abcdef"[..];
         let mut body = BoundedBody::new(&mut input, 3, Duration::from_secs(1));
-        assert_eq!(body.read_chunk().unwrap(), 4);
+        assert_eq!(body.read_chunk()?, 4);
         assert_eq!(&body.chunk[..4], b"abcd");
         assert!(body.over_limit());
-        assert_eq!(body.read_chunk().unwrap(), 0);
+        assert_eq!(body.read_chunk()?, 0);
         assert_eq!(input, b"ef");
+        Ok(())
+    }
+
+    /// The error of a result that must be one, without `unwrap_err`.
+    fn unwrap_error<T: std::fmt::Debug, E>(result: Result<T, E>) -> E {
+        match result {
+            Err(err) => err,
+            Ok(value) => panic!("expected an error, got {value:?}"),
+        }
     }
 
     #[test]
-    fn bounded_body_retries_interrupted_reads_and_counts_only_bytes_read() {
+    fn bounded_body_retries_interrupted_reads_and_counts_only_bytes_read() -> anyhow::Result<()> {
         struct InterruptOnce(Option<&'static [u8]>);
 
         impl Read for InterruptOnce {
@@ -1437,10 +1446,11 @@ mod tests {
         }
 
         let mut body = BoundedBody::new(InterruptOnce(None), 3, Duration::from_secs(1));
-        assert_eq!(body.read_chunk().unwrap(), 3);
-        assert_eq!(body.read_chunk().unwrap(), 0);
+        assert_eq!(body.read_chunk()?, 3);
+        assert_eq!(body.read_chunk()?, 0);
         assert_eq!(body.total, 3);
         assert!(!body.over_limit());
+        Ok(())
     }
 
     #[test]
@@ -1449,7 +1459,7 @@ mod tests {
         let mut body = BoundedBody::new(std::io::empty(), 0, timeout);
         body.start -= timeout * 2;
         assert_eq!(
-            body.check_deadline().unwrap_err().kind(),
+            unwrap_error(body.check_deadline()).kind(),
             std::io::ErrorKind::TimedOut
         );
     }
@@ -1489,17 +1499,17 @@ mod tests {
 
     /// One-shot HTTP server answering every request with the raw `reply`.
     fn serve(reply: String) -> (String, mpsc::Receiver<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream.expect("accept a connection");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
                 let mut lines = Vec::new();
                 loop {
                     let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 {
+                    if reader.read_line(&mut line).expect("read a request line") == 0 {
                         break;
                     }
                     let line = line.trim_end().to_ascii_lowercase();
@@ -1511,7 +1521,7 @@ mod tests {
                 let len = lines
                     .iter()
                     .find_map(|h| h.strip_prefix("content-length: "))
-                    .map_or(0, |l| l.parse().unwrap());
+                    .map_or(0, |l| l.parse().expect("a numeric content-length"));
                 _ = std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink());
                 _ = tx.send(lines);
                 _ = stream.write_all(reply.as_bytes());
@@ -1540,7 +1550,9 @@ mod tests {
             let (url, rx) = server(status);
             let (warnings_tx, warnings_rx) = mpsc::channel();
             let read_warnings: ReadWarningSink = std::sync::Arc::new(move |warning| {
-                warnings_tx.send(warning).unwrap();
+                warnings_tx
+                    .send(warning)
+                    .expect("the receiver outlives the sink");
             });
             assert_eq!(
                 probe_config(&url, &options, Some(&read_warnings), None),
@@ -1555,13 +1567,13 @@ mod tests {
     }
 
     #[test]
-    fn append_only_403_on_write_is_not_retried() {
+    fn append_only_403_on_write_is_not_retried() -> anyhow::Result<()> {
         let (url, rx) = server("403 Forbidden");
         let opts = RestOptions {
             retry: 3,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).unwrap();
+        let be = RestBackend::new(&url, &opts, None)?;
         let mut content = BytesList::from(vec![1u8; 1000]);
         content.add(Bytes::from(vec![2u8; 24]));
         assert!(
@@ -1572,6 +1584,7 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0][0].starts_with("post /repo/snapshots/"));
         assert!(reqs[0].iter().any(|h| h == "content-length: 1024"));
+        Ok(())
     }
 
     /// Reads 4 bytes at offset 2 from a server sending `reply`; returns the result and the
@@ -1582,19 +1595,19 @@ mod tests {
             retry: 2,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).unwrap();
+        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
         let read = be.read_partial(FileType::Pack, &Id::default(), 2, 4);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
     }
 
     #[test]
-    fn read_partial_takes_only_the_requested_range() {
+    fn read_partial_takes_only_the_requested_range() -> anyhow::Result<()> {
         let (read, reqs) = read_range(
             "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
              content-length: 4\r\nconnection: close\r\n\r\ncdef",
         );
-        assert_eq!(read.unwrap(), Bytes::from_static(b"cdef"));
+        assert_eq!(read?, Bytes::from_static(b"cdef"));
         assert_eq!(reqs, 1);
 
         // A total of `*`, the unit in any case and no Content-Length (body ends at close)
@@ -1603,7 +1616,7 @@ mod tests {
             "HTTP/1.1 206 Partial Content\r\ncontent-range: Bytes 2-5/*\r\n\
              connection: close\r\n\r\ncdef",
         );
-        assert_eq!(read.unwrap(), Bytes::from_static(b"cdef"));
+        assert_eq!(read?, Bytes::from_static(b"cdef"));
 
         // Each of these is a complete reply that is not the range, refused without retry.
         for reply in [
@@ -1651,6 +1664,7 @@ mod tests {
             assert!(read.is_err(), "{reply}");
             assert_eq!(reqs, 1, "{reply}");
         }
+        Ok(())
     }
 
     /// Reads a whole file from a server sending `reply`; returns the result and the number
@@ -1670,14 +1684,14 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).unwrap();
+        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
         let read = read(&be);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
     }
 
     #[test]
-    fn read_full_at_most_refuses_a_longer_file_unread() {
+    fn read_full_at_most_refuses_a_longer_file_unread() -> anyhow::Result<()> {
         let at_most = |reply: &str, limit| {
             read_file_with(reply, |be| {
                 be.read_full_at_most(FileType::Pack, &Id::default(), limit)
@@ -1685,16 +1699,17 @@ mod tests {
         };
         let ok = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd";
         // a ceiling, not an expected size: a shorter file is fine
-        assert_eq!(at_most(ok, 4).0.unwrap(), Bytes::from_static(b"abcd"));
-        assert_eq!(at_most(ok, 10).0.unwrap(), Bytes::from_static(b"abcd"));
+        assert_eq!(at_most(ok, 4).0?, Bytes::from_static(b"abcd"));
+        assert_eq!(at_most(ok, 10).0?, Bytes::from_static(b"abcd"));
         // a longer Content-Length is refused, not retried
         let (read, reqs) = at_most(ok, 3);
-        assert!(read.unwrap_err().is_code(FILE_TOO_LARGE));
+        assert!(unwrap_error(read).is_code(FILE_TOO_LARGE));
         assert_eq!(reqs, 1);
         // without a Content-Length the ceiling bounds the body
         let (read, reqs) = at_most("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcd", 3);
-        assert!(read.unwrap_err().is_code(FILE_TOO_LARGE));
+        assert!(unwrap_error(read).is_code(FILE_TOO_LARGE));
         assert_eq!(reqs, 1);
+        Ok(())
     }
 
     /// Records what [`ReadBackend::read_full_into`] hands it.
@@ -1717,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn read_full_into_streams_with_a_restart_per_attempt() {
+    fn read_full_into_streams_with_a_restart_per_attempt() -> anyhow::Result<()> {
         let into = |reply: &str| {
             let mut sink = Recorder::default();
             let (read, reqs) = read_file_with(reply, |be| {
@@ -1727,7 +1742,7 @@ mod tests {
         };
         let (read, reqs, sink) =
             into("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd");
-        read.unwrap();
+        read?;
         assert_eq!((reqs, sink.restarts, &sink.data[..]), (1, 1, &b"abcd"[..]));
         // a broken-off body is retried, each attempt starting the sink over
         let (read, reqs, sink) =
@@ -1741,18 +1756,19 @@ mod tests {
         );
         assert!(read.is_err());
         assert_eq!(sink.restarts, 0);
+        Ok(())
     }
 
     #[test]
-    fn read_full_takes_only_the_file() {
+    fn read_full_takes_only_the_file() -> anyhow::Result<()> {
         let (read, reqs) =
             read_file("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nabcd");
-        assert_eq!(read.unwrap(), Bytes::from_static(b"abcd"));
+        assert_eq!(read?, Bytes::from_static(b"abcd"));
         assert_eq!(reqs, 1);
 
         // No Content-Length: the body ends at close.
         let (read, _) = read_file("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcd");
-        assert_eq!(read.unwrap(), Bytes::from_static(b"abcd"));
+        assert_eq!(read?, Bytes::from_static(b"abcd"));
 
         // Complete replies that are not the file, refused without retry.
         for reply in [
@@ -1772,6 +1788,7 @@ mod tests {
             read_file("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nabcd");
         assert!(read.is_err());
         assert_eq!(reqs, 3);
+        Ok(())
     }
 
     /// Lists snapshots from a server answering every request with `reply` (a 200 with
@@ -1791,24 +1808,24 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).unwrap();
+        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
         let listed = be.list_with_size(FileType::Snapshot);
         let reqs: Vec<_> = rx.try_iter().collect();
         (listed, reqs.len())
     }
 
     #[test]
-    fn listing_is_bounded() {
+    fn listing_is_bounded() -> anyhow::Result<()> {
         let id = "ab".repeat(32);
         let (listed, reqs) = list(&format!(
             r#" [{{"name":"{id}","size":7,"extra":[{{"a":"b"}}]}},{{"name":"x","size":1}}] "#
         ));
-        assert_eq!(listed.unwrap(), vec![(id.parse().unwrap(), 7)]);
+        assert_eq!(listed?, vec![(id.parse::<Id>()?, 7)]);
         assert_eq!(reqs, 1);
-        assert_eq!(list("null").0.unwrap(), vec![]);
+        assert_eq!(list("null").0?, vec![]);
         // No Content-Length: the body ends at close.
         let (listed, _) = list("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[]");
-        assert_eq!(listed.unwrap(), vec![]);
+        assert_eq!(listed?, vec![]);
 
         // Refused without retry: a long string, deep nesting, not a listing, a coded or
         // partial reply.
@@ -1838,6 +1855,7 @@ mod tests {
             assert!(listed.is_err(), "{reply}");
             assert_eq!(reqs, 2, "{reply}");
         }
+        Ok(())
     }
 
     /// Publishes `abcd` to a server answering every request with `reply` (so the POST
@@ -1848,7 +1866,7 @@ mod tests {
             retry: 0,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).unwrap();
+        let be = RestBackend::new(&url, &opts, None)?;
         be.write_new(
             FileType::Snapshot,
             &Id::default(),
@@ -1857,74 +1875,76 @@ mod tests {
     }
 
     #[test]
-    fn read_back_compares_without_buffering_more() {
+    fn read_back_compares_without_buffering_more() -> anyhow::Result<()> {
         let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}");
-        publish(&ok("abcd")).unwrap();
+        publish(&ok("abcd"))?;
         // Longer, shorter or other bytes are another file.
         for body in ["abcde", "abc", "abxd", ""] {
-            let err = publish(&ok(body)).unwrap_err();
+            let err = unwrap_error(publish(&ok(body)));
             assert!(err.is_code(hodd_repo::FILE_EXISTS), "{body}");
         }
+        Ok(())
     }
 
     #[test]
-    fn read_partial_refuses_an_empty_range() {
-        let be =
-            RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None).unwrap();
+    fn read_partial_refuses_an_empty_range() -> anyhow::Result<()> {
+        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None)?;
         assert!(
             be.read_partial(FileType::Pack, &Id::default(), 0, 0)
                 .is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn file_urls_follow_the_rest_layout() {
-        let be =
-            RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None).unwrap();
+    fn file_urls_follow_the_rest_layout() -> anyhow::Result<()> {
+        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None)?;
         assert_eq!(
-            be.url(FileType::Config, &Id::default()).unwrap().as_str(),
+            be.url(FileType::Config, &Id::default())?.as_str(),
             "http://127.0.0.1:9/repo/config"
         );
         let id = Id::default();
         assert_eq!(
-            be.url(FileType::Pack, &id).unwrap().as_str(),
+            be.url(FileType::Pack, &id)?.as_str(),
             format!("http://127.0.0.1:9/repo/data/{}", id.to_hex().as_str())
         );
+        Ok(())
     }
 
     #[test]
-    fn normalises_only_the_path() {
-        let url = normalise("https://example.test/team%2Fdb?token=secret#anchor").unwrap();
+    fn normalises_only_the_path() -> anyhow::Result<()> {
+        let url = normalise("https://example.test/team%2Fdb?token=secret#anchor")?;
         assert_eq!(
             url.as_str(),
             "https://example.test/team%2Fdb/?token=secret#anchor"
         );
         assert_eq!(
-            url.join(FileType::CONFIG_NAME).unwrap().as_str(),
+            url.join(FileType::CONFIG_NAME)?.as_str(),
             "https://example.test/team%2Fdb/config"
         );
-        let url = normalise("https://example.test/db/?token=secret#anchor").unwrap();
+        let url = normalise("https://example.test/db/?token=secret#anchor")?;
         assert_eq!(url.path(), "/db/");
+        Ok(())
     }
 
     #[test]
-    fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() {
+    fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() -> anyhow::Result<()> {
         let options = RestOptions::default();
-        let client = client(&options).unwrap();
-        let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor").unwrap();
-        let endpoint = Endpoint::new(url, &client, &options, None).unwrap();
+        let client = client(&options)?;
+        let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor")?;
+        let endpoint = Endpoint::new(url, &client, &options, None)?;
         let request = endpoint
             .request(
                 &client,
                 Method::HEAD,
-                endpoint.url.join(FileType::CONFIG_NAME).unwrap(),
+                endpoint.url.join(FileType::CONFIG_NAME)?,
             )
-            .build()
-            .unwrap();
+            .build()?;
         assert_eq!(request.url().as_str(), "https://example.test/db/config");
         let authorization = &request.headers()[AUTHORIZATION];
-        assert_eq!(authorization.to_str().unwrap(), "Basic dXNlcjpwYXNz");
+        assert_eq!(authorization.to_str()?, "Basic dXNlcjpwYXNz");
         assert!(authorization.is_sensitive());
+        Ok(())
     }
 
     #[test]

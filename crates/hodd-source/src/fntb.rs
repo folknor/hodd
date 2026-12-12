@@ -252,7 +252,11 @@ mod tests {
 
     #[test]
     fn multi_sz() {
-        let decode = |data: &[u16]| parse_multi_sz(data).collect::<Result<Vec<_>, _>>().unwrap();
+        let decode = |data: &[u16]| {
+            parse_multi_sz(data)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("valid UTF-16")
+        };
         assert_eq!(decode(&multi(&["a", "b c"])), vec!["a", "b c"]);
         assert_eq!(decode(&"x".encode_utf16().collect::<Vec<_>>()), vec!["x"]);
         assert!(decode(&[0, 0]).is_empty());
@@ -272,9 +276,12 @@ mod tests {
 
     #[test]
     fn env_expansion() {
-        assert_eq!(expand_env(r"%SystemRoot%\x", env).unwrap(), r"C:\Windows\x");
-        assert_eq!(expand_env("100%% sure", env).unwrap(), "100% sure");
-        assert_eq!(expand_env("50% off", env).unwrap(), "50% off");
+        assert_eq!(
+            expand_env(r"%SystemRoot%\x", env).expect("expands"),
+            r"C:\Windows\x"
+        );
+        assert_eq!(expand_env("100%% sure", env).expect("expands"), "100% sure");
+        assert_eq!(expand_env("50% off", env).expect("expands"), "50% off");
         assert_eq!(expand_env("%nope%", env), None);
     }
 
@@ -285,30 +292,31 @@ mod tests {
     }
 
     #[test]
-    fn entries() {
-        assert_eq!(g(r"%SystemRoot%\Temp\* /s").unwrap(), r"C:\Windows\Temp\**");
+    fn entries() -> Result<(), String> {
+        assert_eq!(g(r"%SystemRoot%\Temp\* /s")?, r"C:\Windows\Temp\**");
         assert_eq!(
-            g(r"%windir%\softwaredistribution\*.* /S").unwrap(),
+            g(r"%windir%\softwaredistribution\*.* /S")?,
             r"C:\Windows\softwaredistribution\**"
         );
-        assert_eq!(g(r"\Pagefile.sys").unwrap(), r"?:\Pagefile.sys");
-        assert_eq!(g(r"C:\x\*.tmp /s").unwrap(), r"C:\x\**\*.tmp");
-        assert_eq!(g(r"C:\x\*.tmp").unwrap(), r"C:\x\*.tmp");
-        assert_eq!(g(r"C:\x\**").unwrap(), r"C:\x\*");
-        assert_eq!(g(r"C:\x\** /s").unwrap(), r"C:\x\**");
-        assert_eq!(g(r"%windir%\memory.dmp").unwrap(), r"C:\Windows\memory.dmp");
+        assert_eq!(g(r"\Pagefile.sys")?, r"?:\Pagefile.sys");
+        assert_eq!(g(r"C:\x\*.tmp /s")?, r"C:\x\**\*.tmp");
+        assert_eq!(g(r"C:\x\*.tmp")?, r"C:\x\*.tmp");
+        assert_eq!(g(r"C:\x\**")?, r"C:\x\*");
+        assert_eq!(g(r"C:\x\** /s")?, r"C:\x\**");
+        assert_eq!(g(r"%windir%\memory.dmp")?, r"C:\Windows\memory.dmp");
         assert_eq!(
-            g(r"$UserProfile$\AppData\Local\Microsoft\Windows\INetCache\* /s").unwrap(),
+            g(r"$UserProfile$\AppData\Local\Microsoft\Windows\INetCache\* /s")?,
             r"E:\Profiles[[]Local[]]\*\AppData\Local\Microsoft\Windows\INetCache\**"
         );
         assert_eq!(
-            g(r"%ProgramData%\{4E1B8C1F-0000}\x").unwrap(),
+            g(r"%ProgramData%\{4E1B8C1F-0000}\x")?,
             r"C:\ProgramData\[{]4E1B8C1F-0000[}]\x"
         );
         assert!(g(r"%TEMP%\* /s").is_err(), "unsupported variable");
         assert!(g("relative.txt").is_err());
         assert!(g(r"\\server\share\x").is_err());
         assert!(g(" /s").is_err());
+        Ok(())
     }
 
     #[test]
@@ -353,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn globs_match_as_intended() {
+    fn globs_match_as_intended() -> anyhow::Result<()> {
         let (globs, skipped) = to_globs(
             &[
                 multi(&[
@@ -375,8 +383,7 @@ mod tests {
         let set = ExcludeSet::compile(&ExcludeRules {
             system_globs: globs,
             ..ExcludeRules::default()
-        })
-        .unwrap();
+        })?;
         assert!(
             set.patterns()
                 .iter()
@@ -397,6 +404,7 @@ mod tests {
         assert!(hit(r"E:\Profiles[Local]\anna\AppData\Local\Temp\x"));
         assert!(!hit(r"E:\Shares\Users\anna\AppData\Local\Temp\x"));
         assert!(!hit(r"E:\Profiles[Local]\anna\x\AppData\Local\Temp\x"));
+        Ok(())
     }
 
     #[test]

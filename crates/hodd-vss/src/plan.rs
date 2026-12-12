@@ -323,6 +323,14 @@ pub(crate) mod tests {
         }
     }
 
+    fn source_root(original: &str, volume: &str, rel: &str) -> SourceRoot {
+        SourceRoot {
+            original: parse(&w(original)).expect("test root parses"),
+            volume: w(volume),
+            rel: split_components(&w(rel)),
+        }
+    }
+
     /// `roots`: (original, volume, rel).
     pub(crate) fn plan_for(
         topo: &mut FakeTopo,
@@ -330,14 +338,7 @@ pub(crate) mod tests {
         mounts: MountPolicy,
         unsupported: UnsupportedVolume,
     ) -> Result<Plan, PlanError<String>> {
-        let roots: Vec<SourceRoot> = roots
-            .iter()
-            .map(|(o, v, r)| SourceRoot {
-                original: parse(&w(o)).unwrap(),
-                volume: w(v),
-                rel: split_components(&w(r)),
-            })
-            .collect();
+        let roots: Vec<SourceRoot> = roots.iter().map(|(o, v, r)| source_root(o, v, r)).collect();
         plan(&roots, mounts, unsupported, topo)
     }
 
@@ -356,7 +357,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap();
+        .expect("planning succeeds");
         // V2 is outside every scope: never probed, never snapshotted.
         assert_eq!(t.probes, vec![w(V1), w(V3)]);
         assert_eq!(p.snapshot_volumes().len(), 2);
@@ -374,7 +375,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap();
+        .expect("planning succeeds");
         assert_eq!(p.snapshot_volumes(), vec![0, 1, 2]);
     }
 
@@ -389,7 +390,7 @@ pub(crate) mod tests {
             MountPolicy::Block,
             UnsupportedVolume::Fail,
         )
-        .unwrap();
+        .expect("planning succeeds");
         assert_eq!(t.probes, vec![w(V1)]);
         assert_eq!(p.snapshot_volumes(), vec![0]);
         assert_eq!(
@@ -410,7 +411,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap_err();
+        .expect_err("planning fails");
         assert!(matches!(e, PlanError::Unsupported { volume } if volume == w(V2)));
         let mut t2 = FakeTopo::default();
         t2.mount(V1, r"m\", V2);
@@ -422,7 +423,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Skip,
         )
-        .unwrap();
+        .expect("planning succeeds");
         // V3 is reachable only through the skipped edge: never added.
         assert_eq!(p.snapshot_volumes(), vec![0]);
         assert!(!t2.probes.contains(&w(V3)));
@@ -439,7 +440,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Skip,
         )
-        .unwrap();
+        .expect("planning succeeds");
         assert!(p.snapshot_volumes().is_empty());
         assert_eq!(p.skipped(), vec![(w(V1), BlockReason::VolumeSkipped)]);
     }
@@ -455,7 +456,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap_err();
+        .expect_err("planning fails");
         assert!(matches!(e, PlanError::MountCycle { volume } if volume == w(V1)));
     }
 
@@ -470,7 +471,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap_err();
+        .expect_err("planning fails");
         assert!(matches!(
             e,
             PlanError::OverlappingMounts { volume, outer, inner }
@@ -489,7 +490,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap();
+        .expect("planning succeeds");
         assert_eq!(p.volumes[0].edges.len(), 3);
     }
 
@@ -505,7 +506,7 @@ pub(crate) mod tests {
             MountPolicy::Include,
             UnsupportedVolume::Fail,
         )
-        .unwrap();
+        .expect("planning succeeds");
         assert_eq!(p.snapshot_volumes().len(), 3);
     }
 }

@@ -70,7 +70,7 @@ except = [
     '^\s*#\[serde\(rename = "data"\)\]$',
     '^\s*\.field\("snapshots", &self\.data\.snapshots\)$',
     '^\s*"config",$', # Report detail key.
-    '^\s*std::fs::write\(&config, b"config"\)\.unwrap\(\);$',
+    '^\s*std::fs::write\(&config, b"config"\)\?;$',
     '^\s*let data = d\.path\(\)\.join\("data"\);$',
     '^\s*\.join\("data"\)$', # Pack path in the archiver fixture.
     '^\s*std::fs::remove_file\(dir\.path\(\)\.join\("data"\)\.join\(&pack\[\.\.2\]\)\.join\(&\*pack\)\)\.unwrap\(\);$',
@@ -91,8 +91,7 @@ except = [
     '^#\[command\(name = "hodd", version, about = "Backup to a restic-format repository"\)\]$',
     '^pub const SOURCE: &str = "hodd";$',
     '^\s*assert!\(tags\.contains\(&"hodd"\)\);$',
-    '^\s*let expected_run_tag = format!\("hodd-run=\{\}", status\["run_id"\]\.as_str\(\)\.unwrap\(\)\);$',
-    '^\s*assert!\(tags\.contains\(&format!\("hodd-run=\{\}", status\["run_id"\]\.as_str\(\)\.unwrap\(\)\)\.as_str\(\)\)\);$',
+    '^\s*let (?:expected_run_tag|run_tag) = format!\("hodd-run=\{run_id\}"\);$',
 ]
 pattern = '"(?:hodd"|hodd-run=)'
 region = "string"

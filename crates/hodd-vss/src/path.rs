@@ -682,7 +682,13 @@ impl ShadowMap {
                 }
             }
         }
-        let mut out = self.volumes[vol].device.clone().expect("checked above");
+        // Every volume reached above was checked for a device; this arm cannot be taken.
+        let Some(mut out) = self.volumes[vol].device.clone() else {
+            return Ok(Resolution::Blocked {
+                mount: spelling(consumed.saturating_sub(rel_len)),
+                reason: self.volumes[vol].skip_reason,
+            });
+        };
         join_into(&mut out, &rem[consumed..]);
         Ok(Resolution::Shadow(out))
     }
@@ -710,17 +716,17 @@ mod win_path {
         Outside,
     }
 
-    fn to_path(w: Vec<u16>) -> PathBuf {
-        PathBuf::from(OsString::from_wide(&w))
+    fn to_path(w: &[u16]) -> PathBuf {
+        PathBuf::from(OsString::from_wide(w))
     }
 
     impl ShadowMap {
         pub fn resolve_path(&self, p: &Path) -> Result<ResolvedPath, PathError> {
             let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
             Ok(match self.resolve(&wide)? {
-                Resolution::Shadow(s) => ResolvedPath::Shadow(to_path(s)),
+                Resolution::Shadow(s) => ResolvedPath::Shadow(to_path(&s)),
                 Resolution::Blocked { mount, reason } => ResolvedPath::Blocked {
-                    mount: to_path(mount),
+                    mount: to_path(&mount),
                     reason,
                 },
                 Resolution::Outside => ResolvedPath::Outside,
@@ -865,23 +871,24 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn block_reason_display_matches_serde() {
+    fn block_reason_display_matches_serde() -> Result<(), serde_json::Error> {
         for reason in [
             BlockReason::MountPolicy,
             BlockReason::VolumeSkipped,
             BlockReason::VolumeUnsupported,
             BlockReason::MountChanged,
         ] {
-            assert_eq!(serde_json::to_value(reason).unwrap(), reason.to_string());
+            assert_eq!(serde_json::to_value(reason)?, reason.to_string());
         }
+        Ok(())
     }
 
     #[test]
     fn splits_volume_path() {
-        let (v, r) = split_volume_path(&w(&format!(r"{V1}a\b"))).unwrap();
+        let (v, r) = split_volume_path(&w(&format!(r"{V1}a\b"))).expect("a volume path");
         assert_eq!(v, w(V1));
         assert_eq!(r, vec![w("a"), w("b")]);
-        let (_, r) = split_volume_path(&w(&V1.to_ascii_lowercase())).unwrap();
+        let (_, r) = split_volume_path(&w(&V1.to_ascii_lowercase())).expect("a volume path");
         assert!(r.is_empty());
     }
 
@@ -915,7 +922,10 @@ mod tests {
         // ill-formed UTF-16 round-trips
         let mut lone = w(r"C:\x");
         lone.push(0xD800);
-        assert_eq!(parse(&lone).unwrap().original(), lone);
+        assert_eq!(
+            parse(&lone).expect("lone surrogate parses").original(),
+            lone
+        );
     }
 
     #[test]
@@ -1003,18 +1013,19 @@ mod tests {
         let name = w(r"\??\Volume{abc}\");
         let mut buf = Vec::new();
         buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
-        let data_len = u16::try_from(8 + name.len() * 2 + 2).unwrap();
+        let data_len = u16::try_from(8 + name.len() * 2 + 2).expect("fits u16");
+        let name_bytes = u16::try_from(name.len() * 2).expect("fits u16");
         buf.extend_from_slice(&data_len.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // sub offset
-        buf.extend_from_slice(&((name.len() * 2) as u16).to_le_bytes());
-        buf.extend_from_slice(&((name.len() * 2 + 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&name_bytes.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes + 2).to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         for c in &name {
             buf.extend_from_slice(&c.to_le_bytes());
         }
         buf.extend_from_slice(&[0, 0]);
-        let link = parse_reparse_link(&buf).unwrap();
+        let link = parse_reparse_link(&buf).expect("mount point link parses");
         assert_eq!(link.substitute_name, name);
         assert!(link.print_name.is_empty());
         assert_eq!(link.symlink_flags, None);
@@ -1055,7 +1066,7 @@ mod tests {
     }
 
     fn res(m: &ShadowMap, p: &str) -> Resolution {
-        m.resolve(&w(p)).unwrap()
+        m.resolve(&w(p)).expect("path resolves")
     }
 
     #[test]
@@ -1102,7 +1113,7 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn serde_roundtrip_keeps_resolution() {
+    fn serde_roundtrip_keeps_resolution() -> Result<(), serde_json::Error> {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
         let m = map(
@@ -1111,8 +1122,8 @@ mod tests {
             MountPolicy::Block,
             UnsupportedVolume::Fail,
         );
-        let text = serde_json::to_string(&m).unwrap();
-        let back: ShadowMap = serde_json::from_str(&text).unwrap();
+        let text = serde_json::to_string(&m)?;
+        let back: ShadowMap = serde_json::from_str(&text)?;
         assert_eq!(back, m);
         assert_eq!(back.validate(), Ok(()));
         for p in [r"C:\Data\a", r"C:\Data\m1\x", r"D:\x"] {
@@ -1120,8 +1131,9 @@ mod tests {
         }
         let mut bad = m;
         bad.roots[0].volume = 99;
-        let text = serde_json::to_string(&bad).unwrap();
+        let text = serde_json::to_string(&bad)?;
         assert!(serde_json::from_str::<ShadowMap>(&text).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1160,7 +1172,7 @@ mod tests {
     fn normalized_mount_preserves_scope_and_case_sensitive_siblings() {
         // The topology spelling was DATA\MOUNT. The no-follow handle reports Data\Mount.
         let final_path = w(&format!(r"{V1}Data\Mount"));
-        let folder = mount_folder_components(&w(V1), &final_path).unwrap();
+        let folder = mount_folder_components(&w(V1), &final_path).expect("a mount folder");
         assert_eq!(folder, vec![w("Data"), w("Mount")]);
         assert_eq!(mount_folder_components(&w(V2), &final_path), None);
         assert_eq!(mount_folder_components(&w(V1), &w(V1)), None);
@@ -1169,7 +1181,11 @@ mod tests {
         join_into(&mut folder_path, &folder);
         folder_path.push(BACKSLASH);
         let mut topo = FakeTopo::default();
-        topo.mount(V1, &String::from_utf16(&folder_path).unwrap(), V2);
+        topo.mount(
+            V1,
+            &String::from_utf16(&folder_path).expect("valid UTF-16"),
+            V2,
+        );
         let m = map(
             &mut topo,
             &[(r"C:\DATA", V1, "Data")],

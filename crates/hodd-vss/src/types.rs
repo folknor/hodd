@@ -32,7 +32,7 @@ impl Guid {
     }
 
     /// The 16 bytes as Windows lays out a `GUID` in memory.
-    pub fn to_bytes_le(&self) -> [u8; 16] {
+    pub fn to_bytes_le(self) -> [u8; 16] {
         let mut b = [0u8; 16];
         b[0..4].copy_from_slice(&self.data1.to_le_bytes());
         b[4..6].copy_from_slice(&self.data2.to_le_bytes());
@@ -497,19 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn guid_layout_format_parse() {
-        let g: Guid = "{6B5C7A4E-1234-5678-9ABC-DEF012345678}".parse().unwrap();
+    fn guid_layout_format_parse() -> Result<(), GuidParseError> {
+        let g: Guid = "{6B5C7A4E-1234-5678-9ABC-DEF012345678}".parse()?;
         assert_eq!(g.data1, 0x6b5c7a4e);
         assert_eq!(g.data2, 0x1234);
         assert_eq!(g.data3, 0x5678);
         assert_eq!(g.data4, [0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78]);
         assert_eq!(g.to_string(), "{6b5c7a4e-1234-5678-9abc-def012345678}");
-        assert_eq!(
-            "6b5c7a4e-1234-5678-9abc-def012345678"
-                .parse::<Guid>()
-                .unwrap(),
-            g
-        );
+        assert_eq!("6b5c7a4e-1234-5678-9abc-def012345678".parse::<Guid>()?, g);
         assert_eq!(
             g.to_bytes_le(),
             [
@@ -529,11 +524,12 @@ mod tests {
             assert!(bad.parse::<Guid>().is_err(), "{bad}");
         }
         assert!(Guid::NIL.is_nil());
+        Ok(())
     }
 
     #[test]
     fn filetime_edges() {
-        let epoch_ticks = (FILETIME_UNIX_DIFF_SECS * 10_000_000) as i64;
+        let epoch_ticks = (FILETIME_UNIX_DIFF_SECS * 10_000_000).cast_signed();
         assert_eq!(
             filetime_to_system_time(epoch_ticks),
             Some(SystemTime::UNIX_EPOCH)

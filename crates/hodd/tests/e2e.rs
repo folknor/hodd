@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn hodd_command() -> Command {
@@ -24,19 +25,19 @@ struct Env {
 }
 
 impl Env {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
         let d = dir.path();
-        fs::create_dir_all(d.join("data/sub")).unwrap();
-        fs::create_dir_all(d.join("data/stage")).unwrap();
-        fs::create_dir_all(d.join("state")).unwrap();
-        fs::write(d.join("data/a.txt"), b"alpha").unwrap();
-        fs::write(d.join("data/sub/b.txt"), b"beta").unwrap();
-        fs::write(d.join("data/sub/c.pst"), b"excluded").unwrap();
-        fs::write(d.join("pw"), b"secret\n").unwrap();
+        fs::create_dir_all(d.join("data/sub"))?;
+        fs::create_dir_all(d.join("data/stage"))?;
+        fs::create_dir_all(d.join("state"))?;
+        fs::write(d.join("data/a.txt"), b"alpha")?;
+        fs::write(d.join("data/sub/b.txt"), b"beta")?;
+        fs::write(d.join("data/sub/c.pst"), b"excluded")?;
+        fs::write(d.join("pw"), b"secret\n")?;
         let e = Self { dir };
-        e.write_config("off", "");
-        e
+        e.write_config("off", "")?;
+        Ok(e)
     }
 
     fn path(&self, p: &str) -> PathBuf {
@@ -47,12 +48,12 @@ impl Env {
         self.path("state/hodd.toml")
     }
 
-    fn write_config(&self, vss: &str, extra: &str) {
-        self.write_config_backup(vss, "", extra);
+    fn write_config(&self, vss: &str, extra: &str) -> Result<()> {
+        self.write_config_backup(vss, "", extra)
     }
 
     /// `backup_extra` goes into `[backup]`, `extra` after `[exclude]`.
-    fn write_config_backup(&self, vss: &str, backup_extra: &str, extra: &str) {
+    fn write_config_backup(&self, vss: &str, backup_extra: &str, extra: &str) -> Result<()> {
         let d = self.dir.path().display();
         let text = format!(
             r#"
@@ -74,27 +75,27 @@ presets = ["pst"]
 {extra}
 "#
         );
-        fs::write(self.config(), text).unwrap();
+        fs::write(self.config(), text)?;
+        Ok(())
     }
 
-    fn hodd(&self, args: &[&str]) -> (i32, String) {
+    fn hodd(&self, args: &[&str]) -> Result<(i32, String)> {
         self.hodd_env(args, &[])
     }
 
     /// With environment variables (the Linux fake VSS provider reads `HODD_FAKE_VSS*`).
-    fn hodd_env(&self, args: &[&str], env: &[(&str, &Path)]) -> (i32, String) {
+    fn hodd_env(&self, args: &[&str], env: &[(&str, &Path)]) -> Result<(i32, String)> {
         let out = hodd_command()
             .args(args)
             .arg("--config")
             .arg(self.config())
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .output()
-            .unwrap();
-        (
+            .output()?;
+        Ok((
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stderr).into_owned()
                 + &String::from_utf8_lossy(&out.stdout),
-        )
+        ))
     }
 
     fn vss_log(&self) -> Vec<String> {
@@ -105,16 +106,17 @@ presets = ["pst"]
             .collect()
     }
 
-    fn status(&self) -> Value {
-        serde_json::from_str(&fs::read_to_string(self.path("state/status.json")).unwrap()).unwrap()
+    fn status(&self) -> Result<Value> {
+        Ok(serde_json::from_str(&fs::read_to_string(
+            self.path("state/status.json"),
+        )?)?)
     }
 
-    fn journal(&self) -> Vec<Value> {
-        fs::read_to_string(self.path("state/runs.jsonl"))
-            .unwrap()
+    fn journal(&self) -> Result<Vec<Value>> {
+        Ok(fs::read_to_string(self.path("state/runs.jsonl"))?
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?)
     }
 }
 
@@ -133,30 +135,28 @@ timeout = "30s"
 }
 
 #[test]
-fn reconciled_success_uses_snapshot_time() {
-    let e = Env::new();
-    let (code, err) = e.hodd(&["init"]);
+fn reconciled_success_uses_snapshot_time() -> Result<()> {
+    let e = Env::new()?;
+    let (code, err) = e.hodd(&["init"])?;
     assert_eq!(code, 0, "{err}");
-    let (code, err) = e.hodd(&["backup"]);
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{err}");
-    let committed = e.status();
+    let committed = e.status()?;
 
     let output = hodd_command()
         .args(["snapshots", "--json", "--config"])
         .arg(e.config())
-        .output()
-        .unwrap();
+        .output()?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let snapshots: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let snapshots: Value = serde_json::from_slice(&output.stdout)?;
     let snapshot_time = snapshots[0]["time"]
         .as_str()
-        .unwrap()
-        .parse::<hodd_repo::jiff::Timestamp>()
-        .unwrap()
+        .context("unexpected json shape")?
+        .parse::<hodd_repo::jiff::Timestamp>()?
         .to_string();
 
     // Simulate a worker that published the snapshot but left its run unresolved.
@@ -165,7 +165,7 @@ fn reconciled_success_uses_snapshot_time() {
         "state": "started",
         "time": "2026-01-01T00:00:00Z",
     });
-    fs::write(e.path("state/runs.jsonl"), format!("{started}\n")).unwrap();
+    fs::write(e.path("state/runs.jsonl"), format!("{started}\n"))?;
 
     // Stop the next backup after reconciliation so it cannot supersede the recovered run.
     e.write_config(
@@ -177,55 +177,59 @@ when = "before-snapshot"
 command = ["/bin/false"]
 on-failure = "abort"
 "#,
-    );
-    let (code, err) = e.hodd(&["backup"]);
+    )?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 21, "{err}");
     let reconciled = e
-        .journal()
+        .journal()?
         .into_iter()
         .find(|entry| entry["reconciled"] == true)
-        .unwrap();
+        .context("no reconciled entry")?;
     assert_eq!(reconciled["time"], snapshot_time.as_str());
-    let status = e.status();
+    let status = e.status()?;
     assert_eq!(status["last_success"]["time"], snapshot_time.as_str());
     assert_eq!(
         status["last_success"]["snapshot_id"],
         committed["snapshot_id"]
     );
+    Ok(())
 }
 
 #[test]
-fn full_cycle() {
-    let e = Env::new();
+fn full_cycle() -> Result<()> {
+    let e = Env::new()?;
 
     // Repository missing -> 10.
-    let (code, err) = e.hodd(&["backup"]);
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 10, "{err}");
-    assert_eq!(e.status()["commit"], "not");
+    assert_eq!(e.status()?["commit"], "not");
 
-    let (code, err) = e.hodd(&["init"]);
+    let (code, err) = e.hodd(&["init"])?;
     assert_eq!(code, 0, "{err}");
 
     // First run with a manifest hook: complete, artifact found in the committed tree.
     let hook = manifest_hook(&e.path("data/stage/db.bak"));
-    fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + &hook).unwrap();
-    let (code, err) = e.hodd(&["backup"]);
+    fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{err}");
-    let s1 = e.status();
+    let s1 = e.status()?;
     assert_eq!(s1["commit"], "committed");
     assert_eq!(s1["quality"], "complete");
     assert_eq!(s1["exit_code"], 0);
     assert!(s1["parent_id"].is_null());
     assert_eq!(s1["artifacts"][0]["in_snapshot"], true, "{s1}");
     assert_eq!(s1["hooks"][0]["ok"], true);
-    let snap1 = s1["snapshot_id"].as_str().unwrap().to_string();
+    let snap1 = s1["snapshot_id"]
+        .as_str()
+        .context("expected a string")?
+        .to_string();
     assert_eq!(s1["last_success"]["snapshot_id"], snap1.as_str());
     assert_eq!(s1["summary"]["error_count"], 0);
 
     // Second run: incremental against the first.
-    let (code, err) = e.hodd(&["backup"]);
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{err}");
-    let s2 = e.status();
+    let s2 = e.status()?;
     assert_eq!(s2["parent_id"], snap1.as_str());
     assert_eq!(s2["summary"]["files_new"], 0, "{s2}");
 
@@ -233,24 +237,24 @@ fn full_cycle() {
     let out = hodd_command()
         .args(["snapshots", "--json", "--config"])
         .arg(e.config())
-        .output()
-        .unwrap();
-    let snaps: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let snaps = snaps.as_array().unwrap();
+        .output()?;
+    let snaps: Value = serde_json::from_slice(&out.stdout)?;
+    let snaps = snaps.as_array().context("expected an array")?;
     assert_eq!(snaps.len(), 2);
     for status in [&s1, &s2] {
         let s = snaps
             .iter()
             .find(|s| s["id"] == status["snapshot_id"])
-            .unwrap();
+            .context("snapshot of the run")?;
         let tags: Vec<&str> = s["tags"]
             .as_array()
-            .unwrap()
+            .context("unexpected json shape")?
             .iter()
-            .map(|t| t.as_str().unwrap())
-            .collect();
+            .map(|t| t.as_str().context("tag is a string"))
+            .collect::<Result<_>>()?;
         assert!(tags.contains(&"hodd"));
-        let expected_run_tag = format!("hodd-run={}", status["run_id"].as_str().unwrap());
+        let run_id = status["run_id"].as_str().context("expected a string")?;
+        let expected_run_tag = format!("hodd-run={run_id}");
         assert!(tags.contains(&expected_run_tag.as_str()));
         assert_eq!(s["hostname"], "testhost");
     }
@@ -258,51 +262,56 @@ fn full_cycle() {
     // A run killed hard leaves `started`; the next run reconciles it as `not`.
     fs::write(
         e.path("state/runs.jsonl"),
-        fs::read_to_string(e.path("state/runs.jsonl")).unwrap()
+        fs::read_to_string(e.path("state/runs.jsonl"))?
             + "{\"run_id\":\"ghost\",\"state\":\"started\",\"time\":\"2026-01-01T00:00:00Z\"}\n",
-    )
-    .unwrap();
-    let (code, err) = e.hodd(&["backup"]);
+    )?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{err}");
     let ghost: Vec<Value> = e
-        .journal()
+        .journal()?
         .into_iter()
         .filter(|j| j["run_id"] == "ghost")
         .collect();
-    assert_eq!(ghost.last().unwrap()["state"], "not");
-    assert_eq!(ghost.last().unwrap()["reconciled"], true);
-    assert_eq!(e.status()["unresolved_runs"].as_array().unwrap().len(), 0);
+    assert_eq!(ghost.last().context("empty list")?["state"], "not");
+    assert_eq!(ghost.last().context("empty list")?["reconciled"], true);
+    assert_eq!(
+        e.status()?["unresolved_runs"]
+            .as_array()
+            .context("expected an array")?
+            .len(),
+        0
+    );
 
     // status --max-age.
-    assert_eq!(e.hodd(&["status", "--max-age", "1h"]).0, 0);
-    assert_eq!(e.hodd(&["status", "--json"]).0, 0);
+    assert_eq!(e.hodd(&["status", "--max-age", "1h"])?.0, 0);
+    assert_eq!(e.hodd(&["status", "--json"])?.0, 0);
 
     // Run lock held -> 11, and the status file is left alone.
     let lock = fs::OpenOptions::new()
         .write(true)
-        .open(e.path("state/run.lock"))
-        .unwrap();
-    lock.try_lock().unwrap();
-    let before = e.status();
-    assert_eq!(e.hodd(&["backup"]).0, 11);
-    assert_eq!(e.status(), before);
+        .open(e.path("state/run.lock"))?;
+    lock.try_lock()?;
+    let before = e.status()?;
+    assert_eq!(e.hodd(&["backup"])?.0, 11);
+    assert_eq!(e.status()?, before);
     drop(lock);
 
     // Wrong password -> 12.
-    fs::write(e.path("pw"), b"wrong\n").unwrap();
-    assert_eq!(e.hodd(&["backup"]).0, 12);
-    fs::write(e.path("pw"), b"secret\n").unwrap();
+    fs::write(e.path("pw"), b"wrong\n")?;
+    assert_eq!(e.hodd(&["backup"])?.0, 12);
+    fs::write(e.path("pw"), b"secret\n")?;
 
     // VSS required cannot be met in M1 -> 22.
-    e.write_config("required", "");
-    assert_eq!(e.hodd(&["backup"]).0, 22);
-    assert_eq!(e.hodd(&["backup", "--no-vss"]).0, 0);
+    e.write_config("required", "")?;
+    assert_eq!(e.hodd(&["backup"])?.0, 22);
+    assert_eq!(e.hodd(&["backup", "--no-vss"])?.0, 0);
+    Ok(())
 }
 
 #[test]
-fn hook_abort_and_partial() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+fn hook_abort_and_partial() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
 
     // A failing abort hook -> 21, no snapshot.
     let extra = r#"
@@ -311,14 +320,14 @@ name = "fails"
 when = "before-snapshot"
 command = ["/bin/sh", "-c", "exit 3"]
 "#;
-    fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + extra).unwrap();
-    assert_eq!(e.hodd(&["backup"]).0, 21);
-    let s = e.status();
+    fs::write(e.config(), fs::read_to_string(e.config())? + extra)?;
+    assert_eq!(e.hodd(&["backup"])?.0, 21);
+    let s = e.status()?;
     assert_eq!(s["commit"], "not");
     assert_eq!(s["hooks"][0]["ok"], false);
 
     // Manifest naming a file that is excluded from the backup -> committed but partial.
-    e.write_config("off", "");
+    e.write_config("off", "")?;
     let bak = e.path("data/stage/db.pst");
     let hook = format!(
         r#"
@@ -330,137 +339,159 @@ manifest = true
 "#,
         bak = bak.display()
     );
-    fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + &hook).unwrap();
-    let (code, err) = e.hodd(&["backup"]);
+    fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "committed");
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["artifacts"][0]["in_snapshot"], false);
     assert!(s["last_success"].is_null());
 
     // A partial run is no parent: the next run reads everything again.
-    e.write_config("off", "");
-    assert_eq!(e.hodd(&["backup"]).0, 0);
-    assert!(e.status()["parent_id"].is_null());
+    e.write_config("off", "")?;
+    assert_eq!(e.hodd(&["backup"])?.0, 0);
+    assert!(e.status()?["parent_id"].is_null());
+    Ok(())
 }
 
 #[test]
-fn unreadable_file_is_partial() {
+fn unreadable_file_is_partial() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     let f = e.path("data/secret.txt");
-    fs::write(&f, b"x").unwrap();
-    fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(&f, b"x")?;
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o000))?;
     if fs::read(&f).is_ok() {
-        return; // running as root: permissions do not stop us
+        return Ok(()); // running as root: permissions do not stop us
     }
-    let (code, err) = e.hodd(&["backup"]);
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["summary"]["error_count"], 1);
-    assert!(!s["errors"].as_array().unwrap().is_empty());
+    assert!(
+        !s["errors"]
+            .as_array()
+            .context("expected an array")?
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[test]
-fn missing_artifact_survives_file_error_cap() {
+fn missing_artifact_survives_file_error_cap() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let e = Env::new();
+    let e = Env::new()?;
     let first = e.path("data/unreadable-0.txt");
     for i in 0..22 {
         let file = e.path(&format!("data/unreadable-{i}.txt"));
-        fs::write(&file, b"x").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&file, b"x")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
     }
     if fs::read(first).is_ok() {
-        return; // privileged test process can read mode-000 files
+        return Ok(()); // privileged test process can read mode-000 files
     }
 
-    assert_eq!(e.hodd(&["init"]).0, 0);
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     let hook = manifest_hook(&e.path("data/stage/db.pst"));
-    fs::write(e.config(), fs::read_to_string(e.config()).unwrap() + &hook).unwrap();
-    let (code, err) = e.hodd(&["backup"]);
+    fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "committed");
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["summary"]["error_count"], 22);
-    let errors = s["errors"].as_array().unwrap();
+    let errors = s["errors"].as_array().context("expected an array")?;
     assert_eq!(errors.len(), 22, "{s}");
     assert!(
         errors[0]
             .as_str()
-            .unwrap()
+            .context("unexpected json shape")?
             .contains("db.pst missing from the snapshot"),
         "{s}"
     );
     assert_eq!(errors[21], "2 more file errors not shown");
+    Ok(())
 }
 
 /// A run that fails before it reaches the repository still reports the history the
 /// journal holds: an unreachable repository says nothing about earlier runs.
 #[test]
-fn repository_failure_keeps_run_history_in_status() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    assert_eq!(e.hodd(&["backup"]).0, 0);
-    let good = e.status()["last_success"].clone();
+fn repository_failure_keeps_run_history_in_status() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    assert_eq!(e.hodd(&["backup"])?.0, 0);
+    let good = e.status()?["last_success"].clone();
     assert!(good.is_object(), "{good}");
 
     // An older run left `started` (a hard kill), which only a listing can resolve.
     let journal = e.path("state/runs.jsonl");
-    let text = fs::read_to_string(&journal).unwrap();
-    let entry = text.lines().find(|l| l.contains("\"run_id\"")).unwrap();
-    let mut stale: Value = serde_json::from_str(entry).unwrap();
+    let text = fs::read_to_string(&journal)?;
+    let entry = text
+        .lines()
+        .find(|l| l.contains("\"run_id\""))
+        .context("no run entry")?;
+    let mut stale: Value = serde_json::from_str(entry)?;
     stale["run_id"] = "stale-run".into();
     stale["state"] = "started".into();
-    stale.as_object_mut().unwrap().remove("snapshot_id");
-    stale.as_object_mut().unwrap().remove("quality");
-    fs::write(&journal, format!("{text}{stale}\n")).unwrap();
+    stale
+        .as_object_mut()
+        .context("expected an object")?
+        .remove("snapshot_id");
+    stale
+        .as_object_mut()
+        .context("expected an object")?
+        .remove("quality");
+    fs::write(&journal, format!("{text}{stale}\n"))?;
 
     // Wrong password: opening the repository fails before any listing.
-    fs::write(e.path("pw"), b"wrong\n").unwrap();
-    assert_eq!(e.hodd(&["backup"]).0, 12);
-    let s = e.status();
+    fs::write(e.path("pw"), b"wrong\n")?;
+    assert_eq!(e.hodd(&["backup"])?.0, 12);
+    let s = e.status()?;
     assert_eq!(s["last_success"], good, "{s}");
     assert_eq!(
         s["unresolved_runs"],
         serde_json::json!(["stale-run"]),
         "{s}"
     );
+    Ok(())
 }
 
 /// A state directory serves one repository: a config pointed at another one is refused
 /// before it reconciles, so the first repository's open runs are not declared `not`
 /// against the second one's listing.
 #[test]
-fn state_directory_refuses_a_second_repository() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    assert_eq!(e.hodd(&["backup"]).0, 0);
-    let first = e.status();
-    let bound = first["repository_id"].as_str().unwrap().to_string();
+fn state_directory_refuses_a_second_repository() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    assert_eq!(e.hodd(&["backup"])?.0, 0);
+    let first = e.status()?;
+    let bound = first["repository_id"]
+        .as_str()
+        .context("expected a string")?
+        .to_string();
     assert_eq!(bound.len(), 64, "{first}");
 
     // A run of the first repository left `started`.
     let journal = e.path("state/runs.jsonl");
-    let text = fs::read_to_string(&journal).unwrap();
+    let text = fs::read_to_string(&journal)?;
     fs::write(
         &journal,
-        format!("{text}{{\"run_id\":\"a-open\",\"state\":\"started\",\"time\":\"2026-01-01T00:00:00Z\"}}\n"),
-    )
-    .unwrap();
+        format!(
+            "{text}{{\"run_id\":\"a-open\",\"state\":\"started\",\"time\":\"2026-01-01T00:00:00Z\"}}\n"
+        ),
+    )?;
 
-    let config = fs::read_to_string(e.config()).unwrap();
+    let config = fs::read_to_string(e.config())?;
     let repo = e.path("repo").display().to_string();
-    fs::write(e.config(), config.replace(&repo, &format!("{repo}2"))).unwrap();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    let (code, log) = e.hodd(&["backup"]);
+    fs::write(e.config(), config.replace(&repo, &format!("{repo}2")))?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    let (code, log) = e.hodd(&["backup"])?;
     assert_eq!(code, 1, "{log}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "not");
     assert_eq!(s["repository_id"], bound.as_str(), "{s}");
     assert_eq!(s["last_success"], first["last_success"], "{s}");
@@ -468,60 +499,58 @@ fn state_directory_refuses_a_second_repository() {
     assert!(
         s["errors"]
             .as_array()
-            .unwrap()
+            .context("unexpected json shape")?
             .iter()
             .filter_map(Value::as_str)
             .any(|m| m.contains(&format!("belongs to repository {bound}"))),
         "{s}"
     );
-    assert!(e.journal().iter().all(|j| j["reconciled"] != true));
+    assert!(e.journal()?.iter().all(|j| j["reconciled"] != true));
+    Ok(())
 }
 
 #[test]
-fn journal_read_failure_reaches_log_and_status() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    assert_eq!(e.hodd(&["backup"]).0, 0);
-    assert!(e.status()["last_success"].is_object());
+fn journal_read_failure_reaches_log_and_status() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    assert_eq!(e.hodd(&["backup"])?.0, 0);
+    assert!(e.status()?["last_success"].is_object());
 
     // A line that is not UTF-8 is skipped with a line-numbered warning. With no binding
     // left, the skipped line may have been another repository's binding, so the run
     // refuses to bind and the journal is kept for repair.
-    fs::write(e.path("state/runs.jsonl"), b"\xff\n").unwrap();
-    let (code, log) = e.hodd(&["backup", "--dry-run"]);
+    fs::write(e.path("state/runs.jsonl"), b"\xff\n")?;
+    let (code, log) = e.hodd(&["backup", "--dry-run"])?;
     assert_eq!(code, 1, "{log}");
-    let s = e.status();
+    let s = e.status()?;
     assert!(s["parent_id"].is_null(), "{s}");
     assert!(s["last_success"].is_null(), "{s}");
     assert!(s["repository_id"].is_null(), "{s}");
     assert!(
         s["errors"]
             .as_array()
-            .unwrap()
+            .context("unexpected json shape")?
             .iter()
             .filter_map(Value::as_str)
             .any(|m| m.contains("could not be read in full and names no repository")),
         "{s}"
     );
-    assert!(
-        fs::read(e.path("state/runs.jsonl"))
-            .unwrap()
-            .starts_with(b"\xff\n")
-    );
+    assert!(fs::read(e.path("state/runs.jsonl"))?.starts_with(b"\xff\n"));
     let warning = s["warnings"]
         .as_array()
-        .unwrap()
+        .context("unexpected json shape")?
         .iter()
         .filter_map(Value::as_str)
         .find(|warning| warning.starts_with("journal line 1 unreadable"))
-        .unwrap_or_else(|| panic!("missing journal warning: {s}"));
+        .with_context(|| format!("missing journal warning: {s}"))?;
     assert!(log.contains(&format!("warn: {warning}")), "{log}");
+    Ok(())
 }
 
 #[test]
-fn expired_hook_budget_skips_vss_and_worker() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+fn expired_hook_budget_skips_vss_and_worker() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     e.write_config(
         "required",
         r#"
@@ -532,12 +561,11 @@ command = ["/bin/sleep", "30"]
 timeout = "30s"
 on-failure = "warn"
 "#,
-    );
-    let cfg = fs::read_to_string(e.config())
-        .unwrap()
+    )?;
+    let cfg = fs::read_to_string(e.config())?
         .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
         .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
-    fs::write(e.config(), cfg).unwrap();
+    fs::write(e.config(), cfg)?;
 
     let (code, log) = e.hodd_env(
         &["backup"],
@@ -545,35 +573,36 @@ on-failure = "warn"
             ("HODD_FAKE_VSS", Path::new("ok")),
             ("HODD_FAKE_VSS_LOG", &e.path("vss.log")),
         ],
-    );
+    )?;
     assert_eq!(code, 20, "{log}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "not");
     assert_eq!(s["hooks"][0]["ok"], false, "{s}");
-    let error = s["errors"][0].as_str().unwrap();
+    let error = s["errors"][0].as_str().context("expected a string")?;
     assert!(
         error.starts_with(&format!(
             "run {}: worker deadline expired before VSS (",
-            s["run_id"].as_str().unwrap()
+            s["run_id"].as_str().context("expected a string")?
         )),
         "{s}"
     );
-    let warning = s["warnings"][0].as_str().unwrap();
+    let warning = s["warnings"][0].as_str().context("expected a string")?;
     assert!(warning.starts_with("hook slow: timed out"), "{s}");
     assert!(log.contains(&format!("warn: {warning}")), "{log}");
     assert!(e.vss_log().is_empty());
-    assert_eq!(e.journal().last().unwrap()["state"], "not");
+    assert_eq!(e.journal()?.last().context("empty list")?["state"], "not");
+    Ok(())
 }
 
 /// Design §6.2 steps 4 and 8 through the Linux fake provider: the worker reads through the
 /// set's resolver, `complete` only after commit, `abort` otherwise, required/preferred.
 #[test]
-fn vss_modes_and_release() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+fn vss_modes_and_release() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     let shadow = e.path("shadow");
-    fs::create_dir_all(&shadow).unwrap();
-    fs::write(shadow.join("frozen.txt"), b"frozen").unwrap();
+    fs::create_dir_all(&shadow)?;
+    fs::write(shadow.join("frozen.txt"), b"frozen")?;
     let log = e.path("vss.log");
     let ok: [(&str, &Path); 3] = [
         ("HODD_FAKE_VSS", Path::new("ok")),
@@ -582,10 +611,10 @@ fn vss_modes_and_release() {
     ];
 
     // Used: the snapshot holds the "shadow" content under the original root.
-    e.write_config("required", "");
-    let (code, err) = e.hodd_env(&["backup"], &ok);
+    e.write_config("required", "")?;
+    let (code, err) = e.hodd_env(&["backup"], &ok)?;
     assert_eq!(code, 0, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["vss"], "used", "{s}");
     assert_eq!(s["vss_release"], "completed");
     assert_eq!(s["writers"][0]["name"], "Fake Writer");
@@ -594,19 +623,19 @@ fn vss_modes_and_release() {
     assert_eq!(e.vss_log(), vec!["create", "complete"]);
 
     // Nothing committed (dry run) -> abort, never complete.
-    fs::remove_file(&log).unwrap();
-    let (code, err) = e.hodd_env(&["backup", "--dry-run"], &ok);
+    fs::remove_file(&log)?;
+    let (code, err) = e.hodd_env(&["backup", "--dry-run"], &ok)?;
     assert_eq!(code, 0, "{err}");
-    assert_eq!(e.status()["vss_release"], "aborted");
+    assert_eq!(e.status()?["vss_release"], "aborted");
     assert_eq!(e.vss_log(), vec!["create", "abort"]);
 
     // A failed before-snapshot hook: no set is ever created.
-    fs::remove_file(&log).unwrap();
+    fs::remove_file(&log)?;
     e.write_config(
         "required",
         "[[hook]]\nname = \"f\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"exit 1\"]\n",
-    );
-    assert_eq!(e.hodd_env(&["backup"], &ok).0, 21);
+    )?;
+    assert_eq!(e.hodd_env(&["backup"], &ok)?.0, 21);
     assert!(e.vss_log().is_empty());
 
     // required + failure -> 22 with the findings; preferred + failure -> live fallback.
@@ -614,16 +643,23 @@ fn vss_modes_and_release() {
         ("HODD_FAKE_VSS", Path::new("fail")),
         ("HODD_FAKE_VSS_LOG", &log),
     ];
-    e.write_config("required", "");
-    assert_eq!(e.hodd_env(&["backup"], &fail).0, 22);
-    let s = e.status();
+    e.write_config("required", "")?;
+    assert_eq!(e.hodd_env(&["backup"], &fail)?.0, 22);
+    let s = e.status()?;
     assert_eq!(s["commit"], "not");
     assert_eq!(s["vss_release"], "failed");
-    assert_eq!(s["writer_findings"].as_array().unwrap().len(), 1, "{s}");
-    e.write_config("preferred", "");
-    let (code, err) = e.hodd_env(&["backup"], &fail);
+    assert_eq!(
+        s["writer_findings"]
+            .as_array()
+            .context("expected an array")?
+            .len(),
+        1,
+        "{s}"
+    );
+    e.write_config("preferred", "")?;
+    let (code, err) = e.hodd_env(&["backup"], &fail)?;
     assert_eq!(code, 0, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["vss"], "fallback");
     assert!(s["vss_release"].is_null());
     assert_eq!(s["summary"]["total_files_processed"], 2, "live files: {s}");
@@ -633,18 +669,19 @@ fn vss_modes_and_release() {
     );
 
     // off never touches VSS.
-    fs::remove_file(&log).unwrap();
-    e.write_config("off", "");
-    assert_eq!(e.hodd_env(&["backup"], &ok).0, 0);
-    assert_eq!(e.status()["vss"], "off");
+    fs::remove_file(&log)?;
+    e.write_config("off", "")?;
+    assert_eq!(e.hodd_env(&["backup"], &ok)?.0, 0);
+    assert_eq!(e.status()?["vss"], "off");
     assert!(e.vss_log().is_empty());
+    Ok(())
 }
 
 #[test]
-fn vss_release_is_bounded() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    e.write_config_backup("required", r#"vss-cleanup-timeout = "1s""#, "");
+fn vss_release_is_bounded() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    e.write_config_backup("required", r#"vss-cleanup-timeout = "1s""#, "")?;
     let log = e.path("vss.log");
     let t = std::time::Instant::now();
     let (code, err) = e.hodd_env(
@@ -653,22 +690,23 @@ fn vss_release_is_bounded() {
             ("HODD_FAKE_VSS", Path::new("hang")),
             ("HODD_FAKE_VSS_LOG", &log),
         ],
-    );
+    )?;
     assert!(t.elapsed() < std::time::Duration::from_secs(60));
     assert_eq!(
         code, 0,
         "committed; the hung release only costs cleanup: {err}"
     );
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "committed");
     assert_eq!(s["cleanup"], "vss-unfinished");
     assert_eq!(s["vss_release"], "unfinished");
     assert_eq!(e.vss_log(), vec!["create", "complete"]);
+    Ok(())
 }
 
 #[test]
-fn vss_test_command() {
-    let e = Env::new();
+fn vss_test_command() -> Result<()> {
+    let e = Env::new()?;
     let log = e.path("vss.log");
     let (code, out) = e.hodd_env(
         &["vss-test"],
@@ -676,43 +714,43 @@ fn vss_test_command() {
             ("HODD_FAKE_VSS", Path::new("ok")),
             ("HODD_FAKE_VSS_LOG", &log),
         ],
-    );
+    )?;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Fake Writer"), "{out}");
     assert!(out.contains("aborted     ok"), "{out}");
     assert_eq!(e.vss_log(), vec!["create", "abort"]);
-    let (code, out) = e.hodd(&["vss-test"]);
+    let (code, out) = e.hodd(&["vss-test"])?;
     assert_eq!(code, 22, "{out}");
     assert!(out.contains("VSS is only available on Windows"), "{out}");
 
     for mode in ["", "typo"] {
-        let (code, out) = e.hodd_env(&["vss-test"], &[("HODD_FAKE_VSS", Path::new(mode))]);
+        let (code, out) = e.hodd_env(&["vss-test"], &[("HODD_FAKE_VSS", Path::new(mode))])?;
         assert_eq!(code, 22, "{out}");
         assert!(out.contains("invalid HODD_FAKE_VSS"), "{out}");
     }
+    Ok(())
 }
 
 /// SIGINT while a hook runs: the hook is killed, status is written, exit 130.
 #[test]
-fn interrupt_exits_130_with_status() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+fn interrupt_exits_130_with_status() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     e.write_config(
         "off",
         "[[hook]]\nname = \"slow\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"sleep 30\"]\n",
-    );
+    )?;
     let child = hodd_command()
         .args(["backup", "--config"])
         .arg(e.config())
         .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn()?;
     // Wait until the hook runs (its log file exists), then interrupt the supervisor only.
     let t = std::time::Instant::now();
     while !fs::read_dir(e.path("state/runs"))
         .map(|mut d| {
             d.next()
-                .is_some_and(|r| r.unwrap().path().join("slow.log").exists())
+                .is_some_and(|r| r.is_ok_and(|r| r.path().join("slow.log").exists()))
         })
         .unwrap_or(false)
     {
@@ -724,10 +762,9 @@ fn interrupt_exits_130_with_status() {
     }
     let k = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
+        .status()?;
     assert!(k.success());
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output()?;
     assert_eq!(
         out.status.code(),
         Some(130),
@@ -738,26 +775,26 @@ fn interrupt_exits_130_with_status() {
         t.elapsed() < std::time::Duration::from_secs(25),
         "hook was killed"
     );
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["exit_code"], 130);
     assert_eq!(s["commit"], "not");
     assert_eq!(s["hooks"][0]["ok"], false);
-    let j = e.journal();
-    assert_eq!(j.last().unwrap()["state"], "not");
+    let j = e.journal()?;
+    assert_eq!(j.last().context("empty list")?["state"], "not");
+    Ok(())
 }
 
 /// Design §6.2 step 7: a worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
 #[test]
-fn worker_deadline_stop() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    e.write_config("required", "");
-    let cfg = fs::read_to_string(e.config())
-        .unwrap()
+fn worker_deadline_stop() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    e.write_config("required", "")?;
+    let cfg = fs::read_to_string(e.config())?
         .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
         .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
-    fs::write(e.config(), cfg).unwrap();
+    fs::write(e.config(), cfg)?;
     let log = e.path("vss.log");
     for (point, commit) in [("before-started", "not"), ("after-started", "unknown")] {
         _ = fs::remove_file(&log);
@@ -770,28 +807,33 @@ fn worker_deadline_stop() {
                 ("HODD_FAKE_WORKER_HANG", Path::new(point)),
                 ("HODD_FAKE_WORKER_MARKER", &marker),
             ],
-        );
+        )?;
         assert_eq!(code, 20, "{point}: {err}");
         assert!(
             marker.exists(),
             "{point}: the worker never reached it: {err}"
         );
-        let s = e.status();
+        let s = e.status()?;
         assert_eq!(s["commit"], commit, "{point}: {s}");
         assert_eq!(s["vss_release"], "aborted", "{point}: {s}");
         assert_eq!(s["cleanup"], "ok", "{point}: {s}");
         assert_eq!(e.vss_log(), vec!["create", "abort"], "{point}");
-        assert_eq!(e.journal().last().unwrap()["state"], commit, "{point}");
+        assert_eq!(
+            e.journal()?.last().context("empty list")?["state"],
+            commit,
+            "{point}"
+        );
     }
+    Ok(())
 }
 
 /// A registered task limit below what `max-runtime` needs refuses the run at admission:
 /// exit 1, a status saying why with the earlier success kept, no hooks; a limit that
 /// covers it runs normally.
 #[test]
-fn task_time_limit_refuses_an_outgrown_registration() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
+fn task_time_limit_refuses_an_outgrown_registration() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
     let marker = e.path("after-ran");
     e.write_config(
         "off",
@@ -805,18 +847,18 @@ timeout = "30s"
 "#,
             marker.display()
         ),
-    );
+    )?;
     // max-runtime 10m needs 10 + 30 minutes; a covering limit runs normally.
-    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "40"]);
+    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "40"])?;
     assert_eq!(code, 0, "{err}");
     assert!(marker.exists(), "always-after did not run");
-    let good = e.status()["snapshot_id"].clone();
+    let good = e.status()?["snapshot_id"].clone();
     assert!(good.is_string(), "{good}");
-    fs::remove_file(&marker).unwrap();
+    fs::remove_file(&marker)?;
 
-    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "39"]);
+    let (code, err) = e.hodd(&["backup", "--task-time-limit-minutes", "39"])?;
     assert_eq!(code, 1, "{err}");
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "not", "{s}");
     assert_eq!(s["last_success"]["snapshot_id"], good, "{s}");
     assert!(s["host"].is_null(), "{s}");
@@ -827,15 +869,16 @@ timeout = "30s"
         "{s}"
     );
     assert!(!marker.exists(), "always-after ran on a refusal");
-    assert_eq!(e.journal().last().unwrap()["state"], "not");
+    assert_eq!(e.journal()?.last().context("empty list")?["state"], "not");
+    Ok(())
 }
 
 /// SIGINT to the supervisor while the worker walks: killed, reaped, exit 130, `unknown`.
 #[test]
-fn interrupt_during_worker() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    e.write_config("off", "");
+fn interrupt_during_worker() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    e.write_config("off", "")?;
     let marker = e.path("worker-hang");
     let child = hodd_command()
         .args(["backup", "--config"])
@@ -843,8 +886,7 @@ fn interrupt_during_worker() {
         .env("HODD_FAKE_WORKER_HANG", "after-started")
         .env("HODD_FAKE_WORKER_MARKER", &marker)
         .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn()?;
     let t = std::time::Instant::now();
     while !marker.exists() {
         assert!(
@@ -855,28 +897,31 @@ fn interrupt_during_worker() {
     }
     let k = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
+        .status()?;
     assert!(k.success());
-    let out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output()?;
     assert_eq!(
         out.status.code(),
         Some(130),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let s = e.status();
+    let s = e.status()?;
     assert_eq!(s["commit"], "unknown", "{s}");
     assert_eq!(s["cleanup"], "ok", "{s}");
-    assert_eq!(e.journal().last().unwrap()["state"], "unknown");
+    assert_eq!(
+        e.journal()?.last().context("empty list")?["state"],
+        "unknown"
+    );
+    Ok(())
 }
 
 #[test]
-fn root_alias_is_rejected_at_run_time() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    std::os::unix::fs::symlink(e.path("data"), e.path("alias")).unwrap();
-    let text = fs::read_to_string(e.config()).unwrap().replace(
+fn root_alias_is_rejected_at_run_time() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    std::os::unix::fs::symlink(e.path("data"), e.path("alias"))?;
+    let text = fs::read_to_string(e.config())?.replace(
         &format!("paths = [\"{}\"]", e.path("data").display()),
         &format!(
             "paths = [\"{}\", \"{}\"]",
@@ -884,28 +929,34 @@ fn root_alias_is_rejected_at_run_time() {
             e.path("alias/sub").display()
         ),
     );
-    fs::write(e.config(), text).unwrap();
-    let (code, err) = e.hodd(&["backup"]);
+    fs::write(e.config(), text)?;
+    let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 1, "{err}");
-    assert!(e.status()["errors"].to_string().contains("overlap on disk"));
+    assert!(
+        e.status()?["errors"]
+            .to_string()
+            .contains("overlap on disk")
+    );
+    Ok(())
 }
 
 #[test]
-fn worker_inherits_verbosity() {
-    let e = Env::new();
-    assert_eq!(e.hodd(&["init"]).0, 0);
-    let (code, log) = e.hodd(&["-vv", "backup"]);
+fn worker_inherits_verbosity() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    let (code, log) = e.hodd(&["-vv", "backup"])?;
     assert_eq!(code, 0, "{log}");
     // The worker's own debug line: it gets the level through the job, not its arguments.
     assert!(log.contains("debug: worker: running job for run"), "{log}");
-    let (code, log) = e.hodd(&["backup"]);
+    let (code, log) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{log}");
     assert!(!log.contains("debug: worker:"), "{log}");
+    Ok(())
 }
 
 #[test]
-fn check_config_lists_matches() {
-    let e = Env::new();
+fn check_config_lists_matches() -> Result<()> {
+    let e = Env::new()?;
     let out = hodd_command()
         .args(["check-config", "--config"])
         .arg(e.config())
@@ -915,8 +966,7 @@ fn check_config_lists_matches() {
             "--test-path",
             r"C:\a.txt",
         ])
-        .output()
-        .unwrap();
+        .output()?;
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -924,4 +974,5 @@ fn check_config_lists_matches() {
         "{text}"
     );
     assert!(text.contains(r"C:\a.txt: included"), "{text}");
+    Ok(())
 }

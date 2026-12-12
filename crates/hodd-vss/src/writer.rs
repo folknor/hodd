@@ -365,7 +365,7 @@ mod tests {
         let unavailable = || {
             StatusReport::Unavailable(Error::new(ErrorKind::Com {
                 op: "GatherWriterStatus",
-                hr: HResult(0x8004_2409_u32 as i32),
+                hr: HResult(0x8004_2409_u32.cast_signed()),
             }))
         };
         let req = policy(vec![WriterSelector::Name("A".into())], OtherWriters::Warn);

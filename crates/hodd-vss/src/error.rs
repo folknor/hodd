@@ -30,13 +30,13 @@ impl HResult {
     pub fn is_vss_error(self) -> bool {
         const VSS_ERROR_START: u32 = 0x8004_2300;
         const VSS_ERROR_END_EXCLUSIVE: u32 = 0x8004_2500;
-        (VSS_ERROR_START..VSS_ERROR_END_EXCLUSIVE).contains(&(self.0 as u32))
+        (VSS_ERROR_START..VSS_ERROR_END_EXCLUSIVE).contains(&self.0.cast_unsigned())
     }
 }
 
 impl fmt::Display for HResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = self.0 as u32;
+        let hex = self.0.cast_unsigned();
         match self.name() {
             Some(n) => write!(f, "{n} (0x{hex:08X})"),
             None => write!(f, "0x{hex:08X}"),
@@ -228,16 +228,16 @@ mod tests {
     #[test]
     fn display_and_fallback() {
         assert_eq!(
-            HResult(0x8004_2301_u32 as i32).to_string(),
+            HResult(0x8004_2301_u32.cast_signed()).to_string(),
             "VSS_E_BAD_STATE (0x80042301)"
         );
         assert_eq!(HResult::S_OK.to_string(), "S_OK (0x00000000)");
         assert_eq!(
-            HResult(0x8000_4003_u32 as i32).to_string(),
+            HResult(0x8000_4003_u32.cast_signed()).to_string(),
             "E_POINTER (0x80004003)"
         );
         assert_eq!(
-            HResult(0x8000_4005_u32 as i32).to_string(),
+            HResult(0x8000_4005_u32.cast_signed()).to_string(),
             "E_FAIL (0x80004005)"
         );
         assert_eq!(HResult(0x1234_5678).to_string(), "0x12345678");
@@ -247,9 +247,9 @@ mod tests {
     #[test]
     fn vss_error_range_includes_codes_missing_from_the_name_table() {
         assert!(HResult(VSS_E_WRITERERROR_RETRYABLE).is_vss_error());
-        assert!(HResult(0x8004_24FF_u32 as i32).is_vss_error());
-        assert!(!HResult(0x8004_22FF_u32 as i32).is_vss_error());
-        assert!(!HResult(0x8004_2500_u32 as i32).is_vss_error());
+        assert!(HResult(0x8004_24FF_u32.cast_signed()).is_vss_error());
+        assert!(!HResult(0x8004_22FF_u32.cast_signed()).is_vss_error());
+        assert!(!HResult(0x8004_2500_u32.cast_signed()).is_vss_error());
     }
 
     #[test]
@@ -261,7 +261,7 @@ mod tests {
         assert!(k.is_retryable());
         let k = ErrorKind::Com {
             op: "x",
-            hr: HResult(0x8004_2319_u32 as i32),
+            hr: HResult(0x8004_2319_u32.cast_signed()),
         };
         assert!(!k.is_retryable());
     }

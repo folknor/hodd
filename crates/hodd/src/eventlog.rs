@@ -88,6 +88,7 @@ pub fn write(exit: Exit, _json: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn ids() {
@@ -100,15 +101,16 @@ mod tests {
     }
 
     #[test]
-    fn message_preserves_json_at_the_utf16_limit() {
+    fn message_preserves_json_at_the_utf16_limit() -> serde_json::Result<()> {
         let remaining = MAX_MESSAGE - r#"{"errors":["a"]}"#.len();
         let json = format!(r#"{{"errors":["{}a"]}}"#, "\u{1F600}".repeat(remaining / 2));
         assert_eq!(json.encode_utf16().count(), MAX_MESSAGE);
-        assert_eq!(message(&json).unwrap(), json);
+        assert_eq!(message(&json)?, json);
+        Ok(())
     }
 
     #[test]
-    fn message_trims_diagnostics_to_fit_in_utf16() {
+    fn message_trims_diagnostics_to_fit_in_utf16() -> serde_json::Result<()> {
         let json = serde_json::json!({
             "run_id": "run",
             "errors": ["first error", "\u{1F600}".repeat(MAX_MESSAGE / 2)],
@@ -117,20 +119,27 @@ mod tests {
         .to_string();
         assert!(json.chars().count() < MAX_MESSAGE);
 
-        let text = message(&json).unwrap();
+        let text = message(&json)?;
         assert!(text.encode_utf16().count() <= MAX_MESSAGE);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&text)?,
             serde_json::json!({"run_id": "run", "errors": ["first error"], "warnings": []}),
         );
+        Ok(())
     }
 
     #[test]
-    fn oversized_non_diagnostic_fields_get_a_json_notice() {
+    fn oversized_non_diagnostic_fields_get_a_json_notice() -> anyhow::Result<()> {
         let json = serde_json::json!({"host": "\u{1F600}".repeat(MAX_MESSAGE)}).to_string();
-        let text = message(&json).unwrap();
+        let text = message(&json)?;
         assert!(text.encode_utf16().count() <= MAX_MESSAGE);
-        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(notice["message"].as_str().unwrap().contains("status.json"));
+        let notice: serde_json::Value = serde_json::from_str(&text)?;
+        assert!(
+            notice["message"]
+                .as_str()
+                .context("message is a string")?
+                .contains("status.json")
+        );
+        Ok(())
     }
 }

@@ -93,6 +93,10 @@ impl FileId {
     /// (zero there is a wildcard). An id that fits 64 bits (every NTFS id, Unix inodes) is
     /// recorded as is; a wider one (ReFS, whose low half is the parent directory's index and
     /// so shared by siblings) is folded over both halves and kept nonzero.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the two halves of a u128 are taken on purpose"
+    )]
     pub fn inode(&self) -> u64 {
         let (hi, lo) = ((self.index >> 64) as u64, self.index as u64);
         if hi == 0 {
