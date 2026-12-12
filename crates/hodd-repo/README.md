@@ -413,6 +413,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   decompressed buffers at once, through JSON parsing. A file that fills its reader's
   share discards its partial output and retries alone, under the unchanged per-file
   format ceiling. Stored input, codec scratch and parsed objects are outside the budget.
+  Closing an enumeration cancels readers waiting for budget, including those queued for
+  an exclusive retry, so they decode nothing more.
+- `init` writes the key before the config, restic's order, so an interrupted init can be
+  retried: with the same password it reuses the key already written. Run one initializer
+  at a time per repository.
+- A cache root that is a symlink or reparse point is refused, and stale-temp cleanup
+  walks pinned directories, never follows links and (on Linux) never crosses a mount,
+  so it cannot reach a local repository's files through an alias.
 - Removed `rand`. Keys, nonces, salts, random IDs and Rabin polynomials draw from one
   OS CSPRNG through `getrandom`, and an entropy failure is an error returned to the
   caller. Rabin polynomial selection keeps restic's degree-53 irreducibility rule.

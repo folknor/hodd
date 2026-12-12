@@ -34,6 +34,10 @@ lint-checked from Linux; nothing has run on Windows.
   publication leaves neither a temporary sibling nor `FILE_ATTRIBUTE_TEMPORARY`. A
   separate abrupt power-loss test, with an already durable parent directory, for
   write-through durability.
+- Cache root and stale-temp cleanup with junctions and symlinks at the cache root,
+  type and shard levels: refused or skipped, never followed.
+- A worker stalled before reading an oversized job on stdin: the soft deadline and
+  Ctrl-C terminate and reap it.
 - Hook launch inside the job (same `CreateProcessW` path as the worker): compare
   PowerShell's raw command line and parsed arguments with the old launcher (spaces,
   empty arguments, quotes, trailing backslashes, Unicode); stdout and stderr reach the
