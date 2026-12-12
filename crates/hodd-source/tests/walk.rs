@@ -46,7 +46,7 @@ fn fixture() -> anyhow::Result<tempfile::TempDir> {
 fn rules() -> ExcludeRules {
     ExcludeRules {
         presets: vec!["windows-system".into()],
-        globs: vec!["/orig/data/skipme".into()],
+        globs: vec![r"DATA\{SKIPME,discard}".into()],
         if_present: vec![".nobackup".into()],
         larger_than: Some(1024),
         system_globs: vec![],

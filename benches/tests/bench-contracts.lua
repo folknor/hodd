@@ -34,6 +34,18 @@ test("incremental backup seeds and mutates before timing", function()
     assert(r.calls[5].argv[4] == "few-edits")
 end)
 
+test("heavy excludes configure the fixture before timing", function()
+    local r = run {
+        bench = "backup",
+        preflight_calls = {{}},
+        params = {"--excludes", "heavy"},
+        calls = {config, {outputs = {["hodd.toml"] = "[exclude]"}}, measured, summary},
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(r.calls[2].argv[1] == "exclude-heavy" and not r.calls[2].measured)
+    assert(r.calls[3].argv[1] == "backup" and r.calls[3].measured)
+end)
+
 test("few-edits rejects the large fixture at binding", function()
     local r = run {bench = "backup", params = {"--mode", "few-edits", "--fixture", "large-mixed-v1"}}
     assert(r.stage == "validate" and r.outcome == "refused")

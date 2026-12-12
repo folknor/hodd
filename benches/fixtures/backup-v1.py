@@ -111,6 +111,20 @@ def prepare(recipe_path, work, config, files, mib, repository_path=None):
     )
 
 
+def exclude_heavy(work, config):
+    # Exercise misses, basename matches, and directory matches. Prune d31 and
+    # keep files whose names end in 00 in the remaining directories.
+    rules = [f"**/d{i:02d}/f[0-9]*.missing" for i in range(32)]
+    rules += [f"f*{i}" for i in range(1, 10)]
+    rules += ["f*[1-9]0", "**/source/d[3]1"]
+    with config.open("a", encoding="utf-8") as output:
+        output.write("\n[exclude]\nglobs = " + json.dumps(rules) + "\n")
+    fixture = load(work / "fixture.json")
+    fixture["exclude_rules"] = rules
+    fixture["included_files"] = (min(31 * 2048, fixture["files"]) + 99) // 100
+    save(work / "fixture.json", fixture)
+
+
 def repository_shape(work):
     shape = {}
     for name, directory in (("snapshots", "snapshots"), ("indexes", "index"), ("packs", "data")):
@@ -151,9 +165,10 @@ def summarize(work, report, mode):
     status = load(work / "state/status.json")
     worker = load(report)
     seed = fixture.get("seed")
-    expected_opens = fixture["planned_edit_files"] if seed else fixture["files"]
+    included = fixture.get("included_files", fixture["files"])
+    expected_opens = fixture["planned_edit_files"] if seed else included
     require(status["parent_id"] == (seed and seed["snapshot_id"]), "unexpected parent selection")
-    require(worker["summary"]["total_files_processed"] == fixture["files"]
+    require(worker["summary"]["total_files_processed"] == included
             and worker["source"]["file_opens"] == expected_opens
             and worker["source"]["chunk_bytes"] == expected_opens * fixture["file_bytes"],
             "backup did different source work than requested")
@@ -182,6 +197,8 @@ if __name__ == "__main__":
         recipe, work, config, files, mib, *repository = args
         prepare(Path(recipe).absolute(), Path(work).absolute(), Path(config).absolute(),
                 int(files), int(mib), Path(repository[0]) if repository else None)
+    elif action == "exclude-heavy":
+        exclude_heavy(Path(args[0]), Path(args[1]))
     elif action == "mutate":
         mutate(Path(args[0]))
     elif action == "summarize":

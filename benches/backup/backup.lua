@@ -5,6 +5,9 @@ function validate(p, keys)
     if p.mode == "few-edits" and keys.fixture ~= "small-v1" then
         fail("few-edits requires small-v1")
     end
+    if p.excludes == "heavy" and (keys.fixture ~= "small-v1" or p.mode ~= "first") then
+        fail("heavy excludes require a first small-v1 backup")
+    end
     if keys.fixture == "large-mixed-v1" and p.files and tonumber(p.files) > 8 then
         fail("large-mixed-v1 has at most eight files")
     end
@@ -23,6 +26,10 @@ function bench(p)
     local report = output("worker.json")
     binary_with({program = fixture_tool, writes = {work, cfg}}, "prepare",
         p.fixture.file, work, cfg, tostring(p.files or 0), tostring(p.mib or 0), p.repository.file):ok()
+    if p.excludes == "heavy" then
+        binary_with({program = fixture_tool, writes = {work, cfg}},
+            "exclude-heavy", work, cfg):ok()
+    end
     if p.mode == "few-edits" then
         binary_with({reads = {cfg}, writes = {work}}, "backup", "--config", cfg):ok()
         binary_with({program = fixture_tool, writes = {work}}, "mutate", work):ok()
