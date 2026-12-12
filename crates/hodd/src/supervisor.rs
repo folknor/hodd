@@ -456,11 +456,8 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
-        roots: if refused {
-            Vec::new()
-        } else {
-            hodd_source::canonical_roots(&cfg.roots)
-        },
+        // Filled in by `main` through `Config::validated_roots`; a refused run has none.
+        roots: Vec::new(),
         journal,
         commit: Commit::Not,
         quality: None,
@@ -558,14 +555,11 @@ impl Run<'_> {
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
-        // Aliases the lexical check at config time could not see.
-        // Keep incomplete identity checks visible even if no overlap could be proven.
-        match hodd_source::check_aliases(&self.roots) {
-            Ok(skipped) => {
-                for root in skipped {
-                    self.diagnostics.warn(root.to_string());
-                }
-            }
+        // The same root validation `check-config` and `vss-test` run: canonical spelling,
+        // then the aliases the lexical check at config time could not see. Incomplete
+        // identity checks stay visible as warnings even if no overlap could be proven.
+        match cfg.validated_roots(|warning| self.diagnostics.warn(warning)) {
+            Ok(roots) => self.roots = roots,
             Err(e) => {
                 self.diagnostics.error(e.to_string());
                 return Exit::Fatal;
