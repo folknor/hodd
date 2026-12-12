@@ -1314,14 +1314,18 @@ Restore: restic (or rustic) until M6.
 
 Linux's `PathBuf` doesn't parse drive prefixes (`C:` is a normal component there). So
 everything Windows-path-shaped is tested as strings/UTF-16 through hodd-vss's portable
-`path` module and hodd's own string matchers, and the supervisor's OS side (process
-spawn, job object, lock file) sits behind a small `Platform` trait with a Linux test
-implementation. As built, there is no trait: `crates/hodd/src/platform.rs` is the one OS
+`path` module and hodd's own string matchers. The supervisor's OS side has no trait and
+no injected context: `crates/hodd/src/platform.rs` is the one OS
 module, with a `cfg(windows)` and a Unix variant of each call (process containment and
 supervision, privileges, registry and host-path lookups, the event log, DPAPI and private files, terminal echo, the
 interrupt handler). It holds all of the binary's unsafe code: the crate denies
 `unsafe_code` and only that module allows it. The lock is std's `File::try_lock` on both,
-and the Linux tests spawn the real binary as supervisor and worker.
+and the Linux tests spawn the real binary as supervisor and worker. The supervisor's
+decisions are pure functions over observed facts, unit-tested (the commit rule, the VSS
+release rule, the task time limit, the maintenance window); the run itself reads the
+clock, run id, environment, worker executable, VSS provider and interrupt state at the
+sites that act on them, and its wiring is tested end to end with the environment-selected
+fakes (§6.2).
 
 - Config parsing, presets, exclude matching on Windows path strings.
 - Root parsing and lexical overlap rejection (expected: rejected); hodd-vss `ShadowMap`
@@ -1332,7 +1336,7 @@ and the Linux tests spawn the real binary as supervisor and worker.
 - ShadowSource with a test `Resolver` that maps `/orig/...` to a fixture dir: the snapshot
   records the original paths; iterator ordering with empty dirs, odd names, a `Blocked`
   subdirectory.
-- End-to-end: worker plus a supervisor using the Linux `Platform` against `rest-server
+- End-to-end: worker plus supervisor (the Unix `platform.rs` variants) against `rest-server
   --append-only --no-auth` on localhost (the fixture tests interop, not the per-host
   users of production's `--private-repos`), then `restic check`, `restic ls`,
   `restic restore`, `restic cat snapshot` (run tag, `error_count`), and a

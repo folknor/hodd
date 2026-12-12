@@ -182,8 +182,25 @@ struct Key {
     comps: Vec<Vec<u16>>,
 }
 
-fn parse_one(s: &str) -> Result<(PathBuf, Key), RootError> {
-    if cfg!(windows) || !s.starts_with('/') {
+/// Which root spellings a host accepts. Chosen once, at [`HOST_GRAMMAR`], so tests on
+/// Linux can run the Windows rules on the same inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootGrammar {
+    /// Drive-absolute Windows paths only.
+    Windows,
+    /// Windows paths, and absolute Unix paths for tests and Linux runs. The Unix branch
+    /// builds native `PathBuf`s, so it is only meaningful on a Unix host.
+    WindowsOrUnix,
+}
+
+const HOST_GRAMMAR: RootGrammar = if cfg!(windows) {
+    RootGrammar::Windows
+} else {
+    RootGrammar::WindowsOrUnix
+};
+
+fn parse_one(s: &str, grammar: RootGrammar) -> Result<(PathBuf, Key), RootError> {
+    if grammar == RootGrammar::Windows || !s.starts_with('/') {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let p = parse(&wide).map_err(|source| RootError::Invalid {
             path: s.to_string(),
@@ -196,7 +213,11 @@ fn parse_one(s: &str) -> Result<(PathBuf, Key), RootError> {
         let original = String::from_utf16_lossy(&p.original());
         return Ok((PathBuf::from(original), key));
     }
-    // Unix (tests and Linux runs).
+    // Unix (tests and Linux runs). `Path::components` drops interior `.` segments, so
+    // dot segments are rejected on the raw spelling first.
+    if s.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(RootError::Dots(s.to_string()));
+    }
     let mut comps = Vec::new();
     let mut out = PathBuf::from("/");
     for c in Path::new(s).components() {
@@ -215,12 +236,19 @@ fn parse_one(s: &str) -> Result<(PathBuf, Key), RootError> {
 /// Parses, validates and sorts the configured roots. The result is in `Path` order, the
 /// order the walker emits them in.
 pub fn parse_roots<S: AsRef<str>>(paths: &[S]) -> Result<Vec<PathBuf>, RootError> {
+    parse_roots_in(paths, HOST_GRAMMAR)
+}
+
+fn parse_roots_in<S: AsRef<str>>(
+    paths: &[S],
+    grammar: RootGrammar,
+) -> Result<Vec<PathBuf>, RootError> {
     if paths.is_empty() {
         return Err(RootError::Empty);
     }
     let parsed = paths
         .iter()
-        .map(|p| parse_one(p.as_ref()).map(|(pb, k)| (p.as_ref().to_string(), pb, k)))
+        .map(|p| parse_one(p.as_ref(), grammar).map(|(pb, k)| (p.as_ref().to_string(), pb, k)))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, (sa, _, a)) in parsed.iter().enumerate() {
         for (sb, _, b) in &parsed[i + 1..] {
@@ -430,5 +458,26 @@ mod tests {
         ));
         assert!(parse_roots(&["/a/../b"]).is_err());
         assert!(parse_roots(&["relative"]).is_err());
+        assert_eq!(
+            parse_roots(&["/a/./b"]),
+            Err(RootError::Dots("/a/./b".into()))
+        );
+        assert_eq!(
+            parse_roots(&["/a//b/"]).unwrap(),
+            vec![PathBuf::from("/a/b")]
+        );
+        assert!(parse_roots(&["/a/.git", "/a..b"]).is_ok());
+    }
+
+    #[test]
+    fn windows_rules_reject_unix_roots() {
+        assert!(matches!(
+            parse_roots_in(&["/data"], RootGrammar::Windows),
+            Err(RootError::Invalid { .. })
+        ));
+        assert_eq!(
+            parse_roots_in(&[r"d:\x"], RootGrammar::Windows).unwrap(),
+            vec![PathBuf::from(r"D:\x")]
+        );
     }
 }

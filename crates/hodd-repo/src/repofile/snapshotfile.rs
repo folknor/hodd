@@ -9,8 +9,7 @@ use std::{
 
 use derive_setters::Setters;
 use itertools::Itertools;
-use jiff::{Span, Unit, ZonedDateTime};
-use log::warn;
+use jiff::{Span, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -259,10 +258,12 @@ pub struct SnapshotSummary {
     #[serde_as(as = "RusticTime")]
     pub backup_end: ZonedDateTime,
 
-    /// Total duration of the backup in seconds, i.e. the time between `backup_start` and `backup_end`
+    /// Duration of the backup in seconds, from `backup_start` to `backup_end`, measured on
+    /// the monotonic clock (not the difference of the two wall-clock times)
     pub backup_duration: f64,
 
-    /// Total duration that the rustic command ran in seconds
+    /// Duration of the archive operation in seconds, parent setup included, up to the end
+    /// of the backup (before the snapshot write); monotonic
     pub total_duration: f64,
 
     /// Number of source files/directories that could not be read during this backup run.
@@ -345,28 +346,19 @@ impl Default for SnapshotSummary {
 }
 
 impl SnapshotSummary {
-    /// Create a new [`SnapshotSummary`].
-    ///
-    /// # Arguments
-    ///
-    /// * `snap_time` - The time of the snapshot
-    ///
-    /// # Errors
-    ///
-    /// * If the time is not in the range of `Local::now()`
-    pub(crate) fn finalize(&mut self, snap_time: &ZonedDateTime) {
-        let end_time = now_utc();
-        self.backup_duration = end_time
-            .since(&self.backup_start)
-            .and_then(|span| span.total(Unit::Second))
-            .inspect_err(|err| warn!("ignoring Datetime error: {err}"))
-            .unwrap_or_default();
-        self.total_duration = end_time
-            .since(snap_time)
-            .and_then(|span| span.total(Unit::Second))
-            .inspect_err(|err| warn!("ignoring Datetime error: {err}"))
-            .unwrap_or_default();
-        self.backup_end = end_time;
+    /// Records the end of the backup: `end` is the wall-clock end time, `backup` and
+    /// `total` are monotonic elapsed times measured by the caller (the archiver, and the
+    /// whole archive operation). The durations are never differences of wall-clock
+    /// readings, so a clock step during the backup does not distort them.
+    pub(crate) fn finalize(
+        &mut self,
+        end: ZonedDateTime,
+        backup: std::time::Duration,
+        total: std::time::Duration,
+    ) {
+        self.backup_duration = backup.as_secs_f64();
+        self.total_duration = total.as_secs_f64();
+        self.backup_end = end;
     }
 }
 
@@ -907,6 +899,31 @@ mod tests {
     use bytes::Bytes;
     use jiff::{Timestamp, tz::TimeZone};
     use rstest::rstest;
+
+    #[test]
+    fn summary_durations_come_from_the_measured_elapsed_times() {
+        // The wall-clock end lies before the start (a backward clock step): the
+        // durations are the monotonic ones handed in, never the wall difference.
+        let mut summary = SnapshotSummary {
+            backup_start: "2026-12-12T10:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(TimeZone::UTC),
+            ..SnapshotSummary::default()
+        };
+        let end = "2026-12-12T09:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC);
+        summary.finalize(
+            end.clone(),
+            std::time::Duration::from_millis(1_500),
+            std::time::Duration::from_secs(4),
+        );
+        assert_eq!(summary.backup_end, end);
+        assert!((summary.backup_duration - 1.5).abs() < f64::EPSILON);
+        assert!((summary.total_duration - 4.0).abs() < f64::EPSILON);
+    }
 
     #[rstest]
     #[case("abc", vec!["abc".to_string()])]

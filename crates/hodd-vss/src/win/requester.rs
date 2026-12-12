@@ -2,7 +2,6 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::time::Duration;
 
 use windows_core::{BSTR, GUID, Interface};
 
@@ -14,6 +13,7 @@ use super::worker::{Creation, Session};
 use crate::error::{Error, ErrorKind};
 use crate::path::{BlockReason, ParsedPath, ShadowMap};
 use crate::plan::{self, PlanError, SourceRoot};
+use crate::retry;
 use crate::types::{
     CancelResult, Guid, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity,
     WriterStatus, filetime_to_system_time,
@@ -35,12 +35,8 @@ pub(crate) struct Created {
     pub prior_failures: Vec<Error>,
 }
 
-fn jitter_backoff() -> Duration {
-    let r = RandomState::new().build_hasher().finish();
-    Duration::from_millis(5_000 + r % 10_001)
-}
-
-/// Discovery, then attempts with retry, all within `opts.timeout()`.
+/// Discovery, then attempts with retry (the portable [`retry::run`]), all within
+/// `opts.timeout()`.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
@@ -54,38 +50,25 @@ pub(crate) fn create(
             volume::discover(root, &budget)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut prior = Vec::new();
-    let mut attempts = 0u32;
-    loop {
-        attempts += 1;
+    let retried = retry::run(
+        opts.retries(),
+        || budget.remaining(),
+        || retry::jittered_backoff(RandomState::new().build_hasher().finish()),
+        |e, backoff| {
+            // Debug only: the failure is returned in `prior_failures` and the caller
+            // reports it, so it is logged once.
+            log::debug!("VSS attempt failed ({e}); retrying in {backoff:?}");
+            std::thread::sleep(backoff);
+        },
         // `attempt` has fully torn down its requester before returning an error.
-        match attempt(&sources, opts, &budget) {
-            Ok((session, mut created)) => {
-                warnings.append(&mut created.warnings);
-                created.warnings = warnings;
-                created.attempts = attempts;
-                created.prior_failures = prior;
-                return Ok((session, created));
-            }
-            Err(mut e) => {
-                if e.kind.is_retryable() && attempts <= opts.retries() {
-                    let backoff = jitter_backoff();
-                    if backoff < budget.remaining() {
-                        // Debug only: the failure is returned in `prior_failures` and the
-                        // caller reports it, so it is logged once.
-                        log::debug!("VSS attempt {attempts} failed ({e}); retrying in {backoff:?}");
-                        std::thread::sleep(backoff);
-                        prior.push(e);
-                        continue;
-                    }
-                    e.retry_skipped_for_budget = true;
-                }
-                e.attempts = attempts;
-                e.prior_failures = prior;
-                return Err(e);
-            }
-        }
-    }
+        || attempt(&sources, opts, &budget),
+    )?;
+    let (session, mut created) = retried.value;
+    warnings.append(&mut created.warnings);
+    created.warnings = warnings;
+    created.attempts = retried.attempts;
+    created.prior_failures = retried.prior;
+    Ok((session, created))
 }
 
 fn attempt(

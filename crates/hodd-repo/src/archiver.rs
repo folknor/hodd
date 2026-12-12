@@ -5,6 +5,7 @@ pub(crate) mod tree_archiver;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::scope;
+use std::time::Instant;
 
 use pariter::IteratorExt;
 
@@ -119,6 +120,13 @@ pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
 
     /// The backup's stop signal, shared with both archivers and their packers.
     cancel: Cancel,
+
+    /// Monotonic origins of the summary's `total_duration` (the archive operation,
+    /// parent-tree setup included) and `backup_duration` (this archiver). Durations are
+    /// measured on the monotonic clock, as Go's `time.Since` does for restic, so a
+    /// wall-clock step during the backup cannot distort them.
+    started: Instant,
+    backup_started: Instant,
 }
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
@@ -131,6 +139,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `config` - The config file.
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
+    /// * `started` - When the archive operation began, the origin of `total_duration`.
     ///
     /// # Errors
     ///
@@ -141,11 +150,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         config: &ConfigFile,
         parent: Parent,
         mut snap: SnapshotFile,
+        started: Instant,
     ) -> RusticResult<Self> {
         let chunker = ChunkerParams::for_backup(config)?;
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = crate::repofile::snapshotfile::now_utc();
+        let backup_started = Instant::now();
 
         let cancel = Cancel::default();
         let file_archiver = FileArchiver::new(
@@ -175,6 +186,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             index,
             snap,
             cancel,
+            started,
+            backup_started,
         })
     }
 
@@ -357,7 +370,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         // both packers are joined: a failure of either is recorded by now
         stopped()?;
 
-        summary.finalize(&self.snap.time);
+        // One monotonic end for both durations. Timing ends before the snapshot write.
+        let end = Instant::now();
+        summary.finalize(
+            crate::repofile::snapshotfile::now_utc(),
+            end.saturating_duration_since(self.backup_started),
+            end.saturating_duration_since(self.started),
+        );
         self.snap.summary = Some(summary);
         if unrepaired.is_empty() {
             _ = self.snap.tags.0.remove(UNREPAIRED_TREES_TAG);

@@ -20,31 +20,6 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
    inline instead.
 ```
 
-## POL-014 - Ambient clock, randomness, environment and process identity
-
-The snapshot host, the repository library's host/argv defaults and its system-zone clock
-are settled, and the root `clippy.toml` bans the wall clock (`Timestamp::now`,
-`ZonedDateTime::now`, `SystemTime::now`), `Uuid::new_v4` and process argv, each remaining
-read carrying an `#[expect]` that says why. What is left is injection, which the lint only
-makes visible:
-
-- **hodd:** the supervisor mints its run id and reads the wall clock and `Instant::now`
-  itself, and reads `current_exe`, the FNTB environment, `vss::system()` and the global
-  `interrupt::requested()` (also inside `hooks::run`), so its decisions are testable only
-  through the e2e binary. A context handed in (clock, run id, env lookup, worker command,
-  VSS provider, cancel token) is the shape.
-- **hodd-repo:** the wall clock (`now_utc`) and `Instant` ages cannot be injected, so the
-  pack/index age flush and `init` are not golden-testable; the summary durations are
-  wall-clock differences and go wrong across a clock step. Randomness stays on the OS
-  CSPRNG (`rng()` for keys, nonces, salts, ids and `random_poly`); not a target.
-- **hodd-vss:** `Instant::now` in budgets, `RandomState` jitter, `thread::sleep`.
-  Injecting `Clock`/`Sleep` would let the retry decision move to a portable, Linux-tested
-  module like `plan` and `writer`. That logic is currently untested anywhere.
-- **hodd-source:** `LiveResolver::verbatim` (`resolve.rs`) and `roots.rs` choose path shape
-  with `cfg!(windows)`, which a pure function would avoid.
-
-(hodd-operator, hodd-run, repo-storage, repo-datapath, vss-tooling, hodd-source)
-
 ## POL-020 - State that grows without bound
 
 - `sql-backup.ps1` leaves a run-id-named `<db>.<run>.bak.partial` for every failed or killed

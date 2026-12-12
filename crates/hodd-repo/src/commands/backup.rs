@@ -158,6 +158,8 @@ where
     S::Open: Send,
     S::Iter: Send,
 {
+    // Origin of the summary's `total_duration`: the archive operation, parent setup included.
+    let started = std::time::Instant::now();
     if backup_paths.is_empty() {
         return Err(RusticError::new(
             ErrorKind::InvalidInput,
@@ -221,7 +223,7 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap)?;
+    let archiver = Archiver::new(be, index, repo.config(), parent, snap, started)?;
     let p = repo.progress_bytes("backing up...");
 
     let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;

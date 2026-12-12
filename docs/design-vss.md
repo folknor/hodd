@@ -80,12 +80,13 @@ selected names, output layout and formatting behavior in the generator implement
 
 ### 2.3 Building on Linux
 
-Windows code is `#[cfg(windows)]`; `path`, `error`, `writer::decide` are portable. The
+Windows code is `#[cfg(windows)]`; `path`, `error`, `writer::decide`, `plan` and the
+`retry` loop are portable. The
 lint-only brokkr sweep checks Windows code from Linux; its package, feature and target
 settings are maintained in `brokkr.toml`. It does not run that code.
 
 Clippy runs it with `--all-targets`, so `tests/windows.rs` is linted as well. Helpers in
-the portable modules that only the requester uses (`plan`, parts of `path`) are compiled
+the portable modules that only the requester uses (`plan`, `retry`, parts of `path`) are compiled
 on Windows or for tests only (`#[cfg(any(windows, test))]`), so their Linux unit tests
 still run while a non-test Linux build does not carry them as dead code.
 
@@ -269,9 +270,13 @@ attempt's teardown has finished, within the same `deadline`, up to `opts.retries
 
 Not retried: `VSS_E_WRITER_NOT_RESPONDING` (Microsoft groups it with serious writer
 failures), everything else. Attempt count and prior failures are in the result/error.
-A retry is also skipped when its backoff would use up the remaining budget; the error then
-says so (`Error::retry_skipped_for_budget`), so a retryable failure that was not retried
-can be told from one that ran out of attempts.
+A retry is also skipped when its backoff would use up the remaining budget, or when the
+budget is gone once the backoff has been slept (the sleep overran it); the error is then
+the last real failure and says so (`Error::retry_skipped_for_budget`), so a retryable
+failure that was not retried can be told from one that ran out of attempts. The attempt
+count counts attempts started, at most `retries + 1`. The loop is the portable
+`src/retry.rs` (`run`), handed the attempt, the budget's remaining time, the jitter and the
+sleep by the requester, so its decisions are tested on Linux.
 
 Starting values: `phase_timeout = 180 s`, `timeout = 600 s`. Configurable. VSS's own 60 s
 (application freeze) and 10 s (provider commit) windows bound the freeze, not the whole
@@ -636,6 +641,7 @@ crates/hodd-vss/
   src/path.rs            parse, ShadowMap, Resolution, reparse-buffer parsing portable
   src/plan.rs            scope worklist, Topology trait, fake-topology tests  portable
   src/writer.rs          WriterPolicy, decide()                               portable
+  src/retry.rs           §4.4 retry loop and backoff range                    portable
   src/hresult_names.rs   generated, checked in                                portable
   src/fault.rs           fault-injection hooks (feature)                      portable
   src/win/mod.rs         SnapshotSet (handle, channel, Drop)
@@ -643,7 +649,7 @@ crates/hodd-vss/
   src/win/sys/bindings.rs  generated, checked in
   src/win/com.rs         ComGuard, security OnceLock, wait()
   src/win/worker.rs      thread body, command loop, abort path, cleanup state
-  src/win/requester.rs   §4.1 steps, retry loop
+  src/win/requester.rs   §4.1 steps, drives retry::run
   src/win/status.rs      inventory + check_status (calls writer::decide)
   src/win/volume.rs      §6.1/§6.2 discovery, wide-string helpers
   tests/windows.rs       #![cfg(windows)] integration tests
@@ -662,6 +668,10 @@ Linux (`brokkr check`):
   fake mount table and is tested here too.
 - `writer::decide`: per-phase healthy states, required missing at inventory, required
   missing from one phase's status, multi-instance class, `others: Fail/Warn`, unknown status.
+- `retry::run` over scripted attempts and a fake budget: first success, success after
+  retries, non-retryable stop, terminal failure kept out of the prior list, the
+  `retries + 1` bound, a backoff equal to the remaining budget skipped, a sleep that
+  overruns the budget; the 5-15 s backoff range.
 - `HResult` display/fallback, `Guid` layout/format/parse, FILETIME conversion edge cases.
 - `bindings_are_current`.
 - Windows lint sweep (§2.3).

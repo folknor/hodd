@@ -18,7 +18,8 @@ pub(super) mod constants {
     pub(super) const MAX_COUNT: usize = 50_000;
     // This bounds how long written packs wait for an index save.
     // The packer's age limit applies to blobs still waiting for a pack write.
-    /// The maximum age of an index before saving the index.
+    /// The maximum age of an index before saving the index. Checked when a pack is
+    /// added, not by a timer; like the packer's, the age is monotonic and not injected.
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 

@@ -58,6 +58,10 @@ impl Resolver for LiveResolver {
 
 /// Gives a local drive-absolute path the verbatim prefix on Windows.
 /// On other platforms, returns the original path.
+///
+/// The `cfg` here stays: the prefixing rule itself is `hodd_vss::path::verbatim_disk_path`,
+/// a pure UTF-16 function tested on Linux; this function is only the native `OsStr`
+/// conversion around it, and off Windows live reads use the path unchanged.
 #[must_use]
 fn verbatim(original: &Path) -> Option<PathBuf> {
     #[cfg(windows)]

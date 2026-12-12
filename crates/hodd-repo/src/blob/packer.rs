@@ -40,7 +40,9 @@ pub(super) mod constants {
     pub(super) const MAX_COUNT: u32 = 10_000;
     // Pending blobs and already-written packs wait for separate writes,
     // so the packer sets its own age limit.
-    /// The maximum age of a pack
+    /// The maximum age of a pack. Checked when a blob is admitted, not by a timer: an
+    /// idle packer does not flush. No injected clock: the check is one comparison of a
+    /// monotonic age against this fixed limit, and nothing promises an idle flush.
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 

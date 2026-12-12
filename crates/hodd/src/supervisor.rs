@@ -283,6 +283,41 @@ fn settle(o: &WorkerOutcome) -> Settled {
     }
 }
 
+/// What step 8 does with a live snapshot set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseAction {
+    /// Neither complete nor abort: the set is left for process exit.
+    Leave(LeaveReason),
+    Complete,
+    Abort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveReason {
+    WorkerUnconfirmed,
+    ConsoleClosing,
+}
+
+/// The release rule (design §6.2 step 8): never while the worker may still read (step 7),
+/// not once a console close has left no time (`close` at or before `now`), `complete()`
+/// only for a committed snapshot, else `abort()`.
+fn release_action(
+    worker_unconfirmed: bool,
+    close: Option<Instant>,
+    now: Instant,
+    commit: Commit,
+) -> ReleaseAction {
+    if worker_unconfirmed {
+        ReleaseAction::Leave(LeaveReason::WorkerUnconfirmed)
+    } else if close.is_some_and(|c| c <= now) {
+        ReleaseAction::Leave(LeaveReason::ConsoleClosing)
+    } else if commit == Commit::Committed {
+        ReleaseAction::Complete
+    } else {
+        ReleaseAction::Abort
+    }
+}
+
 /// Why the supervisor stopped the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -297,6 +332,14 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
     exit
 }
 
+/// The run reads its ambient inputs (run id, wall clock, `Instant`, the FNTB environment,
+/// `current_exe`, `vss::system()`, interrupt state) where it acts on them, not through an
+/// injected context: every `Run` step is interleaved with repository, worker, hook and
+/// filesystem effects, so a context of those reads alone would make no step unit-testable.
+/// Instead each decision is a pure function over the facts observed (`settle`,
+/// `release_action`, `task_time_limit_minutes`, `TimeWindow::contains`) with unit tests,
+/// and the wiring is tested end to end with the environment-selected fakes (design §12).
+/// A new decision follows the same rule.
 fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // Step 1: lock, maintenance window, journal entry before anything else.
     let mut lock = match lock::acquire(&cfg.state_dir) {
@@ -825,26 +868,31 @@ impl Run<'_> {
             return;
         };
         let label = set.created().label();
-        if let Worker::Unconfirmed = self.worker {
-            // Not released: closing the job handle at process exit kills the worker, and the
-            // non-persistent set goes with the last reference (design-vss.md §3.4).
-            std::mem::forget(set);
-            self.vss_release = Some(VssRelease::Left);
-            self.diagnostics
-                .warn(format!("{label} not released: the worker did not exit"));
-            return;
-        }
-        let close = interrupt::close_deadline();
-        if close.is_some_and(|c| c <= Instant::now()) {
-            // A console close left no time. Dropping the set would signal abort, the wrong
-            // operation for a committed run; process exit releases it (design-vss.md §3.4).
-            std::mem::forget(set);
-            self.vss_release = Some(VssRelease::Left);
-            self.diagnostics
-                .warn(format!("{label} not released: the console is closing"));
-            return;
-        }
-        let committed = self.commit == Commit::Committed;
+        let committed = match release_action(
+            matches!(self.worker, Worker::Unconfirmed),
+            interrupt::close_deadline(),
+            Instant::now(),
+            self.commit,
+        ) {
+            ReleaseAction::Leave(why) => {
+                // Not released, and not dropped: dropping the set would signal abort, the
+                // wrong operation for a committed run. Process exit releases it; with an
+                // unconfirmed worker, closing the job handle kills the worker first
+                // (design-vss.md §3.4).
+                std::mem::forget(set);
+                self.vss_release = Some(VssRelease::Left);
+                self.diagnostics.warn(format!(
+                    "{label} not released: {}",
+                    match why {
+                        LeaveReason::WorkerUnconfirmed => "the worker did not exit",
+                        LeaveReason::ConsoleClosing => "the console is closing",
+                    }
+                ));
+                return;
+            }
+            ReleaseAction::Complete => true,
+            ReleaseAction::Abort => false,
+        };
         // Never past max-runtime: the task's margin beyond it is outer slack (design §6.5).
         match vss::release(
             set,
@@ -1825,5 +1873,34 @@ mod tests {
             Ending::Reported
         );
         assert_eq!(settle(&exited()).ending, Ending::NoReport(Exit::Fatal));
+    }
+
+    #[test]
+    fn release_rule() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        // An unconfirmed worker leaves the set even after a commit and with time left.
+        assert_eq!(
+            release_action(true, None, now, Commit::Committed),
+            ReleaseAction::Leave(LeaveReason::WorkerUnconfirmed)
+        );
+        // A close deadline reached (equality included) leaves it; one still ahead does not.
+        for close in [now, now - Duration::from_secs(1)] {
+            assert_eq!(
+                release_action(false, Some(close), now, Commit::Committed),
+                ReleaseAction::Leave(LeaveReason::ConsoleClosing)
+            );
+        }
+        assert_eq!(
+            release_action(false, Some(later), now, Commit::Committed),
+            ReleaseAction::Complete
+        );
+        // Only a committed snapshot completes.
+        for commit in [Commit::Not, Commit::Unknown] {
+            assert_eq!(
+                release_action(false, None, now, commit),
+                ReleaseAction::Abort
+            );
+        }
     }
 }

@@ -363,6 +363,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Buffered whole-pack reads can reuse an existing verified copy. Streaming whole
   reads and unchecked ranges bypass the cache, and removal evicts any eligible copy.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
+  The pack and index ages are checked on admission, not by a timer. The summary's
+  `backup_duration` (from `Archiver::new`) and `total_duration` (from the start of the
+  archive operation, a new `started` argument of `Archiver::new`) are monotonic elapsed
+  times, not differences of wall-clock readings; `total_duration` is no longer measured
+  from the snapshot `time`.
   Source iterators return scan failures with a required logical path, which the
   archiver passes to progress diagnostics.
 - `RusticTime` writes `Timestamp`s (node `mtime`/`atime`/`ctime`, index `time`) in UTC

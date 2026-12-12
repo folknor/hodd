@@ -167,7 +167,8 @@ pub struct Error {
     pub cleanup: Vec<CleanupIssue>,
     pub attempts: u32,
     pub prior_failures: Vec<Error>,
-    /// An eligible retry was skipped because its backoff would exhaust the remaining budget.
+    /// An eligible retry was skipped because its backoff would exhaust the remaining budget,
+    /// or because the budget ran out during the backoff.
     pub retry_skipped_for_budget: bool,
 }
 
@@ -198,7 +199,7 @@ impl fmt::Display for Error {
         if self.retry_skipped_for_budget {
             write!(
                 f,
-                "; retry skipped because the backoff would exhaust the remaining snapshot budget"
+                "; retry skipped because the snapshot budget could not cover the backoff"
             )?;
         }
         if !self.cleanup.is_empty() {

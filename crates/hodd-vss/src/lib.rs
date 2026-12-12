@@ -29,6 +29,9 @@ pub mod path;
 // Planning is driven by the Windows requester; on other targets only its tests use it.
 #[cfg(any(windows, test))]
 mod plan;
+// The retry loop is driven by the Windows requester; on other targets only its tests use it.
+#[cfg(any(windows, test))]
+mod retry;
 mod types;
 mod writer;
 
