@@ -1,5 +1,3 @@
-use binrw::{BinWrite, io::Cursor};
-
 use crate::{
     backend::FileType,
     blob::BlobType,
@@ -7,16 +5,6 @@ use crate::{
     impl_repoid,
     repofile::indexfile::{IndexBlob, IndexPack},
 };
-
-/// [`PackFileErrorKind`] describes the errors that can be returned for `PackFile`s
-#[derive(thiserror::Error, Debug, displaydoc::Display)]
-#[non_exhaustive]
-pub enum PackFileErrorKind {
-    /// Failed writing binary representation of the pack header: `{0:?}`
-    WritingBinaryRepresentationFailed(binrw::Error),
-}
-
-pub(crate) type PackFileResult<T> = Result<T, PackFileErrorKind>;
 
 impl_repoid!(PackId, FileType::Pack);
 
@@ -28,8 +16,7 @@ pub(super) mod constants {
 }
 
 /// The length field within the pack header (which is the total length of the pack header)
-#[derive(BinWrite, Debug, Clone, Copy)]
-#[bw(little)]
+#[derive(Debug, Clone, Copy)]
 pub struct PackHeaderLength(pub u32);
 
 impl PackHeaderLength {
@@ -43,25 +30,16 @@ impl PackHeaderLength {
         Self(len)
     }
 
-    /// Generate the binary representation of the pack header length
-    ///
-    /// # Errors
-    ///
-    /// * If writing the binary representation failed
-    pub(crate) fn to_binary(self) -> PackFileResult<Vec<u8>> {
-        let mut writer = Cursor::new(Vec::with_capacity(4));
-        self.write(&mut writer)
-            .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
-        Ok(writer.into_inner())
+    /// Generate the binary representation of the pack header length.
+    pub(crate) const fn to_binary(self) -> [u8; 4] {
+        self.0.to_le_bytes()
     }
 }
 
 /// An entry in the pack header
-#[derive(BinWrite, Debug, Clone, Copy)]
-#[bw(little)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderEntry {
     /// Entry for an uncompressed data blob
-    #[bw(magic(0u8))]
     Data {
         /// Lengths within a packfile
         len: u32,
@@ -70,7 +48,6 @@ pub enum HeaderEntry {
     },
 
     /// Entry for an uncompressed tree blob
-    #[bw(magic(1u8))]
     Tree {
         /// Lengths within a packfile
         len: u32,
@@ -79,7 +56,6 @@ pub enum HeaderEntry {
     },
 
     /// Entry for a compressed data blob
-    #[bw(magic(2u8))]
     CompData {
         /// Lengths within a packfile
         len: u32,
@@ -90,7 +66,6 @@ pub enum HeaderEntry {
     },
 
     /// Entry for a compressed tree blob
-    #[bw(magic(3u8))]
     CompTree {
         /// Lengths within a packfile
         len: u32,
@@ -107,6 +82,23 @@ impl HeaderEntry {
 
     /// The length of a compressed header entry
     pub(crate) const ENTRY_LEN_COMPRESSED: u32 = 41;
+
+    /// Append restic's encoding of this entry: type byte, little-endian lengths, raw ID.
+    fn write_to(self, output: &mut Vec<u8>) {
+        let (tag, len, len_data, id) = match self {
+            Self::Data { len, id } => (0, len, None, id),
+            Self::Tree { len, id } => (1, len, None, id),
+            Self::CompData { len, len_data, id } => (2, len, Some(len_data), id),
+            Self::CompTree { len, len_data, id } => (3, len, Some(len_data), id),
+        };
+
+        output.push(tag);
+        output.extend_from_slice(&len.to_le_bytes());
+        if let Some(len_data) = len_data {
+            output.extend_from_slice(&len_data.to_le_bytes());
+        }
+        output.extend_from_slice(id.as_bytes());
+    }
 
     /// Read a [`HeaderEntry`] from an [`IndexBlob`]
     ///
@@ -192,19 +184,53 @@ impl<'a> PackHeaderRef<'a> {
             })
     }
 
-    /// Generate the binary representation of the pack header
-    ///
-    /// # Errors
-    ///
-    /// * If writing the binary representation failed
-    pub(crate) fn to_binary(&self) -> PackFileResult<Vec<u8>> {
-        let mut writer = Cursor::new(Vec::with_capacity(self.size()));
-        // collect header entries
+    /// Generate the binary representation of the pack header.
+    pub(crate) fn to_binary(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.size());
         for blob in self.0 {
-            HeaderEntry::from_blob(blob)
-                .write(&mut writer)
-                .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
+            HeaderEntry::from_blob(blob).write_to(&mut output);
         }
-        Ok(writer.into_inner())
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_header_entries_match_restic_layout() -> anyhow::Result<()> {
+        let hash = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
+        let id = Id::new(hash);
+        let len = 0x0102_0304;
+        let len_data = 0x0506_0708;
+        let entries = [
+            HeaderEntry::Data { len, id },
+            HeaderEntry::Tree { len, id },
+            HeaderEntry::CompData { len, len_data, id },
+            HeaderEntry::CompTree { len, len_data, id },
+        ];
+
+        for (tag, entry) in (0_u8..).zip(entries) {
+            let mut expected = vec![tag, 4, 3, 2, 1];
+            if tag >= 2 {
+                expected.extend_from_slice(&[8, 7, 6, 5]);
+            }
+            expected.extend_from_slice(&hash);
+
+            let mut encoded = Vec::new();
+            entry.write_to(&mut encoded);
+            assert_eq!(encoded, expected);
+            assert_eq!(encoded.len(), usize::try_from(entry.length())?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_header_length_is_little_endian() {
+        assert_eq!(
+            PackHeaderLength::from_u32(0x0102_0304).to_binary(),
+            [4, 3, 2, 1]
+        );
     }
 }

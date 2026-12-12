@@ -1,7 +1,7 @@
 //! How many threads each parallel stage of hodd-repo runs.
 //!
-//! Left to their defaults, pariter's maps and rayon's global pool each size themselves by
-//! the host's logical core count, so a large file server ran one file-reading pool, two
+//! Left to their defaults, pariter's maps each size themselves by the host's logical
+//! core count, so a large file server ran one file-reading pool, two
 //! compression pools and as many concurrent repository reads as it had cores, each map
 //! buffering twice its thread count of chunks. Every stage is sized here instead, capped
 //! independently of the host, and the effective values are logged once per process.

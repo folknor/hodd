@@ -2,7 +2,6 @@
 
 use std::{fmt, ops::Deref, path::Path, str::FromStr};
 
-use binrw::{BinRead, BinWrite};
 use log::debug;
 use rand::{Rng, rng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -15,7 +14,7 @@ use crate::{
 
 pub(crate) mod constants {
     /// The length of the hash in bytes
-    pub(super) const LEN: usize = 32;
+    pub(crate) const LEN: usize = 32;
     /// The length of the hash in hexadecimal characters
     pub(crate) const HEX_LEN: usize = LEN * 2;
 }
@@ -82,7 +81,7 @@ macro_rules! define_new_id_struct {
 /// `Id` is the hash id of an object.
 ///
 /// It is being used to identify blobs or files saved in the repository.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, BinWrite, BinRead)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Id(
     /// The actual hash
     [u8; constants::LEN],
@@ -160,6 +159,11 @@ impl Id {
     #[must_use]
     pub const fn new(bytes: [u8; constants::LEN]) -> Self {
         Self(bytes)
+    }
+
+    /// Borrows the raw hash bytes.
+    pub(crate) const fn as_bytes(&self) -> &[u8; constants::LEN] {
+        &self.0
     }
 
     /// Parse ID ignoring (but logging) errors

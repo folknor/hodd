@@ -591,7 +591,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// * If the header cannot be encoded or encrypted, or the pack cannot be queued.
     fn save(&mut self) -> RusticResult<()> {
         // write header
-        let data = self.basic.header_bytes()?;
+        let data = self.basic.header_bytes();
         // encrypt and write to pack file
         let data = self.be.key().encrypt_data(&data)?.into();
         self.basic.write_header(data)?;
@@ -742,18 +742,10 @@ impl BasicPacker {
                 || self.created.elapsed() >= constants::MAX_AGE)
     }
 
-    pub fn header_bytes(&self) -> RusticResult<Bytes> {
+    pub fn header_bytes(&self) -> Bytes {
         PackHeaderRef::from_index_pack(&self.index)
             .to_binary()
-            .map_err(|err| -> Box<RusticError> {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Failed to convert pack header `{index_pack_id}` to binary representation.",
-                    err,
-                )
-                .attach_context("index_pack_id", self.index.id.to_string())
-            })
-            .map(Into::into)
+            .into()
     }
 
     /// Writes the already encrypted header to the packfile
@@ -782,27 +774,19 @@ impl BasicPacker {
             .attach_context("length", headerlen.to_string())
         })?;
 
-        // convert header length to binary representation
-        let binary_repr = PackHeaderLength::from_u32(headerlen)
-            .to_binary()
+        let binary_repr = PackHeaderLength::from_u32(headerlen).to_binary();
+
+        // finally write length of header unencrypted to pack file
+        _ = self
+            .write_data(Bytes::copy_from_slice(&binary_repr))
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Internal,
-                    "Failed to convert header length `{length}` to binary representation.",
+                    "Failed to write header length `{length}` to packfile.",
                     err,
                 )
                 .attach_context("length", headerlen.to_string())
             })?;
-
-        // finally write length of header unencrypted to pack file
-        _ = self.write_data(binary_repr.into()).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to write header length `{length}` to packfile.",
-                err,
-            )
-            .attach_context("length", headerlen.to_string())
-        })?;
 
         Ok(())
     }

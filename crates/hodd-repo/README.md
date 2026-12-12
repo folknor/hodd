@@ -398,3 +398,6 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `sort_unstable`, an in-tree `CACHEDIR.TAG` writer, and an in-tree keyed lock
   (`backend/keyed_lock.rs`). Index sorting is now single-threaded, so no stage runs on an
   uncapped thread pool.
+- Removed `binrw` and its derive macros. The hand-written pack header codec keeps
+  restic's entry tags, little-endian lengths and raw 32-byte IDs, and cannot fail.
+  Pack headers are only ever written, so there is no decoder.
