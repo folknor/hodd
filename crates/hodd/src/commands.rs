@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn config_reports_and_vss_test_reject_root_aliases() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hodd_test_fixture::TestDir::new()?;
         let data = dir.path().join("source");
         let alias = dir.path().join("alias");
         std::fs::create_dir_all(data.join("child"))?;

@@ -417,7 +417,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))
         }
 
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let data = d.path().join("data");
         std::fs::create_dir_all(data.join("sub"))?;
         std::os::unix::fs::symlink(&data, d.path().join("alias"))?;

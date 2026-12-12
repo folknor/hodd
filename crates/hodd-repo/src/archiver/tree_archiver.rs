@@ -374,8 +374,8 @@ mod tests {
 
     /// A parent-matched tree whose blob the index lacks is written, not assumed present.
     #[test]
-    fn unchanged_tree_missing_from_index_is_saved() -> RusticResult<()> {
-        let dir = tempfile::tempdir().unwrap();
+    fn unchanged_tree_missing_from_index_is_saved() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default();
@@ -464,8 +464,8 @@ mod tests {
     /// A parent tree the index lists but whose pack is gone is written again,
     /// and later reads fall back to the fresh copy.
     #[test]
-    fn listed_but_unreadable_parent_tree_is_written_again() -> RusticResult<()> {
-        let dir = tempfile::tempdir().unwrap();
+    fn listed_but_unreadable_parent_tree_is_written_again() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let (backends, repo) = test_repo(dir.path())?;
         let root = archive_root(&repo, None, &LiveReadFailures::default())?;
 
@@ -494,17 +494,17 @@ mod tests {
     }
 
     #[test]
-    fn skipped_tree_failing_later_is_written_from_rebuilt_bytes() -> RusticResult<()> {
+    fn skipped_tree_failing_later_is_written_from_rebuilt_bytes() -> anyhow::Result<()> {
         assert_late_tree_repair(false)
     }
 
     #[test]
-    fn skipped_tree_without_retained_bytes_is_written_from_marked_bytes() -> RusticResult<()> {
+    fn skipped_tree_without_retained_bytes_is_written_from_marked_bytes() -> anyhow::Result<()> {
         assert_late_tree_repair(true)
     }
 
-    fn assert_late_tree_repair(use_marked: bool) -> RusticResult<()> {
-        let dir = tempfile::tempdir().unwrap();
+    fn assert_late_tree_repair(use_marked: bool) -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let (backends, repo) = test_repo(dir.path())?;
         let root = archive_root(&repo, None, &LiveReadFailures::default())?;
 

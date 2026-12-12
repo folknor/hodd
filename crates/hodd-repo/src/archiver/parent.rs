@@ -500,7 +500,7 @@ mod tests {
     /// leaving them restores the enclosing tree and its cursor, so a later sibling
     /// still matches; one more exit than entries is an error.
     #[test]
-    fn directories_without_parent_trees_keep_the_frames() {
+    fn directories_without_parent_trees_keep_the_frames() -> anyhow::Result<()> {
         let dir = Node::new_node(OsStr::new("a"), NodeType::Dir, Metadata::default());
         let mut file = file_with_inode(1);
         file.name = "b".into();
@@ -511,7 +511,7 @@ mod tests {
             false,
             false,
         );
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap());
         let backends = crate::RepositoryBackends::new(Arc::new(backend));
         let repo = crate::Repository::new(&crate::RepositoryOptions::default(), &backends)
@@ -548,5 +548,6 @@ mod tests {
             ParentResult::Matched(_)
         ));
         assert!(parent.process::<()>(be, index, TreeType::EndTree).is_err());
+        Ok(())
     }
 }

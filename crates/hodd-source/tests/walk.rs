@@ -18,8 +18,8 @@ fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
     result.map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 
-fn fixture() -> anyhow::Result<tempfile::TempDir> {
-    let d = tempfile::tempdir()?;
+fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
+    let d = hodd_test_fixture::TestDir::new()?;
     let r = d.path();
     fs::create_dir_all(r.join("data/b/empty"))?;
     fs::create_dir_all(r.join("data/a"))?;
@@ -177,7 +177,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     for path in ["data", "data/a", "data/a/1.txt"] {
         fs::File::open(shadow.join(path))?.set_times(old_access)?;
     }
-    let repo_dir = tempfile::tempdir()?;
+    let repo_dir = hodd_test_fixture::TestDir::new()?;
     let repo_path = repo_dir
         .path()
         .to_str()

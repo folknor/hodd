@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn local_probe_distinguishes_missing_config_from_filesystem_errors() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hodd_test_fixture::TestDir::new()?;
         let path = root.path().join("repo");
         let location = RepoLocation::Local(path.clone());
         let options = BackendOptions::Local(LocalOptions::default());

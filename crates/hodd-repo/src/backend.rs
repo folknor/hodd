@@ -7,7 +7,8 @@ pub(crate) mod layout;
 pub(crate) mod node;
 
 use std::{
-    io::Read,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -127,8 +128,7 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// the rename is itself write-through (`durable`), durable once it returns provided the
 /// directory's own entry is, and `sync_dir` does nothing.
 ///
-/// On Unix the file gets mode 0666 less the umask, as a plain file creation would (and not
-/// tempfile's owner-only default), so files stay readable for the other accounts the
+/// On Unix the file gets mode 0666 less the umask, so it stays readable for other accounts the
 /// umask allows, e.g. a group sharing a local repository.
 ///
 /// With `replace` the rename replaces an existing `target`. Without it the rename fails if
@@ -149,14 +149,13 @@ pub(crate) fn write_atomically(
     replace: bool,
 ) -> RusticResult<bool> {
     let mut file = AtomicFile::new(dir, stem)?;
-    let tmp = &mut file.tmp;
     if let Some(length) = length {
-        tmp.as_file()
+        file.file
             .set_len(length)
-            .map_err(|err| io_err("Failed to set the length of `{path}`.", tmp.path(), err))?;
+            .map_err(|err| io_err("Failed to set the length of `{path}`.", &file.tmp.0, err))?;
     }
-    _ = std::io::copy(&mut reader, tmp.as_file_mut())
-        .map_err(|err| io_err("Failed to write to `{path}`.", tmp.path(), err))?;
+    _ = io::copy(&mut reader, &mut file.file)
+        .map_err(|err| io_err("Failed to write to `{path}`.", &file.tmp.0, err))?;
     file.commit(target, replace)
 }
 
@@ -224,14 +223,33 @@ pub trait FileSink {
 /// [`AtomicFile::commit`] (see [`write_atomically`]); dropping it removes it.
 #[derive(Debug)]
 pub(crate) struct AtomicFile {
-    tmp: tempfile::NamedTempFile,
+    // Close the file before removing its name, including on Windows.
+    file: File,
+    tmp: TempPath,
+}
+
+#[derive(Debug)]
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty()
+            && let Err(err) = std::fs::remove_file(&self.0)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "Could not remove temporary file {}: {err}",
+                self.0.display()
+            );
+        }
+    }
 }
 
 #[allow(
     clippy::unnecessary_box_returns,
     reason = "RusticResult boxes its error"
 )]
-pub(crate) fn io_err(what: &'static str, path: &Path, err: std::io::Error) -> Box<RusticError> {
+pub(crate) fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::InputOutput, what, err)
         .attach_context("path", path.display().to_string())
 }
@@ -243,26 +261,35 @@ impl AtomicFile {
     ///
     /// * If the file could not be created.
     pub(crate) fn new(dir: &Path, stem: &str) -> RusticResult<Self> {
-        let prefix = format!("{stem}{TEMP_INFIX}");
-        let mut builder = tempfile::Builder::new();
-        _ = builder.prefix(&prefix);
-        // Our own open rather than `tempfile_in`: on Windows that marks the file
-        // FILE_ATTRIBUTE_TEMPORARY, which only tempfile's own persist clears, and the
-        // Windows commit renames the file itself.
-        let tmp = builder
-            .make_in(dir, |path| {
-                let mut options = std::fs::OpenOptions::new();
-                _ = options.read(true).write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    // passed to open(2), so the umask still applies
-                    _ = options.mode(0o666);
+        let mut options = OpenOptions::new();
+        _ = options.read(true).write(true).create_new(true);
+        for _ in 0..128 {
+            let mut random = [0; 16];
+            crate::randomness::fill(&mut random)?;
+            let suffix = u128::from_be_bytes(random);
+            let path = dir.join(format!("{stem}{TEMP_INFIX}{suffix:032x}"));
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        tmp: TempPath(path),
+                    });
                 }
-                options.open(path)
-            })
-            .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))?;
-        Ok(Self { tmp })
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(io_err(
+                        "Failed to create temporary file `{path}`.",
+                        &path,
+                        err,
+                    ));
+                }
+            }
+        }
+        Err(io_err(
+            "Could not find a free temporary file name in `{path}`.",
+            dir,
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        ))
     }
 
     /// Appends `data`.
@@ -271,11 +298,9 @@ impl AtomicFile {
     ///
     /// * If the write failed.
     pub(crate) fn write(&mut self, data: &[u8]) -> RusticResult<()> {
-        use std::io::Write;
-        self.tmp
-            .as_file_mut()
+        self.file
             .write_all(data)
-            .map_err(|err| io_err("Failed to write to `{path}`.", self.tmp.path(), err))
+            .map_err(|err| io_err("Failed to write to `{path}`.", &self.tmp.0, err))
     }
 
     /// Syncs the file and renames it to `target`; see [`write_atomically`] for `replace`
@@ -285,45 +310,35 @@ impl AtomicFile {
     ///
     /// * If the file could not be synced or renamed.
     pub(crate) fn commit(self, target: &Path, replace: bool) -> RusticResult<bool> {
-        let tmp = self.tmp;
-        tmp.as_file()
+        self.file
             .sync_all()
-            .map_err(|err| io_err("Failed to sync `{path}` to disk.", tmp.path(), err))?;
-        // On error the temporary file is removed as its `TempPath` (or `err.file`) drops.
+            .map_err(|err| io_err("Failed to sync `{path}` to disk.", &self.tmp.0, err))?;
+        let Self { file, mut tmp } = self;
         #[cfg(windows)]
+        let renamed = crate::durable::publish_file(file, target, replace).map(|()| true);
+        #[cfg(not(windows))]
         let renamed = {
-            // A write-through rename of this very file object (`durable::publish_file`):
-            // tempfile's persist is a plain `MoveFileExW`, which nothing makes durable.
-            let (file, mut path) = tmp.into_parts();
-            match crate::durable::publish_file(file, target, replace) {
-                Ok(()) => {
-                    path.disable_cleanup(true);
-                    Ok(())
-                }
-                Err(err) => Err((err, path.display().to_string())),
+            drop(file);
+            if replace {
+                std::fs::rename(&tmp.0, target).map(|()| true)
+            } else {
+                crate::durable::publish_noclobber(&tmp.0, target)
             }
         };
-        #[cfg(not(windows))]
-        let renamed = if replace {
-            tmp.persist(target)
-        } else {
-            // The hard-link fallback can fail on FAT/exFAT. An overwrite fallback
-            // would lose the no-replace guarantee.
-            tmp.persist_noclobber(target)
-        }
-        .map(drop)
-        .map_err(|err| (err.error, err.file.path().display().to_string()));
         match renamed {
-            Ok(()) => Ok(true),
-            Err((err, _)) if !replace && err.kind() == std::io::ErrorKind::AlreadyExists => {
-                Ok(false)
+            Ok(moved) => {
+                if moved {
+                    tmp.0.clear();
+                }
+                Ok(true)
             }
-            Err((err, path_tmp)) => Err(RusticError::with_source(
+            Err(err) if !replace && err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to move `{path_tmp}` to `{path}`",
                 err,
             )
-            .attach_context("path_tmp", path_tmp)
+            .attach_context("path_tmp", tmp.0.display().to_string())
             .attach_context("path", target.display().to_string())
             .ask_report()),
         }
@@ -636,7 +651,7 @@ pub struct BytesListReader {
 }
 
 impl Read for BytesListReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.reader.read(buf) {
                 Ok(0) => match self.remaining.next() {
@@ -876,5 +891,86 @@ impl RepositoryBackends {
     #[must_use]
     pub fn repository(&self) -> Arc<dyn WriteBackend> {
         self.repository.clone()
+    }
+}
+
+#[cfg(test)]
+mod atomic_file_tests {
+    use super::*;
+    use hodd_test_fixture::TestDir;
+    use std::fs;
+
+    #[test]
+    fn failed_writes_remove_the_temporary_file() -> anyhow::Result<()> {
+        struct BrokenReader;
+
+        impl Read for BrokenReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+
+        let dir = TestDir::new()?;
+        let target = dir.path().join("store");
+        fs::write(&target, b"old")?;
+        let reader = Read::chain(b"partial".as_slice(), BrokenReader);
+        assert!(write_atomically(dir.path(), "store", &target, reader, None, true).is_err());
+        let missing_parent = target.join("missing");
+        let file = AtomicFile::new(dir.path(), "store")?;
+        assert!(file.commit(&missing_parent, true).is_err());
+        assert_eq!(fs::read(&target)?, b"old");
+        assert_eq!(
+            fs::read_dir(dir.path())?
+                .collect::<io::Result<Vec<_>>>()?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_keeps_open_ntfs_reader_on_old_file() -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+
+        let dir = TestDir::new()?;
+        let target = dir.path().join("store");
+        fs::write(&target, b"old")?;
+        // File::open shares read, write and delete on Windows.
+        let mut reader = File::open(&target)?;
+        let new = b"new".as_slice();
+        assert!(!write_atomically(
+            dir.path(),
+            "store",
+            &target,
+            new,
+            None,
+            false
+        )?);
+        assert_eq!(fs::read(&target)?, b"old");
+        assert!(write_atomically(
+            dir.path(),
+            "store",
+            &target,
+            new,
+            None,
+            true
+        )?);
+        let mut old = Vec::new();
+        _ = reader.read_to_end(&mut old)?;
+        assert_eq!(old, b"old");
+        assert_eq!(fs::read(&target)?, b"new");
+        assert_eq!(
+            fs::metadata(&target)?.file_attributes() & FILE_ATTRIBUTE_TEMPORARY,
+            0
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())?
+                .collect::<io::Result<Vec<_>>>()?
+                .len(),
+            1
+        );
+        Ok(())
     }
 }

@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn write_read_roundtrip() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
         let mut s = Status::new(
             Some("db".into()),
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn failed_replace_removes_temporary_status() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
         std::fs::create_dir(&p)?;
         let s = Status::new(
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn write_sweeps_only_its_own_leftover_temporaries() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
         let leftover = format!("{TEMP_PREFIX}00000000-0000-0000-0000-000000000000");
         let kept = [
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn write_waits_for_the_status_lock_and_then_fails() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
         let held = lock_status_dir(d.path())?;
         let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn refuses_unknown_version_before_reading_fields() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
         let version = STATUS_VERSION + 1;
         std::fs::write(&p, format!(r#"{{"version":{version}}}"#))?;

@@ -871,10 +871,10 @@ mod tests {
         crypto::hasher::hash,
     };
 
-    fn cache() -> (tempfile::TempDir, Cache) {
-        let dir = tempfile::tempdir().unwrap();
+    fn cache() -> anyhow::Result<(hodd_test_fixture::TestDir, Cache)> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let cache = Cache::new(RepositoryId::default(), dir.path().to_path_buf()).unwrap();
-        (dir, cache)
+        Ok((dir, cache))
     }
 
     /// A cached backend whose store serves `stored` for every full read, `reads` times.
@@ -895,8 +895,8 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_cached_file_is_read_from_the_store_and_replaced() {
-        let (_dir, cache) = cache();
+    fn a_damaged_cached_file_is_read_from_the_store_and_replaced() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let good = Bytes::from_static(b"the stored snapshot file");
         let id = hash(&good);
         // same length, so the size comparison against the listing would not catch it
@@ -921,11 +921,12 @@ mod tests {
                 .unwrap(),
             good
         );
+        Ok(())
     }
 
     #[test]
-    fn a_damaged_store_file_is_refused_and_not_cached() {
-        let (_dir, cache) = cache();
+    fn a_damaged_store_file_is_refused_and_not_cached() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let id = hash(b"what the file should contain");
         let be = cached(&cache, Bytes::from_static(b"something else"), 1);
 
@@ -934,11 +935,12 @@ mod tests {
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Index, &id).unwrap(), None);
+        Ok(())
     }
 
     #[test]
-    fn full_pack_reads_use_an_existing_copy_without_filling_on_a_miss() {
-        let (_dir, cache) = cache();
+    fn full_pack_reads_use_an_existing_copy_without_filling_on_a_miss() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack = Bytes::from_static(b"a pack");
         let id = hash(&pack);
         let be = cached(&cache, pack.clone(), 1);
@@ -956,11 +958,12 @@ mod tests {
             be.read_full_at_most(FileType::Pack, &id, u32::MAX).unwrap(),
             pack
         );
+        Ok(())
     }
 
     #[test]
     fn pack_listing_evicts_a_cached_pack_missing_from_the_store() -> anyhow::Result<()> {
-        let (_dir, cache) = cache();
+        let (_dir, cache) = cache()?;
         let pack = Bytes::from_static(b"a pack");
         let id = hash(&pack);
         cache.write_bytes(FileType::Pack, &id, &pack.into())?;
@@ -982,8 +985,8 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_cached_pack_range_is_read_from_the_store_and_replaced() {
-        let (_dir, cache) = cache();
+    fn a_damaged_cached_pack_range_is_read_from_the_store_and_replaced() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         cache
@@ -1021,11 +1024,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(got, wanted);
+        Ok(())
     }
 
     #[test]
-    fn a_fill_keeps_only_the_range_of_its_last_attempt() {
-        let (_dir, cache) = cache();
+    fn a_fill_keeps_only_the_range_of_its_last_attempt() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack: Vec<u8> = (0..100_u8).collect();
         let id = hash(&pack);
         let read_warnings: ReadWarningSink = Arc::new(crate::repository::log_read_warning);
@@ -1059,12 +1063,13 @@ mod tests {
             cache.read_full(FileType::Pack, &id).unwrap(),
             Some(Bytes::from(pack))
         );
+        Ok(())
     }
 
     #[test]
     fn a_cached_range_past_the_end_of_the_cached_file_is_refused_before_reading()
     -> anyhow::Result<()> {
-        let (_dir, cache) = cache();
+        let (_dir, cache) = cache()?;
         let id = Id::random()?;
         cache
             .write_bytes(FileType::Pack, &id, &vec![0_u8; 100].into())
@@ -1084,8 +1089,8 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_cached_pack_is_read_from_the_store_and_replaced() {
-        let (_dir, cache) = cache();
+    fn a_truncated_cached_pack_is_read_from_the_store_and_replaced() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         cache
@@ -1098,11 +1103,12 @@ mod tests {
             .unwrap();
         assert_eq!(got, pack.slice(60..70));
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
+        Ok(())
     }
 
     #[test]
-    fn a_store_pack_with_a_damaged_sibling_is_refused_and_not_cached() {
-        let (_dir, cache) = cache();
+    fn a_store_pack_with_a_damaged_sibling_is_refused_and_not_cached() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         let mut damaged = pack.to_vec();
@@ -1114,13 +1120,14 @@ mod tests {
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn written_files_get_the_mode_of_a_plain_file_creation() {
+    fn written_files_get_the_mode_of_a_plain_file_creation() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, cache) = cache();
+        let (dir, cache) = cache()?;
         let content = Bytes::from_static(b"content");
         let id = hash(&content);
         cache
@@ -1130,11 +1137,12 @@ mod tests {
         let plain = dir.path().join("plain");
         _ = File::create(&plain).unwrap();
         assert_eq!(mode(&cache.path(FileType::Index, &id)), mode(&plain));
+        Ok(())
     }
 
     #[test]
-    fn a_range_past_the_end_of_the_pack_is_an_error() {
-        let (_dir, cache) = cache();
+    fn a_range_past_the_end_of_the_pack_is_an_error() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         let be = cached(&cache, pack.clone(), 1);
@@ -1144,11 +1152,12 @@ mod tests {
         assert!(res.is_err());
         // the pack itself is good, so it is cached anyway
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
+        Ok(())
     }
 
     #[test]
-    fn concurrent_writes_of_one_file_all_succeed_and_leave_the_content() {
-        let (_dir, cache) = cache();
+    fn concurrent_writes_of_one_file_all_succeed_and_leave_the_content() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
         let content: Bytes = (0..crate::units::MIB_U32)
             .map(|i: u32| (i % 251) as u8)
             .collect::<Vec<_>>()
@@ -1173,5 +1182,6 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from(id.to_hex().as_str())]);
+        Ok(())
     }
 }

@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 hodd-repo = { workspace = true, features = ["verify-pipelines"] }
-tempfile.workspace = true
+hodd-test-fixture.workspace = true
 
 [lints]
 workspace = true

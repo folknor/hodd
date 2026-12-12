@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn init_refuses_a_repository_with_a_key() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hodd_test_fixture::TestDir::new()?;
         let r = repo(dir.path());
         r.be.create().unwrap();
         r.be.write_new(FileType::Key, &Id::random()?, b"{}".to_vec().into())
@@ -118,8 +118,8 @@ mod tests {
     }
 
     #[test]
-    fn init_then_open_with_the_password() {
-        let dir = tempfile::tempdir().unwrap();
+    fn init_then_open_with_the_password() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let (_, config) = init(
             &repo(dir.path()),
             b"pw",
@@ -129,11 +129,12 @@ mod tests {
         .unwrap();
         let open = repo(dir.path()).open(&Credentials::password("pw")).unwrap();
         assert_eq!(open.config(), &config);
+        Ok(())
     }
 
     #[test]
     fn write_new_accepts_identical_bytes_and_refuses_others() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hodd_test_fixture::TestDir::new()?;
         let r = repo(dir.path());
         r.be.create().unwrap();
         let id = Id::random()?;

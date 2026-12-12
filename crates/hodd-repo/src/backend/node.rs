@@ -683,15 +683,16 @@ mod tests {
         })
     }
 
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn escape_unescape_is_identity(bytes in prop::collection::vec(prop::num::u8::ANY, 0..65536)) {
-            let name = OsStr::from_bytes(&bytes);
+    #[test]
+    fn escape_unescape_is_identity() -> anyhow::Result<()> {
+        crate::randomness::check_byte_cases(|bytes| {
+            let name = OsStr::from_bytes(bytes);
             let escaped = escape_filename(name);
-            prop_assert_eq!(name, unescape_filename(escaped.as_ref()).unwrap());
-        }
+            let decoded =
+                unescape_filename(escaped.as_ref()).map_err(|err| anyhow::anyhow!("{err}"))?;
+            anyhow::ensure!(name == decoded, "filename round trip changed the input");
+            Ok(())
+        })
     }
 
     #[test]
@@ -754,13 +755,17 @@ mod tests {
         Ok(())
     }
 
-    proptest! {
-        #[test]
-        fn from_link_to_link_is_identity(bytes in prop::collection::vec(prop::num::u8::ANY, 0..65536)) {
-            let path = Path::new(OsStr::from_bytes(&bytes));
+    #[test]
+    fn from_link_to_link_is_identity() -> anyhow::Result<()> {
+        crate::randomness::check_byte_cases(|bytes| {
+            let path = Path::new(OsStr::from_bytes(bytes));
             let node = NodeType::from_link(path);
-            prop_assert_eq!(Some(path), node.to_link());
-    }
+            anyhow::ensure!(
+                node.to_link() == Some(path),
+                "link round trip changed the target"
+            );
+            Ok(())
+        })
     }
 }
 

@@ -583,8 +583,8 @@ mod tests {
     /// Runs a backup of `files` 16 KiB files, `distinct` of them distinct, into a
     /// repository with 1 MiB data packs whose pack writes all fail. Asserts it fails with
     /// the write error, read less than half the source and saved no snapshot.
-    fn assert_backup_stops(files: usize, distinct: usize) {
-        let dir = tempfile::tempdir().unwrap();
+    fn assert_backup_stops(files: usize, distinct: usize) -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let backend = Arc::new(FailingPacks {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             fail: AtomicBool::new(false),
@@ -624,20 +624,21 @@ mod tests {
         assert!(pulled < files / 2, "{pulled} of {files} entries were read");
         let snapshots = backend.inner.list_with_size(FileType::Snapshot).unwrap();
         assert_eq!(snapshots.len(), 0, "a snapshot was saved");
+        Ok(())
     }
 
     /// A failed pack write stops the backup: 64 MiB of distinct data, the first pack fails.
     #[test]
-    fn a_failed_pack_write_stops_the_backup() {
-        assert_backup_stops(4096, 4096);
+    fn a_failed_pack_write_stops_the_backup() -> anyhow::Result<()> {
+        assert_backup_stops(4096, 4096)
     }
 
     /// The writer's failure stops the backup by itself: after the first full pack, the
     /// source only repeats data, so no later pack is submitted that could notice it.
     #[test]
-    fn a_failed_last_pack_write_stops_the_backup() {
+    fn a_failed_last_pack_write_stops_the_backup() -> anyhow::Result<()> {
         // 400 distinct files fill a 1 MiB pack even though the generated data compresses
-        assert_backup_stops(4096, 400);
+        assert_backup_stops(4096, 400)
     }
 
     /// Files whose stat size is not the length their reader returns: each pair is
@@ -669,8 +670,8 @@ mod tests {
     /// A file node's size is the bytes read, not the stat size, whether the file shrank
     /// or grew after its stat.
     #[test]
-    fn a_file_node_records_the_bytes_read_as_its_size() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_file_node_records_the_bytes_read_as_its_size() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let backends =
             RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
@@ -702,14 +703,15 @@ mod tests {
             assert_eq!(node.meta.size, len, "f{i}");
         }
         assert_eq!(snap.summary.unwrap().total_bytes_processed, 115);
+        Ok(())
     }
 
     /// A parent whose root tree cannot be read is not recorded as the parent, and an
     /// unchanged source that rebuilds the same root is still published (with the root
     /// written again) under `skip_if_unchanged`: nothing was compared against it.
     #[test]
-    fn a_parent_whose_root_cannot_be_read_is_not_the_parent() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_parent_whose_root_cannot_be_read_is_not_the_parent() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let backends =
             RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
         let options = RepositoryOptions::default();
@@ -792,5 +794,6 @@ mod tests {
         assert_eq!(saved.parent, None);
         // the root (holding `src`) was written again and reads
         assert_eq!(repo.get_tree(&first.tree).unwrap().nodes.len(), 1);
+        Ok(())
     }
 }

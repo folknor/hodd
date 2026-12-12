@@ -667,14 +667,14 @@ mod tests {
     }
 
     struct Repo {
-        _dir: tempfile::TempDir,
+        _dir: hodd_test_fixture::TestDir,
         be: Arc<dyn WriteBackend>,
         master: Key,
         config: Vec<u8>,
     }
 
     fn repo() -> anyhow::Result<Repo> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hodd_test_fixture::TestDir::new()?;
         let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
         be.create().unwrap();
         let master = Key::new()?;

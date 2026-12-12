@@ -21,12 +21,12 @@ fn hodd_command() -> Command {
 }
 
 struct Env {
-    dir: tempfile::TempDir,
+    dir: hodd_test_fixture::TestDir,
 }
 
 impl Env {
     fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
+        let dir = hodd_test_fixture::TestDir::new()?;
         let d = dir.path();
         fs::create_dir_all(d.join("data/sub"))?;
         fs::create_dir_all(d.join("data/stage"))?;

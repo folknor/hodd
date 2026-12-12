@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn plain_roundtrip() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("new").join("nested").join("pw");
         // `store` creates the missing parent directories.
         store(&p, PasswordFormat::Plain, "s3cret")?;
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn plain_password_matches_restic_text_file_semantics() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("pw");
         std::fs::write(&p, b"\xef\xbb\xbf \tsecret\r\n")?;
         assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"secret");
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn plain_password_preserves_invalid_utf8_after_trimming() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("pw");
         std::fs::write(&p, b"\t\xc2\xa0\xff secret \xfe\xe3\x80\x80\r\n")?;
         assert_eq!(
@@ -300,7 +300,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn dpapi_needs_windows() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("pw");
         std::fs::write(&p, b"x")?;
         assert!(load(&p, PasswordFormat::Dpapi).is_err());

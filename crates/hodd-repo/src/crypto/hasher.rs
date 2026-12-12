@@ -36,16 +36,29 @@ impl Hasher {
 mod tests {
     use super::*;
     use crate::backend::BytesList;
-    use proptest::prelude::*;
 
-    proptest! {
-        #[test]
-        fn hashing_a_bytes_list_matches_contiguous_hash(bytes in prop::collection::vec(prop::num::u8::ANY, 0..65536))  {
-            let mut list = BytesList::default();
-            for chunk in bytes.chunks(4096) {
-                list.add(bytes::Bytes::copy_from_slice(chunk));
+    #[test]
+    fn hashing_a_bytes_list_matches_contiguous_hash() -> anyhow::Result<()> {
+        crate::randomness::check_byte_cases(|bytes| {
+            check_segments(bytes, 4096)?;
+            if bytes.len() == 4097 {
+                for chunk_size in [1, 63, 64, 65, 4095, 4097, 4098] {
+                    check_segments(bytes, chunk_size)?;
+                }
             }
-            prop_assert_eq!(list.hash(), hash(&bytes));
+            Ok(())
+        })
+    }
+
+    fn check_segments(bytes: &[u8], chunk_size: usize) -> anyhow::Result<()> {
+        let mut list = BytesList::default();
+        for chunk in bytes.chunks(chunk_size) {
+            list.add(bytes::Bytes::copy_from_slice(chunk));
         }
+        anyhow::ensure!(
+            list.hash() == hash(bytes),
+            "hash differed with segment size {chunk_size}"
+        );
+        Ok(())
     }
 }

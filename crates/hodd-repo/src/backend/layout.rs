@@ -413,15 +413,16 @@ mod tests {
     }
 
     #[test]
-    fn missing_dir_lists_empty() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn missing_dir_lists_empty() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let list = list_files(&tmp.path().join("nope"), FileType::Index, false, true).unwrap();
         assert_eq!(list, Vec::new());
+        Ok(())
     }
 
     #[test]
-    fn only_canonical_names_in_their_shard_are_listed() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn only_canonical_names_in_their_shard_are_listed() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let shard = tmp.path().join("aa");
         fs::create_dir(&shard).unwrap();
         fs::write(shard.join(hex('a')), b"123").unwrap();
@@ -430,37 +431,41 @@ mod tests {
         fs::write(tmp.path().join(hex('b')), b"1").unwrap();
         let list = list_files(tmp.path(), FileType::Pack, true, true).unwrap();
         assert_eq!(list, vec![(hex('a').parse().unwrap(), 3)]);
+        Ok(())
     }
 
     #[test]
-    fn a_file_in_the_wrong_shard_is_an_error() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn a_file_in_the_wrong_shard_is_an_error() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let shard = tmp.path().join("bb");
         fs::create_dir(&shard).unwrap();
         fs::write(shard.join(hex('a')), b"1").unwrap();
         assert!(list_files(tmp.path(), FileType::Pack, true, false).is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_shard_that_is_not_a_directory_is_an_error() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn a_shard_that_is_not_a_directory_is_an_error() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         fs::write(tmp.path().join("aa"), b"1").unwrap();
         assert!(list_files(tmp.path(), FileType::Pack, true, false).is_err());
+        Ok(())
     }
 
     #[test]
-    fn a_type_path_that_is_a_file_is_an_error() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn a_type_path_that_is_a_file_is_an_error() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let path = tmp.path().join("index");
         fs::write(&path, b"1").unwrap();
         assert!(list_files(&path, FileType::Index, false, false).is_err());
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_dir_is_an_error() {
+    fn an_unreadable_dir_is_an_error() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let dir = tmp.path().join("index");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(hex('a')), b"1").unwrap();
@@ -472,11 +477,12 @@ mod tests {
         if !readable {
             assert!(result.is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn only_stale_cache_temps_are_removed() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn only_stale_cache_temps_are_removed() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
         let shard = tmp.path().join("index").join("aa");
         fs::create_dir_all(&shard).unwrap();
         let file = shard.join(hex('a'));
@@ -494,13 +500,21 @@ mod tests {
         assert!(!leftover.exists());
         assert!(file.exists());
         assert!(other.exists());
+        Ok(())
     }
 
     #[test]
-    fn cache_temp_name_matches_atomic_file_writer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = super::super::AtomicFile::new(tmp.path(), &hex('a')).unwrap();
-        let name = file.tmp.path().file_name().unwrap().to_str().unwrap();
-        assert!(is_cache_temp_name(name));
+    fn cache_temp_name_matches_atomic_file_writer() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
+        let file = super::super::AtomicFile::new(tmp.path(), &hex('a'))?;
+        let name = fs::read_dir(tmp.path())?
+            .next()
+            .transpose()?
+            .ok_or_else(|| anyhow::anyhow!("missing temporary file"))?
+            .file_name();
+        assert!(name.to_str().is_some_and(is_cache_temp_name));
+        drop(file);
+        assert!(fs::read_dir(tmp.path())?.next().is_none());
+        Ok(())
     }
 }

@@ -49,30 +49,36 @@ fn tool(rel: &str) -> PathBuf {
     path
 }
 
-struct Server(Child);
+struct Server {
+    child: Child,
+    _log_dir: hodd_test_fixture::TestDir,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        _ = self.0.kill();
-        _ = self.0.wait();
+        _ = self.child.kill();
+        _ = self.child.wait();
     }
 }
 
-fn start_server(data: &Path) -> (Server, String) {
-    let log = tempfile::NamedTempFile::new().expect("create rest-server log");
+fn start_server(data: &Path) -> Result<(Server, String)> {
+    let log_dir = hodd_test_fixture::TestDir::new()?;
+    let log = log_dir.path().join("rest-server.log");
     let child = Command::new(tool(&rest_server_binary()))
         .env_clear()
         .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
         .arg("--path")
         .arg(data)
-        .stderr(Stdio::from(log.reopen().expect("reopen rest-server log")))
-        .spawn()
-        .expect("spawn rest-server");
-    let mut server = Server(child);
+        .stderr(Stdio::from(fs::File::create_new(&log)?))
+        .spawn()?;
+    let mut server = Server {
+        child,
+        _log_dir: log_dir,
+    };
     let t = Instant::now();
     loop {
-        let output = fs::read_to_string(log.path()).expect("read rest-server log");
-        if let Some(status) = server.0.try_wait().expect("poll rest-server") {
+        let output = fs::read_to_string(&log)?;
+        if let Some(status) = server.child.try_wait()? {
             panic!("rest-server exited with {status}: {output}");
         }
         // The pinned release logs the bound address after creating the listener.
@@ -81,7 +87,7 @@ fn start_server(data: &Path) -> (Server, String) {
             .find_map(|line| line.strip_prefix("start server on "))
             .and_then(|addr| addr.parse::<SocketAddrV4>().ok())
         {
-            return (server, format!("rest:http://{addr}/repo/"));
+            return Ok((server, format!("rest:http://{addr}/repo/")));
         }
         assert!(
             t.elapsed() < Duration::from_secs(10),
@@ -193,14 +199,14 @@ const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
 /// finds the run tag and reconciles it as committed.
 #[test]
 fn lost_snapshot_reply_is_reconciled() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = hodd_test_fixture::TestDir::new()?;
     let d = dir.path();
     fs::create_dir_all(d.join("server"))?;
     fs::create_dir_all(d.join("data"))?;
     fs::create_dir_all(d.join("state"))?;
     fs::write(d.join("data/a.txt"), b"alpha")?;
     fs::write(d.join("pw"), b"secret\n")?;
-    let (_server, url) = start_server(&d.join("server"));
+    let (_server, url) = start_server(&d.join("server"))?;
     restic(&url, &d.join("pw"), &["init"]);
     let upstream: u16 = url
         .trim_start_matches("rest:http://127.0.0.1:")
@@ -302,7 +308,7 @@ vss = "off"
 
 #[test]
 fn restic_reads_what_hodd_wrote() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = hodd_test_fixture::TestDir::new()?;
     let d = dir.path();
     fs::create_dir_all(d.join("server"))?;
     fs::create_dir_all(d.join("data/sub"))?;
@@ -310,7 +316,7 @@ fn restic_reads_what_hodd_wrote() -> Result<()> {
     fs::write(d.join("data/a.txt"), b"alpha")?;
     fs::write(d.join("data/sub/b.bin"), vec![7u8; 3 << 20])?;
     fs::write(d.join("pw"), b"secret\n")?;
-    let (_server, url) = start_server(&d.join("server"));
+    let (_server, url) = start_server(&d.join("server"))?;
     let restic_url = url.clone();
     restic(&restic_url, &d.join("pw"), &["init"]);
 

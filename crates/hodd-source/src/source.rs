@@ -746,7 +746,7 @@ mod tests {
             }
         }
 
-        let fixture = tempfile::tempdir()?;
+        let fixture = hodd_test_fixture::TestDir::new()?;
         let mount = fixture.path().join("mount");
         let shadow = fixture.path().join("shadow");
         std::fs::create_dir(&shadow)?;
@@ -854,7 +854,7 @@ mod tests {
             }
         }
 
-        let fixture = tempfile::tempdir()?;
+        let fixture = hodd_test_fixture::TestDir::new()?;
         let shadow = fixture.path().join("shadow");
         std::fs::create_dir(&shadow)?;
         std::fs::write(shadow.join("file"), b"must not be read")?;
@@ -897,7 +897,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn path_opened_directories_keep_their_identity() -> anyhow::Result<()> {
-        let fixture = tempfile::tempdir()?;
+        let fixture = hodd_test_fixture::TestDir::new()?;
         let dir = fixture.path().join("dir");
         std::fs::create_dir(&dir)?;
         let st = sys::stat(&dir, &sys::SdPolicy::default())?;
@@ -927,7 +927,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unread_entries_keep_their_kind() -> anyhow::Result<()> {
-        let fixture = tempfile::tempdir()?;
+        let fixture = hodd_test_fixture::TestDir::new()?;
         let dir = fixture.path().join("dir");
         std::fs::create_dir(&dir)?;
         std::fs::write(dir.join("child"), b"must not be listed")?;

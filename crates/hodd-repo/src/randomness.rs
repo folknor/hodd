@@ -91,6 +91,54 @@ pub(crate) fn fill_seeded(mut state: u64, bytes: &mut [u8]) {
     }
 }
 
+/// Exercises arbitrary byte vectors over the full 16-bit length range.
+#[cfg(test)]
+pub(crate) fn check_byte_cases(
+    mut check: impl FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let all_bytes: Vec<_> = (0..=u8::MAX).collect();
+    for bytes in [
+        b"".as_slice(),
+        b"\0",
+        b"\xff",
+        b"\x7f\xc0\x80\xf4\x90\x80\x80\xe2\x82",
+        "a/\u{00df}/\u{2764}/\u{1f4af}".as_bytes(),
+        &all_bytes,
+    ] {
+        check(bytes).with_context(|| format!("edge case {bytes:?}"))?;
+    }
+    for (seed, len) in [
+        (0, 1),
+        (1, 63),
+        (2, 64),
+        (3, 65),
+        (4, 4095),
+        (5, 4096),
+        (6, 4097),
+        (7, 65535),
+    ]
+    .into_iter()
+    .chain((8..520).map(|seed| {
+        let mut len = [0; 2];
+        fill_seeded(!seed, &mut len);
+        (seed, usize::from(u16::from_le_bytes(len)))
+    })) {
+        let mut bytes = vec![0; len];
+        fill_seeded(seed, &mut bytes);
+        match catch_unwind(AssertUnwindSafe(|| check(&bytes))) {
+            Ok(result) => result.with_context(|| format!("seed {seed}, length {len}"))?,
+            Err(panic) => {
+                eprintln!("seed {seed}, length {len}");
+                resume_unwind(panic);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::RunId;

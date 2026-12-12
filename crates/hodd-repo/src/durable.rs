@@ -1,4 +1,4 @@
-//! Durable renames: the one place in this crate that calls Windows file APIs directly.
+//! Atomic publication and platform-specific durable renames.
 //!
 //! On Unix a rename is made durable by syncing the directory that holds it afterwards. On
 //! Windows a directory has no documented flush (`FlushFileBuffers` states no contract for a
@@ -79,6 +79,63 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         dir
     };
     std::fs::File::open(dir).and_then(|directory| directory.sync_all())
+}
+
+/// Publishes `tmp` under a new name without replacing an existing target.
+///
+/// Returns whether the source name was moved. When linking is the only option, the
+/// caller still owns the original name and must remove it before syncing the directory.
+#[cfg(not(windows))]
+pub(crate) fn publish_noclobber(tmp: &Path, target: &Path) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    match rename_exclusive(tmp, target) {
+        Ok(()) => return Ok(true),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) => {}
+        Err(err) => return Err(err),
+    }
+
+    // Hard links may be unsupported, e.g. on FAT. An ordinary rename would clobber.
+    std::fs::hard_link(tmp, target)?;
+    Ok(false)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_exclusive(tmp: &Path, target: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let c_path = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+    };
+    let tmp = c_path(tmp)?;
+    let target = c_path(target)?;
+
+    // Use the syscall directly to support libc versions without a renameat2 wrapper.
+    // SAFETY: both pointers name live, NUL-terminated strings for the duration of the call.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            tmp.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: both pointers name live, NUL-terminated strings for the duration of the call.
+    #[cfg(target_vendor = "apple")]
+    let result = unsafe { libc::renamex_np(tmp.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Renames the open, already synced `file` to `target` with a write-through rename (see

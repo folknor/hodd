@@ -1,7 +1,7 @@
 //! Behaviour checks for the hodd repository backup pipelines.
 
 use std::{
-    env, fs,
+    env,
     io::{self, Write},
     path::Path,
     process::{Command, ExitCode},
@@ -11,11 +11,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use hodd_repo::verify::{CASES, run_case};
+use hodd_test_fixture::TestDir;
 
-fn supervise(case: &str, root: &Path) -> Result<()> {
-    let work = tempfile::Builder::new()
-        .prefix("hodd-verify-")
-        .tempdir_in(root)?;
+fn supervise(case: &str) -> Result<()> {
+    let work = TestDir::new()?;
     let mut child = Command::new(env::current_exe()?)
         .arg("--case-child")
         .arg(case)
@@ -72,12 +71,10 @@ fn run() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/verify");
-    fs::create_dir_all(&root)?;
     let mut failures = 0;
     for case in cases {
         writeln!(io::stdout().lock(), "RUN  {case}")?;
-        match supervise(case, &root) {
+        match supervise(case) {
             Ok(()) => writeln!(io::stdout().lock(), "PASS {case}")?,
             Err(err) => {
                 failures += 1;

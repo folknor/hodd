@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn content_addressed_writes_preserve_an_occupied_path() -> anyhow::Result<()> {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
         let id = Id::random()?;
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn a_partial_read_past_the_end_of_the_file_is_refused() -> anyhow::Result<()> {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
         let id = Id::random()?;

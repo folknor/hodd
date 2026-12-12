@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn creates_missing_ancestors_and_resolves_the_path() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let nested = d.path().join("a").join("b").join("state");
         let lock = acquire(&nested)?.context("lock is free")?;
         assert!(nested.join("run.lock").is_file());
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn second_acquire_fails_until_released() -> anyhow::Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path();
         let a = acquire(p)?;
         assert!(a.is_some());

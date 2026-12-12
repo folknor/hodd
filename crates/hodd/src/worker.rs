@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn changed_file_reads_are_counted_and_sampled_in_worker_result() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hodd_test_fixture::TestDir::new()?;
         let location = dir.path().join("repo");
         let backends = RepositoryBackends::new(Arc::new(LocalBackend::new(
             location.to_str().context("non-UTF-8 repository path")?,

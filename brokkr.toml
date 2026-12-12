@@ -115,7 +115,7 @@ pattern = '\btemp_dir\s*(?:\(|as\b|[,;}])'
 region = "code"
 multiline = true
 require_live_paths = true
-message = "use an owned tempfile::TempDir or NamedTempFile for temporary paths"
+message = "use hodd_test_fixture::TestDir for test or tool scratch paths"
 
 # windows-bindgen generates the VSS and COM surface only; plain Win32 calls come from
 # windows-sys (docs/design-vss.md §2.1).

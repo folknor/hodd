@@ -31,16 +31,16 @@ use hodd_repo::{
     backends::LocalBackend,
 };
 
-let dir = tempfile::tempdir().unwrap();
-let backend = LocalBackend::new(dir.path().to_str().unwrap());
+# let dir = hodd_test_fixture::TestDir::new()?;
+# let path = dir.path().to_str().ok_or_else(|| anyhow::anyhow!("non-Unicode fixture path"))?;
+let backend = LocalBackend::new(path);
 let backends = RepositoryBackends::new(Arc::new(backend));
 
-let repo = Repository::new(&RepositoryOptions::default(), &backends)
-    .unwrap()
-    .init("password", &KeyOptions::default(), &ConfigOptions::default())
-    .unwrap();
-let listing = repo.get_all_snapshots().unwrap();
+let repo = Repository::new(&RepositoryOptions::default(), &backends)?
+    .init("password", &KeyOptions::default(), &ConfigOptions::default())?;
+let listing = repo.get_all_snapshots()?;
 assert!(listing.snapshots.is_empty() && listing.is_complete());
+# Ok::<(), anyhow::Error>(())
 ```
 */
 

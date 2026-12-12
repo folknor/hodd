@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn last_line_wins_and_torn_lines_skipped() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("runs.jsonl");
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn unreadable_lines_beyond_the_sample_are_counted() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("runs.jsonl");
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn compaction_keeps_unresolved_and_good_runs_in_order() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("runs.jsonl");
         let leftover = d
             .path()
@@ -558,7 +558,7 @@ mod tests {
     /// is the newest good run or the current one.
     #[test]
     fn compaction_prunes_good_runs_missing_from_a_complete_listing() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
@@ -585,7 +585,7 @@ mod tests {
     /// The binding is the first line, so no prefix of a bound journal reads as unbound.
     #[test]
     fn binding_is_written_first_and_keeps_earlier_runs() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("runs.jsonl");
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn differing_bindings_are_reported_not_merged() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn confirming_a_binding_syncs_the_state_directory() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;

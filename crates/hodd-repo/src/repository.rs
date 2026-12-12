@@ -621,8 +621,8 @@ mod tests {
     const POLY: u64 = 0x003D_A335_8B4D_C173;
 
     /// The error `open` gives for a repository holding only `config`.
-    fn open_error(config: &ConfigFile) -> RusticResult<String> {
-        let dir = tempfile::tempdir().unwrap();
+    fn open_error(config: &ConfigFile) -> anyhow::Result<String> {
+        let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
@@ -637,9 +637,9 @@ mod tests {
     }
 
     #[test]
-    fn index_load_evicts_cached_packs_no_index_names() -> RusticResult<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_root = tempfile::tempdir().unwrap();
+    fn index_load_evicts_cached_packs_no_index_names() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let cache_root = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
@@ -666,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_hot_only_repository() -> RusticResult<()> {
+    fn open_rejects_hot_only_repository() -> anyhow::Result<()> {
         let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
         config.is_hot = Some(true);
         assert!(open_error(&config)?.contains("hot part of a split repository"));
@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_a_polynomial_restic_rejects() -> RusticResult<()> {
+    fn open_rejects_a_polynomial_restic_rejects() -> anyhow::Result<()> {
         // even, so divisible by x
         let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY ^ 1);
         assert!(open_error(&config)?.contains("is reducible"));
@@ -682,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn open_rejects_a_polynomial_rabin_cannot_use() -> RusticResult<()> {
+    fn open_rejects_a_polynomial_rabin_cannot_use() -> anyhow::Result<()> {
         // restic's predicate passes 0, but the Rabin chunker cannot divide by it
         let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), 0);
         assert!(open_error(&config)?.contains("needs 8 to 56"));
