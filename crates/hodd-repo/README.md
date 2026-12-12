@@ -348,8 +348,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Worker panics stop sibling stages and propagate with their original payload
   through the joins.
 - Every parallel stage has a cap (`parallelism.rs`). The process logs the
-  effective counts once. Up to two file readers and four data compressors
-  run, each limited by the available logical cores, plus one tree compressor.
+  effective counts once. On hosts with at least four logical cores, up to
+  three file readers and three data compressors run, a combined cap of six
+  payload slots (fewer cores give fewer of each), plus one tree compressor.
   Each index stream or snapshot listing has up to four concurrent reads.
   A paused stream cannot starve another enumeration.
 - Index streams deliver results in completion order through a rendezvous.

@@ -46,11 +46,9 @@ replaces is tests or a parity tool: an in-repo CLI binary registered as a brokkr
 `write-l4` change needs such a tool, a `write-l2` agent builds it first, against the
 old code; the `write-l4` agent only writes the replacement and uses it.
 
-Steps 1 and 2 are done.
+Steps 1 to 3 are done, except `proptest`, which waits for seeded generators that can
+replay failures.
 
-3. Small and test-only crates: `rstest`, `mockall`, the rest of `insta`, `serde_with`,
-   `enum-map`, `itertools`, `bytesize`, `ecow`; `proptest` once seeded generators can
-   replay failures.
 4. `globset` against a differential corpus; one secure randomness and ID source
    (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`); trim `jiff`
    features first; then `clap` and `toml`.
@@ -63,47 +61,25 @@ Steps 5 and 6 are undecided; they may not happen at all.
 6. Compression and crypto last (`write-l4`). Primitive changes need known-answer tests
    and stock restic interop.
 
-Found by the dependency sweep, not yet acted on:
+Open laterals:
 
-- `hodd-source` builds extended attributes as a JSON `Value` and converts it, and a
-  failed conversion silently yields no attributes.
 - Metadata reads allow 256 MiB stored and 16 GiB decoded per file, four readers per
   enumeration: format limits, not a memory budget.
 - `Key` is `Copy`, so call-site zeroizing cannot wipe every copy.
-- The TLS provider setup discards the result of `install_default()`.
-- 77 checked-in `.snap` files against 10 live snapshot cases.
 - `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
   reuse them per worker (no codec rewrite needed). Measure first.
-
-Found while benchmarking, not yet acted on:
-
-- The supervisor notices worker exit through a 100 ms polling sleep: about 74 ms lost
-  per run, and CLI bench walls quantized to 100 ms steps. Replace it with a child-exit
-  notification that also serves interrupts and deadlines.
-- The in-tree pipeline is 3.6 to 4.5 % slower than pariter on the steady and
-  slow-head pipeline benches (noise there is 0.17 %), with 24 % less peak retained
-  memory. Profile the handoffs before tuning windows.
-- A few-edits incremental rewrites all 1,068 directory trees while reusing 65,472
-  files, on both engines; access-time changes look like the cause. Decide whether
-  directory atime belongs in the node.
-- CLI backup bench noise (about 3 %) partly comes from each fresh repository choosing
-  its own Rabin polynomial; a repository fixture created once and cloned per run would
-  remove it.
-- The pipeline fixture's flat source yields one tree pack, so the tree stage never
-  reaches steady occupancy.
-
-Found while dissolving `docs/design.md`, not yet acted on:
-
-- An ancestor of a VSS root can turn into an unplanned reparse point without the
-  resolver noticing.
-- A Windows supervisor crash between creating the suspended worker and assigning it to
-  the job object leaves the suspended child behind.
 - A file read whose length differs from its stat size records the actual length
   silently, with no warning.
-- `vss-test` canonicalizes roots without the supervisor's alias check; `check-config`
-  does not canonicalize roots, and its machine-readable modes skip the hostname lookup.
-- A failed initial journal append returns before status is published, so status says
-  nothing about that run.
+- `hodd-source` still round-trips extended attributes through JSON (failures are now
+  warnings); passing raw bytes needs hodd-repo to re-export `ExtendedAttribute` from
+  `hodd_repo::repofile`.
+- A Windows supervisor crash between creating the suspended worker and assigning it to
+  the job object leaves the suspended child behind. Closing it atomically needs
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST` at process creation.
+- The human `check-config` report resolves root spelling a second time for display;
+  it could take the validated roots instead.
+- The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
+  --hotpath` refuses it.
 
 ## Later
 
