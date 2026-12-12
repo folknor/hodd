@@ -12,6 +12,7 @@ doctest = true
 
 [features]
 bench-harness = ["dep:anyhow"]
+verify-pipelines = ["dep:anyhow"]
 
 [dependencies]
 # errors

@@ -230,6 +230,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         let result = self.run(src, skip_identical_parent, p);
+        #[cfg(feature = "verify-pipelines")]
+        crate::verify::archive_returning(&cancel);
         // `self` is gone with every packer joined, so nothing records a cause any more.
         result.map_err(|err| cancel.take_cause().unwrap_or(err))
     }
@@ -359,6 +361,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let cancel = self.cancel.clone();
 
         let walked = self.walk(src, p, &error_count);
+        #[cfg(feature = "verify-pipelines")]
+        crate::verify::walk_finished();
         // A stopped walk may end like a complete one (the source returned no more
         // entries), so the flag decides, here and before each later step.
         let stopped = || -> RusticResult<()> {

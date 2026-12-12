@@ -15,13 +15,14 @@ script_file = "../benches/backup/backup.lua"
 target = "hodd"
 features = ["bench-harness"]
 description = "Measure a first or few-edits CLI backup to a fresh local repository"
-version = 1
+version = 2
 date = 2026-12-12
-changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }]
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }, { version = 2, date = 2026-12-12, note = "Calibrated full-size baseline with separately labeled repeat arms" }]
 profile = "release"
 iterations = 1
 deadline = 900
 params.fixture = { from = "data.backup_fixtures", default = "small-v1" }
+params.sample = { choices = ["baseline", "repeat"], default = "baseline", help = "Measurement label only, for identical interleaved runs" }
 params.mode = { choices = ["first", "few-edits"], default = "first" }
 params.files = { integer = "u32", min = 1, max = 65536, help = "Limit the recipe to this many files" }
 params.mib = { integer = "u32", min = 1, max = 256, help = "Limit large-mixed-v1 to this many MiB per file" }
@@ -31,12 +32,13 @@ script_file = "../benches/pipeline/pipeline.lua"
 target = "hodd-bench"
 features = ["bench-harness"]
 description = "Measure production ordered maps and pack writers with controlled source and sink delays"
-version = 1
+version = 2
 date = 2026-12-12
-changelog = [{ version = 1, date = 2026-12-12, note = "Initial production pipeline measurement contract" }]
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial production pipeline measurement contract" }, { version = 2, date = 2026-12-12, note = "Triple the size distribution, raise normal workloads to 64 cycles, use 8 for slow-sink, and label repeat arms" }]
 profile = "release"
 iterations = 1
-deadline = 120
+deadline = 180
 params.fixture = { from = "data.pipeline_fixtures", default = "pipeline-v1" }
+params.sample = { choices = ["baseline", "repeat"], default = "baseline", help = "Measurement label only, for identical interleaved runs" }
 params.scenario = { choices = ["steady", "slow-head", "slow-sink", "cancel"], default = "steady" }
 params.cycles = { integer = "u32", min = 1, max = 64, help = "Repeat the fixture size distribution this many times" }

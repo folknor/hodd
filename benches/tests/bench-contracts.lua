@@ -65,3 +65,13 @@ test("pipeline propagates child failure", function()
     local r = run {bench = "pipeline", calls = {{exit = 1}}}
     assert(r.outcome == "failed")
 end)
+
+test("slow-sink uses fewer cycles by default", function()
+    local r = run {
+        bench = "pipeline",
+        params = {"--scenario", "slow-sink"},
+        calls = {{stdout = "{}"}},
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(r.calls[1].argv[3] == "8")
+end)

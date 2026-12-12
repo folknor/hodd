@@ -723,6 +723,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hodd-verify"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hodd-repo",
+ "tempfile",
+]
+
+[[package]]
 name = "hodd-vss"
 version = "0.1.0"
 dependencies = [

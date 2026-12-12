@@ -16,6 +16,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Changes from upstream
 
+- The optional `verify-pipelines` feature exposes observation points at the tree
+  assembler and archive cancellation boundary for the `hodd-verify` tool.
+
 - The optional `bench-harness` feature adds source work counters and measurements at
   the ordered file map, compression maps and pack writer boundaries. A synthetic source
   and a counting backend drive the production archive path.

@@ -69,6 +69,9 @@ pub(crate) mod progress;
 pub mod repofile;
 pub(crate) mod repository;
 mod units;
+#[cfg(feature = "verify-pipelines")]
+#[doc(hidden)]
+pub mod verify;
 
 // re-export jiff
 pub use jiff;

@@ -116,6 +116,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * If the tree stack is empty.
     // TODO: Add more errors!
     pub(crate) fn add(&mut self, item: TreeItem) -> RusticResult<()> {
+        #[cfg(feature = "verify-pipelines")]
+        crate::verify::tree_item(&item);
         match item {
             TreeType::NewTree((path, node, parent)) => {
                 trace!("entering {}", path.display());

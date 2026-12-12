@@ -1,5 +1,5 @@
 project = "hodd"
-include = ["brokkr.d/benches.toml"]
+include = ["brokkr.d/benches.toml", "brokkr.d/programs.toml"]
 capture_env = ["HODD*", "MALLOC*"]
 
 [test]
