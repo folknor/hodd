@@ -1,14 +1,18 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
-//! Exit codes (docs/design.md §6.3), restic-compatible where restic defines one.
+//! Backup exit codes follow restic where applicable. Restic's code 11 refers to a
+//! repository lock. Hodd uses it for its local run lock. Clap exits with code 2 for
+//! invalid command-line arguments before dispatch reaches this enum.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// Snapshot committed, complete.
+    /// Complete backup, or a successful command or dry run.
     Ok,
     /// Fatal; `commit` = `not` or `unknown`.
     Fatal,
-    /// Committed but partial.
+    /// Partial backup: source errors, unrepaired tree references, or failed artifact
+    /// checks. Also used for a committed backup with no usable worker result and for a
+    /// dry run with source errors or unrepaired trees.
     Partial,
     /// Repository does not exist (definitive 404 / missing `config`).
     RepoMissing,
@@ -16,7 +20,7 @@ pub enum Exit {
     Locked,
     /// No key matches the password.
     WrongPassword,
-    /// Deadline hit.
+    /// Deadline hit. Consult status for the commit outcome.
     Timeout,
     /// A hook with `on-failure = "abort"` failed.
     HookAbort,
@@ -67,44 +71,5 @@ impl Exit {
 
     pub fn outcome(self) -> Outcome {
         self.classification().1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Exit;
-    use anyhow::Context as _;
-
-    #[test]
-    fn design_exit_codes_match() -> anyhow::Result<()> {
-        let design = include_str!("../../../docs/design.md");
-        let (_, section) = design
-            .split_once("### 6.3 Exit codes")
-            .context("missing 6.3 heading")?;
-        let (section, _) = section
-            .split_once("### 6.4")
-            .context("missing 6.4 heading")?;
-        let documented: Vec<_> = section
-            .lines()
-            .filter_map(|line| line.strip_prefix("| ")?.split_once(" |"))
-            .filter_map(|(cell, _)| cell.parse::<u8>().ok())
-            .collect();
-        assert_eq!(
-            documented,
-            [
-                Exit::Ok,
-                Exit::Fatal,
-                Exit::Partial,
-                Exit::RepoMissing,
-                Exit::Locked,
-                Exit::WrongPassword,
-                Exit::Timeout,
-                Exit::HookAbort,
-                Exit::VssFailed,
-                Exit::Interrupted,
-            ]
-            .map(Exit::code)
-        );
-        Ok(())
     }
 }

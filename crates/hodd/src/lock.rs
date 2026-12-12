@@ -1,4 +1,4 @@
-//! hodd's local run lock (docs/design.md §6.2 step 1): an exclusive lock on `run.lock`,
+//! hodd's local run lock: an exclusive lock on `run.lock`,
 //! held for the whole run and released by the OS when the process ends.
 
 use std::fs::{File, OpenOptions, TryLockError};

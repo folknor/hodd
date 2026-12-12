@@ -1,8 +1,11 @@
-//! Repository password file (docs/design.md §8).
+//! Repository password file.
 //!
 //! `dpapi`: a `CryptProtectData` blob, machine scope, no entropy (Windows only). `plain`:
 //! a restic-compatible password file. Writing goes through a temp file that already
 //! has the restrictive ACL (Windows) or mode 0600 (Unix) and is then renamed into place.
+//! With machine-scope DPAPI, any local account that can read the blob can decrypt it.
+//! The ACL is the security boundary. Machine scope lets an administrator provision the
+//! file for a task that runs as SYSTEM.
 
 use std::io::Read;
 use std::path::Path;

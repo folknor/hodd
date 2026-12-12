@@ -1,9 +1,9 @@
-//! The run journal `runs.jsonl` (docs/design.md §6.2 steps 1-2): appended, one JSON
+//! The run journal `runs.jsonl`: appended, one JSON
 //! line per state change; the last line for a run id wins. This, not `status.json`, is
 //! the record of unresolved runs. A run ends by compacting it ([`Journal::compact`]).
 //!
-//! A journal serves one repository. The first run to open a repository appends a
-//! binding record (`{"repository":"<id>"}`) before it reconciles or starts a worker, and
+//! A journal serves one repository. On the first open, a durable rewrite puts a
+//! binding record (`{"repository":"<id>"}`) first, before reconciliation or worker start, and
 //! every later run refuses a repository with another id. The binding lives in the
 //! journal itself so the two are lost or restored together: a journal without a
 //! binding holds only runs that never got past the repository open.
@@ -221,10 +221,9 @@ impl<'a> Journal<'a> {
     /// Appends one line and syncs the file's data, never the state directory.
     ///
     /// A journal this append creates has a name that a power loss can still erase, and
-    /// the first `started` line with it. That is the contract (design §6.2 step 1), not
-    /// a gap: every append before the binding step belongs to a run that has not yet
-    /// passed `bind` or `confirm_binding`, so it has run no worker, no VSS and no
-    /// `before-snapshot` hook and can have published nothing a later run reconciles.
+    /// the first `started` line with it. Every append before the binding step belongs to
+    /// a run that has run no worker, VSS or before-snapshot hooks and therefore can have
+    /// published nothing a later run reconciles.
     /// Both of those steps make the journal's name durable (a synced rewrite, or a
     /// directory sync after this append) before anything snapshot-capable starts, and
     /// every later append comes after them. An early failure may still run

@@ -1,8 +1,19 @@
-//! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive` (docs/design.md §2).
+//! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive_with_parent_outcome`.
 //!
 //! Iterator contract (hodd-repo `archiver/tree.rs`, `archiver/parent.rs`): depth-first,
 //! each subtree contiguous, a directory before its descendants, logical paths unique,
 //! siblings in `Path` order. Roots are sorted and non-overlapping ([`crate::roots`]).
+//!
+//! Original paths control excludes, tree placement and scan diagnostics. Read paths are
+//! resolved for roots and verified mount crossings. Ordinary directories stay on the
+//! volume reached through their parent, even if a planned mount mapping names that path.
+//! A selected subdirectory root is emitted with its metadata; a drive root is synthesized
+//! by the archiver. Explicit roots are exempt from the child exclusion rules.
+//!
+//! A custom source lets the walker switch volumes while retaining the original paths,
+//! open Windows entries with backup intent and attach metadata from the handles it opened.
+//! Alternate data streams are outside the walk. Nodes record link counts without encoding
+//! hard-link relationships between paths.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -323,7 +334,7 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
         ..Metadata::default()
     };
     let mut node = Node::new_node(name, node_type, meta);
-    // restic's Windows metadata (design §3); empty on Unix.
+    // Encode Windows metadata in restic's node format (crate::winattrs).
     node.generic_attributes = st.win.attrs.to_generic();
     node
 }

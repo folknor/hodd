@@ -1,8 +1,8 @@
-//! hodd's backup source for hodd-repo (docs/design.md §2).
+//! hodd's backup source for hodd-repo.
 //!
 //! [`ShadowSource`] walks the configured roots in **original-path space** (`C:\...`) and asks a
-//! [`Resolver`] where each directory is actually read from: the live volume in M1
-//! ([`LiveResolver`]), a VSS shadow device from M2 (`hodd_vss::path::ShadowMap`). The
+//! [`Resolver`] where to read roots and crossed mounts: the live volume
+//! ([`LiveResolver`]) or a VSS shadow device (`hodd_vss::path::ShadowMap`). The
 //! snapshot always records the original paths.
 //!
 //! Portable parts (excludes, roots, reparse buffer parsing, the walk itself) are tested on

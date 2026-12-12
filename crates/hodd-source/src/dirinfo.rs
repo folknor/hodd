@@ -1,6 +1,6 @@
 //! Parsing of `FILE_FULL_DIR_INFO` buffers, as returned by
 //! `GetFileInformationByHandleEx(FileFullDirectoryInfo)` when a directory is enumerated
-//! through its handle (handle-relative traversal, design §2). Portable so it is tested on
+//! through its handle (see the Windows implementation in `sys::windows`). Tested on
 //! Linux; the Windows side checks the offsets against windows-sys's struct at compile time.
 
 use std::mem::size_of;

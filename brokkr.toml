@@ -6,22 +6,11 @@ debug = true
 # Lint the Windows-only code of every workspace member from Linux (clippy/rustdoc, no
 # linking). Needs `rustup target add x86_64-pc-windows-msvc`.
 #
-# Some dependencies compile C for the target in their build scripts, and this host has no Windows C headers. Since a lint sweep never
-# links, the target C compiler is stubbed with `true` and the archiver with
-# tools/lint-stub-ar.sh (creates an empty archive): the build scripts "succeed" without
-# objects, and clippy only needs Rust metadata. A real Windows build uses MSVC
-# (docs/design.md §9).
-# The compiler stub uses the host's POSIX `true`. cc-rs needs the archive file to exist.
-# Brokkr expands `{root}` to the build root, so the archiver resolves from each
-# dependency's build-script directory.
-# This sweep selects the whole workspace, so a new member is linted without editing this
-# file. That includes the host-side generator vss-bindgen, which lints clean for the target,
-# so there is nothing to exclude.
+# The workspace sweep includes vss-bindgen and picks up new members automatically.
 [[lint_sweep]]
 name = "windows-msvc"
 target = "x86_64-pc-windows-msvc"
 features = ["hodd-vss/fault-injection"]
-env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "{root}/tools/lint-stub-ar.sh" }
 
 # Resolve each package on its own: this checks bare hodd-vss and hodd's shipped serde edge.
 # The list is a policy, the shipped binary and its libraries, not a restatement of the
@@ -31,7 +20,6 @@ name = "windows-msvc-shipped"
 packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
-env = { CC_x86_64_pc_windows_msvc = "true", AR_x86_64_pc_windows_msvc = "{root}/tools/lint-stub-ar.sh" }
 
 [[textlint]]
 name = "drive-prefix-owner"

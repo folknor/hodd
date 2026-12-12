@@ -22,6 +22,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   The `vfs.rs` node constructors and the `archiver::tree` insta snapshots carry it, and
   `serde_json` is built with `raw_value`.
 - Crate renamed; imports, doctests and insta snapshot names follow.
+- Dropped insta's unused `redactions` feature and its pest and stacker dependencies.
+  Snapshots use Debug and RON. Derive imports come from `serde`, so the crate no longer
+  depends directly on `serde_derive`. The workspace also drops reqwest's `json` feature
+  because hodd decodes REST responses with `serde_json`.
 - No ambient defaults in snapshot creation: `SnapshotFile::from_options` leaves an unset
   host or command empty instead of reading `gethostname()` or the process argv (the
   `gethostname` dependency is gone). Snapshot, summary and pack times come from one

@@ -1,6 +1,7 @@
 # hodd before-snapshot hook: native COPY_ONLY SQL Server backups into a stage folder that
-# hodd then backs up (docs/design.md section 5). Writes the manifest hodd checks against the
-# committed snapshot tree.
+# hodd then backs up. Each backup is staged under a run-specific partial name and
+# verified before publication. The manifest lists the artifacts for this run. The
+# hodd worker checks their file type and size in the committed snapshot tree.
 #
 # Config:
 #   [[hook]]

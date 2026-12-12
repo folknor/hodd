@@ -2,8 +2,7 @@
 //! follow, identity-checked). The supervisor also uses this layer to read root casing
 //! and check root identities on the live filesystem before resolving shadow paths.
 //!
-//! Traversal is handle-relative where the OS allows it (design §2, "Live reads and
-//! races"): a [`Dir`] is an opened directory, and children are stat'ed and opened relative
+//! Traversal is handle-relative where the OS allows it: a [`Dir`] is an opened directory, and children are stat'ed and opened relative
 //! to it (`*_at`), never through a path that could have been swapped for a junction since
 //! the parent was validated. Path-based calls are used for roots and where the resolver
 //! moves to another volume (a crossed mount in a shadow copy); a path-opened directory is

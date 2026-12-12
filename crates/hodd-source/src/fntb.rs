@@ -1,5 +1,4 @@
-//! `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup` (design §4.1,
-//! part of the `windows-system` preset). Pure: the registry is read by the caller on
+//! `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup` for the `windows-system` preset. Pure: the registry is read by the caller on
 //! Windows; this module turns the raw `REG_MULTI_SZ` data into hodd exclude globs and is
 //! tested on Linux.
 //!

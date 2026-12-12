@@ -34,10 +34,7 @@ zeroize.workspace = true
 # serialization / packing
 base64 = "0.23.1"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_derive = "1.0.228"
 serde_json.workspace = true
-# macros only: its `alloc` feature (pulled in by `std` and `base64`) names chrono weakly,
-# which puts chrono in Cargo.lock although it is never built; base64 is our own adapter
 serde_with = { version = "3.21.0", default-features = false, features = ["macros"] }
 
 # unique temporary names for atomic writes (local backend and cache)
@@ -59,7 +56,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 anyhow.workspace = true
-insta = { version = "1.46.3", features = ["redactions", "ron"] }
+insta = { version = "1.46.3", features = ["ron"] }
 mockall = "0.15"
 proptest = { version = "1.10.0", default-features = false, features = ["std"] }
 rstest = "0.29.1"

@@ -1,14 +1,15 @@
 # Registers the scheduled task that runs `hodd backup` as SYSTEM, and hodd's event log
-# source in the Application log (docs/design.md sections 6.4, 6.5). Run elevated in Windows PowerShell 5.1 (the
+# source in the Application log. Run elevated in Windows PowerShell 5.1 (the
 # ScheduledTasks module and New-EventLog ship with it). Idempotent: re-running replaces the
 # task with the given settings.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 22:00
 #
 # The task's command line holds only the exe, the config path and the task time limit: no
-# secrets (event 4688 logs command lines). The repository password stays in the DPAPI blob named by the config.
+# secrets (event 4688 logs command lines). The password file is read by hodd under the
+# task account. Run check-config to check readability under the registering account.
 #
-# Settings, per design 6.5:
+# Task Scheduler settings:
 # - principal SYSTEM (ServiceAccount logon);
 # - MultipleInstancesPolicy IgnoreNew: a run still going is never doubled;
 # - StartWhenAvailable off: a missed start is not caught up later, where it could land in

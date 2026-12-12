@@ -1,7 +1,11 @@
-//! hodd: backup of Windows servers into restic-format repositories (docs/design.md).
+//! hodd: backup of Windows servers into restic-format repositories.
 //!
-//! `hodd backup` is the supervisor (§6.1): run lock, journal, hooks, deadline, status. The
+//! `hodd backup` is the supervisor: run lock, journal, hooks, deadline, status. The
 //! archive runs in a `hodd worker` child that reads its job from stdin.
+//! The repository layer is hodd-repo, an in-process fork of rustic_core and the
+//! rustic_backend local backend. Stock restic must be able to restore what hodd writes.
+//! Use stock restic for restore. The Linux `rest_server` integration test exercises
+//! that contract.
 
 #![deny(unsafe_code)]
 

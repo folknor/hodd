@@ -1,7 +1,8 @@
-//! Windows event log output (docs/design.md §6.4): Application log, one
+//! Windows event log output: Application log, one
 //! event per run with the status JSON as the message. The source ([`SOURCE`]) is
 //! registered by `ps/register-task.ps1` (`New-EventLog`, message file
-//! `EventLogMessages.dll`, whose messages are `%1` for every id).
+//! `EventLogMessages.dll`, whose messages are `%1` for every id). Publication follows
+//! the status write. Runs that return before publishing status send no event.
 
 use crate::exit::{Exit, Outcome};
 

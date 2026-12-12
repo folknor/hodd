@@ -1,10 +1,11 @@
-//! restic's Windows node metadata, encoded exactly as restic does (docs/design.md §3).
+//! restic's Windows node metadata, encoded exactly as restic does.
 //!
 //! restic stores Windows metadata in a node's `generic_attributes` map
 //! (`restic/internal/data/node.go`, `node_windows.go`): each value is Go's `json.Marshal` of
 //! one field of `WindowsAttributes`, absent fields are left out:
 //!
-//! - `windows.creation_time`: `syscall.Filetime` → `{"LowDateTime":u32,"HighDateTime":u32}`;
+//! - `windows.creation_time`: `syscall.Filetime` as `{"LowDateTime":u32,"HighDateTime":u32}`,
+//!   the low and high words of the raw 64-bit FILETIME;
 //! - `windows.file_attributes`: `uint32` → a JSON number;
 //! - `windows.security_descriptor`: `[]byte` → standard padded base64 of the self-relative SD.
 //!

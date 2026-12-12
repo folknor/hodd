@@ -1,6 +1,6 @@
 # TODO
 
-Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
+VSS requester design is in `docs/design-vss.md`. Everything under
 `cfg(windows)` has only been lint-checked from Linux; nothing has run on Windows.
 
 ## Blocked on a Windows build
@@ -92,9 +92,9 @@ Found by the dependency sweep, not yet acted on:
   and the run id on every line. Also emit an event for refusals that happen before status is
   written (`no-start-after`, lock held, config load failure).
 - Distinct `hodd status` exit codes. Today a missing file, an unparsable file, a config
-  error, a bad `--max-age` and "too old" all exit 1, so a check script cannot tell "never
-  ran" from "stale" from "typo". This would be a new contract with monitoring; also document
-  clap's exit 2 in design §6.3.
+  error, and "too old" all exit 1, so a check script cannot tell "never ran" from "stale"
+  from an unreadable report. Invalid CLI arguments already exit 2 through clap
+  (see `exit::Exit`).
 - hodd owns event-source registration (in `init`, or a subcommand) instead of
   `register-task.ps1`. While the script owns it, `check-config` could check the
   `EventLog\Application\hodd` registry key, because an unregistered source fails silently

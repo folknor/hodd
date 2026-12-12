@@ -311,13 +311,13 @@ pub fn enable_privileges(names: &[String]) -> Vec<String> {
     Vec::new()
 }
 
-/// The raw `REG_MULTI_SZ` values of `FilesNotToBackup` (design §4.1). None off Windows.
+/// The raw `REG_MULTI_SZ` values of `FilesNotToBackup`. None off Windows.
 #[cfg(not(windows))]
 pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
     Ok(Vec::new())
 }
 
-/// The host directories host-rooted exclusions hang off (design §4). None off Windows.
+/// The host directories host-rooted exclusions hang off. None off Windows.
 #[cfg(not(windows))]
 pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
     hodd_source::ExcludeHostPaths::default()

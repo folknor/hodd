@@ -1,8 +1,14 @@
-//! `hodd backup`, the supervisor (docs/design.md §6.1, §6.2).
+//! `hodd backup`, the supervisor.
 //!
 //! Owns the run lock, the journal, hooks, the deadline and the single status writer. The
 //! archive runs in a `hodd worker` child that it can kill on the soft deadline without
-//! losing the ability to clean up and report.
+//! losing the ability to clean up and report. Ending the source iterator early would
+//! look like ordinary EOF to the archiver and could publish an incomplete tree as complete.
+//!
+//! Before starting the worker, bind the journal to the opened repository and reconcile
+//! outstanding runs. Run the before-snapshot hooks, then create VSS if configured. Leave
+//! cleanup time by stopping the worker at the soft deadline. Confirm its exit before
+//! releasing VSS, then run eligible after hooks and publish the final status.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
@@ -31,7 +37,7 @@ use crate::vss::{self, Cutoff, Release, ShadowSet, Start};
 
 use diagnostics::{Diagnostics, RepositoryWarnings};
 
-/// How long a killed worker may take to actually exit (design §6.2 step 7). Not made
+/// How long a killed worker may take to actually exit. Not made
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
 /// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -133,12 +139,13 @@ pub struct Args {
     pub task_time_limit_minutes: Option<u64>,
 }
 
-/// Task Scheduler's outer backstop for a run of `max_runtime` (design §6.5), in whole
+/// Task Scheduler's outer backstop for a run of `max_runtime`, in whole
 /// minutes rounded up. `check-config --task-time-limit` prints it for register-task.ps1,
 /// which puts it both in the task's `ExecutionTimeLimit` and on its command line, and a
 /// run started with a smaller value refuses before any work. The margin is outer slack:
 /// every configured wait of the run ends by `max-runtime`; the margin absorbs only the
-/// fixed bounds and the work that cannot be cut (design §6.2, §6.5).
+/// fixed bounds (such as worker and hook reap) and synchronous work that cannot be
+/// cut, including final journal and status publication.
 pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
     max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
@@ -176,12 +183,12 @@ struct Run<'a> {
     history_clean: bool,
     /// Run ids tagged on the bound repository's snapshots, when the listing was complete.
     listed_runs: Option<BTreeSet<String>>,
-    /// The live snapshot set, from step 4 until step 8.
+    /// Snapshot set held through worker exit confirmation.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
     writers: Vec<WriterStatus>,
     writer_findings: Vec<String>,
-    /// Whether a worker process may still read through the snapshot set (step 7).
+    /// Whether a worker process may still read through the snapshot set.
     worker: Worker,
 }
 
@@ -241,7 +248,7 @@ struct Settled {
     partial: bool,
 }
 
-/// The one commit rule (design §6.2 steps 7 and the M1 notes): a received snapshot id is
+/// The one commit rule: a received snapshot id is
 /// `committed`; `not` needs proof that no snapshot can exist, which is a dry run, or a
 /// whole, decoded report without `started` (the worker sends it before the archive and
 /// stops if it cannot); everything else is `unknown`.
@@ -283,7 +290,7 @@ fn settle(o: &WorkerOutcome) -> Settled {
     }
 }
 
-/// What step 8 does with a live snapshot set.
+/// How to release a live snapshot set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseAction {
     /// Neither complete nor abort: the set is left for process exit.
@@ -298,7 +305,7 @@ enum LeaveReason {
     ConsoleClosing,
 }
 
-/// The release rule (design §6.2 step 8): never while the worker may still read (step 7),
+/// The release rule: never while the worker may still read,
 /// not once a console close has left no time (`close` at or before `now`), `complete()`
 /// only for a committed snapshot, else `abort()`.
 fn release_action(
@@ -338,10 +345,11 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
 /// filesystem effects, so a context of those reads alone would make no step unit-testable.
 /// Instead each decision is a pure function over the facts observed (`settle`,
 /// `release_action`, `task_time_limit_minutes`, `TimeWindow::contains`) with unit tests,
-/// and the wiring is tested end to end with the environment-selected fakes (design §12).
+/// and the wiring is tested end to end with the environment-selected fakes.
 /// A new decision follows the same rule.
 fn backup_inner(cfg: &Config, args: Args) -> Exit {
-    // Step 1: lock, maintenance window, journal entry before anything else.
+    // A held lock or a maintenance-window refusal leaves the journal and last status
+    // untouched. Admissions beyond this point need a synced started record.
     let mut lock = match lock::acquire(&cfg.state_dir) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -426,7 +434,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
                 Vec::new(),
             ),
         };
-    // Admission against the registered task limit (design §6.5), before the host lookup
+    // Admission against the registered task limit, before the host lookup
     // and the roots are touched: a refused run does nothing but publish its status.
     let refusal = args.task_time_limit_minutes.and_then(|registered| {
         let needed = task_time_limit_minutes(cfg.max_runtime);
@@ -491,12 +499,12 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     }
     // The exit says how the backup ended. An interrupt arriving after `main()` returns
     // (during the release or the after hooks) does not rewrite it: a committed run stays
-    // 0/3 with `commit` and `snapshot_id` to match. It only stops further hooks (design §6.2).
+    // 0/3 with `commit` and `snapshot_id` to match. It only stops further hooks.
     let exit = run.main();
     if matches!(run.worker, Worker::Unconfirmed) {
         run.cleanup = run.cleanup.max(Cleanup::WorkerStuck);
     }
-    // Step 8, after the worker is gone (or known stuck), before the after hooks.
+    // Settle VSS ownership before the after hooks.
     run.release_vss();
     run.finish(exit)
 }
@@ -544,7 +552,7 @@ impl Run<'_> {
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
-        // Aliases the lexical check at config time could not see (design §2).
+        // Aliases the lexical check at config time could not see.
         // Keep incomplete identity checks visible even if no overlap could be proven.
         match hodd_source::check_aliases(&self.roots) {
             Ok(skipped) => {
@@ -584,7 +592,7 @@ impl Run<'_> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
         };
-        // REST waits before the worker end at the soft deadline or on Ctrl-C (design §6.2).
+        // REST waits before the worker end at the soft deadline or on Ctrl-C.
         let budget = crate::rest::Budget::new(self.soft_deadline());
         let probed = cfg.repository_location.probe(
             &cfg.repository.options,
@@ -600,7 +608,7 @@ impl Run<'_> {
             return code;
         }
 
-        // Step 2: reconcile unresolved runs; step 5 (parent) needs the same listing.
+        // Reuse the reconciliation listing for parent selection.
         // This is the run's only password open: the worker opens with the master key it
         // recovers, so every key derivation of the run happens here (one per candidate key
         // file the search tries) and passed-over keys are reported once.
@@ -700,7 +708,7 @@ impl Run<'_> {
             Err(exit) => return exit,
         };
 
-        // Step 3: before-snapshot hooks.
+        // Before-snapshot hooks must publish their artifacts before creating VSS.
         // Keep HODD_RESULT set to an empty string for before-snapshot hook scripts.
         let hook_abort = self.run_hooks(HookWhen::BeforeSnapshot, "");
         if interrupt::requested() {
@@ -710,7 +718,6 @@ impl Run<'_> {
             return Exit::HookAbort;
         }
 
-        // Step 4: VSS.
         let resolver = match self.start_vss() {
             Ok(r) => r,
             Err(exit) => return exit,
@@ -719,7 +726,6 @@ impl Run<'_> {
             return self.interrupted();
         }
 
-        // Step 6-7: worker.
         let mut tags = vec![HODD_TAG.to_string(), run_tag(&self.run_id)];
         tags.extend(cfg.tags.iter().filter(|t| *t != HODD_TAG).cloned());
         // `backup_inner` finishes the run before `main` when the host lookup failed.
@@ -761,7 +767,7 @@ impl Run<'_> {
     }
 
     /// The job's exclude rules: the config's, plus (with the `windows-system` preset, on
-    /// Windows) the host's `FilesNotToBackup` entries (design §4.1). Unusable entries are
+    /// Windows) the host's `FilesNotToBackup` entries. Unusable entries are
     /// skipped with a warning. The full job rules are validated here, before handoff; a
     /// failure stops the run.
     fn excludes(&mut self) -> Result<ValidatedExcludes, Exit> {
@@ -822,7 +828,7 @@ impl Run<'_> {
         }
     }
 
-    /// Step 4. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
+    /// Creates VSS if enabled. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
     fn start_vss(&mut self) -> Result<ResolverSpec, Exit> {
         let cfg = self.cfg;
         let mode = if self.args.no_vss {
@@ -879,8 +885,9 @@ impl Run<'_> {
         }
     }
 
-    /// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`,
-    /// bounded by `vss-cleanup-timeout` and the run deadline. Never while the worker may still read (step 7).
+    /// Calls `complete()` if the worker reported a committed snapshot, else `abort()`,
+    /// bounded by `vss-cleanup-timeout` and the run deadline. Release requires proof
+    /// that any worker that could read the set has exited.
     fn release_vss(&mut self) {
         let Some(set) = self.vss_set.take() else {
             return;
@@ -911,7 +918,7 @@ impl Run<'_> {
             ReleaseAction::Complete => true,
             ReleaseAction::Abort => false,
         };
-        // Never past max-runtime: the task's margin beyond it is outer slack (design §6.5).
+        // Never past max-runtime: the task's margin beyond it is outer slack.
         match vss::release(
             set,
             committed,
@@ -959,7 +966,7 @@ impl Run<'_> {
         }
     }
 
-    /// Design §6.2 step 2: the state directory serves the repository its journal is
+    /// The state directory serves the repository its journal is
     /// bound to, and binds an unbound journal to the one just opened. Fails closed: a
     /// journal that could not be read, or that skipped a line and carries no binding,
     /// may have lost another repository's binding, so it binds nothing.
@@ -996,9 +1003,11 @@ impl Run<'_> {
         }
     }
 
-    /// Design §6.2 step 2: every `started`/`unknown` run is looked up by its run tag.
+    /// Every `started`/`unknown` run is looked up by its run tag.
     /// A run not found is `not` only if the listing is complete; otherwise its snapshot
-    /// may be one of the unreadable files, and it stays unresolved.
+    /// may be one of the unreadable files, and it stays unresolved. A match supplies
+    /// the snapshot timestamp and summary. Artifact verification is not replayed, so
+    /// reconciled quality only reflects the evidence stored in the snapshot.
     fn reconcile(&mut self, listing: &SnapshotListing) {
         let snaps = &listing.snapshots;
         let open: Vec<String> = self
@@ -1056,8 +1065,11 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Design §6.2 step 5: newest snapshot tagged `hodd` whose run tag the journal knows
-    /// as committed-complete, same host, same paths. Never a restic-made snapshot.
+    /// Selects the newest snapshot tagged `hodd` whose run tag the journal knows
+    /// as committed-complete, with the same host and recorded paths. A bare `hodd` tag
+    /// is insufficient provenance. The archiver treats inode zero as a wildcard, so a
+    /// parent from a different producer could cause stale content to be reused. Changing
+    /// the recorded spelling of a root starts a new lineage.
     fn select_parent(&self, snaps: &[SnapshotFile]) -> Option<String> {
         let good: BTreeSet<&str> = self
             .entries
@@ -1088,7 +1100,7 @@ impl Run<'_> {
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
             // An interrupt (a console close is one too) starts no further hook, in either
             // phase. One that arrives after the backup's ending is settled skips the after
-            // hooks still to come but leaves the exit as it is (design §6.2).
+            // hooks still to come but leaves the exit as it is.
             let skipped = |me: &mut Self| {
                 let why = if interrupt::close_deadline().is_some() {
                     "the console is closing"
@@ -1172,7 +1184,7 @@ impl Run<'_> {
         if Instant::now() >= self.soft_deadline() {
             return self.deadline_before("worker start");
         }
-        // Fail closed: only evidence moves this on (design §6.2 step 7).
+        // Fail closed: only evidence moves this on.
         self.worker = Worker::Unconfirmed;
         let mut child = match Self::spawn_worker(job) {
             Ok(c) => c,
@@ -1397,7 +1409,7 @@ impl Run<'_> {
         }
     }
 
-    /// Steps 10-11: after hooks, journal, status.
+    /// Runs after hooks, then publishes the final journal state and status.
     fn finish(mut self, exit: Exit) -> Exit {
         let result = exit.outcome().hook_result();
         if exit == Exit::Interrupted {
@@ -1419,7 +1431,7 @@ impl Run<'_> {
         self.publish(exit)
     }
 
-    /// Step 11 alone: journal, status, event and housekeeping, with no hooks. `finish`
+    /// Publishes journal, status and event, then handles housekeeping. `finish`
     /// ends here, and so does a run refused before any of its work.
     fn publish(mut self, mut exit: Exit) -> Exit {
         let mut e = Entry::new(

@@ -1,5 +1,10 @@
-//! Hooks (docs/design.md §4, §5): argv commands with a timeout, four context variables,
-//! never the password. Output goes to `<state>/runs/<run_id>/<name>.log`.
+//! Hooks run argv commands in the run directory with a cleared environment. They receive
+//! the allowlisted host variables, `HODD_RUN_ID`, `HODD_PHASE` and `HODD_RESULT`. Manifest
+//! hooks also receive an absolute `HODD_MANIFEST` path. Before-snapshot hooks get an empty
+//! result, and after hooks get the outcome from `exit::Outcome::hook_result`.
+//! Keep secrets out of argv, which Windows process auditing can log.
+//! Output goes to `<state>/runs/<run_id>/<name>.log`. The process group or job contains
+//! child processes, but work already handed to a service can continue after a hook stops.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -206,8 +211,7 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
 pub const KEPT_RUN_DIRS: usize = 30;
 
 /// Keeps the [`KEPT_RUN_DIRS`] hook directories with the newest modification time, always
-/// including `current`'s when it exists, and removes the rest (design §4: their logs and manifests are
-/// disposable). Only real directories named by a run id are touched; a `runs` that is
+/// including `current`'s when it exists, and removes the rest. Logs and manifests are disposable. Only real directories named by a run id are touched; a `runs` that is
 /// itself a link or junction is left alone. Best effort: failures are logged.
 pub fn prune_run_dirs(runs: &Path, current: &str) {
     match std::fs::symlink_metadata(runs) {

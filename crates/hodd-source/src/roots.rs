@@ -1,4 +1,4 @@
-//! Source roots: parsing and lexical overlap rejection (docs/design.md §2).
+//! Source roots: parsing, on-disk casing and overlap rejection.
 //!
 //! Windows-shaped roots (`C:\`, `D:\Shares\Timpex`) go through hodd-vss's `path::parse`
 //! (rejects relative, UNC, ADS, DOS device names; drive letter upper-cased, other
@@ -17,8 +17,10 @@ use hodd_vss::path::{PathError, parse};
 
 use crate::sys::{self, FileId};
 
-/// Read the on-disk casing of parsed Windows roots before taking snapshots.
-/// Sort again because a change of case can change the walker's native path order.
+/// Read each component's on-disk spelling before taking snapshots. Keep the configured
+/// suffix from the first failed lookup or a spelling change beyond case (such as an
+/// 8.3 alias). Sort again because case can change the walker's native path order.
+/// The supervisor rechecks overlap after this because distinct spellings can collapse.
 pub fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -139,7 +141,7 @@ impl std::fmt::Display for SkippedRoot {
     }
 }
 
-/// Run-time overlap check of roots after casing correction (design §2). Returns roots
+/// Run-time overlap check of roots after casing correction. Returns roots
 /// whose identity chains could not be resolved so the caller can report the incomplete check.
 pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
     for (i, a) in roots.iter().enumerate() {

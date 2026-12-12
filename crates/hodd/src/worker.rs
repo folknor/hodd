@@ -1,4 +1,4 @@
-//! `hodd worker` (docs/design.md §6.1): reads the job from stdin, archives, reports on
+//! `hodd worker`: reads the job from stdin, archives, reports on
 //! stdout. It never writes status; the supervisor does.
 
 use std::io::{Read, Write};
@@ -72,7 +72,7 @@ impl ProgressBars for Errors {
     }
 }
 
-/// The resolver the job asks for (design §6.1).
+/// The resolver the job asks for.
 #[derive(Debug)]
 enum AnyResolver {
     Live(LiveResolver),
@@ -257,7 +257,7 @@ fn execute(job: &Job) -> Exit {
         Err(e) => return fatal(e.display_log()),
     };
     snap.program_version = program_version;
-    // Read the supervisor's chosen snapshot once (design §6.2 step 5).
+    // Read the supervisor's chosen snapshot once.
     // An unreadable parent snapshot triggers a warning and a full source read.
     let mut parent_warning = None;
     let parent = match &job.parent {
@@ -319,14 +319,16 @@ fn execute(job: &Job) -> Exit {
     }
     // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
+    // Report publication before the artifact check so the supervisor has the ID even
+    // if the worker dies during verification.
     if let Some(id) = &snapshot_id {
         send(&Msg::Committed {
             snapshot_id: id.clone(),
         });
     }
 
-    // Manifest files must be regular files of the stated size in the committed tree
-    // (design §5). The index loaded above predates the backup, so it is reloaded.
+    // Manifest files must be regular files of the stated size in the committed
+    // tree. The index loaded above predates the backup, so it is reloaded.
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
         Vec::new()
     } else {

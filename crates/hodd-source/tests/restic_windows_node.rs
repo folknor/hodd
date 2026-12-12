@@ -1,7 +1,8 @@
 //! restic-format Windows nodes (fixture hand-built from restic's own test data:
 //! security descriptors from `internal/fs/sd_windows_test_helpers.go`, layout per
-//! `internal/data/node.go`) decode into hodd-repo nodes and re-encode byte for byte,
-//! and hodd's encoder reproduces their generic attributes exactly.
+//! `internal/data/node.go`) decode into hodd-repo nodes and re-encode byte for byte
+//! after normalizing timestamps to UTC. Hodd's encoder reproduces the generic
+//! attributes exactly. This checks the wire shape and does not exercise Windows restore.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

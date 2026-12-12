@@ -1,4 +1,4 @@
-//! Where an original path is read from (docs/design.md §2).
+//! Where an original path is read from.
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,7 @@ pub(crate) fn resolve_mount(resolved: Resolved, read: &Path) -> Option<Resolved>
     }
 }
 
-/// Live reads (M1, and `vss = "preferred"` fallback): the original path itself, `\\?\`
+/// Live reads (including `vss = "preferred"` fallback): the original path itself, `\\?\`
 /// prefixed on Windows so long paths work.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveResolver;
@@ -123,7 +123,7 @@ impl Resolver for PrefixResolver {
     }
 }
 
-/// M2: reads through the VSS shadow devices (design-vss.md §6.3).
+/// Reads through the VSS shadow devices recorded in the snapshot map.
 impl Resolver for ShadowMap {
     fn resolve(&self, original: &Path) -> Resolved {
         let wide = to_wide(original);

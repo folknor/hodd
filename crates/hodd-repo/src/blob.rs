@@ -3,7 +3,7 @@ pub(crate) mod packer;
 use std::num::NonZeroU32;
 
 use enum_map::{Enum, EnumMap};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{crypto::OVERHEAD, define_new_id_struct};
 

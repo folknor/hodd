@@ -1,4 +1,4 @@
-//! Subcommand dispatch and the small commands (docs/design.md §10).
+//! Subcommand dispatch and the small commands.
 
 // Command rendering goes through report and diagnostics go through the logger.
 // The password prompt owns its interactive stderr exchange.
@@ -81,7 +81,7 @@ pub fn dispatch(cli: Cli) -> Exit {
 /// Monitoring checks use exit 1 if the status file is unreadable or if `--max-age`
 /// is set and the last complete backup is missing, too old, or dated in the future.
 /// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
-/// run reconciled later, the snapshot's own time (docs/design.md §6.4).
+/// run reconciled later, the snapshot's own time.
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let st = crate::status::read(&cfg.status_file)?;
@@ -112,6 +112,8 @@ fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Ex
     Ok(if age <= max { Exit::Ok } else { Exit::Fatal })
 }
 
+/// Reads a new password from stdin or an interactive console and stores it using the
+/// configured password format. See `crate::password` for the Windows file protection.
 fn password_set(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let pw = crate::password::read_new()?;
@@ -191,7 +193,9 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
 }
 
 /// Creates a snapshot set for the configured roots with the configured writer policy,
-/// prints devices and writers, and aborts it. Exit 22 if creation fails.
+/// prints devices and writers, and aborts it. Exits 22 on create failure, 1 on abort
+/// problems or timeout, and 130 if interrupted. The interrupt handler stays installed
+/// through the bounded abort wait.
 fn vss_test(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
     // Installed before the set exists, so an interrupt cannot end the process with the
@@ -249,6 +253,10 @@ enum Report {
     EventSource,
 }
 
+/// Validates configuration and reads the password file under the calling account
+/// without decrypting it. The human report expands host-rooted exclusions without the
+/// FilesNotToBackup registry rules and shows hook programs and argument counts.
+/// Script reports emit one value for the task time limit or event source.
 fn check_config(
     path: &Path,
     tests: &[String],

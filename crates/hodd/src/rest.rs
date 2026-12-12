@@ -2,10 +2,11 @@
 //!
 //! Adapted from rustic_backend 0.8.0 `src/rest.rs` and `src/reqwest.rs` (Copyright the
 //! rustic-rs team, Apache-2.0 OR MIT). Changes: blocking reqwest instead of a tokio runtime,
-//! a hand-written retry loop instead of `backon`, and TLS through rustls with the ring
-//! provider, so the windows-msvc lint sweep does not need aws-lc's C build (brokkr.toml).
+//! a hand-written retry loop instead of `backon`, and TLS through rustls with graviola.
+//! The platform verifier checks TLS trust in the context of the account running hodd.
 //! Also [`probe_config`], which keeps the HTTP status that rustic_backend's config probe
-//! throws away (docs/design.md §7).
+//! throws away. For per-host isolation, configure separate authenticated users and
+//! private repositories on rest-server. A repository URL only chooses a path.
 //!
 //! There is deliberately no request limit here (no semaphore around requests). In one
 //! process the callers already bound what is in flight by construction: an enumeration
@@ -912,7 +913,7 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
 /// A retried POST that the server already stored answers 403 under
 /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
 /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
-/// file back and accepts matching bytes (docs/design.md §7).
+/// file back and accepts matching bytes.
 ///
 /// With a [`Budget`], it gives up at once (returning the last error) on an interrupt, or
 /// when the next attempt could not start before the deadline, which marks the budget

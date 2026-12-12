@@ -81,7 +81,7 @@ impl RepoLocation {
         Ok(RepositoryBackends::new(backend))
     }
 
-    /// Repository existence, classified for exit codes (docs/design.md §7). A `budget`
+    /// Repository existence, classified for exit codes. A `budget`
     /// bounds REST waits; a local repository ignores it.
     pub fn probe(
         &self,
@@ -201,7 +201,7 @@ pub fn open<P: ProgressBars>(
 /// The warning for key files the open passed over, or `None` if it passed over none.
 ///
 /// It names no key to hint: the key that opened is the host's, and the owner restores with
-/// a separate key (docs/design.md §8). It reports one open only; an empty list does not
+/// a separate key. It reports one open only; an empty list does not
 /// mean the key directory is clean.
 pub fn passed_over_keys_warning<S: Open>(repo: &Repository<S>) -> Option<String> {
     let keys = repo.passed_over_keys();

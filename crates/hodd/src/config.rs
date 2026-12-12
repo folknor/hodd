@@ -1,8 +1,10 @@
-//! `hodd.toml` (docs/design.md §4). Keys are kebab-case like rustic.
+//! `hodd.toml`. Keys are kebab-case like rustic.
 //!
 //! State files (`run.lock`, `runs.jsonl`, per-run hook logs and manifests, the rustic
 //! cache) live in `[backup] state-dir`, by default the config file's directory
-//! (`C:\ProgramData\hodd`).
+//! (`C:\ProgramData\hodd`). Relative file paths and local repository paths resolve
+//! against the config directory. A hook executable with a separator resolves the same
+//! way. Bare programs use the platform search and hook arguments pass through verbatim.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -49,7 +51,8 @@ pub struct RepositoryConfig<O = BackendOptions> {
     /// Snapshot hostname; default: the machine's host name, lower-case, resolved only by
     /// the commands that need it (`Config::snapshot_host`).
     pub host: Option<String>,
-    /// Backend options (`timeout`, `retry`, `http-connect-timeout`, ...).
+    /// Backend options are quoted strings in TOML. REST accepts `timeout`,
+    /// `http-connect-timeout` and `retry`. A local repository accepts no options.
     #[serde(default)]
     pub options: O,
 }
@@ -142,26 +145,31 @@ impl Default for VssWriters {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BackupConfig {
+    /// Backup roots. See hodd_source::parse_roots for syntax and overlap checks.
     pub paths: Vec<String>,
     #[serde(default)]
     pub vss: VssMode,
     #[serde(default)]
     pub vss_writers: VssWriters,
+    /// Run budget for deadline-aware work, including hooks and VSS cleanup.
     #[serde(
         default = "d_max_runtime",
         deserialize_with = "deserialize_positive_duration"
     )]
     pub max_runtime: Duration,
+    /// Portion of max-runtime reserved for cleanup after the worker stops.
     #[serde(
         default = "d_cleanup_budget",
         deserialize_with = "deserialize_positive_duration"
     )]
     pub cleanup_budget: Duration,
+    /// Maximum wait for VSS completion or abort, also bounded by the run deadline.
     #[serde(
         default = "d_vss_cleanup",
         deserialize_with = "deserialize_positive_duration"
     )]
     pub vss_cleanup_timeout: Duration,
+    /// Daily maintenance window in the system time zone, checked even on manual runs.
     pub no_start_after: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -221,6 +229,7 @@ pub struct HookConfig {
     #[serde(default)]
     pub on_failure: OnFailure,
     #[serde(default)]
+    /// Before-snapshot only. Requires a manifest for this run at `HODD_MANIFEST`.
     pub manifest: bool,
 }
 

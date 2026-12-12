@@ -4,7 +4,7 @@ use log::info;
 
 use std::path::PathBuf;
 
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ReadSource,

@@ -1,7 +1,10 @@
-//! Supervisor <-> worker protocol (docs/design.md §6.1).
+//! Supervisor <-> worker protocol.
 //!
 //! The job goes to the worker's stdin as one JSON document (the repository master key
-//! travels here, never in argv or env). The worker answers with newline-delimited JSON [`Msg`]s on stdout.
+//! travels here, never in argv or env). The supervisor alone unlocks the repository
+//! with the password. The worker opens with the key, authenticates the config and checks
+//! the expected repository ID. Both the protocol version and release must match.
+//! The worker answers with newline-delimited JSON [`Msg`]s on stdout.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -107,7 +110,7 @@ pub struct Job {
     /// The id the supervisor's open found and the journal is bound to. The worker opens
     /// the URL again and refuses a repository with another id.
     pub repository_id: String,
-    /// Typed and validated at config load (docs/design.md §4).
+    /// Typed and validated at config load.
     pub repository_options: BackendOptions,
     pub master_key: MasterKey,
     pub cache_dir: PathBuf,

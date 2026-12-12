@@ -45,7 +45,7 @@ uuid = { version = "1", features = ["v4"] }
 # `rustls-no-provider` + an explicitly installed graviola provider: reqwest's `rustls` feature
 # means aws-lc-rs, whose build script needs a C toolchain with Windows headers for the target
 # and breaks the windows-msvc lint sweep. Graviola compiles no C.
-reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-graviola = "0.4.6"
 bytes = "1"

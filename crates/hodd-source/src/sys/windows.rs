@@ -1,6 +1,6 @@
 //! Windows implementation. Unproven until run on Windows (AGENTS.md).
 //!
-//! Handle-relative traversal (design §2, "Live reads (no VSS) and races"):
+//! Handle-relative traversal:
 //!
 //! - a [`Dir`] is a directory handle opened with `FILE_LIST_DIRECTORY`, no-follow;
 //! - enumeration: `GetFileInformationByHandleEx(FileFullDirectoryInfo)` on that handle;
@@ -446,7 +446,7 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
     Ok((st, basic))
 }
 
-// ---- Windows metadata for the node (design §3) ----------------------------------------
+// ---- Windows metadata for the node ----------------------------------------
 
 /// restic's `highBackupSecurityFlags` (`internal/fs/sd_windows.go`).
 const HIGH_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
@@ -742,7 +742,7 @@ fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
 /// checks the reopened handle again. `ReOpenFile` does no name lookup, so it cannot land on
 /// another object. A missing filter fails the reopen: a counted error, never a raw read.
 /// Whether Data Deduplication and WOF engage on this reopen is unproven until run on
-/// Windows (docs/design.md §2 "Reparse points").
+/// Windows.
 fn content(f: File, expect: FileId, filter: Option<u32>) -> io::Result<File> {
     check_file(&f, expect, filter)?;
     if filter.is_none() {

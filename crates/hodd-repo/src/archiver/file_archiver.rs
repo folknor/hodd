@@ -222,6 +222,8 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         // capacity hint, and a live file that changed after its stat (or a filter that
         // served a different length) must not store a size its content does not have.
         let mut node = node;
+        // Live files and filters can supply a different length from stat. Store the
+        // size of the bytes actually read so the node agrees with its content list.
         node.meta.size = filesize;
         node.content = Some(content);
         Ok((node, filesize))

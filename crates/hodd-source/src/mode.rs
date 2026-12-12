@@ -1,4 +1,4 @@
-//! Go `os.FileMode` encoding, as restic stores `mode` (docs/design.md §2 "Metadata filled").
+//! Go `os.FileMode` encoding, as restic stores `mode`.
 
 /// Go `os.ModeDir`.
 pub const MODE_DIR: u32 = 1 << 31;

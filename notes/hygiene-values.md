@@ -30,9 +30,6 @@ targets, so adding that config is the cheapest enforcement available.
 Still open, waiting on the owner:
 - Whether the block-mount, contention and msdb Windows tests are still planned. The docs
   describe only current coverage.
-- design.md still describes `systemstate.ps1` (only `sql-backup.ps1` exists), and its
-  repository-probe text references `rustic_backend` (the probe is in `crates/hodd/src/repo.rs`
-  and `rest.rs`).
 - The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
 
 (vss-tooling, hodd-source, wave-2 docs pass)

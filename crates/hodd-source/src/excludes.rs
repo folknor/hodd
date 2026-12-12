@@ -1,4 +1,4 @@
-//! Exclude rules: presets, globs, `if-present`, `larger-than` (docs/design.md §4, §4.1).
+//! Exclude rules: presets, globs, `if-present`, `larger-than`.
 //!
 //! Globs are Windows paths, matched case-insensitively against the **original** path after
 //! `\` → `/`. A pattern that is not absolute (no `X:\` and no leading separator) matches at

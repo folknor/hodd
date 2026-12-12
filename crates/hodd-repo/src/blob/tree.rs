@@ -5,8 +5,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use serde::{Deserialize, Deserializer};
-use serde_derive::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     backend::{

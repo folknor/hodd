@@ -1,4 +1,4 @@
-//! Command line (docs/design.md §10).
+//! Command line. Clap handles argument errors before command dispatch.
 
 use std::path::PathBuf;
 use std::time::Duration;

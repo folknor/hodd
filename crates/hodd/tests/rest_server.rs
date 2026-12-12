@@ -1,5 +1,4 @@
-//! Interop against a real `rest-server --append-only` with stock `restic` (docs/design.md
-//! §12). On Linux x86_64, runs against release binaries in `interop-bin/`; a missing binary
+//! Interop against a real `rest-server --append-only` with stock `restic`. On Linux x86_64, runs against release binaries in `interop-bin/`; a missing binary
 //! fails the test. Fetch them with `scripts/fetch-interop-bins.sh`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -111,7 +110,7 @@ fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
 
 /// A TCP proxy in front of `upstream` that forwards everything, except that the reply to
 /// the first `POST /repo/snapshots/...` is swallowed and that connection closed: the server
-/// has stored the snapshot, the client never hears so (design §7, "lost reply").
+/// has stored the snapshot, the client never hears so.
 /// Returns the proxy port and a flag that is set once a reply was dropped.
 fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
@@ -191,7 +190,7 @@ const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
 /// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
 /// append-only server (snapshots go through `write_bytes`, which has no readback, unlike
 /// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
-/// finds the run tag and reconciles it as committed (design §7, §12).
+/// finds the run tag and reconciles it as committed.
 #[test]
 fn lost_snapshot_reply_is_reconciled() -> Result<()> {
     let dir = tempfile::tempdir()?;

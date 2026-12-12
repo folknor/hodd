@@ -1,5 +1,4 @@
-//! ShadowSource on Linux with a test resolver mapping `/orig/...` to a fixture directory
-//! (docs/design.md §12).
+//! ShadowSource on Linux with a test resolver mapping `/orig/...` to a fixture directory.
 #![cfg(unix)]
 
 use std::fs;

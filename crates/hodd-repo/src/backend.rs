@@ -19,7 +19,7 @@ use enum_map::Enum;
 #[cfg(test)]
 use mockall::mock;
 
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::node::Node,
@@ -342,7 +342,12 @@ pub const ALL_FILE_TYPES: [FileType; 4] = [
     FileType::Pack,
 ];
 
-/// Type for describing the kind of a file that can occur.
+/// File types hodd uses in a restic-format repository.
+///
+/// The backend publishes no restic repository locks. Schedule pruning outside all
+/// hodd runs: a live backup can reuse indexed blobs that concurrent pruning deletes,
+/// leaving its snapshot with missing data. Hodd's local run lock protects only its
+/// own state directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 pub enum FileType {
     /// Config file
@@ -809,7 +814,7 @@ impl std::fmt::Debug for dyn WriteBackend {
 /// * `O` - The type of the open information.
 #[derive(Debug, Clone)]
 pub struct ReadSourceEntry<O> {
-    /// The path of the entry.
+    /// Logical path used for tree placement, independent of how `open` finds the data.
     pub path: PathBuf,
 
     /// The node information of the entry.
@@ -863,7 +868,9 @@ pub trait ReadSource: Sync + Send {
     /// The iterator we use to iterate over the source entries
     type Iter: Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
 
-    /// Returns an iterator over the entries of the source.
+    /// Entries must be unique logical paths, depth-first with each directory preceding
+    /// its descendants and each subtree contiguous. Siblings use native path order,
+    /// which the parent cursor expects. Tree serialization orders decoded names by bytes.
     fn entries(&self) -> Self::Iter;
 }
 

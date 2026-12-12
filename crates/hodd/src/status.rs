@@ -1,4 +1,9 @@
-//! `status.json` (docs/design.md §6.4), written atomically by the supervisor only.
+//! `status.json`, written atomically by the supervisor only.
+//!
+//! Reports can contain personal data in host labels, artifact paths, sampled source
+//! paths and diagnostic text. When enabled, the Application log receives the same
+//! report subject to its message size limit. Truncation bounds size and does not
+//! redact the fields that remain.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -14,8 +19,11 @@ use hodd_repo::durable::{ReplaceError, replace_file};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Commit {
+    /// The worker supplied a snapshot ID.
     Committed,
+    /// There is evidence that this run could not have published a snapshot.
     Not,
+    /// Publication may have happened without an acknowledgement. See supervisor::settle.
     Unknown,
 }
 
@@ -96,6 +104,8 @@ pub struct WriterStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastSuccess {
+    /// Time the complete commit was recorded, or the snapshot time for a later
+    /// reconciliation. Discovery of an old snapshot must not make it look fresh.
     pub time: String,
     pub snapshot_id: Option<String>,
 }
@@ -335,6 +345,7 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
     }
 }
 
+/// Checks the version before decoding fields. Unknown fields within that version are ignored.
 pub fn read(path: &Path) -> Result<Status> {
     #[derive(Deserialize)]
     struct Header {

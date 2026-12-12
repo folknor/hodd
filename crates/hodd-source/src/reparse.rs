@@ -1,5 +1,4 @@
-//! Reparse point classification and `REPARSE_DATA_BUFFER` parsing (docs/design.md §2
-//! "Reparse points"). Pure code, tested on Linux.
+//! Reparse point classification and `REPARSE_DATA_BUFFER` parsing. Pure code, tested on Linux.
 
 use hodd_vss::path::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, parse_reparse_link};
 
@@ -55,8 +54,8 @@ const _: () = {
     assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
 };
 
-/// How the walker treats an entry, from the attributes and reparse tag of its handle
-/// (docs/design.md §2 "Reparse points"). The caller reads link targets.
+/// How the walker treats an entry, from the reparse tag and attributes. The caller
+/// combines handle attributes with enumeration's recall-on-open bit and reads link targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryClass {
     /// No reparse point, no recall attribute: content read as is.

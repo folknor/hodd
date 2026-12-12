@@ -1,8 +1,10 @@
-//! VSS in the supervisor (docs/design.md §6.2 steps 4, 7, 8).
+//! VSS in the supervisor.
 //!
 //! The supervisor talks to a [`Provider`] / [`ShadowSet`] pair instead of
 //! `hodd_vss::SnapshotSet` directly, so the `required | preferred | off` semantics, the
-//! complete/abort choice and the bounded release are pure and tested on Linux:
+//! complete/abort choice and bounded release are exercised on Linux. Off skips creation,
+//! required fails the run on creation failure, and preferred warns and falls back to
+//! live reads.
 //!
 //! - Windows: [`system`] is `hodd_vss::SnapshotSet::for_paths` with
 //!   `ComSecurity::LocalRequester` and the configured writer policy.
@@ -122,7 +124,7 @@ pub trait Provider {
     fn create(&self, roots: &[PathBuf], opts: &Options) -> Result<Box<dyn ShadowSet>, Failure>;
 }
 
-/// Step 4: what the run reads from.
+/// What the run reads from.
 pub enum Start {
     /// `vss = "off"` or `--no-vss`.
     Off,
@@ -147,7 +149,7 @@ pub fn start(mode: VssMode, provider: &dyn Provider, roots: &[PathBuf], opts: &O
     }
 }
 
-/// Step 8 result.
+/// Result of releasing the snapshot set.
 #[derive(Debug)]
 pub enum Release {
     Completed(Finished),
@@ -168,7 +170,7 @@ pub enum Cutoff {
     Timeout,
     /// The run's `max-runtime` deadline, when it came before `vss-cleanup-timeout`.
     RunDeadline,
-    /// The console-close deadline (design §6.2), which leaves the rest of the close grace
+    /// The console-close deadline, which leaves the rest of the close grace
     /// for the journal and status writes.
     ConsoleClose,
 }
@@ -177,11 +179,11 @@ pub enum Cutoff {
 /// while the wait is under way.
 const CLOSE_POLL: Duration = Duration::from_millis(100);
 
-/// Step 8: `complete()` if the worker reported a committed snapshot, else `abort()`, on a
+/// Calls `complete()` if the worker reported a committed snapshot, else `abort()`, on a
 /// helper thread, waiting at most `timeout`, never past `run_deadline` (a backup's
 /// `max-runtime`; `None` for `vss-test`), and no later than the console-close deadline
 /// once a close is recorded, even mid-wait. The caller must have stopped and reaped the
-/// worker first (step 7). One deadline, taken before the helper starts, bounds both the
+/// worker first. One deadline, taken before the helper starts, bounds both the
 /// wait here and the completion's own asynchronous waits (it is the completion's whole
 /// budget, independent of the create's time-left cap); a close cuts only the wait, and
 /// the helper keeps what is left of the process's life. The helper is started even when
@@ -278,7 +280,7 @@ fn release_until(
     }
 }
 
-/// `vss-writers` → `hodd_vss::WriterPolicy` (design §4):
+/// Maps `vss-writers` to `hodd_vss::WriterPolicy`.
 /// - `strict`: no writer named, every writer must be healthy (`others: Fail`);
 /// - `lenient`: unhealthy writers are warnings (`others: Warn`);
 /// - a list: those writers (by name, or by class id when the entry parses as a GUID) are

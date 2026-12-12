@@ -1,6 +1,6 @@
 //! End-to-end on Linux: the real `hodd` binary (supervisor + worker child) against a local
 //! repository. Covers exit codes, status, journal reconciliation, parent selection and the
-//! hook manifest check (docs/design.md §12). The rest-server/restic interop test is in
+//! hook manifest check. The rest-server/restic interop test is in
 //! `rest_server.rs`.
 #![cfg(unix)]
 
@@ -594,7 +594,7 @@ on-failure = "warn"
     Ok(())
 }
 
-/// Design §6.2 steps 4 and 8 through the Linux fake provider: the worker reads through the
+/// With the Linux fake VSS provider, the worker reads through the
 /// set's resolver, `complete` only after commit, `abort` otherwise, required/preferred.
 #[test]
 fn vss_modes_and_release() -> Result<()> {
@@ -784,7 +784,7 @@ fn interrupt_exits_130_with_status() -> Result<()> {
     Ok(())
 }
 
-/// Design §6.2 step 7: a worker stopped on the soft deadline is reaped, the set released
+/// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
 #[test]
 fn worker_deadline_stop() -> Result<()> {

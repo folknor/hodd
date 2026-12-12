@@ -1,7 +1,8 @@
-//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor (docs/design.md §6.3, exit
-//! 130). The handler only sets a flag; the supervisor polls it where it already waits (hooks,
+//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler only sets a flag; the supervisor polls it where it already waits (hooks,
 //! the worker, REST retries before the worker) and between steps, stops the worker like on
-//! the deadline, releases VSS, writes status and exits 130. A second request is a hard stop:
+//! the deadline, releases VSS and writes status. An interrupt that stops the backup
+//! yields exit 130. During release or after hooks it stops further hooks and preserves
+//! the recorded exit. A second request is a hard stop:
 //! `_exit(130)` on Unix, the system's default Ctrl-C handling on Windows.
 //!
 //! Windows: `SetConsoleCtrlHandler`. For close/logoff/shutdown events Windows ends the
