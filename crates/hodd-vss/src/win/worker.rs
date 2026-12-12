@@ -28,6 +28,7 @@ pub(crate) enum Creation {
 pub(crate) struct Session {
     components: Option<IVssBackupComponents>,
     pub set_id: GUID,
+    pub snapshot_ids: Vec<GUID>,
     pub prepare_attempted: bool,
     pub creation: Creation,
 }
@@ -37,6 +38,7 @@ impl Session {
         Session {
             components: Some(c),
             set_id: GUID::zeroed(),
+            snapshot_ids: Vec::new(),
             prepare_attempted: false,
             creation: Creation::NotAttempted,
         }
@@ -59,7 +61,7 @@ impl Session {
             issues.extend(abort_backup(&c));
         }
         if !matches!(self.creation, Creation::NotAttempted | Creation::Failed) {
-            let (_, issue) = delete_set(&c, self.set_id);
+            let (_, issue) = delete_set(&c, self);
             issues.extend(issue);
         }
         drop(c); // release: the backstop for auto-release sets
@@ -88,13 +90,16 @@ fn abort_backup(c: &IVssBackupComponents) -> Option<CleanupIssue> {
 /// Deletes the whole set explicitly so that leftover shadows are reported. VSS deletes
 /// sequentially and can stop at the first failure even with forced deletion. Keep the
 /// count and first undeleted snapshot ID together with the HRESULT.
-fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, Option<CleanupIssue>) {
+fn delete_set(
+    c: &IVssBackupComponents,
+    session: &Session,
+) -> (DeletionOutcome, Option<CleanupIssue>) {
     let mut deleted = 0i32;
     let mut nondeleted = GUID::zeroed();
     // SAFETY: out pointers derived from &mut (the binding declares them `*const`).
     let hr = unsafe {
         c.DeleteSnapshots(
-            set_id,
+            session.set_id,
             VSS_OBJECT_SNAPSHOT_SET,
             true,
             (&raw mut deleted).cast_const(),
@@ -102,6 +107,24 @@ fn delete_set(c: &IVssBackupComponents, set_id: GUID) -> (DeletionOutcome, Optio
         )
     };
     if hr.is_ok() {
+        return (DeletionOutcome::Deleted { deleted }, None);
+    }
+    // Abort can leave the set absent. A set-wide error can also stop at the
+    // first missing member, so verify every ID before accepting it. An
+    // unresolved creation might still publish snapshots after a lookup.
+    if hr == VSS_E_OBJECT_NOT_FOUND
+        && session.creation == Creation::Succeeded
+        && !session.snapshot_ids.is_empty()
+        && session.snapshot_ids.iter().all(|&id| {
+            matches!(
+                requester::snapshot_properties(c, id),
+                Err(Error {
+                    kind: ErrorKind::Com { hr, .. },
+                    ..
+                }) if hr == hres(VSS_E_OBJECT_NOT_FOUND)
+            )
+        })
+    {
         return (DeletionOutcome::Deleted { deleted }, None);
     }
     let hr = hres(hr);
@@ -151,7 +174,7 @@ fn complete(mut session: Session, budget: Budget) -> Completion {
             (Err(e), StatusReport::NotCollected)
         }
     };
-    let (deletion, issue) = delete_set(&c, session.set_id);
+    let (deletion, issue) = delete_set(&c, &session);
     cleanup.extend(issue);
     // Disarm: deletion already ran; never AbortBackup after a confirmed BackupComplete.
     session.prepare_attempted = false;

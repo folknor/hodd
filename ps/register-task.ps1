@@ -34,7 +34,8 @@ param(
     [string]$TaskName = 'hodd backup',
     [string]$TaskPath = '\hodd\',
     # Overrides the runtime used to calculate the task limit only (at least the configured max-runtime).
-    [string]$MaxRuntime = ''
+    [string]$MaxRuntime = '',
+    [string]$LogDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,13 +74,26 @@ $configFile = Get-Item -LiteralPath $Config -Force
 if ($configFile -isnot [System.IO.FileInfo]) { throw "config is not a file: $Config" }
 $Config = $configFile.FullName
 
+if ($LogDirectory) {
+    $LogDirectory = (Get-Item -LiteralPath $LogDirectory).FullName
+}
+
+function Invoke-ConfigProbe([string]$Label, [string[]]$Arguments) {
+    if ($LogDirectory) {
+        $prefix = Join-Path $LogDirectory "hodd-register-$Label"
+        & $Exe @Arguments 2> "$prefix.stderr.txt" | Tee-Object -FilePath "$prefix.stdout.txt"
+    } else {
+        & $Exe @Arguments
+    }
+    if ($LASTEXITCODE -ne 0) { throw "hodd check-config $Label failed ($LASTEXITCODE)" }
+}
+
 # Validate the config and ask hodd for the complete Task Scheduler limit.
 $checkArgs = @('check-config', '--config', $Config, '--task-time-limit')
 if ($MaxRuntime -ne '') {
     $checkArgs += "--task-max-runtime=$MaxRuntime"
 }
-$limitOutput = & $Exe @checkArgs
-if ($LASTEXITCODE -ne 0) { throw "hodd check-config failed ($LASTEXITCODE)" }
+$limitOutput = Invoke-ConfigProbe 'task-time-limit' $checkArgs
 
 $limitMinutes = 0
 if (-not [int]::TryParse([string]$limitOutput, [System.Globalization.NumberStyles]::None,
@@ -90,8 +104,29 @@ $limit = New-TimeSpan -Minutes $limitMinutes
 
 $configArgument = Quote-WindowsCommandLineArgument $Config
 # The same minutes go on the command line, so `backup` can refuse a config that outgrew them.
-$action = New-ScheduledTaskAction -Execute $Exe `
-    -Argument "backup --config $configArgument --task-time-limit-minutes $limitMinutes"
+$backupArguments = "backup --config $configArgument --task-time-limit-minutes $limitMinutes"
+if ($LogDirectory) {
+    $job = @{
+        exe = $Exe
+        arguments = $backupArguments
+        stdout = Join-Path $LogDirectory 'hodd-scheduled-backup.stdout.txt'
+        stderr = Join-Path $LogDirectory 'hodd-scheduled-backup.stderr.txt'
+    } | ConvertTo-Json -Compress
+    $command = @"
+`$ErrorActionPreference = 'Stop'
+`$job = @'
+$job
+'@ | ConvertFrom-Json
+`$process = Start-Process -FilePath `$job.exe -ArgumentList `$job.arguments -Wait -PassThru ``
+    -RedirectStandardOutput `$job.stdout -RedirectStandardError `$job.stderr
+exit `$process.ExitCode
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') `
+        -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
+} else {
+    $action = New-ScheduledTaskAction -Execute $Exe -Argument $backupArguments
+}
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount
 $settings = New-ScheduledTaskSettingsSet `
@@ -113,8 +148,7 @@ Write-Host 'the limit does not follow config edits: runs refuse to start after m
 # message. That file lives in the PowerShell installation; if an upgrade moves it, the
 # Event Viewer shows "description cannot be found" until the source is re-created.
 # The source name comes from hodd itself so the two cannot drift apart.
-$sourceOutput = & $Exe check-config --config $Config --event-source
-if ($LASTEXITCODE -ne 0) { throw "hodd check-config --event-source failed ($LASTEXITCODE)" }
+$sourceOutput = Invoke-ConfigProbe 'event-source' @('check-config', '--config', $Config, '--event-source')
 $source = ([string]$sourceOutput).Trim()
 if ($source -eq '') { throw 'hodd check-config did not return an event source name' }
 if ([System.Diagnostics.EventLog]::SourceExists($source)) {

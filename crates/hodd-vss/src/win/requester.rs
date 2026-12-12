@@ -208,6 +208,7 @@ fn steps(
         check("AddToSnapshotSet", unsafe {
             c.AddToSnapshotSet(name.as_mut_ptr(), GUID::zeroed(), &mut id)
         })?;
+        session.snapshot_ids.push(id);
         snap_ids.push((v, id));
     }
     // Arm abort at the Prepare call, when writers can first see this backup session.
@@ -260,7 +261,7 @@ fn steps(
         &mut writer_warnings,
     )?;
 
-    // Properties use each snapshot ID. The set ID is for teardown.
+    // Read properties for the map. Teardown also uses the IDs to verify absence.
     let mut snapshots = Vec::with_capacity(snap_ids.len());
     let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
     for (v, id) in snap_ids {
@@ -303,7 +304,10 @@ fn steps(
 }
 
 /// (device path with one trailing `\`, creation timestamp ticks).
-fn snapshot_properties(c: &IVssBackupComponents, id: GUID) -> Result<(Vec<u16>, i64), Error> {
+pub(crate) fn snapshot_properties(
+    c: &IVssBackupComponents,
+    id: GUID,
+) -> Result<(Vec<u16>, i64), Error> {
     struct Free(*mut VSS_SNAPSHOT_PROP);
     impl Drop for Free {
         fn drop(&mut self) {

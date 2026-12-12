@@ -87,8 +87,14 @@ exit $LASTEXITCODE
         do {
             Start-Sleep -Seconds 1
             $info = Get-ScheduledTaskInfo -TaskName $taskName
-            if ($info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready') {
-                $output = @(Get-Content -LiteralPath (Join-Path $logs 'check-system.txt'))
+            # Ready can be visible while LastTaskResult still says running or not yet run.
+            if ($info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready' -and
+                $info.LastTaskResult -notin 0x41301, 0x41303) {
+                $outputPath = Join-Path $logs 'check-system.txt'
+                if (-not (Test-Path -LiteralPath $outputPath)) {
+                    throw "SYSTEM check produced no output, task result $($info.LastTaskResult)"
+                }
+                $output = @(Get-Content -LiteralPath $outputPath)
                 $output | Out-Host
                 if (-not $script:report) { $script:report = $output }
                 if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {

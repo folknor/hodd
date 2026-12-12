@@ -1,0 +1,4 @@
+# Tests compare these fixtures as exact text or bytes.
+crates/hodd-repo/src/archiver/snapshots/*.txt text eol=lf
+crates/hodd-repo/src/chunker/snapshots/*.txt text eol=lf
+crates/hodd-source/tests/fixtures/restic_windows_tree.json text eol=lf

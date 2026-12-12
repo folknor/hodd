@@ -23,6 +23,7 @@ $provider = $null
 $server = $null
 $held = $null
 $script:failures = 0
+$script:hoddInvocation = 0
 $repoRoot = Split-Path $PSScriptRoot
 Start-Transcript -Path (Join-Path $logs 'e2e.txt') | Out-Null
 
@@ -42,8 +43,17 @@ function Invoke-Native([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited $LASTEXITCODE ($($Arguments -join ' '))" }
 }
 
+function Invoke-LoggedHodd([string]$Label, [string[]]$Arguments) {
+    if (-not $hodd) { throw 'Required hodd executable is unavailable' }
+    $script:hoddInvocation++
+    $prefix = Join-Path $logs ('hodd-{0:D2}-{1}' -f $script:hoddInvocation, $Label)
+    $input | & $hodd @Arguments 2> "$prefix.stderr.txt" |
+        Tee-Object -FilePath "$prefix.stdout.txt"
+    if ($LASTEXITCODE -ne 0) { throw "hodd $Label exited $LASTEXITCODE (see $prefix logs)" }
+}
+
 function Invoke-Hodd([string]$Command, [string[]]$Extra = @()) {
-    Invoke-Native $hodd (@($Command, '--config', $config) + $Extra)
+    Invoke-LoggedHodd $Command (@($Command, '--config', $config) + $Extra)
 }
 
 function Get-ReleaseTool([string]$Name, [string]$Version) {
@@ -69,8 +79,7 @@ function Read-Status {
     Get-Content -LiteralPath (Join-Path $state 'status.json') -Raw | ConvertFrom-Json
 }
 
-function Assert-Backup {
-    $status = Read-Status
+function Assert-Backup($status = (Read-Status)) {
     if ($status.exit_code -ne 0 -or $status.quality -ne 'complete' -or
         $status.commit -ne 'committed' -or $status.vss_release -ne 'completed' -or -not $status.snapshot_id) {
         throw "Expected a complete VSS backup, got $($status | ConvertTo-Json -Depth 12 -Compress)"
@@ -171,8 +180,7 @@ cleanup-budget = "30s"
 [status]
 event-log = true
 "@ | Set-Content -LiteralPath $config
-        $password | & $hodd password set --config $config
-        if ($LASTEXITCODE -ne 0) { throw "hodd password set exited $LASTEXITCODE" }
+        $password | Invoke-LoggedHodd 'password-set' @('password', 'set', '--config', $config)
     }
 
     Test-Case 'hodd init' { Invoke-Hodd 'init' }
@@ -189,7 +197,8 @@ event-log = true
             try {
                 Invoke-Hodd 'backup' @('--dry-run')
                 $result = Read-Status
-                if ($result.commit -ne 'not' -or $result.exit_code -ne 0 -or $result.vss_release -ne 'aborted') {
+                if ($result.commit -ne 'not' -or $result.exit_code -ne 0 -or $result.vss_release -ne 'aborted' -or
+                    $result.cleanup -ne 'ok') {
                     throw 'Expected a clean dry run with an aborted VSS set'
                 }
             } finally {
@@ -263,7 +272,7 @@ event-log = true
             $script:provider = (Invoke-Hodd 'check-config' @('--event-source')).Trim()
             $previous = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-                -Exe $hodd -Config $config -TaskName $taskName
+                -Exe $hodd -Config $config -TaskName $taskName -LogDirectory $logs
             $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
             Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -271,14 +280,18 @@ event-log = true
                 Start-Sleep -Seconds 1
                 $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
                 $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-                if ($info.LastRunTime -ne $before -and $task.State -eq 'Ready') {
+                # Ready can be visible while LastTaskResult still says running or not yet run.
+                if ($info.LastRunTime -ne $before -and $task.State -eq 'Ready' -and
+                    $info.LastTaskResult -notin 0x41301, 0x41303) {
                     if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
-                    $script:scheduled = Assert-Backup
-                    if ($scheduled.run_id -eq $previous) { throw 'Task left stale status.json' }
-                    return
+                    $status = Read-Status
+                    if ($status.run_id -and $status.run_id -ne $previous) {
+                        $script:scheduled = Assert-Backup $status
+                        return
+                    }
                 }
             } while ($timer.Elapsed.TotalMinutes -lt 6)
-            throw 'Scheduled task did not finish'
+            throw "Scheduled task did not finish with a fresh status.json (last result $($info.LastTaskResult))"
         }
 
         Test-Case 'Application event renders scheduled status JSON' {
@@ -306,13 +319,14 @@ event-log = true
             $junctionState = Join-Path $root 'junction-state'
             (Get-Content -LiteralPath $config -Raw).Replace("paths = ['$source']", "paths = ['$dir']").
                 Replace("state-dir = '$state'", "state-dir = '$junctionState'") | Set-Content -LiteralPath $cfg
-            & $hodd backup --config $cfg
-            $code = $LASTEXITCODE
             $statusPath = Join-Path $junctionState 'status.json'
-            if (Test-Path -LiteralPath $statusPath) {
-                Copy-Item -LiteralPath $statusPath -Destination (Join-Path $logs 'junction-status.json')
+            try {
+                Invoke-LoggedHodd 'junction-backup' @('backup', '--config', $cfg)
+            } finally {
+                if (Test-Path -LiteralPath $statusPath) {
+                    Copy-Item -LiteralPath $statusPath -Destination (Join-Path $logs 'junction-status.json')
+                }
             }
-            if ($code -ne 0) { throw "hodd junction backup exited $code" }
             $hoddSnapshot = (Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json).snapshot_id
             $resticEvents = @(Invoke-Native $restic @('backup', '--json', $dir) |
                 ForEach-Object { $_ | ConvertFrom-Json })

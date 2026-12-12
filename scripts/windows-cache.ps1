@@ -85,13 +85,13 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
             $cfg = Join-Path $dir 'config.toml'
             (Get-Content -LiteralPath $config -Raw).Replace("'repo-password.dpapi'", "'$(Join-Path $root 'repo-password.dpapi')'").
                 Replace("state-dir = '$state'", "state-dir = '$aliasState'") | Set-Content -LiteralPath $cfg
-            $output = & $hodd snapshots --config $cfg 2>&1
-            $code = $LASTEXITCODE
-            $output | Out-Host
-            if ($code -ne 0) { throw "Snapshot listing exited $code" }
+            Invoke-LoggedHodd "cache-$kind-$level" @('snapshots', '--config', $cfg)
             if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) { throw "Cleanup followed the $kind" }
-            if ($level -eq 'root' -and ($output | Out-String) -notmatch 'using no cache') {
-                throw 'Cache root alias was not reported as refused'
+            if ($level -eq 'root') {
+                $stderr = Join-Path $logs ('hodd-{0:D2}-cache-{1}-{2}.stderr.txt' -f $script:hoddInvocation, $kind, $level)
+                if ((Get-Content -LiteralPath $stderr -Raw) -notmatch 'using no cache') {
+                    throw 'Cache root alias was not reported as refused'
+                }
             }
         }
     }
