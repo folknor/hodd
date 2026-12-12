@@ -169,12 +169,18 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
 
                     #[cfg(feature = "bench-harness")]
                     crate::bench::file_opened();
-                    self.backup_reader(r, node, p).map_err(|err| {
+                    let stat_size = node.meta.size;
+                    let (node, filesize) = self.backup_reader(r, node, p).map_err(|err| {
                         err.map_source(|err| {
                             err.prepend_guidance_line("Error while backing up `{path}`")
                                 .attach_context("path", path.display().to_string())
                         })
-                    })?
+                    })?;
+                    if filesize != stat_size {
+                        // The tree iterator carries the containing directory for files.
+                        p.file_size_changed(&path.join(&*node.name()), stat_size, filesize);
+                    }
+                    (node, filesize)
                 } else {
                     (node, 0)
                 };
@@ -222,12 +228,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         let filesize = chunks.iter().map(|x| x.1).sum();
         let content = chunks.into_iter().map(|x| x.0).collect();
 
-        // The bytes read own the size, as in restic: the stat size was only the chunker's
-        // capacity hint, and a live file that changed after its stat (or a filter that
-        // served a different length) must not store a size its content does not have.
-        let mut node = node;
         // Live files and filters can supply a different length from stat. Store the
         // size of the bytes actually read so the node agrees with its content list.
+        let mut node = node;
         node.meta.size = filesize;
         node.content = Some(content);
         Ok((node, filesize))

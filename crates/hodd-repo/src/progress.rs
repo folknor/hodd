@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use log::{info, warn};
 
@@ -66,6 +66,11 @@ impl Progress {
     pub fn error(&self, item: Option<&str>, during: &str, message: &str) {
         self.0.error(item, during, message);
     }
+
+    /// Report a successful backup read whose length differed from the stat size.
+    pub fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
+        self.0.file_size_changed(path, stat_size, read_size);
+    }
 }
 
 /// Trait to report progress information for any rustic action which supports that.
@@ -114,6 +119,14 @@ pub trait RusticProgress: Send + Sync + 'static + std::fmt::Debug {
             Some(item) => warn!("error: {during} {item}: {message}"),
             None => warn!("{during}: {message}"),
         }
+    }
+
+    /// Report a successful backup read whose length differed from the stat size.
+    fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
+        warn!(
+            "file changed while being read: {} (stat size {stat_size} bytes, read {read_size} bytes)",
+            path.display()
+        );
     }
 }
 

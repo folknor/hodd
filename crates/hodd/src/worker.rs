@@ -2,13 +2,15 @@
 //! stdout. It never writes status; the supervisor does.
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hodd_repo::{
     BackupOptions, Id, IndexedIdsStatus, Progress, ProgressBars, ProgressType, Repository,
-    RusticProgress, SnapshotOptions, repofile::SnapshotId,
+    RusticProgress, SnapshotOptions,
+    repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
-use hodd_source::source::{WalkNoteGroup, WalkNoteKind};
+use hodd_source::source::{WalkNoteGroup, WalkNoteKind, WalkNoteSample};
 use hodd_source::{LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
@@ -17,6 +19,7 @@ use crate::protocol::{
 };
 
 const MAX_FILE_ERRORS: usize = 20;
+const MAX_CHANGED_FILE_SAMPLES: usize = 5;
 
 /// Ceiling on the stored size of the parent snapshot file. A snapshot holds settings,
 /// paths, tags and a summary; even a restic snapshot with many thousands of paths stays
@@ -39,12 +42,24 @@ impl ErrorSample {
     }
 }
 
-/// Collects the archiver's per-entry error messages (they are also counted in
-/// `summary.error_count` by hodd-repo).
+/// Collects bounded samples of the archiver's per-entry diagnostics.
 #[derive(Debug, Clone, Default)]
-struct Errors(Arc<Mutex<ErrorSample>>);
+struct BackupDiagnostics {
+    errors: Arc<Mutex<ErrorSample>>,
+    changed_files: Arc<Mutex<WalkNoteGroup>>,
+}
 
-impl RusticProgress for Errors {
+impl BackupDiagnostics {
+    fn changed_file_warning(&self) -> Option<String> {
+        let group = self
+            .changed_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (group.count > 0).then(|| render_warning("files changed while being read", &group))
+    }
+}
+
+impl RusticProgress for BackupDiagnostics {
     fn is_hidden(&self) -> bool {
         true
     }
@@ -61,14 +76,28 @@ impl RusticProgress for Errors {
         // full record of which files this backup missed. It is a stream to the
         // inherited stderr, not state hodd keeps; retention belongs to its sink.
         log::warn!("{line}");
-        self.0
+        self.errors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(line);
     }
+
+    fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
+        let mut group = self
+            .changed_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        group.count += 1;
+        if group.samples.len() < MAX_CHANGED_FILE_SAMPLES {
+            group.samples.push(WalkNoteSample {
+                path: Some(path.to_path_buf()),
+                detail: format!("stat size {stat_size} bytes, read {read_size} bytes"),
+            });
+        }
+    }
 }
 
-impl ProgressBars for Errors {
+impl ProgressBars for BackupDiagnostics {
     fn progress(&self, _t: ProgressType, _prefix: &str) -> Progress {
         Progress::new(self.clone())
     }
@@ -204,7 +233,7 @@ fn execute(job: Job) -> Exit {
             message: format!("could not enable {}", failed.join(", ")),
         });
     }
-    let errors = Errors::default();
+    let diagnostics = BackupDiagnostics::default();
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
@@ -215,7 +244,7 @@ fn execute(job: Job) -> Exit {
             credentials
         },
         Some(job.cache_dir.clone()),
-        errors.clone(),
+        diagnostics.clone(),
         std::sync::Arc::new(send_read_warning),
         // The supervisor bounds the worker by killing it.
         None,
@@ -313,7 +342,11 @@ fn execute(job: Job) -> Exit {
                     .iter()
                     .map(|(kind, group)| render_notes(*kind, group))
                     .collect::<Vec<_>>();
-                for message in parent_warning.into_iter().chain(notes) {
+                for message in parent_warning
+                    .into_iter()
+                    .chain(notes)
+                    .chain(diagnostics.changed_file_warning())
+                {
                     send(&Msg::Warning { message });
                 }
                 return fatal(e.display_log());
@@ -368,12 +401,32 @@ fn execute(job: Job) -> Exit {
             .iter()
             .map(|(kind, group)| render_notes(*kind, group)),
     );
-    let sample = errors
-        .0
+    let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
+    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
+    if let Some(path) = std::env::var_os("HODD_BENCH_WORKER_REPORT")
+        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s)
+    {
+        return fatal(format!("writing worker benchmark report: {err:#}"));
+    }
+    send(&Msg::Result(result));
+    Exit::Ok
+}
+
+fn build_result(
+    snap: &SnapshotFile,
+    s: &SnapshotSummary,
+    snapshot_id: Option<String>,
+    mut warnings: Vec<String>,
+    artifacts: Vec<ArtifactCheck>,
+    diagnostics: &BackupDiagnostics,
+) -> WorkerResult {
+    warnings.extend(diagnostics.changed_file_warning());
+    let sample = diagnostics
+        .errors
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let result = WorkerResult {
+    WorkerResult {
         snapshot_id,
         parent_id: snap.parent.map(|p| p.to_hex().as_str().to_string()),
         summary: Summary {
@@ -392,15 +445,7 @@ fn execute(job: Job) -> Exit {
         omitted_errors: sample.omitted,
         warnings,
         artifacts,
-    };
-    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
-    if let Some(path) = std::env::var_os("HODD_BENCH_WORKER_REPORT")
-        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s)
-    {
-        return fatal(format!("writing worker benchmark report: {err:#}"));
     }
-    send(&Msg::Result(result));
-    Exit::Ok
 }
 
 #[cfg(all(feature = "bench-harness", target_os = "linux"))]
@@ -438,6 +483,10 @@ fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
         WalkNoteKind::SaclDropped => "SACLs not backed up",
         WalkNoteKind::Timestamp => "timestamps omitted",
     };
+    render_warning(what, group)
+}
+
+fn render_warning(what: &str, group: &WalkNoteGroup) -> String {
     let samples: Vec<String> = group
         .samples
         .iter()
@@ -503,4 +552,93 @@ fn check_artifacts(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, io::Cursor, path::PathBuf};
+
+    use anyhow::Context as _;
+    use hodd_repo::{
+        ConfigOptions, KeyOptions, ReadSource, ReadSourceEntry, ReadSourceError,
+        RepositoryBackends, RepositoryOptions,
+        backends::LocalBackend,
+        repofile::{Metadata, Node, NodeType},
+    };
+
+    use super::*;
+
+    struct ChangedFiles;
+
+    impl ReadSource for ChangedFiles {
+        type Open = Cursor<[u8; 3]>;
+        type Iter = std::vec::IntoIter<Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
+
+        fn entries(&self) -> Self::Iter {
+            (0..8)
+                .map(|i| {
+                    let name = OsString::from(format!("f{i}"));
+                    let meta = Metadata {
+                        size: if i == 7 { 3 } else { 10 },
+                        ..Metadata::default()
+                    };
+                    Ok(ReadSourceEntry {
+                        path: PathBuf::from("/src").join(&name),
+                        node: Node::new_node(&name, NodeType::File, meta),
+                        open: Some(Cursor::new(*b"abc")),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+        }
+    }
+
+    #[test]
+    fn changed_file_reads_are_counted_and_sampled_in_worker_result() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let location = dir.path().join("repo");
+        let backends = RepositoryBackends::new(Arc::new(LocalBackend::new(
+            location.to_str().context("non-UTF-8 repository path")?,
+        )));
+        let options = RepositoryOptions::default().cache_dir(dir.path().join("cache"));
+        let diagnostics = BackupDiagnostics::default();
+        let repo = Repository::new_with_progress(&options, &backends, diagnostics.clone())?
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let snap = repo.archive(
+            &BackupOptions::default(),
+            None,
+            &ChangedFiles,
+            SnapshotOptions::default().to_snapshot()?,
+            &[PathBuf::from("/src")],
+        )?;
+        let summary = snap.summary.as_ref().context("missing snapshot summary")?;
+        let result = build_result(&snap, summary, None, vec![], vec![], &diagnostics);
+
+        assert_eq!(result.summary.total_files_processed, 8);
+        assert_eq!(result.summary.total_bytes_processed, 24);
+        assert_eq!(result.summary.error_count, 0);
+        assert!(result.errors.is_empty());
+        assert_eq!(result.omitted_errors, 0);
+        assert_eq!(result.warnings.len(), 1);
+        let warning = &result.warnings[0];
+        assert!(
+            warning.starts_with("files changed while being read: 7 (e.g. "),
+            "{warning}"
+        );
+        assert_eq!(
+            warning.matches("stat size 10 bytes, read 3 bytes").count(),
+            5
+        );
+        assert_eq!(
+            (0..7)
+                .filter(|i| warning.contains(&format!(
+                    "{}: stat size",
+                    Path::new("/src").join(format!("f{i}")).display()
+                )))
+                .count(),
+            5
+        );
+        Ok(())
+    }
 }
