@@ -839,7 +839,8 @@ As built (M1):
 - Snapshot ids in status and the journal are full 64-hex ids (rustic's `Id` `Display`
   is the 8-character short form, which M1 recorded by mistake).
 - Journal damage (a malformed line, such as a torn write, or one that is not UTF-8) is a
-  status warning naming the line number; the readable entries are still used for
+  status warning naming the line number (the first 20; further ones are counted, §6.4);
+  the readable entries are still used for
   reconciliation, parent selection and the status history fields once the journal is
   bound. In a journal with no binding the damaged line may be the binding, so the run
   refuses after its open and the journal is left uncompacted (§6.2 step 2). A journal
@@ -982,8 +983,10 @@ messages. If any worker messages were omitted, the final entry is
 `N more file errors not shown`. The array may therefore contain more than 20 entries.
 
 `warnings` keeps the first 50 run warnings (all are logged); if more were recorded, the
-next entry is `N more warnings not shown. See the log for details.`, followed by the
-cache-write and REST-retry count lines when nonzero.
+next entry is `N more warnings not shown. See the log for details.`, followed by
+`N more unreadable journal lines not described.` and the cache-write and REST-retry
+count lines when nonzero. A journal read describes its first 20 unreadable lines and
+only counts the rest, in the log as in status.
 
 VSS adds `vss_release` (`completed` | `aborted` | `unfinished` | `left` |
 `failed`, omitted when there is no release outcome to report), `writers` entries with

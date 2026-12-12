@@ -81,6 +81,32 @@ if ($Databases.Count -eq 0) {
 $edition = (Get-Column "SELECT CAST(SERVERPROPERTY('EngineEdition') AS int)")[0]
 $compression = if ($edition -eq 4) { '' } else { ', COMPRESSION' }
 
+# Whether a failed BACKUP or RESTORE VERIFYONLY has finished on the server, so nothing writes
+# its file any more. A synchronous ExecuteNonQuery throws server errors only after reading the
+# response through its DONE token, so a SqlException holding SQL Server's own 3013 ("BACKUP
+# or RESTORE is terminating abnormally") and nothing above severity 16 is a statement that
+# ended. A transport failure adds a fatal-class error (or is no SqlException at all), and an
+# unfamiliar error collection proves nothing: those leave the file alone.
+function Test-StatementEnded($err) {
+    $e = $err.Exception
+    while ($e -and -not ($e -is [System.Data.SqlClient.SqlException])) { $e = $e.InnerException }
+    if (-not $e) { return $false }
+    $ended = $false
+    foreach ($x in $e.Errors) {
+        if ($x.Class -gt 16) { return $false }
+        if ($x.Number -eq 3013) { $ended = $true }
+    }
+    return $ended
+}
+
+# Removes this run's own partial after its attempt failed, best effort: a database that keeps
+# failing must not grow the stage by one file per run. The original error still fails the hook.
+function Remove-OwnPartial([string]$path) {
+    try { Remove-Item -LiteralPath $path -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] {}
+    catch { Write-Warning "could not remove ${path}: $_" }
+}
+
 $files = @()
 foreach ($db in $Databases) {
     if ($db -match '[\\/:*?"<>|]') { throw "database name '$db' is not usable as a file name" }
@@ -89,9 +115,16 @@ foreach ($db in $Databases) {
     $q = $db.Replace(']', ']]')
     $p = $partial.Replace("'", "''")
     Write-Output "backing up [$db] to $partial"
-    Invoke-Sql "BACKUP DATABASE [$q] TO DISK = N'$p' WITH COPY_ONLY, CHECKSUM, INIT$compression"
-    Invoke-Sql "RESTORE VERIFYONLY FROM DISK = N'$p' WITH CHECKSUM"
-    Move-Item -Force -LiteralPath $partial -Destination $final
+    try {
+        Invoke-Sql "BACKUP DATABASE [$q] TO DISK = N'$p' WITH COPY_ONLY, CHECKSUM, INIT$compression"
+        Invoke-Sql "RESTORE VERIFYONLY FROM DISK = N'$p' WITH CHECKSUM"
+    } catch {
+        if (Test-StatementEnded $_) { Remove-OwnPartial $partial }
+        throw
+    }
+    # VERIFYONLY succeeded, so the server has finished with the file.
+    try { Move-Item -Force -LiteralPath $partial -Destination $final }
+    catch { Remove-OwnPartial $partial; throw }
     $files += [ordered]@{ path = $final; size = (Get-Item -LiteralPath $final).Length; kind = 'sql'; db = $db }
 }
 $conn.Close()
@@ -102,7 +135,11 @@ $conn.Close()
 # metadata match per night; the stage grows per database ever backed up, an operator
 # action, not per run. Remove them by hand when they are no longer wanted.
 #
-# Do not sweep partials from earlier runs. A killed hook may leave SQL Server writing one;
+# Do not sweep partials from earlier runs. A failed attempt removes its own when the server
+# reported the statement over (above); what remains is a killed hook's or a lost
+# connection's, and proving no BACKUP still writes it needs server-wide request visibility
+# (VIEW SERVER STATE), a tie from request to file, and a guarantee nothing reopens it after
+# the check. A killed hook may leave SQL Server writing one;
 # deleting it can discard a still-running backup, and even a sharing violation would fail
 # this hook before its manifest is written. Remove leftovers manually after confirming that
 # no SQL BACKUP is still writing them.

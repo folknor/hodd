@@ -129,12 +129,22 @@ pub struct Journal<'a> {
 #[derive(Default)]
 pub struct JournalRead {
     pub entries: Vec<Entry>,
+    /// The first [`WARNING_SAMPLE`] unreadable lines, described.
     pub warnings: Vec<String>,
+    /// Unreadable lines beyond the sample.
+    pub omitted_warnings: usize,
     /// Non-blank lines read, unreadable ones included.
     pub lines: usize,
     /// Distinct repository bindings, in order of appearance. More than one means the
     /// journal was tampered with or merged; nothing in it can be attributed.
     pub repositories: Vec<String>,
+}
+
+impl JournalRead {
+    /// Whether any line was unreadable, sampled or not.
+    pub fn damaged(&self) -> bool {
+        !self.warnings.is_empty() || self.omitted_warnings > 0
+    }
 }
 
 impl<'a> Journal<'a> {
@@ -264,6 +274,18 @@ impl<'a> Journal<'a> {
         let mut order = Vec::new();
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
         let mut warnings = Vec::new();
+        let mut omitted_warnings = 0;
+        let mut unreadable = |n: usize, err: &dyn std::fmt::Display| {
+            if warnings.len() < WARNING_SAMPLE {
+                warnings.push(format!(
+                    "journal line {} unreadable: {err} ({})",
+                    n + 1,
+                    self.path.display()
+                ));
+            } else {
+                omitted_warnings += 1;
+            }
+        };
         let mut lines = 0;
         let mut repositories: Vec<String> = Vec::new();
         for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
@@ -277,11 +299,7 @@ impl<'a> Journal<'a> {
             let text = match std::str::from_utf8(&line) {
                 Ok(text) => text,
                 Err(err) => {
-                    warnings.push(format!(
-                        "journal line {} unreadable: {err} ({})",
-                        n + 1,
-                        self.path.display()
-                    ));
+                    unreadable(n, &err);
                     continue;
                 }
             };
@@ -300,16 +318,13 @@ impl<'a> Journal<'a> {
                     }
                     _ = map.insert(e.run_id.clone(), e);
                 }
-                Err(err) => warnings.push(format!(
-                    "journal line {} unreadable: {err} ({})",
-                    n + 1,
-                    self.path.display()
-                )),
+                Err(err) => unreadable(n, &err),
             }
         }
         Ok(JournalRead {
             entries: order.into_iter().filter_map(|id| map.remove(&id)).collect(),
             warnings,
+            omitted_warnings,
             lines,
             repositories,
         })
@@ -334,7 +349,7 @@ impl<'a> Journal<'a> {
         let read = self.latest()?;
         // An unreadable line in an unbound journal may be its lost binding: keep it, so
         // the next run still refuses to bind instead of seeing a clean journal.
-        if read.repositories.is_empty() && !read.warnings.is_empty() {
+        if read.repositories.is_empty() && read.damaged() {
             return Ok(false);
         }
         let newest_good = read.entries.iter().rev().find(|e| e.is_good());
@@ -442,6 +457,10 @@ impl<'a> Journal<'a> {
 /// Dropped lines a journal may carry before [`Journal::compact`] rewrites it.
 pub const COMPACT_SLACK: usize = 64;
 
+/// Unreadable lines a read describes one by one; the rest are only counted, so a journal
+/// full of damage costs a read no more than its entries do.
+pub const WARNING_SAMPLE: usize = 20;
+
 const TEMP_PREFIX: &str = ".runs.jsonl.tmp-";
 
 #[cfg(test)]
@@ -471,6 +490,25 @@ mod tests {
         assert_eq!(l[2].run_id, "d");
         assert!(l[0].is_good());
         assert!(l[1].is_unresolved());
+    }
+
+    #[test]
+    fn unreadable_lines_beyond_the_sample_are_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("runs.jsonl");
+        let mut lock = crate::lock::acquire(d.path()).unwrap().unwrap();
+        let mut j = Journal::new(&mut lock);
+        j.append(&Entry::new("a", State::Started)).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        for _ in 0..WARNING_SAMPLE + 5 {
+            f.write_all(b"garbage\n").unwrap();
+        }
+        let read = j.latest().unwrap();
+        assert_eq!(read.warnings.len(), WARNING_SAMPLE);
+        assert_eq!(read.omitted_warnings, 5);
+        assert!(read.damaged());
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.lines, WARNING_SAMPLE + 6);
     }
 
     #[test]

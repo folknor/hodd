@@ -29,7 +29,7 @@ use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Cutoff, Release, ShadowSet, Start};
 
-use diagnostics::Diagnostics;
+use diagnostics::{Diagnostics, RepositoryWarnings};
 
 /// How long a killed worker may take to actually exit (design §6.2 step 7). Not made
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
@@ -407,17 +407,25 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // still wait for a usable snapshot listing.
     let history = journal.latest();
     let journal_intact = history.is_ok();
-    let (entries, journal_warnings, repositories) = match history {
-        Ok(read) => (read.entries, read.warnings, read.repositories),
-        Err(e) => (
-            Vec::new(),
-            vec![format!(
-                "reading journal failed; run history is unavailable and the repository cannot be checked against the state directory: {e:#}"
-            )],
-            Vec::new(),
-        ),
-    };
-    let history_clean = journal_intact && journal_warnings.is_empty();
+    let (history_clean, entries, journal_warnings, omitted_journal_lines, repositories) =
+        match history {
+            Ok(read) => (
+                !read.damaged(),
+                read.entries,
+                read.warnings,
+                read.omitted_warnings,
+                read.repositories,
+            ),
+            Err(e) => (
+                false,
+                Vec::new(),
+                vec![format!(
+                    "reading journal failed; run history is unavailable and the repository cannot be checked against the state directory: {e:#}"
+                )],
+                0,
+                Vec::new(),
+            ),
+        };
     // Admission against the registered task limit (design §6.5), before the host lookup
     // and the roots are touched: a refused run does nothing but publish its status.
     let refusal = args.task_time_limit_minutes.and_then(|registered| {
@@ -471,6 +479,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     for warning in journal_warnings {
         run.diagnostics.warn(warning);
     }
+    run.diagnostics.journal_lines_omitted(omitted_journal_lines);
     if let Some(refusal) = refusal {
         // No after hooks: they are budgeted to the max-runtime the task cannot hold.
         run.diagnostics.error(refusal);
@@ -558,10 +567,23 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        let (read_warnings_tx, read_warnings_rx) = mpsc::channel();
+        // Collected in place rather than queued: the calls below send from this thread
+        // and the run takes the batch only once they return, so a queue would hold every
+        // retry of the whole budget, and a bounded one would block its own sender.
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(RepositoryWarnings::default()));
+        let sink = std::sync::Arc::clone(&collected);
         let read_warnings: hodd_repo::ReadWarningSink = std::sync::Arc::new(move |warning| {
-            _ = read_warnings_tx.send(warning);
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(warning);
         });
+        let absorb = |diagnostics: &mut Diagnostics| {
+            diagnostics.absorb(
+                &mut collected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        };
         // REST waits before the worker end at the soft deadline or on Ctrl-C (design §6.2).
         let budget = crate::rest::Budget::new(self.soft_deadline());
         let probed = cfg.repository_location.probe(
@@ -569,9 +591,7 @@ impl Run<'_> {
             Some(&read_warnings),
             Some(&budget),
         );
-        for warning in read_warnings_rx.try_iter() {
-            self.diagnostics.repository_warning(warning);
-        }
+        absorb(&mut self.diagnostics);
         if let Err((code, msg)) = probed {
             if let Some(exit) = self.preflight_stopped(&budget, "the repository probe", &msg) {
                 return exit;
@@ -606,9 +626,7 @@ impl Run<'_> {
             (repo.master_key(), bound)
         });
         drop(password);
-        for warning in read_warnings_rx.try_iter() {
-            self.diagnostics.repository_warning(warning);
-        }
+        absorb(&mut self.diagnostics);
         // A refusal is decided already; a pending deadline must not hide its ids.
         let listed = match listed {
             Ok((_, Err(refusal))) => {
@@ -1596,8 +1614,38 @@ mod diagnostics {
         errors: Vec<String>,
         warnings: Vec<String>,
         omitted_warnings: u64,
+        omitted_journal_lines: u64,
         cache_write_failures: u64,
         rest_retries: u64,
+    }
+
+    /// Repository warnings gathered while a preflight call runs, before the run can take
+    /// them: counts for the counted kinds and a capped sample of the rest, so a call that
+    /// retries or fails cache writes for its whole budget holds no more than this.
+    #[derive(Default)]
+    pub(super) struct RepositoryWarnings {
+        messages: Vec<String>,
+        omitted: u64,
+        cache_write_failures: u64,
+        rest_retries: u64,
+    }
+
+    impl RepositoryWarnings {
+        pub(super) fn record(&mut self, warning: RepositoryWarning) {
+            match warning {
+                RepositoryWarning::RecoveredRead { message }
+                | RepositoryWarning::CacheInitFailed { message } => {
+                    log::warn!("{message}");
+                    if self.messages.len() < MAX_WARNINGS {
+                        self.messages.push(message);
+                    } else {
+                        self.omitted += 1;
+                    }
+                }
+                RepositoryWarning::CacheWriteFailed => self.cache_write_failures += 1,
+                RepositoryWarning::RestRetry => self.rest_retries += 1,
+            }
+        }
     }
 
     impl Diagnostics {
@@ -1630,6 +1678,31 @@ mod diagnostics {
             }
         }
 
+        /// Unreadable journal lines the read counted without describing. Reported on a
+        /// line of its own, outside the warning cap, so the count always reaches status.
+        pub(super) fn journal_lines_omitted(&mut self, count: usize) {
+            if count > 0 {
+                log::warn!("{count} more unreadable journal lines not described");
+                self.omitted_journal_lines += count as u64;
+            }
+        }
+
+        /// Takes in what a [`RepositoryWarnings`] collected. Its messages were logged as
+        /// they arrived, so they are only stored here, under the run-wide cap.
+        pub(super) fn absorb(&mut self, batch: &mut RepositoryWarnings) {
+            let batch = std::mem::take(batch);
+            for message in batch.messages {
+                if self.warnings.len() < MAX_WARNINGS {
+                    self.warnings.push(message);
+                } else {
+                    self.omitted_warnings += 1;
+                }
+            }
+            self.omitted_warnings += batch.omitted;
+            self.cache_write_failures += batch.cache_write_failures;
+            self.rest_retries += batch.rest_retries;
+        }
+
         pub(super) fn write_status(
             mut self,
             status: &mut Status,
@@ -1648,6 +1721,12 @@ mod diagnostics {
                 self.warnings.push(format!(
                     "{} more warnings not shown. See the log for details.",
                     self.omitted_warnings
+                ));
+            }
+            if self.omitted_journal_lines > 0 {
+                self.warnings.push(format!(
+                    "{} more unreadable journal lines not described.",
+                    self.omitted_journal_lines
                 ));
             }
             if self.cache_write_failures > 0 {
@@ -1740,6 +1819,54 @@ mod tests {
             "7 more warnings not shown. See the log for details."
         );
         assert!(st.warnings[diagnostics::MAX_WARNINGS + 1].starts_with("Repository REST retries"));
+    }
+
+    #[test]
+    fn preflight_warnings_share_the_cap_and_journal_counts_stand_apart() {
+        use hodd_repo::RepositoryWarning;
+        let mut d = diagnostics::Diagnostics::default();
+        for n in 0..diagnostics::MAX_WARNINGS - 2 {
+            d.warn(format!("w{n}"));
+        }
+        d.journal_lines_omitted(9);
+        let mut batch = RepositoryWarnings::default();
+        for n in 0..diagnostics::MAX_WARNINGS + 3 {
+            batch.record(RepositoryWarning::RecoveredRead {
+                message: format!("r{n}"),
+            });
+            batch.record(RepositoryWarning::RestRetry);
+            batch.record(RepositoryWarning::CacheWriteFailed);
+        }
+        d.absorb(&mut batch);
+        // The batch is emptied: a second absorb adds nothing.
+        d.absorb(&mut batch);
+        let mut st = Status::new(
+            Some("h".into()),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            0,
+            Commit::Not,
+        );
+        d.write_status(&mut st, Vec::new(), 0);
+        let n = diagnostics::MAX_WARNINGS + 3;
+        assert_eq!(st.warnings[diagnostics::MAX_WARNINGS - 1], "r1");
+        assert_eq!(
+            st.warnings[diagnostics::MAX_WARNINGS],
+            format!(
+                "{} more warnings not shown. See the log for details.",
+                n - 2
+            )
+        );
+        assert_eq!(
+            st.warnings[diagnostics::MAX_WARNINGS + 1],
+            "9 more unreadable journal lines not described."
+        );
+        assert_eq!(
+            st.warnings[diagnostics::MAX_WARNINGS + 2],
+            format!("Repository cache write failures: {n}. See the log for details.")
+        );
+        assert!(st.warnings[diagnostics::MAX_WARNINGS + 3].contains(&format!(": {n}.")));
     }
 
     /// A worker that exited on its own and was read to the end.
