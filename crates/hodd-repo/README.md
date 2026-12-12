@@ -413,6 +413,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
   decompressed buffers at once, through JSON parsing. A file that fills its reader's
   share discards its partial output and retries alone, under the unchanged per-file
   format ceiling. Stored input, codec scratch and parsed objects are outside the budget.
+- Removed `rand`. Keys, nonces, salts, random IDs and Rabin polynomials draw from one
+  OS CSPRNG through `getrandom`, and an entropy failure is an error returned to the
+  caller. Rabin polynomial selection keeps restic's degree-53 irreducibility rule.
+  Chunker tests use a deterministic in-tree generator with a fixed byte order.
+- A successful read whose byte count differs from the stat size (the file changed while
+  being read) is reported through the backup diagnostics; the node records the bytes
+  read, as before.
 - `ExtendedAttribute` is re-exported from `hodd_repo::repofile`, so a source can build
   node attributes from raw bytes; the serializer keeps restic's base64 form.
 - Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the

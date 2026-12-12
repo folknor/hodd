@@ -53,8 +53,8 @@ old code; the `write-l4` agent only writes the replacement and uses it.
 Steps 1 to 3 are done, except `proptest`, which waits for seeded generators that can
 replay failures.
 
-4. `globset` against a differential corpus; one secure randomness and ID source
-   (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`). `jiff`,
+4. `globset`, `rand` and `uuid` are done (`rand` stays as `proptest`'s test
+   dependency). Left: shared atomic writes and test fixtures (`tempfile`). `jiff`,
    `clap` and `toml` are undecided: the owner has not settled on replacing them.
 
 Steps 5 and 6 are undecided; they may not happen at all.
@@ -67,18 +67,8 @@ Steps 5 and 6 are undecided; they may not happen at all.
 
 Open laterals:
 
-- Metadata reads allow 256 MiB stored and 16 GiB decoded per file, four readers per
-  enumeration: format limits, not a memory budget.
-- The supervisor's worker-job serializer can grow its buffer (copying the exported
-  key) before the buffer is wrapped for wiping; serialize into a pre-sized zeroizing
-  buffer.
 - `scrypt` keeps password-derived work buffers without wiping them; only owning the
   KDF (step 6) fixes that.
-- A file whose read length differs from its stat size: the archiver's diagnostic hook
-  writes to `status.errors`; a warning needs a path through `hodd-repo`'s
-  `progress.rs` and hodd's `worker.rs` to `status.warnings`.
-- `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
-  reuse them per worker (no codec rewrite needed). Measure first.
 - Hook launches on Windows still have a gap between process creation and job
   assignment; the worker now uses `PROC_THREAD_ATTRIBUTE_JOB_LIST`, hooks should too.
 - The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
