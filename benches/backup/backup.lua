@@ -22,8 +22,7 @@ function bench(p)
     local cfg = output("hodd.toml")
     local report = output("worker.json")
     binary_with({program = fixture_tool, writes = {work, cfg}}, "prepare",
-        p.fixture.file, work, cfg, tostring(p.files or 0), tostring(p.mib or 0)):ok()
-    binary_with({reads = {cfg}, writes = {work}}, "init", "--config", cfg):ok()
+        p.fixture.file, work, cfg, tostring(p.files or 0), tostring(p.mib or 0), p.repository.file):ok()
     if p.mode == "few-edits" then
         binary_with({reads = {cfg}, writes = {work}}, "backup", "--config", cfg):ok()
         binary_with({program = fixture_tool, writes = {work}}, "mutate", work):ok()

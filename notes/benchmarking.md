@@ -13,7 +13,7 @@ exercise benchmark orchestration, reservations, timing selection and recording.
 
 `brokkr bench backup` runs the real release `hodd backup --config ...` command.
 Each iteration gets its own source, repository, client state and disposable
-password. Preparation and repository initialization run before measured wall.
+password. Preparation clones the repository fixture before measured wall.
 The few-edits mode also performs a seed backup and rewrites the selected regions
 before timing. Both backups use the same root and config. The helper requires the
 chosen parent and source work counts to match the requested workload.
@@ -44,10 +44,9 @@ The cache policy is `as-prepared`. Setup writes the source, and for few-edits th
 seed reads it before the mutation. There is no residency preparation. The
 first backup starts with an initialized empty repository and empty client cache.
 The incremental has a seeded repository and client cache. Record the snapshot, index and pack file counts and
-bytes before and after the measured backup. CLI initialization uses a
-fresh repository and picks a random Rabin polynomial. Exact chunk boundaries
-and pack counts for the large recipe can vary across iterations with identical
-source bytes.
+bytes before and after the measured backup. All clones share the initialized
+repository's Rabin polynomial. Chunk boundaries are repeatable for a given
+source recipe, while pack counts can still vary with the pipeline schedule.
 
 The build enables `bench-harness` and gives the measured worker an owned report
 path. On Linux the worker reads its own `VmHWM` near exit. Brokkr's sidecar samples
@@ -73,8 +72,10 @@ for seconds without dominating each round. An explicit `--cycles` overrides
 either default, and `--cycles 1` is a smoke size. The fixture is still a plain
 JSON object with the same fields and types, so a second consumer can read it
 without Lua. It must pass eight cycles explicitly to match the slow-sink
-harness default. Data pack targets and limits are 1 MiB. A pack can
-exceed the target by the blob that triggers its save.
+harness default. Data pack targets and limits are 1 MiB. The default
+`pipeline-v1` fixture is flat. The `nested-v1` fixture builds a tree per
+file and uses fixed 4 KiB tree packs. A pack can exceed the target by the
+blob that triggers its save.
 
 | Scenario | Workload |
 |---|---|
@@ -180,9 +181,8 @@ Keep the password unlock in whole-command timing. To remove avoidable exit
 latency, make the supervisor wait on child-exit notification with an interrupt
 and deadline wakeup, while continuing to drain worker messages. Preserve the
 exit-before-reap ordering used to clean up the worker process group. A Linux
-pidfd or a Windows process handle can supply the exit notification. The
-100 ms polling interval currently adds up to one interval of exit-detection
-latency and quantizes short-run wall.
+pidfd or a Windows process handle can supply the exit notification. At that revision, the 100 ms polling interval added up to one interval of
+exit-detection latency and quantized short-run wall.
 
 ## Baseline
 
@@ -530,6 +530,124 @@ two revisions ran separately. The baseline run UUIDs are in the preceding sectio
 | Steady noise, repeat | 7 | 5130.129 / 5311.873 | 10475083 / 7991445 | - | `76779dd3ebb64a87838afb09b5ec96ed` |
 
 </details>
+
+## Fixed repository and nested pipeline fixtures
+
+Backup version 3 binds `empty-v1` as a second input alongside the source
+recipe. `benches/fixtures/empty-repo-v1.json` contains the config and key
+created by one `hodd init` using the benchmark password. Preparation
+materializes those bytes and the empty repository directories in each
+iteration's scratch space. First backups start with empty indexes, packs and
+snapshots. Few-edits runs seed their parent in the clone before timing. Both
+start from the same Rabin polynomial across arms and rounds. Snapshot IDs,
+pack grouping and encryption randomness may still vary.
+
+Three interleaved large first-backup repeat rounds against the existing
+scheduler completed in invocation `98ac4c4c5bd04dd295f87c5af5cf631b`.
+All six measured children emitted 862 chunks from 2,147,483,648 source
+bytes and wrote 32 packs. Pack payload totaled 1,075,682,400 to
+1,075,682,418 bytes. The earlier random-polynomial repeat invocation had
+a paired wall spread of -3.58% to +4.85%. With the fixed repository, the
+three pairs were -0.46%, +0.62% and +0.50%. Median measured CLI wall was
+2,482.285 ms for the baseline label and 2,494.613 ms for the repeat label.
+These three rounds show the reproducible chunk counts and the observed
+spread on this run.
+
+Pipeline version 3 adds `nested-v1`. It keeps the flat fixture's file
+contents, size distribution, polynomial and delay, and puts each file in a
+leaf directory under a group of 16 leaves. Fixed 4 KiB tree packs give the
+small synthetic trees enough writes to occupy the compressor and writer
+during the walk. In baseline run `97e1d281c293404b95b242b78859e861`, it
+compressed 1,634 trees and wrote 97 tree packs. Tree compression and tree
+writer each reached one running item. The flat recipe stays available for
+comparison with the historical measurements.
+
+Brokkr refused `--hotpath` because the project has no Hotpath build
+feature. The CPU and context-switch profiles used Perf, and Brokkr
+`sidecar --compare` supplied process CPU, peak RSS and page-fault counts.
+A separate 199 Hz steady CPU profile attributed about 36% of samples to
+Rabin chunking and 22% to SHA-256. The compression scan accounted for
+another 19%. In a context-switch profile sampled every 11 switches, about
+97% of samples had a futex wait on the kernel stack. Frame recovery was
+too shallow to assign those waits to specific pipeline edges. The
+profiles establish that the compute work dominates CPU samples and that
+most switches involve a blocked thread. They do not assign the historical
+wall-time difference to any single edge. In a separate 16-cycle
+user-task-clock profile, the two reader threads accounted for 180 samples
+and the four compressors for 148, at 10 ms of on-CPU time per sample.
+The readers were busier per worker, which motivated moving a slot from
+compression to reading and chunking.
+
+Over the seven historical flat steady rounds, median sampled CPU rose
+from 1,683 to 1,702 jiffies while average cores in use fell from 3.30 to
+3.21. Median minor faults rose from 563,179 to 716,337 and peak RSS fell
+from 76,236 to 71,100 KiB. Wall grew more than CPU use, which is consistent
+with less overlap along the archive's critical path.
+
+An allocation-counting run interposed glibc `malloc`, `calloc` and
+`realloc` over four flat cycles. The pariter run made 11,220 calls
+requesting 3,323,332,607 bytes. The initial in-tree run made 11,261 calls
+requesting 3,323,334,103 bytes. These counts cover the intercepted C
+allocator entry points. Additional payload allocation is unlikely to
+explain the regression. A separate full-size Perf sample recorded 76,294
+context switches for pariter and 38,423 for the initial in-tree scheduler,
+so an increase in total switches also fails to explain it.
+
+The shared completion ring experiment let any available worker take the
+next credit instead of pinning credits to workers. It retained the same
+flat steady median peak of 7,991,445 bytes, but took 5.471 s versus 5.326 s
+for steady and 5.548 s versus 5.378 s for slow-head. The median paired
+changes were +2.05% and +3.45% respectively. Nested steady moved by -0.55%
+paired and nested slow-head by -0.33%. The five alternating rounds are
+invocation `1743abaa60b843bfa427d3a9a1ec276f`.
+
+A reusable readahead slot that could deliver directly to a waiting
+consumer left the flat steady median peak at 7,991,445 bytes. It did not
+improve paired wall time over three rounds. The paired medians were +1.46%
+for flat steady and +0.93% for nested steady in invocation
+`dfc5817db6cc4d4896ed6d3d9de1d2ec`.
+
+A shared completion channel with worker-owned credits removed the
+per-item order announcement. The flat steady paired median moved by
+-0.06% and slow-head by +0.78%. Nested steady and slow-head were +1.92%
+and +1.07%, respectively. The five rounds are invocation
+`a1450677aa4d4f9aa541cf9f15fa4c43`. None of these transport changes
+recovered the flat steady regression.
+
+### Rebalancing the data stages
+
+The paired reference was `1540ad91`, the scheduler from `fffeca9` with
+the version 3 fixtures. The 3-reader, 3-compressor experiment `60fda275`
+moved one of the six data slots to the busier file stage. Three alternating
+rounds with each fixture and scenario ran in invocation
+`962de46f2b4747a1b8080998dbc23e54`. Both builds processed 4,630 chunks
+and wrote 97 tree packs for each nested run.
+
+| Fixture and scenario | Reference archive (s) | 3 readers / 3 compressors (s) | Median paired change | Reference peak payload (bytes) | Candidate peak payload (bytes) |
+|---|---:|---:|---:|---:|---:|
+| Flat steady | 5.302 | 4.480 | -15.44% | 7,991,445 | 7,779,447 |
+| Flat slow-head | 5.397 | 4.585 | -15.05% | 7,991,445 | 7,779,447 |
+| Nested steady | 6.903 | 6.619 | -3.38% | 6,691,879 | 6,691,806 |
+| Nested slow-head | 6.857 | 6.630 | -2.98% | 6,692,082 | 6,691,806 |
+
+All single-build figures are medians. The paired flat steady changes
+ranged from -15.50% to -15.06%. Brokkr sidecar samples showed steady
+CPU use rising from 3.20 to 3.69 cores while total CPU fell from 1,695 to
+1,624 jiffies. The flat sampled peak RSS rose from 70,936 to 79,012 KiB
+in steady and from 71,252 to 81,372 KiB in slow-head. For nested steady
+and slow-head it fell from 72,648 to 70,884 KiB and from 69,840 to
+67,468 KiB respectively. RSS includes the chunker buffers, codec scratch
+and allocator pages outside retained payload accounting.
+
+The 3-reader, 2-compressor variant `fae90cad` reduced the flat steady
+median retained peak to 7,089,534 bytes and sampled RSS to 70,204 KiB
+(reference 71,884 KiB). It ran flat steady in 5.217 s and slow-head in
+5.308 s, with paired medians of -1.66% in both cases. Nested steady and
+slow-head ran in 6.667 s and 6.742 s, with paired medians of -3.17% and
+-1.64%. Those rounds are invocation `9b0901d381c347dcbb468292e22ea8ae`.
+The 3-reader, 3-compressor split recovered the flat throughput, with
+retained payload 25.7% below the historical pariter peak. It is the chosen
+default on hosts with four or more logical cores.
 
 ## Registry conventions
 

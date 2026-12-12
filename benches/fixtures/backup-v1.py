@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Frozen backup fixture generator v1. All integer domain fields are little endian."""
+import base64
 import hashlib
 import json
 import os
@@ -37,7 +38,18 @@ def source_path(work, number, recipe):
     return root / f"f{number:05d}"
 
 
-def prepare(recipe_path, work, config, files, mib):
+def clone_repository(fixture_path, repo):
+    fixture = load(fixture_path)
+    for directory in ("data", "index", "keys", "snapshots"):
+        (repo / directory).mkdir(parents=True)
+    for prefix in range(256):
+        (repo / "data" / f"{prefix:02x}").mkdir()
+    (repo / "config").write_bytes(base64.b64decode(fixture["config"], validate=True))
+    key_id = bytes.fromhex(fixture["key_id"]).hex()
+    (repo / "keys" / key_id).write_bytes(base64.b64decode(fixture["key"], validate=True))
+
+
+def prepare(recipe_path, work, config, files, mib, repository_path=None):
     recipe = load(recipe_path)
     name = recipe["recipe"]
     require(name in ("small-v1", "large-mixed-v1"), "unknown fixture recipe")
@@ -80,6 +92,8 @@ def prepare(recipe_path, work, config, files, mib):
         "planned_edit_files": (max(1, count * recipe["edit_files"] // recipe["files"])
                                if recipe["edit_files"] else 0),
     })
+    if repository_path is not None:
+        clone_repository(repository_path, work / "repo")
     (work / "password").write_text("disposable benchmark password\n", encoding="utf-8")
     # JSON's basic quoted strings are also TOML basic strings for these paths.
     def quote(path):
@@ -165,7 +179,9 @@ if __name__ == "__main__":
         require(sys.platform.startswith("linux") and Path("/proc/self/status").is_file(),
                 "backup benchmark needs Linux procfs for worker VmHWM")
     elif action == "prepare":
-        prepare(*(Path(p).absolute() for p in args[:3]), *(int(n) for n in args[3:]))
+        recipe, work, config, files, mib, *repository = args
+        prepare(Path(recipe).absolute(), Path(work).absolute(), Path(config).absolute(),
+                int(files), int(mib), Path(repository[0]) if repository else None)
     elif action == "mutate":
         mutate(Path(args[0]))
     elif action == "summarize":

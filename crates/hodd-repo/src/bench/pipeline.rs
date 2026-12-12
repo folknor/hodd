@@ -13,15 +13,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use bytesize::ByteSize;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{count_source_work, edges, source_work};
 use crate::{
-    BackendFile, BlobType, BytesList, ConfigOptions, ErrorKind, FileType, Id, NoProgress, Progress,
-    ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, RusticError, RusticResult,
-    SnapshotOptions, WriteBackend,
+    BackendFile, BlobType, BytesList, ErrorKind, FileType, Id, NoProgress, Progress, ReadBackend,
+    ReadSource, ReadSourceEntry, ReadSourceError, RusticError, RusticResult, SnapshotOptions,
+    WriteBackend,
     archiver::{Archiver, parent::Parent},
     backend::{
         decrypt::DecryptBackend,
@@ -31,10 +30,12 @@ use crate::{
     index::{GlobalIndex, binarysorted::IndexCollector},
     parallelism::Parallelism,
     repofile::ConfigFile,
+    units::MIB_U32,
 };
 
 const INJECTED_FAILURE: &str = "benchmark pack write interruption";
 const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+const LEAVES_PER_GROUP: usize = 16;
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -68,6 +69,7 @@ struct Source {
     backing: Bytes,
     sizes: Vec<usize>,
     files: usize,
+    nested: bool,
     head_delay: Duration,
 }
 
@@ -113,11 +115,18 @@ impl ReadSource for Source {
         let backing = self.backing.clone();
         let sizes = self.sizes.clone();
         let head_delay = self.head_delay;
+        let nested = self.nested;
         Box::new((0..self.files).map(move |i| {
             let name = OsString::from(format!("f{i:06}"));
             let length = sizes[i % sizes.len()];
+            let mut path = PathBuf::from(if cfg!(windows) { r"C:\bench" } else { "/bench" });
+            if nested {
+                path.push(format!("g{:04}", i / LEAVES_PER_GROUP));
+                path.push(format!("d{:02}", i % LEAVES_PER_GROUP));
+            }
+            path.push(&name);
             Ok(ReadSourceEntry {
-                path: Path::new(if cfg!(windows) { r"C:\bench" } else { "/bench" }).join(&name),
+                path,
                 node: Node::new_node(
                     &name,
                     NodeType::File,
@@ -274,6 +283,22 @@ fn prepare_template(sizes: &[usize]) -> Result<Bytes> {
     Ok(template.into())
 }
 
+fn repository_config(nested: bool) -> Result<ConfigFile> {
+    // Freeze the Rabin polynomial so the input has the same chunk boundaries in each run.
+    let mut config = ConfigFile::new(2, Id::default().into(), 0x003D_A335_8B4D_C173);
+    config.datapack_size = Some(MIB_U32);
+    config.datapack_growfactor = Some(0);
+    config.datapack_size_limit = config.datapack_size;
+    // Small fixed tree packs keep writes active throughout the nested walk.
+    if nested {
+        config.treepack_size = Some(4 * 1024);
+        config.treepack_growfactor = Some(0);
+        config.treepack_size_limit = config.treepack_size;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// Drive one synthetic workload through the production archiver and packers.
 ///
 /// # Errors
@@ -282,7 +307,11 @@ fn prepare_template(sizes: &[usize]) -> Result<Bytes> {
 /// or an ordinary workload cannot complete.
 pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<Value> {
     let fixture: Fixture = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(fixture.recipe == "pipeline-v1", "unknown pipeline fixture");
+    let nested = match fixture.recipe.as_str() {
+        "pipeline-v1" => false,
+        "nested-v1" => true,
+        _ => anyhow::bail!("unknown pipeline fixture"),
+    };
     let cycles = if cycle_limit == 0 {
         fixture.cycles
     } else {
@@ -310,6 +339,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     let delay = Duration::from_millis(fixture.gate_ms);
     let source = Source {
         files: cycles * fixture.sizes.len(),
+        nested,
         backing: prepare_template(&fixture.sizes)?,
         sizes: fixture.sizes,
         head_delay: if mode == Scenario::SlowHead {
@@ -319,15 +349,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         },
     };
     let sink = Arc::new(Sink::new(mode, delay));
-    // Freeze the Rabin polynomial so the input has the same chunk boundaries in each run.
-    let mut config = ConfigFile::new(2, Id::default().into(), 0x003D_A335_8B4D_C173);
-    ConfigOptions {
-        set_datapack_size: Some(ByteSize::mib(1)),
-        set_datapack_growfactor: Some(0),
-        set_datapack_size_limit: Some(ByteSize::mib(1)),
-        ..ConfigOptions::default()
-    }
-    .apply(&mut config)?;
+    let config = repository_config(nested)?;
     let backend = DecryptBackend::new(sink.clone(), Key::new(), &config, Arc::new(|_| {}))?;
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
     let parent = Parent::new(&backend, &index, None, false, false);

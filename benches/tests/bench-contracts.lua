@@ -7,16 +7,16 @@ test("backup times only the real backup child", function()
         bench = "backup",
         preflight_calls = {{}},
         params = {"--files", "128"},
-        calls = {config, {}, measured, summary},
+        calls = {config, measured, summary},
     }
     assert(r.outcome == "completed", r.reason)
     assert(r.preflight_calls[1].argv[1] == "preflight")
     assert(r.calls[1].argv[1] == "prepare")
-    assert(r.calls[2].argv[1] == "init")
-    assert(r.calls[3].argv[1] == "backup")
-    assert(r.calls[3].measured and not r.calls[2].measured)
-    assert(r.calls[3].env.HODD_BENCH_WORKER_REPORT == r.calls[4].argv[3])
-    assert(#r.calls[3].reads == 1 and #r.calls[3].writes == 2)
+    assert(r.calls[1].origins[7] == "input")
+    assert(r.calls[2].argv[1] == "backup")
+    assert(r.calls[2].measured and not r.calls[1].measured)
+    assert(r.calls[2].env.HODD_BENCH_WORKER_REPORT == r.calls[3].argv[3])
+    assert(#r.calls[2].reads == 1 and #r.calls[2].writes == 2)
     assert(r.record.backup.worker_peak_rss_bytes == 8192)
 end)
 
@@ -25,13 +25,13 @@ test("incremental backup seeds and mutates before timing", function()
         bench = "backup",
         preflight_calls = {{}},
         params = {"--mode", "few-edits"},
-        calls = {config, {}, {}, {}, measured, summary},
+        calls = {config, {}, {}, measured, summary},
     }
     assert(r.outcome == "completed", r.reason)
-    assert(r.calls[3].argv[1] == "backup" and not r.calls[3].measured)
-    assert(r.calls[4].argv[1] == "mutate" and not r.calls[4].measured)
-    assert(r.calls[5].argv[1] == "backup" and r.calls[5].measured)
-    assert(r.calls[6].argv[4] == "few-edits")
+    assert(r.calls[2].argv[1] == "backup" and not r.calls[2].measured)
+    assert(r.calls[3].argv[1] == "mutate" and not r.calls[3].measured)
+    assert(r.calls[4].argv[1] == "backup" and r.calls[4].measured)
+    assert(r.calls[5].argv[4] == "few-edits")
 end)
 
 test("few-edits rejects the large fixture at binding", function()
@@ -40,9 +40,9 @@ test("few-edits rejects the large fixture at binding", function()
 end)
 
 test("backup stops after a failed measured child", function()
-    local r = run {bench = "backup", preflight_calls = {{}}, calls = {config, {}, {exit = 7}}}
+    local r = run {bench = "backup", preflight_calls = {{}}, calls = {config, {exit = 7}}}
     assert(r.outcome == "failed")
-    assert(#r.calls == 3)
+    assert(#r.calls == 2)
 end)
 
 test("pipeline measures each scenario and records its report", function()
@@ -66,12 +66,13 @@ test("pipeline propagates child failure", function()
     assert(r.outcome == "failed")
 end)
 
-test("slow-sink uses fewer cycles by default", function()
+test("nested slow-sink uses fewer cycles by default", function()
     local r = run {
         bench = "pipeline",
-        params = {"--scenario", "slow-sink"},
+        params = {"--fixture", "nested-v1", "--scenario", "slow-sink"},
         calls = {{stdout = "{}"}},
     }
     assert(r.outcome == "completed", r.reason)
+    assert(r.calls[1].origins[1] == "input")
     assert(r.calls[1].argv[3] == "8")
 end)

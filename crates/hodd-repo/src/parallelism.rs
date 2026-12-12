@@ -3,11 +3,10 @@
 //! Each stage is capped independently of the host. The effective values are
 //! logged once per process.
 //!
-//! The caps are internal defaults, not configuration: no host has yet shown a need to
-//! change them. They bound memory and NAS load, not throughput:
+//! The internal caps bound memory and NAS load while allowing CPU work to overlap.
 //!
-//! * `file_readers`: files read and chunked at once (restic reads two files at once by
-//!   default). Each holds one chunk in flight to the data packer.
+//! * `file_readers`: files read and chunked at once. Each holds one chunk in
+//!   flight to the data packer.
 //! * `data_compressors`: chunks compressed and encrypted at once. zstd at the default
 //!   level on a few cores outruns the link to the NAS.
 //! * `tree_compressors`: tree blobs are serialized one at a time upstream, so one worker.
@@ -69,10 +68,13 @@ impl Parallelism {
     /// The values for a host with `cores` logical cores.
     pub(crate) fn for_cores(cores: usize) -> Self {
         let cores = cores.max(1);
+        // Move one data slot from compression to chunking on hosts with
+        // four or more cores. The combined cap is six payload slots.
+        let file_readers = if cores >= 4 { 3 } else { cores.min(2) };
         Self {
             cores,
-            file_readers: cores.min(2),
-            data_compressors: cores.min(4),
+            file_readers,
+            data_compressors: cores.min(3),
             tree_compressors: 1,
             metadata_reads: 4,
         }
@@ -97,8 +99,8 @@ mod tests {
             Parallelism::for_cores(64),
             Parallelism {
                 cores: 64,
-                file_readers: 2,
-                data_compressors: 4,
+                file_readers: 3,
+                data_compressors: 3,
                 tree_compressors: 1,
                 metadata_reads: 4,
             }
