@@ -3,8 +3,7 @@ project = "hodd"
 # Lint the Windows-only code of every workspace member from Linux (clippy/rustdoc, no
 # linking). Needs `rustup target add x86_64-pc-windows-msvc`.
 #
-# Dependencies such as hodd-repo's zstd-sys compile C for the target in their build
-# scripts, and this host has no Windows C headers. Since a lint sweep never
+# Some dependencies compile C for the target in their build scripts, and this host has no Windows C headers. Since a lint sweep never
 # links, the target C compiler is stubbed with `true` and the archiver with
 # tools/lint-stub-ar.sh (creates an empty archive): the build scripts "succeed" without
 # objects, and clippy only needs Rust metadata. A real Windows build uses MSVC
