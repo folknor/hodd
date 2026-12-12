@@ -3,7 +3,7 @@
 From the hygiene hunt (six scopes, one Opus hunter each), questions 5-8. Hunt reports are
 work documents: an entry may be wrong, and the fix pass verifies before acting. The raw
 reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-values.md`,
-`hygiene-channels.md`, `hygiene-dead.md`, `hygiene-host.md`, `bugs.md`.
+`hygiene.md` (the 2026-12-12 hunt), `bugs.md`.
 
 ```
 1. An entry is removed entirely when completely resolved. No historical record
@@ -33,6 +33,11 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
 
 (hodd-run, hodd-operator)
 
+The 2026-12-12 hunt adds: the hook documents its bounded growth (one `.bak` per database ever
+seen, partials only from killed runs) as deliberate. The SQL job in the Windows workflow now
+exercises the hook, so the partial-cleanup path is no longer unproven, though a killed hook was
+not among its cases. (tooling)
+
 ## POL-087 - A crashed password store leaves its temporary file
 
 - `password::store` writes `.hodd-password.tmp-<uuid>` beside the password file and removes
@@ -46,4 +51,12 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
   the password directory.
 
 (hodd-operator)
+
+The 2026-12-12 hunt adds: `password::store` also retries without a cap on `AlreadyExists` and
+discards the removal error with `_ = remove_file(&tmp)`, so a failed cleanup is hidden too; the
+leftovers sit outside any reserved namespace and survive `password set` being re-run. It is
+one of four hand-rolled "temp, sweep, rename" implementations (the temp-write entry in
+`hygiene.md`). (operator, storage)
+
+**Rec:** fix through that shared helper rather than a fourth sweep of its own.
 

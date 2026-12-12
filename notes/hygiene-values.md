@@ -2,13 +2,8 @@
 
 From the hygiene hunt (six scopes, one Opus hunter each), questions 1-2. Hunt reports are
 work documents: an entry may be wrong, and the fix pass verifies before acting. The raw
-reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-channels.md`,
-`hygiene-policy.md`, `hygiene-dead.md`, `hygiene-host.md`, `bugs.md`.
-
-Several hunters noted the same baseline. No `clippy.toml` exists and there is no
-`[workspace.lints]`, so no `disallowed-methods`/`-types`/`-macros` rule exists. Only
-hodd-repo carries a `[lints]` table (upstream's). The sweep already runs clippy on both
-targets, so adding that config is the cheapest enforcement available.
+reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-policy.md`,
+`hygiene.md` (the 2026-12-12 hunt), `bugs.md`.
 
 ```
 1. An entry is removed entirely when completely resolved. No historical record
@@ -34,6 +29,14 @@ Still open, waiting on the owner:
 
 (vss-tooling, hodd-source, wave-2 docs pass)
 
+The 2026-12-12 hunt confirms the second point: `tests/windows.rs`'s header still mentions a
+SQL fixture it does not have. (vss)
+
+**Rec:** the msdb question is answered (the Windows workflow's SQL job, `-f sql=true`, found
+no msdb history for hodd's non-component snapshot and is recorded in `todo.md`), and SQL
+coverage now lives in `scripts/windows-sql.ps1`. Reword the header to point there and close
+this entry.
+
 ## VAL-106 - A stat size that differs from the bytes read is silent
 
 `FileArchiver::backup_reader` (`hodd-repo/src/archiver/file_archiver.rs`) stores the
@@ -44,3 +47,7 @@ outcome into the worker's status. Through a shadow copy, a filter-backed file (D
 WOF) whose read length differs from its stat'ed logical size points at the filter
 reopen, and should become a counted file error once a Windows run shows the metadata
 handle's logical EOF is trustworthy there. (VAL-050 implementer)
+
+**Rec:** resolved for the live case by d91db84 (a counted, sampled status warning with path,
+stat size and bytes read). The filter-backed shadow case still waits on a Windows run; narrow
+the entry to that and keep it, or close it if the owner treats the warning as enough.
