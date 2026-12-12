@@ -241,7 +241,13 @@ Windows.
 [`windows.rs`](../crates/hodd-source/src/sys/windows.rs)'s module header.
 `mtime`, `atime`, `ctime` = NTFS ChangeTime, `inode` = the file id where it fits 64 bits
 (every NTFS id), else a fixed nonzero fold of its 128 bits (ReFS, whose low half is the
-parent directory's and so shared by siblings), `size`, `mode`. The
+parent directory's and so shared by siblings), `size`, `mode`. The stat `size` is only
+the `larger_than` exclusion's input and the chunker's capacity hint: a file node that is
+read stores the number of bytes read as its size, as restic does, so a file that changed
+after its stat or a filter that served another length never stores a size its content
+lacks (no warning is raised for the difference yet; a matched parent node keeps its own
+size). The
+mode is Go's `os.FileMode` encoding, as restic stores it: file `0o666` (`0o444` if
 mode is Go's `os.FileMode` encoding, as restic stores it: file `0o666` (`0o444` if
 read-only), directory `ModeDir` (`1<<31`) | `0o777`, symlink `ModeSymlink` (`1<<27`) |
 `0o777`. The node type (`dir`, `symlink`) is separate in rustic's `NodeType`. Check

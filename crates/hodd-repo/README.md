@@ -86,6 +86,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - `Parent::is_parent` (`src/archiver/parent.rs`) requires equal `device_id` values,
   including zero, for every node type. Upstream ignores `device_id`. A different device
   id prevents reusing the parent node, even when file ids, sizes and timestamps match.
+- A read file node's size is the number of bytes read (`src/archiver/file_archiver.rs`),
+  as in restic. Upstream kept the source's stat size, which disagrees with the content
+  when the file changes between stat and read.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
   panicking. Local backend hooks split the configured command into shell words before
   substituting `%file`, `%type` and `%id`, so a repository path with spaces or quotes

@@ -37,12 +37,13 @@ Still open, waiting on the owner:
 
 (vss-tooling, hodd-source, wave-2 docs pass)
 
-## VAL-050 - A file node's size has two owners: the stat and the bytes read
+## VAL-106 - A stat size that differs from the bytes read is silent
 
-`FileArchiver` (`hodd-repo/src/archiver/file_archiver.rs`) sums the chunk lengths it read
-into `filesize`, but the node keeps `node.meta.size` from the walker's stat. If a live
-file shrinks or grows between stat and read, or a filter-backed read (Data Deduplication,
-WOF) returns fewer bytes than the logical size, the stored node's size disagrees with its
-content, which restic does not write. Nothing reconciles the two. **Enforce:** one owner:
-the archiver sets the size from the bytes read (with a change warning on live reads), or
-rejects a mismatch. (hodd-source reparse work)
+`FileArchiver::backup_reader` (`hodd-repo/src/archiver/file_archiver.rs`) stores the
+bytes read as the node's size, but says nothing when they differ from the walker's stat
+size. On a live read that is a file changed mid-backup, worth a status warning;
+`FileArchiver` has no per-file warning channel, so it needs one through the archive
+outcome into the worker's status. Through a shadow copy, a filter-backed file (Dedup,
+WOF) whose read length differs from its stat'ed logical size points at the filter
+reopen, and should become a counted file error once a Windows run shows the metadata
+handle's logical EOF is trustworthy there. (VAL-050 implementer)

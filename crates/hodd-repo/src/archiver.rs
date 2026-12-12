@@ -588,6 +588,71 @@ mod tests {
         assert_backup_stops(4096, 400);
     }
 
+    /// Files whose stat size is not the length their reader returns: each pair is
+    /// (stat size, bytes).
+    struct MisstatedSource(Vec<(u64, usize)>);
+
+    impl ReadSource for MisstatedSource {
+        type Open = Cursor<Vec<u8>>;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn entries(&self) -> Self::Iter {
+            let files = self.0.clone();
+            Box::new(files.into_iter().enumerate().map(|(i, (stat, len))| {
+                let meta = Metadata {
+                    size: stat,
+                    ..Metadata::default()
+                };
+                let name = OsString::from(format!("f{i}"));
+                Ok(ReadSourceEntry {
+                    path: PathBuf::from("/src").join(&name),
+                    node: Node::new_node(&name, NodeType::File, meta),
+                    open: Some(Cursor::new(vec![b'x'; len])),
+                })
+            }))
+        }
+    }
+
+    /// A file node's size is the bytes read, not the stat size, whether the file shrank
+    /// or grew after its stat.
+    #[test]
+    fn a_file_node_records_the_bytes_read_as_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let backends = RepositoryBackends::new(Arc::new(
+            LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
+        ));
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .unwrap()
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
+        let src = MisstatedSource(vec![(100, 40), (10, 70), (0, 5)]);
+        let snap = repo
+            .archive(
+                &BackupOptions::default(),
+                None,
+                &src,
+                SnapshotOptions::default().to_snapshot().unwrap(),
+                &[PathBuf::from("/src")],
+            )
+            .unwrap();
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .unwrap()
+            .open(&crate::Credentials::password("test"))
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap();
+        for (i, len) in [40, 70, 5].into_iter().enumerate() {
+            let node = repo
+                .node_from_snapshot_and_path(&snap, &format!("src/f{i}"))
+                .unwrap();
+            assert_eq!(node.meta.size, len, "f{i}");
+        }
+        assert_eq!(snap.summary.unwrap().total_bytes_processed, 115);
+    }
+
     /// A parent whose root tree cannot be read is not recorded as the parent, and an
     /// unchanged source that rebuilds the same root is still published (with the root
     /// written again) under `skip_if_unchanged`: nothing was compared against it.

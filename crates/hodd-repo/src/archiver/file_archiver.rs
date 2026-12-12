@@ -181,7 +181,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         })
     }
 
-    /// Reads, chunks and packs one file.
+    /// Reads, chunks and packs one file. The node's size becomes the number of bytes read.
     fn backup_reader(
         &self,
         r: impl Read + Send + 'static,
@@ -218,7 +218,11 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         let filesize = chunks.iter().map(|x| x.1).sum();
         let content = chunks.into_iter().map(|x| x.0).collect();
 
+        // The bytes read own the size, as in restic: the stat size was only the chunker's
+        // capacity hint, and a live file that changed after its stat (or a filter that
+        // served a different length) must not store a size its content does not have.
         let mut node = node;
+        node.meta.size = filesize;
         node.content = Some(content);
         Ok((node, filesize))
     }
