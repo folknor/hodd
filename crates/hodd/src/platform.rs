@@ -1,13 +1,12 @@
 //! OS interfaces and child supervision.
 //!
-//! Workers and hooks start through [`spawn_contained`], which puts the child and every
-//! process it starts in one group that hodd kills when supervision ends:
+//! Worker and hook startup puts the child and its descendants in a group that hodd
+//! kills when supervision ends:
 //!
 //! - Windows: a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, whose non-inheritable
-//!   handle the supervisor owns. The child is created suspended and its primary thread is
-//!   resumed only after it is in the job, so it cannot start anything outside it. A
-//!   supervisor crash between creation and assignment leaves a suspended process holding
-//!   its image and inherited handles; it never runs.
+//!   handle the supervisor owns. The worker is assigned at process creation. Hooks
+//!   start suspended and are assigned before they are resumed. A supervisor crash
+//!   between hook creation and assignment can leave a suspended hook behind.
 //! - Unix: a new process group led by the child, killed with `SIGKILL`. Descendants that
 //!   leave the group (`setsid`, `setpgid`) escape. A supervisor crash sends the group no
 //!   signal; on Linux the direct child alone gets a parent-death `SIGKILL`.
@@ -17,8 +16,16 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use self::win::{Child, Group};
+#[cfg(windows)]
+use std::io::{PipeReader as ChildStdout, PipeWriter as ChildStdin};
 
 pub enum ChildStop {
     Deadline,
@@ -49,7 +56,7 @@ pub enum ChildOutcome {
     },
 }
 
-/// A failed [`spawn_contained`].
+/// A failed worker or hook spawn.
 pub struct SpawnError {
     pub error: io::Error,
     /// Whether a process from this spawn can still be running: none ever started, or
@@ -72,16 +79,48 @@ pub fn spawn_contained(
     reap_timeout: Duration,
 ) -> Result<ContainedChild, SpawnError> {
     prepare(cmd);
-    let mut child = cmd.spawn().map_err(|error| SpawnError {
+    #[cfg(windows)]
+    let spawn = {
+        let _guard = win::lock_spawn();
+        cmd.spawn()
+    };
+    #[cfg(not(windows))]
+    let spawn = cmd.spawn();
+    let child = spawn.map_err(|error| SpawnError {
         error,
         gone: Ok(ChildGone(())),
     })?;
-    match Group::adopt(&child) {
+    let group = Group::adopt(&child);
+    #[cfg(windows)]
+    let child = Child::from_hook(child);
+    let mut child = child;
+    match group {
         Ok(group) => Ok(ContainedChild { child, group }),
         Err(error) => {
             let gone = terminate_and_reap(&mut child, reap_timeout);
             Err(SpawnError { error, gone })
         }
+    }
+}
+
+pub fn spawn_worker(exe: &Path, reap_timeout: Duration) -> Result<ContainedChild, SpawnError> {
+    #[cfg(windows)]
+    {
+        _ = reap_timeout;
+        win::spawn_worker(exe).map_err(|error| SpawnError {
+            error,
+            gone: Ok(ChildGone(())),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::Stdio;
+        let mut cmd = Command::new(exe);
+        cmd.arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        spawn_contained(&mut cmd, reap_timeout)
     }
 }
 
@@ -491,15 +530,12 @@ fn prepare(cmd: &mut Command) {
     cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
 }
 
-/// Windows keeps the exit status in the process handle std holds, so observing the exit
+/// Windows keeps the exit status in the process handle, so observing the exit
 /// here pins nothing that matters; the job handle names the group.
 #[cfg(windows)]
 fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|s| s.is_some())
 }
-
-#[cfg(windows)]
-use self::win::Group;
 
 #[cfg(not(any(unix, windows)))]
 fn prepare(_cmd: &mut Command) {}
@@ -589,22 +625,249 @@ mod win {
     //! Unproven until run on Windows.
 
     use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
+    use std::io::{self, PipeReader, PipeWriter};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::{Child as StdChild, ExitStatus};
+    use std::ptr::{null, null_mut};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
+    };
+
+    // Serialize hodd's spawns while their temporary inheritable stdio handles exist.
+    // Command also has a private std lock.
+    pub(super) fn lock_spawn() -> MutexGuard<'static, ()> {
+        static SPAWN: Mutex<()> = Mutex::new(());
+        SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) struct Child {
+        process: OwnedHandle,
+        pub(super) stdin: Option<PipeWriter>,
+        pub(super) stdout: Option<PipeReader>,
+    }
+
+    impl AsHandle for Child {
+        fn as_handle(&self) -> BorrowedHandle<'_> {
+            self.process.as_handle()
+        }
+    }
+
+    impl Child {
+        pub(super) fn from_hook(child: StdChild) -> Self {
+            Self {
+                process: child.into(),
+                stdin: None,
+                stdout: None,
+            }
+        }
+
+        pub(super) fn kill(&mut self) -> io::Result<()> {
+            // SAFETY: live process handle. The caller confirms exit independently.
+            if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.wait_for_exit(0)
+        }
+
+        pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.wait_for_exit(INFINITE)?
+                .ok_or_else(|| io::Error::other("infinite process wait timed out"))
+        }
+
+        fn wait_for_exit(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+            let process = self.process.as_raw_handle();
+            // SAFETY: live process handle with synchronize access.
+            match unsafe { WaitForSingleObject(process, timeout) } {
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    // SAFETY: live process handle and writable exit code.
+                    if unsafe { GetExitCodeProcess(process, &raw mut code) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    // Keep the pointer-aligned storage alive until the attribute list is deleted.
+    struct JobAttribute(Vec<usize>);
+
+    impl JobAttribute {
+        fn as_mut_ptr(
+            &mut self,
+        ) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.0.as_mut_ptr().cast()
+        }
+    }
+
+    impl Drop for JobAttribute {
+        fn drop(&mut self) {
+            // SAFETY: the list was successfully initialized and is deleted once.
+            unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+        }
+    }
+
+    fn inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
+        let mut copy = null_mut();
+        // SAFETY: the source handle is live in this process and copy is writable.
+        let ok = unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(
+                process,
+                handle,
+                process,
+                &raw mut copy,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: DuplicateHandle returned a fresh owned handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
+    }
+
+    pub(super) fn spawn_worker(exe: &Path) -> io::Result<super::ContainedChild> {
+        let path: Vec<u16> = exe.as_os_str().encode_wide().collect();
+        let mut command = Vec::with_capacity(path.len() + 10);
+        command.push(u16::from(b'"'));
+        command.extend_from_slice(&path);
+        command.extend("\" worker".encode_utf16());
+        command.push(0);
+        let mut application = path;
+        application.push(0);
+
+        let group = create_job()?;
+        let jobs = [group.job];
+        let mut size = 0;
+        // SAFETY: the documented sizing call fails and writes the required size.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: aligned, writable storage of the size reported above.
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &raw mut size)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = JobAttribute(storage);
+        // SAFETY: the initialized list and job array live until the list is deleted.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attributes.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // The supervisor writes the job synchronously and reads output on its own
+        // thread, so neither stream needs overlapped I/O.
+        let (stdin_read, stdin) = io::pipe()?;
+        let (stdout, stdout_write) = io::pipe()?;
+        let _guard = lock_spawn();
+        let child_stdin = inheritable(stdin_read.as_raw_handle())?;
+        let child_stdout = inheritable(stdout_write.as_raw_handle())?;
+        // SAFETY: GetStdHandle borrows the process standard error handle.
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let child_stderr = if stderr.is_null() || stderr == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(inheritable(stderr)?)
+        };
+
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb =
+            u32::try_from(size_of::<STARTUPINFOEXW>()).map_err(io::Error::other)?;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = child_stdin.as_raw_handle();
+        startup.StartupInfo.hStdOutput = child_stdout.as_raw_handle();
+        startup.StartupInfo.hStdError = child_stderr
+            .as_ref()
+            .map_or(null_mut(), AsRawHandle::as_raw_handle);
+        startup.lpAttributeList = attributes.as_mut_ptr();
+        let mut process = PROCESS_INFORMATION::default();
+        // SAFETY: the strings are NUL-terminated, command is writable, and all
+        // attribute and stdio handles are live. Null environment and cwd inherit
+        // those of the supervisor. As with Command, inheritable handles are passed.
+        if unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                null(),
+                (&raw const startup).cast(),
+                &raw mut process,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("creating worker in its job: {error}"),
+            ));
+        }
+        // SAFETY: successful process creation returns two fresh owned handles.
+        let (process, _thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(process.hProcess),
+                OwnedHandle::from_raw_handle(process.hThread),
+            )
+        };
+        Ok(super::ContainedChild {
+            child: Child {
+                process,
+                stdin: Some(stdin),
+                stdout: Some(stdout),
+            },
+            group,
+        })
+    }
 
     /// The child's kill-on-close job. Closing the handle kills every process in it.
     pub(super) struct Group {
@@ -619,8 +882,22 @@ mod win {
 
     impl Group {
         /// Assigns the suspended child to a new job, then resumes it.
-        pub(super) fn adopt(child: &Child) -> std::io::Result<Self> {
-            let group = contain(child)?;
+        pub(super) fn adopt(child: &StdChild) -> std::io::Result<Self> {
+            let group = create_job()?;
+            // SAFETY: both handles are live.
+            if unsafe { AssignProcessToJobObject(group.job, child.as_raw_handle()) } == 0 {
+                let error = std::io::Error::last_os_error();
+                let message = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!(
+                        "AssignProcessToJobObject failed: {error}. If the child inherited a job, \
+                         assigning it to hodd's containment job requires nested jobs \
+                         (Windows Server 2012 or later)"
+                    )
+                } else {
+                    format!("AssignProcessToJobObject failed: {error}")
+                };
+                return Err(std::io::Error::new(error.kind(), message));
+            }
             resume(child)?;
             Ok(group)
         }
@@ -639,7 +916,7 @@ mod win {
 
     /// Resumes the primary thread of a child created suspended. The fresh process has
     /// exactly one thread; anything else is refused rather than guessed at.
-    fn resume(child: &Child) -> std::io::Result<()> {
+    fn resume(child: &StdChild) -> std::io::Result<()> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -722,7 +999,7 @@ mod win {
         result
     }
 
-    fn contain(child: &Child) -> std::io::Result<Group> {
+    fn create_job() -> std::io::Result<Group> {
         // SAFETY: default security (not inheritable), unnamed.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
@@ -745,20 +1022,6 @@ mod win {
         };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: both handles are live.
-        if unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
-            let error = std::io::Error::last_os_error();
-            let message = if error.kind() == std::io::ErrorKind::PermissionDenied {
-                format!(
-                    "AssignProcessToJobObject failed: {error}. If the child inherited a job, \
-                     assigning it to hodd's containment job requires nested jobs \
-                     (Windows Server 2012 or later)"
-                )
-            } else {
-                format!("AssignProcessToJobObject failed: {error}")
-            };
-            return Err(std::io::Error::new(error.kind(), message));
         }
         Ok(guard)
     }

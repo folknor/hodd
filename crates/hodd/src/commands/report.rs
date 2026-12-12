@@ -1,6 +1,7 @@
 //! Command output for operators and monitoring consumers.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -108,6 +109,7 @@ pub(super) fn event_source() -> io::Result<()> {
 pub(super) fn check_config(
     cfg: &Config,
     host: &str,
+    roots: &[PathBuf],
     set: &ExcludeSet,
     tests: &[String],
 ) -> io::Result<()> {
@@ -140,7 +142,7 @@ pub(super) fn check_config(
         task_time_limit_minutes(cfg.max_runtime)
     )?;
     // As recorded in `snapshot.paths`: the on-disk casing a run would use.
-    for r in &hodd_source::canonical_roots(&cfg.roots) {
+    for r in roots {
         writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "root", r.display())?;
     }
     for (origin, glob) in set.patterns() {

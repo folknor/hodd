@@ -13,7 +13,6 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -1157,13 +1156,7 @@ impl Run<'_> {
                 .map_err(|e| (std::io::Error::other(e), Worker::NotSpawned, false))?,
         );
         let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned, false))?;
-        let mut command = Command::new(exe);
-        command
-            .arg("worker")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        let mut child = crate::platform::spawn_contained(&mut command, REAP_TIMEOUT)
+        let mut child = crate::platform::spawn_worker(&exe, REAP_TIMEOUT)
             .map_err(|e| (e.error, Worker::from(e.gone), false))?;
         let Some(mut stdin) = child.take_stdin() else {
             return Err((

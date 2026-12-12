@@ -266,7 +266,7 @@ fn check_config(
     let machine_output = output != Report::Config;
     let cfg = Config::load(path)?;
     let host = cfg.snapshot_host()?;
-    cfg.validated_roots(|warning| log::warn!("{warning}"))?;
+    let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     let password_file = &cfg.repository.password_file;
     File::open(password_file)
         .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
@@ -291,7 +291,7 @@ fn check_config(
     }
     let set = hodd_source::ExcludeSet::compile(&rules)?;
     match output {
-        Report::Config => report::check_config(&cfg, &host, &set, tests)?,
+        Report::Config => report::check_config(&cfg, &host, &roots, &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
         Report::EventSource => report::event_source()?,
     }
