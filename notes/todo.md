@@ -1,58 +1,33 @@
 # TODO
 
 The VSS requester's contracts are documented in the code (`hodd_vss::SnapshotSet` and
-the `win` requester modules). Everything under `cfg(windows)` has only been
-lint-checked from Linux; nothing has run on Windows.
+the `win` requester modules). `.github/workflows/windows.yml` (manual, `gh workflow run
+windows.yml`) builds `hodd.exe` and runs the native tests, the elevated VSS tests and
+`scripts/windows-e2e.ps1` on a GitHub Windows Server 2022 runner; it passes. Proven
+there: VSS backup with a locked file, DPAPI, stock restic check and restore with owner,
+DACL, SACL, attributes, times and EAs, junction encoding, the scheduled task as SYSTEM,
+the Application event rendering the status JSON, cache link refusal, the NTFS atomic
+write tests, and every worker and hook lifecycle case (hard kill, deadline, interrupt).
+The SQL job (`-f sql=true`) passes too: on SQL Server 2022 Express the hook's
+`COPY_ONLY` backup lands verified in the snapshot, restores through stock restic and
+passes `DBCC CHECKDB`. SQL Server writes no msdb history for hodd's non-component
+`VSS_BT_COPY` snapshot, so database files in a snapshot are a file copy, not a recorded
+SQL backup: restore from the hook's `.bak` files, and hodd does not disturb the backup
+history or log chain.
 
-## Blocked on a Windows build
+## Windows, still open
 
-- Produce `hodd.exe`: cross build from Linux (`cargo-xwin` for msvc, or the `-gnu`
-  target with mingw), or build on a Windows box with the MSVC build tools.
-
-## Blocked on a Windows test VM
-
-- `hodd vss-test`, then the ignored tests in `crates/hodd-vss/tests/windows.rs`
-  (`-- --ignored`, also with `--features fault-injection`).
-- M1 acceptance as a SYSTEM scheduled task (`ps/register-task.ps1`): `restic check`,
-  `restic restore`, restore the SQL backup from `hooks/sql-backup.ps1` and run
-  `DBCC CHECKDB`.
-- M2 acceptance: open/locked files read from the shadow copy, event log entries seen by
-  whistle, `complete()`/`abort()` timing, interrupt (exit 130) via the console handler.
-- M3 acceptance: stock restic restore on Windows brings back owner, DACL, SACL,
-  attributes, creation time and EAs. Check junction encoding against a restic-made
-  fixture.
-- `write_atomically` (`crates/hodd-repo/src/backend.rs`, `tmp.persist(target)`) replacing
-  an existing cache or local file while another process has it open for reading: not
-  exercised on Windows. Run the concurrent-write and cache-repair tests of `hodd-repo`
-  there, with a second process reading the same cache file.
-- Worker creation inside the job (`CreateProcessW` with `PROC_THREAD_ATTRIBUTE_JOB_LIST`,
-  Windows Server 2016 or later): hard-kill the supervisor around worker creation and
-  check any created worker is already in the job and exits with it; check stdin
-  handoff, stdout to EOF, inherited stderr, environment and handle inheritance.
-- In-tree atomic write on NTFS: an open reader with delete sharing keeps reading the old
-  bytes, new readers see the replacement, no-replace keeps the existing file, and
-  publication leaves neither a temporary sibling nor `FILE_ATTRIBUTE_TEMPORARY`. A
-  separate abrupt power-loss test, with an already durable parent directory, for
-  write-through durability.
-- Cache root and stale-temp cleanup with junctions and symlinks at the cache root,
-  type and shard levels: refused or skipped, never followed.
-- A worker stalled before reading an oversized job on stdin: the soft deadline and
-  Ctrl-C terminate and reap it.
-- `register-task.ps1` under pwsh 7.1: `EventLog.CreateEventSource` registers the .NET
-  runtime's message file, assumed to show the insertion string (hodd's status JSON) for
-  every event id the way `EventLogMessages.dll` did under Windows PowerShell; check the
-  Event Viewer shows the JSON and not "description cannot be found", and again after a
-  PowerShell upgrade.
-- Hook launch inside the job (same `CreateProcessW` path as the worker): compare
-  PowerShell's raw command line and parsed arguments with the old launcher (spaces,
-  empty arguments, quotes, trailing backslashes, Unicode); stdout and stderr reach the
-  hook log, stdin gives EOF, working directory and environment match; hard-kill the
-  supervisor right after creation and check the hook dies; normal exit, timeout and
-  interrupt clean up descendants.
-- Open VSS questions: does SQL Server write msdb history in `VSS_BT_COPY` non-component
-  mode; does a timed-out async op settle cleanly when its interfaces are released; can
-  the minimum toolchain (`cast_signed`/`cast_unsigned` need Rust 1.87) build `hodd-vss`
-  on Windows.
+- Two-hop VHDX mounts: the runner's VSS refuses the fixture with
+  `VSS_E_NESTED_VOLUME_LIMIT`, so mount crossing into a child shadow is still untested.
+- A real server: `ps/server-smoke.ps1`, least invasive steps first.
+- Abrupt power-loss durability of the write-through publication.
+- The event source after a PowerShell upgrade (the message file lives in the
+  PowerShell installation).
+- `vss-test` prints the shadow map's paths as raw UTF-16 code unit arrays; print them as
+  strings.
+- Open VSS questions: does a timed-out async op settle cleanly when its interfaces are
+  released; can the minimum toolchain (`cast_signed`/`cast_unsigned` need Rust 1.87)
+  build `hodd-vss` on Windows.
 - The Windows integration test of `SnapshotSet`'s drop cleanup accepts any `metadata`
   error as proof the shadow disappeared; it should require not-found specifically.
 
@@ -94,6 +69,13 @@ Steps 1 to 3 are done.
    `write-l4` if written in-tree. Preserve redirect credential scope, framing,
    deadlines, retry rules, ranges, streaming and append-only behaviour. Evaluate
    `bytes` with it. Proxies and HTTP/2 are not needed.
+   Open option, undecided: support only rest-servers inside the tailnet and speak plain
+   `http://` there. WireGuard already encrypts and authenticates the hosts, Tailscale
+   ACLs decide who reaches the NAS, and restic data is end-to-end encrypted anyway, so
+   TLS (rustls, graviola, certificate handling) could go entirely and the client gets
+   much simpler. hodd could refuse URLs whose host is not a `*.ts.net` name or in
+   `100.64.0.0/10`. rest-server's own login and append-only mode stay as a second layer.
+   The cost: transport security rests wholly on Tailscale being up and configured right.
 
 6. Compression and crypto: keep the codec and the primitives. `mzstd` is already a safe
    Rust port with no C, its state reuse is done, a compatible rewrite is tens of
@@ -120,8 +102,30 @@ Open laterals:
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
-  only runs in the maintenance window with rest-server stopped.
+  only runs in the maintenance window with rest-server stopped. `no-start-after` exists
+  only to keep hodd out of that window; with M4 it can go.
+- Compatibility once deployed. Today hodd promises none (config keys, worker protocol,
+  `status.json`, journal, cache layout); once servers run it, an upgrade must not break
+  them. The config has a format version (`version = 1`, refused when unsupported);
+  `status.json`, the journal and the worker protocol have none yet, and should get one
+  before rollout so a new hodd can refuse or migrate an old file instead of misreading it.
+- SQL through VSS component mode, as the built-in alternative to `hooks/sql-backup.ps1`:
+  a component-mode backup of SQL Server's writer, the way Windows Server Backup does it.
+  Large, Windows-only, and restoring it needs VSS restore support. Not chosen: the hook
+  makes native `COPY_ONLY` `.bak` files any DBA can restore, without hodd speaking TDS.
 - M6: `hodd restore` (stock `restic restore` covers it today).
+- Undecided: how much of restic's CLI hodd should cover itself. hodd-repo has the read
+  side (open, decrypt, index, snapshots, trees, blobs), but the fork removed upstream's
+  maintenance, reporting, restore and VFS code, so it is nearer half than most of it:
+  - `snapshots` (exists), `ls`, `cat`: small, on what is already there.
+  - `restore` (M6): medium; writing files back with owner, DACL, SACL, attributes,
+    times, EAs and junctions. Upstream rustic's restore code is a starting point.
+  - `check`: medium; index against packs, optionally reading and decrypting all data.
+  - `forget` and `prune`: large and dangerous; rewriting packs and indexes while other
+    clients may write. Needs M4's locks first, and a bug destroys backups. Leave to
+    restic until then.
+  Whatever hodd covers, stock restic stays the disaster-recovery path: an independent
+  implementation reading the repository is the proof the backups are good.
 - A per-run log file. `logging.rs` writes only to stderr, which Task Scheduler discards, so a
   scheduled run's log lines (and the worker's) go nowhere. Proposal: the supervisor writes
   `<run_dir>/hodd.log` (tee stderr, pipe the worker's stderr into it), with RFC 3339 times
