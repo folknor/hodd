@@ -451,7 +451,7 @@ mod tests {
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test fixture mtimes")]
     fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let runs = d.path().join("runs");
         let current = hodd_repo::RunId::random()?.to_string();
         std::fs::create_dir_all(runs.join(&current))?;
@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn manifest_checked() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let script = r#"
 test "$HODD_RUN_ID" = r1 &&
 test "$HODD_PHASE" = before-snapshot &&
@@ -604,7 +604,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
     #[test]
     fn descendants_die_with_the_hook() -> Result<()> {
         // Stopped at the deadline: the background sleep is in the hook's group.
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let t = run(
             &hook("t", "sleep 30 & echo $! > bg.pid; wait", false, 10),
             "r",
@@ -622,7 +622,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         );
         assert!(gone(background_pid(d.path())?)?);
         // Exited first: what it left running is killed too.
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let o = run(
             &hook("o", "sleep 30 & echo $! > bg.pid", false, 10),
             "r",
@@ -639,7 +639,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
 
     #[test]
     fn failure_and_timeout() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         assert!(
             !run(
                 &hook("f", "exit 2", false, 10),
@@ -689,7 +689,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
 
     #[test]
     fn hook_environment_is_allowlisted() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = hodd_test_fixture::TestDir::new()?;
         let mut env_hook = hook("env", "", false, 10);
         env_hook.command = HookCommand {
             program: "/usr/bin/env".into(),

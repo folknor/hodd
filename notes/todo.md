@@ -28,6 +28,17 @@ VSS requester design is in `docs/design-vss.md`. Everything under
   Windows Server 2016 or later): hard-kill the supervisor around worker creation and
   check any created worker is already in the job and exits with it; check stdin
   handoff, stdout to EOF, inherited stderr, environment and handle inheritance.
+- In-tree atomic write on NTFS: an open reader with delete sharing keeps reading the old
+  bytes, new readers see the replacement, no-replace keeps the existing file, and
+  publication leaves neither a temporary sibling nor `FILE_ATTRIBUTE_TEMPORARY`. A
+  separate abrupt power-loss test, with an already durable parent directory, for
+  write-through durability.
+- Hook launch inside the job (same `CreateProcessW` path as the worker): compare
+  PowerShell's raw command line and parsed arguments with the old launcher (spaces,
+  empty arguments, quotes, trailing backslashes, Unicode); stdout and stderr reach the
+  hook log, stdin gives EOF, working directory and environment match; hard-kill the
+  supervisor right after creation and check the hook dies; normal exit, timeout and
+  interrupt clean up descendants.
 - Open questions from the VSS design: does SQL Server write msdb history in
   `VSS_BT_COPY` non-component mode; does a timed-out async op settle cleanly on release.
 
@@ -50,12 +61,10 @@ replaces is tests or a parity tool: an in-repo CLI binary registered as a brokkr
 `write-l4` change needs such a tool, a `write-l2` agent builds it first, against the
 old code; the `write-l4` agent only writes the replacement and uses it.
 
-Steps 1 to 3 are done, except `proptest`, which waits for seeded generators that can
-replay failures.
+Steps 1 to 3 are done.
 
-4. `globset`, `rand` and `uuid` are done (`rand` stays as `proptest`'s test
-   dependency). Left: shared atomic writes and test fixtures (`tempfile`). `jiff`,
-   `clap` and `toml` are undecided: the owner has not settled on replacing them.
+4. `globset`, `rand`, `uuid`, `tempfile` and `proptest` are done. `jiff`, `clap` and
+   `toml` are undecided: the owner has not settled on replacing them.
 
 Steps 5 and 6 are undecided; they may not happen at all.
 
@@ -69,8 +78,6 @@ Open laterals:
 
 - `scrypt` keeps password-derived work buffers without wiping them; only owning the
   KDF (step 6) fixes that.
-- Hook launches on Windows still have a gap between process creation and job
-  assignment; the worker now uses `PROC_THREAD_ATTRIBUTE_JOB_LIST`, hooks should too.
 - The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
   --hotpath` refuses it.
 

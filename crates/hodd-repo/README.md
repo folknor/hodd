@@ -417,6 +417,15 @@ in this directory, copied from upstream). hodd's changes are under the same term
   OS CSPRNG through `getrandom`, and an entropy failure is an error returned to the
   caller. Rabin polynomial selection keeps restic's degree-53 irreducibility rule.
   Chunker tests use a deterministic in-tree generator with a fixed byte order.
+- Removed `tempfile` and `proptest`. The local backend and the cache write atomically
+  through same-directory `<stem>-tmp-<random>` files with 128 bits of OS randomness,
+  created exclusively, synced before publication and cleaned up on failure; local writes
+  keep the Unix directory-chain sync and Windows write-through publication. Cache startup
+  removes `<id>-tmp-*` leftovers in cache shards after 24 hours. Leftovers in a local
+  repository are left alone, since the same prefix can belong to a live restic writer.
+  Tests use owned build-directory fixtures from the workspace's `hodd-test-fixture`
+  crate, and the former property tests are explicit edge cases plus deterministic byte
+  vectors that report their seed and length on failure.
 - A successful read whose byte count differs from the stat size (the file changed while
   being read) is reported through the backup diagnostics; the node records the bytes
   read, as before.

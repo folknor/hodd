@@ -42,7 +42,6 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 hodd-test-fixture.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true
