@@ -40,15 +40,11 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Installs ring as the process-wide rustls provider (reqwest's `rustls-no-provider`).
+/// Installs graviola as the process-wide rustls provider (reqwest's `rustls-no-provider`).
 fn install_tls_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange; acceptable
-        // for a tailnet hop, and the alternative (aws-lc) cannot be linted from Linux.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        _ = provider.install_default();
+        _ = rustls_graviola::default_provider().install_default();
     });
 }
 

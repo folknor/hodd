@@ -376,3 +376,6 @@ in this directory, copied from upstream). hodd's changes are under the same term
   times, key `created`) still carry the offset they were built with.
 - Updated to jiff 1.0's `ZonedDateTime` API for zoned timestamps and bumped `enum-map`
   to 3.1.0 and `rstest` to 0.29.1.
+- zstd comes from `mzstd`, a safe Rust port whose single-threaded encoder writes the
+  bytes of zstd 1.6.0, instead of the `zstd` bindings to the C library. No C is compiled
+  for compression. `compression_level_range` is now defined in `backend/decrypt.rs`.

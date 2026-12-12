@@ -142,7 +142,7 @@ impl ConfigOptions {
                 .attach_context("compression", compression.to_string()));
             }
 
-            let range = zstd::compression_level_range();
+            let range = crate::backend::decrypt::compression_level_range();
             if !range.contains(&compression) {
                 return Err(RusticError::new(
                     ErrorKind::Unsupported,

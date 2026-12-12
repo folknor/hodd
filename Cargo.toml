@@ -42,11 +42,12 @@ base64 = "0.23.1"
 globset = "0.4.18"
 anyhow = "1.0.101"
 uuid = { version = "1", features = ["v4"] }
-# `rustls-no-provider` + an explicitly installed ring provider: reqwest's `rustls` feature
+# `rustls-no-provider` + an explicitly installed graviola provider: reqwest's `rustls` feature
 # means aws-lc-rs, whose build script needs a C toolchain with Windows headers for the target
-# and breaks the windows-msvc lint sweep.
+# and breaks the windows-msvc lint sweep. Graviola compiles no C.
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-graviola = "0.4.6"
 bytes = "1"
 tempfile = "3"
 libc = "0.2"

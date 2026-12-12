@@ -67,7 +67,7 @@ lockable = { version = "0.2.0", default-features = false }
 sha2 = "0.11.0"
 shell-words = "1.1.1"
 strum = { version = "0.28.0", features = ["derive"] }
-zstd = "0.14.3"
+mzstd = "0.2.17"
 
 # write-through renames (`durable`)
 [target.'cfg(windows)'.dependencies]

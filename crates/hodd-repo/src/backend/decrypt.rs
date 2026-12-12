@@ -11,9 +11,7 @@ use std::{
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
-use zstd::stream::{copy_encode, encode_all, read::Decoder};
-
-pub use zstd::compression_level_range;
+use mzstd::{Compressor, Decompressor, EncoderConfig, Level};
 
 use crate::{
     BackendFile, BytesList, Progress, ReadWarningSink,
@@ -29,10 +27,27 @@ use crate::{
     repofile::{ConfigFile, RepoFile},
 };
 
+/// The compression levels zstd accepts; `0` selects its default level.
+#[must_use]
+pub fn compression_level_range() -> std::ops::RangeInclusive<i32> {
+    Level::MIN.get()..=Level::MAX.get()
+}
+
 /// The maximum compression level allowed by zstd
 #[must_use]
 pub fn max_compression_level() -> i32 {
-    *compression_level_range().end()
+    Level::MAX.get()
+}
+
+/// Appends the zstd frame for `data` at `level` to `out`.
+fn zstd_encode_into(
+    data: &[u8],
+    level: i32,
+    out: &mut Vec<u8>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = EncoderConfig::default().with_level(Level::try_from(level)?);
+    _ = Compressor::new(config)?.compress_into(data, out)?;
+    Ok(())
 }
 
 /// The most a compressed whole repository file (index, snapshot, config) may decode to.
@@ -74,8 +89,9 @@ fn decode_at_most(data: &[u8], limit: u64) -> RusticResult<Vec<u8>> {
             err,
         )
     };
-    _ = Decoder::with_buffer(data)
-        .map_err(undecodable)?
+    let mut decoder = Decompressor::default();
+    _ = decoder
+        .reader(data)
         .take(limit.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(undecodable)?;
@@ -557,7 +573,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
             }
             Some(level) => {
                 let mut out = vec![2_u8];
-                copy_encode(data, &mut out, level).map_err(|err| {
+                zstd_encode_into(data, level, &mut out).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::Internal,
                         "Compressing and appending data failed. The data may be corrupted.",
@@ -604,18 +620,18 @@ impl<C: CryptoKey> DecryptBackend<C> {
         let (data_encrypted, uncompressed_length) = match self.zstd {
             None => (self.key.encrypt_data(data)?, None),
             // compress if requested
-            Some(level) => (
-                self.key
-                    .encrypt_data(&encode_all(data, level).map_err(|err| {
-                        RusticError::with_source(
-                            ErrorKind::Internal,
-                            "Failed to encode zstd compressed data. The data may be corrupted.",
-                            err,
-                        )
-                        .attach_context("compression_level", level.to_string())
-                    })?)?,
-                NonZeroU32::new(data_len),
-            ),
+            Some(level) => {
+                let mut compressed = Vec::new();
+                zstd_encode_into(data, level, &mut compressed).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::Internal,
+                        "Failed to encode zstd compressed data. The data may be corrupted.",
+                        err,
+                    )
+                    .attach_context("compression_level", level.to_string())
+                })?;
+                (self.key.encrypt_data(&compressed)?, NonZeroU32::new(data_len))
+            }
         };
         Ok((data_encrypted, data_len, uncompressed_length))
     }
@@ -921,12 +937,13 @@ mod tests {
     #[test]
     fn decode_at_most_stops_at_the_given_length() -> Result<()> {
         let plain = vec![7_u8; 100_000];
-        let frame = encode_all(&*plain, 0)?;
+        let mut frame = Vec::new();
+        zstd_encode_into(&plain, 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
 
         assert_eq!(decode_at_most(&frame, 100_000)?, plain);
         // concatenated frames decode as one stream
         let mut two = frame.clone();
-        two.extend_from_slice(&encode_all(&b"tail"[..], 0)?);
+        zstd_encode_into(b"tail", 0, &mut two).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(decode_at_most(&two, 100_004)?.len(), 100_004);
         // a damaged length: more output than claimed is refused, a huge claim only
         // yields what the data holds (the exact-length check is the caller's)
