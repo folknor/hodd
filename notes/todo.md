@@ -1,7 +1,8 @@
 # TODO
 
-VSS requester design is in `docs/design-vss.md`. Everything under
-`cfg(windows)` has only been lint-checked from Linux; nothing has run on Windows.
+The VSS requester's contracts are documented in the code (`hodd_vss::SnapshotSet` and
+the `win` requester modules). Everything under `cfg(windows)` has only been
+lint-checked from Linux; nothing has run on Windows.
 
 ## Blocked on a Windows build
 
@@ -39,8 +40,12 @@ VSS requester design is in `docs/design-vss.md`. Everything under
   hook log, stdin gives EOF, working directory and environment match; hard-kill the
   supervisor right after creation and check the hook dies; normal exit, timeout and
   interrupt clean up descendants.
-- Open questions from the VSS design: does SQL Server write msdb history in
-  `VSS_BT_COPY` non-component mode; does a timed-out async op settle cleanly on release.
+- Open VSS questions: does SQL Server write msdb history in `VSS_BT_COPY` non-component
+  mode; does a timed-out async op settle cleanly when its interfaces are released; can
+  the minimum toolchain (`cast_signed`/`cast_unsigned` need Rust 1.87) build `hodd-vss`
+  on Windows.
+- The Windows integration test of `SnapshotSet`'s drop cleanup accepts any `metadata`
+  error as proof the shadow disappeared; it should require not-found specifically.
 
 ## Linux-side, can be done now
 

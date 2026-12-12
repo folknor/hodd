@@ -906,10 +906,11 @@ impl Run<'_> {
             self.commit,
         ) {
             ReleaseAction::Leave(why) => {
-                // Not released, and not dropped: dropping the set would signal abort, the
-                // wrong operation for a committed run. Process exit releases it; with an
-                // unconfirmed worker, closing the job handle kills the worker first
-                // (design-vss.md §3.4).
+                // Keep the shadow alive until process exit if the worker may still be
+                // reading it or the console is closing. SnapshotSet::drop would signal
+                // AbortBackup, the wrong operation after a repository commit. On Windows,
+                // closing the worker job handle requests termination, and process exit
+                // releases the auto-release snapshot set.
                 std::mem::forget(set);
                 self.vss_release = Some(VssRelease::Left);
                 self.diagnostics.warn(format!(

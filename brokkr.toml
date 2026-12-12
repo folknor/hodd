@@ -117,8 +117,8 @@ multiline = true
 require_live_paths = true
 message = "use hodd_test_fixture::TestDir for test or tool scratch paths"
 
-# windows-bindgen generates the VSS and COM surface only; plain Win32 calls come from
-# windows-sys (docs/design-vss.md §2.1).
+# Generate VSS and COM imports only. Plain Win32 calls share windows-sys declarations
+# and handle types across the workspace. See vss_bindgen::FILTERS.
 [[textlint]]
 name = "generated-imports"
 paths = ["crates/hodd-vss/src/win/sys/bindings.rs"]
