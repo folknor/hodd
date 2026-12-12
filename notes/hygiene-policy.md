@@ -33,3 +33,17 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-valu
 
 (hodd-run, hodd-operator)
 
+## POL-087 - A crashed password store leaves its temporary file
+
+- `password::store` writes `.hodd-password.tmp-<uuid>` beside the password file and removes
+  it only when the replace reports NotPublished. A process death or power loss between
+  creating the temporary and the rename leaves it, and nothing sweeps it. With the plain
+  format the leftover holds the password in clear text (a DPAPI leftover holds the
+  protected blob), so each crash leaves a second copy of the secret that no later store
+  removes. Sites: `crates/hodd/src/password.rs` (`store`). Proposed fix: sweep
+  `.hodd-password.tmp-` files, as the status temporaries are swept, under a lock that
+  every password writer holds, or reserve a namespace and write under one lock file in
+  the password directory.
+
+(hodd-operator)
+
