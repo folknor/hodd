@@ -66,6 +66,7 @@ pub(crate) mod index;
 pub(crate) mod parallelism;
 mod pipeline;
 pub(crate) mod progress;
+mod randomness;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
 pub(crate) mod repository;
@@ -97,6 +98,7 @@ pub use crate::{
         HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,
         RusticProgress,
     },
+    randomness::{ParseRunIdError, RunId},
     repofile::{
         keyfile::format_passed_over_keys,
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},

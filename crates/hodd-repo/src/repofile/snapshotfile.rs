@@ -1022,14 +1022,14 @@ mod tests {
     }
 
     #[test]
-    fn list_all_reports_bad_files_and_keeps_the_rest() {
-        let key = Key::new();
+    fn list_all_reports_bad_files_and_keeps_the_rest() -> Result<()> {
+        let key = Key::new()?;
         let time = Timestamp::from_second(1_752_483_600)
             .unwrap()
             .to_zoned_datetime(TimeZone::UTC);
         let (mut files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
         // Stored under a name its bytes do not hash to.
-        let misplaced = Id::random();
+        let misplaced = Id::random()?;
         let _ = files.insert(misplaced, files[&ids[1]].clone());
         // Hashes to its name, but is not an encrypted file.
         let garbage = Bytes::from_static(&[0; 64]);
@@ -1072,17 +1072,19 @@ mod tests {
             "{}",
             err.display_log()
         );
+        Ok(())
     }
 
     #[test]
-    fn list_all_fails_when_a_file_cannot_be_read() {
-        let key = Key::new();
+    fn list_all_fails_when_a_file_cannot_be_read() -> Result<()> {
+        let key = Key::new()?;
         let time = Timestamp::from_second(1_752_483_600)
             .unwrap()
             .to_zoned_datetime(TimeZone::UTC);
         let (files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
         let be = listing_backend(key, files, Some(ids[0]));
         assert!(SnapshotFile::list_all(&be, &Progress::new(NoProgress)).is_err());
+        Ok(())
     }
 
     #[test]

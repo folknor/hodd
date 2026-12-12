@@ -40,7 +40,6 @@ serde_json = { version = "1.0.149", features = ["raw_value"] }
 toml = "1.0.3"
 base64 = "0.23.1"
 anyhow = "1.0.101"
-uuid = { version = "1", features = ["v4"] }
 # `rustls-no-provider` + an explicitly installed graviola provider: reqwest's `rustls` feature
 # means aws-lc-rs, whose build script needs a C toolchain with Windows headers for the target
 # and breaks the windows-msvc lint sweep. Graviola compiles no C.

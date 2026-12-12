@@ -6,7 +6,6 @@ use std::{
 use base64::Engine as _;
 
 use jiff::ZonedDateTime;
-use rand::{Rng, rng};
 use scrypt::Params;
 use serde::{Deserialize, Serialize, de, ser};
 use zeroize::Zeroizing;
@@ -224,7 +223,7 @@ impl KeyFile {
             )
         })?;
         let mut salt = vec![0; constants::SALT_LEN];
-        rng().fill_bytes(&mut salt);
+        crate::randomness::fill(&mut salt)?;
 
         let wrapping_key = Key::derive(passwd.as_ref(), &salt, &params).map_err(|err| {
             RusticError::with_source(
@@ -378,25 +377,22 @@ impl<T> fmt::Debug for MasterKey<T> {
     }
 }
 
-impl Default for MasterKey {
-    fn default() -> Self {
-        let key = Key::new();
+impl MasterKey {
+    /// Create a random [`MasterKey`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot provide entropy.
+    pub fn new() -> RusticResult<Self> {
+        let key = Key::new()?;
         let (encrypt, k, r) = key.to_keys();
-        Self {
+        Ok(Self {
             encrypt: Secret(Zeroizing::new(encrypt.to_vec())),
             mac: Mac {
                 k: Secret(Zeroizing::new(k.to_vec())),
                 r: Secret(Zeroizing::new(r.to_vec())),
             },
-        }
-    }
-}
-
-impl MasterKey {
-    /// Create a random [`MasterKey`]
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+        })
     }
 
     /// Get the [`Key`] from the [`MasterKey`], or why it is not a valid key: its parts
@@ -620,11 +616,11 @@ mod tests {
     }
 
     /// A key file for `master` under `passwd`, with cheap scrypt parameters.
-    fn keyfile(master: &Key, passwd: impl AsRef<[u8]>) -> KeyFile {
+    fn keyfile(master: &Key, passwd: impl AsRef<[u8]>) -> anyhow::Result<KeyFile> {
         let mut salt = vec![0; constants::SALT_LEN];
-        rng().fill_bytes(&mut salt);
-        let params = Params::new(4, 8, 1).unwrap();
-        let user_key = Key::derive(passwd.as_ref(), &salt, &params).expect("valid output length");
+        crate::randomness::fill(&mut salt)?;
+        let params = Params::new(4, 8, 1)?;
+        let user_key = Key::derive(passwd.as_ref(), &salt, &params)?;
         let (encrypt, k, r) = master.to_keys();
         let data = seal_master_key(
             &user_key,
@@ -632,9 +628,8 @@ mod tests {
                 encrypt,
                 mac: Mac { k, r },
             },
-        )
-        .expect("valid master key");
-        KeyFile {
+        )?;
+        Ok(KeyFile {
             hostname: None,
             username: None,
             created: None,
@@ -644,16 +639,16 @@ mod tests {
             p: 1,
             data,
             salt,
-        }
+        })
     }
 
     #[test]
-    fn opens_keyfile_with_non_utf8_password() {
+    fn opens_keyfile_with_non_utf8_password() -> anyhow::Result<()> {
         use crate::repository::credentials::Credentials;
 
-        let master = Key::new();
+        let master = Key::new()?;
         let password = b"plain\xffpassword";
-        let file = keyfile(&master, password);
+        let file = keyfile(&master, password)?;
         let Credentials::Password(password) = Credentials::password(password) else {
             unreachable!();
         };
@@ -661,6 +656,7 @@ mod tests {
             panic!("password bytes should open the key file");
         };
         assert_eq!(opened.to_keys(), master.to_keys());
+        Ok(())
     }
 
     fn store(be: &Arc<dyn WriteBackend>, keyfile: &KeyFile) -> Id {
@@ -677,27 +673,27 @@ mod tests {
         config: Vec<u8>,
     }
 
-    fn repo() -> Repo {
+    fn repo() -> anyhow::Result<Repo> {
         let dir = tempfile::tempdir().unwrap();
         let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
         be.create().unwrap();
-        let master = Key::new();
+        let master = Key::new()?;
         let config = master.encrypt_data(b"{}").unwrap();
-        Repo {
+        Ok(Repo {
             _dir: dir,
             be,
             master,
             config,
-        }
+        })
     }
 
     #[test]
-    fn a_stray_key_before_the_right_one_is_passed_over() {
-        let r = repo();
+    fn a_stray_key_before_the_right_one_is_passed_over() -> anyhow::Result<()> {
+        let r = repo()?;
         // two strays the password opens, holding other master keys, and the real key
-        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
-        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
-        let good = store(&r.be, &keyfile(&r.master, "pw"));
+        _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
+        _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
+        let good = store(&r.be, &keyfile(&r.master, "pw")?);
         let found = find_key(&r.be, &"pw", &r.config).unwrap();
         assert_eq!(*found.id, good);
         assert!(found.key.decrypt_data(&r.config).is_ok());
@@ -706,16 +702,17 @@ mod tests {
         let before: Vec<Id> = listed.into_iter().take_while(|id| *id != good).collect();
         let passed: Vec<Id> = found.passed_over.iter().map(|(id, _)| *id).collect();
         assert_eq!(passed, before);
+        Ok(())
     }
 
     #[test]
     fn listed_sizes_bound_reads_and_allow_shorter_keys() -> anyhow::Result<()> {
-        let master = Key::new();
+        let master = Key::new()?;
         let config = master.encrypt_data(b"{}")?;
-        let key = Bytes::from(serde_json::to_vec(&keyfile(&master, "pw"))?);
+        let key = Bytes::from(serde_json::to_vec(&keyfile(&master, "pw")?)?);
         let good = hash(&key);
         let size = u32::try_from(key.len())?;
-        let oversized = Id::random();
+        let oversized = Id::random()?;
         let be = ScriptedBackend::new(move |call| match *call {
             Call::List(FileType::Key) => Ok(Reply::List(vec![(oversized, 2), (good, size + 1)])),
             Call::Read(FileType::Key, id, limit) => {
@@ -753,30 +750,32 @@ mod tests {
     }
 
     #[test]
-    fn only_strays_report_the_config_mismatch() {
-        let r = repo();
-        _ = store(&r.be, &keyfile(&Key::new(), "pw"));
+    fn only_strays_report_the_config_mismatch() -> anyhow::Result<()> {
+        let r = repo()?;
+        _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
         let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
         assert!(err.is_code(CONFIG_UNDER_NO_KEY), "{err}");
         assert!(!err.is_incorrect_password());
+        Ok(())
     }
 
     #[test]
-    fn a_wrong_password_is_c002() {
-        let r = repo();
-        _ = store(&r.be, &keyfile(&r.master, "pw"));
+    fn a_wrong_password_is_c002() -> anyhow::Result<()> {
+        let r = repo()?;
+        _ = store(&r.be, &keyfile(&r.master, "pw")?);
         let err = find_key(&r.be, &"other", &r.config).unwrap_err();
         assert!(err.is_incorrect_password(), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn truncated_keys_are_reported_not_blamed_on_the_password() {
+    fn truncated_keys_are_reported_not_blamed_on_the_password() -> anyhow::Result<()> {
         for len in [0, 15, 20, 31] {
-            let r = repo();
-            let mut damaged = keyfile(&r.master, "pw");
+            let r = repo()?;
+            let mut damaged = keyfile(&r.master, "pw")?;
             damaged.data.truncate(len);
             let damaged_id = store(&r.be, &damaged);
-            _ = store(&r.be, &keyfile(&Key::new(), "other"));
+            _ = store(&r.be, &keyfile(&Key::new()?, "other")?);
             let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
             assert!(err.is_code(KEY_FILES_UNUSABLE), "{len}: {err}");
             assert!(
@@ -784,20 +783,22 @@ mod tests {
                 "{err}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn a_truncated_key_beside_the_right_one_does_not_stop_the_search() {
-        let r = repo();
-        let mut damaged = keyfile(&Key::new(), "pw");
+    fn a_truncated_key_beside_the_right_one_does_not_stop_the_search() -> anyhow::Result<()> {
+        let r = repo()?;
+        let mut damaged = keyfile(&Key::new()?, "pw")?;
         damaged.data.truncate(20);
         _ = store(&r.be, &damaged);
-        let good = store(&r.be, &keyfile(&r.master, "pw"));
+        let good = store(&r.be, &keyfile(&r.master, "pw")?);
         assert_eq!(*find_key(&r.be, &"pw", &r.config).unwrap().id, good);
+        Ok(())
     }
 
     #[test]
-    fn invalid_envelopes_are_unusable() {
+    fn invalid_envelopes_are_unusable() -> anyhow::Result<()> {
         let cases: [fn(&mut KeyFile); 5] = [
             |k| k.kdf = "argon2".to_string(),
             |k| k.salt.truncate(16),
@@ -806,7 +807,7 @@ mod tests {
             |k| k.data[..16].fill(0),
         ];
         for (i, edit) in cases.into_iter().enumerate() {
-            let mut keyfile = keyfile(&Key::new(), "pw");
+            let mut keyfile = keyfile(&Key::new()?, "pw")?;
             edit(&mut keyfile);
             assert!(
                 matches!(
@@ -816,11 +817,12 @@ mod tests {
                 "case {i}"
             );
         }
+        Ok(())
     }
 
     #[test]
     fn malformed_master_key_diagnostic_omits_plaintext() -> anyhow::Result<()> {
-        let mut file = keyfile(&Key::new(), "pw");
+        let mut file = keyfile(&Key::new()?, "pw")?;
         let params = Params::new(4, 8, 1)?;
         let wrapping_key = Key::derive(b"pw", &file.salt, &params)?;
         file.data = wrapping_key.encrypt_data(br#"{"mac":"secret-value"}"#)?;
@@ -833,11 +835,11 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_master_key_payload_is_unusable_not_a_panic() {
-        let mut keyfile = keyfile(&Key::new(), "pw");
+    fn an_invalid_master_key_payload_is_unusable_not_a_panic() -> anyhow::Result<()> {
+        let mut keyfile = keyfile(&Key::new()?, "pw")?;
         let params = Params::new(4, 8, 1).expect("valid test parameters");
-        let params_key = Key::derive(b"pw", &keyfile.salt, &params).expect("valid output length");
-        let master = Key::new();
+        let params_key = Key::derive(b"pw", &keyfile.salt, &params)?;
+        let master = Key::new()?;
         let (encrypt, k, r) = master.to_keys();
         let invalid = MasterKey {
             encrypt: &encrypt[..31],
@@ -848,31 +850,35 @@ mod tests {
             panic!("a 31-byte encryption key must be unusable");
         };
         assert!(problem.contains("authenticates"), "{problem}");
+        Ok(())
     }
 
     #[test]
-    fn a_misnamed_key_is_skipped_and_reported() {
-        let r = repo();
-        let data = serde_json::to_vec(&keyfile(&r.master, "pw")).unwrap();
-        let wrong = Id::random();
+    fn a_misnamed_key_is_skipped_and_reported() -> anyhow::Result<()> {
+        let r = repo()?;
+        let data = serde_json::to_vec(&keyfile(&r.master, "pw")?).unwrap();
+        let wrong = Id::random()?;
         r.be.write_new(FileType::Key, &wrong, Bytes::from(data))
             .unwrap();
         let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
         assert!(err.to_string().contains("hash"), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn no_key_files_is_not_a_wrong_password() {
-        let r = repo();
+    fn no_key_files_is_not_a_wrong_password() -> anyhow::Result<()> {
+        let r = repo()?;
         let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
+        Ok(())
     }
 
     #[test]
-    fn a_truncated_config_fails_before_any_key() {
-        let r = repo();
-        _ = store(&r.be, &keyfile(&r.master, "pw"));
+    fn a_truncated_config_fails_before_any_key() -> anyhow::Result<()> {
+        let r = repo()?;
+        _ = store(&r.be, &keyfile(&r.master, "pw")?);
         assert!(find_key(&r.be, &"pw", &r.config[..20]).is_err());
+        Ok(())
     }
 }

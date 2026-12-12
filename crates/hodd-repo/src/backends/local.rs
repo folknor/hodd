@@ -465,11 +465,11 @@ mod tests {
     use super::LocalBackend;
 
     #[test]
-    fn content_addressed_writes_preserve_an_occupied_path() {
+    fn content_addressed_writes_preserve_an_occupied_path() -> anyhow::Result<()> {
         let repo = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
-        let id = Id::random();
+        let id = Id::random()?;
         let mut content = BytesList::from(Bytes::from_static(b"first"));
         content.add(Bytes::from_static(b"second"));
         backend
@@ -491,14 +491,15 @@ mod tests {
             &*backend.read_full_at_most(FileType::Pack, &id, 11).unwrap(),
             b"firstsecond"
         );
+        Ok(())
     }
 
     #[test]
-    fn a_partial_read_past_the_end_of_the_file_is_refused() {
+    fn a_partial_read_past_the_end_of_the_file_is_refused() -> anyhow::Result<()> {
         let repo = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
-        let id = Id::random();
+        let id = Id::random()?;
         backend
             .write_bytes(
                 BackendFile::UnclassifiedPack,
@@ -518,5 +519,6 @@ mod tests {
         assert_eq!(&*exact.unwrap(), b"456789");
         assert!(huge.is_err());
         assert!(past.is_err());
+        Ok(())
     }
 }

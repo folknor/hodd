@@ -6,7 +6,6 @@ use aes::{
 };
 use ctr::Ctr128BE;
 use poly1305::Poly1305;
-use rand::{Rng, TryRng, rng, rngs::SysRng};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -97,18 +96,13 @@ pub struct Key(Arc<Secret<Zeroizing<AeadKey>>>);
 impl Key {
     /// Create a new random [`Key`] using the operating system's entropy source.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the operating system fails to provide randomness.
-    #[must_use]
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
+    /// Returns an error if the operating system cannot provide entropy.
+    pub fn new() -> RusticResult<Self> {
         let mut key = Self::zeroed();
-        // Avoid retaining generated master key bytes in the thread RNG's cache.
-        SysRng
-            .try_fill_bytes(key.fresh_bytes())
-            .expect("operating system randomness for repository key");
-        key
+        crate::randomness::fill(key.fresh_bytes())?;
+        Ok(key)
     }
 
     /// Create a new [`Key`] from a slice.
@@ -232,7 +226,7 @@ impl Key {
     /// whose capacity includes space for the tag.
     pub(crate) fn seal_framed(&self, res: &mut Vec<u8>) -> RusticResult<()> {
         let mut nonce: Nonce = [0; 16];
-        rng().fill_bytes(&mut nonce);
+        crate::randomness::fill(&mut nonce)?;
         res[..NONCE_LEN as usize].copy_from_slice(&nonce);
         let tag =
             seal_detached(self.bytes(), &nonce, &mut res[NONCE_LEN as usize..]).map_err(|err| {
@@ -292,7 +286,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_hello() -> Result<()> {
-        let key = Key::new();
+        let key = Key::new()?;
         let data: Vec<u8> = b"Hello!".to_vec();
         let enc = ok(key.encrypt_data(&data))?;
         let dec = ok(key.decrypt_data(&enc))?;
@@ -302,7 +296,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_empty() -> Result<()> {
-        let key = Key::new();
+        let key = Key::new()?;
         let data = Vec::<u8>::new();
         let enc = ok(key.encrypt_data(&data))?;
         let dec = ok(key.decrypt_data(&enc))?;
@@ -311,24 +305,26 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_empty() {
-        let key = Key::new();
+    fn decrypt_empty() -> Result<()> {
+        let key = Key::new()?;
         let data = Vec::<u8>::new();
         let res = key.decrypt_data(&data);
         assert!(res.is_err());
+        Ok(())
     }
 
     #[test]
-    fn decrypt_shorter_than_mac_fails() {
-        let key = Key::new();
+    fn decrypt_shorter_than_mac_fails() -> Result<()> {
+        let key = Key::new()?;
         for len in [16, 17, 31] {
             assert!(key.decrypt_data(&vec![7u8; len]).is_err(), "len {len}");
         }
+        Ok(())
     }
 
     #[test]
     fn tampering_is_rejected() -> Result<()> {
-        let key = Key::new();
+        let key = Key::new()?;
         let enc = ok(key.encrypt_data(b"some plaintext that spans blocks"))?;
         assert!(key.decrypt_data(&enc).is_ok());
         // A bit in the nonce, in the ciphertext, and in the tag.
@@ -423,7 +419,7 @@ mod tests {
 
     #[test]
     fn counter_carries_into_high_64_bits() -> Result<()> {
-        let key = Key::new();
+        let key = Key::new()?;
         let mut nonce: Nonce = [0x5a; 16];
         nonce[8..].fill(0xff);
         let plain: Vec<u8> = (0..100u8).collect();

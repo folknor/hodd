@@ -240,7 +240,7 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
             name != OsStr::new(current)
                 && name
                     .to_str()
-                    .is_some_and(|n| uuid::Uuid::try_parse(n).is_ok())
+                    .is_some_and(|n| n.parse::<hodd_repo::RunId>().is_ok())
         })
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
@@ -445,17 +445,17 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "test fixture ids and mtimes")]
+    #[expect(clippy::disallowed_methods, reason = "test fixture mtimes")]
     fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
         let d = tempfile::tempdir()?;
         let runs = d.path().join("runs");
-        let current = uuid::Uuid::new_v4().to_string();
+        let current = hodd_repo::RunId::random()?.to_string();
         std::fs::create_dir_all(runs.join(&current))?;
         let file = std::fs::File::open(runs.join(&current))?;
         file.set_modified(std::time::UNIX_EPOCH)?;
         let mut ids = Vec::new();
         for n in 0..KEPT_RUN_DIRS + 3 {
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = hodd_repo::RunId::random()?.to_string();
             let dir = runs.join(&id);
             std::fs::create_dir(&dir)?;
             std::fs::write(dir.join("h.log"), b"x")?;
@@ -473,7 +473,7 @@ mod tests {
         }
         // A run that made no directory takes no slot: the remaining KEPT_RUN_DIRS stay.
         std::fs::remove_dir(runs.join(&current))?;
-        prune_run_dirs(&runs, &uuid::Uuid::new_v4().to_string());
+        prune_run_dirs(&runs, &hodd_repo::RunId::random()?.to_string());
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }

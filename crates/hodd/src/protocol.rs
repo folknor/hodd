@@ -15,6 +15,38 @@ use zeroize::Zeroizing;
 
 use crate::repo::BackendOptions;
 
+/// Count the JSON bytes without retaining any of them, then serialize into a
+/// fixed slice so growth cannot leave repository key bytes in a freed allocation.
+pub(crate) fn encode_job(job: &Job) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    struct Length(usize);
+
+    impl std::io::Write for Length {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("worker job size overflow"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, job)?;
+    let mut encoded = Zeroizing::new(vec![0; length.0]);
+    let mut remaining = encoded.as_mut_slice();
+    serde_json::to_writer(&mut remaining, job)?;
+    if !remaining.is_empty() {
+        return Err(serde_json::Error::io(std::io::Error::other(
+            "worker job size changed during serialization",
+        )));
+    }
+    Ok(encoded)
+}
+
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
 pub const VERSION: u32 = 6;
 // The package version catches release skew. Distinguishing rebuilds of the same
@@ -280,7 +312,8 @@ mod tests {
         let debug = format!("{job:?}");
         assert!(debug.contains("master_key: [redacted]"), "{debug}");
         let value = serde_json::to_value(&job)?;
-        let decoded: Job = serde_json::from_value(value.clone())?;
+        let encoded = encode_job(&job)?;
+        let decoded: Job = serde_json::from_slice(&encoded)?;
         assert_eq!(decoded.master_key.bytes(), &KEY);
         assert_eq!(serde_json::to_value(decoded)?, value);
 

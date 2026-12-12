@@ -377,7 +377,7 @@ mod tests {
     fn config_json(poly: &str) -> String {
         format!(
             r#"{{"version":2,"id":"{}","chunker_polynomial":"{poly}"}}"#,
-            &*Id::random().to_hex()
+            &*Id::default().to_hex()
         )
     }
 

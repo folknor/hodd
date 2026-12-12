@@ -74,12 +74,12 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::randomness::fill_seeded;
     use crate::{
         crypto::hasher::hash,
         units::{KIB_USIZE, MIB_USIZE},
     };
     use anyhow::Context as _;
-    use rand::prelude::*;
     use std::fmt::Write as _;
     use std::io::Cursor;
 
@@ -102,9 +102,8 @@ mod tests {
     fn check_random_chunks(chunk_size: usize, expected: &str) -> anyhow::Result<()> {
         const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
         const SEED: u64 = 23;
-        let mut rng = StdRng::seed_from_u64(SEED);
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
-        rng.fill_bytes(&mut data);
+        fill_seeded(SEED, &mut data);
         let mut reader = Cursor::new(data);
 
         let chunker = ChunkIter::new(

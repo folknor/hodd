@@ -1147,7 +1147,12 @@ mod tests {
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
     fn packer(store: &Arc<PackStore>) -> (Packer, TestIndexer, Cancel) {
-        let be = DecryptBackend::with_write_settings(store.clone(), Key::new(), None, false);
+        let be = DecryptBackend::with_write_settings(
+            store.clone(),
+            Key::from_keys(&[1; 32], &[2; 16], &[3; 16]),
+            None,
+            false,
+        );
         let indexer = Indexer::new(be.clone()).into_shared();
         let cancel = Cancel::default();
         let packer = packer_on(&be, BlobType::Data, &indexer, &cancel);
@@ -1230,7 +1235,12 @@ mod tests {
         // The index looks blobs up by type and id; the same bytes stored as data do not
         // make the tree present.
         let store = Arc::new(PackStore::default());
-        let be = DecryptBackend::with_write_settings(store.clone(), Key::new(), None, false);
+        let be = DecryptBackend::with_write_settings(
+            store.clone(),
+            Key::from_keys(&[1; 32], &[2; 16], &[3; 16]),
+            None,
+            false,
+        );
         let indexer = Indexer::new(be.clone()).into_shared();
         let cancel = Cancel::default();
         let (data, id) = blob(0, 100);

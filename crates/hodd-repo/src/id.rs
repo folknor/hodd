@@ -3,7 +3,6 @@
 use std::{fmt, ops::Deref, path::Path, str::FromStr};
 
 use log::debug;
-use rand::{Rng, rng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
@@ -177,11 +176,14 @@ impl Id {
     }
 
     /// Generate a random `Id`.
-    #[must_use]
-    pub fn random() -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot provide entropy.
+    pub fn random() -> crate::RusticResult<Self> {
         let mut id = Self::default();
-        rng().fill_bytes(&mut id.0);
-        id
+        crate::randomness::fill(&mut id.0)?;
+        Ok(id)
     }
 
     /// Convert to [`HexId`].

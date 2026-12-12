@@ -362,11 +362,13 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the run id is minted here once and passed everywhere"
-    )]
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = match hodd_repo::RunId::random() {
+        Ok(id) => id.to_string(),
+        Err(err) => {
+            log::error!("could not generate a run ID: {err}");
+            return Exit::Fatal;
+        }
+    };
     if let Some(w) = cfg.no_start_after {
         let zone = match TimeZone::try_system() {
             Ok(zone) => zone,
@@ -1155,11 +1157,8 @@ impl Run<'_> {
     /// On failure, also says whether a worker process may still be running and whether
     /// the worker was started (the failure was handing it the job).
     fn spawn_worker(job: &Job) -> Result<ContainedChild, (std::io::Error, Worker, bool)> {
-        // The serialized job holds the master key; wipe it once written to the worker.
-        let text = zeroize::Zeroizing::new(
-            serde_json::to_vec(job)
-                .map_err(|e| (std::io::Error::other(e), Worker::NotSpawned, false))?,
-        );
+        let text = protocol::encode_job(job)
+            .map_err(|e| (std::io::Error::other(e), Worker::NotSpawned, false))?;
         let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned, false))?;
         let mut child = crate::platform::spawn_worker(&exe, REAP_TIMEOUT)
             .map_err(|e| (e.error, Worker::from(e.gone), false))?;

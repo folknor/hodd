@@ -394,11 +394,7 @@ impl<'a> Journal<'a> {
     fn replace(&mut self, bytes: &[u8], need_durable: bool) -> Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         self.remove_temps(dir);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a fresh name so the temp never collides with a leftover"
-        )]
-        let tmp = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
+        let tmp = dir.join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
         let mut file = std::fs::File::create_new(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -439,7 +435,7 @@ impl<'a> Journal<'a> {
             let is_temp = name
                 .to_str()
                 .and_then(|n| n.strip_prefix(TEMP_PREFIX))
-                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok());
+                .is_some_and(|id| id.parse::<hodd_repo::RunId>().is_ok());
             if is_temp
                 && entry.file_type().is_ok_and(|t| t.is_file())
                 && let Err(e) = std::fs::remove_file(entry.path())
@@ -516,10 +512,9 @@ mod tests {
     fn compaction_keeps_unresolved_and_good_runs_in_order() -> Result<()> {
         let d = tempfile::tempdir()?;
         let p = d.path().join("runs.jsonl");
-        #[expect(clippy::disallowed_methods, reason = "test fixture name")]
         let leftover = d
             .path()
-            .join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
+            .join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
         std::fs::write(&leftover, b"x")?;
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);

@@ -269,9 +269,7 @@ fn remove_leftover_temps(dir: &Path) {
         let is_temp = name
             .to_str()
             .and_then(|n| n.strip_prefix(TEMP_PREFIX))
-            .is_some_and(|id| {
-                uuid::Uuid::try_parse(id).is_ok_and(|u| u.hyphenated().to_string() == id)
-            });
+            .is_some_and(|id| id.parse::<hodd_repo::RunId>().is_ok());
         if !is_temp {
             continue;
         }
@@ -305,11 +303,7 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
     // Held until this function returns, past the temp's cleanup.
     let _lock = lock_status_dir(dir)?;
     remove_leftover_temps(dir);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a fresh name so the temp never collides with another writer's"
-    )]
-    let tmp = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
+    let tmp = dir.join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
     let mut file =
         std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let written = file
@@ -428,10 +422,10 @@ mod tests {
     fn write_sweeps_only_its_own_leftover_temporaries() -> Result<()> {
         let d = tempfile::tempdir()?;
         let p = d.path().join("status.json");
-        let leftover = format!("{TEMP_PREFIX}{}", uuid::Uuid::nil().hyphenated());
+        let leftover = format!("{TEMP_PREFIX}00000000-0000-0000-0000-000000000000");
         let kept = [
             // Not the spelling `write` makes.
-            format!("{TEMP_PREFIX}{}", uuid::Uuid::nil().simple()),
+            format!("{TEMP_PREFIX}00000000000000000000000000000000"),
             format!("{TEMP_PREFIX}x"),
             ".runs.jsonl.tmp-00000000-0000-0000-0000-000000000000".to_string(),
             ".status.json.tmp-00000000-0000-0000-0000-000000000000".to_string(),

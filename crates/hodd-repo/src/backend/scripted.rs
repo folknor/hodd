@@ -144,7 +144,7 @@ fn records_reads_and_writes_in_call_order() -> anyhow::Result<()> {
         Call::ReadPartial(_, _, _, _) => Ok(Reply::Bytes(Bytes::from_static(b"abc"))),
         _ => panic!("unexpected backend call: {call:?}"),
     });
-    let id = Id::random();
+    let id = Id::random()?;
     let content = Bytes::from_static(b"abc");
     backend.create()?;
     backend.write_bytes(BackendFile::Snapshot, &id, content.clone().into())?;

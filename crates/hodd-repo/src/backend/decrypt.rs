@@ -1015,18 +1015,18 @@ mod tests {
 
     use super::*;
 
-    fn init(extra_verify: bool) -> (DecryptBackend<Key>, &'static [u8]) {
+    fn init(extra_verify: bool) -> Result<(DecryptBackend<Key>, &'static [u8])> {
         let be = Arc::new(ScriptedBackend::new(|call| {
             panic!("unexpected backend call: {call:?}")
         }));
-        let key = Key::new();
+        let key = Key::new()?;
         let be = DecryptBackend::with_write_settings(be, key, Some(0), extra_verify);
         let data = b"{test}"; // Note we use braces as this should be detected as valid json
-        (be, data)
+        Ok((be, data))
     }
 
     /// A decrypt backend whose store serves `stored` for every full and partial read.
-    fn serving(stored: &[u8]) -> DecryptBackend<Key> {
+    fn serving(stored: &[u8]) -> Result<DecryptBackend<Key>> {
         let stored = Bytes::copy_from_slice(stored);
         let mock = ScriptedBackend::new(move |call| match *call {
             Call::Read(tpe, id, limit) => {
@@ -1038,7 +1038,12 @@ mod tests {
             )),
             _ => panic!("unexpected backend call: {call:?}"),
         });
-        DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), Some(0), false)
+        Ok(DecryptBackend::with_write_settings(
+            Arc::new(mock),
+            Key::new()?,
+            Some(0),
+            false,
+        ))
     }
 
     #[test]
@@ -1058,8 +1063,8 @@ mod tests {
             _ => panic!("unexpected backend call: {call:?}"),
         })
         .with_call_count(1);
-        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
-        let Err(err) = be.read_listed::<IndexFile>(Id::random().into(), u32::MAX) else {
+        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new()?, None, false);
+        let Err(err) = be.read_listed::<IndexFile>(Id::random()?.into(), u32::MAX) else {
             anyhow::bail!("an oversized listed index was accepted");
         };
         assert!(err.is_code(FILE_TOO_LARGE));
@@ -1084,7 +1089,7 @@ mod tests {
             }
             _ => panic!("unexpected backend call: {call:?}"),
         });
-        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
+        let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new()?, None, false);
         Ok(be.stream_sized::<IndexFile>(list, &Progress::new(NoProgress))?)
     }
 
@@ -1260,7 +1265,7 @@ mod tests {
 
     #[test]
     fn decrypt_file_decodes_a_compressed_file() -> Result<()> {
-        let (be, _) = init(false);
+        let (be, _) = init(false)?;
         let plain = vec![b'['; 100_000];
         let stored = be.encrypt_file(&plain)?;
         assert_eq!(be.key().decrypt_data(&stored)?[0], 2);
@@ -1270,11 +1275,11 @@ mod tests {
 
     #[test]
     fn read_encrypted_full_checks_the_file_id() -> Result<()> {
-        let (be, data) = init(false);
+        let (be, data) = init(false)?;
         let stored = be.encrypt_file(data)?;
         let be = DecryptBackend {
             key: be.key,
-            ..serving(&stored)
+            ..serving(&stored)?
         };
         let id = hash(&stored);
 
@@ -1282,7 +1287,7 @@ mod tests {
             &*be.read_encrypted_full(FileType::Snapshot, &id, u32::MAX)?,
             data
         );
-        let other = Id::random();
+        let other = Id::random()?;
         for tpe in [FileType::Snapshot, FileType::Index] {
             let err = be.read_encrypted_full(tpe, &other, u32::MAX).unwrap_err();
             assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
@@ -1304,25 +1309,25 @@ mod tests {
 
     #[test]
     fn read_encrypted_partial_checks_the_blob_id() -> Result<()> {
-        let (be, data) = init(false);
+        let (be, data) = init(false)?;
         let (stored, _, uncompressed_length) = be.encrypt_data(data)?;
         let be = DecryptBackend {
             key: be.key,
-            ..serving(&stored)
+            ..serving(&stored)?
         };
         let location = BlobLocation {
             offset: 0,
             length: stored.len().try_into()?,
             uncompressed_length,
         };
-        let pack = Id::random();
+        let pack = Id::random()?;
 
         let file = BackendFile::Pack(crate::BlobType::Data);
         let blob = be.read_encrypted_partial(file, &pack, location, &hash(data))?;
         assert_eq!(&*blob, data);
 
         let err = be
-            .read_encrypted_partial(file, &pack, location, &Id::random())
+            .read_encrypted_partial(file, &pack, location, &Id::random()?)
             .unwrap_err();
         assert!(err.is_code(BLOB_ID_MISMATCH), "{err}");
 
@@ -1339,7 +1344,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_ok() -> Result<()> {
-        let (be, data) = init(true);
+        let (be, data) = init(true)?;
         let data_encrypted = be.encrypt_file(data)?;
         be.very_file(&data_encrypted, data)?;
         Ok(())
@@ -1347,7 +1352,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_no_test() -> Result<()> {
-        let (be, data) = init(false);
+        let (be, data) = init(false)?;
         let mut data_encrypted = be.encrypt_file(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];
@@ -1358,7 +1363,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_file_nok() -> Result<()> {
-        let (be, data) = init(true);
+        let (be, data) = init(true)?;
         let mut data_encrypted = be.encrypt_file(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];
@@ -1369,7 +1374,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_ok() -> Result<()> {
-        let (be, data) = init(true);
+        let (be, data) = init(true)?;
         let (data_encrypted, _, ul) = be.encrypt_data(data)?;
         be.very_data(&data_encrypted, ul, data)?;
         Ok(())
@@ -1377,7 +1382,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_no_test() -> Result<()> {
-        let (be, data) = init(false);
+        let (be, data) = init(false)?;
         let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
         // modify some data
         data_encrypted[0] = !data_encrypted[0];
@@ -1388,7 +1393,7 @@ mod tests {
 
     #[test]
     fn verify_encrypt_data_nok() -> Result<()> {
-        let (be, data) = init(true);
+        let (be, data) = init(true)?;
         let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
         // modify some data
         data_encrypted[5] = !data_encrypted[5];

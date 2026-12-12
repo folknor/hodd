@@ -7,11 +7,10 @@ disallowed-methods = [
     # that stays is a deliberate one and says why in its `#[expect]`, so a new one is a
     # decision rather than a habit. `ZonedDateTime::now` also reads the system zone;
     # hodd-repo's times come from its one `now_utc`. Not listed: `Instant::now` (monotonic
-    # deadlines) and the `rand` CSPRNG (keys, nonces, salts and ids must stay on it).
+    # deadlines) and the shared OS CSPRNG (keys, nonces, salts and ids must stay on it).
     { path = "jiff::Timestamp::now", reason = "ambient wall clock; take the time as a parameter or mark the deliberate read" },
     { path = "jiff::ZonedDateTime::now", reason = "ambient wall clock in the system zone; hodd-repo uses now_utc" },
     { path = "std::time::SystemTime::now", reason = "ambient wall clock; take the time as a parameter or mark the deliberate read" },
-    { path = "uuid::Uuid::new_v4", reason = "ambient randomness for identity; mark the deliberate read" },
     { path = "std::env::args_os", reason = "process argv; callers name what they record" },
     { path = "std::env::args", reason = "process argv; clap parses it once in main" },
 ]

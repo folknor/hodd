@@ -46,13 +46,13 @@ pub(crate) fn init<S>(
     key_opts: &KeyOptions,
     config_opts: &ConfigOptions,
 ) -> RusticResult<(Key, ConfigFile)> {
-    let repo_id = RepositoryId::from(Id::random());
+    let repo_id = RepositoryId::from(Id::random()?);
     let chunker_poly = random_poly()?;
     let mut config = ConfigFile::new(2, repo_id, chunker_poly);
     // validates the result: what `open` would refuse must not be published
     config_opts.apply(&mut config)?;
 
-    let key = Key::new();
+    let key = Key::new()?;
     let config_json = serde_json::to_vec(&config).map_err(|err| {
         RusticError::with_source(ErrorKind::Internal, "Failed to serialize the config.", err)
             .ask_report()
@@ -105,15 +105,16 @@ mod tests {
     }
 
     #[test]
-    fn init_refuses_a_repository_with_a_key() {
+    fn init_refuses_a_repository_with_a_key() -> anyhow::Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let r = repo(dir.path());
         r.be.create().unwrap();
-        r.be.write_new(FileType::Key, &Id::random(), b"{}".to_vec().into())
+        r.be.write_new(FileType::Key, &Id::random()?, b"{}".to_vec().into())
             .unwrap();
         let err = init(&r, b"pw", &KeyOptions::default(), &ConfigOptions::default()).unwrap_err();
         assert!(err.display_log().contains("holds `keys` files"), "{err}");
         assert_eq!(r.be.list(FileType::Config).unwrap(), Vec::<Id>::new());
+        Ok(())
     }
 
     #[test]
@@ -131,11 +132,11 @@ mod tests {
     }
 
     #[test]
-    fn write_new_accepts_identical_bytes_and_refuses_others() {
+    fn write_new_accepts_identical_bytes_and_refuses_others() -> anyhow::Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let r = repo(dir.path());
         r.be.create().unwrap();
-        let id = Id::random();
+        let id = Id::random()?;
         r.be.write_new(FileType::Config, &id, b"one".to_vec().into())
             .unwrap();
         r.be.write_new(FileType::Config, &id, b"one".to_vec().into())
@@ -150,5 +151,6 @@ mod tests {
                 .unwrap()[..],
             b"one"
         );
+        Ok(())
     }
 }

@@ -626,7 +626,7 @@ mod tests {
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
-        let key = Key::new();
+        let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
         let plain = serde_json::to_vec(config).unwrap();
@@ -644,16 +644,16 @@ mod tests {
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
         let repo = Repository::new(&opts, &backends)?;
-        let key = Key::new();
+        let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
-        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY);
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
         let stored = key.encrypt_data(&serde_json::to_vec(&config).unwrap())?;
         repo.be
             .write_new(FileType::Config, &hash(&stored), stored.into())?;
         let repo = repo.open(&credentials)?;
         let cache = repo.status.open_status().cache.clone().unwrap();
-        let stale = Id::random();
+        let stale = Id::random()?;
         cache.write_bytes(
             FileType::Pack,
             &stale,
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn open_rejects_hot_only_repository() -> RusticResult<()> {
-        let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY);
+        let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
         config.is_hot = Some(true);
         assert!(open_error(&config)?.contains("hot part of a split repository"));
         Ok(())
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn open_rejects_a_polynomial_restic_rejects() -> RusticResult<()> {
         // even, so divisible by x
-        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), POLY ^ 1);
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY ^ 1);
         assert!(open_error(&config)?.contains("is reducible"));
         Ok(())
     }
@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn open_rejects_a_polynomial_rabin_cannot_use() -> RusticResult<()> {
         // restic's predicate passes 0, but the Rabin chunker cannot divide by it
-        let config = ConfigFile::new(2, RepositoryId::from(Id::random()), 0);
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), 0);
         assert!(open_error(&config)?.contains("needs 8 to 56"));
         Ok(())
     }

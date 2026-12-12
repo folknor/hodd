@@ -873,7 +873,7 @@ mod tests {
 
     fn cache() -> (tempfile::TempDir, Cache) {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::new(RepositoryId::from(Id::random()), dir.path().to_path_buf()).unwrap();
+        let cache = Cache::new(RepositoryId::default(), dir.path().to_path_buf()).unwrap();
         (dir, cache)
     }
 
@@ -1062,9 +1062,10 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_range_past_the_end_of_the_cached_file_is_refused_before_reading() {
+    fn a_cached_range_past_the_end_of_the_cached_file_is_refused_before_reading()
+    -> anyhow::Result<()> {
         let (_dir, cache) = cache();
-        let id = Id::random();
+        let id = Id::random()?;
         cache
             .write_bytes(FileType::Pack, &id, &vec![0_u8; 100].into())
             .unwrap();
@@ -1079,6 +1080,7 @@ mod tests {
                 .is_err()
         );
         assert!(cache.read_partial(FileType::Pack, &id, 90, 11).is_err());
+        Ok(())
     }
 
     #[test]

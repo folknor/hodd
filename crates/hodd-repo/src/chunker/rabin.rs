@@ -1,7 +1,5 @@
 use std::io::{self, Read};
 
-use rand::{RngExt, rng};
-
 use super::rolling::{Polynom, Polynom64, Rabin64};
 use crate::error::{ErrorKind, RusticError, RusticResult};
 
@@ -245,7 +243,9 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
 /// * If no polynomial could be found in one million tries.
 pub(crate) fn random_poly() -> RusticResult<u64> {
     for _ in 0..constants::RAND_POLY_MAX_TRIES {
-        let mut poly: u64 = rng().random();
+        let mut bytes = [0; 8];
+        crate::randomness::fill(&mut bytes)?;
+        let mut poly = u64::from_le_bytes(bytes);
 
         // mask away bits above bit 53
         poly &= (1 << 54) - 1;
@@ -361,11 +361,11 @@ fn qp(p: i32, g: Polynom64) -> Polynom64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::randomness::fill_seeded;
     use crate::{
         crypto::hasher::hash,
         units::{KIB_USIZE, MIB_USIZE},
     };
-    use rand::prelude::*;
     use std::fmt::Write as _;
     use std::io::{Cursor, repeat};
 
@@ -386,9 +386,8 @@ mod tests {
     fn chunk_random() -> anyhow::Result<()> {
         const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
         const SEED: u64 = 23;
-        let mut rng = StdRng::seed_from_u64(SEED);
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
-        rng.fill_bytes(&mut data);
+        fill_seeded(SEED, &mut data);
         let mut reader = Cursor::new(data);
         let chunker = chunker(&mut reader, 0);
         let mut actual = String::new();
@@ -406,7 +405,7 @@ mod tests {
         const SMALL_MIN_SIZE: usize = 2 * KIB_USIZE;
         const SMALL_MAX_SIZE: usize = 32 * KIB_USIZE;
         let mut data = vec![0u8; MIB_USIZE];
-        StdRng::seed_from_u64(23).fill_bytes(&mut data);
+        fill_seeded(23, &mut data);
 
         let params = RabinParams::new(SMALL_SIZE, SMALL_MIN_SIZE, SMALL_MAX_SIZE).unwrap();
         let chunks = ChunkIter::new(0x003D_A335_8B4D_C173, params, Cursor::new(&data), 0)
@@ -429,7 +428,7 @@ mod tests {
     fn zeros_filling_the_window_right_after_min_size_cut_there() {
         const ZEROS_START: usize = MIN_SIZE - 50;
         let mut data = vec![0u8; MIN_SIZE + 1000];
-        StdRng::seed_from_u64(23).fill_bytes(&mut data);
+        fill_seeded(23, &mut data);
         data.iter_mut()
             .filter(|byte| **byte == 0)
             .for_each(|byte| *byte = 1);

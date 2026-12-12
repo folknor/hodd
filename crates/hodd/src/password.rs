@@ -128,11 +128,10 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
     platform::create_private_dir_all(dir)
         .with_context(|| format!("creating password directory {}", dir.display()))?;
     let tmp = loop {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a fresh name so the temp never collides with a leftover"
-        )]
-        let tmp = dir.join(format!(".hodd-password.tmp-{}", uuid::Uuid::new_v4()));
+        let tmp = dir.join(format!(
+            ".hodd-password.tmp-{}",
+            hodd_repo::RunId::random()?
+        ));
         match platform::write_private(&tmp, &data) {
             Ok(()) => break tmp,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

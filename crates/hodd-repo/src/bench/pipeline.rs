@@ -350,7 +350,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     };
     let sink = Arc::new(Sink::new(mode, delay));
     let config = repository_config(nested)?;
-    let backend = DecryptBackend::new(sink.clone(), Key::new(), &config, Arc::new(|_| {}))?;
+    let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}))?;
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
     let parent = Parent::new(&backend, &index, None, false, false);
     let mut snapshot = SnapshotOptions::default().to_snapshot()?;
