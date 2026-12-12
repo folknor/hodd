@@ -68,6 +68,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 $job = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'system-arguments.json') -Raw | ConvertFrom-Json
 [Security.Principal.WindowsIdentity]::GetCurrent().User.Value | Set-Content -LiteralPath $job.output
 & $job.exe check-config --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# check-config only proves the password file is readable. Listing snapshots also proves
+# SYSTEM can decrypt it and reach the repository; it only reads.
+& $job.exe snapshots --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
 exit $LASTEXITCODE
 '@ | Set-Content -LiteralPath $worker
 

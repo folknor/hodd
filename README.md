@@ -139,7 +139,9 @@ Download `hodd-x86_64-pc-windows-msvc` and `windows-logs` from the run. The SQL
 job publishes `windows-sql-logs`.
 
 On a real server, use elevated PowerShell 7.1 or later. The default run checks
-the config as your account and as SYSTEM, then prints the diagnostic zip path.
+the config as your account and as SYSTEM, where it also lists snapshots to prove SYSTEM
+can decrypt the password file and reach the repository, then prints the diagnostic zip
+path.
 
 ```powershell
 .\ps\server-smoke.ps1 -Exe $h -Config $c
@@ -158,7 +160,8 @@ freeze I/O.
 ```
 
 The backup steps use an initialized, dedicated test repository and a separate
-state directory. DryRun and FullBackup use the production backup roots and
+state directory. Create it once with stock restic, e.g.
+`restic -r rest:https://nas.example.net/hodd-smoke/ --password-file C:\Secure\hodd-smoke-password.txt init`. DryRun and FullBackup use the production backup roots and
 excludes from the standard `[backup]` and `[exclude]` tables, with smoke scratch
 files and the test password file excluded. The generated test configs omit
 hooks and the maintenance window. The small backup creates a fixture in the
