@@ -1,7 +1,9 @@
 //! `status.json` (docs/design.md §6.4), written atomically by the supervisor only.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -179,7 +181,107 @@ impl Status {
     }
 }
 
-/// Temp file in the same directory, then a durable rename over the old one
+/// Names beginning with this (compared case-insensitively) are reserved in every
+/// directory that holds a status file: the status lock and status temporaries live there.
+/// Config load refuses a status or password file with such a name, since either would
+/// replace the lock or be swept as a leftover. Only the long name is checked: a Windows
+/// 8.3 alias of a reserved entry is not caught.
+pub const RESERVED_PREFIX: &str = ".hodd-status.";
+const LOCK_NAME: &str = ".hodd-status.lock";
+const TEMP_PREFIX: &str = ".hodd-status.tmp-";
+/// How long a status write waits for another writer's status lock.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// Whether `path`'s file name is in the namespace [`RESERVED_PREFIX`] reserves.
+pub fn is_reserved_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.get(..RESERVED_PREFIX.len()))
+        .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX))
+}
+
+/// Takes the status lock of `dir` (a persistent `.hodd-status.lock`, never removed),
+/// retrying for [`LOCK_WAIT`] or until a console close's deadline, whichever is first.
+fn lock_status_dir(dir: &Path) -> Result<File> {
+    let path = dir.join(LOCK_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening status lock {}", path.display()))?;
+    let give_up = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+        let end = crate::interrupt::close_deadline().map_or(give_up, |c| c.min(give_up));
+        if Instant::now() + LOCK_RETRY >= end {
+            anyhow::bail!("status lock {} is held by another writer", path.display());
+        }
+        std::thread::sleep(LOCK_RETRY);
+    }
+}
+
+/// Removes status temporaries a dead writer left in `dir`. Safe only under the status
+/// lock: every writer creates, publishes and cleans up its temporary while holding it, so
+/// any temporary seen under the lock has no live writer. Matches exactly the name
+/// [`write`] makes (prefix plus a lower-case hyphenated uuid) and only regular files.
+/// Failures are logged, never returned: housekeeping does not fail the status write.
+fn remove_leftover_temps(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!(
+                "listing {} for leftover status temporaries: {e}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                log::warn!(
+                    "listing {} for leftover status temporaries: {e}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let is_temp = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(TEMP_PREFIX))
+            .is_some_and(|id| {
+                uuid::Uuid::try_parse(id).is_ok_and(|u| u.hyphenated().to_string() == id)
+            });
+        if !is_temp {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_file() => {
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    log::warn!(
+                        "removing leftover status temporary {}: {e}",
+                        entry.path().display()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("inspecting {}: {e}", entry.path().display()),
+        }
+    }
+}
+
+/// Under the status directory's lock: sweeps leftover temporaries, then writes a temp file
+/// in the same directory and durably renames it over the old one
 /// (`hodd_repo::durable::replace_file`). Returns the serialized status for the event log.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
     let dir = path
@@ -190,11 +292,14 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
         .with_context(|| format!("creating status directory {}", dir.display()))?;
     let text = serde_json::to_string_pretty(status)
         .with_context(|| format!("serializing status for {}", path.display()))?;
+    // Held until this function returns, past the temp's cleanup.
+    let _lock = lock_status_dir(dir)?;
+    remove_leftover_temps(dir);
     #[expect(
         clippy::disallowed_methods,
-        reason = "a fresh name so the temp never collides with a leftover"
+        reason = "a fresh name so the temp never collides with another writer's"
     )]
-    let tmp = dir.join(format!(".status.json.tmp-{}", uuid::Uuid::new_v4()));
+    let tmp = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
     let mut file =
         std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let written = file
@@ -300,7 +405,60 @@ mod tests {
         let err = write(&p, &s).unwrap_err();
         assert!(err.to_string().contains("replacing"), "{err:#}");
         assert!(p.is_dir());
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        let mut names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [LOCK_NAME, "status.json"]);
+    }
+
+    #[test]
+    fn write_sweeps_only_its_own_leftover_temporaries() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("status.json");
+        let leftover = format!("{TEMP_PREFIX}{}", uuid::Uuid::nil().hyphenated());
+        let kept = [
+            // Not the spelling `write` makes.
+            format!("{TEMP_PREFIX}{}", uuid::Uuid::nil().simple()),
+            format!("{TEMP_PREFIX}x"),
+            ".runs.jsonl.tmp-00000000-0000-0000-0000-000000000000".to_string(),
+            ".status.json.tmp-00000000-0000-0000-0000-000000000000".to_string(),
+        ];
+        std::fs::write(d.path().join(&leftover), "").unwrap();
+        for k in &kept {
+            std::fs::write(d.path().join(k), "").unwrap();
+        }
+        let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
+        write(&p, &s).unwrap();
+        assert!(!d.path().join(&leftover).exists());
+        for k in &kept {
+            assert!(d.path().join(k).exists(), "{k}");
+        }
+    }
+
+    #[test]
+    fn write_waits_for_the_status_lock_and_then_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("status.json");
+        let held = lock_status_dir(d.path()).unwrap();
+        let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
+        let err = write(&p, &s).unwrap_err();
+        assert!(
+            err.to_string().contains("held by another writer"),
+            "{err:#}"
+        );
+        assert!(!p.exists());
+        drop(held);
+        write(&p, &s).unwrap();
+    }
+
+    #[test]
+    fn reserved_names_are_case_insensitive() {
+        assert!(is_reserved_name(Path::new("dir/.hodd-status.lock")));
+        assert!(is_reserved_name(Path::new(".HODD-Status.json")));
+        assert!(!is_reserved_name(Path::new("dir/status.json")));
+        assert!(!is_reserved_name(Path::new(".hodd-status")));
     }
 
     #[test]

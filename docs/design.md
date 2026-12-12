@@ -500,6 +500,9 @@ event-log = true
   writes are serialised by the run lock in the state directory, so two configs that set
   the same explicit `[status] file` must share one state directory, and therefore one
   repository; configs with different state directories must not share a status file.
+  File names beginning with `.hodd-status.` (any case) are reserved in a status file's
+  directory for the status lock and temporaries (§6.4); config load refuses a `[status]
+  file` or `password-file` named so.
 - Relative paths resolve against the directory of the config file, not the working
   directory: `password-file`, `state-dir`, `[status] file`, a local repository `url`, and
   a hook executable written with a separator (`.\hooks\x.exe`). A rooted path without a
@@ -640,7 +643,13 @@ code. They differ per host, and the owner reviews PowerShell anyway (Sol review)
   `ShadowMap::validate`, so a job with an inconsistent map is refused) or
   `{"kind":"prefix",...}` (only the Linux test provider, §6.2).
 - The worker writes newline-delimited JSON progress and a final result (snapshot id,
-  summary, errors, warnings) to stdout. The supervisor drains it concurrently. A warning
+  summary, errors, warnings) to stdout. The supervisor drains it concurrently, through a
+  queue of 8 decoded messages that, when full, stalls the reader and so the worker's
+  writes; each poll handles at most a queue's worth before checking the clock and
+  interrupts. A line over 32 MiB is discarded like an unreadable line (the report is then
+  incomplete: a missing `started` proves nothing) and reading resumes at the next line;
+  the result, whose size follows the manifest's artifact count, is the only line that
+  can approach it. A warning
   that must survive a run ending without a final result (privileges that could not be
   enabled, reported before the repository is opened) goes out at once as its own
   `warning` message; warnings only known at the end (walk notes, the parent warning)
@@ -937,7 +946,12 @@ restic-compatible where restic defines a code (`restic/cmd/restic/main.go:260-27
 
 `status.json` is written atomically (synced temp in the same dir, renamed over the old file
 with POSIX replace semantics on a write-through handle, so a reader holding the old file open
-does not block it and NTFS flushes the rename) by the supervisor only:
+does not block it and NTFS flushes the rename) by the supervisor only. Each write holds the
+directory's status lock, `.hodd-status.lock` (persistent, waited for up to 5 s or until a
+console close's deadline, else the write fails), from before its temp
+`.hodd-status.tmp-<uuid>` exists until it is renamed or removed; under that lock it first
+removes every such temp, since none can belong to a live writer. A sweep failure is only
+logged:
 
 ```json
 {"version":1,"host":"db","run_id":"...","started":"...","finished":"...","exit_code":0,

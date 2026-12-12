@@ -47,21 +47,19 @@ makes visible:
 
 ## POL-020 - State that grows without bound
 
-- `.status.json.tmp-<uuid>` files a crash leaves between creation and rename are never
-  swept. No sweep is safe: a status file's writers are tied to one run lock only by a
-  config comment, so another writer's live temp cannot be told from a leftover, and an age
-  cut-off can still hit a suspended writer. Needs a reserved temp namespace and a lock on
-  the status directory.
 - `sql-backup.ps1` leaves a run-id-named `<db>.<run>.bak.partial` for every failed or killed
   attempt, so a database that keeps failing grows the stage per run. Removing one needs
-  evidence from SQL Server that its BACKUP has stopped.
-- Supervisor stdout reader: a protocol line has no length cap, the mpsc channel is
-  unbounded, and `drain()` empties the queue before the clock and interrupt are checked.
-  `WorkerResult.artifacts` has one reply per manifest artifact. A bounded frame and queue
-  would need a truncated frame to mark the report incomplete, and a full queue must not
-  deadlock the reader join.
-- Journal warnings (one per unreadable line) and preflight repository warnings are
-  buffered whole before `Diagnostics` caps them.
+  evidence from SQL Server that no BACKUP still writes it: visibility of every request on
+  the instance (`sys.dm_exec_requests` needs VIEW SERVER STATE, or VIEW SERVER PERFORMANCE
+  STATE from SQL Server 2022), a way to tie a request to the candidate file, and a
+  guarantee nothing reopens it after the check. Untestable without SQL Server.
+- `Journal::latest` builds one string per unreadable line before any compaction decision
+  (the compaction threshold grows with retained history, and compaction can be skipped or
+  fail). The preflight read-warning sink queues every repository warning, `RestRetry` and
+  `CacheWriteFailed` included, through probe, open and snapshot listing before
+  `Diagnostics` caps them. Fix shape: a bounded sample plus count in `latest`; counts
+  aggregated at the sink and the string-bearing warnings kept to a sample. A blocking
+  bounded channel there would deadlock (the receiver drains only after the calls return).
 
 (hodd-run, hodd-operator)
 

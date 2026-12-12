@@ -37,6 +37,92 @@ use diagnostics::Diagnostics;
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often the wait for the worker's output to end re-reads the console close deadline.
 const READER_POLL: Duration = Duration::from_millis(50);
+/// Longest worker protocol line kept, excluding its newline. The largest real line is the
+/// result, whose size follows the manifest's artifact count; a longer line is discarded
+/// as unreadable, which leaves the report incomplete.
+const FRAME_MAX: usize = 32 << 20;
+/// Decoded worker messages queued between the reader and the supervisor. With
+/// [`FRAME_MAX`] this bounds what the queue can hold at about 256 MiB of wire payload.
+const QUEUE: usize = 8;
+
+/// Reads the worker's newline-delimited messages into `tx` until end of file. Returns
+/// whether every line was read and decoded: only then can the absence of `started` prove
+/// the worker never reached the archive. A line over [`FRAME_MAX`] is skipped up to its
+/// own newline, so the next line is still read.
+fn read_worker_output(mut r: impl BufRead, tx: &mpsc::SyncSender<Msg>) -> bool {
+    // Longest prefix of an unreadable line echoed to the log.
+    const ECHO: usize = 200;
+    let mut clean = true;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut over = false;
+        let mut eof = false;
+        loop {
+            let avail = match r.fill_buf() {
+                Ok(avail) => avail,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Reaches status as a worker warning; the run outcome still depends
+                    // on what the worker reported before this.
+                    _ = tx.send(Msg::Warning {
+                        message: format!("reading worker output failed: {e}"),
+                    });
+                    return false;
+                }
+            };
+            if avail.is_empty() {
+                eof = true;
+                break;
+            }
+            let newline = avail.iter().position(|&b| b == b'\n');
+            let end = newline.unwrap_or(avail.len());
+            if !over {
+                if line.len() + end > FRAME_MAX {
+                    over = true;
+                    line.clear();
+                    line.shrink_to_fit();
+                } else {
+                    line.extend_from_slice(&avail[..end]);
+                }
+            }
+            r.consume(end + usize::from(newline.is_some()));
+            if newline.is_some() {
+                break;
+            }
+        }
+        if over {
+            clean = false;
+            log::warn!("worker wrote a line over {FRAME_MAX} bytes; discarded");
+        } else if !(eof && line.is_empty()) {
+            let text = line.strip_suffix(b"\r").unwrap_or(&line);
+            match serde_json::from_slice::<Msg>(text) {
+                Ok(m) => {
+                    if tx.send(m).is_err() {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    clean = false;
+                    let text = String::from_utf8_lossy(text);
+                    let end = text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .nth(ECHO)
+                        .unwrap_or(text.len());
+                    let more = if end < text.len() { " ..." } else { "" };
+                    log::warn!(
+                        "worker said something unreadable ({e}): {}{more}",
+                        &text[..end]
+                    );
+                }
+            }
+        }
+        if eof {
+            return clean;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Args {
@@ -1042,48 +1128,9 @@ impl Run<'_> {
             }
         };
         let stdout = child.take_stdout().expect("piped");
-        let (tx, rx) = mpsc::channel();
-        // Returns whether every line up to end of file was read and decoded: only then can
-        // the absence of `started` prove the worker never reached the archive.
-        let reader = thread::spawn(move || {
-            // Longest prefix of an unreadable line echoed to the log.
-            const ECHO: usize = 200;
-            let mut clean = true;
-            for line in BufReader::new(stdout).lines() {
-                let line = match line {
-                    Ok(line) => line,
-                    Err(e) => {
-                        // Reaches status as a worker warning; the run outcome still
-                        // depends on what the worker reported before this.
-                        _ = tx.send(Msg::Warning {
-                            message: format!("reading worker output failed: {e}"),
-                        });
-                        return false;
-                    }
-                };
-                match serde_json::from_str::<Msg>(&line) {
-                    Ok(m) => {
-                        if tx.send(m).is_err() {
-                            return false;
-                        }
-                    }
-                    Err(e) => {
-                        clean = false;
-                        let end = line
-                            .char_indices()
-                            .map(|(i, _)| i)
-                            .nth(ECHO)
-                            .unwrap_or(line.len());
-                        let more = if end < line.len() { " ..." } else { "" };
-                        log::warn!(
-                            "worker said something unreadable ({e}): {}{more}",
-                            &line[..end]
-                        );
-                    }
-                }
-            }
-            clean
-        });
+        // Bounded: a full queue stops the reader, which stops the worker at its next write.
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let reader = thread::spawn(move || read_worker_output(BufReader::new(stdout), &tx));
 
         let mut started = false;
         let mut fatal: Option<String> = None;
@@ -1135,18 +1182,25 @@ impl Run<'_> {
         };
         // Joining the reader waits for the worker's stdout to close, so only after a
         // confirmed exit, and never past a console close's grace.
+        // The wait drains too: a reader blocked on a full queue would never finish.
         let mut report_complete = false;
         if gone.is_ok() {
             while !reader.is_finished()
                 && interrupt::close_deadline().is_none_or(|c| Instant::now() < c)
             {
+                self.drain(&rx, &mut started, &mut fatal);
                 thread::sleep(READER_POLL);
             }
             if reader.is_finished() {
                 report_complete = reader.join().unwrap_or(false);
             }
         }
+        // After a join the queue has no producer and holds at most `QUEUE` messages, so
+        // this empties it. Otherwise the reader may still be running: what it has not
+        // queued is lost, `report_complete` stays false, and dropping the receiver makes
+        // a send it is blocked in fail so it exits.
         self.drain(&rx, &mut started, &mut fatal);
+        drop(rx);
         self.worker = Worker::from(gone);
 
         let settled = settle(&WorkerOutcome {
@@ -1242,8 +1296,10 @@ impl Run<'_> {
         if partial { Exit::Partial } else { Exit::Ok }
     }
 
+    /// Handles at most [`QUEUE`] queued messages, so a worker writing as fast as this
+    /// consumes cannot keep supervision from checking the clock and interrupts.
     fn drain(&mut self, rx: &Receiver<Msg>, started: &mut bool, fatal: &mut Option<String>) {
-        while let Ok(m) = rx.try_recv() {
+        for m in rx.try_iter().take(QUEUE) {
             match m {
                 Msg::Started {} => *started = true,
                 Msg::Warning { message } => self.diagnostics.warn(message),
@@ -1566,6 +1622,53 @@ mod diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_all(input: Vec<u8>, capacity: usize) -> (bool, Vec<Msg>) {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let r = BufReader::with_capacity(capacity, std::io::Cursor::new(input));
+        let clean = read_worker_output(r, &tx);
+        drop(tx);
+        (clean, rx.into_iter().collect())
+    }
+
+    #[test]
+    fn reader_decodes_lines_and_an_unterminated_last_one() {
+        let warning = Msg::Warning {
+            message: "w".into(),
+        };
+        let input = format!(
+            "{}\r\n{}",
+            serde_json::to_string(&Msg::Started {}).unwrap(),
+            serde_json::to_string(&warning).unwrap()
+        )
+        .into_bytes();
+        for capacity in [3, 8192] {
+            let (clean, msgs) = read_all(input.clone(), capacity);
+            assert!(clean);
+            assert!(
+                matches!(msgs[..], [Msg::Started {}, Msg::Warning { .. }]),
+                "{msgs:?}"
+            );
+        }
+        let (clean, msgs) = read_all(b"not json\n".to_vec(), 8192);
+        assert!(!clean);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn reader_skips_an_over_long_line_and_reads_the_next() {
+        let started = serde_json::to_string(&Msg::Started {}).unwrap();
+        let mut input = vec![b'x'; FRAME_MAX + 1];
+        input.push(b'\n');
+        input.extend_from_slice(started.as_bytes());
+        input.push(b'\n');
+        // Small reads cross the cap mid-buffer; a large one holds the next line too.
+        for capacity in [4096, FRAME_MAX * 2] {
+            let (clean, msgs) = read_all(input.clone(), capacity);
+            assert!(!clean);
+            assert!(matches!(msgs[..], [Msg::Started {}]), "{msgs:?}");
+        }
+    }
 
     #[test]
     fn status_warnings_are_capped_with_an_omitted_count() {

@@ -411,6 +411,18 @@ impl Config {
         raw.repository.password_file =
             resolve_config_path(config_dir, &raw.repository.password_file)
                 .context("[repository] password-file")?;
+        for (key, file) in [
+            ("[status] file", &status_file),
+            ("[repository] password-file", &raw.repository.password_file),
+        ] {
+            if crate::status::is_reserved_name(file) {
+                bail!(
+                    "{key}: names beginning with `{}` are reserved for the status lock and temporaries: {}",
+                    crate::status::RESERVED_PREFIX,
+                    file.display()
+                );
+            }
+        }
         let mut repository_location =
             RepoLocation::parse(&raw.repository.url).context("[repository] url")?;
         let relative = match &repository_location {
@@ -673,6 +685,28 @@ file = "reports/status.json"
         );
         assert_eq!(c.hooks[0].command.args()[0], "relative-argument");
         assert_eq!(c.hooks[1].command.program(), "pwsh");
+    }
+
+    #[test]
+    fn status_lock_namespace_is_reserved() {
+        let dir = std::env::current_dir().unwrap().join("example");
+        let base = r#"
+[repository]
+url = "rest:https://example.com/repo"
+password-file = "PASSWORD"
+
+[backup]
+paths = ['C:\']
+"#;
+        for (password, status) in [
+            (".hodd-status.lock", "status.json"),
+            ("password", ".HODD-STATUS.tmp-x"),
+        ] {
+            let text =
+                base.replace("PASSWORD", password) + &format!("\n[status]\nfile = \"{status}\"\n");
+            let err = Config::parse(&text, &dir.join("hodd.toml")).unwrap_err();
+            assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+        }
     }
 
     #[test]
