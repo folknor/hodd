@@ -8,7 +8,9 @@
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -319,15 +321,14 @@ pub fn run(
         }
         cmd.args(args)
             .current_dir(&run_dir)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(log)
             .env(ENV_HODD_RUN_ID, run_id)
             .env(ENV_HODD_PHASE, phase(hook.when))
             .env(ENV_HODD_RESULT, result);
         if let Some(m) = &manifest_path {
             cmd.env(ENV_HODD_MANIFEST, m);
         }
+        #[cfg(not(windows))]
+        cmd.stdin(Stdio::null()).stdout(stdout).stderr(log);
         // Checked first: an interrupt observed before the spawn is a skip, not a failed
         // hook, even when the budget also ran out meanwhile.
         if crate::interrupt::requested() {
@@ -338,16 +339,19 @@ pub fn run(
         }
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
         // a service, such as a SQL Server BACKUP, is not cancelled.
-        let child = match platform::spawn_contained(&mut cmd, HOOK_REAP_TIMEOUT) {
+        #[cfg(windows)]
+        let child = platform::spawn_hook(&cmd, &stdout, &log);
+        #[cfg(not(windows))]
+        let child = platform::spawn_contained(&mut cmd, HOOK_REAP_TIMEOUT);
+        let child = match child {
             Ok(child) => child,
             Err(e) => {
                 let error = anyhow!(e.error).context(format!("starting `{program}`"));
                 return Err(stop_error(error, e.gone));
             }
         };
-        // A console close stops the hook here, and the reap behind `supervise` (as behind
-        // `spawn_contained`) clamps HOOK_REAP_TIMEOUT to the close deadline, the same path
-        // the worker takes; hooks need no close handling of their own.
+        // A console close stops the hook here. The shared reap path clamps
+        // HOOK_REAP_TIMEOUT to the close deadline, just as it does for the worker.
         let status = match child.supervise(start, limit, HOOK_REAP_TIMEOUT, || {}) {
             ChildOutcome::Exited(status, _) => status,
             ChildOutcome::Stopped { reason, gone } => {

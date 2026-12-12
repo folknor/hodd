@@ -4,9 +4,7 @@
 //! kills when supervision ends:
 //!
 //! - Windows: a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, whose non-inheritable
-//!   handle the supervisor owns. The worker is assigned at process creation. Hooks
-//!   start suspended and are assigned before they are resumed. A supervisor crash
-//!   between hook creation and assignment can leave a suspended hook behind.
+//!   handle the supervisor owns. Workers and hooks join their jobs at process creation.
 //! - Unix: a new process group led by the child, killed with `SIGKILL`. Descendants that
 //!   leave the group (`setsid`, `setpgid`) escape. A supervisor crash sends the group no
 //!   signal; on Linux the direct child alone gets a parent-death `SIGKILL`.
@@ -18,8 +16,10 @@
 use std::io;
 use std::path::Path;
 #[cfg(not(windows))]
+use std::process::Command;
+use std::process::ExitStatus;
+#[cfg(not(windows))]
 use std::process::{Child, ChildStdin, ChildStdout};
-use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -72,27 +72,19 @@ pub struct ContainedChild {
     group: Group,
 }
 
-/// Spawns `cmd` with the child and its descendants contained (module docs). Sets the
-/// command's Windows creation flags and Unix process group, replacing any set before.
+/// Spawns `cmd` with the child and its descendants contained (module docs).
+#[cfg(not(windows))]
 pub fn spawn_contained(
     cmd: &mut Command,
     reap_timeout: Duration,
 ) -> Result<ContainedChild, SpawnError> {
     prepare(cmd);
-    #[cfg(windows)]
-    let spawn = {
-        let _guard = win::lock_spawn();
-        cmd.spawn()
-    };
-    #[cfg(not(windows))]
     let spawn = cmd.spawn();
     let child = spawn.map_err(|error| SpawnError {
         error,
         gone: Ok(ChildGone(())),
     })?;
     let group = Group::adopt(&child);
-    #[cfg(windows)]
-    let child = Child::from_hook(child);
     let mut child = child;
     match group {
         Ok(group) => Ok(ContainedChild { child, group }),
@@ -122,6 +114,18 @@ pub fn spawn_worker(exe: &Path, reap_timeout: Duration) -> Result<ContainedChild
             .stderr(Stdio::inherit());
         spawn_contained(&mut cmd, reap_timeout)
     }
+}
+
+#[cfg(windows)]
+pub fn spawn_hook(
+    cmd: &std::process::Command,
+    stdout: &std::fs::File,
+    stderr: &std::fs::File,
+) -> Result<ContainedChild, SpawnError> {
+    win::spawn_hook(cmd, stdout, stderr).map_err(|error| SpawnError {
+        error,
+        gone: Ok(ChildGone(())),
+    })
 }
 
 impl ContainedChild {
@@ -524,12 +528,6 @@ impl Group {
     }
 }
 
-#[cfg(windows)]
-fn prepare(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
-}
-
 /// Windows keeps the exit status in the process handle, so observing the exit
 /// here pins nothing that matters; the job handle names the group.
 #[cfg(windows)]
@@ -624,13 +622,14 @@ pub fn machine_host_name() -> std::io::Result<String> {
 mod win {
     //! Unproven until run on Windows.
 
-    use std::ffi::c_void;
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::fs::File;
     use std::io::{self, PipeReader, PipeWriter};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::ExitStatusExt;
-    use std::path::Path;
-    use std::process::{Child as StdChild, ExitStatus};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -644,9 +643,11 @@ mod win {
     };
     use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GetWindowsDirectoryW,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -657,8 +658,7 @@ mod win {
     };
 
     // Serialize hodd's spawns while their temporary inheritable stdio handles exist.
-    // Command also has a private std lock.
-    pub(super) fn lock_spawn() -> MutexGuard<'static, ()> {
+    fn lock_spawn() -> MutexGuard<'static, ()> {
         static SPAWN: Mutex<()> = Mutex::new(());
         SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -676,14 +676,6 @@ mod win {
     }
 
     impl Child {
-        pub(super) fn from_hook(child: StdChild) -> Self {
-            Self {
-                process: child.into(),
-                stdin: None,
-                stdout: None,
-            }
-        }
-
         pub(super) fn kill(&mut self) -> io::Result<()> {
             // SAFETY: live process handle. The caller confirms exit independently.
             if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
@@ -760,15 +752,315 @@ mod win {
     }
 
     pub(super) fn spawn_worker(exe: &Path) -> io::Result<super::ContainedChild> {
-        let path: Vec<u16> = exe.as_os_str().encode_wide().collect();
-        let mut command = Vec::with_capacity(path.len() + 10);
-        command.push(u16::from(b'"'));
-        command.extend_from_slice(&path);
-        command.extend("\" worker".encode_utf16());
-        command.push(0);
-        let mut application = path;
-        application.push(0);
+        let application = wide_string(exe.as_os_str())?;
+        let command = command_line(exe.as_os_str(), [OsStr::new("worker")])?;
+        // The supervisor writes the job synchronously and reads output on its own
+        // thread, so neither stream needs overlapped I/O.
+        let (stdin_read, stdin) = io::pipe()?;
+        let (stdout, stdout_write) = io::pipe()?;
+        // SAFETY: GetStdHandle borrows the process standard error handle.
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let mut child = spawn_in_job(
+            &application,
+            command,
+            None,
+            None,
+            [
+                stdin_read.as_raw_handle(),
+                stdout_write.as_raw_handle(),
+                stderr,
+            ],
+        )
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("creating worker in its job: {error}"))
+        })?;
+        child.child.stdin = Some(stdin);
+        child.child.stdout = Some(stdout);
+        Ok(child)
+    }
 
+    pub(super) fn spawn_hook(
+        cmd: &Command,
+        stdout: &File,
+        stderr: &File,
+    ) -> io::Result<super::ContainedChild> {
+        let (application, command) = hook_command_line(cmd)?;
+        let mut vars: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect();
+        // The hook allowlist and context variable names are all ASCII.
+        vars.sort_unstable_by_key(|(key, _)| key.to_ascii_uppercase());
+        let mut environment = Vec::new();
+        for (key, value) in vars {
+            let mut entry = wide_string(key)?;
+            entry.pop();
+            environment.extend(entry);
+            environment.push(u16::from(b'='));
+            environment.extend(wide_string(value)?);
+        }
+        if environment.is_empty() {
+            environment.push(0);
+        }
+        environment.push(0);
+        let cwd = cmd.get_current_dir().map(user_path).transpose()?;
+        let stdin = File::open(r"\\.\NUL")?;
+        spawn_in_job(
+            &application,
+            command,
+            Some(&environment),
+            cwd.as_deref(),
+            [
+                stdin.as_raw_handle(),
+                stdout.as_raw_handle(),
+                stderr.as_raw_handle(),
+            ],
+        )
+    }
+
+    fn wide_string(value: &OsStr) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<_> = value.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn user_path(path: &Path) -> io::Result<Vec<u16>> {
+        // CreateProcess uses a DOS path for the current directory. Strip a
+        // verbatim prefix only if normalizing the result preserves its spelling.
+        use std::path::{Component, Prefix};
+        let original = wide_string(path.as_os_str())?;
+        let candidate = match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(_) => {
+                    Some(OsString::from_wide(&original[4..original.len() - 1]))
+                }
+                Prefix::VerbatimUNC(..) => {
+                    let mut wide = original.clone();
+                    wide[6] = u16::from(b'\\');
+                    Some(OsString::from_wide(&wide[6..wide.len() - 1]))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(candidate) = candidate
+            && std::path::absolute(&candidate)
+                .is_ok_and(|absolute| absolute.as_os_str() == candidate)
+        {
+            return wide_string(&candidate);
+        }
+        Ok(original)
+    }
+
+    fn system_directory(
+        get: unsafe extern "system" fn(*mut u16, u32) -> u32,
+    ) -> io::Result<PathBuf> {
+        let mut wide = vec![0; 260];
+        loop {
+            let size = u32::try_from(wide.len()).map_err(io::Error::other)?;
+            // SAFETY: the buffer has room for size UTF-16 code units.
+            let len = unsafe { get(wide.as_mut_ptr(), size) };
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len < size {
+                return Ok(PathBuf::from(OsString::from_wide(&wide[..len as usize])));
+            }
+            wide.resize(len as usize, 0);
+        }
+    }
+
+    fn resolve_hook_program(cmd: &Command) -> io::Result<PathBuf> {
+        let program = Path::new(cmd.get_program());
+        let name = cmd.get_program().as_encoded_bytes();
+        if name.is_empty() || name.ends_with(b"/") || name.ends_with(b"\\") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "program path has no file name",
+            ));
+        }
+        if name.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"));
+        }
+        if name.iter().any(|unit| matches!(unit, b'/' | b'\\')) {
+            if !name
+                .last_chunk::<4>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+            {
+                let mut exe = program.as_os_str().to_owned();
+                exe.push(".exe");
+                let exe = PathBuf::from(exe);
+                if exe.symlink_metadata().is_ok() {
+                    return std::path::absolute(exe);
+                }
+            }
+            return std::path::absolute(program);
+        }
+
+        // Match Command's lookup order. The hook's allowlisted PATH is normally
+        // the parent PATH, but it is searched before the application directory.
+        let child_path = cmd
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, value)| value);
+        let parent_path = std::env::var_os("PATH");
+        let app_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
+        let dirs = child_path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .chain(app_dir)
+            .chain(system_directory(GetSystemDirectoryW).ok())
+            .chain(system_directory(GetWindowsDirectoryW).ok())
+            .chain(
+                parent_path
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(std::env::split_paths),
+            );
+        let mut name_with_extension = program.to_owned();
+        if !name.contains(&b'.') {
+            name_with_extension.set_extension("exe");
+        }
+        dirs.filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(&name_with_extension))
+            .find(|path| path.symlink_metadata().is_ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "program not found"))
+            .and_then(std::path::absolute)
+    }
+
+    fn hook_command_line(cmd: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
+        let program = resolve_hook_program(cmd)?;
+        let application = user_path(&program)?;
+        if program
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+        {
+            let shell = system_directory(GetSystemDirectoryW)?.join("cmd.exe");
+            return Ok((user_path(&shell)?, batch_command_line(&application, cmd)?));
+        }
+        Ok((
+            application,
+            command_line(cmd.get_program(), cmd.get_args())?,
+        ))
+    }
+
+    // Match Command's native argv quoting. Backslashes are special only before
+    // a double quote, including the closing quote added around an argument.
+    fn command_line<'a>(
+        program: &OsStr,
+        args: impl IntoIterator<Item = &'a OsStr>,
+    ) -> io::Result<Vec<u16>> {
+        const QUOTE: u16 = b'"' as u16;
+        const SLASH: u16 = b'\\' as u16;
+        let mut command = vec![QUOTE];
+        command.extend(program.encode_wide());
+        command.push(QUOTE);
+        for arg in args {
+            command.push(u16::from(b' '));
+            let wide = wide_string(arg)?;
+            let quoted = arg.is_empty()
+                || arg
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|b| matches!(b, b' ' | b'\t'));
+            if quoted {
+                command.push(QUOTE);
+            }
+            let mut slashes = 0;
+            for &unit in &wide[..wide.len() - 1] {
+                match unit {
+                    SLASH => slashes += 1,
+                    QUOTE => {
+                        command.extend(std::iter::repeat_n(SLASH, slashes + 1));
+                        slashes = 0;
+                    }
+                    _ => slashes = 0,
+                }
+                command.push(unit);
+            }
+            if quoted {
+                command.extend(std::iter::repeat_n(SLASH, slashes));
+                command.push(QUOTE);
+            }
+        }
+        command.push(0);
+        Ok(command)
+    }
+
+    // Command also accepts batch files as the program. Keep its cmd.exe
+    // switches and escaping for those hooks, separate from native argv quoting.
+    fn batch_command_line(script: &[u16], cmd: &Command) -> io::Result<Vec<u16>> {
+        const QUOTE: u16 = b'"' as u16;
+        const SLASH: u16 = b'\\' as u16;
+        let script = script.strip_suffix(&[0]).unwrap_or(script);
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if script
+            .iter()
+            .any(|&c| c == QUOTE || c == u16::from(b'^') || c == u16::from(b'%'))
+            || script.last() == Some(&SLASH)
+        {
+            return Err(invalid("invalid batch script path"));
+        }
+        let mut line: Vec<u16> = "cmd.exe /e:ON /v:OFF /d /c \"\"".encode_utf16().collect();
+        line.extend_from_slice(script);
+        line.push(QUOTE);
+        for arg in cmd.get_args() {
+            let bytes = arg.as_encoded_bytes();
+            if bytes.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+                return Err(invalid("invalid batch script argument"));
+            }
+            let quoted = arg.is_empty()
+                || bytes.ends_with(b"\\")
+                || arg.to_string_lossy().chars().any(|c| {
+                    c.is_control()
+                        || (c.is_ascii()
+                            && !c.is_ascii_alphanumeric()
+                            && !r"#$*+-./:?@\_".contains(c))
+                });
+            line.push(u16::from(b' '));
+            if quoted {
+                line.push(QUOTE);
+            }
+            let mut slashes = 0;
+            for unit in arg.encode_wide() {
+                match unit {
+                    SLASH => slashes += 1,
+                    QUOTE => {
+                        line.extend(std::iter::repeat_n(SLASH, slashes));
+                        line.push(QUOTE);
+                        slashes = 0;
+                    }
+                    _ => {
+                        if unit == u16::from(b'%') {
+                            // An empty cmd.exe substring expansion protects the literal percent.
+                            line.extend("%%cd:~,".encode_utf16());
+                        }
+                        slashes = 0;
+                    }
+                }
+                line.push(unit);
+            }
+            if quoted {
+                line.extend(std::iter::repeat_n(SLASH, slashes));
+                line.push(QUOTE);
+            }
+        }
+        line.extend([QUOTE, 0]);
+        Ok(line)
+    }
+
+    fn spawn_in_job(
+        application: &[u16],
+        mut command: Vec<u16>,
+        environment: Option<&[u16]>,
+        cwd: Option<&[u16]>,
+        stdio: [HANDLE; 3],
+    ) -> io::Result<super::ContainedChild> {
         let group = create_job()?;
         let jobs = [group.job];
         let mut size = 0;
@@ -802,15 +1094,10 @@ mod win {
             return Err(io::Error::last_os_error());
         }
 
-        // The supervisor writes the job synchronously and reads output on its own
-        // thread, so neither stream needs overlapped I/O.
-        let (stdin_read, stdin) = io::pipe()?;
-        let (stdout, stdout_write) = io::pipe()?;
         let _guard = lock_spawn();
-        let child_stdin = inheritable(stdin_read.as_raw_handle())?;
-        let child_stdout = inheritable(stdout_write.as_raw_handle())?;
-        // SAFETY: GetStdHandle borrows the process standard error handle.
-        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let [stdin, stdout, stderr] = stdio;
+        let child_stdin = inheritable(stdin)?;
+        let child_stdout = inheritable(stdout)?;
         let child_stderr = if stderr.is_null() || stderr == INVALID_HANDLE_VALUE {
             None
         } else {
@@ -839,18 +1126,14 @@ mod win {
                 null(),
                 1,
                 CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                null(),
-                null(),
+                environment.map_or(null(), |block| block.as_ptr().cast()),
+                cwd.map_or(null(), <[u16]>::as_ptr),
                 (&raw const startup).cast(),
                 &raw mut process,
             )
         } == 0
         {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("creating worker in its job: {error}"),
-            ));
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: successful process creation returns two fresh owned handles.
         let (process, _thread) = unsafe {
@@ -862,8 +1145,8 @@ mod win {
         Ok(super::ContainedChild {
             child: Child {
                 process,
-                stdin: Some(stdin),
-                stdout: Some(stdout),
+                stdin: None,
+                stdout: None,
             },
             group,
         })
@@ -881,27 +1164,6 @@ mod win {
     }
 
     impl Group {
-        /// Assigns the suspended child to a new job, then resumes it.
-        pub(super) fn adopt(child: &StdChild) -> std::io::Result<Self> {
-            let group = create_job()?;
-            // SAFETY: both handles are live.
-            if unsafe { AssignProcessToJobObject(group.job, child.as_raw_handle()) } == 0 {
-                let error = std::io::Error::last_os_error();
-                let message = if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    format!(
-                        "AssignProcessToJobObject failed: {error}. If the child inherited a job, \
-                         assigning it to hodd's containment job requires nested jobs \
-                         (Windows Server 2012 or later)"
-                    )
-                } else {
-                    format!("AssignProcessToJobObject failed: {error}")
-                };
-                return Err(std::io::Error::new(error.kind(), message));
-            }
-            resume(child)?;
-            Ok(group)
-        }
-
         pub(super) fn kill(&mut self) {
             if !self.job.is_null() {
                 // SAFETY: the job handle is owned and closed once. Closing terminates the job.
@@ -912,91 +1174,6 @@ mod win {
 
         /// The job handle names the group, so there is nothing to go stale.
         pub(super) fn disarm(&mut self) {}
-    }
-
-    /// Resumes the primary thread of a child created suspended. The fresh process has
-    /// exactly one thread; anything else is refused rather than guessed at.
-    fn resume(child: &StdChild) -> std::io::Result<()> {
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        };
-        use windows_sys::Win32::System::Threading::{
-            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
-            THREAD_SUSPEND_RESUME,
-        };
-
-        let pid = child.id();
-        // SAFETY: the thread snapshot ignores the process id argument.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
-        }
-        let size = u32::try_from(size_of::<THREADENTRY32>()).unwrap_or(u32::MAX);
-        // SAFETY: zeroed POD with its size set, as Thread32First requires.
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = size;
-        let mut threads = Vec::new();
-        // SAFETY: open snapshot, valid entry.
-        let mut ok = unsafe { Thread32First(snap, &raw mut entry) };
-        while ok != 0 {
-            // Entries shorter than the owner field cannot be attributed.
-            let owner_end =
-                std::mem::offset_of!(THREADENTRY32, th32OwnerProcessID) + size_of::<u32>();
-            if entry.dwSize as usize >= owner_end && entry.th32OwnerProcessID == pid {
-                threads.push(entry.th32ThreadID);
-            }
-            entry.dwSize = size;
-            // SAFETY: as above.
-            ok = unsafe { Thread32Next(snap, &raw mut entry) };
-        }
-        let end = std::io::Error::last_os_error();
-        // SAFETY: snapshot handle owned, closed once.
-        unsafe { CloseHandle(snap) };
-        if end.raw_os_error().map(i32::cast_unsigned)
-            != Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES)
-        {
-            return Err(std::io::Error::new(
-                end.kind(),
-                format!("enumerating threads: {end}"),
-            ));
-        }
-        let [tid] = threads[..] else {
-            return Err(std::io::Error::other(format!(
-                "expected one thread in the suspended child, found {}",
-                threads.len()
-            )));
-        };
-        // SAFETY: plain call; the handle is checked and closed below.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
-                0,
-                tid,
-            )
-        };
-        if thread.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        // The thread id could have been reused if the child died since the snapshot.
-        // SAFETY: live thread handle.
-        let result = if unsafe { GetProcessIdOfThread(thread) } != pid {
-            Err(std::io::Error::other(
-                "the child's thread changed owner before resume",
-            ))
-        } else {
-            // SAFETY: live thread handle with resume rights.
-            match unsafe { ResumeThread(thread) } {
-                1 => Ok(()),
-                u32::MAX => Err(std::io::Error::last_os_error()),
-                n => Err(std::io::Error::other(format!(
-                    "unexpected suspend count {n} on the child's thread"
-                ))),
-            }
-        };
-        // SAFETY: owned thread handle, closed once.
-        unsafe { CloseHandle(thread) };
-        result
     }
 
     fn create_job() -> std::io::Result<Group> {
