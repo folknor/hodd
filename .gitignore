@@ -1,4 +1,11 @@
-/research/
+/data/
+.brokkr
+research
 # Downloaded stock restic/rest-server releases used by the interop integration test.
-/interop-bin/
-/target/
+interop-bin
+target
+.claude
+.codex
+.plans
+.maki
+.agents

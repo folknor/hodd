@@ -1,0 +1,144 @@
+# hodd
+
+Backs up servers to a restic repository on a rest-server. hodd only writes backups;
+listing, checking, restoring and pruning are done with stock `restic` (for now).
+
+It is built for Windows: VSS shadow copies and writers, Windows ACLs and extended
+attributes, a SQL Server hook, a scheduled task. It also runs on Linux, which is where it
+is developed and tested, but there it reads live files (no snapshots), records mode,
+owner and times but not extended attributes or ACLs, and has no scheduling of its own.
+
+Not ready for production use.
+
+## Install
+
+On each server (PowerShell 7.1 or later):
+
+1. Copy `hodd.exe` to `C:\Program Files\hodd\hodd.exe`.
+2. Create `C:\ProgramData\hodd\`, readable only by SYSTEM and Administrators.
+3. On SQL Server hosts, copy `hooks\sql-backup.ps1` to `C:\ProgramData\hodd\hooks\`.
+
+## Configure
+
+`C:\ProgramData\hodd\hodd.toml`:
+
+```toml
+version = 1                      # config format; a hodd that changes it refuses old files
+
+[repository]
+url = "rest:https://speilegg.example.ts.net:8000/db/"   # one repository per server
+password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
+password-format = "dpapi"
+host = "db"                      # snapshot host name; pick one and never change it
+
+[backup]
+paths = ['C:\', 'D:\Shares\Timpex']
+vss = "required"                 # required | preferred | off
+vss-writers = "strict"           # strict | lenient | ["SqlServerWriter", ...]
+max-runtime = "6h"
+no-start-after = "04:00-07:00"   # the prune window; see Maintenance
+
+[exclude]
+presets = ["windows-system", "user-caches", "onedrive", "pst", "sql-data"]
+globs = ['D:\Timpex\Temp\**']
+if-present = [".nobackup"]
+larger-than = "50GiB"
+
+[[hook]]                         # SQL Server hosts only
+name = "sql-copy-only"
+when = "before-snapshot"
+command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
+           '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1',
+           '-Instance', '.', '-Stage', 'D:\HoddStage\sql']
+timeout = "1h"
+on-failure = "abort"
+manifest = true
+
+[status]
+file = 'C:\ProgramData\hodd\status.json'
+event-log = true
+```
+
+The SQL hook writes `COPY_ONLY` backups of every online user database to `-Stage` before
+the snapshot. SYSTEM must be sysadmin on the instance, and the SQL Server service account
+must be able to write to the stage folder.
+
+## Set up
+
+Elevated pwsh:
+
+```powershell
+$h = 'C:\Program Files\hodd\hodd.exe'; $c = 'C:\ProgramData\hodd\hodd.toml'
+
+& $h password set --config $c       # prompts; writes the DPAPI password file
+& $h init --config $c               # creates the repository, once per server
+& $h check-config --config $c       # config, host, roots, password, compiled excludes
+& $h check-config --config $c 'C:\some\path'   # is this path excluded?
+& $h vss-test --config $c           # create and abort a shadow copy, list VSS writers
+& $h backup --config $c --dry-run   # read everything, write nothing
+& $h backup --config $c
+```
+
+Keep a copy of the repository password off the server. Without it the backups cannot be
+read.
+
+## Schedule
+
+Elevated pwsh:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File ps\register-task.ps1 -At 22:00
+```
+
+This registers a daily task running as SYSTEM, plus hodd's event log source. Re-run it
+after raising `max-runtime`; until then, backups refuse to start.
+
+## Check
+
+```powershell
+& $h status --config $c                  # last run
+& $h status --config $c --max-age 24h    # fails unless a complete backup is under 24h old
+& $h snapshots --config $c
+```
+
+Details of each run are in `status.json` and the Application event log.
+
+## Restore
+
+With stock restic, from any machine that can reach the repository:
+
+```bash
+export RESTIC_REPOSITORY=rest:https://speilegg.example.ts.net:8000/db/
+export RESTIC_PASSWORD_FILE=~/db.pw
+restic snapshots
+restic ls latest
+restic restore latest --target /restore --include '/C/Users/x/Documents'
+```
+
+restic shows Windows paths as `/C/...`.
+
+## Maintenance
+
+hodd does not take repository locks yet, so `restic forget --prune` must never run while a
+backup does. Prune only inside the maintenance window, with rest-server stopped;
+`no-start-after` keeps hodd from starting during that window. `restic check` verifies the
+repository.
+
+## Upgrade
+
+There is no service. Replace `hodd.exe` while no backup is running, then run
+`check-config`.
+
+## Acknowledgements
+
+- [restic](https://restic.net/) defines the repository format hodd writes, and restic and
+  [rest-server](https://github.com/restic/rest-server) do everything hodd does not.
+- `crates/hodd-repo` is a hard fork of [rustic](https://github.com/rustic-rs)'s
+  `rustic_core` and `rustic_backend`, with `rustic_cdc`'s Rabin chunker in-tree. Its
+  README records the upstream versions and every change since.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
+`crates/hodd-repo` keeps rustic's licences in its own directory.

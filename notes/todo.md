@@ -38,6 +38,11 @@ lint-checked from Linux; nothing has run on Windows.
   type and shard levels: refused or skipped, never followed.
 - A worker stalled before reading an oversized job on stdin: the soft deadline and
   Ctrl-C terminate and reap it.
+- `register-task.ps1` under pwsh 7.1: `EventLog.CreateEventSource` registers the .NET
+  runtime's message file, assumed to show the insertion string (hodd's status JSON) for
+  every event id the way `EventLogMessages.dll` did under Windows PowerShell; check the
+  Event Viewer shows the JSON and not "description cannot be found", and again after a
+  PowerShell upgrade.
 - Hook launch inside the job (same `CreateProcessW` path as the worker): compare
   PowerShell's raw command line and parsed arguments with the old launcher (spaces,
   empty arguments, quotes, trailing backslashes, Unicode); stdout and stderr reach the
@@ -72,21 +77,43 @@ old code; the `write-l4` agent only writes the replacement and uses it.
 
 Steps 1 to 3 are done.
 
-4. `globset`, `rand`, `uuid`, `tempfile` and `proptest` are done. `jiff`, `clap` and
-   `toml` are undecided: the owner has not settled on replacing them.
+4. `globset`, `rand`, `uuid`, `tempfile` and `proptest` are done. `jiff` and `toml`
+   stay: time-zone and offset handling is where a replacement would go subtly wrong,
+   and config parsing runs once per process. At most, check whether `jiff`'s bundled
+   tz database can give way to the system's. `clap` is undecided.
+5. REST transport, agreed but not scheduled. `reqwest` alone brings 73 exclusive crates,
+   a tokio runtime among them, for blocking HTTP/1.1 to one rest-server, and pack
+   upload to the NAS is the real bottleneck: streaming packs without flattening,
+   connection reuse, retry and timeout behaviour under hodd's control, lower worker
+   memory. Before writing a client, look for a lighter blocking HTTP/1.1 crate that
+   works with rustls and graviola and does not pull in tokio or hyper; adopting one may
+   beat owning the code. Either way the order is: a `write-l2` REST bench first (a
+   loopback rest-server from `interop-bin/`, unshaped and with a bandwidth and RTT
+   cap), then a `write-l2` parity tool against today's reqwest client (the existing
+   hostile-response REST tests are its base), then the client or the swap, on
+   `write-l4` if written in-tree. Preserve redirect credential scope, framing,
+   deadlines, retry rules, ranges, streaming and append-only behaviour. Evaluate
+   `bytes` with it. Proxies and HTTP/2 are not needed.
 
-Steps 5 and 6 are undecided; they may not happen at all.
-
-5. REST transport (`write-l4`): replace `reqwest` (73 exclusive crates) on the existing
-   TLS stack. Preserve redirect credential scope, framing, deadlines, retry rules,
-   ranges, streaming, append-only behavior. Evaluate `bytes` with it.
-6. Compression and crypto last (`write-l4`). Primitive changes need known-answer tests
-   and stock restic interop.
+6. Compression and crypto: keep the codec and the primitives. `mzstd` is already a safe
+   Rust port with no C, its state reuse is done, a compatible rewrite is tens of
+   thousands of lines behind a decoder that faces hostile input, and zstd is not the
+   bottleneck against the NAS link. The RustCrypto AES, CTR, Poly1305 and SHA-256 crates
+   are constant-time and hardware-accelerated; a second implementation buys little and
+   fails silently. Two narrow items instead, both `write-l2`:
+   - In-tree scrypt over the existing salsa20 and PBKDF2 pieces (a few hundred lines),
+     so its password-derived work buffers are wiped and concurrent opens can be
+     memory-bounded. The `scrypt` crate frees them unwiped today. Verify against the
+     published test vectors and restic key files.
+   - Profile the per-chunk hash, compress, encrypt and MAC passes on the pipeline bench
+     and see whether fusing or batching them at hodd's call sites pays; no new
+     primitives.
+   Worth checking first: whether graviola, already the TLS provider, exposes raw AES and
+   SHA-256 in a form restic's format can use, which would let RustCrypto crates go
+   without hodd owning any primitive.
 
 Open laterals:
 
-- `scrypt` keeps password-derived work buffers without wiping them; only owning the
-  KDF (step 6) fixes that.
 - The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
   --hotpath` refuses it.
 

@@ -1,9 +1,8 @@
 # Registers the scheduled task that runs `hodd backup` as SYSTEM, and hodd's event log
-# source in the Application log. Run elevated in Windows PowerShell 5.1 (the
-# ScheduledTasks module and New-EventLog ship with it). Idempotent: re-running replaces the
-# task with the given settings.
+# source in the Application log. Run elevated in PowerShell 7.1 or later. Idempotent:
+# re-running replaces the task with the given settings.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 22:00
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 22:00
 #
 # The task's command line holds only the exe, the config path and the task time limit: no
 # secrets (event 4688 logs command lines). The password file is read by hodd under the
@@ -24,6 +23,7 @@
 #
 # Unproven until run on Windows.
 
+#Requires -Version 7.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]
 param(
@@ -107,9 +107,11 @@ Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `
 Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limit"
 Write-Host 'the limit does not follow config edits: runs refuse to start after max-runtime outgrows it, until this script is re-run'
 
-# Event source for `[status] event-log = true`. New-EventLog registers
-# EventLogMessages.dll as the message file, whose text for every event id is the
-# insertion string, so hodd's status JSON shows up as the message.
+# Event source for `[status] event-log = true`. PowerShell 7 has no New-EventLog;
+# EventLog.CreateEventSource registers the .NET runtime's event message file, whose text
+# for every event id is the insertion string, so hodd's status JSON shows up as the
+# message. That file lives in the PowerShell installation; if an upgrade moves it, the
+# Event Viewer shows "description cannot be found" until the source is re-created.
 # The source name comes from hodd itself so the two cannot drift apart.
 $sourceOutput = & $Exe check-config --config $Config --event-source
 if ($LASTEXITCODE -ne 0) { throw "hodd check-config --event-source failed ($LASTEXITCODE)" }
@@ -120,9 +122,9 @@ if ([System.Diagnostics.EventLog]::SourceExists($source)) {
     # name under another log would take hodd's events there, so refuse rather than guess.
     $log = [System.Diagnostics.EventLog]::LogNameFromSourceName($source, '.')
     if ($log -ne 'Application') {
-        throw "event source $source is registered under the $log log, not Application; remove it (Remove-EventLog -Source $source) and re-run"
+        throw "event source $source is registered under the $log log, not Application; remove it ([System.Diagnostics.EventLog]::DeleteEventSource('$source')) and re-run"
     }
 } else {
-    New-EventLog -LogName Application -Source $source
+    [System.Diagnostics.EventLog]::CreateEventSource($source, 'Application')
     Write-Host "registered event source $source (Application log)"
 }
