@@ -370,14 +370,13 @@ impl Harness {
                     source.probe.saw(Event::FilePanicInjected),
                     "file worker panic was not injected"
                 );
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                ensure!(
+                    payload.downcast_ref::<&str>() == Some(&FILE_PANIC),
+                    "unexpected file worker panic payload"
+                );
                 writeln!(
                     io::stdout().lock(),
-                    "  file worker panic propagated to the backup caller: {}",
-                    message.unwrap_or("<non-string payload>")
+                    "  file worker panic propagated to the backup caller: {FILE_PANIC}"
                 )?;
                 Ok(Err(ArchiveFailure::Panicked))
             }

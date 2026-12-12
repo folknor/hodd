@@ -1,9 +1,9 @@
 # Benchmarking hodd
 
-Measure the existing pariter pipelines before replacing the scheduler. Use the
-same fixture, worker counts, map windows, pack sizing and compression settings
-when measuring the in-tree scheduler. Whole-command wall captures the user-facing
-cost. Internal pipeline wall and edge counters show where work accumulates.
+Compare the pariter baseline with the in-tree scheduler using the same fixtures,
+worker counts, map windows, pack sizing and compression settings. Whole-command
+wall captures the user-facing cost. Internal pipeline wall and edge counters
+show where work accumulates.
 
 A benchmark measures performance. It may refuse a run that did different work
 from the requested workload, or a child that did not complete. The Lua contracts
@@ -332,6 +332,205 @@ Steady pipeline repeat invocation `bb2f5f9ddfb84932a8d527b58783e2d1`.
 | 6 | `08ea6609e83f4d6baf4d2f8af4951a05` | `6b0efa136f5c4202afc318cb5cf4da7d` |
 | 7 | `571ae7ccc7fa444daa3aee4b548fa6fd` | `958d26e84dc940c9955b52ac1fba7e5d` |
 
+## After the pariter replacement
+
+Measured on 2026-12-12 on `bygg` with Brokkr `575de67b6`. The baseline is
+`1bc6d9a8`. The replacement ran from the uncommitted working tree based on
+`b4dd8049`. Omitting `--commit` builds the live checkout. Both sets used the
+version 2 recipes, release profile, `bench-harness`, and the same worker
+limits and map windows. All 70 working-tree cells completed.
+
+```sh
+brokkr bench --rounds 7 --versus mode backup --fixture small-v1 --mode first,few-edits
+brokkr bench --rounds 7 --versus sample backup --fixture large-mixed-v1 --mode first --sample baseline,repeat
+brokkr bench --rounds 7 --versus scenario pipeline --scenario steady,slow-head,slow-sink,cancel
+brokkr bench --rounds 7 --versus sample pipeline --scenario steady --sample baseline,repeat
+```
+
+Tables compare medians over seven rounds. Brackets give [minimum, maximum].
+Percent changes use the original measurements before rounding. The CLI reports
+worker peak RSS. Only the synthetic pipeline measures retained payloads, and
+only its cancel arm injects a failure and measures time to stop.
+
+### Local backup
+
+| Arm | Baseline wall (ms) | New wall (ms) | Change | Baseline worker peak RSS (MiB) | New worker peak RSS (MiB) | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Small first | 2384.300 | 2482.500 [2476.548, 2512.888] | +4.12% | 89.02 | 88.82 [76.28, 90.15] | -0.22% |
+| Small few-edits | 690.591 | 679.606 [673.869, 682.169] | -1.59% | 26.51 | 26.39 [25.95, 28.26] | -0.43% |
+| Large first | 2505.701 | 2481.740 [2479.674, 2573.079] | -0.96% | 243.96 | 243.28 [231.22, 300.26] | -0.28% |
+| Large first repeat | 2510.387 | 2481.007 [2472.544, 2601.753] | -1.17% | 233.39 | 250.77 [236.10, 310.55] | +7.45% |
+
+| Arm | Baseline archive (ms) | New archive (ms) | Change | Files/s | Source bytes read | Repository delta (bytes) |
+|---|---:|---:|---:|---:|---:|---:|
+| Small first | 2194.984 | 2237.350 [2223.781, 2278.708] | +1.93% | 26399 | 1073741824 | 248936375 [248935578, 248937124] |
+| Small few-edits | 467.075 | 432.893 [406.072, 448.179] | -7.32% | 96432 | 1048576 | 3283642 [3283346, 3284175] |
+| Large first | 2286.454 | 2271.024 [2240.336, 2333.845] | -0.67% | 3.22 | 2147483648 | 1075723746 [1075714414, 1075745944] |
+| Large first repeat | 2279.004 | 2273.740 [2227.634, 2298.905] | -0.23% | 3.22 | 2147483648 | 1075722176 [1075693793, 1075795816] |
+
+Small first took 98.200 ms longer at the CLI and 42.366 ms longer in the
+archive. The CLI difference is close to one supervisor poll. Few-edits
+archive time fell 34.182 ms. The two large arms stayed within 1.2% of
+baseline wall. Their median paired repeat change was -0.05% [-3.58%, +4.85%].
+Large repeat had a 7.45% higher median worker peak RSS, while large first
+was nearly unchanged. The ranges overlap on both revisions.
+
+All fourteen few-edits records across both revisions reused 65,472 files
+and reported all 1,068 directories changed, with 1,068 tree blobs added.
+This fixture also exercises tree rewrites. The generator sets old access
+times. A separate file read on this ext4 `relatime` mount advanced `atime`
+without changing `mtime` or `ctime`. Parent reuse copies content IDs and
+retains the current node metadata, so access time changes alone can change
+the serialized trees.
+
+### Synthetic pipeline
+
+| Arm | Baseline wall (ms) | New wall (ms) | Change | Baseline peak retained bytes | New peak retained bytes | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Steady | 5155.199 | 5387.436 [5278.713, 5460.671] | +4.50% | 10475083 | 7991445 [7991445, 8010606] | -23.71% |
+| Slow-head | 5206.166 | 5393.487 [5295.283, 5508.065] | +3.60% | 10475083 | 7991445 [7991445, 8045800] | -23.71% |
+| Slow-sink | 15891.650 | 16064.578 [15911.481, 16270.795] | +1.09% | 13190006 | 13190006 [11871182, 13190006] | +0.00% |
+| Cancel | 23.657 | 17.481 [16.458, 19.498] | -26.11% | 11257989 | 7044393 [7044393, 7044393] | -37.43% |
+| Steady noise, baseline | 5130.243 | 5321.257 [5272.088, 5337.559] | +3.72% | 10475083 | 8010555 [7991445, 8010638] | -23.53% |
+| Steady noise, repeat | 5127.397 | 5311.873 [5283.971, 5392.927] | +3.60% | 10475083 | 7991445 [7991445, 7991445] | -23.71% |
+
+| Arm | Baseline archive (ms) | New archive (ms) | Change | Data writer submissions |
+|---|---:|---:|---:|---:|
+| Steady | 5151.719 | 5384.174 [5275.598, 5456.234] | +4.51% | 2474 [2459, 2482] |
+| Slow-head | 5203.202 | 5390.113 [5291.728, 5504.609] | +3.59% | 2470 [2461, 2478] |
+| Slow-sink | 15888.610 | 16061.733 [15908.571, 16267.204] | +1.09% | 319 [316, 323] |
+| Cancel | 20.646 | 14.481 [13.589, 16.719] | -29.86% | 3 [3, 3] |
+| Steady noise, baseline | 5126.595 | 5318.378 [5268.544, 5333.898] | +3.74% | 2462 [2452, 2473] |
+| Steady noise, repeat | 5123.683 | 5308.989 [5280.195, 5389.559] | +3.62% | 2468 [2462, 2477] |
+
+Steady and slow-head processed 4,630 chunks each, slow-sink 577. Steady and
+slow-head used 23.71% less peak retained payload with 4.50% and 3.60% longer
+wall respectively. The two steady repeat arms had a median paired wall
+change of +0.38% [-0.77%, +1.60%] and a median absolute change of 0.60%.
+The slow-sink median peak was unchanged. The median write count rose from
+317 to 319. At 50 ms each, those two writes account for about 100 ms of
+the 173 ms wall difference.
+
+All synthetic runs ended with zero retained payload bytes. On the working
+tree, the peaks for completed items waiting for yield stayed within two file
+slots, four data compression slots and one tree compression slot.
+
+### Cancellation
+
+| Cancel milestone | Baseline (ms) | New (ms) |
+|---|---:|---:|
+| Archive start to injection | 18.256 [17.950, 18.776] | 12.193 [11.747, 12.839] |
+| Injection to cause recorded | 0.056 [0.051, 0.116] | 0.059 [0.046, 0.130] |
+| Injection to stop observed | 0.123 [0.102, 0.163] | 0.107 [0.089, 0.271] |
+| Injection to last stage join | 2.446 [1.976, 3.406] | 2.346 [0.989, 3.861] |
+| Injection to archive return | 2.455 [1.986, 3.416] | 2.367 [1.009, 3.880] |
+
+Every injection saw one pack being written, one queued and a third
+submitted. No file, compression or writer work started after injection.
+The file map submitted zero additional items in every run, down from two.
+Data compression logged one more submission in rounds 2 and 6 and zero in
+the others, down from one in every baseline run. A pull already in progress
+can cross the submission edge before the stop check discards the item.
+
+The file map peaked at two completed items waiting for yield in every
+cancel run. The baseline peaked at three in some runs. The shorter cancel
+wall mostly reflects reaching the injection point earlier. After injection,
+median time to observe the stop fell by 0.016 ms and median time to return
+fell by 0.088 ms. Both ranges widened.
+
+### Working-tree runs
+
+| Workload | Invocation | Release artifact |
+|---|---|---|
+| Small backup | `2e2854f5d65248f0b46208df34ad8426` | `47139270ad3465f97d1d3d55ae7725b4` |
+| Large backup repeat | `9ec5c830b51d49a9bca5a3703af8c9b5` | `47139270ad3465f97d1d3d55ae7725b4` |
+| Pipeline scenarios | `a865265543334d38a5572bc3de374909` | `efe6d29aa3287a246467330dca37aee7` |
+| Steady pipeline repeat | `db1b581365c046d4b2de7e6a86279109` | `efe6d29aa3287a246467330dca37aee7` |
+
+<details>
+<summary>Measurements by round and working-tree run UUIDs</summary>
+
+Each pair gives baseline / working tree for the same arm and round. The
+two revisions ran separately. The baseline run UUIDs are in the preceding section.
+
+| Arm | Round | Wall (ms) | Worker peak RSS (MiB) | Working-tree UUID |
+|---|---:|---:|---:|---|
+| Small first | 1 | 2371.070 / 2482.500 | 89.02 / 90.15 | `6ad35a74827f41a4a706e513a8ceb276` |
+| Small first | 2 | 2384.300 / 2512.888 | 87.22 / 84.88 | `9baf369e0d9843bea50004bdeb351ca6` |
+| Small first | 3 | 2481.060 / 2476.548 | 82.33 / 89.98 | `887a54334f09494ca05eca896d6c9752` |
+| Small first | 4 | 2384.216 / 2483.459 | 80.73 / 77.25 | `fb13fc5f4fd948a9a3613540fe964cfa` |
+| Small first | 5 | 2489.688 / 2482.214 | 91.52 / 88.82 | `fc2f343159b2419a9414ff74b621e4c0` |
+| Small first | 6 | 2380.947 / 2480.955 | 90.07 / 89.99 | `573a909c51a542e9925f03af7a902534` |
+| Small first | 7 | 2489.702 / 2482.706 | 92.51 / 76.28 | `50a3bbafbc204e77af62149740ce235f` |
+| Small few-edits | 1 | 680.908 / 679.671 | 26.67 / 26.18 | `71d2647cc2ca468c9269ca17225a1832` |
+| Small few-edits | 2 | 781.268 / 679.092 | 26.45 / 26.39 | `6b609b692c814fbba38d69569e01b3e6` |
+| Small few-edits | 3 | 679.010 / 677.264 | 26.16 / 28.26 | `4b51353f3d5e4eadbc4e11f321662e21` |
+| Small few-edits | 4 | 677.495 / 679.606 | 26.51 / 25.95 | `4855f4caf586442cb7e4cdec77f8186a` |
+| Small few-edits | 5 | 782.748 / 680.397 | 28.03 / 26.17 | `0a29100de0eb4d52af92e66abc40e60c` |
+| Small few-edits | 6 | 690.591 / 682.169 | 28.11 / 26.40 | `a9320f028fae40a5ae2fb2cccee09756` |
+| Small few-edits | 7 | 789.112 / 673.869 | 26.27 / 28.07 | `445a1251932f4af1bed36b72e412b036` |
+| Large first | 1 | 2504.159 / 2489.178 | 243.96 / 231.22 | `847ba02aae29493798400850f7698428` |
+| Large first | 2 | 2505.701 / 2481.311 | 231.48 / 242.12 | `2ee78d888efa4309ba81f20c862841d8` |
+| Large first | 3 | 2590.578 / 2481.740 | 270.59 / 286.43 | `3ac99726fb584b7da6a8a121c0652e88` |
+| Large first | 4 | 2504.169 / 2482.237 | 229.99 / 236.76 | `428086ed40e24b8599397e82a163c0cb` |
+| Large first | 5 | 2599.413 / 2479.674 | 278.72 / 263.44 | `37fb281a75174d1bb129868cba5b6123` |
+| Large first | 6 | 2606.372 / 2481.714 | 226.09 / 243.28 | `2ad3f4555b5a40f29069f340fe2ef68c` |
+| Large first | 7 | 2502.839 / 2573.079 | 264.80 / 300.26 | `b59516ab550546bd9cbbf0a18cd41786` |
+| Large first repeat | 1 | 2597.908 / 2472.544 | 308.89 / 310.55 | `cd5e61e7d1c34cf7b689a37c347b5957` |
+| Large first repeat | 2 | 2608.712 / 2601.753 | 233.39 / 244.53 | `855f7721bbf0445eb2922f9eb4a7b94e` |
+| Large first repeat | 3 | 2508.774 / 2480.538 | 240.53 / 255.53 | `fb97e8689afd4c12ae2ae660327f190c` |
+| Large first repeat | 4 | 2499.751 / 2482.681 | 239.87 / 309.32 | `1d4f014bf730415089a36e8ea62107f6` |
+| Large first repeat | 5 | 2622.691 / 2473.951 | 224.25 / 250.77 | `0e9b586eed4d4bf5ac879c565aa8bac2` |
+| Large first repeat | 6 | 2502.210 / 2481.142 | 222.21 / 236.10 | `a094ac8fafbe4a25b028f081443c6a26` |
+| Large first repeat | 7 | 2510.387 / 2481.007 | 224.35 / 249.88 | `018783a9d6ff4c7f80854b916701ba48` |
+
+| Arm | Round | Wall (ms) | Peak retained bytes | Stop observed (ms) | Working-tree UUID |
+|---|---:|---:|---:|---:|---|
+| Steady | 1 | 5120.904 / 5407.675 | 10475083 / 8010606 | - | `9ab8bedc4cda41d89ce20c9fdce85527` |
+| Steady | 2 | 5138.245 / 5335.451 | 10475083 / 7991445 | - | `20b800282fb6448798f4bf3129d1084d` |
+| Steady | 3 | 5155.199 / 5278.713 | 10475083 / 7991445 | - | `9fb49d167cfd48a296866e5483f2a9df` |
+| Steady | 4 | 5183.859 / 5460.671 | 10475083 / 8010523 | - | `dccb5141ca16437a9421de80855586ad` |
+| Steady | 5 | 5157.853 / 5283.986 | 10475083 / 7991445 | - | `cf459698906142078d5cb598dbe6522a` |
+| Steady | 6 | 5200.632 / 5404.114 | 10475083 / 7991445 | - | `7ea8482b5019430e85b8bd07be4c933f` |
+| Steady | 7 | 5104.249 / 5387.436 | 10551956 / 7991445 | - | `6af26f477d34462895589d0356d3db36` |
+| Slow-head | 1 | 5206.166 / 5406.434 | 10475083 / 8045800 | - | `fc3a972bb8f7490cb8b14f170235400c` |
+| Slow-head | 2 | 5242.888 / 5393.487 | 10551956 / 7991445 | - | `4aa89b49db2540f680db9fb1fbd4e2c4` |
+| Slow-head | 3 | 5147.844 / 5508.065 | 10475083 / 7991445 | - | `691f2fe0f7e047ef91dcb36ffd33200e` |
+| Slow-head | 4 | 5183.453 / 5295.283 | 10475083 / 7991445 | - | `c54ab111408049c59b1f31d21add8d44` |
+| Slow-head | 5 | 5227.832 / 5379.297 | 10475083 / 7991445 | - | `63f0736ebfe947e4abbf02506a24308b` |
+| Slow-head | 6 | 5172.346 / 5371.917 | 10475083 / 7991445 | - | `7f6844b8bd6343ed96d34f72ca621a1b` |
+| Slow-head | 7 | 5330.698 / 5438.554 | 10551956 / 7991445 | - | `62db72bbbea44a7cbdb9a117c3e45d1d` |
+| Slow-sink | 1 | 15843.220 / 16270.795 | 13190006 / 12572855 | - | `fcedb76648ce491499112460f54ce25a` |
+| Slow-sink | 2 | 15891.650 / 16023.967 | 13190006 / 13190006 | - | `8238eb31ad8f4e2d9335fc883aad1d1b` |
+| Slow-sink | 3 | 15989.431 / 16013.778 | 13190006 / 13190006 | - | `9813cd74695a4499b558f32e8cdc359e` |
+| Slow-sink | 4 | 15891.061 / 16207.392 | 13190006 / 13190006 | - | `9cb8b8e9c4d34bc2bb8e325debe1dbd7` |
+| Slow-sink | 5 | 16192.532 / 16228.522 | 13190006 / 11871182 | - | `30f8257ff78744a7a3f35f21a366f72a` |
+| Slow-sink | 6 | 16042.870 / 15911.481 | 13190006 / 13190006 | - | `93ae657faf5743f8bb93bbe43783b8f8` |
+| Slow-sink | 7 | 15644.391 / 16064.578 | 13190006 / 13190006 | - | `ec028922011b48328e3be888cdb37a6d` |
+| Cancel | 1 | 22.949 / 17.481 | 11257989 / 7044393 | 0.123 / 0.107 | `aaf71c7ab7a44e038c8a6b8e74118159` |
+| Cancel | 2 | 24.243 / 19.498 | 11257989 / 7044393 | 0.163 / 0.089 | `cd01f4858beb4af39b4be06a7863fc59` |
+| Cancel | 3 | 23.686 / 17.049 | 11257989 / 7044393 | 0.102 / 0.271 | `d1ed8941c5624232bb5ed8dcc30bb51d` |
+| Cancel | 4 | 23.351 / 16.611 | 11257900 / 7044393 | 0.138 / 0.094 | `90fd206dcc5649f8866378e9f6bc43ee` |
+| Cancel | 5 | 23.657 / 17.575 | 11257989 / 7044393 | 0.111 / 0.145 | `badaaff49fee404db26d3aeace6fcc05` |
+| Cancel | 6 | 23.179 / 19.209 | 11257900 / 7044393 | 0.104 / 0.113 | `d263289d309a4023bc2a93da6ae2535b` |
+| Cancel | 7 | 24.138 / 16.458 | 11257900 / 7044393 | 0.135 / 0.107 | `91853678e31d46218d4b4373dd0203c0` |
+| Steady noise, baseline | 1 | 5128.274 / 5321.257 | 10475083 / 8010555 | - | `07c205691737470f8d4b976a2363581a` |
+| Steady noise, baseline | 2 | 5178.849 / 5275.925 | 10475083 / 7991445 | - | `af05d65dd9c34785a33233311aeb3b91` |
+| Steady noise, baseline | 3 | 5117.976 / 5272.088 | 10475083 / 8010638 | - | `aa1dcef9c46c44349764eec3da3b202e` |
+| Steady noise, baseline | 4 | 5130.243 / 5336.109 | 10551956 / 8010638 | - | `88370101a71240bf9621730aef7b57e7` |
+| Steady noise, baseline | 5 | 5169.396 / 5324.842 | 10475083 / 8010606 | - | `473c715be23a4f7d838269e9a89c24e4` |
+| Steady noise, baseline | 6 | 5134.380 / 5307.754 | 10475083 / 7991445 | - | `1e7b571fc6d4486e8ce9ee7265b11579` |
+| Steady noise, baseline | 7 | 5125.200 / 5337.559 | 10475083 / 8010523 | - | `319d8290e69a4c0d9c298ecbda7995da` |
+| Steady noise, repeat | 1 | 5172.221 / 5341.500 | 10551956 / 7991445 | - | `a6361ba516b146cda0d17f01cb5b7612` |
+| Steady noise, repeat | 2 | 5187.574 / 5308.516 | 10475083 / 7991445 | - | `b7308db589b54b3d85a33781e0d2ea12` |
+| Steady noise, repeat | 3 | 5117.307 / 5303.700 | 10475083 / 7991445 | - | `fee9fbdd9c8c426f8afd84f3ac93739c` |
+| Steady noise, repeat | 4 | 5104.558 / 5316.161 | 10475083 / 7991445 | - | `68a2059afe884613b12a2eb7b7b0560a` |
+| Steady noise, repeat | 5 | 5127.397 / 5283.971 | 10551956 / 7991445 | - | `523d3653b3a94d52a93425a8f1210080` |
+| Steady noise, repeat | 6 | 5125.580 / 5392.927 | 10475083 / 7991445 | - | `9ad14141f3f04a709329d3b15b02d625` |
+| Steady noise, repeat | 7 | 5130.129 / 5311.873 | 10475083 / 7991445 | - | `76779dd3ebb64a87838afb09b5ec96ed` |
+
+</details>
+
 ## Registry conventions
 
 The registry is `brokkr.d/benches.toml`, using the layout from pbfhogg. Each
@@ -351,8 +550,6 @@ usage, request traffic and retries separately. Keep Windows worker working set,
 private commit and VSS timing separate from Linux measurements.
 
 Add phase markers, queue wait intervals, per-process CPU and allocation
-profiling if needed to explain an observed effect. Pariter 0.6.0 can continue
-pulling its readahead input after downstream disconnects. Report post-request
-work before deciding whether that drain is significant. The encode helper
+profiling if needed to explain an observed effect. The encode helper
 creates a zstd compressor per call. Measure its setup cost separately from a
 scheduler change.

@@ -330,19 +330,27 @@ in this directory, copied from upstream). hodd's changes are under the same term
   pack-write admission. Files stopped this way are not counted as source errors, and
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
   snapshot after a stop. Reads already under way finish before the archive returns the
-  fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`). (Upstream read, chunked and compressed every remaining file and
-  reported a pack failure only at `finalize`; pariter's readahead keeps draining its
-  input, so stopping the consumer alone did not stop the read.)
-- Every parallel stage has a cap (`parallelism.rs`). Effective counts are logged once
-  per process: up to two file readers and four data compressors, each limited by the
-  available logical cores, one tree compressor, and up to four concurrent reads per
-  index stream or snapshot listing. Each pariter map has a window equal to its thread
-  count. Index streams and snapshot listings use separate workers, so a paused index
-  stream cannot starve a snapshot listing. (Upstream sized every stage, and the
-  repository reads, by the core count.)
-- Index streams stop scheduling reads once a worker detects that the receiver has
-  gone and report worker panics as errors. Snapshot listings preserve listing order
-  and stop claiming new reads after the first backend read failure is recorded.
+  fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`).
+- Replaced `pariter` and `crossbeam-channel` with scoped threads and bounded
+  standard library channels. In `pipeline.rs`, each file reader or compressor
+  reserves one slot before pulling input and announces it in input order.
+  The slot stays occupied until ordered yield, even if later results finish
+  first. Yield proceeds independently of further input. Each readahead holds
+  one item at a rendezvous and stops on cancellation or a failed handoff.
+  Packer ingress also uses a rendezvous. The pack writer queues one pack.
+  Worker panics stop sibling stages and propagate with their original payload
+  through the joins.
+- Every parallel stage has a cap (`parallelism.rs`). The process logs the
+  effective counts once. Up to two file readers and four data compressors
+  run, each limited by the available logical cores, plus one tree compressor.
+  Each index stream or snapshot listing has up to four concurrent reads.
+  A paused stream cannot starve another enumeration.
+- Index streams deliver results in completion order through a rendezvous.
+  Dropping a stream stops new claims, disconnects blocked sends and joins
+  the outstanding reads and their coordinator. A worker panic terminates
+  the stream with its payload, which the index reader resumes. Snapshot
+  listings preserve listing order and stop claiming new reads after the
+  first backend read failure is recorded.
 - The parallelism caps apply within each process. NAS-wide request limits belong to
   server admission control, which can account for other clients and work still running
   after a client times out.

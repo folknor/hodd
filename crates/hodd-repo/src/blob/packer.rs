@@ -5,15 +5,14 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
     },
-    thread::{JoinHandle, scope},
+    thread::JoinHandle,
     time::Instant,
 };
 
 use bytes::Bytes;
-use crossbeam_channel::{Sender, bounded};
 use log::debug;
-use pariter::IteratorExt;
 
 use crate::parallelism::Parallelism;
 
@@ -140,7 +139,7 @@ pub(crate) struct Cancel(Arc<CancelState>);
 
 #[derive(Default)]
 struct CancelState {
-    /// Set once a cause is recorded.
+    /// Set once a cause is recorded or a thread is unwinding.
     flag: AtomicBool,
     /// The first recorded error.
     cause: Mutex<Option<Box<RusticError>>>,
@@ -154,6 +153,12 @@ const STOPPED: &str = "The backup was stopped by an earlier error.";
 pub(crate) struct Cancelled;
 
 impl Cancel {
+    /// The joining thread resumes the panic. Stop other stages without
+    /// manufacturing a backup error or replacing a recorded cause.
+    pub(crate) fn stop_for_panic(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+    }
+
     /// Whether the backup has been stopped.
     pub(crate) fn is_set(&self) -> bool {
         let stopped = self.0.flag.load(Ordering::SeqCst);
@@ -231,7 +236,7 @@ impl Cancel {
 #[allow(missing_debug_implementations)]
 pub struct Packer {
     /// The sender to send blobs to the raw packer; `None` once closed.
-    sender: Option<Sender<(Bytes, BlobId)>>,
+    sender: Option<SyncSender<(Bytes, BlobId)>>,
     /// The packer thread; `None` once joined.
     thread: Option<JoinHandle<RusticResult<PackerStats>>>,
     /// Set when the packer is dropped without `finalize`.
@@ -286,20 +291,19 @@ impl Packer {
             cancel.clone(),
         ));
 
-        let (tx, rx) = bounded(0);
+        let (tx, rx) = sync_channel(0);
         let compressors = Parallelism::get().compressors(blob_type);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
             let aborted = thread_aborted;
             let cancel = thread_cancel;
-            // Readahead drains until the sender closes, including after a consumer error.
+            let _guard = crate::pipeline::StopOnPanic(&cancel);
             #[cfg(feature = "bench-harness")]
             let stage = map_stage(blob_type);
-            let status = scope(|scope| {
-                let iter = rx
-                    .into_iter()
-                    .readahead_scoped(scope)
+            let status = crate::pipeline::run(&cancel, Some(&aborted), |pipeline| {
+                let iter = pipeline
+                    .readahead(rx.into_iter())
                     // An early skip before compression. `add_raw` makes the decision;
                     // a blob admitted after this check is dropped there.
                     .filter(|(_, id)| {
@@ -307,16 +311,16 @@ impl Packer {
                             .read()
                             .unwrap_or_else(PoisonError::into_inner)
                             .has(id)
-                    })
-                    .readahead_scoped(scope);
+                    });
+                let iter = pipeline.readahead(iter);
                 #[cfg(feature = "bench-harness")]
                 let iter = iter.map(|item: (Bytes, BlobId)| {
                     let bytes = item.0.len();
                     crate::bench::track(stage, item, bytes)
                 });
-                let iter = iter.parallel_map_scoped_custom(
-                    scope,
-                    |b| b.threads(compressors).buffer_size(compressors),
+                let iter = pipeline.ordered_map(
+                    iter,
+                    compressors,
                     |item| {
                         let process = |item| compress_blob(&be, &cancel, item);
                         #[cfg(not(feature = "bench-harness"))]
@@ -327,10 +331,10 @@ impl Packer {
                         });
                         result
                     },
+                    #[cfg(feature = "bench-harness")]
+                    crate::bench::Work::yielded,
                 );
-                #[cfg(feature = "bench-harness")]
-                let iter = iter.map(crate::bench::Work::yielded);
-                let iter = iter.readahead_scoped(scope);
+                let iter = pipeline.readahead(iter);
                 #[cfg(feature = "bench-harness")]
                 let iter = iter.map(crate::bench::Work::consume);
                 let mut output = iter;
@@ -397,15 +401,15 @@ impl Packer {
         if self.cancel.is_set() {
             return Err(Cancelled);
         }
-        let sender = self
-            .sender
-            .as_ref()
-            .expect("the sender is only taken when the packer is consumed");
+        let sender = self.sender.as_ref().ok_or(Cancelled)?;
         sender.send((data, id)).map_err(|err| {
+            if self.cancel.is_set() {
+                return Cancelled;
+            }
             self.cancel.fail(
                 RusticError::with_source(
                     ErrorKind::Internal,
-                    "Sending crossbeam message failed: `id`: `{id}`",
+                    "Sending blob to packer failed: `id`: `{id}`",
                     err,
                 )
                 .ask_report()
@@ -427,7 +431,9 @@ impl Packer {
     /// * If the packer thread panicked (the panic is resumed).
     pub(crate) fn finalize(mut self) -> RusticResult<PackerStats> {
         drop(self.sender.take());
-        let thread = self.thread.take().expect("finalize consumes the packer");
+        let Some(thread) = self.thread.take() else {
+            unreachable!("finalize consumes the packer")
+        };
         thread.join().unwrap_or_else(|panic| resume_unwind(panic))
     }
 }
@@ -897,7 +903,7 @@ fn map_stage(blob_type: BlobType) -> crate::bench::Stage {
 /// The pack writer: writes the packs a [`RawPacker`] saves, in order, on its own thread.
 pub(crate) struct Actor {
     /// The queue of packs to write; `None` once closed.
-    sender: Option<Sender<WriterLoad>>,
+    sender: Option<SyncSender<WriterLoad>>,
     #[cfg(feature = "bench-harness")]
     stage: crate::bench::Stage,
     /// The writer thread; `None` once joined.
@@ -923,7 +929,7 @@ impl Actor {
         aborted: Arc<AtomicBool>,
         cancel: Cancel,
     ) -> Self {
-        let (tx, rx) = bounded::<WriterLoad>(queue_len);
+        let (tx, rx) = sync_channel::<WriterLoad>(queue_len);
         #[cfg(feature = "bench-harness")]
         let stage = match fwh.blob_type {
             BlobType::Data => crate::bench::Stage::DataWriter,
@@ -934,6 +940,7 @@ impl Actor {
         // so stopping at the first error (or at an abort) drops it and the packer's next
         // send fails at once instead of queueing packs that would never be written.
         let thread = std::thread::spawn(move || -> RusticResult<()> {
+            let _guard = crate::pipeline::StopOnPanic(&cancel);
             for load in rx {
                 // The admission point: a dropped packer or a stopped backup finishes only
                 // the write in progress, with its index entry.
@@ -988,7 +995,9 @@ impl Actor {
     /// * If the writer thread panicked (the panic is resumed).
     fn finalize(mut self) -> RusticResult<()> {
         drop(self.sender.take());
-        let thread = self.thread.take().expect("finalize consumes the actor");
+        let Some(thread) = self.thread.take() else {
+            unreachable!("finalize consumes the actor")
+        };
         let result = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
         #[cfg(feature = "bench-harness")]
         crate::bench::joined(self.stage);
@@ -1328,25 +1337,31 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_packer_finishes_the_write_in_progress_and_skips_queued_ones() {
+    fn dropping_a_packer_finishes_the_write_in_progress_and_skips_queued_ones() -> anyhow::Result<()>
+    {
         let store = Arc::new(PackStore {
             delay: Duration::from_secs(1),
             ..PackStore::default()
         });
         let (packer, indexer, _) = packer(&store);
-        // The pipeline hands blobs on in batches, so keep adding full packs until a write
-        // has started; the rest are queued for the writer or still in the pipeline. With
-        // a one-second write, the first is still in progress when the packer is dropped.
+        // A single full pack must reach the writer without waiting for a
+        // second input. Queue more work during that one-second write.
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut ids = Vec::new();
+        let (data, first) = blob(0, 2000);
+        packer
+            .add(data, first)
+            .map_err(|_| anyhow::anyhow!("first pack rejected"))?;
         while store.started() == 0 {
             assert!(Instant::now() < deadline, "no pack write started");
-            let (data, id) = blob(ids.len(), 2000);
-            packer.add(data, id).unwrap();
-            ids.push(id);
             sleep(Duration::from_millis(5));
         }
-        assert!(ids.len() > 1, "no full pack besides the one being written");
+        for i in 1..=4 {
+            let (data, id) = blob(i, 2000);
+            packer
+                .add(data, id)
+                .map_err(|_| anyhow::anyhow!("pack {i} rejected"))?;
+        }
+        assert_eq!(store.done(), 0);
         drop(packer);
         assert_eq!(
             store.done(),
@@ -1356,6 +1371,7 @@ mod tests {
         // nothing was left running to start another write
         sleep(Duration::from_millis(1500));
         assert_eq!(store.started(), 1);
-        assert!(indexer.pending_has(BlobType::Data, &ids[0]));
+        assert!(indexer.pending_has(BlobType::Data, &first));
+        Ok(())
     }
 }

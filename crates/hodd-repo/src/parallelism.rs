@@ -1,10 +1,7 @@
 //! How many threads each parallel stage of hodd-repo runs.
 //!
-//! Left to their defaults, pariter's maps each size themselves by the host's logical
-//! core count, so a large file server ran one file-reading pool, two
-//! compression pools and as many concurrent repository reads as it had cores, each map
-//! buffering twice its thread count of chunks. Every stage is sized here instead, capped
-//! independently of the host, and the effective values are logged once per process.
+//! Each stage is capped independently of the host. The effective values are
+//! logged once per process.
 //!
 //! The caps are internal defaults, not configuration: no host has yet shown a need to
 //! change them. They bound memory and NAS load, not throughput:
@@ -23,9 +20,9 @@
 //!   limit belongs, since it can account for work from other processes and hosts and
 //!   work that continues after a client times out.
 //!
-//! Each pariter map gets a window (its `buffer_size`) equal to its thread count, so a map
-//! holds at most that many items between being submitted and yielded, in place of
-//! pariter's default of twice the thread count.
+//! Each ordered map has one slot per worker. The slot is reserved before
+//! pulling input and released at ordered yield, including the time an
+//! out-of-order result spends waiting for its predecessors.
 //!
 //! Data chunks in flight scale with these windows times the repository's maximum chunk
 //! size, which a backup refuses above `chunker::MAX_BACKUP_CHUNK`. Trees and pack

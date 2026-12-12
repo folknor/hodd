@@ -38,25 +38,16 @@ VSS requester design is in `docs/design-vss.md`. Everything under
 
 Policy: own the code instead of depending on it, so it can be optimized for our
 workload. Codex agents through hrafnar: `write-l2` by default, the hardest parts on
-`write-l4`. Every `write-l4` launch needs the owner's approval; only step 2 has it.
+`write-l4`. Every `write-l4` launch needs the owner's approval.
 
-Step 1 (the small cleanup) is done.
+Benches only measure. Anything that checks a replacement behaves like the code it
+replaces is tests or a parity tool: an in-repo CLI binary registered as a brokkr
+`[program.NAME]` and run with `brokkr run NAME` (today `brokkr run verify`). When a
+`write-l4` change needs such a tool, a `write-l2` agent builds it first, against the
+old code; the `write-l4` agent only writes the replacement and uses it.
 
-2. Own the pipeline (`write-l4`): replace `pariter` and both direct
-   `crossbeam-channel` uses (packer ingress, metadata enumeration) with in-tree code on
-   `std::thread::scope` and bounded channels. Ordered map with a reorder window that
-   counts queued, running and completed-but-unyielded items together (a bounded output
-   channel alone leaves the reorder buffer unbounded when the first item stalls).
-   Distinct close, cancel and panic outcomes; cancellation stops pulling new work.
-   Preserve `Cancel`'s first cause and the packer's finalize and drop contracts. Test a
-   stalled first item, receiver drop, worker panic, concurrent enumerations, a failing
-   final pack write. Measure peak retained bytes, time to stop and throughput with the
-   benches; anything that checks the replacement behaves like pariter (ordering,
-   cancellation cause, outputs) is a separate parity harness or tests, never a bench. A
-   parity or verification tool is an in-repo CLI binary registered as a brokkr
-   `[program.NAME]` and invoked with `brokkr run NAME`, like pbfhogg's `pbfhogg-verify`.
-   If the replacement needs a parity harness, a `write-l2` agent builds it first,
-   against pariter; the `write-l4` agent only writes the replacement and uses it.
+Steps 1 and 2 are done.
+
 3. Small and test-only crates: `rstest`, `mockall`, the rest of `insta`, `serde_with`,
    `enum-map`, `itertools`, `bytesize`, `ecow`; `proptest` once seeded generators can
    replay failures.
@@ -83,6 +74,23 @@ Found by the dependency sweep, not yet acted on:
 - 77 checked-in `.snap` files against 10 live snapshot cases.
 - `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
   reuse them per worker (no codec rewrite needed). Measure first.
+
+Found while benchmarking, not yet acted on:
+
+- The supervisor notices worker exit through a 100 ms polling sleep: about 74 ms lost
+  per run, and CLI bench walls quantized to 100 ms steps. Replace it with a child-exit
+  notification that also serves interrupts and deadlines.
+- The in-tree pipeline is 3.6 to 4.5 % slower than pariter on the steady and
+  slow-head pipeline benches (noise there is 0.17 %), with 24 % less peak retained
+  memory. Profile the handoffs before tuning windows.
+- A few-edits incremental rewrites all 1,068 directory trees while reusing 65,472
+  files, on both engines; access-time changes look like the cause. Decide whether
+  directory atime belongs in the node.
+- CLI backup bench noise (about 3 %) partly comes from each fresh repository choosing
+  its own Rabin polynomial; a repository fixture created once and cloned per run would
+  remove it.
+- The pipeline fixture's flat source yields one tree pack, so the tree stage never
+  reaches steady occupancy.
 
 Found while dissolving `docs/design.md`, not yet acted on:
 

@@ -23,10 +23,6 @@ thiserror.workspace = true
 # logging
 log.workspace = true
 
-# parallelize
-crossbeam-channel = "0.5.15"
-pariter = "0.6.0"
-
 # crypto
 aes = { version = "0.9.4", features = ["zeroize"] }
 ctr = { version = "0.10.1", features = ["zeroize"] }

@@ -4,10 +4,7 @@ pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::scope;
 use std::time::Instant;
-
-use pariter::IteratorExt;
 
 #[cfg(feature = "bench-harness")]
 use crate::DataId;
@@ -245,7 +242,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         let readers = Parallelism::get().file_readers;
-        let result = scope(|s| -> Result<(), Cancelled> {
+        let result = crate::pipeline::run(&cancel, None, |pipeline| -> Result<(), Cancelled> {
             let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
             let iter = entries.filter_map(move |item| match item {
@@ -296,9 +293,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             #[cfg(feature = "bench-harness")]
             let iter = iter.map(|item| crate::bench::track(crate::bench::Stage::Files, item, 0));
             // archive files in parallel
-            let iter = iter.parallel_map_scoped_custom(
-                s,
-                |b| b.threads(readers).buffer_size(readers),
+            let iter = pipeline.ordered_map(
+                iter,
+                readers,
                 |item| {
                     #[cfg(not(feature = "bench-harness"))]
                     let result = self.file_archiver.process(item, p);
@@ -309,10 +306,10 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     );
                     result
                 },
+                #[cfg(feature = "bench-harness")]
+                crate::bench::Work::yielded,
             );
-            #[cfg(feature = "bench-harness")]
-            let iter = iter.map(crate::bench::Work::yielded);
-            let iter = iter.readahead_scoped(s);
+            let iter = pipeline.readahead(iter);
             #[cfg(feature = "bench-harness")]
             let iter = iter.map(crate::bench::Work::consume);
             iter.filter_map(|item| match item {
