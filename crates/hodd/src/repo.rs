@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use hodd_repo::backends::{LocalBackend, LocalHooks};
+use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
     Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, ReadWarningSink,
     Repository, RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
@@ -25,10 +25,7 @@ pub enum BackendOptions {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct LocalOptions {
-    pub post_create_command: Option<String>,
-    pub post_delete_command: Option<String>,
-}
+pub struct LocalOptions {}
 
 /// A validated repository location from configuration or a worker job.
 #[derive(Clone)]
@@ -74,9 +71,7 @@ impl RepoLocation {
                     .map_err(|e| anyhow!(e.display_log()))?
                     .with_read_warnings(read_warnings),
             ),
-            (Self::Local(path), BackendOptions::Local(options)) => {
-                Arc::new(local_backend(path, options)?)
-            }
+            (Self::Local(path), BackendOptions::Local(_)) => Arc::new(local_backend(path)?),
             _ => {
                 return Err(anyhow!(
                     "repository options do not match the repository backend"
@@ -118,14 +113,14 @@ impl RepoLocation {
                     )),
                 }
             }
-            (Self::Local(path), BackendOptions::Local(options)) => {
+            (Self::Local(path), BackendOptions::Local(_)) => {
                 let failed = |cause| {
                     (
                         Exit::Fatal,
                         format!("repository {} probe failed: {cause}", path.display()),
                     )
                 };
-                let backend = local_backend(path, options).map_err(|e| failed(format!("{e:#}")))?;
+                let backend = local_backend(path).map_err(|e| failed(format!("{e:#}")))?;
                 let configs = backend
                     .list(FileType::Config)
                     .map_err(|e| failed(e.display_log()))?;
@@ -145,15 +140,11 @@ impl RepoLocation {
     }
 }
 
-fn local_backend(path: &Path, options: &LocalOptions) -> Result<LocalBackend> {
+fn local_backend(path: &Path) -> Result<LocalBackend> {
     let path = path
         .to_str()
         .ok_or_else(|| anyhow!("local repository path must be valid UTF-8"))?;
-    let hooks = LocalHooks {
-        post_create_command: options.post_create_command.clone(),
-        post_delete_command: options.post_delete_command.clone(),
-    };
-    LocalBackend::new(path, hooks).map_err(|e| anyhow!(e.display_log()))
+    Ok(LocalBackend::new(path))
 }
 
 /// A colon before the first path separator introduces a scheme, except in an

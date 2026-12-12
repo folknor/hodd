@@ -2,20 +2,15 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use aho_corasick::AhoCorasick;
 use bytes::Bytes;
-use log::{debug, trace, warn};
+use log::trace;
 
-use crate::{
-    backend::{
-        FILE_EXISTS, FileSink, check_at_most, check_range, existing_file_conflict, io_err,
-        layout::{RepoLayout, ensure_shard_dir, has_entry_named, sync_dir},
-        write_atomically,
-    },
-    repository::command_input::CommandInput,
+use crate::backend::{
+    FILE_EXISTS, FileSink, check_at_most, check_range, existing_file_conflict, io_err,
+    layout::{RepoLayout, ensure_shard_dir, has_entry_named, sync_dir},
+    write_atomically,
 };
 
 use crate::{
@@ -28,19 +23,6 @@ use crate::{
 pub struct LocalBackend {
     /// The base path of the backend.
     path: PathBuf,
-    /// The command to call after a file was created.
-    post_create_command: Option<String>,
-    /// The command to call after a file was deleted.
-    post_delete_command: Option<String>,
-}
-
-/// Commands a [`LocalBackend`] runs after it creates or deletes a repository file.
-#[derive(Clone, Debug, Default)]
-pub struct LocalHooks {
-    /// The command to call after a file was created.
-    pub post_create_command: Option<String>,
-    /// The command to call after a file was deleted.
-    pub post_delete_command: Option<String>,
 }
 
 impl LocalBackend {
@@ -49,110 +31,14 @@ impl LocalBackend {
     /// # Arguments
     ///
     /// * `path` - The base path of the backend
-    /// * `hooks` - The commands to run after files are created or deleted
-    ///
-    /// # Errors
-    ///
-    /// * If the directory could not be created.
-    pub fn new(path: impl AsRef<str>, hooks: LocalHooks) -> RusticResult<Self> {
-        let LocalHooks {
-            post_create_command,
-            post_delete_command,
-        } = hooks;
-        Ok(Self {
+    pub fn new(path: impl AsRef<str>) -> Self {
+        Self {
             path: path.as_ref().into(),
-            post_create_command,
-            post_delete_command,
-        })
+        }
     }
 
     fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
         RepoLayout::Local.file_path(&self.path, tpe, id)
-    }
-
-    /// Call the given command.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    /// * `filename` - The path to the file.
-    /// * `command` - The command to call.
-    ///
-    /// # Errors
-    ///
-    /// * If the patterns could not be compiled.
-    /// * If the command could not be parsed.
-    /// * If the command could not be executed.
-    /// * If the command was not successful.
-    ///
-    /// # Notes
-    ///
-    /// The following placeholders are supported:
-    /// * `%file` - The path to the file.
-    /// * `%type` - The type of the file.
-    /// * `%id` - The id of the file.
-    fn call_command(tpe: FileType, id: &Id, filename: &Path, command: &str) -> RusticResult<()> {
-        let id = id.to_hex();
-
-        let patterns = &["%file", "%type", "%id"];
-
-        let ac = AhoCorasick::new(patterns).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Experienced an error building AhoCorasick automaton for command replacement.",
-                err,
-            )
-            .ask_report()
-        })?;
-
-        let filename = filename.to_str().ok_or_else(|| {
-            RusticError::new(
-                ErrorKind::ExternalCommand,
-                "The local backend hook path `{path}` is not valid UTF-8.",
-            )
-            .attach_context("path", filename.display().to_string())
-        })?;
-        let replace_with = &[filename, tpe.dirname(), id.as_str()];
-
-        // Split the configured template first and substitute within each word, so spaces
-        // or quotes in the repository path cannot change the argument boundaries.
-        let template: CommandInput = command.parse().map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::ExternalCommand,
-                "Failed to parse command input: `{command}` is not a valid command.",
-                err,
-            )
-            .attach_context("command", command.to_string())
-        })?;
-        let command = template.map_words(|word| ac.replace_all(word, replace_with));
-
-        debug!("calling {command}...");
-
-        let status = Command::new(command.command())
-            .args(command.args())
-            .status()
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::ExternalCommand,
-                    "Failed to execute the local backend hook `{command}`.",
-                    err,
-                )
-                .attach_context("command", command.to_string())
-            })?;
-
-        if !status.success() {
-            return Err(RusticError::new(
-                ErrorKind::ExternalCommand,
-                "Command was not successful: `{command}` failed with status `{status}`.",
-            )
-            .attach_context("command", command.to_string())
-            .attach_context("file_name", replace_with[0])
-            .attach_context("file_type", replace_with[1])
-            .attach_context("id", replace_with[2])
-            .attach_context("status", status.to_string()));
-        }
-        Ok(())
     }
 
     /// Lists the files of `tpe`, with their sizes if `sized` (else size 0).
@@ -371,8 +257,6 @@ impl LocalBackend {
     ) -> RusticResult<()> {
         trace!("writing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
-        let replaces_existing_config =
-            replace && self.post_delete_command.is_some() && filename.exists();
         let parent = RepoLayout::Local.file_dir(&self.path, tpe, id);
 
         // Create the type (and for packs the shard) directory if it is missing, but never
@@ -452,20 +336,6 @@ impl LocalBackend {
             }
         }
 
-        // Replacing the config bypasses `remove`, so invoke its hook explicitly.
-        if replaces_existing_config
-            && let Some(command) = &self.post_delete_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
-        {
-            warn!("post-delete: {}", err.display_log());
-        }
-
-        if published
-            && let Some(command) = &self.post_create_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
-        {
-            warn!("post-create: {}", err.display_log());
-        }
         Ok(())
     }
 }
@@ -583,11 +453,6 @@ impl WriteBackend for LocalBackend {
             )
             .attach_context("path", filename.to_string_lossy())
         })?;
-        if let Some(command) = &self.post_delete_command
-            && let Err(err) = Self::call_command(tpe, id, &filename, command)
-        {
-            warn!("post-delete: {}", err.display_log());
-        }
         Ok(())
     }
 }
@@ -597,45 +462,12 @@ mod tests {
     use crate::{BackendFile, BytesList, FILE_EXISTS, FileType, Id, ReadBackend, WriteBackend};
     use bytes::Bytes;
 
-    use super::{LocalBackend, LocalHooks};
-
-    #[cfg(unix)]
-    #[test]
-    fn replacing_config_runs_delete_hook_before_create_hook() {
-        let repo = tempfile::tempdir().unwrap();
-        let marker = repo.path().join("hooks-ran");
-        let marker_arg = shell_words::quote(marker.to_str().unwrap());
-        let hooks = LocalHooks {
-            post_create_command: Some(format!("sh -c 'printf create >> \"$1\"' sh {marker_arg}")),
-            post_delete_command: Some(format!("sh -c 'printf delete >> \"$1\"' sh {marker_arg}")),
-        };
-        let backend = LocalBackend::new(repo.path().to_str().unwrap(), hooks).unwrap();
-        backend.create().unwrap();
-
-        backend
-            .write_bytes(
-                BackendFile::Config,
-                &Id::default(),
-                Bytes::from_static(b"first").into(),
-            )
-            .unwrap();
-        backend
-            .write_bytes(
-                BackendFile::Config,
-                &Id::default(),
-                Bytes::from_static(b"second").into(),
-            )
-            .unwrap();
-
-        let hooks_ran = std::fs::read_to_string(marker).unwrap();
-        assert_eq!(hooks_ran, "createdeletecreate");
-    }
+    use super::LocalBackend;
 
     #[test]
     fn content_addressed_writes_preserve_an_occupied_path() {
         let repo = tempfile::tempdir().unwrap();
-        let backend =
-            LocalBackend::new(repo.path().to_str().unwrap(), LocalHooks::default()).unwrap();
+        let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
         let id = Id::random();
         let mut content = BytesList::from(Bytes::from_static(b"first"));
@@ -664,8 +496,7 @@ mod tests {
     #[test]
     fn a_partial_read_past_the_end_of_the_file_is_refused() {
         let repo = tempfile::tempdir().unwrap();
-        let backend =
-            LocalBackend::new(repo.path().to_str().unwrap(), LocalHooks::default()).unwrap();
+        let backend = LocalBackend::new(repo.path().to_str().unwrap());
         backend.create().unwrap();
         let id = Id::random();
         backend

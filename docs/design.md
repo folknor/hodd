@@ -484,9 +484,9 @@ event-log = true
   at a separator, `**` does not.
 - Keys beyond the example: `[repository.options]` (backend-specific, string values: a
   `rest:` repository takes `timeout`, `http-connect-timeout` and `retry`; a local one
-  takes `post-create-command` and `post-delete-command`; the accepted keys are defined in
-  `crates/hodd/src/config.rs`). They are parsed into typed options at load, and an
-  unknown key, a key of the other backend or a bad value is a load error naming
+  takes no options; the accepted keys are defined in `crates/hodd/src/config.rs`). They
+  are parsed into typed options at load, and an unknown key, a key of the other backend
+  or a bad value is a load error naming
   `[repository.options]` and the key. `[backup] state-dir` (default: the config file's
   directory; holds `run.lock`, `runs.jsonl`, `runs\<run_id>\` hook logs and manifests,
   and the repository cache). Hook directories are disposable: at the

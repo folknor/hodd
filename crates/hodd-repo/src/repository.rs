@@ -1,4 +1,3 @@
-pub(crate) mod command_input;
 pub(crate) mod credentials;
 pub(crate) mod status;
 
@@ -614,7 +613,7 @@ mod tests {
     use super::*;
     use crate::{
         Id,
-        backends::{LocalBackend, LocalHooks},
+        backends::LocalBackend,
         crypto::{CryptoKey, hasher::hash},
         repofile::configfile::RepositoryId,
     };
@@ -625,7 +624,7 @@ mod tests {
     /// The error `open` gives for a repository holding only `config`.
     fn open_error(config: &ConfigFile) -> RusticResult<String> {
         let dir = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
         let key = Key::new();
@@ -642,7 +641,7 @@ mod tests {
     fn index_load_evicts_cached_packs_no_index_names() -> RusticResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let cache_root = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
         let repo = Repository::new(&opts, &backends)?;

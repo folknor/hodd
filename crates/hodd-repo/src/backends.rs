@@ -3,4 +3,4 @@
 /// Local backend.
 pub mod local;
 
-pub use local::{LocalBackend, LocalHooks};
+pub use local::LocalBackend;

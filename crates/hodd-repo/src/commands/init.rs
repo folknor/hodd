@@ -92,7 +92,7 @@ mod tests {
     use crate::{
         Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
         backend::{FILE_EXISTS, WriteBackend},
-        backends::{LocalBackend, LocalHooks},
+        backends::LocalBackend,
         commands::config::ConfigOptions,
         id::Id,
     };
@@ -100,8 +100,7 @@ mod tests {
     use super::*;
 
     fn repo(dir: &std::path::Path) -> Repository<()> {
-        let be: Arc<dyn WriteBackend> =
-            Arc::new(LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default()).unwrap());
+        let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.to_str().unwrap()));
         Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be)).unwrap()
     }
 

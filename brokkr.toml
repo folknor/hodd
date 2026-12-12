@@ -1,5 +1,8 @@
 project = "hodd"
 
+[test]
+debug = true
+
 # Lint the Windows-only code of every workspace member from Linux (clippy/rustdoc, no
 # linking). Needs `rustup target add x86_64-pc-windows-msvc`.
 #

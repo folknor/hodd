@@ -6,8 +6,8 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
 ## Blocked on a Windows build
 
 - Produce `hodd.exe`: cross build from Linux (`cargo-xwin` for msvc, or the `-gnu`
-  target with mingw; `zstd-sys` and `ring` need a real cross C compiler, unlike the lint
-  sweep's stubs), or build on a Windows box with the MSVC build tools.
+  target with mingw; any dependency that compiles C needs a real cross C compiler,
+  unlike the lint sweep's stubs), or build on a Windows box with the MSVC build tools.
 
 ## Blocked on a Windows test VM
 
@@ -34,14 +34,57 @@ Design and milestones: `docs/design.md`, `docs/design-vss.md`. Everything under
   (`restic cat snapshot`), require `summary` present with `error_count` absent or 0, the
   `hodd-run` tag, and the expected artifacts in the tree (`restic ls`). For
   `scripts/check.sh` in mgmt.
-- Add a `CLAUDE.md` containing `@AGENTS.md`.
+
+## Dependency removal queue
+
+Policy: own the code instead of depending on it, so it can be optimized for our
+workload. Codex agents through hrafnar: `write-l2` by default, the hardest parts on
+`write-l4`. Every `write-l4` launch needs the owner's approval; only step 2 has it.
+
+1. Small cleanup: drop `insta`'s `redactions` feature (unused; it alone
+   pulls pest, `psm` and `stacker`), then remove the Windows lint sweeps' C compiler
+   and archiver stubs and `tools/lint-stub-ar.sh` if both sweeps pass. Drop
+   `reqwest`'s unused `json` feature, hodd-repo's redundant direct `serde_derive`
+   edge, and the stale `chrono` comment by `serde_with` in hodd-repo's manifest.
+2. Own the pipeline (`write-l4`): replace `pariter` and both direct
+   `crossbeam-channel` uses (packer ingress, metadata enumeration) with in-tree code on
+   `std::thread::scope` and bounded channels. Ordered map with a reorder window that
+   counts queued, running and completed-but-unyielded items together (a bounded output
+   channel alone leaves the reorder buffer unbounded when the first item stalls).
+   Distinct close, cancel and panic outcomes; cancellation stops pulling new work.
+   Preserve `Cancel`'s first cause and the packer's finalize and drop contracts. Test a
+   stalled first item, receiver drop, worker panic, concurrent enumerations, a failing
+   final pack write. Measure peak retained bytes, time to stop and throughput.
+3. Small and test-only crates: `rstest`, `mockall`, the rest of `insta`, `serde_with`,
+   `enum-map`, `itertools`, `bytesize`, `ecow`; `proptest` once seeded generators can
+   replay failures.
+4. `globset` against a differential corpus; one secure randomness and ID source
+   (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`); trim `jiff`
+   features first; then `clap` and `toml`.
+Steps 5 and 6 are undecided; they may not happen at all.
+
+5. REST transport (`write-l4`): replace `reqwest` (73 exclusive crates) on the existing
+   TLS stack. Preserve redirect credential scope, framing, deadlines, retry rules,
+   ranges, streaming, append-only behavior. Evaluate `bytes` with it.
+6. Compression and crypto last (`write-l4`). Primitive changes need known-answer tests
+   and stock restic interop.
+
+Found by the dependency sweep, not yet acted on:
+
+- `hodd-source` builds extended attributes as a JSON `Value` and converts it, and a
+  failed conversion silently yields no attributes.
+- Metadata reads allow 256 MiB stored and 16 GiB decoded per file, four readers per
+  enumeration: format limits, not a memory budget.
+- `Key` is `Copy`, so call-site zeroizing cannot wipe every copy.
+- The TLS provider setup discards the result of `install_default()`.
+- 77 checked-in `.snap` files against 10 live snapshot cases.
+- `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
+  reuse them per worker (no codec rewrite needed). Measure first.
 
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
   only runs in the maintenance window with rest-server stopped.
-- rustls `ring` provider is deprecated in 0.23.48 (no post-quantum kex); revisit the
-  REST backend's TLS provider once aws-lc cross-builds for the Windows target.
 - M6: `hodd restore` (stock `restic restore` covers it today).
 - A per-run log file. `logging.rs` writes only to stderr, which Task Scheduler discards, so a
   scheduled run's log lines (and the worker's) go nowhere. Proposal: the supervisor writes

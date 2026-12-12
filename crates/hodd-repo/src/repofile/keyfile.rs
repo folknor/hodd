@@ -512,7 +512,7 @@ mod tests {
     use super::*;
     use crate::{
         backend::{MockBackend, WriteBackend},
-        backends::{LocalBackend, LocalHooks},
+        backends::LocalBackend,
         crypto::hasher::hash,
     };
 
@@ -583,9 +583,7 @@ mod tests {
 
     fn repo() -> Repo {
         let dir = tempfile::tempdir().unwrap();
-        let be: Arc<dyn WriteBackend> = Arc::new(
-            LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap(),
-        );
+        let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
         be.create().unwrap();
         let master = Key::new();
         let config = master.encrypt_data(b"{}").unwrap();

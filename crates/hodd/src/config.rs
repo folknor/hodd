@@ -608,11 +608,6 @@ event-log = true
                 "http-connect-timeout",
             ),
             (EXAMPLE, "retry = 'many'", "retry"),
-            (
-                EXAMPLE,
-                "post-create-command = 'notify'",
-                "post-create-command",
-            ),
             (&local, "timeout = '10s'", "timeout"),
         ] {
             let text = format!("{config}\n[repository.options]\n{option}\n");
@@ -624,12 +619,6 @@ event-log = true
             assert!(message.contains(key), "{message}");
         }
 
-        let local = format!("{local}\n[repository.options]\npost-delete-command = 'notify'\n");
-        let config = Config::parse(&local, path)?;
-        let BackendOptions::Local(options) = config.repository.options else {
-            panic!("expected local options");
-        };
-        assert_eq!(options.post_delete_command.as_deref(), Some("notify"));
         Ok(())
     }
 

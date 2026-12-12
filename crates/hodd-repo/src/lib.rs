@@ -28,11 +28,11 @@ implement [`serde::Serialize`] and [`serde::Deserialize`].
 use std::sync::Arc;
 use hodd_repo::{
     ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-    backends::{LocalBackend, LocalHooks},
+    backends::LocalBackend,
 };
 
 let dir = tempfile::tempdir().unwrap();
-let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default()).unwrap();
+let backend = LocalBackend::new(dir.path().to_str().unwrap());
 let backends = RepositoryBackends::new(Arc::new(backend));
 
 let repo = Repository::new(&RepositoryOptions::default(), &backends)

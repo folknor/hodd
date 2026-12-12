@@ -41,10 +41,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   panicked if the index was still shared), `IndexType`, `ReadIndex::get_id`,
   `ReadIndex::blob_from_backend` and `Repository::node_from_path`. A restore builds the
   full index it needs when it is designed.
-- Removed the upstream backend selector. hodd chooses REST or local storage and passes
-  the local hook commands to `LocalBackend::new` as a typed `LocalHooks` instead of an
-  option list. The post-create and post-delete hooks still parse shell words and run the
-  resulting command directly.
+- Removed the upstream backend selector and rustic's local post-create and post-delete
+  hooks. hodd chooses REST or local storage directly.
 - Passwords are bytes: `Credentials::password` and `Repository::init` take
   `AsRef<[u8]>`, so plain password files preserve non-UTF-8 password bytes after
   restic-style trimming and BOM handling (done by hodd). Repository password credentials
@@ -90,9 +88,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   as in restic. Upstream kept the source's stat size, which disagrees with the content
   when the file changes between stat and read.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
-  panicking. Local backend hooks split the configured command into shell words before
-  substituting `%file`, `%type` and `%id`, so a repository path with spaces or quotes
-  stays one argument.
+  panicking.
 - Config size options share a checked conversion with field-specific diagnostics.
   Packed blob statistics widen the stored length already checked for the index.
 - The hodd worker sets the snapshot's producer version from the executable package version.

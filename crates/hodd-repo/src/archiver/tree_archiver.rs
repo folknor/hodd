@@ -345,9 +345,7 @@ mod tests {
     use super::*;
     use crate::{
         ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-        archiver::parent::Parent,
-        backends::{LocalBackend, LocalHooks},
-        index::ReadIndex,
+        archiver::parent::Parent, backends::LocalBackend, index::ReadIndex,
         index::indexer::Indexer,
     };
 
@@ -376,7 +374,7 @@ mod tests {
     #[test]
     fn unchanged_tree_missing_from_index_is_saved() -> RusticResult<()> {
         let dir = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::new(dir.path().to_str().unwrap(), LocalHooks::default())?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default();
         let creds = Credentials::password("test");
@@ -416,7 +414,7 @@ mod tests {
     type TestRepo = Repository<crate::repository::status::IndexedIdsStatus>;
 
     fn test_repo(dir: &Path) -> RusticResult<(RepositoryBackends, TestRepo)> {
-        let backend = LocalBackend::new(dir.to_str().unwrap(), LocalHooks::default())?;
+        let backend = LocalBackend::new(dir.to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?

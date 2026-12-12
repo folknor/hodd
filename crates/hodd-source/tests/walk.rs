@@ -178,10 +178,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
         .path()
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF-8 temporary directory"))?;
-    let backend = ok(LocalBackend::new(
-        repo_path,
-        hodd_repo::backends::LocalHooks::default(),
-    ))?;
+    let backend = LocalBackend::new(repo_path);
     let backends = RepositoryBackends::new(Arc::new(backend));
     let creds = Credentials::password("test");
     let repo = ok(Repository::new(&RepositoryOptions::default(), &backends))?;

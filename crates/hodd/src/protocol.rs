@@ -283,10 +283,7 @@ mod tests {
 
         let mut local = value.clone();
         local["repository-options"] =
-            serde_json::to_value(BackendOptions::Local(crate::repo::LocalOptions {
-                post_create_command: Some("notify".into()),
-                post_delete_command: None,
-            }))?;
+            serde_json::to_value(BackendOptions::Local(crate::repo::LocalOptions::default()))?;
         let decoded: Job = serde_json::from_value(local.clone())?;
         assert_eq!(serde_json::to_value(decoded)?, local);
 
