@@ -47,6 +47,8 @@ hodd-test-fixture.workspace = true
 workspace = true
 
 [features]
+# Disposable runner only. Never enable for a distributed executable.
+windows-test-worker = []
 bench-harness = ["hodd-repo/bench-harness"]
 
 [[bin]]

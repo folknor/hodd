@@ -129,6 +129,43 @@ repository.
 There is no service. Replace `hodd.exe` while no backup is running, then run
 `check-config`.
 
+## Testing on Windows
+
+Once the workflow is on the default branch, start it with
+`gh workflow run windows.yml`. Use `-f sql=true` to also install SQL Server 2022
+Express and test the SQL hook and VSS writer. The workflow pins `windows-2022`
+to keep the Windows Server version stable across runner label migrations.
+Download `hodd-x86_64-pc-windows-msvc` and `windows-logs` from the run. The SQL
+job publishes `windows-sql-logs`.
+
+On a real server, use elevated PowerShell 7.1 or later. The default run checks
+the config as your account and as SYSTEM, then prints the diagnostic zip path.
+
+```powershell
+.\ps\server-smoke.ps1 -Exe $h -Config $c
+```
+
+Use `-StartAt` and `-Through` to opt into a range of steps. The order is
+`CheckConfig`, `CheckSystem`, `VssTest`, `DryRun`, `SmallBackup`, `FullBackup`,
+`Restore`. The script stops at the first failure unless you pass
+`-ContinueOnFailure`. Run VSS off-hours when possible since writers briefly
+freeze I/O.
+
+```powershell
+.\ps\server-smoke.ps1 -Exe $h -Config $c -StartAt SmallBackup -Through Restore `
+    -TestRepositoryUrl 'rest:https://nas.example.net/hodd-smoke/' `
+    -ResticPasswordFile 'C:\Secure\hodd-smoke-password.txt' -ResticExe 'C:\Tools\restic.exe'
+```
+
+The backup steps use an initialized, dedicated test repository and a separate
+state directory. DryRun and FullBackup use the production backup roots and
+excludes from the standard `[backup]` and `[exclude]` tables, with smoke scratch
+files and the test password file excluded. The generated test configs omit
+hooks and the maintenance window. The small backup creates a fixture in the
+scratch directory by default. To resume at Restore in a later invocation, pass
+`-TestFolder` with the original fixture and `-Snapshot` with its snapshot ID.
+The zip, scratch files, and restore remain under the printed run directory.
+
 ## Acknowledgements
 
 - [restic](https://restic.net/) defines the repository format hodd writes, and restic and

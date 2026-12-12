@@ -136,14 +136,14 @@ fn send_checked(m: &Msg) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Test seam, not compiled on Windows: with `HODD_FAKE_WORKER_HANG` equal to `point`, the
-/// worker creates the file `HODD_FAKE_WORKER_MARKER` names (if set) and sleeps until killed,
+/// Test seam, opt-in on Windows: with `HODD_FAKE_WORKER_HANG` equal to `point`, the
+/// worker writes its PID to `HODD_FAKE_WORKER_MARKER` (if set) and sleeps until killed,
 /// so the supervisor's deadline and Ctrl-C paths can be driven end to end.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), feature = "windows-test-worker"))]
 fn fake_hang(point: &str) {
     if std::env::var_os("HODD_FAKE_WORKER_HANG").is_some_and(|v| v == point) {
         if let Some(marker) = std::env::var_os("HODD_FAKE_WORKER_MARKER") {
-            _ = std::fs::write(marker, point);
+            _ = std::fs::write(marker, std::process::id().to_string());
         }
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
@@ -151,7 +151,7 @@ fn fake_hang(point: &str) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "windows-test-worker")))]
 fn fake_hang(_point: &str) {}
 
 fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
