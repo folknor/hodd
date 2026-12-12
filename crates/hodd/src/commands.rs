@@ -215,11 +215,10 @@ fn vss_test(path: &Path) -> Result<Exit> {
 }
 
 fn vss_test_inner(cfg: &Config) -> Result<Exit> {
+    let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     let writers = crate::vss::writer_policy(&cfg.vss_writers);
     let opts = crate::vss::Options::with_default_timeout(writers);
     let provider = crate::vss::system();
-    // The same on-disk casing a backup run uses, so the probe covers the same volumes.
-    let roots = hodd_source::canonical_roots(&cfg.roots);
     let set = match provider.create(&roots, &opts) {
         Ok(s) => s,
         Err(f) => {
@@ -266,6 +265,8 @@ fn check_config(
     // Machine-readable output stays a single line: no exclude warnings.
     let machine_output = output != Report::Config;
     let cfg = Config::load(path)?;
+    let host = cfg.snapshot_host()?;
+    cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     let password_file = &cfg.repository.password_file;
     File::open(password_file)
         .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
@@ -290,10 +291,58 @@ fn check_config(
     }
     let set = hodd_source::ExcludeSet::compile(&rules)?;
     match output {
-        // A backup on this machine resolves the host the same way and fails without one.
-        Report::Config => report::check_config(&cfg, &cfg.snapshot_host()?, &set, tests)?,
+        Report::Config => report::check_config(&cfg, &host, &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
         Report::EventSource => report::event_source()?,
     }
     Ok(Exit::Ok)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_reports_and_vss_test_reject_root_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("source");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir_all(data.join("child"))?;
+        std::os::unix::fs::symlink(&data, &alias)?;
+        std::fs::write(dir.path().join("password"), "password")?;
+        let path = dir.path().join("hodd.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[repository]\nurl = 'local:repo'\npassword-file = 'password'\nhost = 'test'\n\
+                 [backup]\npaths = ['{}', '{}']\n",
+                data.display(),
+                alias.join("child").display()
+            ),
+        )?;
+
+        for output in [Report::Config, Report::TaskTimeLimit, Report::EventSource] {
+            let Err(error) = check_config(&path, &[], output, None) else {
+                panic!("check-config accepted overlapping roots");
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<hodd_source::RootError>(),
+                    Some(hodd_source::RootError::Alias(..))
+                ),
+                "{error:#}"
+            );
+        }
+        let Err(error) = vss_test_inner(&Config::load(&path)?) else {
+            panic!("vss-test accepted overlapping roots");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<hodd_source::RootError>(),
+                Some(hodd_source::RootError::Alias(..))
+            ),
+            "{error:#}"
+        );
+        Ok(())
+    }
 }

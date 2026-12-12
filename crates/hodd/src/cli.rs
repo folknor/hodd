@@ -70,7 +70,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Validate the config and password file readability, and show compiled excludes.
+    /// Validate the config, snapshot host, backup roots and password file readability.
+    /// Show compiled excludes by default.
     CheckConfig {
         #[command(flatten)]
         config: ConfigArg,

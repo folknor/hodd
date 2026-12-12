@@ -503,6 +503,16 @@ impl Config {
         self.state_dir.join("cache")
     }
 
+    /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
+    /// Report incomplete identity checks as warnings, as some roots may be unavailable.
+    pub fn validated_roots(&self, mut warn: impl FnMut(String)) -> Result<Vec<PathBuf>> {
+        let roots = hodd_source::canonical_roots(&self.roots);
+        for skipped in hodd_source::check_aliases(&roots)? {
+            warn(skipped.to_string());
+        }
+        Ok(roots)
+    }
+
     /// The snapshot host: `[repository] host`, else the machine's host name, lower-case.
     /// Parsing never reads it, so commands that do not stamp or select snapshots (status,
     /// snapshots, password, vss-test) work on a machine whose name cannot be read. The

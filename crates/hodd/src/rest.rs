@@ -19,7 +19,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -42,11 +42,17 @@ const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Installs graviola as the process-wide rustls provider (reqwest's `rustls-no-provider`).
-fn install_tls_provider() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        _ = rustls_graviola::default_provider().install_default();
-    });
+/// An earlier installation has unknown provenance, so only accept our own installation.
+fn install_tls_provider() -> RusticResult<()> {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    if *INSTALLED.get_or_init(|| rustls_graviola::default_provider().install_default().is_ok()) {
+        Ok(())
+    } else {
+        Err(RusticError::new(
+            ErrorKind::Backend,
+            "Cannot install graviola for REST TLS: a process-wide rustls provider is already installed.",
+        ))
+    }
 }
 
 /// Resolved REST settings shared by the probe, clients, and body readers.
@@ -76,7 +82,7 @@ fn client_with(
     options: &RestOptions,
     redirects: reqwest::redirect::Policy,
 ) -> RusticResult<Client> {
-    install_tls_provider();
+    install_tls_provider()?;
     let mut b = Client::builder()
         .user_agent(concat!("hodd/", env!("CARGO_PKG_VERSION")))
         .timeout(options.timeout)
@@ -1368,6 +1374,42 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn rest_client_rejects_an_existing_tls_provider() -> anyhow::Result<()> {
+        // Use a fresh process because the provider is global and cannot be reset.
+        const CHILD: &str = "HODD_TEST_EXISTING_TLS_PROVIDER";
+        if std::env::var_os(CHILD).is_none() {
+            let test = format!(
+                "{}::rest_client_rejects_an_existing_tls_provider",
+                module_path!().trim_start_matches("hodd::")
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let mut provider = rustls_graviola::default_provider();
+        provider.cipher_suites.reverse();
+        assert!(provider.install_default().is_ok());
+        let Err(error) = client(&RestOptions::default()) else {
+            panic!("REST client accepted an existing TLS provider");
+        };
+        assert!(
+            error
+                .display_log()
+                .contains("a process-wide rustls provider is already installed")
+        );
+        Ok(())
+    }
 
     struct Flaky;
 
