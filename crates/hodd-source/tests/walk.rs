@@ -172,6 +172,11 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
         let entry = ok(entry)?;
         assert!(entry.path.starts_with("/orig"), "{}", entry.path.display());
     }
+    // The first backup can advance these old access times.
+    let old_access = fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH);
+    for path in ["data", "data/a", "data/a/1.txt"] {
+        fs::File::open(shadow.join(path))?.set_times(old_access)?;
+    }
     let repo_dir = tempfile::tempdir()?;
     let repo_path = repo_dir
         .path()
@@ -202,9 +207,11 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data/a/1.txt"))?;
     assert_eq!(n.node_type, NodeType::File);
     assert_eq!(n.meta.size, 3);
+    assert_eq!(n.meta.atime, n.meta.mtime);
     assert!(n.meta.inode != 0);
     let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data"))?;
     assert!(n.is_dir());
+    assert_eq!(n.meta.atime, n.meta.mtime);
     assert!(
         n.meta.mtime.is_some(),
         "subdirectory root keeps its metadata"
@@ -224,6 +231,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     let snap2 = ok(SnapshotOptions::default().to_snapshot())?;
     let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &roots))?;
     assert_eq!(snap2.parent, Some(snap.id));
+    assert_eq!(snap2.tree, snap.tree);
     let s = snap2
         .summary
         .ok_or_else(|| anyhow::anyhow!("the second snapshot has a summary"))?;

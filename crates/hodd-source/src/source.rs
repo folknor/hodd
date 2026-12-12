@@ -316,14 +316,26 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     let extended_attributes = if st.win.eas.is_empty() {
         Vec::new()
     } else {
-        // Can't fail: the JSON is built from strings in the field's own shape.
-        serde_json::from_value(st.win.extended_attributes_json()).unwrap_or_default()
+        // Construct directly once hodd-repo exports ExtendedAttribute.
+        match serde_json::from_value(st.win.extended_attributes_json()) {
+            Ok(attributes) => attributes,
+            Err(e) => {
+                notes.warn(
+                    WalkNoteKind::ExtendedAttributes,
+                    Some(original),
+                    &format!("extended attributes could not be encoded in the node: {e}"),
+                );
+                Vec::new()
+            }
+        }
     };
+    let mtime = timestamp(st.mtime, original, "mtime", notes);
     let meta = Metadata {
         extended_attributes,
         mode: Some(st.mode),
-        mtime: timestamp(st.mtime, original, "mtime", notes),
-        atime: timestamp(st.atime, original, "atime", notes),
+        mtime,
+        // Match restic's default: reading files and listing directories can change atime.
+        atime: mtime,
         ctime: timestamp(st.ctime, original, "ctime", notes),
         uid: st.uid,
         gid: st.gid,

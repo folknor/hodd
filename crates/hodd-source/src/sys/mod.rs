@@ -179,7 +179,6 @@ pub struct Stat {
     pub kind: Kind,
     pub size: u64,
     pub mtime: Option<SystemTime>,
-    pub atime: Option<SystemTime>,
     pub ctime: Option<SystemTime>,
     pub id: FileId,
     /// Go `os.FileMode` encoding (see [`crate::mode`]).

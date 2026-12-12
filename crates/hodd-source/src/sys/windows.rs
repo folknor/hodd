@@ -434,7 +434,6 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
         },
         kind,
         mtime: filetime_to_system_time(basic.LastWriteTime),
-        atime: filetime_to_system_time(basic.LastAccessTime),
         ctime: filetime_to_system_time(basic.ChangeTime),
         id: file_id(f, &bh)?,
         mode: windows_mode(mode_kind, attrs),
@@ -599,7 +598,9 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
             _ => {
                 // SAFETY: plain bytes view of the initialised u32 buffer.
                 let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-                return winattrs::parse_full_ea(&bytes[..iosb.Information.min(len)])
+                return bytes
+                    .get(..iosb.Information)
+                    .and_then(winattrs::parse_full_ea)
                     .ok_or_else(|| io::Error::other("malformed extended attribute buffer"));
             }
         }
@@ -684,9 +685,47 @@ fn enumerated_recall(path: &Path) -> bool {
     data.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
 }
 
+/// Check the mapped shadow path from the volume down before any lookup of the leaf.
+/// Each no-follow open checks one more component. The VSS volume is read-only, so a
+/// checked ancestor cannot be replaced between this check and the leaf open.
+fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    if !matches!(
+        components.next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Verbatim(name) if name.eq_ignore_ascii_case("GLOBALROOT"))
+    ) {
+        // Live roots may intentionally be reached through junctions.
+        return Ok(());
+    }
+    if !matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::RootDir), Some(Component::Normal(namespace)), Some(Component::Normal(_)))
+            if namespace.eq_ignore_ascii_case("Device")
+    ) {
+        return Err(io::Error::other("missing device in shadow path"));
+    }
+    let depth = components.count().saturating_sub(1);
+    let ancestors: Vec<_> = path.ancestors().skip(1).take(depth).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let f = path_open(ancestor, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;
+        let attrs = by_handle(&f)?.dwFileAttributes;
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::other(format!(
+                "shadow ancestor is not a plain directory: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Stats a path (a root, a crossed mount's target), with the recall hint from its parent's
 /// enumeration ([`enumerated_recall`]).
 pub fn stat(path: &Path, policy: &SdPolicy) -> io::Result<Stat> {
+    check_shadow_ancestors(path)?;
     stat_full(
         &|access| path_open(path, access, FILE_FLAG_OPEN_NO_RECALL),
         enumerated_recall(path),

@@ -147,7 +147,6 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         size: if kind == Kind::File { m.size() } else { 0 },
         kind,
         mtime: time(m.mtime(), m.mtime_nsec()),
-        atime: time(m.atime(), m.atime_nsec()),
         ctime: time(m.ctime(), m.ctime_nsec()),
         id: file_id(&m),
         mode: go_type | perm,
