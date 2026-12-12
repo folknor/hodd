@@ -1,8 +1,8 @@
 use std::io::{self, Read};
 
 use rand::{RngExt, rng};
-use rustic_cdc::{Polynom, Polynom64, Rabin64, RollingHash64};
 
+use super::rolling::{Polynom, Polynom64, Rabin64};
 use crate::error::{ErrorKind, RusticError, RusticResult};
 
 pub(super) mod constants {
@@ -10,10 +10,8 @@ pub(super) mod constants {
 
     /// Buffer size used for reading - TODO: Find out optimal size for best performance!
     pub(super) const BUF_SIZE: usize = 4 * KIB_USIZE;
-    /// The 64-byte window is part of the chunk boundaries used by existing backups.
-    pub(super) const WINDOW_BITS: u32 = 6;
     /// Size of the rolling hash window, which the data of a chunk has to fill.
-    pub(super) const WINDOW_SIZE: usize = 1 << WINDOW_BITS;
+    pub(super) const WINDOW_SIZE: usize = crate::chunker::rolling::WINDOW_SIZE;
     /// Random polynomial maximum tries.
     pub(super) const RAND_POLY_MAX_TRIES: i32 = 1_000_000;
 }
@@ -142,7 +140,7 @@ impl<R: Read + Send> ChunkIter<R> {
             pos: constants::BUF_SIZE,
             reader,
             split_mask: params.split_mask,
-            rabin: Rabin64::new_with_polynom(constants::WINDOW_BITS, &poly),
+            rabin: Rabin64::new_with_polynom(poly),
             size_hint, // size hint is used to optimize memory allocation; this should be an upper bound on the size
             min_size: params.min_size,
             max_size: params.max_size,

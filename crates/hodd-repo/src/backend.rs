@@ -2,6 +2,7 @@
 pub(crate) mod cache;
 pub(crate) mod decrypt;
 pub(crate) mod dry_run;
+pub(crate) mod keyed_lock;
 pub(crate) mod layout;
 pub(crate) mod node;
 
@@ -342,7 +343,7 @@ pub const ALL_FILE_TYPES: [FileType; 4] = [
 ];
 
 /// Type for describing the kind of a file that can occur.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum, derive_more::Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 pub enum FileType {
     /// Config file
     #[serde(rename = "config")]
@@ -359,6 +360,19 @@ pub enum FileType {
     /// Data
     #[serde(rename = "pack")]
     Pack,
+}
+
+impl std::fmt::Display for FileType {
+    /// Writes the variant name, as `Config` or `Snapshot`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Config => "Config",
+            Self::Index => "Index",
+            Self::Key => "Key",
+            Self::Snapshot => "Snapshot",
+            Self::Pack => "Pack",
+        })
+    }
 }
 
 impl FileType {

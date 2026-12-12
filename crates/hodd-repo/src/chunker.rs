@@ -2,6 +2,7 @@ use std::{io::Read, num::NonZeroUsize};
 
 mod fixed_size;
 pub(crate) mod rabin;
+mod rolling;
 
 use fixed_size::ChunkIter as FixedSizeChunkIter;
 use rabin::{ChunkIter as RabinChunkIter, RabinParams};

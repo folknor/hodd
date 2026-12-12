@@ -58,6 +58,7 @@ pub(crate) mod commands;
 pub(crate) mod crypto;
 pub mod durable;
 pub(crate) mod error;
+pub(crate) mod hex;
 pub(crate) mod id;
 pub(crate) mod index;
 pub(crate) mod parallelism;

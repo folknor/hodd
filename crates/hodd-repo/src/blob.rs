@@ -11,18 +11,7 @@ use crate::{crypto::OVERHEAD, define_new_id_struct};
 pub const ALL_BLOB_TYPES: [BlobType; 2] = [BlobType::Tree, BlobType::Data];
 
 #[derive(
-    Serialize,
-    Deserialize,
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Enum,
-    derive_more::Display,
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Enum,
 )]
 /// The type a `blob` or a `packfile` can have
 pub enum BlobType {
@@ -32,6 +21,16 @@ pub enum BlobType {
     #[serde(rename = "data")]
     /// This is a data blob
     Data,
+}
+
+impl std::fmt::Display for BlobType {
+    /// Writes the variant name, `Tree` or `Data`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tree => "Tree",
+            Self::Data => "Data",
+        })
+    }
 }
 
 pub type BlobTypeMap<T> = EnumMap<BlobType, T>;

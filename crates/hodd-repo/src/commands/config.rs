@@ -1,14 +1,12 @@
 //! `config` subcommand
 use bytesize::ByteSize;
-use derive_setters::Setters;
 
 use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{ConfigFile, configfile::Chunker},
 };
 
-#[derive(Debug, Clone, Copy, Default, Setters)]
-#[setters(into)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 /// Options for the `config` command, used to set repository-wide options
 pub struct ConfigOptions {

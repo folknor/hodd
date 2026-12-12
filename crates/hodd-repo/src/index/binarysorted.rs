@@ -1,5 +1,3 @@
-use rayon::prelude::*;
-
 use crate::{
     blob::tree::TreeId,
     blob::{BlobId, BlobLocation, BlobType, BlobTypeMap},
@@ -135,13 +133,13 @@ impl IndexCollector {
     #[must_use]
     pub fn into_index(self) -> Index {
         let mut marked_trees = self.marked_trees;
-        marked_trees.entries.par_sort_unstable_by_key(|e| e.id);
+        marked_trees.entries.sort_unstable_by_key(|e| e.id);
         Index {
             types: self.types.map(|_, mut tc| {
                 match &mut tc.entries {
-                    EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
+                    EntriesVariants::Ids(ids) => ids.sort_unstable(),
                     EntriesVariants::FullEntries(entries) => {
-                        entries.par_sort_unstable_by_key(|e| e.id);
+                        entries.sort_unstable_by_key(|e| e.id);
                     }
                 }
 

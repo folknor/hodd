@@ -7,19 +7,27 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     ffi::OsStr,
-    fmt::{Debug, Write},
+    fmt::{self, Debug, Write},
     num::ParseIntError,
     path::Path,
 };
 
 use jiff::Timestamp;
-use serde_aux::prelude::*;
 use serde_derive::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_with::{DefaultOnNull, serde_as, skip_serializing_none};
 
 use crate::blob::{DataId, tree::TreeId};
 use crate::repofile::{Base64, RusticTime};
+
+/// Deserializes `null` as the type's default, like an absent field with `#[serde(default)]`.
+fn deserialize_default_from_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
@@ -144,20 +152,17 @@ impl Ord for Node {
 }
 
 #[serde_as]
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, strum::Display)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "type", rename_all = "lowercase")]
 /// Types a [`Node`] can have with type-specific additional information
 #[derive(Default)]
 pub enum NodeType {
     /// Node is a regular file
-    #[strum(to_string = "file")]
     #[default]
     File,
     /// Node is a directory
-    #[strum(to_string = "dir")]
     Dir,
     /// Node is a symlink
-    #[strum(to_string = "symlink:{linktarget}")]
     Symlink {
         /// The target of the symlink
         ///
@@ -174,25 +179,35 @@ pub enum NodeType {
         linktarget_raw: Option<Vec<u8>>,
     },
     /// Node is a block device file
-    #[strum(to_string = "dev:{device}")]
     Dev {
         #[serde(default)]
         /// Device id
         device: u64,
     },
     /// Node is a char device file
-    #[strum(to_string = "chardev:{device}")]
     Chardev {
         #[serde(default)]
         /// Device id
         device: u64,
     },
     /// Node is a fifo
-    #[strum(to_string = "fifo")]
     Fifo,
     /// Node is a socket
-    #[strum(to_string = "socket")]
     Socket,
+}
+
+impl fmt::Display for NodeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File => f.write_str("file"),
+            Self::Dir => f.write_str("dir"),
+            Self::Symlink { linktarget, .. } => write!(f, "symlink:{linktarget}"),
+            Self::Dev { device } => write!(f, "dev:{device}"),
+            Self::Chardev { device } => write!(f, "chardev:{device}"),
+            Self::Fifo => f.write_str("fifo"),
+            Self::Socket => f.write_str("socket"),
+        }
+    }
 }
 
 impl NodeType {
@@ -627,6 +642,36 @@ fn take<I: Iterator<Item = char>>(iterator: &mut I, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_type_display() {
+        let symlink = NodeType::Symlink {
+            linktarget: "t/x".to_string(),
+            linktarget_raw: None,
+        };
+        assert_eq!(NodeType::File.to_string(), "file");
+        assert_eq!(NodeType::Dir.to_string(), "dir");
+        assert_eq!(symlink.to_string(), "symlink:t/x");
+        assert_eq!(NodeType::Dev { device: 7 }.to_string(), "dev:7");
+        assert_eq!(NodeType::Chardev { device: 8 }.to_string(), "chardev:8");
+        assert_eq!(NodeType::Fifo.to_string(), "fifo");
+        assert_eq!(NodeType::Socket.to_string(), "socket");
+    }
+
+    #[test]
+    fn null_and_absent_node_fields_are_default() {
+        let base = r#""name":"a","type":"file""#;
+        for extra in [
+            "",
+            r#","content":null"#,
+            r#","generic_attributes":null"#,
+            r#","content":null,"generic_attributes":null"#,
+        ] {
+            let node: Node = serde_json::from_str(&format!("{{{base}{extra}}}")).unwrap();
+            assert_eq!(node.content, None);
+            assert!(node.generic_attributes.is_empty());
+        }
+    }
 
     fn unescape_filename(s: &str) -> NodeResult<'_, Cow<'_, OsStr>> {
         unescape_filename_bytes(s).map(|bytes| match bytes {

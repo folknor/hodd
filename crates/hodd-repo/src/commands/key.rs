@@ -1,6 +1,5 @@
 //! `key` subcommand
 use bytes::Bytes;
-use derive_setters::Setters;
 
 use crate::{
     crypto::{aespoly1305::Key, hasher::hash},
@@ -8,13 +7,21 @@ use crate::{
     repofile::{KeyFile, KeyId},
 };
 
-#[derive(Debug, Clone, Default, Setters)]
-#[setters(into)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 /// Options for the `key` command. These are used when creating a new key.
 pub struct KeyOptions {
     /// Set 'hostname' in public key information
     pub hostname: Option<String>,
+}
+
+impl KeyOptions {
+    /// Sets the hostname recorded in the key file.
+    #[must_use]
+    pub fn hostname(mut self, hostname: impl Into<Option<String>>) -> Self {
+        self.hostname = hostname.into();
+        self
+    }
 }
 
 /// Builds the key file wrapping `key` under `pass`, without writing it.

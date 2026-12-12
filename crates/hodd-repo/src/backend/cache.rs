@@ -8,7 +8,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use lockable::LockPool;
 use log::{trace, warn};
 
 use crate::{
@@ -16,6 +15,7 @@ use crate::{
     backend::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         check_at_most, check_id, check_range, io_err,
+        keyed_lock::KeyedLock,
         layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, remove_stale_cache_temps},
         verify_file_id, verify_file_id_list, write_atomically,
     },
@@ -24,6 +24,26 @@ use crate::{
     id::Id,
     repofile::configfile::RepositoryId,
 };
+
+/// Contents of `CACHEDIR.TAG`: the signature line of the Cache Directory Tagging
+/// specification (bford.info/cachedir), then a comment.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by hodd.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// Creates `CACHEDIR.TAG` in `dir` unless it already exists (whatever its content).
+fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
+    use std::io::Write;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("CACHEDIR.TAG"))
+    {
+        Ok(mut file) => file.write_all(CACHEDIR_TAG.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
 #[derive(Debug)]
 struct CacheRemovalErrors(Vec<RusticError>);
@@ -48,17 +68,24 @@ impl std::error::Error for CacheRemovalErrors {}
 /// # Type Parameters
 ///
 /// * `BE` - The backend to cache.
-#[derive(Clone, derive_more::Debug)]
+#[derive(Clone)]
 pub struct CachedBackend {
     /// The backend to cache.
     be: Arc<dyn WriteBackend>,
     /// The cache.
     cache: Cache,
     /// we need some locking to prevent parallel write access on cache files
-    #[debug(skip)]
-    lock_pool: Arc<LockPool<Id>>,
-    #[debug(skip)]
+    lock_pool: Arc<KeyedLock<Id>>,
     read_warnings: ReadWarningSink,
+}
+
+impl fmt::Debug for CachedBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedBackend")
+            .field("be", &self.be)
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CachedBackend {
@@ -72,7 +99,7 @@ impl CachedBackend {
         cache: Cache,
         read_warnings: ReadWarningSink,
     ) -> Arc<dyn WriteBackend> {
-        let lock_pool = Arc::new(LockPool::new());
+        let lock_pool = Arc::new(KeyedLock::default());
         Arc::new(Self {
             be,
             cache,
@@ -117,7 +144,7 @@ impl CachedBackend {
             _ => {}
         }
         // Under the lock, look again: another thread may have refilled it meanwhile.
-        let guard = self.lock_pool.blocking_lock(*id);
+        let guard = self.lock_pool.lock(*id);
         let cached_failure = match from_cache() {
             Ok(Some(data)) => return Ok(data),
             Ok(None) => None,
@@ -265,7 +292,7 @@ impl ReadBackend for CachedBackend {
             return Ok(result);
         }
         // Under the lock, look again: another thread may have refilled it meanwhile.
-        let guard = self.lock_pool.blocking_lock(*id);
+        let guard = self.lock_pool.lock(*id);
         let cached_failure = match from_cache() {
             Ok(Some(result)) => return Ok(result),
             Ok(None) => None,
@@ -427,7 +454,7 @@ impl WriteBackend for CachedBackend {
             warn!("not caching {tpe:?},{id}: {}", err.display_log());
             return Ok(());
         }
-        let _guard = self.lock_pool.blocking_lock(*id);
+        let _guard = self.lock_pool.lock(*id);
         if let Err(err) = self.cache.write_bytes(tpe, id, &content) {
             report_cache_write_failure(&self.read_warnings, tpe, id, &err);
         }
@@ -449,7 +476,7 @@ impl WriteBackend for CachedBackend {
     /// * `id` - The id of the file.
     fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         if tpe.may_be_cached() {
-            let _guard = self.lock_pool.blocking_lock(*id);
+            let _guard = self.lock_pool.lock(*id);
             if let Err(err) = self.cache.remove(tpe, id) {
                 warn!(
                     "Error in cache backend removing {tpe:?},{id}: {}",
@@ -491,7 +518,7 @@ impl Cache {
             .attach_context("id", id.to_string())
         })?;
 
-        cachedir::ensure_tag(&path).map_err(|err| {
+        ensure_cachedir_tag(&path).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to ensure cache directory tag at `{path}`",

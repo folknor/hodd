@@ -1,8 +1,7 @@
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use serde_derive::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
-use strum::Display;
 
 use crate::{
     backend::FileType,
@@ -315,16 +314,23 @@ mod hex_polynomial {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Display, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 /// Supported chunkers used to cut large files into Blobs.
 pub enum Chunker {
     #[default]
     /// Rabin chunker - a content defined chunker (CDC) based on Rabin fingerprints
-    #[strum(to_string = "rabin")]
     Rabin,
     /// Fixed size chunker - makes chunks of a given fixed size
-    #[strum(to_string = "fixed_size")]
     FixedSize,
+}
+
+impl fmt::Display for Chunker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rabin => "rabin",
+            Self::FixedSize => "fixed_size",
+        })
+    }
 }
 
 impl FromStr for Chunker {
@@ -347,6 +353,12 @@ mod tests {
     use crate::{Id, commands::config::ConfigOptions};
 
     const POLY: u64 = 0x003D_A335_8B4D_C173;
+
+    #[test]
+    fn chunker_display() {
+        assert_eq!(Chunker::Rabin.to_string(), "rabin");
+        assert_eq!(Chunker::FixedSize.to_string(), "fixed_size");
+    }
 
     fn config_json(poly: &str) -> String {
         format!(
@@ -384,7 +396,10 @@ mod tests {
         config.chunker = Some(Chunker::FixedSize);
         config.validate().unwrap();
         let before = config.clone();
-        let opts = ConfigOptions::default().set_chunker(Chunker::Rabin);
+        let opts = ConfigOptions {
+            set_chunker: Some(Chunker::Rabin),
+            ..ConfigOptions::default()
+        };
         assert!(opts.apply(&mut config).is_err());
         assert_eq!(config, before);
     }

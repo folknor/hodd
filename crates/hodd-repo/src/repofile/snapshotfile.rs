@@ -7,7 +7,6 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use derive_setters::Setters;
 use itertools::Itertools;
 use jiff::{Span, ZonedDateTime};
 use serde::{Deserialize, Serialize};
@@ -79,9 +78,8 @@ impl SnapshotListing {
 ///
 /// The preferred way is to use [`SnapshotFile::from_options`] to create a `SnapshotFile` for a new backup.
 #[serde_as]
-#[derive(Deserialize, Serialize, Clone, Default, Debug, Setters)]
+#[derive(Deserialize, Serialize, Clone, Default, Debug)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-#[setters(into)]
 #[non_exhaustive]
 pub struct SnapshotOptions {
     /// Label snapshot with given label
@@ -113,6 +111,22 @@ pub struct SnapshotOptions {
 
     /// The summary's backup command; empty when unset (never read from argv)
     pub command: Option<String>,
+}
+
+impl SnapshotOptions {
+    /// Sets the snapshot's host name.
+    #[must_use]
+    pub fn host(mut self, host: impl Into<Option<String>>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    /// Sets the summary's backup command.
+    #[must_use]
+    pub fn command(mut self, command: impl Into<Option<String>>) -> Self {
+        self.command = command.into();
+        self
+    }
 }
 
 /// Tag lists as strings, each in the comma-separated form of [`StringList`]'s
@@ -941,7 +955,10 @@ mod tests {
     #[test]
     fn test_add_tags() -> Result<()> {
         let tags = vec![StringList::from_str("abc")?];
-        let mut snap = SnapshotFile::from_options(&SnapshotOptions::default().tags(tags))?;
+        let mut snap = SnapshotFile::from_options(&SnapshotOptions {
+            tags,
+            ..SnapshotOptions::default()
+        })?;
         let tags = StringList::from_str("def,abc")?;
         assert!(snap.add_tags(vec![tags]));
         let expected = StringList::from_str("abc,def")?;

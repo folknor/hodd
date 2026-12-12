@@ -379,3 +379,22 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - zstd comes from `mzstd`, a safe Rust port whose single-threaded encoder writes the
   bytes of zstd 1.6.0, instead of the `zstd` bindings to the C library. No C is compiled
   for compression. `compression_level_range` is now defined in `backend/decrypt.rs`.
+- Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the
+  maintained `aes`, `ctr` and `poly1305` crates, replacing `aes256ctr_poly1305aes`. The
+  counter is 128-bit big-endian like Go's `cipher.NewCTR`; the old crate's 64-bit counter
+  wrapped without carrying and diverged from restic when a nonce's low 64 bits overflowed
+  within a blob. restic's own test vectors pin the output.
+- The `rustic_cdc` 0.3.1 Rabin rolling hash and polynomial code is in-tree
+  (`chunker/rolling.rs`, MIT, `LICENSE-rustic_cdc`) with a fixed 64-byte window. The
+  arithmetic is unchanged, and the chunker snapshot tests pin the boundaries.
+- Removed `derive_more`, `strum`, `derive_setters`, `hex` and `serde-aux`. `Display`,
+  `Deref`, `From`, `FromStr` and the constructor for `Id`, the id newtypes, `BlobType`,
+  `FileType`, `NodeType` and `Chunker` are written by hand with the same output. `Id`
+  encodes and decodes hex itself (`hex.rs`), accepting either case, and serializes as
+  before. Only the setters hodd uses remain (`KeyOptions::hostname`,
+  `SnapshotOptions::host` and `command`, `BackupOptions::dry_run`). A local helper in
+  `node.rs` maps null node fields to their default.
+- Removed `integer-sqrt`, `rayon`, `cachedir` and `lockable`: std `isqrt` and
+  `sort_unstable`, an in-tree `CACHEDIR.TAG` writer, and an in-tree keyed lock
+  (`backend/keyed_lock.rs`). Index sorting is now single-threaded, so no stage runs on an
+  uncapped thread pool.

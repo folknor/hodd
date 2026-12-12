@@ -12,7 +12,6 @@ use std::{
 
 use bytes::Bytes;
 use crossbeam_channel::{Sender, bounded};
-use integer_sqrt::IntegerSquareRoot;
 use log::debug;
 use pariter::IteratorExt;
 
@@ -106,7 +105,7 @@ impl PackSizer {
             u64::from(self.default_size)
         } else {
             self.current_size
-                .integer_sqrt()
+                .isqrt()
                 .saturating_mul(u64::from(self.grow_factor))
                 .saturating_add(u64::from(self.default_size))
         };
@@ -965,6 +964,17 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn isqrt_floors_as_pack_sizer_expects() {
+        assert_eq!(0_u64.isqrt(), 0);
+        assert_eq!(1_u64.isqrt(), 1);
+        assert_eq!(15_u64.isqrt(), 3);
+        assert_eq!(16_u64.isqrt(), 4);
+        assert_eq!(17_u64.isqrt(), 4);
+        assert_eq!(u64::MAX.isqrt(), u64::from(u32::MAX));
+    }
+
     use crate::{
         FileType,
         backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},

@@ -1,5 +1,4 @@
 //! `backup` subcommand
-use derive_setters::Setters;
 use itertools::Itertools;
 use log::info;
 
@@ -16,9 +15,8 @@ use crate::{
     repository::{IndexedIds, Repository},
 };
 
-#[derive(Clone, Default, Debug, Deserialize, Serialize, Setters)]
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-#[setters(into)]
 #[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 /// How the backup compares against its parent snapshot. The parent itself is chosen by
@@ -37,9 +35,8 @@ pub struct ParentOptions {
     pub ignore_inode: bool,
 }
 
-#[derive(Clone, Default, Debug, Deserialize, Serialize, Setters)]
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-#[setters(into)]
 #[non_exhaustive]
 /// Options for the `backup` command.
 pub struct BackupOptions {
@@ -49,6 +46,15 @@ pub struct BackupOptions {
     #[serde(flatten)]
     /// Options how to use a parent snapshot
     pub parent_opts: ParentOptions,
+}
+
+impl BackupOptions {
+    /// Sets dry-run mode.
+    #[must_use]
+    pub const fn dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
 }
 
 /// Which parent snapshot supplied the comparison baseline for an archive.
