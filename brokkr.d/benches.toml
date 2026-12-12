@@ -21,9 +21,9 @@ script_file = "../benches/backup/backup.lua"
 target = "hodd"
 features = ["bench-harness"]
 description = "Measure a first or few-edits CLI backup to a fresh local repository"
-version = 4
+version = 5
 date = 2026-12-12
-changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }, { version = 2, date = 2026-12-12, note = "Calibrated full-size baseline with separately labeled repeat arms" }, { version = 3, date = 2026-12-12, note = "Clone a fixed empty repository for each iteration" }, { version = 4, date = 2026-12-12, note = "Add an exclude-heavy small-file workload" }]
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }, { version = 2, date = 2026-12-12, note = "Calibrated full-size baseline with separately labeled repeat arms" }, { version = 3, date = 2026-12-12, note = "Clone a fixed empty repository for each iteration" }, { version = 4, date = 2026-12-12, note = "Add an exclude-heavy small-file workload" }, { version = 5, date = 2026-12-12, note = "Generate configs with the required hodd format version" }]
 profile = "release"
 iterations = 1
 deadline = 900

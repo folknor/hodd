@@ -314,7 +314,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "[repository]\nurl = 'local:repo'\npassword-file = 'password'\nhost = 'test'\n\
+                "version = 1\n\n[repository]\nurl = 'local:repo'\npassword-file = 'password'\nhost = 'test'\n\
                  [backup]\npaths = ['{}', '{}']\n",
                 data.display(),
                 alias.join("child").display()

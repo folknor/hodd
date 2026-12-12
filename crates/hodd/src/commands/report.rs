@@ -121,6 +121,7 @@ pub(super) fn check_config(
         "config",
         cfg.path.display()
     )?;
+    writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "version", cfg.version)?;
     writeln!(out, "{:<CONFIG_LABEL_WIDTH$} {}", "host", host)?;
     writeln!(
         out,

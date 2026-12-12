@@ -221,6 +221,8 @@ fn lost_snapshot_reply_is_reconciled() -> Result<()> {
         &config,
         format!(
             r#"
+version = 1
+
 [repository]
 url = "rest:http://127.0.0.1:{proxy}/repo/"
 password-file = "{pw}"
@@ -324,6 +326,8 @@ fn restic_reads_what_hodd_wrote() -> Result<()> {
         &config,
         format!(
             r#"
+version = 1
+
 [repository]
 url = "{url}"
 password-file = "{pw}"

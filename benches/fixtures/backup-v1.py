@@ -99,7 +99,7 @@ def prepare(recipe_path, work, config, files, mib, repository_path=None):
     def quote(path):
         return json.dumps(str(path), ensure_ascii=False).replace("\x7f", r"\u007f")
     config.write_text(
-        "[repository]\n"
+        "version = 1\n\n[repository]\n"
         f"url = {quote('local:' + str(work / 'repo'))}\n"
         f"password-file = {quote(work / 'password')}\n"
         'password-format = "plain"\nhost = "fixture"\n'

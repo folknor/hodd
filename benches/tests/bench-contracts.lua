@@ -1,4 +1,4 @@
-local config = { outputs = { ["hodd.toml"] = "[repository]" } }
+local config = { outputs = { ["hodd.toml"] = "version = 1\n\n[repository]" } }
 local measured = { outputs = { ["worker.json"] = "{}" } }
 local summary = { stdout = '{"worker_peak_rss_bytes":8192}' }
 
@@ -39,7 +39,7 @@ test("heavy excludes configure the fixture before timing", function()
         bench = "backup",
         preflight_calls = {{}},
         params = {"--excludes", "heavy"},
-        calls = {config, {outputs = {["hodd.toml"] = "[exclude]"}}, measured, summary},
+        calls = {config, {outputs = {["hodd.toml"] = "version = 1\n\n[exclude]"}}, measured, summary},
     }
     assert(r.outcome == "completed", r.reason)
     assert(r.calls[2].argv[1] == "exclude-heavy" and not r.calls[2].measured)

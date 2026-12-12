@@ -1,5 +1,10 @@
 //! `hodd.toml`. Keys are kebab-case like rustic.
 //!
+//! Put `version = 1` at the top level before any table. Bump the supported format
+//! version when a change to the config contract would cause an old file to be misread.
+//! The new hodd must refuse old versions, or accept a range if a future change
+//! preserves compatibility with older files.
+//!
 //! State files (`run.lock`, `runs.jsonl`, per-run hook logs and manifests, the rustic
 //! cache) live in `[backup] state-dir`, by default the config file's directory
 //! (`C:\ProgramData\hodd`). Relative file paths and local repository paths resolve
@@ -19,6 +24,8 @@ use crate::repo::{BackendOptions, RepoLocation};
 use crate::rest::RestOptions;
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
+const SUPPORTED_VERSIONS: [i64; 1] = [1];
+
 pub fn default_path() -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(r"C:\ProgramData\hodd\hodd.toml")
@@ -27,9 +34,15 @@ pub fn default_path() -> PathBuf {
     }
 }
 
+#[derive(Deserialize)]
+struct ConfigVersion {
+    version: Option<toml::Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawConfig {
+    version: i64,
     repository: RepositoryConfig<toml::Table>,
     backup: BackupConfig,
     #[serde(default)]
@@ -264,6 +277,7 @@ pub struct Hook {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
+    pub version: i64,
     /// `url` is rewritten to name a resolved local directory.
     pub repository: RepositoryConfig,
     /// The validated form of `repository.url`.
@@ -300,8 +314,28 @@ impl Config {
         let config_dir = path
             .parent()
             .context("config path has no parent directory")?;
-        let mut raw: RawConfig =
-            toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
+        let parse_context = || format!("parsing config {}", path.display());
+        // Read the version before applying this release's schema. Parse from the original
+        // text again after the gate so schema errors retain their source locations.
+        let header: ConfigVersion = toml::from_str(text).with_context(parse_context)?;
+        let Some(version) = header.version else {
+            bail!(
+                "config {} is missing a top-level version; add `version = {}` before any table",
+                path.display(),
+                SUPPORTED_VERSIONS[0]
+            );
+        };
+        if !version
+            .as_integer()
+            .is_some_and(|v| SUPPORTED_VERSIONS.contains(&v))
+        {
+            let supported = SUPPORTED_VERSIONS.map(|v| v.to_string()).join(", ");
+            bail!(
+                "config {} was written for a different hodd: unsupported version {version}; this hodd supports config versions: {supported}",
+                path.display()
+            );
+        }
+        let mut raw: RawConfig = toml::from_str(text).with_context(parse_context)?;
         let roots = parse_roots(&raw.backup.paths).context("[backup] paths")?;
         let max_runtime = raw.backup.max_runtime;
         let cleanup_budget = raw.backup.cleanup_budget;
@@ -467,6 +501,7 @@ impl Config {
         }
         Ok(Self {
             path,
+            version: raw.version,
             roots,
             vss: raw.backup.vss,
             vss_writers: raw.backup.vss_writers.clone(),
@@ -564,6 +599,8 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = r#"
+version = 1
+
 [repository]
 url = "rest:https://speilegg.example.ts.net:8000/db/"
 password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
@@ -599,6 +636,45 @@ manifest = true
 file = 'C:\ProgramData\hodd\status.json'
 event-log = true
 "#;
+
+    #[test]
+    fn config_requires_a_top_level_version() -> Result<()> {
+        let path = Path::new("hodd.toml");
+        let no_version = EXAMPLE.replace("version = 1\n", "");
+        let nested_version = no_version.replace("[repository]", "[repository]\nversion = 1");
+        for text in [no_version, nested_version] {
+            let Err(error) = Config::parse(&text, path) else {
+                panic!("accepted a config without a top-level version");
+            };
+            assert!(error.to_string().contains("add `version = 1`"), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_refuses_unsupported_versions_before_checking_the_schema() -> Result<()> {
+        let path = Path::new("hodd.toml");
+        for version in ["0", "2", "\"1\"", "-1"] {
+            let text = format!("version = {version}\nfuture-key = true\n{EXAMPLE}");
+            let text = text.replacen("\nversion = 1\n", "\n", 1);
+            let Err(error) = Config::parse(&text, path) else {
+                panic!("accepted config version {version}");
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("written for a different hodd"),
+                "{message}"
+            );
+            assert!(message.contains("supports config versions: 1"), "{message}");
+        }
+
+        let text = format!("{EXAMPLE}\n[future-table]\n");
+        let Err(error) = Config::parse(&text, path) else {
+            panic!("accepted an unknown table in version 1");
+        };
+        assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+        Ok(())
+    }
 
     #[test]
     fn backend_options_are_checked_by_config_parse() -> Result<()> {
@@ -645,6 +721,7 @@ event-log = true
     fn design_example_parses() -> Result<()> {
         let dir = std::env::current_dir()?.join("example");
         let c = Config::parse(EXAMPLE, &dir.join("hodd.toml"))?;
+        assert_eq!(c.version, 1);
         assert_eq!(c.snapshot_host()?, "db");
         let blank = EXAMPLE.replace("host = \"db\"", "host = \" \"");
         assert_ne!(blank, EXAMPLE);
@@ -666,6 +743,8 @@ event-log = true
     fn relative_paths_use_the_config_directory() -> Result<()> {
         let dir = std::env::current_dir()?.join("example");
         let text = r#"
+version = 1
+
 [repository]
 url = "rest:https://example.com/repo"
 password-file = "secrets/password"
@@ -706,6 +785,8 @@ file = "reports/status.json"
     fn status_lock_namespace_is_reserved() -> Result<()> {
         let dir = std::env::current_dir()?.join("example");
         let base = r#"
+version = 1
+
 [repository]
 url = "rest:https://example.com/repo"
 password-file = "PASSWORD"

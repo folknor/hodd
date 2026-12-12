@@ -57,6 +57,8 @@ impl Env {
         let d = self.dir.path().display();
         let text = format!(
             r#"
+version = 1
+
 [repository]
 url = "{d}/repo"
 password-file = "{d}/pw"
@@ -1123,6 +1125,11 @@ fn check_config_lists_matches() -> Result<()> {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains(r"C:\Users\x\Mail.pst: excluded by **/*.pst"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.split_whitespace().eq(["version", "1"])),
         "{text}"
     );
     assert!(text.contains(r"C:\a.txt: included"), "{text}");
