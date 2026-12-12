@@ -1,0 +1,42 @@
+bench_scripts = "../benches"
+bench_tests = "../benches/tests"
+
+[data.backup_fixtures.small-v1]
+file = "benches/fixtures/small-v1.json"
+
+[data.backup_fixtures.large-mixed-v1]
+file = "benches/fixtures/large-mixed-v1.json"
+
+[data.pipeline_fixtures.pipeline-v1]
+file = "benches/fixtures/pipeline-v1.json"
+
+[bench.backup]
+script_file = "../benches/backup/backup.lua"
+target = "hodd"
+features = ["bench-harness"]
+description = "Measure a first or few-edits CLI backup to a fresh local repository"
+version = 1
+date = 2026-12-12
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }]
+profile = "release"
+iterations = 1
+deadline = 900
+params.fixture = { from = "data.backup_fixtures", default = "small-v1" }
+params.mode = { choices = ["first", "few-edits"], default = "first" }
+params.files = { integer = "u32", min = 1, max = 65536, help = "Limit the recipe to this many files" }
+params.mib = { integer = "u32", min = 1, max = 256, help = "Limit large-mixed-v1 to this many MiB per file" }
+
+[bench.pipeline]
+script_file = "../benches/pipeline/pipeline.lua"
+target = "hodd-bench"
+features = ["bench-harness"]
+description = "Measure production ordered maps and pack writers with controlled source and sink delays"
+version = 1
+date = 2026-12-12
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial production pipeline measurement contract" }]
+profile = "release"
+iterations = 1
+deadline = 120
+params.fixture = { from = "data.pipeline_fixtures", default = "pipeline-v1" }
+params.scenario = { choices = ["steady", "slow-head", "slow-sink", "cancel"], default = "steady" }
+params.cycles = { integer = "u32", min = 1, max = 64, help = "Repeat the fixture size distribution this many times" }

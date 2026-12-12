@@ -47,3 +47,11 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+bench-harness = ["hodd-repo/bench-harness"]
+
+[[bin]]
+name = "hodd-bench"
+path = "src/bin/hodd-bench.rs"
+required-features = ["bench-harness"]

@@ -156,7 +156,12 @@ pub(crate) struct Cancelled;
 impl Cancel {
     /// Whether the backup has been stopped.
     pub(crate) fn is_set(&self) -> bool {
-        self.0.flag.load(Ordering::SeqCst)
+        let stopped = self.0.flag.load(Ordering::SeqCst);
+        #[cfg(feature = "bench-harness")]
+        if stopped {
+            crate::bench::cancel_observed();
+        }
+        stopped
     }
 
     /// Records `err` as the cause unless one is recorded already, and stops the backup.
@@ -168,6 +173,8 @@ impl Cancel {
         let mut cause = self.0.cause.lock().unwrap_or_else(PoisonError::into_inner);
         let secondary = if cause.is_none() {
             *cause = Some(err);
+            #[cfg(feature = "bench-harness")]
+            crate::bench::cancel_recorded();
             None
         } else {
             Some(err)
@@ -233,6 +240,21 @@ pub struct Packer {
     cancel: Cancel,
 }
 
+type CompressedBlob = (Vec<u8>, BlobId, u64, Option<NonZeroU32>);
+
+fn compress_blob(
+    be: &impl DecryptWriteBackend,
+    cancel: &Cancel,
+    (data, id): (Bytes, BlobId),
+) -> Result<CompressedBlob, Cancelled> {
+    // Record failures even if the consumer discards the item.
+    let (data, data_len, uncompressed_length) = be.process_data(&data).map_err(|err| {
+        cancel.fail(err);
+        Cancelled
+    })?;
+    Ok((data, id, u64::from(data_len), uncompressed_length))
+}
+
 impl Packer {
     /// Creates a new `Packer`.
     ///
@@ -271,10 +293,12 @@ impl Packer {
         let thread = std::thread::spawn(move || {
             let aborted = thread_aborted;
             let cancel = thread_cancel;
-            // The scope joins the readahead workers, which drain `rx` until the sender is
-            // closed (by `finalize` or `drop`), even after `try_for_each` stopped on an error.
+            // Readahead drains until the sender closes, including after a consumer error.
+            #[cfg(feature = "bench-harness")]
+            let stage = map_stage(blob_type);
             let status = scope(|scope| {
-                rx.into_iter()
+                let iter = rx
+                    .into_iter()
                     .readahead_scoped(scope)
                     // An early skip before compression. `add_raw` makes the decision;
                     // a blob admitted after this check is dropped there.
@@ -284,46 +308,58 @@ impl Packer {
                             .unwrap_or_else(PoisonError::into_inner)
                             .has(id)
                     })
-                    .readahead_scoped(scope)
-                    .parallel_map_scoped_custom(
-                        scope,
-                        |b| b.threads(compressors).buffer_size(compressors),
-                        |(data, id): (Bytes, BlobId)| {
-                            // recorded here, not downstream: later stages may discard the item
-                            let (data, data_len, uncompressed_length) =
-                                be.process_data(&data).map_err(|err| {
-                                    cancel.fail(err);
-                                    Cancelled
-                                })?;
-                            Ok((data, id, u64::from(data_len), uncompressed_length))
-                        },
-                    )
-                    .readahead_scoped(scope)
-                    .try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
-                        // a dropped packer discards what is still in its pipeline
-                        if aborted.load(Ordering::SeqCst) {
-                            return Ok(());
-                        }
-                        if cancel.is_set() {
-                            return Err(Cancelled);
-                        }
-                        let (data, id, data_len, ul) = item?;
-                        raw_packer
-                            .write()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .add_raw(data.into(), &id, data_len, ul)
-                            .map_err(|err| {
-                                cancel.fail(err);
-                                Cancelled
-                            })
-                    })
+                    .readahead_scoped(scope);
+                #[cfg(feature = "bench-harness")]
+                let iter = iter.map(|item: (Bytes, BlobId)| {
+                    let bytes = item.0.len();
+                    crate::bench::track(stage, item, bytes)
+                });
+                let iter = iter.parallel_map_scoped_custom(
+                    scope,
+                    |b| b.threads(compressors).buffer_size(compressors),
+                    |item| {
+                        let process = |item| compress_blob(&be, &cancel, item);
+                        #[cfg(not(feature = "bench-harness"))]
+                        let result = process(item);
+                        #[cfg(feature = "bench-harness")]
+                        let result = item.run(process, |result| {
+                            result.as_ref().map_or(0, |(data, ..)| data.len())
+                        });
+                        result
+                    },
+                );
+                #[cfg(feature = "bench-harness")]
+                let iter = iter.map(crate::bench::Work::yielded);
+                let iter = iter.readahead_scoped(scope);
+                #[cfg(feature = "bench-harness")]
+                let iter = iter.map(crate::bench::Work::consume);
+                let mut output = iter;
+                output.try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
+                    // a dropped packer discards what is still in its pipeline
+                    if aborted.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    if cancel.is_set() {
+                        return Err(Cancelled);
+                    }
+                    let (data, id, data_len, ul) = item?;
+                    raw_packer
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .add_raw(data.into(), &id, data_len, ul)
+                        .map_err(|err| {
+                            cancel.fail(err);
+                            Cancelled
+                        })
+                })
             });
+            #[cfg(feature = "bench-harness")]
+            crate::bench::joined(stage);
             let mut raw_packer = raw_packer
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
             if aborted.load(Ordering::SeqCst) {
-                // Dropped: the unfinished pack is not saved; dropping `raw_packer` stops
-                // and joins its writer, which records its own failure.
+                // Drop joins the writer and discards the unfinished pack.
                 return Ok(PackerStats::default());
             }
             if status.is_err() || cancel.is_set() {
@@ -843,10 +879,27 @@ impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
     }
 }
 
+type PackLoad = (BytesList, PackId, IndexPack);
+
+#[cfg(feature = "bench-harness")]
+type WriterLoad = crate::bench::Work<PackLoad>;
+#[cfg(not(feature = "bench-harness"))]
+type WriterLoad = PackLoad;
+
+#[cfg(feature = "bench-harness")]
+fn map_stage(blob_type: BlobType) -> crate::bench::Stage {
+    match blob_type {
+        BlobType::Data => crate::bench::Stage::Data,
+        BlobType::Tree => crate::bench::Stage::Trees,
+    }
+}
+
 /// The pack writer: writes the packs a [`RawPacker`] saves, in order, on its own thread.
 pub(crate) struct Actor {
     /// The queue of packs to write; `None` once closed.
-    sender: Option<Sender<(BytesList, PackId, IndexPack)>>,
+    sender: Option<Sender<WriterLoad>>,
+    #[cfg(feature = "bench-harness")]
+    stage: crate::bench::Stage,
     /// The writer thread; `None` once joined.
     thread: Option<JoinHandle<RusticResult<()>>>,
 }
@@ -870,7 +923,12 @@ impl Actor {
         aborted: Arc<AtomicBool>,
         cancel: Cancel,
     ) -> Self {
-        let (tx, rx) = bounded::<(BytesList, PackId, IndexPack)>(queue_len);
+        let (tx, rx) = bounded::<WriterLoad>(queue_len);
+        #[cfg(feature = "bench-harness")]
+        let stage = match fwh.blob_type {
+            BlobType::Data => crate::bench::Stage::DataWriter,
+            BlobType::Tree => crate::bench::Stage::TreeWriter,
+        };
 
         // One pack at a time: write it, index it, then take the next. The loop owns `rx`,
         // so stopping at the first error (or at an abort) drops it and the packer's next
@@ -884,7 +942,14 @@ impl Actor {
                 }
                 // recorded before the thread ends, so it is the cause even if the packer
                 // only notices later
-                fwh.process(load)
+                #[cfg(not(feature = "bench-harness"))]
+                let written = fwh.process(load);
+                #[cfg(feature = "bench-harness")]
+                let written = load
+                    .run(|load| fwh.process(load), |_| 0)
+                    .yielded()
+                    .consume();
+                written
                     .and_then(|index| fwh.index(index))
                     .map_err(|err| cancel.record(err))?;
             }
@@ -893,12 +958,19 @@ impl Actor {
 
         Self {
             sender: Some(tx),
+            #[cfg(feature = "bench-harness")]
+            stage,
             thread: Some(thread),
         }
     }
 
     /// Sends the given pack to the writer; `false` if the writer has stopped.
-    fn send(&self, load: (BytesList, PackId, IndexPack)) -> bool {
+    fn send(&self, load: PackLoad) -> bool {
+        #[cfg(feature = "bench-harness")]
+        let load = {
+            let bytes = load.0.size();
+            crate::bench::track(self.stage, load, bytes)
+        };
         self.sender
             .as_ref()
             .is_some_and(|sender| sender.send(load).is_ok())
@@ -917,7 +989,10 @@ impl Actor {
     fn finalize(mut self) -> RusticResult<()> {
         drop(self.sender.take());
         let thread = self.thread.take().expect("finalize consumes the actor");
-        thread.join().unwrap_or_else(|panic| resume_unwind(panic))
+        let result = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
+        #[cfg(feature = "bench-harness")]
+        crate::bench::joined(self.stage);
+        result
     }
 }
 
@@ -927,7 +1002,10 @@ impl Drop for Actor {
             return;
         };
         drop(self.sender.take());
-        match thread.join() {
+        let result = thread.join();
+        #[cfg(feature = "bench-harness")]
+        crate::bench::joined(self.stage);
+        match result {
             // a write error is in the backup's `Cancel`
             Ok(_) => {}
             Err(panic) => {

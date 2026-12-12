@@ -1,0 +1,382 @@
+use std::{
+    ffi::OsString,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use bytesize::ByteSize;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{count_source_work, edges, source_work};
+use crate::{
+    BackendFile, BlobType, BytesList, ConfigOptions, ErrorKind, FileType, Id, NoProgress, Progress,
+    ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, RusticError, RusticResult,
+    SnapshotOptions, WriteBackend,
+    archiver::{Archiver, parent::Parent},
+    backend::{
+        decrypt::DecryptBackend,
+        node::{Metadata, Node, NodeType},
+    },
+    crypto::aespoly1305::Key,
+    index::{GlobalIndex, binarysorted::IndexCollector},
+    parallelism::Parallelism,
+    repofile::ConfigFile,
+};
+
+const INJECTED_FAILURE: &str = "benchmark pack write interruption";
+const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize)]
+struct Fixture {
+    recipe: String,
+    sizes: Vec<usize>,
+    cycles: usize,
+    gate_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    Steady,
+    SlowHead,
+    SlowSink,
+    Cancel,
+}
+
+impl Scenario {
+    fn parse(value: &str) -> Result<Self> {
+        Ok(match value {
+            "steady" => Self::Steady,
+            "slow-head" => Self::SlowHead,
+            "slow-sink" => Self::SlowSink,
+            "cancel" => Self::Cancel,
+            _ => anyhow::bail!("unknown scenario {value}"),
+        })
+    }
+}
+
+struct Source {
+    backing: Bytes,
+    sizes: Vec<usize>,
+    files: usize,
+    head_delay: Duration,
+}
+
+struct Reader {
+    backing: Bytes,
+    file: u64,
+    offset: usize,
+    length: usize,
+    delay: Duration,
+}
+
+impl Read for Reader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.delay.is_zero() {
+            thread::sleep(std::mem::take(&mut self.delay));
+        }
+        let count = buffer.len().min(self.length - self.offset);
+        let end = self.offset + count;
+        buffer[..count].copy_from_slice(&self.backing[self.offset..end]);
+        // Write the file number into the first eight bytes of each 4 KiB page.
+        // Files share the prepared entropy template but their chunks remain distinct.
+        let id = self.file.to_le_bytes();
+        let mut page = self.offset / 4096 * 4096;
+        while page < end {
+            let start = self.offset.max(page);
+            let stop = end.min(page + id.len());
+            if start < stop {
+                buffer[start - self.offset..stop - self.offset]
+                    .copy_from_slice(&id[start - page..stop - page]);
+            }
+            page += 4096;
+        }
+        self.offset = end;
+        Ok(count)
+    }
+}
+
+impl ReadSource for Source {
+    type Open = Reader;
+    type Iter = Box<dyn Iterator<Item = Result<ReadSourceEntry<Reader>, ReadSourceError>> + Send>;
+
+    fn entries(&self) -> Self::Iter {
+        let backing = self.backing.clone();
+        let sizes = self.sizes.clone();
+        let head_delay = self.head_delay;
+        Box::new((0..self.files).map(move |i| {
+            let name = OsString::from(format!("f{i:06}"));
+            let length = sizes[i % sizes.len()];
+            Ok(ReadSourceEntry {
+                path: Path::new(if cfg!(windows) { r"C:\bench" } else { "/bench" }).join(&name),
+                node: Node::new_node(
+                    &name,
+                    NodeType::File,
+                    Metadata {
+                        size: length as u64,
+                        ..Metadata::default()
+                    },
+                ),
+                open: Some(Reader {
+                    backing: backing.clone(),
+                    file: i as u64,
+                    offset: 0,
+                    length,
+                    delay: if i == 0 { head_delay } else { Duration::ZERO },
+                }),
+            })
+        }))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Writes {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Writes {
+    fn add(&self, bytes: usize) {
+        _ = self.calls.fetch_add(1, Relaxed);
+        _ = self.bytes.fetch_add(bytes as u64, Relaxed);
+    }
+
+    fn report(&self) -> Value {
+        json!({"calls": self.calls.load(Relaxed), "bytes": self.bytes.load(Relaxed)})
+    }
+}
+
+#[derive(Debug)]
+struct Sink {
+    scenario: Scenario,
+    delay: Duration,
+    first_data_write: AtomicBool,
+    cancel_gate_reached: AtomicBool,
+    data_packs: Writes,
+    tree_packs: Writes,
+    indexes: Writes,
+    snapshots: Writes,
+}
+
+impl Sink {
+    fn new(scenario: Scenario, delay: Duration) -> Self {
+        Self {
+            scenario,
+            delay,
+            first_data_write: AtomicBool::new(true),
+            cancel_gate_reached: AtomicBool::new(false),
+            data_packs: Writes::default(),
+            tree_packs: Writes::default(),
+            indexes: Writes::default(),
+            snapshots: Writes::default(),
+        }
+    }
+
+    fn write(&self, file: BackendFile, bytes: usize) -> RusticResult<()> {
+        match file {
+            BackendFile::Pack(BlobType::Data) => {
+                if self.scenario == Scenario::SlowSink {
+                    thread::sleep(self.delay);
+                }
+                if self.scenario == Scenario::Cancel && self.first_data_write.swap(false, Relaxed) {
+                    // Wait until a pack is queued and another sender is blocked or about to block.
+                    if !edges::writer_backlogged(GATE_TIMEOUT) {
+                        return Err(RusticError::new(
+                            ErrorKind::Backend,
+                            "benchmark gate timed out",
+                        ));
+                    }
+                    self.cancel_gate_reached.store(true, Relaxed);
+                    edges::request_stop();
+                    return Err(RusticError::new(ErrorKind::Backend, INJECTED_FAILURE));
+                }
+                self.data_packs.add(bytes);
+            }
+            BackendFile::Pack(BlobType::Tree) => self.tree_packs.add(bytes),
+            BackendFile::Index => self.indexes.add(bytes),
+            BackendFile::Snapshot => self.snapshots.add(bytes),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn unexpected_read<T>() -> RusticResult<T> {
+    Err(RusticError::new(
+        ErrorKind::Backend,
+        "benchmark sink stores no payloads",
+    ))
+}
+
+impl ReadBackend for Sink {
+    fn location(&self) -> String {
+        "benchmark counting sink".to_owned()
+    }
+
+    fn list_with_size(&self, _file: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        Ok(Vec::new())
+    }
+
+    fn read_full_at_most(&self, _file: FileType, _id: &Id, _limit: u32) -> RusticResult<Bytes> {
+        unexpected_read()
+    }
+
+    fn read_partial(
+        &self,
+        _file: FileType,
+        _id: &Id,
+        _offset: u32,
+        _length: u32,
+    ) -> RusticResult<Bytes> {
+        unexpected_read()
+    }
+}
+
+impl WriteBackend for Sink {
+    fn create(&self) -> RusticResult<()> {
+        Ok(())
+    }
+
+    fn write_bytes(&self, file: BackendFile, _id: &Id, content: BytesList) -> RusticResult<()> {
+        self.write(file, content.size())
+    }
+
+    fn write_new(&self, file: FileType, _id: &Id, content: Bytes) -> RusticResult<()> {
+        self.write(file.into(), content.len())
+    }
+
+    fn remove(&self, _file: FileType, _id: &Id) -> RusticResult<()> {
+        unexpected_read()
+    }
+}
+
+fn prepare_template(sizes: &[usize]) -> Result<Bytes> {
+    let largest = sizes.iter().copied().max().context("missing file sizes")?;
+    let mut state = 0x4321_e07b_9d13_21a5_u64;
+    let mut template = Vec::with_capacity(largest);
+    while template.len() < largest {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        template.extend_from_slice(&state.to_le_bytes());
+    }
+    template.truncate(largest);
+
+    Ok(template.into())
+}
+
+/// Drive one synthetic workload through the production archiver and packers.
+///
+/// # Errors
+///
+/// Returns an error if setup fails, the requested cancellation gate is never reached,
+/// or an ordinary workload cannot complete.
+pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<Value> {
+    let fixture: Fixture = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(fixture.recipe == "pipeline-v1", "unknown pipeline fixture");
+    let cycles = if cycle_limit == 0 {
+        fixture.cycles
+    } else {
+        cycle_limit
+    };
+    ensure!(
+        (1..=64).contains(&cycles),
+        "cycles must be between 1 and 64"
+    );
+    ensure!(
+        !fixture.sizes.is_empty()
+            && fixture.sizes.len() <= 64
+            && fixture
+                .sizes
+                .iter()
+                .all(|size| (4096..=8 * 1024 * 1024).contains(size)),
+        "invalid pipeline file sizes"
+    );
+
+    let mode = Scenario::parse(scenario)?;
+    ensure!(
+        (1..=1000).contains(&fixture.gate_ms),
+        "invalid gate duration"
+    );
+    let delay = Duration::from_millis(fixture.gate_ms);
+    let source = Source {
+        files: cycles * fixture.sizes.len(),
+        backing: prepare_template(&fixture.sizes)?,
+        sizes: fixture.sizes,
+        head_delay: if mode == Scenario::SlowHead {
+            delay
+        } else {
+            Duration::ZERO
+        },
+    };
+    let sink = Arc::new(Sink::new(mode, delay));
+    // Freeze the Rabin polynomial so the input has the same chunk boundaries in each run.
+    let mut config = ConfigFile::new(2, Id::default().into(), 0x003D_A335_8B4D_C173);
+    ConfigOptions {
+        set_datapack_size: Some(ByteSize::mib(1)),
+        set_datapack_growfactor: Some(0),
+        set_datapack_size_limit: Some(ByteSize::mib(1)),
+        ..ConfigOptions::default()
+    }
+    .apply(&mut config)?;
+    let backend = DecryptBackend::new(sink.clone(), Key::new(), &config, Arc::new(|_| {}))?;
+    let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
+    let parent = Parent::new(&backend, &index, None, false, false);
+    let mut snapshot = SnapshotOptions::default().to_snapshot()?;
+    snapshot.paths.set_paths(&[PathBuf::from(if cfg!(windows) {
+        r"C:\bench"
+    } else {
+        "/bench"
+    })])?;
+    let progress = Progress::new(NoProgress);
+    let workers = Parallelism::get();
+    edges::enable()?;
+    count_source_work();
+
+    let start = Instant::now();
+    let archive = Archiver::new(backend, &index, &config, parent, snapshot, start)?;
+    let outcome = archive.archive(&source, false, &progress);
+    let end = Instant::now();
+
+    if mode == Scenario::Cancel {
+        ensure!(
+            sink.cancel_gate_reached.load(Relaxed),
+            "archive did not reach the requested cancellation gate"
+        );
+    } else {
+        _ = outcome?;
+    }
+    Ok(json!({
+        "recipe": fixture.recipe,
+        "scenario": scenario,
+        "cycles": cycles,
+        "gate_ms": fixture.gate_ms,
+        "planned_files": source.files,
+        "planned_bytes": cycles * source.sizes.iter().sum::<usize>(),
+        "archive_seconds": (end - start).as_secs_f64(),
+        "source": source_work(),
+        "workers_and_map_windows": {
+            "available_cores": workers.cores,
+            "file_readers": workers.file_readers,
+            "data_compressors": workers.data_compressors,
+            "tree_compressors": workers.tree_compressors,
+            "pack_queue_per_writer": 1,
+        },
+        "writes": {
+            "data_packs": sink.data_packs.report(),
+            "tree_packs": sink.tree_packs.report(),
+            "indexes": sink.indexes.report(),
+            "snapshot_writes": sink.snapshots.report(),
+        },
+        "edges": edges::report(start, end),
+    }))
+}

@@ -52,6 +52,8 @@ assert!(listing.snapshots.is_empty() && listing.is_complete());
 pub(crate) mod archiver;
 pub(crate) mod backend;
 pub mod backends;
+#[cfg(feature = "bench-harness")]
+pub mod bench;
 pub(crate) mod blob;
 pub(crate) mod chunker;
 pub(crate) mod commands;

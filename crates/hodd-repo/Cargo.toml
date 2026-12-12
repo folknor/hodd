@@ -10,8 +10,12 @@ publish = false
 [lib]
 doctest = true
 
+[features]
+bench-harness = ["dep:anyhow"]
+
 [dependencies]
 # errors
+anyhow = { workspace = true, optional = true }
 displaydoc = "0.2.5"
 thiserror.workspace = true
 

@@ -1,6 +1,12 @@
 project = "hodd"
+include = ["brokkr.d/benches.toml"]
+capture_env = ["HODD*", "MALLOC*"]
 
 [test]
+debug = true
+
+[bin]
+# Dev profile for `brokkr run`, so it builds quickly.
 debug = true
 
 # Lint the Windows-only code of every workspace member from Linux (clippy/rustdoc, no

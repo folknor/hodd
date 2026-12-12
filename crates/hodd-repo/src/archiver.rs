@@ -9,6 +9,9 @@ use std::time::Instant;
 
 use pariter::IteratorExt;
 
+#[cfg(feature = "bench-harness")]
+use crate::DataId;
+
 use crate::parallelism::Parallelism;
 
 use crate::{
@@ -240,7 +243,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         let readers = Parallelism::get().file_readers;
-        scope(|s| -> Result<(), Cancelled> {
+        let result = scope(|s| -> Result<(), Cancelled> {
             let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
             let iter = entries.filter_map(move |item| match item {
@@ -279,7 +282,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // walk's contract, so the backup stops rather than drop the entry
             let parent_cancel = cancel.clone();
             let (parent, be, index) = (&mut self.parent, &self.be, self.index);
-            iter.map_while(move |item| {
+            let iter = iter.map_while(move |item| {
                 parent.process(be, index, item).ok().or_else(|| {
                     parent_cancel.fail(RusticError::new(
                         ErrorKind::Internal,
@@ -287,15 +290,30 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     ));
                     None
                 })
-            })
+            });
+            #[cfg(feature = "bench-harness")]
+            let iter = iter.map(|item| crate::bench::track(crate::bench::Stage::Files, item, 0));
             // archive files in parallel
-            .parallel_map_scoped_custom(
+            let iter = iter.parallel_map_scoped_custom(
                 s,
                 |b| b.threads(readers).buffer_size(readers),
-                |item| self.file_archiver.process(item, p),
-            )
-            .readahead_scoped(s)
-            .filter_map(|item| match item {
+                |item| {
+                    #[cfg(not(feature = "bench-harness"))]
+                    let result = self.file_archiver.process(item, p);
+                    #[cfg(feature = "bench-harness")]
+                    let result = item.run(
+                        |item| self.file_archiver.process(item, p),
+                        file_output_bytes,
+                    );
+                    result
+                },
+            );
+            #[cfg(feature = "bench-harness")]
+            let iter = iter.map(crate::bench::Work::yielded);
+            let iter = iter.readahead_scoped(s);
+            #[cfg(feature = "bench-harness")]
+            let iter = iter.map(crate::bench::Work::consume);
+            iter.filter_map(|item| match item {
                 Ok(item) => Some(item),
                 // not a property of the file: the cause is recorded in `cancel`
                 Err(FileError::Cancelled) => None,
@@ -319,7 +337,10 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     Cancelled
                 })
             })
-        })
+        });
+        #[cfg(feature = "bench-harness")]
+        crate::bench::joined(crate::bench::Stage::Files);
+        result
     }
 
     /// [`Archiver::archive`], with every fatal error recorded in `self.cancel`.
@@ -411,6 +432,17 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
 
         p.finish();
         Ok(self.snap)
+    }
+}
+
+#[cfg(feature = "bench-harness")]
+fn file_output_bytes(item: &Result<tree_archiver::TreeItem, FileError>) -> usize {
+    match item {
+        Ok(tree::TreeType::Other((_, node, _))) => node
+            .content
+            .as_ref()
+            .map_or(0, |ids| ids.capacity() * size_of::<DataId>()),
+        _ => 0,
     }
 }
 

@@ -6,8 +6,7 @@ VSS requester design is in `docs/design-vss.md`. Everything under
 ## Blocked on a Windows build
 
 - Produce `hodd.exe`: cross build from Linux (`cargo-xwin` for msvc, or the `-gnu`
-  target with mingw; any dependency that compiles C needs a real cross C compiler,
-  unlike the lint sweep's stubs), or build on a Windows box with the MSVC build tools.
+  target with mingw), or build on a Windows box with the MSVC build tools.
 
 ## Blocked on a Windows test VM
 
@@ -41,11 +40,8 @@ Policy: own the code instead of depending on it, so it can be optimized for our
 workload. Codex agents through hrafnar: `write-l2` by default, the hardest parts on
 `write-l4`. Every `write-l4` launch needs the owner's approval; only step 2 has it.
 
-1. Small cleanup: drop `insta`'s `redactions` feature (unused; it alone
-   pulls pest, `psm` and `stacker`), then remove the Windows lint sweeps' C compiler
-   and archiver stubs and `tools/lint-stub-ar.sh` if both sweeps pass. Drop
-   `reqwest`'s unused `json` feature, hodd-repo's redundant direct `serde_derive`
-   edge, and the stale `chrono` comment by `serde_with` in hodd-repo's manifest.
+Step 1 (the small cleanup) is done.
+
 2. Own the pipeline (`write-l4`): replace `pariter` and both direct
    `crossbeam-channel` uses (packer ingress, metadata enumeration) with in-tree code on
    `std::thread::scope` and bounded channels. Ordered map with a reorder window that
@@ -54,13 +50,20 @@ workload. Codex agents through hrafnar: `write-l2` by default, the hardest parts
    Distinct close, cancel and panic outcomes; cancellation stops pulling new work.
    Preserve `Cancel`'s first cause and the packer's finalize and drop contracts. Test a
    stalled first item, receiver drop, worker panic, concurrent enumerations, a failing
-   final pack write. Measure peak retained bytes, time to stop and throughput.
+   final pack write. Measure peak retained bytes, time to stop and throughput with the
+   benches; anything that checks the replacement behaves like pariter (ordering,
+   cancellation cause, outputs) is a separate parity harness or tests, never a bench. A
+   parity or verification tool is an in-repo CLI binary registered as a brokkr
+   `[program.NAME]` and invoked with `brokkr run NAME`, like pbfhogg's `pbfhogg-verify`.
+   If the replacement needs a parity harness, a `write-l2` agent builds it first,
+   against pariter; the `write-l4` agent only writes the replacement and uses it.
 3. Small and test-only crates: `rstest`, `mockall`, the rest of `insta`, `serde_with`,
    `enum-map`, `itertools`, `bytesize`, `ecow`; `proptest` once seeded generators can
    replay failures.
 4. `globset` against a differential corpus; one secure randomness and ID source
    (`rand`, `uuid`); shared atomic writes and test fixtures (`tempfile`); trim `jiff`
    features first; then `clap` and `toml`.
+
 Steps 5 and 6 are undecided; they may not happen at all.
 
 5. REST transport (`write-l4`): replace `reqwest` (73 exclusive crates) on the existing
@@ -80,6 +83,19 @@ Found by the dependency sweep, not yet acted on:
 - 77 checked-in `.snap` files against 10 live snapshot cases.
 - `zstd_encode_into` builds a compressor per call and decode a decompressor per frame;
   reuse them per worker (no codec rewrite needed). Measure first.
+
+Found while dissolving `docs/design.md`, not yet acted on:
+
+- An ancestor of a VSS root can turn into an unplanned reparse point without the
+  resolver noticing.
+- A Windows supervisor crash between creating the suspended worker and assigning it to
+  the job object leaves the suspended child behind.
+- A file read whose length differs from its stat size records the actual length
+  silently, with no warning.
+- `vss-test` canonicalizes roots without the supervisor's alias check; `check-config`
+  does not canonicalize roots, and its machine-readable modes skip the hostname lookup.
+- A failed initial journal append returns before status is published, so status says
+  nothing about that run.
 
 ## Later
 

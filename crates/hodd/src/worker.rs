@@ -163,6 +163,10 @@ pub fn run() -> Exit {
     }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
+    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
+    if std::env::var_os("HODD_BENCH_WORKER_REPORT").is_some() {
+        hodd_repo::bench::count_source_work();
+    }
     execute(&job)
 }
 
@@ -384,8 +388,36 @@ fn execute(job: &Job) -> Exit {
         warnings,
         artifacts,
     };
+    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
+    if let Some(path) = std::env::var_os("HODD_BENCH_WORKER_REPORT")
+        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s)
+    {
+        return fatal(format!("writing worker benchmark report: {err:#}"));
+    }
     send(&Msg::Result(result));
     Exit::Ok
+}
+
+#[cfg(all(feature = "bench-harness", target_os = "linux"))]
+fn write_bench_report(
+    path: &std::path::Path,
+    summary: &hodd_repo::repofile::SnapshotSummary,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let rss_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .context("worker VmHWM missing from /proc/self/status")?
+        .parse()?;
+    let report = serde_json::json!({
+        "worker_peak_rss_bytes": rss_kib * 1024,
+        "source": hodd_repo::bench::source_work(),
+        "summary": summary,
+    });
+    std::fs::write(path, serde_json::to_vec(&report)?)?;
+    Ok(())
 }
 
 /// One status warning for a kind of walk note: its full count and the retained samples.

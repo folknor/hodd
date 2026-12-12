@@ -16,6 +16,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Changes from upstream
 
+- The optional `bench-harness` feature adds source work counters and measurements at
+  the ordered file map, compression maps and pack writer boundaries. A synthetic source
+  and a counting backend drive the production archive path.
+
 - `Node::generic_attributes` (`src/backend/node.rs`): restic's `generic_attributes` node
   field (Windows security descriptors, file attributes), placed between `meta` and
   `content` as restic writes it, with `PartialEq`/`Eq`/`PartialOrd`/`Ord` in field order.
