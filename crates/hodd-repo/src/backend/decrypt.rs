@@ -157,13 +157,13 @@ pub(crate) fn decrypt_file(key: &impl CryptoKey, data: &[u8]) -> RusticResult<Ve
     })
 }
 
-fn decode_file(
+fn decode_file<T: From<Vec<u8>>>(
     decrypted: Vec<u8>,
-    decode: impl FnOnce(&[u8]) -> RusticResult<Vec<u8>>,
-) -> RusticResult<Vec<u8>> {
+    decode: impl FnOnce(&[u8]) -> RusticResult<T>,
+) -> RusticResult<T> {
     Ok(match decrypted.first() {
-        Some(b'{' | b'[') => decrypted,      // not compressed
-        Some(2) => decode(&decrypted[1..])?, // 2 indicates compressed data following
+        Some(b'{' | b'[') => decrypted.into(), // not compressed
+        Some(2) => decode(&decrypted[1..])?,   // 2 indicates compressed data following
         _ => {
             return Err(RusticError::new(
                 ErrorKind::RepositoryDamage,
@@ -462,6 +462,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             .spawn(move || {
                 let budget = MetadataBudget {
                     share: METADATA_DECODE_BUDGET / workers,
+                    stop: &stopped,
                     access: RwLock::default(),
                 };
                 let worker = || loop {
@@ -473,7 +474,14 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
                         break;
                     };
                     drop(queue);
-                    let file = listed_result(id, budget.read::<F>(&be, &id, limit));
+                    let result = budget.read::<F>(&be, &id, limit);
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(result) = result.transpose() else {
+                        break;
+                    };
+                    let file = listed_result(id, result);
                     p.inc(1);
                     if tx.send(file).is_err() {
                         break;
@@ -555,21 +563,33 @@ const METADATA_DECODE_BUDGET: usize = 512 << 20;
 /// its share discards its output and retries with exclusive access. The budget
 /// accounts for decoded payloads. Stored buffers, codec scratch and parsed
 /// objects are outside that accounting.
-struct MetadataBudget {
+struct MetadataBudget<'a> {
     share: usize,
+    stop: &'a AtomicBool,
     access: RwLock<()>,
 }
 
-impl MetadataBudget {
+impl MetadataBudget<'_> {
+    fn acquire<T>(&self, lock: impl FnOnce() -> T) -> Option<T> {
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = lock();
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(guard)
+    }
+
     fn read<F: RepoFile>(
         &self,
         be: &impl DecryptReadBackend,
         id: &F::Id,
         limit: u32,
-    ) -> RusticResult<F> {
+    ) -> RusticResult<Option<F>> {
         let limit = limit.min(stored_file_limit(F::TYPE));
         if !F::ENCRYPTED {
-            return be.get_file_at_most::<F>(id, limit);
+            return be.get_file_at_most::<F>(id, limit).map(Some);
         }
         let stored = be.read_full_verified_at_most(F::TYPE, id, limit)?;
         let decrypted = be.decrypt(&stored).map_err(undecodable_file(F::TYPE, id))?;
@@ -586,23 +606,35 @@ impl MetadataBudget {
         decrypted: Vec<u8>,
         parse: impl FnOnce(&[u8]) -> RusticResult<T>,
         wrap_decode_error: impl FnOnce(Box<RusticError>) -> Box<RusticError>,
-    ) -> RusticResult<T> {
-        let mut shared = Some(self.access.read().unwrap_or_else(PoisonError::into_inner));
+    ) -> RusticResult<Option<T>> {
+        let mut shared =
+            self.acquire(|| self.access.read().unwrap_or_else(PoisonError::into_inner));
+        if shared.is_none() {
+            return Ok(None);
+        }
         let mut exclusive = None;
-        let plain = decode_file(decrypted, |frame| {
+        let Some(plain) = decode_file(decrypted, |frame| {
             let prefix = read_zstd(frame, |reader| read_metadata_prefix(reader, self.share))?;
             if prefix.len() < self.share {
-                return Ok(prefix);
+                return Ok(Some(prefix));
             }
             drop(prefix);
             drop(shared.take());
-            exclusive = Some(self.access.write().unwrap_or_else(PoisonError::into_inner));
-            decode_at_most(frame, MAX_DECODED_FILE)
+            exclusive =
+                self.acquire(|| self.access.write().unwrap_or_else(PoisonError::into_inner));
+            if exclusive.is_none() {
+                return Ok(None);
+            }
+            decode_at_most(frame, MAX_DECODED_FILE).map(Some)
         })
-        .map_err(wrap_decode_error)?;
-        let result = parse(&plain);
+        .map_err(wrap_decode_error)?
+        else {
+            return Ok(None);
+        };
+        let result = parse(&plain).map(Some);
         drop(plain);
         drop(exclusive);
+        drop(shared);
         result
     }
 }
@@ -1210,13 +1242,14 @@ mod tests {
     fn metadata_decode_uses_exclusive_access_only_above_its_share() -> Result<()> {
         let budget = MetadataBudget {
             share: 64,
+            stop: &AtomicBool::new(false),
             access: RwLock::default(),
         };
         for (length, exclusive) in [(63, false), (64, true), (1_000, true)] {
             let data = vec![b'['; length];
             let mut frame = vec![2];
             zstd_encode_into(&data, 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
-            budget.decode_and_parse(
+            let parsed = budget.decode_and_parse(
                 frame,
                 |decoded| {
                     assert_eq!(decoded, data);
@@ -1226,8 +1259,41 @@ mod tests {
                 },
                 std::convert::identity,
             )?;
+            assert_eq!(parsed, Some(()));
             assert!(budget.access.try_write().is_ok());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_decode_observes_stop_around_budget_lock_acquisition() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let budget = MetadataBudget {
+            share: 64,
+            stop: &stop,
+            access: RwLock::default(),
+        };
+
+        // Model cancellation while the lock call is pending.
+        let acquired = budget.acquire(|| {
+            stop.store(true, Ordering::Release);
+            budget
+                .access
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        assert!(acquired.is_none());
+        drop(acquired);
+        assert!(budget.access.try_write().is_ok());
+
+        let acquired: Option<()> = budget.acquire(|| panic!("lock attempted after stop"));
+        assert!(acquired.is_none());
+        let cancelled = budget.decode_and_parse::<()>(
+            vec![2],
+            |_| panic!("parse attempted after stop"),
+            |_| panic!("decode attempted after stop"),
+        )?;
+        assert!(cancelled.is_none());
         Ok(())
     }
 
@@ -1235,6 +1301,7 @@ mod tests {
     fn metadata_decode_releases_exclusive_access_after_bad_input() -> Result<()> {
         let budget = MetadataBudget {
             share: 64,
+            stop: &AtomicBool::new(false),
             access: RwLock::default(),
         };
         let mut frame = vec![2];
