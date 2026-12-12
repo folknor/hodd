@@ -1,5 +1,5 @@
-//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler only sets a flag; the supervisor polls it where it already waits (hooks,
-//! the worker, REST retries before the worker) and between steps, stops the worker like on
+//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler sets a flag and wakes child supervision. The supervisor checks the flag
+//! between other steps and during REST retries, stops the worker like on
 //! the deadline, releases VSS and writes status. An interrupt that stops the backup
 //! yields exit 130. During release or after hooks it stops further hooks and preserves
 //! the recorded exit. A second request is a hard stop:

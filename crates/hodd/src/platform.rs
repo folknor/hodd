@@ -18,10 +18,7 @@
 
 use std::io;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
-
-const CHILD_POLL: Duration = Duration::from_millis(100);
 
 pub enum ChildStop {
     Deadline,
@@ -103,17 +100,37 @@ impl ContainedChild {
         terminate_and_reap(&mut self.child, reap_timeout)
     }
 
-    /// Polls the child, letting the caller process messages before each poll. Kills the
-    /// group before returning, whether the child exited or was stopped.
     pub fn supervise(
+        self,
+        start: Instant,
+        limit: Duration,
+        reap_timeout: Duration,
+        drain: impl FnMut(),
+    ) -> ChildOutcome {
+        self.supervise_with_output(start, limit, reap_timeout, None, drain)
+    }
+
+    /// Waits for process exit, interrupt, output, or deadline. The group is killed
+    /// before the exit status is collected, so its Unix group id is still pinned.
+    pub fn supervise_with_output(
         mut self,
         start: Instant,
         limit: Duration,
         reap_timeout: Duration,
-        mut before_poll: impl FnMut(),
+        output: Option<&Wake>,
+        mut drain: impl FnMut(),
     ) -> ChildOutcome {
+        let watch = match ProcessWait::new(&self.child) {
+            Ok(watch) => watch,
+            Err(error) => {
+                return ChildOutcome::Stopped {
+                    reason: ChildStop::WaitFailed(error),
+                    gone: self.stop(reap_timeout),
+                };
+            }
+        };
         let reason = loop {
-            before_poll();
+            drain();
             match exited_unreaped(&mut self.child) {
                 Ok(true) => {
                     self.group.kill();
@@ -142,7 +159,9 @@ impl ContainedChild {
             if interrupt_requested() {
                 break ChildStop::Interrupt;
             }
-            sleep(CHILD_POLL.min(remaining));
+            if let Err(error) = wait_ready(Some(&watch), output, remaining) {
+                break ChildStop::WaitFailed(error);
+            }
         };
         ChildOutcome::Stopped {
             reason,
@@ -157,6 +176,7 @@ fn terminate_and_reap(child: &mut Child, timeout: Duration) -> Result<ChildGone,
     let start = Instant::now();
     // A concurrent exit can make kill fail. Confirm exit through try_wait.
     _ = child.kill();
+    let watch = ProcessWait::new(child);
     loop {
         if child.try_wait().map_err(Unconfirmed::Failed)?.is_some() {
             return Ok(ChildGone(()));
@@ -168,8 +188,209 @@ fn terminate_and_reap(child: &mut Child, timeout: Duration) -> Result<ChildGone,
         if remaining.is_zero() {
             return Err(Unconfirmed::TimedOut);
         }
-        sleep(CHILD_POLL.min(remaining));
+        let watch = watch.as_ref().map_err(|error| {
+            Unconfirmed::Failed(io::Error::new(error.kind(), error.to_string()))
+        })?;
+        wait_ready(Some(watch), None, remaining).map_err(Unconfirmed::Failed)?;
     }
+}
+
+/// A coalescing, nonblocking wakeup. Producers publish their state before notifying.
+#[cfg(unix)]
+pub struct Wake {
+    read: std::os::unix::net::UnixStream,
+    write: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+impl Wake {
+    pub fn new() -> io::Result<Self> {
+        let (read, write) = std::os::unix::net::UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        Ok(Self { read, write })
+    }
+
+    pub fn notify(&self) {
+        use std::os::fd::AsRawFd;
+        let byte = 1u8;
+        loop {
+            // SAFETY: live socket and a readable byte. write is async-signal-safe.
+            if unsafe { libc::write(self.write.as_raw_fd(), (&raw const byte).cast(), 1) } >= 0
+                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+            {
+                // A full socket already has a pending wakeup.
+                return;
+            }
+        }
+    }
+
+    fn clear(&self) {
+        use std::io::Read;
+        // One bounded read. Any additional bytes keep the socket readable.
+        _ = (&self.read).read(&mut [0; 4096]);
+    }
+}
+
+#[cfg(windows)]
+pub struct Wake(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Wake {
+    pub fn new() -> io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: creates an unnamed, non-inheritable, auto-reset event.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the fresh handle is owned.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    pub fn notify(&self) {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the owned event is live.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0.as_raw_handle()) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub struct Wake;
+
+#[cfg(not(any(unix, windows)))]
+impl Wake {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn notify(&self) {}
+}
+
+#[cfg(target_os = "linux")]
+struct ProcessWait(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl ProcessWait {
+    fn new(child: &Child) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the unreaped child still owns this pid. Flags must be zero.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_long::from(child.id()), 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::c_int::try_from(fd).map_err(io::Error::other)?;
+        // SAFETY: pidfd_open returned a fresh owned descriptor.
+        Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+    }
+}
+
+#[cfg(windows)]
+struct ProcessWait(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl ProcessWait {
+    fn new(child: &Child) -> io::Result<Self> {
+        use std::os::windows::io::AsHandle;
+        child.as_handle().try_clone_to_owned().map(Self)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+struct ProcessWait;
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl ProcessWait {
+    fn new(_: &Child) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+/// Waits for a wakeup until the next deadline. The caller checks the conditions again
+/// after every wake, including an interrupted syscall or a rounded-up timer.
+pub fn wait_for_output(output: &Wake, remaining: Duration) -> io::Result<()> {
+    wait_ready(None, Some(output), remaining)
+}
+
+#[cfg(unix)]
+fn wait_ready(
+    child: Option<&ProcessWait>,
+    output: Option<&Wake>,
+    remaining: Duration,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let interrupt = interrupt_handler::wake();
+    let fd = |wake: Option<&Wake>| wake.map_or(-1, |wake| wake.read.as_raw_fd());
+    #[cfg(target_os = "linux")]
+    let process_fd = child.map_or(-1, |watch| watch.0.as_raw_fd());
+    #[cfg(not(target_os = "linux"))]
+    let (process_fd, remaining) = (
+        -1,
+        if child.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        },
+    );
+    let mut fds = [process_fd, fd(interrupt), fd(output)].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let millis = remaining.as_nanos().div_ceil(1_000_000);
+    let timeout = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);
+    // SAFETY: fds is a live array of three poll descriptors.
+    if unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    for (entry, wake) in fds[1..].iter().zip([interrupt, output]) {
+        if entry.revents != 0
+            && let Some(wake) = wake
+        {
+            wake.clear();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_ready(
+    child: Option<&ProcessWait>,
+    output: Option<&Wake>,
+    remaining: Duration,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+    let handles = [
+        child.map(|child| child.0.as_raw_handle()),
+        interrupt_handler::wake().map(|wake| wake.0.as_raw_handle()),
+        output.map(|wake| wake.0.as_raw_handle()),
+    ];
+    let mut active = [std::ptr::null_mut(); 3];
+    let mut count = 0;
+    for handle in handles.into_iter().flatten() {
+        active[count] = handle;
+        count += 1;
+    }
+    let millis = remaining.as_nanos().div_ceil(1_000_000);
+    let timeout = u32::try_from(millis).unwrap_or(u32::MAX).min(u32::MAX - 1);
+    let count = u32::try_from(count).map_err(io::Error::other)?;
+    // SAFETY: the first count handles are live and the array outlives the wait.
+    if unsafe { WaitForMultipleObjects(count, active.as_ptr(), 0, timeout) } == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_ready(_: Option<&ProcessWait>, _: Option<&Wake>, remaining: Duration) -> io::Result<()> {
+    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1154,6 +1375,8 @@ pub use self::interrupt_handler::{
 mod interrupt_handler {
     use std::io;
     use std::sync::Mutex;
+    #[cfg(any(unix, windows))]
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1174,6 +1397,25 @@ mod interrupt_handler {
     static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
     /// When the first close-class event arrived; set before the state turns `CLOSING`.
     static CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    #[cfg(windows)]
+    static DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+    // Keep the wakeup alive for the process lifetime: a handler may still be in
+    // flight when its registration is removed.
+    #[cfg(any(unix, windows))]
+    static WAKE: OnceLock<super::Wake> = OnceLock::new();
+
+    #[cfg(any(unix, windows))]
+    pub(super) fn wake() -> Option<&'static super::Wake> {
+        WAKE.get()
+    }
+
+    #[cfg(any(unix, windows))]
+    fn notify() {
+        if let Some(event) = wake() {
+            event.notify();
+        }
+    }
 
     pub fn requested() -> bool {
         matches!(STATE.load(Ordering::SeqCst), REQUESTED | CLOSING)
@@ -1197,13 +1439,21 @@ mod interrupt_handler {
             return;
         }
         STATE.store(ACTIVE, Ordering::SeqCst);
-        match Registration::install() {
+        match register() {
             Ok(handler) => *registration = Some(handler),
             Err(err) => {
                 STATE.store(IDLE, Ordering::SeqCst);
                 log::warn!("could not install the interrupt handler: {err}");
             }
         }
+    }
+
+    fn register() -> io::Result<Registration> {
+        #[cfg(any(unix, windows))]
+        if WAKE.get().is_none() {
+            _ = WAKE.set(super::Wake::new()?);
+        }
+        Registration::install()
     }
 
     pub fn done() {
@@ -1214,6 +1464,8 @@ mod interrupt_handler {
         *CLOSE_AT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        #[cfg(windows)]
+        DONE.notify_all();
         drop(registration.take());
     }
 
@@ -1247,10 +1499,24 @@ mod interrupt_handler {
                 // A second SIGINT/SIGTERM (any mix) is a hard stop: the journal entry stays
                 // `started` for the next run to reconcile. On Linux the worker and hook
                 // leaders carry a parent-death SIGKILL (`prepare`), so they go too.
-                if request(REQUESTED) == Request::Repeat {
+                // Preserve the interrupted thread's errno around the wakeup write.
+                #[cfg(target_os = "linux")]
+                // SAFETY: errno points to this thread's errno storage.
+                let errno = unsafe { libc::__errno_location() };
+                #[cfg(target_os = "linux")]
+                // SAFETY: as above.
+                let saved = unsafe { *errno };
+                match request(REQUESTED) {
+                    Request::First => notify(),
                     // SAFETY: _exit is async-signal-safe.
-                    unsafe { libc::_exit(130) };
+                    Request::Repeat => unsafe { libc::_exit(130) },
+                    Request::Inactive => {}
                 }
+                #[cfg(target_os = "linux")]
+                // SAFETY: restore this thread's errno.
+                unsafe {
+                    *errno = saved;
+                };
             }
 
             let handler: extern "C" fn(libc::c_int) = on_signal;
@@ -1305,7 +1571,10 @@ mod interrupt_handler {
             // default handler, which ends the process (best effort: the exit code is the
             // system's, not 130). Closing the job at exit takes the worker.
             return match request(REQUESTED) {
-                Request::First => 1,
+                Request::First => {
+                    notify();
+                    1
+                }
                 Request::Repeat | Request::Inactive => 0,
             };
         }
@@ -1318,11 +1587,13 @@ mod interrupt_handler {
         if request(CLOSING) == Request::Inactive {
             return 0;
         }
+        notify();
         // Windows ends the process when the handler returns or its own deadline expires.
-        let end = at + CLOSE_GRACE;
-        while requested() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let close = CLOSE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = (at + CLOSE_GRACE).saturating_duration_since(Instant::now());
+        drop(DONE.wait_timeout_while(close, remaining, |_| requested()));
         1
     }
 

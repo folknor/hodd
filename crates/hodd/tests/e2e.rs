@@ -510,6 +510,29 @@ fn state_directory_refuses_a_second_repository() -> Result<()> {
 }
 
 #[test]
+fn initial_journal_append_failure_publishes_status() -> Result<()> {
+    let e = Env::new()?;
+    fs::create_dir_all(e.path("state/runs.jsonl"))?;
+
+    let (code, log) = e.hodd(&["backup"])?;
+    assert_eq!(code, 1, "{log}");
+    let status = e.status()?;
+    assert_eq!(status["exit_code"], code);
+    assert_eq!(status["commit"], "not");
+    assert!(status["run_id"].is_string(), "{status}");
+    assert!(
+        status["errors"]
+            .as_array()
+            .context("status errors should be an array")?
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|error| error.contains("cannot write the run journal")),
+        "{status}"
+    );
+    Ok(())
+}
+
+#[test]
 fn journal_read_failure_reaches_log_and_status() -> Result<()> {
     let e = Env::new()?;
     assert_eq!(e.hodd(&["init"])?.0, 0);

@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconfirmed};
+use crate::platform::{ChildGone, ChildOutcome, ChildStop, ContainedChild, Unconfirmed, Wake};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
@@ -41,8 +42,6 @@ use diagnostics::{Diagnostics, RepositoryWarnings};
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
 /// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
-/// How often the wait for the worker's output to end re-reads the console close deadline.
-const READER_POLL: Duration = Duration::from_millis(50);
 /// Longest worker protocol line kept, excluding its newline. The largest real line is the
 /// result, whose size follows the manifest's artifact count; a longer line is discarded
 /// as unreadable, which leaves the report incomplete.
@@ -55,7 +54,7 @@ const QUEUE: usize = 8;
 /// whether every line was read and decoded: only then can the absence of `started` prove
 /// the worker never reached the archive. A line over [`FRAME_MAX`] is skipped up to its
 /// own newline, so the next line is still read.
-fn read_worker_output(mut r: impl BufRead, tx: &mpsc::SyncSender<Msg>) -> bool {
+fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) -> bool {
     // Longest prefix of an unreadable line echoed to the log.
     const ECHO: usize = 200;
     let mut clean = true;
@@ -71,7 +70,7 @@ fn read_worker_output(mut r: impl BufRead, tx: &mpsc::SyncSender<Msg>) -> bool {
                 Err(e) => {
                     // Reaches status as a worker warning; the run outcome still depends
                     // on what the worker reported before this.
-                    _ = tx.send(Msg::Warning {
+                    _ = send(Msg::Warning {
                         message: format!("reading worker output failed: {e}"),
                     });
                     return false;
@@ -104,7 +103,7 @@ fn read_worker_output(mut r: impl BufRead, tx: &mpsc::SyncSender<Msg>) -> bool {
             let text = line.strip_suffix(b"\r").unwrap_or(&line);
             match serde_json::from_slice::<Msg>(text) {
                 Ok(m) => {
-                    if tx.send(m).is_err() {
+                    if !send(m) {
                         return false;
                     }
                 }
@@ -397,11 +396,10 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         }
     }
     let mut journal = Journal::new(&mut lock);
-    if let Err(e) = journal.append(&Entry::new(&run_id, State::Started)) {
-        log::error!("run {run_id}: cannot write the run journal: {e:#}");
-        return Exit::Fatal;
+    let start_error = journal.append(&Entry::new(&run_id, State::Started)).err();
+    if start_error.is_none() {
+        log::info!("run {run_id} started");
     }
-    log::info!("run {run_id} started");
     // Clocks first, so the journal read counts against max-runtime.
     #[expect(
         clippy::disallowed_methods,
@@ -414,7 +412,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // reached says nothing about earlier runs. Reconciliation and parent selection
     // still wait for a usable snapshot listing.
     let history = journal.latest();
-    let journal_intact = history.is_ok();
+    let journal_intact = start_error.is_none() && history.is_ok();
     let (history_clean, entries, journal_warnings, omitted_journal_lines, repositories) =
         match history {
             Ok(read) => (
@@ -445,7 +443,8 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             )
         })
     });
-    let host = if refusal.is_some() {
+    let refused = start_error.is_some() || refusal.is_some();
+    let host = if refused {
         Ok(None)
     } else {
         cfg.snapshot_host().map(Some)
@@ -457,7 +456,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
-        roots: if refusal.is_some() {
+        roots: if refused {
             Vec::new()
         } else {
             hodd_source::canonical_roots(&cfg.roots)
@@ -488,6 +487,13 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         run.diagnostics.warn(warning);
     }
     run.diagnostics.journal_lines_omitted(omitted_journal_lines);
+    if let Some(err) = start_error {
+        run.diagnostics.error(format!(
+            "run {}: cannot write the run journal: {err:#}",
+            run.run_id
+        ));
+        return run.publish_status(Exit::Fatal);
+    }
     if let Some(refusal) = refusal {
         // No after hooks: they are budgeted to the max-runtime the task cannot hold.
         run.diagnostics.error(refusal);
@@ -1184,6 +1190,14 @@ impl Run<'_> {
         if Instant::now() >= self.soft_deadline() {
             return self.deadline_before("worker start");
         }
+        let output = match Wake::new() {
+            Ok(wake) => Arc::new(wake),
+            Err(err) => {
+                self.diagnostics
+                    .error(format!("creating worker output notification: {err}"));
+                return Exit::Fatal;
+            }
+        };
         // Fail closed: only evidence moves this on.
         self.worker = Worker::Unconfirmed;
         let mut child = match Self::spawn_worker(job) {
@@ -1214,7 +1228,26 @@ impl Run<'_> {
         let stdout = child.take_stdout().expect("piped");
         // Bounded: a full queue stops the reader, which stops the worker at its next write.
         let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let reader = thread::spawn(move || read_worker_output(BufReader::new(stdout), &tx));
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let reader_output = Arc::clone(&output);
+        let reader = thread::spawn(move || {
+            struct NotifyOnDrop(Arc<Wake>);
+            impl Drop for NotifyOnDrop {
+                fn drop(&mut self) {
+                    self.0.notify();
+                }
+            }
+
+            // The completion sender also drops before the wakeup if the reader panics.
+            let wake = NotifyOnDrop(reader_output);
+            let finished_tx = finished_tx;
+            let clean = read_worker_output(BufReader::new(stdout), |msg| {
+                let sent = tx.send(msg).is_ok();
+                wake.0.notify();
+                sent
+            });
+            _ = finished_tx.send(clean);
+        });
 
         let mut started = false;
         let mut fatal: Option<String> = None;
@@ -1222,7 +1255,7 @@ impl Run<'_> {
         let limit = self.soft_deadline().saturating_duration_since(now);
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
-        let outcome = child.supervise(now, limit, REAP_TIMEOUT, || {
+        let outcome = child.supervise_with_output(now, limit, REAP_TIMEOUT, Some(&output), || {
             self.drain(&rx, &mut started, &mut fatal);
         });
         let mut exit_status = None;
@@ -1269,14 +1302,27 @@ impl Run<'_> {
         // The wait drains too: a reader blocked on a full queue would never finish.
         let mut report_complete = false;
         if gone.is_ok() {
-            while !reader.is_finished()
-                && interrupt::close_deadline().is_none_or(|c| Instant::now() < c)
-            {
+            loop {
                 self.drain(&rx, &mut started, &mut fatal);
-                thread::sleep(READER_POLL);
-            }
-            if reader.is_finished() {
-                report_complete = reader.join().unwrap_or(false);
+                match finished_rx.try_recv() {
+                    Ok(clean) => {
+                        report_complete = reader.join().is_ok() && clean;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                let remaining = interrupt::close_deadline().map_or(Duration::MAX, |close| {
+                    close.saturating_duration_since(Instant::now())
+                });
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Err(err) = crate::platform::wait_for_output(&output, remaining) {
+                    self.diagnostics
+                        .error(format!("waiting for worker output: {err}"));
+                    break;
+                }
             }
         }
         // After a join the queue has no producer and holds at most `QUEUE` messages, so
@@ -1433,7 +1479,7 @@ impl Run<'_> {
 
     /// Publishes journal, status and event, then handles housekeeping. `finish`
     /// ends here, and so does a run refused before any of its work.
-    fn publish(mut self, mut exit: Exit) -> Exit {
+    fn publish(mut self, exit: Exit) -> Exit {
         let mut e = Entry::new(
             &self.run_id,
             match self.commit {
@@ -1453,6 +1499,10 @@ impl Run<'_> {
         } else {
             self.entries.push(e);
         }
+        self.publish_status(exit)
+    }
+
+    fn publish_status(mut self, mut exit: Exit) -> Exit {
         // History is attributed only to a single binding, or to a clean unbound journal
         // (runs that never reached an open). Several bindings, or none beside a skipped
         // line that may have been the binding, leave nothing that can be attributed.
@@ -1771,7 +1821,7 @@ mod tests {
     fn read_all(input: Vec<u8>, capacity: usize) -> (bool, Vec<Msg>) {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let r = BufReader::with_capacity(capacity, std::io::Cursor::new(input));
-        let clean = read_worker_output(r, &tx);
+        let clean = read_worker_output(r, |msg| tx.send(msg).is_ok());
         drop(tx);
         (clean, rx.into_iter().collect())
     }
