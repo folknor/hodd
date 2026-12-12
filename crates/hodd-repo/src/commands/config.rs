@@ -1,5 +1,5 @@
 //! `config` subcommand
-use bytesize::ByteSize;
+use crate::ByteSize;
 
 use crate::{
     error::{ErrorKind, RusticError, RusticResult},

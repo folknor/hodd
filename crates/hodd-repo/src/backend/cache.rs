@@ -864,7 +864,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{FILE_ID_MISMATCH, MockBackend},
+        backend::{
+            FILE_ID_MISMATCH,
+            scripted::{Call, Reply, ScriptedBackend},
+        },
         crypto::hasher::hash,
     };
 
@@ -876,14 +879,14 @@ mod tests {
 
     /// A cached backend whose store serves `stored` for every full read, `reads` times.
     fn cached(cache: &Cache, stored: Bytes, reads: usize) -> Arc<dyn WriteBackend> {
-        let mut mock = MockBackend::new();
-        _ = mock
-            .expect_read_full_at_most()
-            .times(reads)
-            .returning(move |tpe, id, limit| {
-                check_at_most(tpe, id, stored.len() as u64, limit)?;
-                Ok(stored.clone())
-            });
+        let mock = ScriptedBackend::new(move |call| match *call {
+            Call::Read(tpe, id, limit) => {
+                check_at_most(tpe, &id, stored.len() as u64, limit)?;
+                Ok(Reply::Bytes(stored.clone()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(reads);
         CachedBackend::new_cache(
             Arc::new(mock),
             cache.clone(),
@@ -956,28 +959,26 @@ mod tests {
     }
 
     #[test]
-    fn pack_listing_evicts_a_cached_pack_missing_from_the_store() {
+    fn pack_listing_evicts_a_cached_pack_missing_from_the_store() -> anyhow::Result<()> {
         let (_dir, cache) = cache();
         let pack = Bytes::from_static(b"a pack");
         let id = hash(&pack);
-        cache
-            .write_bytes(FileType::Pack, &id, &pack.into())
-            .unwrap();
+        cache.write_bytes(FileType::Pack, &id, &pack.into())?;
 
-        let mut mock = MockBackend::new();
-        _ = mock
-            .expect_list_with_size()
-            .withf(|tpe| *tpe == FileType::Pack)
-            .once()
-            .returning(|_| Ok(Vec::new()));
+        let mock = ScriptedBackend::new(|call| match call {
+            Call::List(FileType::Pack) => Ok(Reply::List(Vec::new())),
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(1);
         let be = CachedBackend::new_cache(
             Arc::new(mock),
             cache.clone(),
             Arc::new(crate::repository::log_read_warning),
         );
 
-        assert_eq!(be.list_with_size(FileType::Pack).unwrap(), Vec::new());
-        assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
+        assert_eq!(be.list_with_size(FileType::Pack)?, Vec::new());
+        assert_eq!(cache.read_full(FileType::Pack, &id)?, None);
+        Ok(())
     }
 
     #[test]

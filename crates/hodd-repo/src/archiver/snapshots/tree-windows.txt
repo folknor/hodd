@@ -1,13 +1,9 @@
----
-source: crates/hodd-repo/src/archiver/tree.rs
-expression: result
----
 [
     NewTree(
         (
-            "./a",
+            "C:",
             Node {
-                name: "a",
+                name: "C",
                 node_type: Dir,
                 meta: Metadata {
                     mode: Some(
@@ -30,12 +26,40 @@ expression: result
                 content: None,
                 subtree: None,
             },
+            "C",
+        ),
+    ),
+    NewTree(
+        (
+            "C:\\a",
+            Node {
+                name: "a",
+                node_type: Dir,
+                meta: Metadata {
+                    mode: None,
+                    mtime: None,
+                    atime: None,
+                    ctime: None,
+                    uid: None,
+                    gid: None,
+                    user: None,
+                    group: None,
+                    inode: 0,
+                    device_id: 0,
+                    size: 0,
+                    links: 0,
+                    extended_attributes: [],
+                },
+                generic_attributes: {},
+                content: None,
+                subtree: None,
+            },
             "a",
         ),
     ),
     NewTree(
         (
-            "./a/b",
+            "C:\\a\\b",
             Node {
                 name: "b",
                 node_type: Dir,
@@ -61,11 +85,44 @@ expression: result
             "b",
         ),
     ),
+    EndTree,
+    EndTree,
+    EndTree,
     NewTree(
         (
-            "./a/b/c",
+            "D:",
             Node {
-                name: "c",
+                name: "D",
+                node_type: Dir,
+                meta: Metadata {
+                    mode: Some(
+                        493,
+                    ),
+                    mtime: None,
+                    atime: None,
+                    ctime: None,
+                    uid: None,
+                    gid: None,
+                    user: None,
+                    group: None,
+                    inode: 0,
+                    device_id: 0,
+                    size: 0,
+                    links: 0,
+                    extended_attributes: [],
+                },
+                generic_attributes: {},
+                content: None,
+                subtree: None,
+            },
+            "D",
+        ),
+    ),
+    NewTree(
+        (
+            "D:\\a",
+            Node {
+                name: "a",
                 node_type: Dir,
                 meta: Metadata {
                     mode: None,
@@ -86,68 +143,9 @@ expression: result
                 content: None,
                 subtree: None,
             },
-            "c",
+            "a",
         ),
     ),
     EndTree,
-    NewTree(
-        (
-            "./a/b/d",
-            Node {
-                name: "d",
-                node_type: Dir,
-                meta: Metadata {
-                    mode: None,
-                    mtime: None,
-                    atime: None,
-                    ctime: None,
-                    uid: None,
-                    gid: None,
-                    user: None,
-                    group: None,
-                    inode: 0,
-                    device_id: 0,
-                    size: 0,
-                    links: 0,
-                    extended_attributes: [],
-                },
-                generic_attributes: {},
-                content: None,
-                subtree: None,
-            },
-            "d",
-        ),
-    ),
-    EndTree,
-    EndTree,
-    EndTree,
-    NewTree(
-        (
-            "./f",
-            Node {
-                name: "f",
-                node_type: Dir,
-                meta: Metadata {
-                    mode: None,
-                    mtime: None,
-                    atime: None,
-                    ctime: None,
-                    uid: None,
-                    gid: None,
-                    user: None,
-                    group: None,
-                    inode: 0,
-                    device_id: 0,
-                    size: 0,
-                    links: 0,
-                    extended_attributes: [],
-                },
-                generic_attributes: {},
-                content: None,
-                subtree: None,
-            },
-            "f",
-        ),
-    ),
     EndTree,
 ]

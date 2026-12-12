@@ -396,7 +396,6 @@ impl Parent {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
 
     use super::*;
     use crate::backend::node::{Metadata, NodeType};
@@ -409,64 +408,78 @@ mod tests {
         Node::new_node(OsStr::new("file"), NodeType::File, meta)
     }
 
-    #[rstest]
-    #[case::compared(false, false)]
-    #[case::ignored(true, true)]
-    fn is_parent_compares_inodes_unless_ignored(
-        #[case] ignore_inode: bool,
-        #[case] expected_match: bool,
-    ) {
-        let parent_tree = Tree {
-            nodes: vec![file_with_inode(1)],
-        };
-        let mut parent = parent_over(parent_tree, false, ignore_inode);
+    #[test]
+    #[allow(clippy::unnecessary_wraps)]
+    fn is_parent_compares_inodes_unless_ignored() -> anyhow::Result<()> {
+        let cases = [(false, false), (true, true)];
+        for (ignore_inode, expected_match) in cases {
+            let parent_tree = Tree {
+                nodes: vec![file_with_inode(1)],
+            };
+            let mut parent = parent_over(parent_tree, false, ignore_inode);
 
-        let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
+            let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
 
-        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+            assert_eq!(
+                matches!(result, ParentResult::Matched(_)),
+                expected_match,
+                "{ignore_inode:?}"
+            );
+        }
+        Ok(())
     }
 
-    #[rstest]
-    #[case::compared(false, false)]
-    #[case::ignored(true, true)]
-    fn is_parent_compares_ctime_unless_ignored(
-        #[case] ignore_ctime: bool,
-        #[case] expected_match: bool,
-    ) {
-        let mut previous = file_with_inode(1);
-        previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
-        let mut current = previous.clone();
-        current.meta.ctime = Some(jiff::Timestamp::from_second(1).unwrap());
-        let mut parent = parent_over(
-            Tree {
-                nodes: vec![previous],
-            },
-            ignore_ctime,
-            false,
-        );
+    #[test]
+    fn is_parent_compares_ctime_unless_ignored() -> anyhow::Result<()> {
+        let cases = [(false, false), (true, true)];
+        for (ignore_ctime, expected_match) in cases {
+            let mut previous = file_with_inode(1);
+            previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
+            let mut current = previous.clone();
+            current.meta.ctime = Some(jiff::Timestamp::from_second(1)?);
+            let mut parent = parent_over(
+                Tree {
+                    nodes: vec![previous],
+                },
+                ignore_ctime,
+                false,
+            );
 
-        let result = parent.is_parent(&current, OsStr::new("file"));
-        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+            let result = parent.is_parent(&current, OsStr::new("file"));
+            assert_eq!(
+                matches!(result, ParentResult::Matched(_)),
+                expected_match,
+                "{ignore_ctime:?}"
+            );
+        }
+        Ok(())
     }
 
-    #[rstest]
-    #[case::same(7, true)]
-    #[case::other_volume(8, false)]
-    fn is_parent_compares_device_ids(#[case] device_id: u64, #[case] expected_match: bool) {
-        let mut previous = file_with_inode(1);
-        previous.meta.device_id = 7;
-        let mut current = previous.clone();
-        current.meta.device_id = device_id;
-        let mut parent = parent_over(
-            Tree {
-                nodes: vec![previous],
-            },
-            false,
-            false,
-        );
+    #[test]
+    #[allow(clippy::unnecessary_wraps)]
+    fn is_parent_compares_device_ids() -> anyhow::Result<()> {
+        let cases = [(7, true), (8, false)];
+        for (device_id, expected_match) in cases {
+            let mut previous = file_with_inode(1);
+            previous.meta.device_id = 7;
+            let mut current = previous.clone();
+            current.meta.device_id = device_id;
+            let mut parent = parent_over(
+                Tree {
+                    nodes: vec![previous],
+                },
+                false,
+                false,
+            );
 
-        let result = parent.is_parent(&current, OsStr::new("file"));
-        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+            let result = parent.is_parent(&current, OsStr::new("file"));
+            assert_eq!(
+                matches!(result, ParentResult::Matched(_)),
+                expected_match,
+                "{device_id:?}"
+            );
+        }
+        Ok(())
     }
 
     fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {

@@ -14,10 +14,6 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, buf::Reader};
-use enum_map::Enum;
-
-#[cfg(test)]
-use mockall::mock;
 
 use serde::{Deserialize, Serialize};
 
@@ -348,7 +344,7 @@ pub const ALL_FILE_TYPES: [FileType; 4] = [
 /// hodd runs: a live backup can reuse indexed blobs that concurrent pruning deletes,
 /// leaving its snapshot with missing data. Hodd's local run lock protects only its
 /// own state directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileType {
     /// Config file
     #[serde(rename = "config")]
@@ -716,29 +712,7 @@ pub trait WriteBackend: ReadBackend {
 }
 
 #[cfg(test)]
-mock! {
-    pub(crate) Backend {}
-
-    impl ReadBackend for Backend{
-        fn location(&self) -> String;
-        fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>>;
-        fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes>;
-        fn read_partial(
-            &self,
-            tpe: FileType,
-            id: &Id,
-            offset: u32,
-            length: u32,
-        ) -> RusticResult<Bytes>;
-    }
-
-    impl WriteBackend for Backend {
-        fn create(&self) -> RusticResult<()>;
-        fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()>;
-        fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()>;
-        fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()>;
-    }
-}
+pub(crate) mod scripted;
 
 impl WriteBackend for Arc<dyn WriteBackend> {
     fn create(&self) -> RusticResult<()> {

@@ -78,15 +78,28 @@ mod tests {
         crypto::hasher::hash,
         units::{KIB_USIZE, MIB_USIZE},
     };
-    use insta::assert_ron_snapshot;
+    use anyhow::Context as _;
     use rand::prelude::*;
-    use rstest::rstest;
+    use std::fmt::Write as _;
     use std::io::Cursor;
 
-    #[rstest]
-    #[case(MIB_USIZE)]
-    #[case(1021 * KIB_USIZE)]
-    fn chunk_random(#[case] chunk_size: usize) {
+    #[test]
+    fn chunk_random() -> anyhow::Result<()> {
+        let cases = [
+            (MIB_USIZE, include_str!("snapshots/chunk-size1048576.txt")),
+            (
+                1021 * KIB_USIZE,
+                include_str!("snapshots/chunk-size1045504.txt"),
+            ),
+        ];
+        for (chunk_size, expected) in cases {
+            check_random_chunks(chunk_size, expected)
+                .with_context(|| format!("fixed chunk size {chunk_size}"))?;
+        }
+        Ok(())
+    }
+
+    fn check_random_chunks(chunk_size: usize, expected: &str) -> anyhow::Result<()> {
         const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
         const SEED: u64 = 23;
         let mut rng = StdRng::seed_from_u64(SEED);
@@ -94,14 +107,17 @@ mod tests {
         rng.fill_bytes(&mut data);
         let mut reader = Cursor::new(data);
 
-        let chunker = ChunkIter::new(NonZeroUsize::new(chunk_size).unwrap(), &mut reader, 0);
-        let chunks: Vec<_> = chunker
-            .map(|chunk| {
-                let chunk = chunk.unwrap();
-                (chunk.len(), hash(&chunk))
-            })
-            .collect();
-
-        assert_ron_snapshot!(format!("chunk-size{chunk_size}"), chunks);
+        let chunker = ChunkIter::new(
+            NonZeroUsize::new(chunk_size).ok_or_else(|| anyhow::anyhow!("zero chunk size"))?,
+            &mut reader,
+            0,
+        );
+        let mut actual = String::new();
+        for chunk in chunker {
+            let chunk = chunk?;
+            writeln!(actual, "{} {}", chunk.len(), hash(&chunk).to_hex().as_str())?;
+        }
+        assert_eq!(actual, expected, "fixed chunk size {chunk_size}");
+        Ok(())
     }
 }

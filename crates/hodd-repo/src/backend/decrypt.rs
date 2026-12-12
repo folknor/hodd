@@ -878,7 +878,7 @@ impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        backend::MockBackend,
+        backend::scripted::{Call, Reply, ScriptedBackend},
         crypto::aespoly1305::Key,
         progress::{NoProgress, Progress},
         repofile::indexfile::{IndexFile, IndexId},
@@ -888,7 +888,9 @@ mod tests {
     use super::*;
 
     fn init(extra_verify: bool) -> (DecryptBackend<Key>, &'static [u8]) {
-        let be = Arc::new(MockBackend::new());
+        let be = Arc::new(ScriptedBackend::new(|call| {
+            panic!("unexpected backend call: {call:?}")
+        }));
         let key = Key::new();
         let be = DecryptBackend::with_write_settings(be, key, Some(0), extra_verify);
         let data = b"{test}"; // Note we use braces as this should be detected as valid json
@@ -897,66 +899,63 @@ mod tests {
 
     /// A decrypt backend whose store serves `stored` for every full and partial read.
     fn serving(stored: &[u8]) -> DecryptBackend<Key> {
-        let mut mock = MockBackend::new();
-        let full = Bytes::copy_from_slice(stored);
-        let partial = full.clone();
-        _ = mock
-            .expect_read_full_at_most()
-            .returning(move |tpe, id, limit| {
-                check_at_most(tpe, id, full.len() as u64, limit)?;
-                Ok(full.clone())
-            });
-        _ = mock
-            .expect_read_partial()
-            .returning(move |_, _, offset, length| {
-                Ok(partial.slice(offset as usize..(offset + length) as usize))
-            });
+        let stored = Bytes::copy_from_slice(stored);
+        let mock = ScriptedBackend::new(move |call| match *call {
+            Call::Read(tpe, id, limit) => {
+                check_at_most(tpe, &id, stored.len() as u64, limit)?;
+                Ok(Reply::Bytes(stored.clone()))
+            }
+            Call::ReadPartial(_, _, offset, length) => Ok(Reply::Bytes(
+                stored.slice(offset as usize..(offset + length) as usize),
+            )),
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
         DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), Some(0), false)
     }
 
     #[test]
-    fn listed_index_reads_clamp_the_advertised_size() {
+    fn listed_index_reads_clamp_the_advertised_size() -> Result<()> {
         use crate::{FILE_TOO_LARGE, repofile::indexfile::IndexFile};
 
-        let mut mock = MockBackend::new();
-        _ = mock
-            .expect_read_full_at_most()
-            .once()
-            .returning(|tpe, id, limit| {
-                assert_eq!(tpe, FileType::Index);
-                assert_eq!(limit, MAX_STORED_METADATA);
-                check_at_most(tpe, id, u64::from(limit) + 1, limit)?;
-                Ok(Bytes::new())
-            });
+        let mock = ScriptedBackend::new(|call| match *call {
+            Call::Read(FileType::Index, id, MAX_STORED_METADATA) => {
+                check_at_most(
+                    FileType::Index,
+                    &id,
+                    u64::from(MAX_STORED_METADATA) + 1,
+                    MAX_STORED_METADATA,
+                )?;
+                Ok(Reply::Bytes(Bytes::new()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(1);
         let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
-        let err = be
-            .read_listed::<IndexFile>(Id::random().into(), u32::MAX)
-            .err()
-            .unwrap();
+        let Err(err) = be.read_listed::<IndexFile>(Id::random().into(), u32::MAX) else {
+            anyhow::bail!("an oversized listed index was accepted");
+        };
         assert!(err.is_code(FILE_TOO_LARGE));
+        Ok(())
     }
 
-    /// Give each file its own expectation. Mockall locks a single callback
-    /// for its entire call, which would serialize the reads under test.
     fn stream_of(
         count: usize,
         read: impl Fn(usize) + Send + Sync + 'static,
     ) -> Result<ListedStream<RusticResult<ListedFile<IndexId, IndexFile>>>> {
-        let mut mock = MockBackend::new();
-        let read = Arc::new(read);
-        let mut list = Vec::new();
+        let mut files = std::collections::HashMap::with_capacity(count);
+        let mut list = Vec::with_capacity(count);
         for i in 0..count {
             let id = hash(&i.to_le_bytes());
-            let read = Arc::clone(&read);
-            _ = mock
-                .expect_read_full_at_most()
-                .withf(move |_, file, _| *file == id)
-                .returning(move |_, _, _| {
-                    read(i);
-                    Ok(Bytes::new())
-                });
+            _ = files.insert(id, i);
             list.push((id.into(), 100));
         }
+        let mock = ScriptedBackend::new(move |call| match call {
+            Call::Read(FileType::Index, id, _) => {
+                read(files[id]);
+                Ok(Reply::Bytes(Bytes::new()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
         let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new(), None, false);
         Ok(be.stream_sized::<IndexFile>(list, &Progress::new(NoProgress))?)
     }

@@ -15,10 +15,8 @@ use std::{
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use serde_with::{DefaultOnNull, serde_as, skip_serializing_none};
 
 use crate::blob::{DataId, tree::TreeId};
-use crate::repofile::{Base64, RusticTime};
 
 /// Deserializes `null` as the type's default, like an absent field with `#[serde(default)]`.
 fn deserialize_default_from_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -151,7 +149,6 @@ impl Ord for Node {
     }
 }
 
-#[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "type", rename_all = "lowercase")]
 /// Types a [`Node`] can have with type-specific additional information
@@ -171,7 +168,7 @@ pub enum NodeType {
         /// * This contains the target only if it is a valid unicode target.
         /// * Don't access this field directly, use the [`NodeType::to_link()`] method instead!
         linktarget: String,
-        #[serde_as(as = "DefaultOnNull<Option<Base64>>")]
+        #[serde(with = "crate::repofile::optional_base64")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         /// The raw link target saved as bytes.
         ///
@@ -289,39 +286,46 @@ impl NodeType {
 }
 
 /// Metadata of a [`Node`]
-#[serde_as]
-#[skip_serializing_none]
-#[serde_with::apply(
-    u64 => #[serde(default, skip_serializing_if = "is_default")],
-)]
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Metadata {
     /// Unix file mode
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
     /// Unix mtime (last modification time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_timestamp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime: Option<Timestamp>,
     /// Unix atime (last access time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_timestamp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub atime: Option<Timestamp>,
     /// Unix ctime (last status change time)
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_timestamp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ctime: Option<Timestamp>,
     /// Unix uid (user id)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
     /// Unix gid (group id)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
     /// Unix user name
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// Unix group name
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Unix inode number
+    #[serde(default, skip_serializing_if = "is_default")]
     pub inode: u64,
     /// Unix device id
+    #[serde(default, skip_serializing_if = "is_default")]
     pub device_id: u64,
     /// Size of the node
+    #[serde(default, skip_serializing_if = "is_default")]
     pub size: u64,
     /// Number of hardlinks to this node
+    #[serde(default, skip_serializing_if = "is_default")]
     pub links: u64,
     /// Extended attributes of the node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -333,13 +337,12 @@ pub(crate) fn is_default<T: Default + PartialEq>(t: &T) -> bool {
 }
 
 /// Extended attribute of a [`Node`]
-#[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct ExtendedAttribute {
     /// Name of the extended attribute
     pub name: String,
     /// Value of the extended attribute
-    #[serde_as(as = "DefaultOnNull<Option<Base64>>")]
+    #[serde(with = "crate::repofile::optional_base64")]
     pub value: Option<Vec<u8>>,
 }
 
@@ -681,7 +684,6 @@ mod tests {
     }
 
     use proptest::prelude::*;
-    use rstest::rstest;
 
     proptest! {
         #[test]
@@ -692,51 +694,64 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case(b"\\", r#"\\"#)]
-    #[case(b"\"", r#"\""#)]
-    #[case(b"'", r#"'"#)]
-    #[case(b"`", r#"`"#)]
-    #[case(b"\x07", r#"\a"#)]
-    #[case(b"\x08", r#"\b"#)]
-    #[case(b"\x0b", r#"\v"#)]
-    #[case(b"\x0c", r#"\f"#)]
-    #[case(b"\n", r#"\n"#)]
-    #[case(b"\r", r#"\r"#)]
-    #[case(b"\t", r#"\t"#)]
-    #[case(b"\xab", r#"\xab"#)]
-    #[case(b"\xc2", r#"\xc2"#)]
-    #[case(b"\xff", r#"\xff"#)]
-    #[case(b"\xc3\x9f", "\u{00df}")]
-    #[case(b"\xe2\x9d\xa4", "\u{2764}")]
-    #[case(b"\xf0\x9f\x92\xaf", "\u{01f4af}")]
-    fn escape_cases(#[case] input: &[u8], #[case] expected: &str) {
-        let name = OsStr::from_bytes(input);
-        assert_eq!(expected, escape_filename(name));
+    #[test]
+    #[allow(clippy::unnecessary_wraps)]
+    fn escape_cases() -> anyhow::Result<()> {
+        let cases: [(&[u8], &str); 17] = [
+            (b"\\", r#"\\"#),
+            (b"\"", r#"\""#),
+            (b"'", r#"'"#),
+            (b"`", r#"`"#),
+            (b"\x07", r#"\a"#),
+            (b"\x08", r#"\b"#),
+            (b"\x0b", r#"\v"#),
+            (b"\x0c", r#"\f"#),
+            (b"\n", r#"\n"#),
+            (b"\r", r#"\r"#),
+            (b"\t", r#"\t"#),
+            (b"\xab", r#"\xab"#),
+            (b"\xc2", r#"\xc2"#),
+            (b"\xff", r#"\xff"#),
+            (b"\xc3\x9f", "\u{00df}"),
+            (b"\xe2\x9d\xa4", "\u{2764}"),
+            (b"\xf0\x9f\x92\xaf", "\u{01f4af}"),
+        ];
+        for (input, expected) in cases {
+            let name = OsStr::from_bytes(input);
+            assert_eq!(expected, escape_filename(name), "{input:?}");
+        }
+        Ok(())
     }
 
-    #[rstest]
-    #[case(r#"\\"#, b"\\")]
-    #[case(r#"\""#, b"\"")]
-    #[case(r#"\'"#, b"\'")]
-    #[case(r#"\`"#, b"`")]
-    #[case(r#"\a"#, b"\x07")]
-    #[case(r#"\b"#, b"\x08")]
-    #[case(r#"\v"#, b"\x0b")]
-    #[case(r#"\f"#, b"\x0c")]
-    #[case(r#"\n"#, b"\n")]
-    #[case(r#"\r"#, b"\r")]
-    #[case(r#"\t"#, b"\t")]
-    #[case(r#"\xab"#, b"\xab")]
-    #[case(r#"\xAB"#, b"\xab")]
-    #[case(r#"\xFF"#, b"\xff")]
-    #[case(r#"\u00df"#, b"\xc3\x9f")]
-    #[case(r#"\u00DF"#, b"\xc3\x9f")]
-    #[case(r#"\u2764"#, b"\xe2\x9d\xa4")]
-    #[case(r#"\U0001f4af"#, b"\xf0\x9f\x92\xaf")]
-    fn unescape_cases(#[case] input: &str, #[case] expected: &[u8]) {
-        let expected = OsStr::from_bytes(expected);
-        assert_eq!(expected, unescape_filename(input).unwrap());
+    #[test]
+    fn unescape_cases() -> anyhow::Result<()> {
+        let cases: [(&str, &[u8]); 18] = [
+            (r#"\\"#, b"\\"),
+            (r#"\""#, b"\""),
+            (r#"\'"#, b"\'"),
+            (r#"\`"#, b"`"),
+            (r#"\a"#, b"\x07"),
+            (r#"\b"#, b"\x08"),
+            (r#"\v"#, b"\x0b"),
+            (r#"\f"#, b"\x0c"),
+            (r#"\n"#, b"\n"),
+            (r#"\r"#, b"\r"),
+            (r#"\t"#, b"\t"),
+            (r#"\xab"#, b"\xab"),
+            (r#"\xAB"#, b"\xab"),
+            (r#"\xFF"#, b"\xff"),
+            (r#"\u00df"#, b"\xc3\x9f"),
+            (r#"\u00DF"#, b"\xc3\x9f"),
+            (r#"\u2764"#, b"\xe2\x9d\xa4"),
+            (r#"\U0001f4af"#, b"\xf0\x9f\x92\xaf"),
+        ];
+        for (input, expected) in cases {
+            let expected = OsStr::from_bytes(expected);
+            let actual =
+                unescape_filename(input).map_err(|err| anyhow::anyhow!("{input:?}: {err}"))?;
+            assert_eq!(expected, &*actual, "{input:?}");
+        }
+        Ok(())
     }
 
     proptest! {
@@ -794,6 +809,31 @@ mod generic_attributes_tests {
                 .unwrap()
                 .contains("generic_attributes")
         );
+    }
+
+    #[test]
+    fn symlink_wire_format_keeps_utc_times_base64_and_null_values() -> anyhow::Result<()> {
+        let node: Node = serde_json::from_str(concat!(
+            r#"{"name":"link","type":"symlink","linktarget":"","linktarget_raw":"/w","#,
+            r#""mtime":"2024-01-02T03:04:05.25+01:00","atime":null,"inode":0,"#,
+            r#""extended_attributes":[{"name":"user.attr","value":null}]}"#,
+        ))?;
+        assert_eq!(
+            serde_json::to_string(&node)?,
+            concat!(
+                r#"{"name":"link","type":"symlink","linktarget":"","linktarget_raw":"/w==","#,
+                r#""mtime":"2024-01-02T02:04:05.25Z","#,
+                r#""extended_attributes":[{"name":"user.attr","value":null}],"content":null}"#,
+            )
+        );
+        let null_link: Node = serde_json::from_str(
+            r#"{"name":"link","type":"symlink","linktarget":"target","linktarget_raw":null}"#,
+        )?;
+        assert_eq!(
+            serde_json::to_string(&null_link)?,
+            r#"{"name":"link","type":"symlink","linktarget":"target","content":null}"#,
+        );
+        Ok(())
     }
 
     #[test]

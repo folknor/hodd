@@ -460,8 +460,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use crate::ByteSize;
     use bytes::Bytes;
-    use bytesize::ByteSize;
 
     use super::*;
     use crate::{

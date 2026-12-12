@@ -4,7 +4,6 @@ use jiff::ZonedDateTime;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde::{Deserialize, Serialize};
-use serde_with::{serde_as, skip_serializing_none};
 
 use crate::{
     backend::{FILE_ID_MISMATCH, FILE_TOO_LARGE, FileType, ReadBackend},
@@ -15,7 +14,7 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     impl_repoid,
-    repofile::{Base64, RepoFile, RusticTime},
+    repofile::RepoFile,
 };
 
 /// Error code of a key search that found no usable key and key files it could not use
@@ -51,19 +50,20 @@ impl_repoid!(KeyId, FileType::Key);
 /// Key files describe information about repository access keys.
 ///
 /// They are usually stored in the repository under `/keys/<ID>`
-#[serde_as]
-#[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct KeyFile {
     /// Hostname where the key was created
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
 
     /// User which created the key
     // Restic key files can supply this metadata when hodd opens an existing repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_zoned_time")]
     /// Creation time of the key
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<ZonedDateTime>,
 
     /// The used key derivation function (currently only `scrypt`)
@@ -80,11 +80,11 @@ pub struct KeyFile {
     pub p: u32,
 
     /// The key data encrypted by `scrypt`
-    #[serde_as(as = "Base64")]
+    #[serde(with = "crate::repofile::base64_bytes")]
     pub data: Vec<u8>,
 
     /// The salt used with `scrypt`
-    #[serde_as(as = "Base64")]
+    #[serde(with = "crate::repofile::base64_bytes")]
     pub salt: Vec<u8>,
 }
 
@@ -251,15 +251,14 @@ impl KeyFile {
 /// The mac of a [`Key`]
 ///
 /// This is used to verify the integrity of the key
-#[serde_as]
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Mac {
     /// The key used for the mac
-    #[serde_as(as = "Base64")]
+    #[serde(with = "crate::repofile::base64_bytes")]
     pub k: Vec<u8>,
 
     /// The random value used for the mac
-    #[serde_as(as = "Base64")]
+    #[serde(with = "crate::repofile::base64_bytes")]
     pub r: Vec<u8>,
 }
 
@@ -272,13 +271,12 @@ impl fmt::Debug for Mac {
 /// The master key of a [`Key`]
 ///
 /// This is used to encrypt the key
-#[serde_as]
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MasterKey {
     /// The mac of the key
     pub mac: Mac,
     /// The encrypted key
-    #[serde_as(as = "Base64")]
+    #[serde(with = "crate::repofile::base64_bytes")]
     pub encrypt: Vec<u8>,
 }
 
@@ -511,7 +509,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, WriteBackend},
+        backend::{
+            WriteBackend,
+            scripted::{Call, Reply, ScriptedBackend},
+        },
         backends::LocalBackend,
         crypto::hasher::hash,
     };
@@ -613,39 +614,38 @@ mod tests {
     }
 
     #[test]
-    fn listed_sizes_bound_reads_and_allow_shorter_keys() {
+    fn listed_sizes_bound_reads_and_allow_shorter_keys() -> anyhow::Result<()> {
         let master = Key::new();
-        let config = master.encrypt_data(b"{}").unwrap();
-        let key = Bytes::from(serde_json::to_vec(&keyfile(master, "pw")).unwrap());
+        let config = master.encrypt_data(b"{}")?;
+        let key = Bytes::from(serde_json::to_vec(&keyfile(master, "pw"))?);
         let good = hash(&key);
-        let size = u32::try_from(key.len()).unwrap();
+        let size = u32::try_from(key.len())?;
         let oversized = Id::random();
-        let mut be = MockBackend::new();
-        _ = be
-            .expect_list_with_size()
-            .withf(|tpe| *tpe == FileType::Key)
-            .once()
-            .return_once(move |_| Ok(vec![(oversized, 2), (good, size + 1)]));
-        // The mock enforces the ceiling the way a real backend must.
-        _ = be
-            .expect_read_full_at_most()
-            .withf(move |tpe, id, limit| *tpe == FileType::Key && *id == oversized && *limit == 2)
-            .once()
-            .return_once(|tpe, id, limit| {
-                let data = Bytes::from_static(b"oversized");
-                crate::check_at_most(tpe, id, data.len() as u64, limit)?;
-                Ok(data)
-            });
-        _ = be
-            .expect_read_full_at_most()
-            .withf(move |tpe, id, limit| *tpe == FileType::Key && *id == good && *limit == size + 1)
-            .once()
-            .return_once(move |tpe, id, limit| {
-                crate::check_at_most(tpe, id, key.len() as u64, limit)?;
-                Ok(key)
-            });
+        let be = ScriptedBackend::new(move |call| match *call {
+            Call::List(FileType::Key) => Ok(Reply::List(vec![(oversized, 2), (good, size + 1)])),
+            Call::Read(FileType::Key, id, limit) => {
+                let data = if id == oversized {
+                    Bytes::from_static(b"oversized")
+                } else {
+                    assert_eq!(id, good);
+                    key.clone()
+                };
+                crate::check_at_most(FileType::Key, &id, data.len() as u64, limit)?;
+                Ok(Reply::Bytes(data))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
 
-        let found = find_key(&be, &"pw", &config).unwrap();
+        let found = find_key(&be, &"pw", &config)?;
+        let calls = be.calls();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [Call::List(FileType::Key), Call::Read(FileType::Key, first, 2), Call::Read(FileType::Key, second, limit)]
+                    if *first == oversized && *second == good && *limit == size + 1
+            ),
+            "{calls:?}"
+        );
         assert_eq!(*found.id, good);
         assert_eq!(
             found.passed_over,
@@ -654,6 +654,7 @@ mod tests {
                 "it exceeds its listed size of 2 bytes".to_string()
             )]
         );
+        Ok(())
     }
 
     #[test]

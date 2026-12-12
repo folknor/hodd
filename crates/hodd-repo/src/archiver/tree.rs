@@ -126,45 +126,78 @@ where
 
 #[cfg(test)]
 mod tests {
-    use insta::assert_debug_snapshot;
-    use rstest::rstest;
-
     use super::*;
     use std::path::Path;
 
-    fn test_tree_iter(case: &str, paths: Vec<&str>) {
-        let paths = paths.into_iter().map(|p| {
-            (
-                Path::new(&p).to_path_buf(),
-                Node::new_node(
-                    Path::new(&p).file_name().unwrap(),
-                    NodeType::Dir,
-                    Metadata::default(),
-                ),
-                (),
-            )
-        });
+    fn test_tree_iter(case: &str, paths: &[&str], expected: &str) -> anyhow::Result<()> {
+        let paths = paths
+            .iter()
+            .map(|p| {
+                let path = Path::new(p);
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("{case}: missing file name for {p}"))?;
+                Ok((
+                    path.to_path_buf(),
+                    Node::new_node(name, NodeType::Dir, Metadata::default()),
+                    (),
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        let result: Vec<_> = TreeIterator::new(paths).collect();
-        assert_debug_snapshot!(format!("tree_iter#{case}"), result);
+        let result: Vec<_> = TreeIterator::new(paths.into_iter()).collect();
+        assert_eq!(format!("{result:#?}"), expected.trim_end(), "{case}");
+        Ok(())
     }
 
     #[cfg(not(windows))]
-    #[rstest]
-    #[case("simple", ["a", "a/b", "a/b/c"].to_vec())]
-    #[case("simple_root", ["/a", "/a/b", "/a/b/c"].to_vec())]
-    #[case("simple_relative", ["./a", "./a/b", "./a/b/c"].to_vec())]
-    #[case("complex", ["a/b", "a/b/c", "a/b/d", "f"].to_vec())]
-    #[case("complex_root", ["/a/b", "/a/b/c", "/a/b/d", "/f"].to_vec())]
-    #[case("complex_relative", ["./a/b", "./a/b/c", "./a/b/d", "./f"].to_vec())]
-    fn test_tree_iter_nix(#[case] case: &str, #[case] paths: Vec<&str>) {
-        test_tree_iter(case, paths);
+    #[test]
+    fn test_tree_iter_nix() -> anyhow::Result<()> {
+        let cases: [(&str, &[&str], &str); 6] = [
+            (
+                "simple",
+                &["a", "a/b", "a/b/c"],
+                include_str!("snapshots/tree-simple.txt"),
+            ),
+            (
+                "simple_root",
+                &["/a", "/a/b", "/a/b/c"],
+                include_str!("snapshots/tree-simple_root.txt"),
+            ),
+            (
+                "simple_relative",
+                &["./a", "./a/b", "./a/b/c"],
+                include_str!("snapshots/tree-simple_relative.txt"),
+            ),
+            (
+                "complex",
+                &["a/b", "a/b/c", "a/b/d", "f"],
+                include_str!("snapshots/tree-complex.txt"),
+            ),
+            (
+                "complex_root",
+                &["/a/b", "/a/b/c", "/a/b/d", "/f"],
+                include_str!("snapshots/tree-complex_root.txt"),
+            ),
+            (
+                "complex_relative",
+                &["./a/b", "./a/b/c", "./a/b/d", "./f"],
+                include_str!("snapshots/tree-complex_relative.txt"),
+            ),
+        ];
+        for (case, paths, expected) in cases {
+            test_tree_iter(case, paths, expected)?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
-    #[rstest]
-    #[case("windows", [r"C:\a", r"C:\a\b", r"D:\a"].to_vec())]
-    fn test_tree_iter_windows(#[case] case: &str, #[case] paths: Vec<&str>) {
-        test_tree_iter(case, paths);
+    #[test]
+    fn test_tree_iter_windows() -> anyhow::Result<()> {
+        test_tree_iter(
+            "windows",
+            &[r"C:\a", r"C:\a\b", r"D:\a"],
+            include_str!("snapshots/tree-windows.txt"),
+        )
     }
 }

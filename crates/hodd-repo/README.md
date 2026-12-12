@@ -26,13 +26,20 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - `Node::generic_attributes` (`src/backend/node.rs`): restic's `generic_attributes` node
   field (Windows security descriptors, file attributes), placed between `meta` and
   `content` as restic writes it, with `PartialEq`/`Eq`/`PartialOrd`/`Ord` in field order.
-  The `vfs.rs` node constructors and the `archiver::tree` insta snapshots carry it, and
+  The `vfs.rs` node constructors and the `archiver::tree` golden fixtures carry it, and
   `serde_json` is built with `raw_value`.
-- Crate renamed; imports, doctests and insta snapshot names follow.
-- Dropped insta's unused `redactions` feature and its pest and stacker dependencies.
-  Snapshots use Debug and RON. Derive imports come from `serde`, so the crate no longer
-  depends directly on `serde_derive`. The workspace also drops reqwest's `json` feature
+- Crate renamed. Derive imports come from `serde`, so the crate no longer depends
+  directly on `serde_derive`. The workspace also drops reqwest's `json` feature
   because hodd decodes REST responses with `serde_json`.
+- Replaced `rstest` with named cases and ordinary test tables, `mockall` with a
+  scripted backend that records calls in arrival order and runs callbacks independently,
+  and `insta` with plain-text tree and chunk fixtures. Removed unused snapshots.
+- Replaced `serde_with` with plain serde attributes and in-tree adapters for the
+  existing restic JSON representation, including time strings and base64.
+- Replaced `enum-map` with two indexed blob slots in tree-then-data order and
+  `itertools` with standard library iteration and joins.
+- Replaced `bytesize` with an in-tree byte count and IEC formatting, and `ecow`
+  with owned standard library strings and vectors in repository errors.
 - No ambient defaults in snapshot creation: `SnapshotFile::from_options` leaves an unset
   host or command empty instead of reading `gethostname()` or the process argv (the
   `gethostname` dependency is gone). Snapshot, summary and pack times come from one

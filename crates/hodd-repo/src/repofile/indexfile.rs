@@ -1,9 +1,8 @@
-use crate::{blob::BlobLocation, repofile::RusticTime};
+use crate::blob::BlobLocation;
 use std::{cmp::Ordering, num::NonZeroU32};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_with::{serde_as, skip_serializing_none};
 
 use crate::{
     backend::FileType,
@@ -19,10 +18,10 @@ impl_repoid!(IndexId, FileType::Index);
 /// Index files describe index information about multiple `pack` files.
 ///
 /// They are usually stored in the repository under `/index/<ID>`
-#[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct IndexFile {
     /// which other index files are superseded by this (not actively used)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<Vec<IndexId>>,
     /// Index information about used packs
     pub packs: Vec<IndexPack>,
@@ -63,8 +62,6 @@ impl IndexFile {
     }
 }
 
-#[serde_as]
-#[skip_serializing_none]
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 /// Index information about a `pack`
 pub struct IndexPack {
@@ -72,10 +69,12 @@ pub struct IndexPack {
     pub id: PackId,
     /// Index information about contained blobs
     pub blobs: Vec<IndexBlob>,
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_timestamp")]
     /// The pack creation time or time when the pack was marked for deletion
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Timestamp>,
     /// The pack size
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
 }
 

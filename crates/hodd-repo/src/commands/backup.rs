@@ -1,5 +1,4 @@
 //! `backup` subcommand
-use itertools::Itertools;
 use log::info;
 
 use std::path::PathBuf;
@@ -190,6 +189,7 @@ where
             backup_paths
                 .iter()
                 .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
                 .join(","),
         )
     })?;

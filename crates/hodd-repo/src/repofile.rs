@@ -7,7 +7,6 @@ use jiff::{
     tz::TimeZone,
 };
 use serde::{Deserialize, Deserializer, Serialize, de, de::DeserializeOwned};
-use serde_with::{DeserializeAs, SerializeAs};
 
 pub(crate) mod configfile;
 pub(crate) mod indexfile;
@@ -57,7 +56,7 @@ macro_rules! impl_repofile {
 /// helper struct for serializing and deserializing
 ///
 /// This is used in order to stay compatible with the restic repository format.
-/// It can be directly used via `serde_as` or by using its methods for parsing and printing.
+/// Its methods also support parsing and printing timestamps directly.
 #[derive(Debug, Clone, Copy)]
 pub struct RusticTime;
 
@@ -100,81 +99,133 @@ impl RusticTime {
     }
 }
 
-impl SerializeAs<ZonedDateTime> for RusticTime {
-    fn serialize_as<S>(source: &ZonedDateTime, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.collect_str(&Self::to_string(source))
+impl RusticTime {
+    pub(crate) fn serialize<S: serde::Serializer>(
+        source: &ZonedDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&Self::to_string(source))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ZonedDateTime, D::Error> {
+        let value = Cow::<str>::deserialize(deserializer)?;
+        Self::parse_utc(&value).map_err(de::Error::custom)
     }
 }
 
-impl<'de> DeserializeAs<'de, ZonedDateTime> for RusticTime {
-    fn deserialize_as<D>(deserializer: D) -> Result<ZonedDateTime, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = <Cow<'de, str>>::deserialize(deserializer)?;
-        Self::parse_utc(&s).map_err(de::Error::custom)
+/// Restic uses standard base64. Write padding and accept input with or without it.
+pub(crate) mod base64_bytes {
+    use super::{Cow, Deserialize, Deserializer, de};
+    use base64::Engine as _;
+
+    const ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        bytes: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&ENGINE.encode(bytes))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let value = Cow::<str>::deserialize(deserializer)?;
+        ENGINE.decode(value.as_bytes()).map_err(de::Error::custom)
     }
 }
 
-/// `serde_as` adapter for bytes as a base64 string, as restic writes them (standard
-/// alphabet). Writes with padding; reads with or without it, as restic's Go decoder
-/// and the `serde_with` adapter this replaces do not insist on it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Base64;
+mod timestamp {
+    use jiff::Timestamp;
 
-/// Standard alphabet; padding written, optional when read.
-const BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
-    &base64::alphabet::STANDARD,
-    base64::engine::GeneralPurposeConfig::new()
-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    // UTC keeps tree IDs independent of the host time zone and preserves the instant.
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Timestamp,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+}
+
+mod span {
+    use super::{Cow, Deserialize, Deserializer, de};
+    use jiff::Span;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Span,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Span, D::Error> {
+        Cow::<str>::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+// Apply the field's wire adapter only to present values. Serde handles JSON null.
+macro_rules! optional_adapter {
+    ($name:ident, $t:ty, $serialize:literal, $deserialize:literal) => {
+        pub(crate) mod $name {
+            use super::*;
+
+            #[derive(Serialize)]
+            struct Borrowed<'a>(#[serde(serialize_with = $serialize)] &'a $t);
+
+            #[derive(Deserialize)]
+            struct Owned(#[serde(deserialize_with = $deserialize)] $t);
+
+            #[allow(clippy::ref_option)] // Serde passes a reference to the field.
+            pub(crate) fn serialize<S: serde::Serializer>(
+                value: &Option<$t>,
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                value.as_ref().map(Borrowed).serialize(serializer)
+            }
+
+            pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Option<$t>, D::Error> {
+                Ok(Option::<Owned>::deserialize(deserializer)?.map(|value| value.0))
+            }
+        }
+    };
+}
+
+optional_adapter!(
+    optional_base64,
+    Vec<u8>,
+    "base64_bytes::serialize",
+    "base64_bytes::deserialize"
 );
-
-impl SerializeAs<Vec<u8>> for Base64 {
-    fn serialize_as<S>(source: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use base64::Engine as _;
-        serializer.serialize_str(&BASE64.encode(source))
-    }
-}
-
-impl<'de> DeserializeAs<'de, Vec<u8>> for Base64 {
-    fn deserialize_as<D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        use base64::Engine as _;
-        let s = <Cow<'de, str>>::deserialize(deserializer)?;
-        BASE64.decode(s.as_bytes()).map_err(de::Error::custom)
-    }
-}
-
-/// Writes RFC 3339 in UTC (`...Z`, fraction digits as needed). Node times end up in tree
-/// blobs, so the text must not depend on the host's zone or DST: the same files have to
-/// produce the same tree ids everywhere. restic writes the local offset here, but its
-/// decoder (Go `time.Time`) reads any offset, `Z` included. UTC also keeps the instant
-/// exact, where a local offset with a seconds component would be rounded to minutes.
-impl SerializeAs<Timestamp> for RusticTime {
-    fn serialize_as<S>(source: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.collect_str(source)
-    }
-}
-
-impl<'de> DeserializeAs<'de, Timestamp> for RusticTime {
-    fn deserialize_as<D>(deserializer: D) -> Result<Timestamp, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Timestamp::deserialize(deserializer)
-    }
-}
+optional_adapter!(
+    optional_timestamp,
+    Timestamp,
+    "timestamp::serialize",
+    "Timestamp::deserialize"
+);
+optional_adapter!(
+    optional_zoned_time,
+    ZonedDateTime,
+    "RusticTime::serialize",
+    "RusticTime::deserialize"
+);
+optional_adapter!(
+    optional_span,
+    jiff::Span,
+    "span::serialize",
+    "span::deserialize"
+);
 
 // Part of public API
 use crate::Id;

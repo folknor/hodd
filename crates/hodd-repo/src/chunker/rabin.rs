@@ -365,8 +365,8 @@ mod tests {
         crypto::hasher::hash,
         units::{KIB_USIZE, MIB_USIZE},
     };
-    use insta::assert_ron_snapshot;
     use rand::prelude::*;
+    use std::fmt::Write as _;
     use std::io::{Cursor, repeat};
 
     /// The Splitmask is used to determine if a chunk is a chunk boundary.
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_random() {
+    fn chunk_random() -> anyhow::Result<()> {
         const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
         const SEED: u64 = 23;
         let mut rng = StdRng::seed_from_u64(SEED);
@@ -391,14 +391,13 @@ mod tests {
         rng.fill_bytes(&mut data);
         let mut reader = Cursor::new(data);
         let chunker = chunker(&mut reader, 0);
-        let chunks: Vec<_> = chunker
-            .map(|chunk| {
-                let chunk = chunk.unwrap();
-                (chunk.len(), hash(&chunk))
-            })
-            .collect();
-
-        assert_ron_snapshot!(chunks);
+        let mut actual = String::new();
+        for chunk in chunker {
+            let chunk = chunk?;
+            writeln!(actual, "{} {}", chunk.len(), hash(&chunk).to_hex().as_str())?;
+        }
+        assert_eq!(actual, include_str!("snapshots/rabin-chunks.txt"));
+        Ok(())
     }
 
     #[test]

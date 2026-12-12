@@ -1,7 +1,3 @@
----
-source: crates/hodd-repo/src/archiver/tree.rs
-expression: result
----
 [
     NewTree(
         (
@@ -10,7 +6,9 @@ expression: result
                 name: "a",
                 node_type: Dir,
                 meta: Metadata {
-                    mode: None,
+                    mode: Some(
+                        493,
+                    ),
                     mtime: None,
                     atime: None,
                     ctime: None,
@@ -88,6 +86,64 @@ expression: result
         ),
     ),
     EndTree,
+    NewTree(
+        (
+            "a/b/d",
+            Node {
+                name: "d",
+                node_type: Dir,
+                meta: Metadata {
+                    mode: None,
+                    mtime: None,
+                    atime: None,
+                    ctime: None,
+                    uid: None,
+                    gid: None,
+                    user: None,
+                    group: None,
+                    inode: 0,
+                    device_id: 0,
+                    size: 0,
+                    links: 0,
+                    extended_attributes: [],
+                },
+                generic_attributes: {},
+                content: None,
+                subtree: None,
+            },
+            "d",
+        ),
+    ),
     EndTree,
+    EndTree,
+    EndTree,
+    NewTree(
+        (
+            "f",
+            Node {
+                name: "f",
+                node_type: Dir,
+                meta: Metadata {
+                    mode: None,
+                    mtime: None,
+                    atime: None,
+                    ctime: None,
+                    uid: None,
+                    gid: None,
+                    user: None,
+                    group: None,
+                    inode: 0,
+                    device_id: 0,
+                    size: 0,
+                    links: 0,
+                    extended_attributes: [],
+                },
+                generic_attributes: {},
+                content: None,
+                subtree: None,
+            },
+            "f",
+        ),
+    ),
     EndTree,
 ]

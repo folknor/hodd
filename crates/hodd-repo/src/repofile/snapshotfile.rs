@@ -7,10 +7,8 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use itertools::Itertools;
 use jiff::{Span, ZonedDateTime};
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
 use crate::{
     Id,
@@ -23,7 +21,7 @@ use crate::{
     impl_repofile,
     parallelism::Parallelism,
     progress::Progress,
-    repofile::{RepoFile, RusticTime},
+    repofile::RepoFile,
 };
 
 /// [`SnapshotFileErrorKind`] describes the errors that can be returned for `SnapshotFile`s
@@ -77,7 +75,6 @@ impl SnapshotListing {
 /// # Note
 ///
 /// The preferred way is to use [`SnapshotFile::from_options`] to create a `SnapshotFile` for a new backup.
-#[serde_as]
 #[derive(Deserialize, Serialize, Clone, Default, Debug)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -96,14 +93,14 @@ pub struct SnapshotOptions {
     pub description_from: Option<PathBuf>,
 
     /// Set the backup time manually (e.g. "2021-01-21 14:15:23+0000")
-    #[serde_as(as = "Option<RusticTime>")]
+    #[serde(default, with = "crate::repofile::optional_zoned_time")]
     pub time: Option<ZonedDateTime>,
 
     /// Mark snapshot as uneraseable
     pub delete_never: bool,
 
     /// Mark snapshot to be deleted after given duration (e.g. 10d)
-    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default, with = "crate::repofile::optional_span")]
     pub delete_after: Option<Span>,
 
     /// The snapshot's host name; empty when unset (never read from the machine)
@@ -198,7 +195,6 @@ impl SnapshotOptions {
 ///
 /// This is an extended version of the summaryOutput structure of restic in
 /// restic/internal/ui/backup$/json.go
-#[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 #[non_exhaustive]
@@ -265,11 +261,11 @@ pub struct SnapshotSummary {
     /// # Note
     ///
     /// This may differ from the snapshot `time`.
-    #[serde_as(as = "RusticTime")]
+    #[serde(with = "crate::repofile::RusticTime")]
     pub backup_start: ZonedDateTime,
 
     /// The time that the backup has been finished.
-    #[serde_as(as = "RusticTime")]
+    #[serde(with = "crate::repofile::RusticTime")]
     pub backup_end: ZonedDateTime,
 
     /// Duration of the backup in seconds, from `backup_start` to `backup_end`, measured on
@@ -397,8 +393,6 @@ impl DeleteOption {
 
 impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 
-#[serde_as]
-#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// A [`SnapshotFile`] is the repository representation of the snapshot metadata saved in a repository.
 ///
@@ -410,7 +404,7 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 /// If you need another ordering, you have to implement that yourself.
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
-    #[serde_as(as = "RusticTime")]
+    #[serde(with = "crate::repofile::RusticTime")]
     pub time: ZonedDateTime,
 
     /// Program identifier and its version that have been used to create this snapshot.
@@ -418,6 +412,7 @@ pub struct SnapshotFile {
     pub program_version: String,
 
     /// The Id of the first parent snapshot that this snapshot has been based on
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<SnapshotId>,
 
     /// The Ids of all parent snapshots that this snapshot has been based on
@@ -455,6 +450,7 @@ pub struct SnapshotFile {
     pub tags: StringList,
 
     /// The original Id of this snapshot. This is stored when the snapshot is modified.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original: Option<SnapshotId>,
 
     /// Options for deletion of the snapshot
@@ -462,9 +458,11 @@ pub struct SnapshotFile {
     pub delete: DeleteOption,
 
     /// Summary information about the backup run
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<SnapshotSummary>,
 
     /// A description of what is contained in this snapshot
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
     /// The snapshot Id (not stored within the JSON)
@@ -779,7 +777,12 @@ impl FromStr for StringList {
 
 impl Display for StringList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.iter().join(","))?;
+        for (index, value) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(value)?;
+        }
         Ok(())
     }
 }
@@ -881,7 +884,11 @@ impl StringList {
     /// Format this [`StringList`] using newlines
     #[must_use]
     pub fn formatln(&self) -> String {
-        self.0.iter().join("\n")
+        self.0
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Turn this [`StringList`] into an Iterator
@@ -905,14 +912,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, decrypt::DecryptBackend},
+        backend::{
+            decrypt::DecryptBackend,
+            scripted::{Call, Reply, ScriptedBackend},
+        },
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };
-    use anyhow::Result;
+    use anyhow::{Context as _, Result};
     use bytes::Bytes;
     use jiff::{Timestamp, tz::TimeZone};
-    use rstest::rstest;
 
     #[test]
     fn summary_durations_come_from_the_measured_elapsed_times() {
@@ -939,16 +948,20 @@ mod tests {
         assert!((summary.total_duration - 4.0).abs() < f64::EPSILON);
     }
 
-    #[rstest]
-    #[case("abc", vec!["abc".to_string()])]
-    #[case("abc,def", vec!["abc".to_string(), "def".to_string()])]
-    #[case("abc,abc", vec!["abc".to_string()])]
-    fn test_set_tags(#[case] tag: &str, #[case] expected: Vec<String>) -> Result<()> {
-        let mut snap = SnapshotFile::from_options(&SnapshotOptions::default())?;
-        let tags = StringList::from_str(tag)?;
-        let expected = StringList(expected.into_iter().collect());
-        assert!(snap.set_tags(vec![tags]));
-        assert_eq!(snap.tags, expected);
+    #[test]
+    fn test_set_tags() -> Result<()> {
+        let cases = [
+            ("abc", vec!["abc".to_string()]),
+            ("abc,def", vec!["abc".to_string(), "def".to_string()]),
+            ("abc,abc", vec!["abc".to_string()]),
+        ];
+        for (tag, expected) in cases {
+            let mut snap = SnapshotFile::from_options(&SnapshotOptions::default())?;
+            let tags = StringList::from_str(tag).with_context(|| format!("tags {tag:?}"))?;
+            let expected = StringList(expected.into_iter().collect());
+            assert!(snap.set_tags(vec![tags]), "{tag:?}");
+            assert_eq!(snap.tags, expected, "{tag:?}");
+        }
         Ok(())
     }
 
@@ -996,19 +1009,15 @@ mod tests {
         files: HashMap<Id, Bytes>,
         unreachable: Option<Id>,
     ) -> DecryptBackend<Key> {
-        let mut back = MockBackend::new();
         let ids: Vec<_> = files.keys().map(|id| (*id, 0)).collect();
-        let _ = back
-            .expect_list_with_size()
-            .returning(move |_| Ok(ids.clone()));
-        let _ = back
-            .expect_read_full_at_most()
-            .returning(move |_tpe, id, _limit| {
-                if Some(*id) == unreachable {
-                    return Err(RusticError::new(ErrorKind::Backend, "unreachable"));
-                }
-                Ok(files.get(id).unwrap().clone())
-            });
+        let back = ScriptedBackend::new(move |call| match call {
+            Call::List(FileType::Snapshot) => Ok(Reply::List(ids.clone())),
+            Call::Read(FileType::Snapshot, id, _) if Some(*id) == unreachable => {
+                Err(RusticError::new(ErrorKind::Backend, "unreachable"))
+            }
+            Call::Read(FileType::Snapshot, id, _) => Ok(Reply::Bytes(files[id].clone())),
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
         DecryptBackend::with_write_settings(Arc::new(back), key, None, false)
     }
 

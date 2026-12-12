@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::ByteSize;
 use bytes::Bytes;
-use bytesize::ByteSize;
 use log::{debug, trace};
 
 use crate::{
@@ -200,7 +200,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             .ask_report()
         })?;
         let dirsize = chunk.len() as u64;
-        let dirsize_bytes = ByteSize(dirsize).display().iec().to_string();
+        let dirsize_bytes = ByteSize(dirsize).to_string();
 
         self.summary.total_dirs_processed += 1;
         self.summary.total_dirsize_processed += dirsize;

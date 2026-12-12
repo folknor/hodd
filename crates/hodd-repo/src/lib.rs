@@ -70,6 +70,7 @@ pub(crate) mod progress;
 pub mod repofile;
 pub(crate) mod repository;
 mod units;
+pub use units::ByteSize;
 #[cfg(feature = "verify-pipelines")]
 #[doc(hidden)]
 pub mod verify;

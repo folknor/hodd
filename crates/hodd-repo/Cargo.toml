@@ -36,17 +36,12 @@ zeroize.workspace = true
 base64 = "0.23.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json.workspace = true
-serde_with = { version = "3.21.0", default-features = false, features = ["macros"] }
 
 # unique temporary names for atomic writes (local backend and cache)
 tempfile.workspace = true
 
 # other dependencies
 bytes.workspace = true
-bytesize = "2.3.1"
-ecow = "0.3.0"
-enum-map = "3.1.0"
-itertools = "0.15.0"
 jiff.workspace = true
 sha2 = "0.11.0"
 mzstd = "0.2.17"
@@ -57,10 +52,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 anyhow.workspace = true
-insta = { version = "1.46.3", features = ["ron"] }
-mockall = "0.15"
 proptest = { version = "1.10.0", default-features = false, features = ["std"] }
-rstest = "0.29.1"
 
 # Upstream rustic_core's lint set, kept with the code.
 [lints.clippy]

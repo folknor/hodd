@@ -51,7 +51,6 @@
 //! All types that we want to attach to an error should implement `Display` and `Debug` to provide a good error message and a nice way
 //! to display the error.
 
-use ecow::{EcoString, EcoVec};
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
     convert::Into,
@@ -169,7 +168,7 @@ pub struct RusticError {
     kind: ErrorKind,
 
     /// The error message with guidance.
-    guidance: EcoString,
+    guidance: String,
 
     /// Error code.
     error_code: Option<ErrorCode>,
@@ -178,7 +177,7 @@ pub struct RusticError {
     ask_report: bool,
 
     /// The context of the error.
-    context: EcoVec<(EcoString, EcoString)>,
+    context: Vec<(String, String)>,
 
     /// Chain to the cause of the error.
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -249,11 +248,11 @@ impl Display for RusticError {
 // Accessors for anything we do want to expose publicly.
 impl RusticError {
     /// Creates a new error with the given kind and guidance.
-    pub fn new(kind: ErrorKind, guidance: impl Into<EcoString>) -> Box<Self> {
+    pub fn new(kind: ErrorKind, guidance: impl Into<String>) -> Box<Self> {
         Box::new(Self {
             kind,
             guidance: guidance.into(),
-            context: EcoVec::default(),
+            context: Vec::default(),
             source: None,
             error_code: None,
             ask_report: false,
@@ -266,7 +265,7 @@ impl RusticError {
     /// Creates a new error with the given kind and guidance.
     pub fn with_source(
         kind: ErrorKind,
-        guidance: impl Into<EcoString>,
+        guidance: impl Into<String>,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Box<Self> {
         Self::new(kind, guidance).attach_source(source)
@@ -299,7 +298,7 @@ impl RusticError {
     // Track which entries were used so the full display can print the remaining context.
     fn render_guidance(&self) -> (String, Vec<bool>) {
         if self.context.is_empty() {
-            return (self.guidance.to_string(), Vec::new());
+            return (self.guidance.clone(), Vec::new());
         }
 
         let template = self.guidance.as_str();
@@ -398,29 +397,25 @@ impl RusticError {
 
     /// Append a newline to the guidance message.
     /// This is useful for adding additional information to the guidance.
-    pub fn append_guidance_line(self, value: impl Into<EcoString>) -> Box<Self> {
+    pub fn append_guidance_line(self, value: impl Into<String>) -> Box<Self> {
         Box::new(Self {
-            guidance: format!("{}\n{}", self.guidance, value.into()).into(),
+            guidance: format!("{}\n{}", self.guidance, value.into()),
             ..self
         })
     }
 
     /// Prepend a newline to the guidance message.
     /// This is useful for adding additional information to the guidance.
-    pub fn prepend_guidance_line(self, value: impl Into<EcoString>) -> Box<Self> {
+    pub fn prepend_guidance_line(self, value: impl Into<String>) -> Box<Self> {
         Box::new(Self {
-            guidance: format!("{}\n{}", value.into(), self.guidance).into(),
+            guidance: format!("{}\n{}", value.into(), self.guidance),
             ..self
         })
     }
 
     // IMPORTANT: This is manually implemented to allow for multiple contexts to be added.
     /// Attach context to the error.
-    pub fn attach_context(
-        mut self,
-        key: impl Into<EcoString>,
-        value: impl Into<EcoString>,
-    ) -> Box<Self> {
+    pub fn attach_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Box<Self> {
         self.context.push((key.into(), value.into()));
         Box::new(self)
     }

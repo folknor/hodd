@@ -315,7 +315,7 @@ impl Harness {
             &KeyOptions::default(),
             &ConfigOptions {
                 set_compression: compression,
-                set_datapack_size: Some(bytesize::ByteSize::kib(pack_kib)),
+                set_datapack_size: Some(crate::ByteSize::kib(pack_kib)),
                 set_datapack_growfactor: Some(0),
                 ..ConfigOptions::default()
             },

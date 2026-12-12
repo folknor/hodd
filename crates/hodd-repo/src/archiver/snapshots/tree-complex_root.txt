@@ -1,11 +1,7 @@
----
-source: crates/hodd-repo/src/archiver/tree.rs
-expression: result
----
 [
     NewTree(
         (
-            "a",
+            "/a",
             Node {
                 name: "a",
                 node_type: Dir,
@@ -35,7 +31,7 @@ expression: result
     ),
     NewTree(
         (
-            "a/b",
+            "/a/b",
             Node {
                 name: "b",
                 node_type: Dir,
@@ -63,7 +59,7 @@ expression: result
     ),
     NewTree(
         (
-            "a/b/c",
+            "/a/b/c",
             Node {
                 name: "c",
                 node_type: Dir,
@@ -92,7 +88,7 @@ expression: result
     EndTree,
     NewTree(
         (
-            "a/b/d",
+            "/a/b/d",
             Node {
                 name: "d",
                 node_type: Dir,
@@ -123,7 +119,7 @@ expression: result
     EndTree,
     NewTree(
         (
-            "f",
+            "/f",
             Node {
                 name: "f",
                 node_type: Dir,
