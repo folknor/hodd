@@ -7,10 +7,11 @@
 //! The ACL is the security boundary. Machine scope lets an administrator provision the
 //! file for a task that runs as SYSTEM.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
 use zeroize::Zeroizing;
 
 use crate::config::PasswordFormat;
@@ -125,36 +126,43 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .with_context(|| format!("password file {} has no file name", path.display()))?;
     platform::create_private_dir_all(dir)
         .with_context(|| format!("creating password directory {}", dir.display()))?;
-    let tmp = loop {
-        let tmp = dir.join(format!(
-            ".hodd-password.tmp-{}",
-            hodd_repo::RunId::random()?
-        ));
-        match platform::write_private(&tmp, &data) {
-            Ok(()) => break tmp,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| format!("writing {}", tmp.display()));
-            }
-        }
-    };
-    match hodd_repo::durable::replace_file(&tmp, path) {
+    // Held until this function returns, past the temporary's cleanup, so a temporary
+    // seen under it has no live writer: a crashed store's copy of the secret is removed
+    // by the next one.
+    let _lock = platform::lock_private(&dir.join(LOCK_NAME))?;
+    remove_leftovers(dir, TEMP_PREFIX);
+    let mut tmp = TempFile::create_with(dir, TEMP_PREFIX, &platform::create_private)?;
+    if let Err(e) = tmp.write_all(&data) {
+        let e = anyhow::Error::new(e).context(format!("writing {}", tmp.path().display()));
+        return Err(match tmp.discard() {
+            Ok(()) => e,
+            Err(cleanup) => e.context(format!("also failed: {cleanup}")),
+        });
+    }
+    match tmp.replace_durably(name) {
         Ok(()) => Ok(()),
-        Err(hodd_repo::durable::ReplaceError::NotPublished(e)) => {
-            _ = std::fs::remove_file(&tmp);
+        Err(ReplaceError::NotPublished(e)) => {
             Err(e).with_context(|| format!("replacing {}", path.display()))
         }
-        Err(hodd_repo::durable::ReplaceError::NotDurable(e)) => Err(e).with_context(|| {
+        Err(ReplaceError::NotDurable(e)) => Err(e).with_context(|| {
             format!(
-                "{} was replaced, but syncing password directory {} failed",
-                path.display(),
-                dir.display()
+                "the new password is already in {}, but whether it survives a crash is unconfirmed",
+                path.display()
             )
         }),
     }
 }
+
+/// The password directory's store lock, in the namespace `status::RESERVED_PREFIX`
+/// reserves; persistent, never removed.
+const LOCK_NAME: &str = ".hodd-password.lock";
+/// In the same namespace; swept under [`LOCK_NAME`].
+const TEMP_PREFIX: &str = ".hodd-password.tmp-";
 
 /// Reads one line from stdin, hiding input when stdin is a console or terminal.
 pub fn read_new() -> Result<Zeroizing<String>> {
@@ -247,8 +255,15 @@ mod tests {
             .context("has parent")?
             .join(format!(".pw.tmp-{}", std::process::id()));
         std::fs::write(&stale_tmp, b"left by earlier run")?;
+        // A crashed store's copy of the secret is swept by the next store.
+        let crashed = p
+            .parent()
+            .context("has parent")?
+            .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
+        std::fs::write(&crashed, b"s3cret\n")?;
         store(&p, PasswordFormat::Plain, "other")?;
         assert_eq!(std::fs::read(&stale_tmp)?, b"left by earlier run");
+        assert!(!crashed.exists());
         assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"other");
         #[cfg(unix)]
         {
@@ -256,6 +271,24 @@ mod tests {
             let mode = std::fs::metadata(&p)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_store_fails_fast() -> anyhow::Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let p = d.path().join("pw");
+        let held = platform::lock_private(&d.path().join(LOCK_NAME))?;
+        let err = store(&p, PasswordFormat::Plain, "s3cret")
+            .err()
+            .context("store must fail")?;
+        assert!(
+            format!("{err:#}").contains("held by another writer"),
+            "{err:#}"
+        );
+        assert!(!p.exists());
+        drop(held);
+        store(&p, PasswordFormat::Plain, "s3cret")?;
         Ok(())
     }
 

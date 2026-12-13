@@ -31,18 +31,30 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by hodd.\n\
 # For information about cache directory tags see https://bford.info/cachedir/\n";
 
-/// Creates `CACHEDIR.TAG` in `dir` unless it already exists (whatever its content).
+/// Makes `dir`'s `CACHEDIR.TAG` begin with the specification's signature line: a tag
+/// that does is kept as it is, anything else (missing, or left empty or torn by a
+/// failed write) is replaced atomically with [`CACHEDIR_TAG`].
 fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
-    use std::io::Write;
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("CACHEDIR.TAG"))
-    {
-        Ok(mut file) => file.write_all(CACHEDIR_TAG.as_bytes()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
+    use std::io::{Read, Write};
+    let path = dir.join("CACHEDIR.TAG");
+    let signature = CACHEDIR_TAG.lines().next().unwrap_or_default().as_bytes();
+    let mut head = Vec::with_capacity(signature.len());
+    match File::open(&path) {
+        Ok(file) => {
+            _ = file
+                .take(u64::try_from(signature.len()).unwrap_or(u64::MAX))
+                .read_to_end(&mut head)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
+    if head == signature {
+        return Ok(());
+    }
+    let mut tmp = crate::durable::TempFile::create(dir, ".CACHEDIR.TAG.tmp-")?;
+    tmp.write_all(CACHEDIR_TAG.as_bytes())?;
+    _ = tmp.commit(&path, true)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -894,6 +906,21 @@ mod tests {
         },
         crypto::hasher::hash,
     };
+
+    #[test]
+    fn a_torn_cachedir_tag_is_repaired_and_a_good_one_kept() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let tag = dir.path().join("CACHEDIR.TAG");
+        fs::write(&tag, "Signature: 8a47")?;
+        ensure_cachedir_tag(dir.path())?;
+        assert_eq!(fs::read_to_string(&tag)?, CACHEDIR_TAG);
+        let custom = "Signature: 8a477f597d28d172789f06886806bc55\n# mine\n";
+        fs::write(&tag, custom)?;
+        ensure_cachedir_tag(dir.path())?;
+        assert_eq!(fs::read_to_string(&tag)?, custom);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

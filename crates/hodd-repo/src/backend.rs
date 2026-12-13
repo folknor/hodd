@@ -7,7 +7,6 @@ pub(crate) mod layout;
 pub(crate) mod node;
 
 use std::{
-    fs::{File, OpenOptions},
     io::{self, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
@@ -150,12 +149,13 @@ pub(crate) fn write_atomically(
 ) -> RusticResult<bool> {
     let mut file = AtomicFile::new(dir, stem)?;
     if let Some(length) = length {
-        file.file
+        file.0
+            .file_mut()
             .set_len(length)
-            .map_err(|err| io_err("Failed to set the length of `{path}`.", &file.tmp.0, err))?;
+            .map_err(|err| io_err("Failed to set the length of `{path}`.", file.0.path(), err))?;
     }
-    _ = io::copy(&mut reader, &mut file.file)
-        .map_err(|err| io_err("Failed to write to `{path}`.", &file.tmp.0, err))?;
+    _ = io::copy(&mut reader, file.0.file_mut())
+        .map_err(|err| io_err("Failed to write to `{path}`.", file.0.path(), err))?;
     file.commit(target, replace)
 }
 
@@ -220,30 +220,11 @@ pub trait FileSink {
 }
 
 /// A temporary file in the directory of its target, published by
-/// [`AtomicFile::commit`] (see [`write_atomically`]); dropping it removes it.
+/// [`AtomicFile::commit`] (see [`write_atomically`]); dropping it removes it. A
+/// repository-error face on [`crate::durable::TempFile`], which owns naming, cleanup and
+/// publication.
 #[derive(Debug)]
-pub(crate) struct AtomicFile {
-    // Close the file before removing its name, including on Windows.
-    file: File,
-    tmp: TempPath,
-}
-
-#[derive(Debug)]
-struct TempPath(PathBuf);
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty()
-            && let Err(err) = std::fs::remove_file(&self.0)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            log::warn!(
-                "Could not remove temporary file {}: {err}",
-                self.0.display()
-            );
-        }
-    }
-}
+pub(crate) struct AtomicFile(crate::durable::TempFile);
 
 #[allow(
     clippy::unnecessary_box_returns,
@@ -261,35 +242,9 @@ impl AtomicFile {
     ///
     /// * If the file could not be created.
     pub(crate) fn new(dir: &Path, stem: &str) -> RusticResult<Self> {
-        let mut options = OpenOptions::new();
-        _ = options.read(true).write(true).create_new(true);
-        for _ in 0..128 {
-            let mut random = [0; 16];
-            crate::randomness::fill(&mut random)?;
-            let suffix = u128::from_be_bytes(random);
-            let path = dir.join(format!("{stem}{TEMP_INFIX}{suffix:032x}"));
-            match options.open(&path) {
-                Ok(file) => {
-                    return Ok(Self {
-                        file,
-                        tmp: TempPath(path),
-                    });
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(io_err(
-                        "Failed to create temporary file `{path}`.",
-                        &path,
-                        err,
-                    ));
-                }
-            }
-        }
-        Err(io_err(
-            "Could not find a free temporary file name in `{path}`.",
-            dir,
-            io::Error::from(io::ErrorKind::AlreadyExists),
-        ))
+        crate::durable::TempFile::create(dir, &format!("{stem}{TEMP_INFIX}"))
+            .map(Self)
+            .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))
     }
 
     /// Appends `data`.
@@ -298,9 +253,10 @@ impl AtomicFile {
     ///
     /// * If the write failed.
     pub(crate) fn write(&mut self, data: &[u8]) -> RusticResult<()> {
-        self.file
+        self.0
+            .file_mut()
             .write_all(data)
-            .map_err(|err| io_err("Failed to write to `{path}`.", &self.tmp.0, err))
+            .map_err(|err| io_err("Failed to write to `{path}`.", self.0.path(), err))
     }
 
     /// Syncs the file and renames it to `target`; see [`write_atomically`] for `replace`
@@ -310,38 +266,17 @@ impl AtomicFile {
     ///
     /// * If the file could not be synced or renamed.
     pub(crate) fn commit(self, target: &Path, replace: bool) -> RusticResult<bool> {
-        self.file
-            .sync_all()
-            .map_err(|err| io_err("Failed to sync `{path}` to disk.", &self.tmp.0, err))?;
-        let Self { file, mut tmp } = self;
-        #[cfg(windows)]
-        let renamed = crate::durable::publish_file(file, target, replace).map(|()| true);
-        #[cfg(not(windows))]
-        let renamed = {
-            drop(file);
-            if replace {
-                std::fs::rename(&tmp.0, target).map(|()| true)
-            } else {
-                crate::durable::publish_noclobber(&tmp.0, target)
-            }
-        };
-        match renamed {
-            Ok(moved) => {
-                if moved {
-                    tmp.0.clear();
-                }
-                Ok(true)
-            }
-            Err(err) if !replace && err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(RusticError::with_source(
+        let tmp = self.0.path().to_path_buf();
+        self.0.commit(target, replace).map_err(|err| {
+            RusticError::with_source(
                 ErrorKind::InputOutput,
-                "Failed to move `{path_tmp}` to `{path}`",
+                "Failed to publish `{path_tmp}` as `{path}`",
                 err,
             )
-            .attach_context("path_tmp", tmp.0.display().to_string())
+            .attach_context("path_tmp", tmp.display().to_string())
             .attach_context("path", target.display().to_string())
-            .ask_report()),
-        }
+            .ask_report()
+        })
     }
 }
 
@@ -938,7 +873,7 @@ mod atomic_file_tests {
         let target = dir.path().join("store");
         fs::write(&target, b"old")?;
         // File::open shares read, write and delete on Windows.
-        let mut reader = File::open(&target)?;
+        let mut reader = fs::File::open(&target)?;
         let new = b"new".as_slice();
         assert!(!write_atomically(
             dir.path(),

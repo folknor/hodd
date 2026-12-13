@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use hodd_repo::durable::{ReplaceError, replace_file};
+use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
 use hodd_repo::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -391,59 +391,38 @@ impl<'a> Journal<'a> {
 
     /// Replaces the journal with `bytes` (synced temp, durable replace). With
     /// `need_durable`, an unconfirmed directory sync is an error rather than a warning.
+    ///
+    /// Leftover temporaries of killed runs are removed first. Safe under the run lock:
+    /// every writer of this journal holds it.
     fn replace(&mut self, bytes: &[u8], need_durable: bool) -> Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        self.remove_temps(dir);
-        let tmp = dir.join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
-        let mut file = std::fs::File::create_new(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let published = written
-            .with_context(|| format!("writing {}", tmp.display()))
-            .and_then(|()| match replace_file(&tmp, &self.path) {
-                Ok(()) => Ok(()),
-                Err(ReplaceError::NotPublished(e)) => {
-                    Err(anyhow::Error::new(e).context(format!("replacing {}", self.path.display())))
-                }
-                Err(ReplaceError::NotDurable(e)) if need_durable => Err(anyhow::Error::new(e)
-                    .context(format!("syncing the directory of {}", self.path.display()))),
-                // The new journal is in place; only its durability is unconfirmed.
-                Err(ReplaceError::NotDurable(e)) => {
-                    log::warn!(
-                        "journal {} rewritten, but syncing its directory failed: {e}",
-                        self.path.display()
-                    );
-                    Ok(())
-                }
+        let name = self
+            .path
+            .file_name()
+            .with_context(|| format!("journal {} has no file name", self.path.display()))?;
+        remove_leftovers(dir, TEMP_PREFIX);
+        let mut tmp = TempFile::create(dir, TEMP_PREFIX)?;
+        if let Err(e) = tmp.write_all(bytes) {
+            let e = anyhow::Error::new(e).context(format!("writing {}", tmp.path().display()));
+            return Err(match tmp.discard() {
+                Ok(()) => e,
+                Err(cleanup) => e.context(format!("also failed: {cleanup}")),
             });
-        if let Err(err) = published {
-            _ = std::fs::remove_file(&tmp);
-            return Err(err);
         }
-        Ok(())
-    }
-
-    /// Removes compaction temporaries a killed run left. Safe under the run lock: every
-    /// writer of this journal holds it.
-    fn remove_temps(&self, dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let is_temp = name
-                .to_str()
-                .and_then(|n| n.strip_prefix(TEMP_PREFIX))
-                .is_some_and(|id| id.parse::<hodd_repo::RunId>().is_ok());
-            if is_temp
-                && entry.file_type().is_ok_and(|t| t.is_file())
-                && let Err(e) = std::fs::remove_file(entry.path())
-            {
+        match tmp.replace_durably(name) {
+            Ok(()) => Ok(()),
+            Err(ReplaceError::NotPublished(e)) => {
+                Err(anyhow::Error::new(e).context(format!("replacing {}", self.path.display())))
+            }
+            Err(ReplaceError::NotDurable(e)) if need_durable => Err(anyhow::Error::new(e)
+                .context(format!("syncing the directory of {}", self.path.display()))),
+            // The new journal is in place; only its durability is unconfirmed.
+            Err(ReplaceError::NotDurable(e)) => {
                 log::warn!(
-                    "removing leftover journal temporary {}: {e}",
-                    entry.path().display()
+                    "journal {} rewritten, but syncing its directory failed: {e}",
+                    self.path.display()
                 );
+                Ok(())
             }
         }
     }
@@ -456,7 +435,8 @@ pub const COMPACT_SLACK: usize = 64;
 /// full of damage costs a read no more than its entries do.
 pub const WARNING_SAMPLE: usize = 20;
 
-const TEMP_PREFIX: &str = ".runs.jsonl.tmp-";
+/// In the namespace `status::RESERVED_PREFIX` reserves.
+const TEMP_PREFIX: &str = ".hodd-journal.tmp-";
 
 #[cfg(test)]
 mod tests {
@@ -514,7 +494,7 @@ mod tests {
         let p = d.path().join("runs.jsonl");
         let leftover = d
             .path()
-            .join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
+            .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
         std::fs::write(&leftover, b"x")?;
         let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);

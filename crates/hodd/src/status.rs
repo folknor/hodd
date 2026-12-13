@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deadline::Deadline;
 use crate::protocol::{ArtifactCheck, Summary};
-use hodd_repo::durable::{ReplaceError, replace_file};
+use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -197,12 +197,14 @@ impl Status {
     }
 }
 
-/// Names beginning with this (compared case-insensitively) are reserved in every
-/// directory that holds a status file: the status lock and status temporaries live there.
-/// Config load refuses a status or password file with such a name, since either would
-/// replace the lock or be swept as a leftover. Only the long name is checked: a Windows
-/// 8.3 alias of a reserved entry is not caught.
-pub const RESERVED_PREFIX: &str = ".hodd-status.";
+/// Names beginning with this (compared case-insensitively) are hodd's own in every
+/// directory it writes a status, journal or password file into: the status lock and
+/// temporaries (`.hodd-status.`), the journal's temporaries (`.hodd-journal.`) and the
+/// password lock and temporaries (`.hodd-password.`). Config load refuses a status or
+/// password file with such a name, since either would replace a lock or be swept as a
+/// leftover. Only the long name is checked: a Windows 8.3 alias of a reserved entry is not
+/// caught.
+pub const RESERVED_PREFIX: &str = ".hodd-";
 const LOCK_NAME: &str = ".hodd-status.lock";
 const TEMP_PREFIX: &str = ".hodd-status.tmp-";
 /// How long a status write waits for another writer's status lock.
@@ -249,105 +251,51 @@ fn lock_status_dir(dir: &Path) -> Result<File> {
     }
 }
 
-/// Removes status temporaries a dead writer left in `dir`. Safe only under the status
-/// lock: every writer creates, publishes and cleans up its temporary while holding it, so
-/// any temporary seen under the lock has no live writer. Matches exactly the name
-/// [`write`] makes (prefix plus a lower-case hyphenated uuid) and only regular files.
-/// Failures are logged, never returned: housekeeping does not fail the status write.
-fn remove_leftover_temps(dir: &Path) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            log::warn!(
-                "listing {} for leftover status temporaries: {e}",
-                dir.display()
-            );
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                log::warn!(
-                    "listing {} for leftover status temporaries: {e}",
-                    dir.display()
-                );
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        let is_temp = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(TEMP_PREFIX))
-            .is_some_and(|id| id.parse::<hodd_repo::RunId>().is_ok());
-        if !is_temp {
-            continue;
-        }
-        match entry.file_type() {
-            Ok(t) if t.is_file() => {
-                if let Err(e) = std::fs::remove_file(entry.path()) {
-                    log::warn!(
-                        "removing leftover status temporary {}: {e}",
-                        entry.path().display()
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("inspecting {}: {e}", entry.path().display()),
-        }
-    }
-}
-
-/// Under the status directory's lock: sweeps leftover temporaries, then writes a temp file
-/// in the same directory and durably renames it over the old one
-/// (`hodd_repo::durable::replace_file`). Returns the serialized status for the event log.
+/// Under the status directory's lock: removes temporaries a dead writer left (safe there:
+/// every writer creates, publishes and cleans up its temporary while holding the lock),
+/// then writes a temporary in the same directory and durably renames it over the old
+/// status. Returns the serialized status for the event log.
+///
+/// A replacement whose directory sync failed is a warning, not an error: the new file is
+/// in place and is what the run reports, so the exit and the event log stay in agreement
+/// with it; only its survival across a crash is uncertain.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .with_context(|| format!("status file {} has no file name", path.display()))?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating status directory {}", dir.display()))?;
     let text = serde_json::to_string_pretty(status)
         .with_context(|| format!("serializing status for {}", path.display()))?;
     // Held until this function returns, past the temp's cleanup.
     let _lock = lock_status_dir(dir)?;
-    remove_leftover_temps(dir);
-    let tmp = dir.join(format!("{TEMP_PREFIX}{}", hodd_repo::RunId::random()?));
-    let mut file =
-        std::fs::File::create_new(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    let written = file
+    remove_leftovers(dir, TEMP_PREFIX);
+    let mut tmp = TempFile::create(dir, TEMP_PREFIX)?;
+    if let Err(e) = tmp
         .write_all(text.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let published = written
-        .with_context(|| format!("writing {}", tmp.display()))
-        .and_then(|()| match replace_file(&tmp, path) {
-            Ok(()) => Ok(Ok(())),
-            Err(ReplaceError::NotPublished(e)) => {
-                Err(anyhow::Error::new(e).context(format!("replacing {}", path.display())))
-            }
-            Err(ReplaceError::NotDurable(e)) => Ok(Err(e)),
+        .and_then(|()| tmp.write_all(b"\n"))
+    {
+        let e = anyhow::Error::new(e).context(format!("writing {}", tmp.path().display()));
+        return Err(match tmp.discard() {
+            Ok(()) => e,
+            Err(cleanup) => e.context(format!("also failed: {cleanup}")),
         });
-    match published {
-        Err(err) => {
-            if let Err(cleanup) = std::fs::remove_file(&tmp) {
-                return Err(err.context(format!(
-                    "also failed to remove temporary status file {}: {cleanup}",
-                    tmp.display()
-                )));
-            }
-            Err(err)
-        }
-        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
-            "{} was replaced, but syncing status directory {} failed",
-            path.display(),
-            dir.display()
-        ))),
-        Ok(Ok(())) => Ok(text),
     }
+    match tmp.replace_durably(name) {
+        Ok(()) => {}
+        Err(ReplaceError::NotPublished(e)) => {
+            return Err(anyhow::Error::new(e).context(format!("replacing {}", path.display())));
+        }
+        Err(ReplaceError::NotDurable(e)) => log::warn!(
+            "{} was replaced, but its survival of a crash is unconfirmed: {e}",
+            path.display()
+        ),
+    }
+    Ok(text)
 }
 
 /// Checks the version before decoding fields. Unknown fields within that version are ignored.
@@ -433,13 +381,14 @@ mod tests {
     fn write_sweeps_only_its_own_leftover_temporaries() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
-        let leftover = format!("{TEMP_PREFIX}00000000-0000-0000-0000-000000000000");
+        let leftover = format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef");
         let kept = [
             // Not the spelling `write` makes.
-            format!("{TEMP_PREFIX}00000000000000000000000000000000"),
+            format!("{TEMP_PREFIX}0123456789ABCDEF0123456789ABCDEF"),
+            format!("{TEMP_PREFIX}00000000-0000-0000-0000-000000000000"),
             format!("{TEMP_PREFIX}x"),
-            ".runs.jsonl.tmp-00000000-0000-0000-0000-000000000000".to_string(),
-            ".status.json.tmp-00000000-0000-0000-0000-000000000000".to_string(),
+            ".hodd-journal.tmp-0123456789abcdef0123456789abcdef".to_string(),
+            ".hodd-password.tmp-0123456789abcdef0123456789abcdef".to_string(),
         ];
         std::fs::write(d.path().join(&leftover), "")?;
         for k in &kept {
@@ -475,8 +424,9 @@ mod tests {
     fn reserved_names_are_case_insensitive() {
         assert!(is_reserved_name(Path::new("dir/.hodd-status.lock")));
         assert!(is_reserved_name(Path::new(".HODD-Status.json")));
+        assert!(is_reserved_name(Path::new("dir/.hodd-password.lock")));
         assert!(!is_reserved_name(Path::new("dir/status.json")));
-        assert!(!is_reserved_name(Path::new(".hodd-status")));
+        assert!(!is_reserved_name(Path::new(".hodd")));
     }
 
     #[test]

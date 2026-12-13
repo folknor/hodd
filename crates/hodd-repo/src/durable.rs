@@ -12,14 +12,17 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-/// How [`replace_file`] failed: before the new file took the target's name, or after.
+/// How [`TempFile::replace_durably`] failed: before the new file took the target's name,
+/// or after.
 #[derive(Debug)]
 pub enum ReplaceError {
-    /// The target still names the old file (or nothing); the temporary is the caller's to
-    /// remove.
+    /// The target still names the old file (or nothing). The temporary has been removed;
+    /// a failure to remove it is part of the message.
     NotPublished(io::Error),
     /// The target names the new file, but syncing its directory failed, so whether the
     /// replacement survives a crash is uncertain. The temporary no longer exists.
@@ -27,43 +30,393 @@ pub enum ReplaceError {
     NotDurable(io::Error),
 }
 
-/// Renames `tmp` over `target` and makes the new directory entry durable.
-///
-/// `tmp` is in the same directory, already written and synced. The guarantee assumes the
-/// directory itself is durable: directories the caller just created above it are not
-/// synced here. The caller keeps `tmp` at that path,
-/// unchanged, until this returns; on Windows the file is opened again by that path.
-///
-/// Unix: `rename`, then `fsync` of the parent directory.
-///
-/// Windows: a write-through rename (see the module documentation) with POSIX semantics, so
-/// a reader holding the old target open with delete sharing (as `hodd status` may) does not
-/// block the replacement; where the filesystem rejects that class it retries the legacy
-/// rename on the same write-through handle, which can fail while a reader holds the target
-/// open.
-///
-/// # Errors
-///
-/// * [`ReplaceError::NotPublished`] if the rename failed.
-/// * [`ReplaceError::NotDurable`] if the directory sync after it failed (Unix only).
-pub fn replace_file(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp, target).map_err(ReplaceError::NotPublished)?;
-        sync_dir(target.parent().unwrap_or_else(|| Path::new(".")))
-            .map_err(ReplaceError::NotDurable)
+impl std::fmt::Display for ReplaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPublished(err) => write!(f, "not published: {err}"),
+            Self::NotDurable(err) => write!(f, "published, but not confirmed durable: {err}"),
+        }
     }
-    #[cfg(windows)]
-    {
-        win::replace_by_path(tmp, target).map_err(ReplaceError::NotPublished)
+}
+
+impl std::error::Error for ReplaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotPublished(err) | Self::NotDurable(err) => Some(err),
+        }
+    }
+}
+
+/// Attempts to find a free temporary name before giving up.
+const NAME_ATTEMPTS: usize = 128;
+/// Lower-case hex digits of the random part of a temporary name (128 bits).
+const SUFFIX_LEN: usize = 32;
+
+/// A temporary file `<prefix><32 lower-case hex>` beside the file it will become.
+///
+/// It is created exclusively, written by the caller, then published by a rename.
+/// Dropping it unpublished closes it and removes its name, logging a failure.
+///
+/// This is the one implementation of "write a temporary, publish it by rename" in the
+/// workspace: the local backend and the cache publish through `TempFile::commit`
+/// (crate-private), and hodd's status file, journal and
+/// password file through [`TempFile::replace_durably`]. Leftovers of killed writers are
+/// removed by [`remove_leftovers`] where an owner's lock makes that safe; repository
+/// temporaries never are (see `write_atomically`).
+#[derive(Debug)]
+pub struct TempFile {
+    // Closed before the name is removed or renamed, including on Windows.
+    file: Option<File>,
+    dir: PathBuf,
+    prefix: String,
+    /// Empty once the name no longer belongs to this value.
+    path: PathBuf,
+}
+
+/// Opens a new file exclusively (`create_new`) at the given path; [`TempFile::create`]
+/// uses read and write access with the platform's default sharing.
+pub type Opener = dyn Fn(&Path) -> io::Result<File>;
+
+/// Whether `name` is usable as one plain file name inside a directory: a single normal
+/// component, spelled exactly as given (no trailing separator or `.` that path parsing
+/// would drop), and on Windows no `:` (alternate data streams).
+fn is_plain_name(name: &OsStr) -> bool {
+    let path = Path::new(name);
+    let mut components = path.components();
+    let single = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(only)), None) if only == name
+    );
+    single && !(cfg!(windows) && name.to_string_lossy().contains(':'))
+}
+
+fn invalid_input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl TempFile {
+    /// Creates `<prefix><random>` in `dir` with read and write access (mode 0666 less the
+    /// umask on Unix).
+    ///
+    /// # Errors
+    ///
+    /// * If `prefix` is not part of a plain file name, randomness failed, or no file could
+    ///   be created.
+    pub fn create(dir: &Path, prefix: &str) -> io::Result<Self> {
+        Self::create_with(dir, prefix, &|path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })
+    }
+
+    /// As [`create`](Self::create), with `open` creating the file (e.g. with a private
+    /// ACL). `open` must create exclusively and fail with
+    /// [`io::ErrorKind::AlreadyExists`] on a taken name, which is retried under a new one.
+    /// On Windows the handle must allow `FILE_SHARE_DELETE`, since publication reopens it
+    /// for the rename.
+    ///
+    /// # Errors
+    ///
+    /// * As for [`create`](Self::create).
+    pub fn create_with(dir: &Path, prefix: &str, open: &Opener) -> io::Result<Self> {
+        if prefix.is_empty() || !is_plain_name(OsStr::new(prefix)) {
+            return Err(invalid_input(format!(
+                "temporary prefix {prefix:?} is not part of a plain file name"
+            )));
+        }
+        for _ in 0..NAME_ATTEMPTS {
+            let mut random = [0; 16];
+            crate::randomness::fill(&mut random)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let suffix = u128::from_be_bytes(random);
+            let path = dir.join(format!("{prefix}{suffix:0SUFFIX_LEN$x}"));
+            match open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        dir: dir.to_path_buf(),
+                        prefix: prefix.to_string(),
+                        path,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("creating {}: {err}", path.display()),
+                    ));
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("no free temporary file name in {}", dir.display()),
+        ))
+    }
+
+    /// The temporary file's current path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The open file, for writing.
+    ///
+    /// # Panics
+    ///
+    /// Never: the file is only taken by the consuming methods.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "the file is present until consumed"
+    )]
+    pub fn file_mut(&mut self) -> &mut File {
+        #[allow(clippy::expect_used, reason = "only consuming methods take the file")]
+        self.file.as_mut().expect("temporary file is open")
+    }
+
+    /// Closes and removes the temporary file, returning a failure to remove it. A name
+    /// already gone counts as removed.
+    ///
+    /// # Errors
+    ///
+    /// * If the name could not be removed.
+    pub fn discard(mut self) -> io::Result<()> {
+        drop(self.file.take());
+        let path = std::mem::take(&mut self.path);
+        match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+                err.kind(),
+                format!("removing temporary file {}: {err}", path.display()),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// `primary`, with a failure to discard `self` added to its message.
+    fn fail(self, primary: io::Error) -> io::Error {
+        match self.discard() {
+            Ok(()) => primary,
+            Err(cleanup) => io::Error::new(primary.kind(), format!("{primary}; also {cleanup}")),
+        }
+    }
+
+    /// Syncs the file and renames it over `name` in its directory, durably: on Unix the
+    /// directory is synced after the rename, on Windows the rename is write-through by
+    /// the handle written (see the module documentation), so the file published is the
+    /// one written. A reader holding the old file open with delete sharing (as
+    /// `hodd status` may) does not block the replacement on Windows, where the
+    /// filesystem supports POSIX rename semantics; elsewhere the legacy rename can fail
+    /// while a reader holds the target open.
+    ///
+    /// `name` is a plain file name outside this temporary's own name space, so the next
+    /// sweep of the prefix can never take the published file. The guarantee assumes the
+    /// directory's own entry is durable: directories created above it are not synced here.
+    ///
+    /// # Errors
+    ///
+    /// * [`ReplaceError::NotPublished`] if the name is not plain, the sync or the rename
+    ///   failed; the temporary has been removed.
+    /// * [`ReplaceError::NotDurable`] if the directory sync after it failed (Unix only).
+    ///
+    /// # Panics
+    ///
+    /// Never: the file is only taken by the consuming methods.
+    pub fn replace_durably(mut self, name: &OsStr) -> Result<(), ReplaceError> {
+        if !is_plain_name(name)
+            || name
+                .to_str()
+                .is_some_and(|n| n.get(..self.prefix.len()) == Some(self.prefix.as_str()))
+        {
+            let err = invalid_input(format!(
+                "{} is not a plain file name outside the temporary names `{}*`",
+                Path::new(name).display(),
+                self.prefix
+            ));
+            return Err(ReplaceError::NotPublished(self.fail(err)));
+        }
+        let target = self.dir.join(name);
+        #[allow(clippy::expect_used, reason = "only consuming methods take the file")]
+        let file = self.file.take().expect("temporary file is open");
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            let err = io::Error::new(
+                err.kind(),
+                format!("syncing {}: {err}", self.path.display()),
+            );
+            return Err(ReplaceError::NotPublished(self.fail(err)));
+        }
+        #[cfg(windows)]
+        let renamed = win::publish(file, &target, true);
+        #[cfg(not(windows))]
+        let renamed = {
+            drop(file);
+            std::fs::rename(&self.path, &target)
+        };
+        if let Err(err) = renamed {
+            let err = io::Error::new(
+                err.kind(),
+                format!(
+                    "renaming {} to {}: {err}",
+                    self.path.display(),
+                    target.display()
+                ),
+            );
+            return Err(ReplaceError::NotPublished(self.fail(err)));
+        }
+        self.path.clear();
+        #[cfg(not(windows))]
+        sync_dir(&self.dir).map_err(|err| {
+            ReplaceError::NotDurable(io::Error::new(
+                err.kind(),
+                format!("syncing directory {}: {err}", self.dir.display()),
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Syncs the file and renames it to `target`, which is in the directory it was
+    /// created in. With `replace` an existing `target` is replaced; without it an
+    /// existing `target` is left alone and the result is `Ok(false)`. Returns `Ok(true)`
+    /// once the file is published. Does not sync the directory on Unix (the caller does,
+    /// for the local backend); on Windows the rename is write-through by handle.
+    ///
+    /// When no-replace has to fall back to a hard link, the temporary name is removed
+    /// here, before returning, so a directory sync by the caller covers both changes.
+    ///
+    /// # Errors
+    ///
+    /// * If the sync or the rename failed; the temporary has been removed.
+    pub(crate) fn commit(mut self, target: &Path, replace: bool) -> io::Result<bool> {
+        #[allow(clippy::expect_used, reason = "only consuming methods take the file")]
+        let file = self.file.take().expect("temporary file is open");
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            return Err(self.fail(err));
+        }
+        #[cfg(windows)]
+        let renamed = win::publish(file, target, replace).map(|()| true);
+        #[cfg(not(windows))]
+        let renamed = {
+            drop(file);
+            if replace {
+                std::fs::rename(&self.path, target).map(|()| true)
+            } else {
+                publish_noclobber(&self.path, target)
+            }
+        };
+        match renamed {
+            Ok(true) => {
+                self.path.clear();
+                Ok(true)
+            }
+            // Linked: the target is published and the temporary name is still ours.
+            Ok(false) => {
+                if let Err(err) = self.discard() {
+                    log::warn!("{err}");
+                }
+                Ok(true)
+            }
+            Err(err) if !replace && err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Err(cleanup) = self.discard() {
+                    log::warn!("{cleanup}");
+                }
+                Ok(false)
+            }
+            Err(err) => Err(self.fail(err)),
+        }
+    }
+}
+
+impl io::Write for TempFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file_mut().flush()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.path.as_os_str().is_empty()
+            && let Err(err) = std::fs::remove_file(&self.path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "Could not remove temporary file {}: {err}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Whether `name` is exactly `prefix` followed by the random part [`TempFile`] gives it.
+#[must_use]
+pub fn is_temp_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == SUFFIX_LEN
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Removes the [`TempFile`]s named `<prefix><random>` that killed writers left in `dir`.
+///
+/// Exact names only, regular files only. Safe only while the caller holds a lock that
+/// every writer of this prefix in `dir` holds from creating its temporary until it is
+/// published or removed, so no temporary seen has a live writer. Never used in a
+/// repository, whose temporaries share restic's prefix.
+///
+/// Failures are logged, never returned: housekeeping does not fail the write it precedes.
+pub fn remove_leftovers(dir: &Path, prefix: &str) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("listing {} for leftover temporaries: {e}", dir.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                log::warn!("listing {} for leftover temporaries: {e}", dir.display());
+                continue;
+            }
+        };
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| is_temp_name(n, prefix))
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_file() => {
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    log::warn!(
+                        "removing leftover temporary {}: {e}",
+                        entry.path().display()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("inspecting {}: {e}", entry.path().display()),
+        }
     }
 }
 
 /// Syncs `dir` itself (`fsync` of the directory), so the entries created or renamed in it
 /// survive a crash. An empty path means the current directory.
 ///
-/// A rename [`replace_file`] reported as [`ReplaceError::NotDurable`] stays visible, so a
-/// later reader that is about to rely on it calls this first to confirm it.
+/// A rename [`TempFile::replace_durably`] reported as [`ReplaceError::NotDurable`] stays
+/// visible, so a later reader that is about to rely on it calls this first to confirm it.
 ///
 /// Not on Windows, which documents no flush for a directory (see the module
 /// documentation): there the renames this module publishes are write-through instead.
@@ -78,7 +431,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     } else {
         dir
     };
-    std::fs::File::open(dir).and_then(|directory| directory.sync_all())
+    File::open(dir).and_then(|directory| directory.sync_all())
 }
 
 /// Publishes `tmp` under a new name without replacing an existing target.
@@ -86,7 +439,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Returns whether the source name was moved. When linking is the only option, the
 /// caller still owns the original name and must remove it before syncing the directory.
 #[cfg(not(windows))]
-pub(crate) fn publish_noclobber(tmp: &Path, target: &Path) -> io::Result<bool> {
+fn publish_noclobber(tmp: &Path, target: &Path) -> io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     match rename_exclusive(tmp, target) {
         Ok(()) => return Ok(true),
@@ -138,27 +491,10 @@ fn rename_exclusive(tmp: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
-/// Renames the open, already synced `file` to `target` with a write-through rename (see
-/// the module documentation), working on the file object rather than its path, so the file
-/// published is the one written even if its temporary name was removed or reused
-/// meanwhile. `file` is closed before the rename.
-///
-/// With `replace` an existing `target` is replaced as by [`replace_file`]. Without it the
-/// rename fails with [`io::ErrorKind::AlreadyExists`] if `target` exists, leaving it alone.
-///
-/// # Errors
-///
-/// * If the file could not be opened for the rename, or the rename failed.
-#[cfg(windows)]
-pub(crate) fn publish_file(file: std::fs::File, target: &Path, replace: bool) -> io::Result<()> {
-    win::publish(file, target, replace)
-}
-
 #[cfg(windows)]
 mod win {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::path::Path;
 
@@ -177,15 +513,11 @@ mod win {
 
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-    pub(super) fn replace_by_path(tmp: &Path, target: &Path) -> io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .access_mode(DELETE | SYNCHRONIZE)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_WRITE_THROUGH)
-            .open(tmp)?;
-        rename(&file, target, true)
-    }
-
+    /// Renames the open, already synced `file` to `target` with a write-through rename,
+    /// working on the file object rather than its path, so the file published is the one
+    /// written even if its temporary name was removed or reused meanwhile. `file` is
+    /// closed before the rename. Without `replace` the rename fails with
+    /// [`io::ErrorKind::AlreadyExists`] if `target` exists, leaving it alone.
     pub(super) fn publish(file: std::fs::File, target: &Path, replace: bool) -> io::Result<()> {
         // SAFETY: `file` owns a valid handle for the duration of the call.
         let handle = unsafe {
@@ -304,6 +636,74 @@ mod win {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn names(dir: &Path) -> anyhow::Result<Vec<String>> {
+        let mut names = std::fs::read_dir(dir)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn replace_durably_publishes_and_refuses_names_it_would_sweep() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?;
+        let name = tmp.path().file_name().map(OsStr::to_os_string);
+        assert!(
+            name.as_ref()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| is_temp_name(n, ".t.tmp-"))
+        );
+        tmp.write_all(b"new")?;
+        tmp.replace_durably(OsStr::new("out"))?;
+        assert_eq!(std::fs::read(dir.path().join("out"))?, b"new");
+        for bad in [".t.tmp-x", "a/b", "", "..", "out/"] {
+            let tmp = TempFile::create(dir.path(), ".t.tmp-")?;
+            assert!(
+                matches!(
+                    tmp.replace_durably(OsStr::new(bad)),
+                    Err(ReplaceError::NotPublished(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(names(dir.path())?, ["out"]);
+        assert!(TempFile::create(dir.path(), "a/b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_leftovers_takes_exact_names_only() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let hex = "0123456789abcdef0123456789abcdef";
+        for name in [
+            format!(".t.tmp-{hex}"),
+            format!(".t.tmp-{}", hex.to_uppercase()),
+            format!(".t.tmp-{hex}0"),
+            format!(".u.tmp-{hex}"),
+        ] {
+            std::fs::write(dir.path().join(name), "")?;
+        }
+        std::fs::create_dir(dir.path().join(format!(".t.tmp-{}", "f".repeat(32))))?;
+        remove_leftovers(dir.path(), ".t.tmp-");
+        assert_eq!(
+            names(dir.path())?,
+            [
+                format!(".t.tmp-{}", hex.to_uppercase()),
+                format!(".t.tmp-{hex}0"),
+                format!(".t.tmp-{}", "f".repeat(32)),
+                format!(".u.tmp-{hex}"),
+            ]
+        );
         Ok(())
     }
 }

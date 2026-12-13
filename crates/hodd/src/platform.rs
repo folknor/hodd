@@ -1527,11 +1527,25 @@ mod win {
     }
 }
 
-pub use self::password_os::{create_private_dir_all, echo_off, protect, unprotect, write_private};
+pub use self::password_os::{
+    create_private, create_private_dir_all, echo_off, lock_private, protect, unprotect,
+};
+
+/// Locks `file` (the lock file at `path`) without waiting.
+fn try_lock_now(file: std::fs::File, path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("{} is held by another writer", path.display())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(anyhow::Error::new(e).context(format!("locking {}", path.display())))
+        }
+    }
+}
 
 #[cfg(not(windows))]
 mod password_os {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
 
@@ -1545,18 +1559,28 @@ mod password_os {
         bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
     }
 
-    pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
+    /// Creates `path` (must not exist) with mode 0600.
+    pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(path)?;
-        let result = f.write_all(data).and_then(|()| f.sync_all());
-        drop(f);
-        if result.is_err() {
-            _ = std::fs::remove_file(path);
-        }
-        result
+            .open(path)
+    }
+
+    /// Takes the persistent lock file `path` (mode 0600, never a symlink), failing at
+    /// once when another holder has it.
+    pub fn lock_private(path: &Path) -> Result<std::fs::File> {
+        use anyhow::Context;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("opening lock {}", path.display()))?;
+        super::try_lock_now(file, path)
     }
 
     pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
@@ -1598,7 +1622,6 @@ mod password_os {
     //! DPAPI and an ACL'd create. Unproven until run on Windows.
 
     use std::ffi::c_void;
-    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
@@ -1614,7 +1637,8 @@ mod password_os {
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::Console::{
         CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
@@ -1744,9 +1768,26 @@ mod password_os {
         Ok(Zeroizing::new(take(&out, true)))
     }
 
-    /// Creates `path` (must not exist) with the SYSTEM/Administrators-only DACL already in
-    /// place, then writes `data`.
-    pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    /// Takes the persistent lock file `path` in the private password directory, failing
+    /// at once when another holder has it. Opened without delete sharing, so nothing can
+    /// rename or replace it while it is held.
+    pub fn lock_private(path: &Path) -> Result<std::fs::File> {
+        use anyhow::Context;
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .with_context(|| format!("opening lock {}", path.display()))?;
+        super::try_lock_now(file, path)
+    }
+
+    /// Creates `path` (must not exist) for writing with the SYSTEM/Administrators-only
+    /// DACL already in place. Shares delete only, which publication needs to reopen the
+    /// handle for its rename.
+    pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         let sddl: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: NUL-terminated SDDL; `sd` receives a LocalAlloc'd descriptor.
@@ -1776,7 +1817,7 @@ mod password_os {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_WRITE,
-                0,
+                FILE_SHARE_DELETE,
                 &raw const sa,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
@@ -1790,13 +1831,7 @@ mod password_os {
             return Err(err);
         }
         // SAFETY: `h` is a fresh, owned file handle.
-        let mut f = unsafe { std::fs::File::from_raw_handle(h) };
-        let result = f.write_all(data).and_then(|()| f.sync_all());
-        drop(f);
-        if result.is_err() {
-            _ = std::fs::remove_file(path);
-        }
-        result
+        Ok(unsafe { std::fs::File::from_raw_handle(h) })
     }
 
     pub struct EchoGuard {
