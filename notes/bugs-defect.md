@@ -901,3 +901,15 @@ job's roots. A map built for a different list, with a broader matching root, mak
 answering `Outside`. For shadow jobs, compare the map's root originals (skipped roots
 included) with the job's roots before walking. A cross-field check on the job, separate from
 either type's own invariant. (found in the HYG-046 spar)
+
+## DEF-214 - A second interrupt on Windows exits outside the exit code table
+
+The README exit table promises 130 (`interrupted`) for Ctrl-C, console close, SIGINT or SIGTERM,
+and says a second interrupt "ends the process at once with 130 on Unix". On Windows the
+`crates/hodd/src/interrupt.rs` module doc says a second request falls to "the system's default
+Ctrl-C handling", which ends the process with the system's own Ctrl-C exit status
+(`STATUS_CONTROL_C_EXIT`), not 130, and publishes nothing. The scheduled task's last result and
+any monitoring keyed on `check-config --json`'s `exit_codes` then see a code hodd never declares
+in `exit.rs`. Either make the Windows hard stop exit with the table's interrupted code, as the
+Unix path does with `_exit(130)` in `platform.rs`, or state in the README table what a Windows
+hard stop reports. Windows behaviour here is unproven (lint-checked only). (operator)

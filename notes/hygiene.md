@@ -99,12 +99,9 @@ could go and one named constant in `platform` would remain. Enforce: textlint ag
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
-Residue, scripts only (the binary side is done: one declared table in `exit.rs`, the README
-table held to it by a test, `check-config --json` exporting `exit_codes` by name, stale 30 and
-maintenance window 23). `windows-lifecycle.ps1` still asserts 20, 21, 130 and 0 as literals;
-it should read `exit_codes.timeout` and the rest from `check-config --json` (the facts helper
-already reads that document). `server-smoke.ps1` and `windows-e2e.ps1` each restate Task
-Scheduler's `0x41301`/`0x41303`, Windows constants that belong in one shared script helper.
+Residue: run the updated lifecycle, server smoke and E2E scripts on Windows. The lifecycle
+assertions now read the named `exit_codes` from `check-config --json`. Each scheduler script
+names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)
 
 ## HYG-012 - Version strings, and a release check that guards nothing
@@ -327,25 +324,12 @@ the chain; a typed `OpenError`. Enforce: the existing `guidance_placeholders` te
 `remove_stale_in_root` only `warn!`; `CacheInitFailed` goes through the sink with a message,
 `CacheWriteFailed` and `RestRetry` without one ("details are in the log").
 `remove_not_in_list` aggregates `CacheRemovalErrors` only for the caller to flatten into one
-line. The `backup-write-warnings` textlint covers `archiver/`, `blob/`, `indexer.rs`,
-`diagnostics.rs` and `progress.rs` but not `backend/` or `repository.rs`, and the pipeline's significant parent
+line. The `backup-write-warnings` textlint covers `archiver/`, `blob/`, `indexer.rs`
+and `diagnostics.rs` but not `backend/` or `repository.rs`, and the pipeline's significant parent
 failures (could not load parent tree, marked copy, no subtree, unrepaired tree ids) took
 `debug!` as the escape from it. Proposed: one rule (every sink variant carries its message
 and producers never `warn!`, or the sink only counts); extend the rule's paths; a rule that
 `debug!` in those files does not take `display_log()`. (storage, repocore, pipeline)
-
-## HYG-030 - Progress furniture with no consumer
-
-Backup diagnostics have their own required sink (`hodd_repo::BackupDiagnostics`) and the
-archiver takes no progress, but the rest of rustic's progress layer is still there with nothing
-reading it: `Progress`, `RusticProgress`, `ProgressBars`, `NoProgress`, `NoProgressBars`,
-`Repository::new_with_progress` and its `pb` field, `Repository::progress`, the `&Progress`
-parameters of `index.rs` (`set_title`, `only_full_trees*`), `decrypt.rs` (`stream_all`,
-`stream_sized`) and `SnapshotFile::list_all`, and the `pb` parameter of the binary's
-`repo::open`. The only implementation logs titles at `debug!`. Delete it all; index loading and
-the listings can log their own `debug!` lines. Blocked only on ownership: `supervisor.rs` and
-`commands.rs` pass `hodd_repo::NoProgressBars` to `repo::open` and each drops one argument.
-(repocore, repo-pipeline)
 
 ## HYG-031 - Hex encoding four times, and RunId parsing defines "ours"
 
@@ -376,18 +360,6 @@ type wraps `Secret`; name the decrypt contract. (repocore)
 The 2026-12-13 design hunt adds: the public `MasterKey`/`Mac` in `keyfile.rs` (with
 `MasterKey::new`) shares a name with the binary's `protocol::MasterKey`; the repofile one only
 needs to be a private wire struct. (repo-storage)
-
-## HYG-034 - Wire strictness residue in hodd-repo
-
-The worker protocol and `status.json` follow one rule (every field written and required, an
-`Option` as `null`; unknown fields refused at every level), pinned by
-`protocol::strict_tests::assert_strict`. Two hodd-repo pieces remain, both in
-`repository.rs`: `RepositoryWarning::CacheWriteFailed` and `RestRetry` are internally tagged
-unit variants, which serde lets carry unknown keys despite `deny_unknown_fields` (make them
-empty struct variants, as `protocol::ResolverWire` does for `live`, then add them back to
-`every_message_is_strict`); and `RepositoryOptionsSerde` still preserves options "accepted
-before the cache became a single choice" though nothing (de)serializes `RepositoryOptions`
-(delete the shim and serde derives, and the hodd-repo README line documenting it). (repocore)
 
 ## HYG-035 - Upstream surface in hodd-repo that nothing uses
 
@@ -607,10 +579,8 @@ carries the roots invariant through config, the worker, `ShadowSource` and hodd-
   instead. The binary-control shape stands: a `ValidatedRoots` (canonical and alias-checked)
   that the run, the job (validating deserialisation) and VSS accept; hooks keep a slice, since
   some calls pass none.
-- Enforcement lives in `brokkr.toml`: widen `verbatim-prefix-owner` (or add a rule) to the NT
-  spelling `\??\` and the drive offsets (`[..2]`, `[2..]`, `len() > 3`) outside
-  `hodd-vss/src/path.rs`; its `except` for the `HarddiskVolumeShadowCopy1\dir|C:\dir` test
-  literals in `source.rs` now matches nothing and can go.
+- Drive offset enforcement remains open. A literal rule for `[..2]`, `[2..]` and
+  `len() > 3` also catches repository pack sharding, hex ID tests and placeholder parsing.
 - `LiveResolver::resolve` still blocks a non-drive-absolute path with its own message; with
   `Roots` that only fires for a mount target, and `windows_artifact_key` drops a root that
   fails `parse` with `filter_map`, unreachable for `Roots` but silent.
@@ -855,8 +825,7 @@ is adopted, the URL half shrinks.
 `KeyFile::generate` reports a scrypt output-length failure as `ErrorKind::Key` ("check the key
 file and password") on the writer path; `key_file` reports JSON serialization as
 `InputOutput`; `config_id`'s "more than one config file" and "no repository config file" are
-`Configuration`, not repository damage. `Repository::new`/`new_with_progress` cannot fail but
-return `RusticResult` with stale upstream error docs. `error.rs`'s module doc prescribes
+`Configuration`, not repository damage. `error.rs`'s module doc prescribes
 `ArchiverErrorKind` and `TreeErrorKind`, which no longer exist. Stale `# Panics` sections on
 `FileArchiver::finalize` and `TreeArchiver::finalize`, `backup_tree`'s error docs and
 `// TODO: Add more errors!`, the `Archiver::index` field doc copied from `be`, `TODO: add
@@ -1019,3 +988,21 @@ retry failures say "see the log for details", without saying the log is the run'
 not stderr or the event log. `HookStatus.log` already carries a hook's log path. Proposed: a
 `log` field on `Status` (the run log path, `null` when the run made none) and omission texts that
 name it, or at least say "the run log". (supervisor, operator)
+
+## HYG-192 - The hook spawner strips verbatim prefixes by hand outside the path grammar
+
+`hodd_vss::path` is meant to be hodd's one Windows path grammar, but `user_path` in
+`crates/hodd/src/platform.rs` (Windows, used for a hook's current directory with
+`CreateProcess`) strips `\\?\` and `\\?\UNC\` itself: std `Prefix::VerbatimDisk` and
+`Prefix::VerbatimUNC` select the case, then fixed UTF-16 offsets (`original[4..len - 1]`,
+`wide[6] = '\\'`, `wide[6..]`) cut the prefix, and a round trip through `std::path::absolute`
+decides whether the result is kept. No textlint rule catches it because no prefix literal
+appears. Proposed: a `hodd_vss::path` function that turns a verbatim disk or UNC path into its
+DOS spelling when that spelling is lossless, used here. (binary-control)
+
+## HYG-193 - notes_drop.py removes entries from only some findings documents
+
+`tools/notes_drop.py` searches `notes/bugs.md` and `notes/hygiene-*.md` only (`documents()`),
+so it cannot close an entry in `notes/hygiene.md`, `notes/bugs-defect.md`,
+`notes/verification.md` or `notes/design.md`; those are removed by hand. Proposed: search every
+findings document in `notes/`, keyed by the ID prefix. (tooling)

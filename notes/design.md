@@ -171,8 +171,7 @@ Reach: medium, and it collapses into DES-001 if that is done. (repo-storage)
 Shape now. `Repository<S>` with `S` in `()`, `OpenStatus` and `IndexedIdsStatus`; traits
 `Open`, `IndexedTree: Open` and `IndexedIds: IndexedTree`, each with one or two impls.
 `IndexedIds` is an empty marker whose doc says "this is the only indexed state".
-`Repository<()>` carries `opts` only so `open_raw` can build the cache, and `pb` for progress.
-`new_with_progress` returns `RusticResult` but cannot fail. `RepositoryBackends` is a one-field
+`Repository<()>` carries `opts` only so `open_raw` can build the cache. `RepositoryBackends` is a one-field
 wrapper around `Arc<dyn WriteBackend>` whose comment says it is "retained for hodd-source
 integration tests". `archive` repeats `where S: IndexedIds` on top of the impl bound.
 
@@ -183,8 +182,7 @@ repository.
 Right shape. Concrete types: `Repository::open(store, &Credentials, OpenOptions) -> OpenRepo`
 and `Repository::init(store, password, InitOptions) -> OpenRepo`, then
 `OpenRepo::load_index(self) -> IndexedRepo`, a struct holding an `OpenRepo` and the index. Drop
-the `Open`/`IndexedTree`/`IndexedIds` traits, `Repository<()>` and `RepositoryBackends`. The
-progress provider becomes an open option.
+the `Open`/`IndexedTree`/`IndexedIds` traits, `Repository<()>` and `RepositoryBackends`.
 
 Reach: medium. `repository.rs`, `status.rs`, the binary's call sites (`repo.rs`, `worker.rs`),
 hodd-source tests and the archiver tests. (repo-storage)
