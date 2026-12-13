@@ -126,7 +126,8 @@ re-read every night is exactly the failure benchmarking would not show.
 
 ## BUG-201 - A status or password file can clobber the journal or run lock
 
-`Config::parse` refuses status and password names under `.hodd-status.` but not
+`Config::parse` refuses status and password names under `.hodd-` (hodd's locks and
+temporaries beside those files) but not
 `[status] file = "runs.jsonl"` (every status write replaces the journal, losing unresolved
 runs and the repository binding), `"run.lock"` (replaces the lock inode under a held lock), a
 path under `runs/<id>` (deleted by `prune_run_dirs`) or under `cache/`, nor a
@@ -202,14 +203,6 @@ and checks only to decide whether to cache: a mismatch (a caller bug or memory c
 logged "not caching" at warn while the wrong content is committed under that id. Fix: check
 before the store write, as an error, in the layer that knows ids are content hashes.
 (storage)
-
-## BUG-210 - Hook names differing only in case share a log on Windows
-
-Hook names are validated as `[A-Za-z0-9_-]` and deduplicated case-sensitively, so `SQL` and
-`sql` map to the same `sql.log` and `sql.manifest.json` on NTFS and the second truncates the
-first. Reserved device names (`con`, `nul`, `aux`, `prn`, `com1`, `lpt1`) also pass and become
-`con.log`. Fix: compare case-insensitively and refuse device names. Unproven, Windows only.
-(operator)
 
 ## BUG-211 - Retrying an interrupted init with a wrong password says the wrong thing
 

@@ -66,20 +66,6 @@ reports `NotFound` as an error, so a removal by another process (or by the `to_i
 eviction) surfaces as a "Failed to remove some files from the cache" warning for a file that
 is already in the desired state. (repo-storage)
 
-## DEF-003 - A failed CACHEDIR.TAG write is never repaired
-
-`ensure_cachedir_tag` (`cache.rs`) creates the tag with `create_new` and `write_all`, without
-temp-and-rename. If the write fails (full disk) or the process dies between create and write,
-an empty or truncated `CACHEDIR.TAG` remains. That first `Cache::new` returns an error (the
-cache is disabled for the run, with a warning); every later one sees `AlreadyExists` and
-succeeds, so the cache stays untagged silently.
-
-Claim broken: the function's name and the tag's purpose under the Cache Directory Tagging
-spec (the file must begin with the signature). The doc comment says "whatever its content", so
-doc and code agree; the `ensure_` name and the spec do not. Proposed fix: write it through
-`write_atomically` with replace, or accept an existing file only if it starts with the
-signature. (repo-storage)
-
 ## DEF-004 - Temporary files of killed writers accumulate in a local repository
 
 `AtomicFile` names its temporaries `<id>-tmp-<random>` beside the target. A killed writer
@@ -204,26 +190,6 @@ and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc 
 
 `p.finish()` is called only on the success path of `Archiver::run`; a failed backup leaves the
 progress open. Cosmetic, and dependent on the progress implementation. (repo-pipeline)
-
-## DEF-014 - The hodd-verify README names the wrong scratch location
-
-`tools/hodd-verify/README.md` says scratch repositories live under `target/verify` and are
-removed after each case. `supervise` takes its scratch from `hodd_test_fixture::TestDir::new()`,
-rooted at `OUT_DIR.ancestors().nth(3)/fixtures/<pid>-<n>`, which resolves to
-`target/<profile>/fixtures/...`; nothing creates `target/verify`. The code is right and the
-README wrong. The removal half is accurate: the parent owns the `TestDir`, so a watchdog kill of
-the child still cleans up. A SIGKILL of the parent leaves the directory, but nothing claims
-otherwise. Proposed fix: describe the location as the shared fixture scratch directory.
-(repo-verify)
-
-The earlier hygiene account (errors with the wrong kind, stale doctrine and stale docs) carried
-the same README line and adds that the README also asks for Python 3.11 although the verifier
-never runs the generator's `preflight`. (tooling)
-
-The 2026-12-13 verification hunt adds: the same README line, with the code right and the README
-stale; reword to "under the build directory's fixtures folder". The hunter adds that the word
-"parity" in the README title is also misleading, since the tool compares hodd-repo with
-hodd-repo. (repo-verify)
 
 ## DEF-015 - The verifier cannot see restic-format divergence
 
@@ -377,15 +343,9 @@ occur on the first in-walk pack write" instead of the clearer gate-timeout messa
 `Archiver::archive`'s doc that no source entry is pulled after the stop is seen. A bound tied to
 readers plus readahead would. (repo-verify)
 
-The 2026-12-13 design hunt adds: the bench's `after_request` counters measure exactly how much
-work continued after the failure, so with one observer seam shared by verifier and bench (the
-instrumentation entry in `hygiene.md`) the verifier could assert a real bound. (repo-verify)
-
-## DEF-024 - Harness::archive resumes an unexpected panic with the fault still armed
-
-`Harness::archive` resumes a panic with an unexpected payload while `ACTIVE` is still set and
-the store still armed. Harmless because the child process dies, but any future in-process reuse
-would inherit an armed fault. (repo-verify)
+The verifier's `Probe` is now an `Observer` attached per archive (`src/observe.rs`), the same
+seam the bench's `after_request` counters use, so it can count items submitted to the file stage
+after the stop was seen and assert a real bound. (repo-verify)
 
 ## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
 
@@ -676,6 +636,11 @@ and the run is `Exit::Ok` with `Quality::Complete`. `status --max-age` then coun
 complete backup. Proposed fix: a required manifest that is missing makes quality at least
 `partial`, independent of whether the hook aborts the run. (binary-control)
 
+Since manifest paths are resolved against the filesystem at manifest read, two more admissions
+fail the manifest this way rather than reaching the worker as a `partial`: a prefix spelled in a
+case that names no entry (under a case-sensitive directory) and an identity lookup that errors
+(access denied). The fix must cover them too.
+
 ## DEF-048 - Refusals before status reach neither status.json nor the event log
 
 Claims broken: `StatusConfig::event_log` in `config.rs` ("Windows event log entry per run") and
@@ -722,34 +687,6 @@ In `interrupt.rs` and `settle`, the comment "A worker killed by the same Ctrl-C 
 console)" holds only on Windows. On Unix `prepare` puts the worker in its own process group, so a
 terminal Ctrl-C never reaches it; the supervisor's own kill path stops it. Harmless, but the
 reasoning in `settle` is platform-specific without saying so. (binary-control)
-
-## DEF-051 - Three case-folding rules for one filesystem
-
-The control hunter notes that `hooks::within_roots` compares components with `to_lowercase()` on
-Windows, while NTFS case-insensitivity uses the volume upcase table, not Unicode lowercase; a few
-characters (Turkish dotted and dotless i, final sigma) compare differently. Only a false refusal
-is possible (an artifact reported "outside every configured root"), not a false pass.
-(binary-control)
-
-The earlier hygiene account of the same mechanism, moved here: excludes fold ASCII only
-(`match_key`, `Matcher`, `excluded_by_marker`), root casing uses Unicode
-`to_uppercase`/`to_lowercase` per character, hodd-vss path matching folds ASCII, and
-`hooks::component_key` lower-cases with Unicode; none is NTFS's upcase table. So an exclude
-`D:\<dir>\*` whose directory name begins with a non-ASCII capital (the example given was an
-O with stroke) does not exclude the same path spelled with the lower-case letter on Windows
-(under-exclusion), excludes fold case on case-sensitive Linux
-(over-exclusion), the manifest-within-roots check can disagree with the filesystem for non-ASCII
-roots, and hook names are deduplicated case-sensitively (the log collision is in `bugs.md`).
-Proposed there: one `fold` owner in hodd-vss and textlint routing. Its recommendation was an owner
-decision on Unicode folding, with one owner and the rule chosen once as the cheap step. See also
-DEF-069, where admission and lookup use different equivalences. (binary-control; earlier hygiene:
-source, operator)
-
-The 2026-12-13 verification hunt adds: `match_key` folds ASCII only, so an exclude pattern with
-U+00E9 does not match a name with U+00C9, while NTFS treats the two names as equal; an exclude
-written with lower-case accented letters misses the upper-case spelling. The `globset_compatibility`
-golden table pins that behaviour as "compatible" (filed as a verification finding); whether it is
-acceptable is a product decision. (source)
 
 ## DEF-052 - Parent selection and reconciliation disagree about the host
 
@@ -804,22 +741,6 @@ Proposed there: add `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with exactly the three h
 attribute list is already built for the job list), after which the lock becomes unnecessary. Its
 recommendation was to fix, since it is one more attribute on an existing list and hooks are
 operator code. (binary-control; earlier hygiene: supervisor)
-
-## DEF-055 - A status write whose directory sync fails leaves status.json contradicting the exit
-
-`status::write` returns `Err` on `ReplaceError::NotDurable`, that is, after the new status.json
-is already in place. `supervisor::publish_status` treats every `Err` as "not written": it turns
-`Exit::Ok` into `Exit::Fatal`, pushes "writing status: ..." into `st.errors`, and sends that
-amended status to the event log. The file on disk still holds the unamended status: `exit_code:
-0`, no error. So status.json says exit 0, the process exited 1, and the event says 1002 with an
-error status.json lacks. The two records disagree, and the visible one is stale.
-
-Claim broken: status.json as the record of the run (`status` "Show the last run's status";
-README "Details of each run are in status.json and the Application event log"). Proposed fix:
-separate "published but not durable" from "not published" in the return type; on the former,
-either keep the exit as written (the file is visible and correct) and warn, or rewrite status.json
-with the amended exit before reporting. Today the one outcome the function can observe precisely
-is collapsed into the generic failure. (binary-reporting)
 
 ## DEF-056 - Event log truncation drops the most important error lines first
 
@@ -949,36 +870,16 @@ The 2026-12-13 verification hunt adds: `config::tests::design_example_parses` pa
 the fenced `toml` block from `README.md` in the test, as `hook_context_names_match_power_shell_hooks`
 already does with `hooks/*.ps1`. (binary-control)
 
-## DEF-069 - Artifact paths are admitted case-insensitively and looked up case-sensitively
+## DEF-069 - Artifact path resolution is unproven on Windows
 
-`hooks::within_roots` compares components with `to_lowercase()` on Windows, so a manifest path
-`d:\hoddstage\sql\X.bak` passes against root `D:\HoddStage`. `worker::check_artifacts` then calls
-`node_from_snapshot_and_path(snap, &a.path)`, and `Tree::node_from_path` matches every component
-with `node.name() == p`, exact and case-sensitive; `comp_to_osstr` turns a drive prefix into
-`char::from(p)`, keeping the letter's case. The snapshot tree stores on-disk casing (`D`,
-`HoddStage`), and `sql-backup.ps1` builds `$final` with `Join-Path $Stage "$db.bak"`, keeping
-whatever case the operator typed in `-Stage`. So `-Stage 'd:\hoddstage\sql'`, or any case
-difference from the disk, gives "not in snapshot" for every artifact, and the run is marked
-`partial` (the artifact loop in `supervisor.rs`) every night although the files are in the
-snapshot. CI never catches it because `windows-sql.ps1` builds `-Stage` with the same `Join-Path`
-as the root.
-
-Claims broken: the hook header comment and `read_manifest`'s doc (absolute artifact paths inside a
-configured root, so every listed file can be in the snapshot), and the worker's "checks their file
-type and size in the committed snapshot tree". The fix belongs on the Rust side: resolve each
-manifest path to its on-disk casing before the check (as the roots are already canonicalised), or
-compare components case-insensitively in the lookup on Windows. Admission and verification must
-use one equivalence. See also DEF-051 on the folding rule itself. (windows-scripts)
-
-The 2026-12-13 design hunt adds: the same hunter, in its design report, calls it a latent false
-Partial on any host where the hook's `-Stage` and the root in `[backup] paths` are typed with
-different casing, and proposes resolving the on-disk casing at manifest read (as `validated_roots`
-does for roots) and sending the worker an already-resolved snapshot path, so the post-commit check
-is a pure lookup that cannot disagree with admission (the manifest-contract entry in `design.md`).
-Lateral: `server-smoke.ps1` restores with `--iinclude` while `windows-e2e.ps1` and
-`windows-sql.ps1` use `--include`; if on-disk casing is what the snapshot records, `--include` is
-the stricter and more honest check, and the smoke script's case-insensitive include would hide
-this mismatch. (windows-scripts)
+`hodd_source::artifact_key` now gives each manifest path the archive key the walker records: the
+root is chosen by exact prefix or by volume and file id, and the components below it are respelled
+from the directory entries, so a `-Stage` typed in another case no longer yields "not in snapshot".
+The Windows branch is lint-checked only. No Windows run types `-Stage` (or a manifest path) in a
+case, short name or link spelling that differs from the configured root: `windows-sql.ps1` builds
+`-Stage` with the same `Join-Path` as the root. `server-smoke.ps1` restores with `--iinclude`
+while `windows-e2e.ps1` and `windows-sql.ps1` use `--include`; the case-insensitive include would
+hide a key that differs from the on-disk spelling. (windows-scripts)
 
 ## DEF-070 - Databases whose names differ only by case overwrite one .bak; device names are not refused
 
@@ -1181,3 +1082,22 @@ error, such as the create path's teardown after `PrepareForBackup` or `DoSnapsho
 alike. `worker::complete` no longer goes through `run_async` for this reason: it aborts only when
 `BackupComplete` provably never started or failed. Proposed: a distinct outcome for "initiated,
 outcome unknown" in `run_async`, and a review of each caller's cleanup on it. (vss)
+
+## DEF-094 - A password directory that `password set` creates is not made durable
+
+`password::store` creates missing directories with `platform::create_private_dir_all` and syncs
+only the password file's own directory after the rename. On Unix a crash can then lose the new
+directory's entry in its parent, and the stored password with it, although the command reported
+success. The state directory has this covered by `lock::acquire`'s ancestor sync; the password
+directory and a status directory outside the state directory do not. On Windows the
+write-through rename does not cover newly created ancestors either. Proposed: sync each created
+ancestor on Unix, or document the directory as a provisioning prerequisite. (found with the
+shared temporary-file writer)
+
+## DEF-095 - A killed CACHEDIR.TAG repair leaves a temporary in the cache root
+
+`ensure_cachedir_tag` repairs a missing or torn tag through a `.CACHEDIR.TAG.tmp-<hex>`
+temporary. A process killed between create and rename leaves it, and the cache's stale-temp
+eviction recognises only `<64 hex>-tmp-` names, so it stays. Harmless and bounded by one per
+kill during cache open. Proposed: let the eviction also recognise this one name, under its age
+cutoff. (found with the shared temporary-file writer)

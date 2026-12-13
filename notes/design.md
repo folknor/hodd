@@ -470,8 +470,7 @@ the `/proc/self/task` thread-leak check and the watchdog. The answer chosen was 
 turns a test module into `#[doc(hidden)] pub mod verify`, plus a 97-line supervisor crate.
 
 Cost. A third workspace member and a public-but-hidden API whose only purpose is letting a test
-reach internals; feature-gated hooks in `archiver.rs` and `tree_archiver.rs`; cases that can
-rot unnoticed. The tool's thread-leak check is Linux-only and bails elsewhere, so the cases do
+reach internals; cases that can rot unnoticed. The tool's thread-leak check is Linux-only and bails elsewhere, so the cases do
 not compile into anything useful on the platform hodd exists for.
 
 Right shape. `#[cfg(test)]` unit tests inside hodd-repo. Process isolation from a normal test:
@@ -496,28 +495,12 @@ cases (incremental, slow-head ordering, the thread-leak check, same-input-differ
 equality) into `brokkr check` as ordinary integration tests and delete the rest, or make
 hodd-verify a CI step. (repo-verify, repo-pipeline)
 
-## DES-021 - The verifier's hook mutates production state
-
-`verify::archive_returning(&cancel)` is called by `Archiver::archive` just before it returns
-and, if `Cancel` is set, calls `cancel.fail(...)` with a "verifier secondary failure" to prove
-the first cause wins: a test reaching into the production object at a point chosen by
-production code, under a feature flag. The production archiver has a call whose only purpose
-is letting a test corrupt its state, and it tests a second failure at only one moment (after
-all joins), not the realistic race of a second stage failing concurrently with the first.
-
-Right shape. First-cause semantics belong to `Cancel` and can be unit-tested on `Cancel`
-directly. The pipeline-level property ("a later stage failure does not displace the pack-write
-error") is better provoked from outside through the test backend or source (fail a tree-pack
-write or a second data write after the first), which needs no hook. With an observer seam (the
-instrumentation entry in `hygiene.md`), an observer callback could still provoke it, but
-observers that mutate should be avoided. (repo-verify)
-
 ## DES-022 - Two synthetic sources, two instrumented backends, two scenario vocabularies
 
 Shape now. The verifier has `verify::Source` over fixture entries read from disk, a
 `verify::storage::Store` wrapping `LocalBackend` with arm/disarm faults, the `Fault` enum
 (SlowHead, SlowWriter, PackWrite, ...), a `Probe::wait` condvar gate with timeout, and enters
-through `Repository::archive`. The pipeline bench has `bench::pipeline::Source` over a
+through `commands::backup::archive_with_parent_outcome` with its `Probe` as the archive's observer. The pipeline bench has `bench::pipeline::Source` over a
 generated xorshift template, `bench::pipeline::Sink` that counts and drops bytes with a gated
 fault, the `Scenario` enum (SlowHead, SlowSink, Cancel, Steady), `edges::writer_backlogged`
 polling every 250 us, and enters through `Archiver::new` directly with a hand-built
@@ -527,17 +510,16 @@ the same fault.
 
 Cost. Every pipeline change that affects gating (for instance the pack-queue depth of one,
 which both harnesses depend on) must be re-reasoned in two places with two gate mechanisms.
-The bench's `Archiver::new` path skips `Repository::archive`'s setup (config validation path,
-index load, parent resolution through the repository), and the verifier uses
-`Repository::archive` while the worker uses `archive_with_parent_outcome`: three entry points
-into archiving across harnesses and production, so neither harness exercises exactly the
-production call.
+The bench's `Archiver::new` path skips the repository setup (config validation path, index
+load, parent resolution through the repository); the verifier and the worker share
+`archive_with_parent_outcome`, the verifier through its crate-internal form that takes an
+observer.
 
 Right shape. One `test_support` module (cfg(test) plus whatever the bench binary needs) with a
 scriptable source (entries from a fixture model or a generator, with per-file read delays and
 failures), a scriptable backend wrapper (pass-through to `LocalBackend` or to a counting null
 sink, with per-file-type delay, fail and panic rules), and one gate primitive built on the
-observer seam. Verify cases and bench scenarios become configurations of the same parts, and
+observer seam (`src/observe.rs`). Verify cases and bench scenarios become configurations of the same parts, and
 both enter through `archive_with_parent_outcome`, the call the worker makes. (The scenario
 names written three times and the fixture recipe dispatched by name are recorded with the
 PowerShell and tooling entry in `hygiene.md`.) (repo-verify)
@@ -1446,7 +1428,8 @@ Both the windows-scripts and the binary-control hunter report this.
 
 Shape now. The hook writes `{run_id, files: [{path, size, kind, db}]}`. `hooks::read_manifest`
 deserializes `path: String, size: u64` (unknown fields silently ignored), requires an absolute
-path under a configured root using a case-insensitive component comparison on Windows, and ships
+path under a configured root and replaces it with its archive key (`hodd_source::artifact_key`:
+root by exact prefix or file id, on-disk spelling below it), and ships
 `Artifact { path: String, size }` to the worker. After commit, `worker::check_artifacts` looks
 each path up with `Tree::node_from_path` and compares size; a miss grades the run Partial. The
 binary-control hunter: the verification contract is split three ways (path within roots in
@@ -1461,14 +1444,13 @@ README example's `larger-than = "50GiB"`, which a large `.bak` can exceed, or an
 the stage) is admitted, backed up as absent, and found missing only after the snapshot is
 committed, although the supervisor has the compiled rules and could refuse before VSS.
 `Artifact.path` is a `String` whose meaning (original Windows path, to be mapped into a snapshot
-path by `node_from_path`'s component handling) is implicit. (The case mismatch between admission
-and lookup is the artifact-casing defect in `bugs-defect.md`; the discarded `kind` and `db`
+path by `node_from_path`'s component handling) is implicit. (The discarded `kind` and `db`
 fields and the missing `deny_unknown_fields` are with the wire-type entry in `hygiene.md`; the
 Windows-to-restic path mapping re-derived in the scripts is with the PowerShell entry there.)
 
-Right shape. At manifest read, hodd canonicalizes each path against the filesystem (resolving
-the on-disk casing the walk will record and refusing reparse points on the way, the same
-resolution `validated_roots` does for roots), stats it, compares the stated size against the
+Right shape. At manifest read, after the archive key is resolved (refusing reparse points on the
+way is not done yet: a link below the root resolves through and fails only at the tree check),
+hodd stats each path, compares the stated size against the
 file now, runs it through the compiled `ExcludeSet`, and refuses the manifest before VSS if any
 check fails. The type sent to the worker is an already-resolved snapshot path (a newtype, not
 `String`), so the post-commit check is a pure lookup that cannot disagree with admission, and

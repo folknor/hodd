@@ -298,7 +298,7 @@ agree; any fixture with escaped or non-UTF-8 names would make the verifier wrong
 
 ## VER-017 - The pipeline bench never compares source work with the plan
 
-In non-cancel scenarios of `bench/pipeline.rs::run_pipeline`, `source_work()` is reported but
+In non-cancel scenarios of `bench/pipeline.rs::run_pipeline`, the run's `SourceWork` is reported but
 never compared with `planned_files` and `planned_bytes`, so a pipeline that silently dropped
 files would just look faster. The backup bench makes this check in `backup-v1.py summarize`;
 the pipeline bench should do the same. (repo-verify)
@@ -461,17 +461,19 @@ hunter rates it low risk, noted for completeness. (repo-storage)
 
 - `durable.rs` says "The Windows code has not yet been run on Windows." The workflow runs
   `cargo test --workspace` natively, and `atomic_replace_keeps_open_ntfs_reader_on_old_file`
-  (`backend.rs`, `cfg(windows)`) drives `replace_by_path` through `write_atomically`. If the
-  recorded CI results are green, the doc is stale; reword it to say which paths CI runs
-  (`replace_by_path` through the atomic-file test) and which it does not. Nothing tests
-  `publish_file` with `replace = false` (the no-clobber content-addressed write on Windows) or
-  the legacy-rename fallback directly; `content_addressed_writes_preserve_an_occupied_path` is
-  not gated, so on Windows CI it does exercise `publish_file(.., false)` through `LocalBackend`,
-  which should be confirmed in the CI log rather than trusted.
+  (`backend.rs`, `cfg(windows)`) drives the by-handle `win::publish` through
+  `write_atomically`, as hodd's status, journal and password tests do through
+  `TempFile::replace_durably`. If the recorded CI results are green, the doc is stale; reword
+  it to say which paths CI runs and which it does not. Nothing tests the no-replace publish
+  (the no-clobber content-addressed write on Windows), the password's private-ACL opener with
+  the by-handle rename, or the legacy-rename fallback directly;
+  `content_addressed_writes_preserve_an_occupied_path` is not gated, so on Windows CI it does
+  exercise the no-replace publish through `LocalBackend`, which should be confirmed in the CI
+  log rather than trusted.
 - `publish_noclobber`'s hard-link fallback (FAT, old kernels) is reached by no test, since
-  renameat2 always succeeds on the test host. The fallback has a caller-side obligation (remove
-  the original name before syncing the directory) that nothing checks. A test-only switch
-  forcing the fallback would cover it.
+  renameat2 always succeeds on the test host. `TempFile::commit` now removes the original name
+  itself before returning, but nothing exercises that branch. A test-only switch forcing the
+  fallback would cover it.
 - No test anywhere asserts that `sync_dir` is called after a publish. It is not testable by
   crash, but a scripted filesystem seam could pin the call order.
 
@@ -639,19 +641,15 @@ diff and drop the hand-built fixture; move the `Node` round trip to hodd-repo. (
 
 (source)
 
-## VER-037 - globset_compatibility is a frozen snapshot of a dependency that is gone
+## VER-037 - globset_compatibility is a frozen snapshot with no oracle
 
 `excludes.rs::glob_compatibility::globset_compatibility` holds about 120 patterns by 89 paths
-"Captured from globset 0.4.22 after hodd's pattern and path normalization". It claims
-compatibility with globset but proves only that hodd's matcher still gives the answers it gave
-when captured: a golden file with no live oracle, nothing re-derives it, and nobody would notice
-a row recaptured from hodd itself. It also pins intended Windows semantics as "compatible" where
-they may be wrong for NTFS (for example `"\u{e9}"` does not match `"\u{c9}"`, so an exclude
-written with the lower-case accented letter misses the upper-case name; whether that is
-acceptable is a product decision, but the test makes it look like a compatibility requirement).
-Proposed: keep globset as a dev-dependency and assert against it live (a real oracle,
-proptest-friendly), or rename the test as a regression snapshot and add explicit NTFS-semantics
-cases where hodd deliberately diverges.
+captured from globset 0.4.22 and now documented as pinning hodd's own glob rule (ASCII-only
+literal folding, byte classes), not globset parity. It still proves only that the matcher gives
+the answers it gave when captured: nothing re-derives a row, and nobody would notice one
+recaptured from hodd itself. The test is still named for compatibility. Proposed: rename it as a
+regression snapshot and add rule cases derived from the module's stated contract (an ASCII case
+variant, a non-ASCII case variant that must not match, a byte class over a multi-byte name).
 
 Related: `matching_and_is_excluded_share_the_key_for_presets` derives its sample path from each
 pattern by string substitution (`**` to `sample`, `*` to `candidate`), so the "pattern matches"
@@ -772,7 +770,7 @@ test names give no hint of the split.
 
 `PrefixResolver` adds to it: a public, test-only resolver in the production API
 (`hodd_source::PrefixResolver`) whose `block` semantics (subtree prefix, `at_entry` by equality)
-re-implement what `ShadowMap` does without its case-insensitive, depth-based `at_entry`, so tests
+re-implement what `ShadowMap` does without its depth-based `at_entry` (which tolerates only a drive-letter case difference), so tests
 built on it (all of `walk.rs`) cannot catch a `ShadowMap` `at_entry` bug.
 
 Proposed: a fake that builds a real `ShadowMap` (mapping a volume to a directory standing in for

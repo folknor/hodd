@@ -92,7 +92,7 @@ stage join times, time to return, backlog at injection and edge work after the
 request. The gate has to be reached to measure the requested cancellation
 workload.
 
-The shared instrumentation sink is enabled only by the pipeline driver. A
+The stage measurements are an observer the pipeline driver attaches to its one archive. A
 ticket follows each measured item from submission at the map input, through
 the transform, to ordered yield and the downstream readahead handoff. Dropped
 items release their tickets. File map item counts include tree delimiters. For

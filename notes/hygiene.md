@@ -29,16 +29,18 @@ ruling; the fix pass decides.
 
 The names inside `[backup] state-dir` are spelled by whichever module first needed each:
 `config.rs` (`status.json`, `runs`, `cache`), `lock.rs` (`run.lock`), `journal.rs`
-(`runs.jsonl`, `.runs.jsonl.tmp-`, and it derives the root from `lock.state_dir()` while
-everything else uses `cfg.state_dir`), `status.rs` (`.hodd-status.` prefix, lock and temp
-names), `password.rs` (`.hodd-password.tmp-`), `hooks.rs` (`<name>.log`,
-`<name>.manifest.json` under `runs/<run_id>`). Nothing lists the layout, so config
+(`runs.jsonl`, and it derives the root from `lock.state_dir()` while
+everything else uses `cfg.state_dir`), `hooks.rs` (`<name>.log`,
+`<name>.manifest.json` under `runs/<run_id>`). hodd's locks and temporaries beside the status,
+journal and password files are settled: they all sit in the one `.hodd-` namespace
+(`status::RESERVED_PREFIX`) that config refuses for a status or password file, and
+`run.lock` is the only lock outside it. The rest of the layout has no list, so config
 validation cannot check against it (the clobbering defect in `bugs.md` follows from this).
 Tooling restates it too: `backup-v1.py` reads `state/status.json`, `verify/fixture.rs`
 forges a `state/status.json` to satisfy that script, `windows-e2e.ps1`, `windows-cache.ps1`
 (`$state\cache\<id>\snapshots\xx\<id>`), `windows-lifecycle.ps1` and `server-smoke.ps1`
 restate `status.json`, `runs` and the cache shape. Proposed: one `StateLayout` built from
-`Config` that owns every name and temporary prefix and offers `reserved()`; a machine-readable
+`Config` that owns every name and offers `reserved()`; a machine-readable
 `check-config` output the scripts read; `mutate` takes the parent id as an argument.
 Enforce: a textlint rule for the literals outside the layout module (same shape as the
 `repository-layout-name-owner` rule); an e2e test comparing script reads with hodd's report.
@@ -54,53 +56,14 @@ spelling, so two spellings of the state directory are live in one run. Proposed:
 resolved path the only source for every state path, a `StateDir` type returned by `acquire`.
 (binary-control)
 
-## HYG-002 - "Write temp, sweep leftovers, rename durably" is implemented four times
+## HYG-002 - `RunId` lives in hodd-repo only for the binary
 
-`backend.rs` `AtomicFile`/`write_atomically` (`<stem>-tmp-<hex>`, 128 retries, handle-based
-`durable::publish_file`), `status::write` (logs `read_dir` and per-entry failures, reports a
-failed temp removal in the chain), `Journal::replace` (silently ignores `read_dir` failure,
-`.flatten()` hides per-entry errors, drops a failed removal), `password::store` (retries on
-`AlreadyExists`, never sweeps, discards the removal error). Three naming schemes, three
-randomness sources, three cleanup policies, two collision policies; the copies have
-diverged. `durable.rs` carries two publish paths: hodd's three callers get the by-path
-`replace_file`, which the module doc itself calls weaker on Windows than the handle-based
-`publish_file` that only `AtomicFile` (crate-private) uses. Proposed: one public
-`durable::publish(dir, prefix, bytes, options)` owning sweep, naming, cleanup and the
-`NotPublished`/`NotDurable` split, with private-ACL creation for the password; delete the
-by-path entry point. Enforce: do not export `replace_file`, or textlint `replace_file(`
-outside `durable.rs`; a test that every temporary prefix is swept by its owner. The
-password store's unswept secret leftovers are the crashed-password-store entry in
-`hygiene-policy.md`. (operator, storage)
-
-**Rec:** fix, together with that entry and HYG-001.
-
-The 2026-12-13 design hunt adds, from two scopes. Storage: `hodd_repo::durable` (`replace_file`,
-`sync_dir`, `ReplaceError`) is used by the binary for `status.json`, the journal, the password file
-and the run lock, each hand-rolling the temp file (`File::create_new`, write, sync,
-`replace_file(&tmp, path)`, remove on error), while hodd-repo's `AtomicFile` in `backend.rs` does
-the same better (random name, drop removes, by-handle Windows publish through `ReOpenFile`, so the
-file published is the one written); so `durable.rs` has two Windows publish paths,
-`win::replace_by_path` (reopens by name) and `win::publish` (by handle), and the binary's files get
-the weaker one. `RunId` (UUID v4 run identifiers, a binary-protocol concept) lives in hodd-repo's
-`randomness.rs` and is re-exported only for the binary, so hodd-repo is acting as the binary's
-filesystem utility library. Proposed shape: a small workspace crate (for example `hodd-fs`)
-owning `AtomicFile` (create, write, commit with replace or no-replace, drop removes), the
-directory sync chain and the Windows write-through publish, used by hodd-repo's local backend and
-cache and by the binary's status, journal and password writers; `RunId` moves to the binary or to
-that crate. Reach: small to medium (`durable.rs`, `backend.rs` `AtomicFile`, `layout.rs`
-`sync_dir`, four binary modules). Reporting: `status::write` and `Journal::replace` each sweep
-leftovers by prefix plus a `RunId` parse, create with `create_new`, write and `sync_all`, call
-`replace_file`, handle `NotPublished` versus `NotDurable`, and remove the temp on failure, and
-differ in ways that look accidental (status logs listing errors, the journal swallows them with
-`let Ok(..) else return` and `.flatten()`; status reports a failed temp removal, the journal
-ignores it with `_ =`; status treats `NotDurable` as an error, the journal makes it configurable
-via `need_durable`; status creates the directory, the journal assumes it exists). The test
-`write_sweeps_only_its_own_leftover_temporaries` exists only because there are two prefixes. Each
-crash-safety fix has to be made twice, and the journal already lags in diagnostics. Proposed
-there: one `durable::publish(dir, target, bytes, Durability::{Required, BestEffort},
-temp_prefix)` doing sweep, temp, sync and replace, with status adding its directory lock around
-the call and the journal relying on the run lock, living in `hodd_repo::durable` beside
-`replace_file` (or in the binary). (repo-storage, binary-reporting)
+`RunId` (UUID v4 run identifiers, a binary-protocol concept) is defined in hodd-repo's
+`randomness.rs` and re-exported from its `lib.rs` only for the binary (hooks, supervisor,
+status). Temporary-file naming no longer uses it: every temporary is a
+`durable::TempFile` named `<prefix><32 hex>`. Proposed: move `RunId` into the binary, which
+needs a public randomness fill from hodd-repo or its own `getrandom` call (the clippy.toml
+CSPRNG rule applies). (repo-storage)
 
 ## HYG-003 - Three ancestor-sync loops with disagreeing cfg predicates
 
@@ -109,15 +72,15 @@ ancestor to `/`), `lock.rs` `sync_ancestors` (every ancestor of the state direct
 `layout::sync_dir` is `cfg(unix)`, `durable::sync_dir` `cfg(not(windows))`, and `lock.rs` and
 `journal.rs` wrap their calls in their own `#[cfg(not(windows))]`. The `write_file` loop stops
 on `Path` equality, so a root spelled with `..` would fsync to `/` on every pack write.
-`durable::sync_dir` maps an empty path to `.` and `replace_file` and `journal.rs` restate it
-with `parent().unwrap_or_else(|| Path::new("."))`. Proposed: one `durable::sync_up_to(dir,
+`durable::sync_dir` maps an empty path to `.` and `journal.rs` restates it with
+`parent().unwrap_or_else(|| Path::new("."))`. Proposed: one `durable::sync_up_to(dir,
 root)` with one cfg. `lock.rs` refusing a run when any ancestor up to `/` cannot be opened is
 a host assumption (some CI sandboxes). (storage, supervisor)
 
 ## HYG-005 - Repository size ceilings and buffer sizes scattered, with no single table
 
 Storage: `MAX_STORED_CONFIG` 1 MiB and `MAX_BUFFERED_STREAM_FALLBACK` 64 MiB (`backend.rs`),
-128 temp-name attempts inline, `MAX_DECODED_FILE` 16 GiB, `MAX_STORED_METADATA` 256 MiB,
+`MAX_DECODED_FILE` 16 GiB, `MAX_STORED_METADATA` 256 MiB,
 `METADATA_DECODE_BUDGET` 512 MiB, function-local `MAX_INITIAL_CAPACITY` 1 MiB, the zstd trim
 `8 << 20` inline, an 8 KiB read block inline (`decrypt.rs`), `STALE_TEMP_AGE` 24 h
 (`layout.rs`), `CHUNK_SIZE` 8192 function-local and a 64 KiB buffer inline (`local.rs`), and
@@ -389,7 +352,7 @@ the worker archiving for hours with every message dropped; log the first failure
 comment admits `writeln!(io::stdout())` gets through. Writers: `worker::send_checked` (the
 legitimate one), `commands/report.rs` (the operator channel), `hodd-bench`, and `verify.rs`
 progress lines inside hodd-repo, the crate the worker links (in the hodd binary whenever
-features unify, see HYG-047). `hodd-verify` writes RUN/PASS to stdout and FAIL to stderr.
+workspace feature unification turns `verify-pipelines` on, as an all-features build does). `hodd-verify` writes RUN/PASS to stdout and FAIL to stderr.
 Proposed: `std::io::stdout` in `disallowed-methods` with `#[expect]` at the sanctioned sites;
 verify returns observations in the case result. (supervisor, operator, tooling)
 
@@ -818,11 +781,11 @@ The 2026-12-13 design hunt adds: `crates/hodd/src/bin/hodd-bench.rs` is 23 lines
 target and hodd already forwards a `bench-harness` feature. Building it compiles and links the
 whole hodd dependency graph (CLI, Windows bindings on Windows, REST client), and it forces
 `run_pipeline` and its JSON report to be public library API. Proposed: a `[[bin]]`/`[[example]]` of
-hodd-repo (requiring the bench feature until the instrumentation seam removes it) or a
-`tools/hodd-bench` crate; with an observer seam, the binary owns the synthetic source, sink and
-JSON report and the library exposes only the observer trait. The CLI-bench half
-(`HODD_BENCH_WORKER_REPORT` in `worker.rs`, global source counters enabled by env var) is in the
-right crate but has the same global-state shape, and its counters (`file_opens`, `chunks`,
+hodd-repo or a `tools/hodd-bench` crate. The per-archive observer seam (`src/observe.rs`) now
+exists but is crate-private, so the driver still lives in the library behind `bench-harness`;
+moving it out means making the observer trait public. The CLI-bench half
+(`HODD_BENCH_WORKER_REPORT` in `worker.rs`) now attaches a per-archive `SourceWork` through
+`BackupOptions::source_work`, and its counters (`file_opens`, `chunks`,
 `chunk_bytes`) are close to what `SnapshotSummary` already counts (`total_files_processed`,
 `total_bytes_processed`), while the Python `summarize` recomputes expected opens itself; the
 hunter asks whether file opens belong in the summary or diagnostics permanently, which would
@@ -904,7 +867,7 @@ leftover temporaries, once listed here, are in `bugs-defect.md`.
 The 2026-12-13 verification hunt adds: the verifier's `supervise` creates the `TestDir` in the
 parent and kills the child on watchdog timeout, and cleanup still happens because the parent owns
 the drop; but a panicking parent, or a `brokkr` kill of the parent, leaves
-`target/<profile>/fixtures/<pid>-N` behind with no sweep of stale entries. Minor. (repo-verify)
+`data/test-scratch/<pid>-N` behind with no sweep of stale entries. Minor. (repo-verify)
 
 ## HYG-044 - Stale-temp cleanup degrades silently
 
@@ -961,74 +924,6 @@ Binary-control: `Config.roots` holds the lexical form and each consumer (supervi
 filesystem and cannot happen at parse time, which argues for a separate `ValidatedRoots` type that
 VSS, the job and the hooks' `within_roots` accept, not for passing `Vec<PathBuf>` and trusting
 callers. (source, binary-control)
-
-## HYG-047 - Tests run only with every feature on, and test scratch lives in Cargo's directory
-
-`brokkr test` and the workflow run `--all-features`; with feature unification `hodd-repo` is
-then built with `bench-harness` and `verify-pipelines` for every test, including the `hodd`
-binary the e2e tests spawn. Under `bench-harness` the pack writer loop and every pipeline
-item take a different code path (`Work` wrappers touching a global). The shipped
-configuration is compiled by the shipped lint sweep and the release build, but its tests run
-only in the e2e script's three filtered `cargo test -p hodd-repo --lib` calls. The bench and
-verify `cfg` arms inside `walk`, `Packer::new`, `Actor` and `ordered_map`'s signature mean
-every pipeline change is written twice. `hodd-test-fixture` roots all scratch at
-`OUT_DIR.ancestors().nth(3)/fixtures`, inside Cargo's build output (`cargo clean` destroys it
-mid-run, and Cargo's `build-dir` split moves it), bakes the build host's path into binaries
-via `env!("OUT_DIR")`, and its textlint rule does not cover `tools/**/*.rs`. `verify.rs`'s
-probes are `thread_local!` but the hooks run on whatever thread the archiver uses.
-Proposed: a test sweep without features in `brokkr check`; zero-cost instrumentation types
-present in both builds (one code path, a no-op `Work`); a project-owned scratch root.
-(tooling, pipeline)
-
-**Rec:** add the no-feature sweep now. The scratch root is an owner decision; the project rule
-is that data lives in the project, so a gitignored directory hodd-test-fixture owns fits it.
-
-The 2026-12-13 design hunt adds: production code carries two unrelated observation channels.
-`verify-pipelines` is a `thread_local!` `ACTIVE: Option<Arc<Probe>>` read by `verify::tree_item`
-(from `tree_archiver.rs`), `walk_finished` and `archive_returning` (from `archiver.rs`).
-`bench-harness` is a process-global `OnceLock<Mutex<Measurements>>` in `bench/edges.rs` plus
-`OnceLock<SourceCounters>` in `bench.rs`, fed by `track`, `Work::yielded`, `Work::consume`,
-`joined`, `cancel_recorded`, `cancel_observed`, `file_opened` and `chunk_read` from `archiver.rs`,
-`file_archiver.rs`, `blob/packer.rs` and `pipeline.rs`. The bench channel changes production types
-and signatures: `Pipeline::ordered_map` gains a cfg'd `yielded: fn(T) -> T` parameter, so every
-caller and every unit test in `pipeline.rs` writes a cfg'd `identity` at the call site; `packer.rs`
-defines `type WriterLoad` twice under opposite cfgs and has a cfg'd struct field; paired
-`cfg(not(feature))`/`cfg(feature)` blocks surround the same expression in several places. Two
-compile configurations of the pipeline with different signatures mean the Windows lint sweeps and
-clippy must cover both or one rots, and each new stage must thread both kinds of hook. The
-verify thread-local works only because the tree assembler and archive return run on the thread
-that called `archive`; move tree assembly onto a pipeline thread and the probe goes silent (most
-cases would fail loudly, but `check_order` and the walk-finished bookkeeping would fail for the
-wrong reason). The bench globals can be enabled once per process (`edges::enable` errors on the
-second call), the only reason `hodd-bench` must be a single-run binary. Proposed: one observer
-seam owned by the pipeline and passed in, not ambient: an `Arc<dyn ArchiveObserver>` (or a
-generic parameter defaulting to a no-op type) on `Archiver`/`Pipeline`, with methods for the
-events both harnesses need (item submitted, started, completed, yielded and dropped per stage,
-walk finished, tree item handed to the assembler, cancel recorded and observed, stage joined, file
-opened, chunk read). The no-op impl inlines away, so hooks are unconditional: no features, no cfg
-on signatures, `ordered_map` always takes its yield callback (identity by default). Verify's
-`Probe` and bench's `Measurements` become two implementations, and because the observer is passed
-per archive both harnesses can run many archives per process and the thread-affinity trap
-disappears. Reach: `pipeline.rs`, `packer.rs`, `archiver.rs`, `tree_archiver.rs`,
-`file_archiver.rs`; large but mechanical, deleting more cfg than it adds code. (repo-verify)
-
-The 2026-12-13 verification hunt adds, from two scopes. Repo-verify: `bench-harness` changes
-types and control flow in the production pipeline (`WriterLoad = Work<PackLoad>`, the
-`item.run(..)` wrappers, the `yielded` hooks in `ordered_map`), and `verify-pipelines` adds
-`archive_returning`, which injects a secondary `cancel.fail` into the real Cancel. Since the
-Windows workflow runs `cargo test --workspace --all-features` and `brokkr test` defaults to
-`--all-features`, the Windows test run exercises the instrumented archiver and packer, not the
-shipped build; the `windows-msvc-shipped` lint sweep lints the shipped feature set but never runs
-it. The backup bench (`target = "hodd"`, `features = ["bench-harness"]`) times a binary whose
-pipeline types differ from the shipped one; the cost is small (`sink()` returns `None` unless
-`edges::enable()` ran) but not zero. Its structural suggestion matches the observer seam above:
-one always-compiled observer type parameter or trait object with a no-op default, so tests, lints
-and benches exercise one pipeline and the verifier can live as an ordinary integration test.
-Repo-pipeline: the hooks are thread-local no-ops when inactive, so behaviour should match, but the
-configuration under test is not the shipped one, and at least one test run without those features
-would remove the doubt; `verify::tree_item` relies on the tree archiver running on the thread that
-called `archive` (thread-local `ACTIVE`), and if that moves to a pipeline worker the handoffs go
-silently empty and only the length check in `check_order` notices. (repo-verify, repo-pipeline)
 
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
@@ -1392,8 +1287,8 @@ unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
   a fenced block (tooling).
 - The workflow pins actions by tag and takes the image's Rust toolchain (no
   `rust-toolchain.toml`) (tooling).
-- `bench/pipeline.rs` hard-codes the bench source root twice; `bench/edges.rs`'s global state
-  makes `run_pipeline` single-use and its `Ticket` subtractions are unchecked (tooling).
+- `bench/pipeline.rs` hard-codes the bench source root twice; `bench/edges.rs`'s ticket
+  subtractions are unchecked (tooling).
 
 The 2026-12-13 design hunt adds: `KeyFile::generate` writes `username: None` as well as `created:
 None`, where restic fills both in; harmless, but a choice worth making deliberately

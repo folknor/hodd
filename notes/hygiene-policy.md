@@ -37,26 +37,3 @@ The 2026-12-12 hunt adds: the hook documents its bounded growth (one `.bak` per 
 seen, partials only from killed runs) as deliberate. The SQL job in the Windows workflow now
 exercises the hook, so the partial-cleanup path is no longer unproven, though a killed hook was
 not among its cases. (tooling)
-
-## POL-087 - A crashed password store leaves its temporary file
-
-- `password::store` writes `.hodd-password.tmp-<uuid>` beside the password file and removes
-  it only when the replace reports NotPublished. A process death or power loss between
-  creating the temporary and the rename leaves it, and nothing sweeps it. With the plain
-  format the leftover holds the password in clear text (a DPAPI leftover holds the
-  protected blob), so each crash leaves a second copy of the secret that no later store
-  removes. Sites: `crates/hodd/src/password.rs` (`store`). Proposed fix: sweep
-  `.hodd-password.tmp-` files, as the status temporaries are swept, under a lock that
-  every password writer holds, or reserve a namespace and write under one lock file in
-  the password directory.
-
-(hodd-operator)
-
-The 2026-12-12 hunt adds: `password::store` also retries without a cap on `AlreadyExists` and
-discards the removal error with `_ = remove_file(&tmp)`, so a failed cleanup is hidden too; the
-leftovers sit outside any reserved namespace and survive `password set` being re-run. It is
-one of four hand-rolled "temp, sweep, rename" implementations (the temp-write entry in
-`hygiene.md`). (operator, storage)
-
-**Rec:** fix through that shared helper rather than a fourth sweep of its own.
-
