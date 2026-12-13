@@ -86,7 +86,7 @@ pub use crate::{
         ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend, check_at_most,
         existing_file_conflict,
     },
-    blob::{BlobType, DataId, tree::TreeId},
+    blob::{BlobType, DataId, packer::ArchiveCancellation, tree::TreeId},
     commands::{
         backup::{BackupOptions, ParentOutcome},
         config::ConfigOptions,

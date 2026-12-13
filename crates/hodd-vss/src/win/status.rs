@@ -7,6 +7,9 @@ use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
 
+// Reserve for a typical writer set, then grow only as VSS returns actual rows.
+const WRITER_INITIAL_CAPACITY: u32 = 64;
+
 pub(crate) fn guid(g: &GUID) -> Guid {
     Guid {
         data1: g.data1,
@@ -62,7 +65,7 @@ pub(crate) fn inventory(
             budget.call("GetWriterMetadataCount", || unsafe {
                 c.GetWriterMetadataCount(&mut count)
             })?;
-            let mut out = Vec::with_capacity(count as usize);
+            let mut out = Vec::with_capacity(count.min(WRITER_INITIAL_CAPACITY) as usize);
             for i in 0..count {
                 let mut instance = GUID::zeroed();
                 let mut examine: Option<IVssExamineWriterMetadata> = None;
@@ -125,7 +128,7 @@ fn gather(
             budget.call("GetWriterStatusCount", || unsafe {
                 c.GetWriterStatusCount(&mut count)
             })?;
-            let mut out = Vec::with_capacity(count as usize);
+            let mut out = Vec::with_capacity(count.min(WRITER_INITIAL_CAPACITY) as usize);
             for i in 0..count {
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let mut state: VSS_WRITER_STATE = 0;

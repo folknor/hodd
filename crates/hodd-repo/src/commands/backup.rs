@@ -4,9 +4,10 @@ use log::debug;
 use std::sync::Arc;
 
 use crate::{
-    ReadSource,
+    ArchiveCancellation, ReadSource,
     archiver::{Archiver, parent::Parent},
     backend::dry_run::DryRunBackend,
+    blob::packer::Cancel,
     diagnostics::BackupDiagnostics,
     error::{ErrorKind, RusticError, RusticResult},
     observe::{Observer, SourceWork},
@@ -24,6 +25,8 @@ pub struct BackupOptions {
 
     /// Counts the backup's source work (files opened, chunks read) into this handle.
     source_work: Option<Arc<SourceWork>>,
+
+    cancellation: Option<ArchiveCancellation>,
 }
 
 impl BackupOptions {
@@ -31,6 +34,16 @@ impl BackupOptions {
     #[must_use]
     pub const fn dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    /// Uses the given stop signal for this archive.
+    ///
+    /// Cancellation is cooperative. The archive joins in-flight work and attempts to
+    /// index completed packs before returning. A snapshot write already started may finish.
+    #[must_use]
+    pub fn cancellation(mut self, cancellation: ArchiveCancellation) -> Self {
+        self.cancellation = Some(cancellation);
         self
     }
 
@@ -79,7 +92,8 @@ impl Repository<IndexedIdsStatus> {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-input error for empty roots or the first fatal backup error.
+    /// Returns an invalid-input error for empty roots, the first fatal backup error,
+    /// or [`ErrorKind::Stopped`] on cancellation.
     pub fn archive_with_parent_outcome<S>(
         &self,
         opts: &BackupOptions,
@@ -128,6 +142,10 @@ where
     S::Open: Send,
     S::Iter: Send,
 {
+    let cancel = Cancel::with_cancellation(observer, opts.cancellation.clone().unwrap_or_default());
+    if cancel.is_set() {
+        return Err(Cancel::stopped());
+    }
     let backup_paths = src.roots();
     // Origin of the summary's `total_duration`: the archive operation, parent setup included.
     let started = std::time::Instant::now();
@@ -188,14 +206,14 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     debug!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(
+    let archiver = Archiver::with_cancel(
         be,
         index,
         repo.config(),
         parent,
         snap,
         started,
-        observer,
+        cancel,
         widths,
     )?;
     let snapshot = archiver.archive(src, diagnostics)?;

@@ -50,6 +50,7 @@ impl TestDir {
     pub fn new() -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
+        // Skip stale-directory sweeping: PID names cannot prove ownership or liveness across hosts.
         let root = root()?;
         fs::create_dir_all(&root)?;
 

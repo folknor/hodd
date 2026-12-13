@@ -290,6 +290,7 @@ impl<'a> Journal<'a> {
         };
         let mut lines = 0;
         let mut repositories: Vec<String> = Vec::new();
+        // Read the whole local journal, which lives in an administrator-provisioned state directory.
         for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
             let line = line.with_context(|| {
                 format!("reading line {} of journal {}", n + 1, self.path.display())
@@ -355,6 +356,7 @@ impl<'a> Journal<'a> {
             return Ok(false);
         }
         let newest_good = read.entries.iter().rev().find(|e| e.is_good());
+        // Keep all unresolved entries: dropping one loses the ability to reconcile its run.
         let kept: Vec<&Entry> = read
             .entries
             .iter()

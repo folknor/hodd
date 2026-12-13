@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "host": "db",
   "run_id": "r",
   "log": "runs/r/hodd.log",
@@ -67,6 +67,7 @@
   "unresolved_runs": [
     "u"
   ],
+  "omitted_unresolved_runs": 3,
   "last_success": {
     "time": "2026-01-01T00:00:00Z",
     "snapshot_id": "last"

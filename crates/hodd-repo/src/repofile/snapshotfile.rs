@@ -4,7 +4,6 @@ use std::{
     fmt::{self, Display},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, PoisonError},
 };
 
 use jiff::ZonedDateTime;
@@ -18,7 +17,6 @@ use crate::{
     },
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
-    parallelism::METADATA_READS,
     repofile::{RepoFile, impl_repofile},
 };
 
@@ -34,12 +32,14 @@ pub enum SnapshotFileErrorKind {
 
 pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
 
-/// Every snapshot file in a repository, read.
+const MAX_UNREADABLE_SAMPLES: usize = 20;
+
+/// Every readable snapshot file in a repository, with sampled read diagnostics.
 ///
 /// A file whose bytes are bad (they do not hash to the id, or cannot be decrypted,
 /// decompressed or parsed) or that is refused for its size (longer than its listed size
-/// or the snapshot stored-size ceiling, possibly before any byte was read) is listed in
-/// `unreadable` instead of failing the listing, so one such file does not hide the
+/// or the snapshot stored-size ceiling, possibly before any byte was read) is counted as
+/// unreadable instead of failing the listing, so one such file does not hide the
 /// others. A file that could not be read
 /// at all fails the listing: a failing backend says nothing about the file, and reading
 /// on through it would only spend the time of every remaining read.
@@ -50,8 +50,10 @@ pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
 pub struct SnapshotListing {
     /// The snapshots read, in no particular order.
     pub snapshots: Vec<SnapshotFile>,
-    /// The files found bad or refused for their size, with the reason.
+    /// Sample of files found bad or refused for their size, with the reason.
     pub unreadable: Vec<(SnapshotId, Box<RusticError>)>,
+    /// Additional unreadable files beyond the sample.
+    pub omitted_unreadable: usize,
 }
 
 impl SnapshotListing {
@@ -59,7 +61,7 @@ impl SnapshotListing {
     /// `snapshots` was not in the repository when it was listed.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.unreadable.is_empty()
+        self.unreadable.is_empty() && self.omitted_unreadable == 0
     }
 }
 
@@ -535,74 +537,21 @@ impl SnapshotFile {
     /// # Errors
     ///
     /// * If the snapshot files could not be listed.
-    /// * If a snapshot file could not be read (as opposed to found bad or refused for its
-    ///   size). Reads
-    ///   not yet started are then skipped.
+    /// * If a snapshot file could not be read. The reader stops claiming more files
+    ///   when the listing receives the failure.
     pub(crate) fn list_all<B: DecryptReadBackend>(be: &B) -> RusticResult<SnapshotListing> {
-        // Each read is bounded by its listed size, as in `stream_all`.
-        let ids = be.list_with_size(FileType::Snapshot)?;
-        // Synchronous, so every listed id has an outcome (a panic in a read propagates).
-        // Its own workers rather than a shared pool, so a paused stream elsewhere cannot
-        // hold the threads this needs (see `METADATA_READS`).
-        let workers = METADATA_READS.min(ids.len()).max(1);
-        let mut slots: Vec<Option<ListedFile<SnapshotId, Self>>> = Vec::new();
-        slots.resize_with(ids.len(), || None);
-        // The queue and the first read failure share a lock: no read is claimed after
-        // the failure is recorded, while reads claimed before it finish.
-        let work = Mutex::new((ids.into_iter().enumerate(), None::<Box<RusticError>>));
-        let worker = || {
-            let mut done = Vec::new();
-            loop {
-                let next = {
-                    let mut work = work.lock().unwrap_or_else(PoisonError::into_inner);
-                    if work.1.is_some() {
-                        break;
-                    }
-                    work.0.next()
-                };
-                let Some((pos, (id, size))) = next else { break };
-                let id = SnapshotId::from(id);
-                let res = be.read_listed::<Self>(id, size);
-                match res {
-                    Ok(file) => done.push((pos, file)),
-                    Err(err) => {
-                        let err = RusticError::with_source(
-                            ErrorKind::Backend,
-                            "Could not read snapshot file {id}.",
-                            err,
-                        )
-                        .attach_context("id", id.to_hex().as_str());
-                        _ = work
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .1
-                            .get_or_insert(err);
-                        break;
-                    }
-                }
-            }
-            done
-        };
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
-            for handle in handles {
-                let done = handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (pos, file) in done {
-                    slots[pos] = Some(file);
-                }
-            }
-        });
-        if let Some(err) = work.into_inner().unwrap_or_else(PoisonError::into_inner).1 {
-            return Err(err);
-        }
+        // Retain all readable snapshots because reconciliation and the sorted CLI listing need them.
         let mut listing = SnapshotListing::default();
-        // in listing order, as each slot was filled by its own id
-        for file in slots.into_iter().flatten() {
-            match file {
+        for file in be.stream_all::<Self>()? {
+            match file? {
                 ListedFile::Read(id, snap) => listing.snapshots.push(Self::set_id((id, snap))),
-                ListedFile::Unreadable(id, err) => listing.unreadable.push((id, err)),
+                ListedFile::Unreadable(id, err) => {
+                    if listing.unreadable.len() < MAX_UNREADABLE_SAMPLES {
+                        listing.unreadable.push((id, err));
+                    } else {
+                        listing.omitted_unreadable += 1;
+                    }
+                }
             }
         }
         Ok(listing)
@@ -942,6 +891,23 @@ mod tests {
             "{}",
             err.display_log()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn list_all_counts_unreadable_files_beyond_the_sample() -> Result<()> {
+        let key = Key::new()?;
+        let files = (0..MAX_UNREADABLE_SAMPLES + 3)
+            .map(|i| {
+                let bytes = Bytes::copy_from_slice(&i.to_le_bytes());
+                (hash(&bytes), bytes)
+            })
+            .collect();
+        let be = listing_backend(key, files, None, None);
+        let listing = SnapshotFile::list_all(&be)?;
+        assert!(!listing.is_complete());
+        assert_eq!(listing.unreadable.len(), MAX_UNREADABLE_SAMPLES);
+        assert_eq!(listing.omitted_unreadable, 3);
         Ok(())
     }
 

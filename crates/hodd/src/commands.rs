@@ -229,10 +229,11 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
     let listing = repo
         .get_all_snapshots()
         .map_err(|e| anyhow!(e.display_log()))?;
+    let complete = listing.is_complete();
     let mut snaps = listing.snapshots;
     snaps.sort_by_key(|s| s.time.timestamp());
     report::snapshots(&snaps, json)?;
-    // The readable ones are printed; the damaged ones are named and fail the command.
+    // The readable ones are printed; unreadable files fail the command.
     for (id, e) in &listing.unreadable {
         log::error!(
             "snapshot file {} is unreadable: {}",
@@ -240,11 +241,13 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
             e.display_log()
         );
     }
-    Ok(if listing.unreadable.is_empty() {
-        Exit::Ok
-    } else {
-        Exit::Fatal
-    })
+    if listing.omitted_unreadable != 0 {
+        log::error!(
+            "{} additional snapshot file(s) unreadable",
+            listing.omitted_unreadable
+        );
+    }
+    Ok(if complete { Exit::Ok } else { Exit::Fatal })
 }
 
 /// Creates a snapshot set for the configured roots with the configured writer policy,

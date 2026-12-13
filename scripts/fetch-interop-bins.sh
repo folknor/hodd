@@ -81,3 +81,17 @@ mv -f "$scratch/$restic_binary" "$bin/$restic_binary"
 fetch_asset restic/rest-server "$REST_SERVER_VERSION" "$rest_server_asset" \
     "$REST_SERVER_LINUX_AMD64_SHA256" "$bin/$rest_server_asset" "$scratch/rest-server"
 tar -xzf "$bin/$rest_server_asset" -C "$bin"
+
+# Prune old Linux assets only after both pinned releases are ready.
+for old in "$bin"/restic_*_linux_amd64 "$bin"/restic_*_linux_amd64.bz2 \
+    "$bin"/rest-server_*_linux_amd64 "$bin"/rest-server_*_linux_amd64.tar.gz; do
+    name=${old##*/}
+    case "$name" in
+        "$restic_asset" | "$restic_binary" | "$rest_server_asset" | "${rest_server_asset%.tar.gz}")
+            continue
+            ;;
+    esac
+    if printf '%s\n' "$name" | grep -Eq '^(restic_[0-9]+\.[0-9]+\.[0-9]+_linux_amd64(\.bz2)?|rest-server_[0-9]+\.[0-9]+\.[0-9]+_linux_amd64(\.tar\.gz)?)$'; then
+        rm -rf -- "$old"
+    fi
+done

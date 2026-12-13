@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use hodd_repo::{
-    BackupDiagnostics, BackupOptions, Id, IndexedIdsStatus, Repository, SnapshotOptions,
-    SourceStage,
+    ArchiveCancellation, BackupDiagnostics, BackupOptions, Id, IndexedIdsStatus, Repository,
+    SnapshotOptions, SourceStage,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
 use hodd_source::{LiveResolver, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind};
@@ -146,36 +146,72 @@ impl Resolver for AnyResolver {
     }
 }
 
-/// Set once a protocol write has failed and been logged.
-static SEND_FAILED: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct SupervisorOutput {
+    // An archive failure also stops the pipeline, but can still be reported.
+    failed: AtomicBool,
+    cancellation: ArchiveCancellation,
+}
 
-/// Best-effort diagnostics stop writing once a previous send failed.
+impl SupervisorOutput {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn send(
+        &self,
+        message: &Msg,
+        write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), ReportError> {
+        let line = serde_json::to_string(message)
+            .map_err(|e| ReportError::Frame(std::io::Error::other(e)))?;
+        if line.len() > crate::protocol::FRAME_MAX {
+            return Err(ReportError::Frame(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "worker message exceeds {} bytes",
+                    crate::protocol::FRAME_MAX
+                ),
+            )));
+        }
+        self.write(line.as_bytes(), write)
+    }
+
+    fn write(
+        &self,
+        line: &[u8],
+        write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), ReportError> {
+        write(line).map_err(|e| {
+            self.cancellation.cancel();
+            if !self.failed.swap(true, Ordering::Relaxed) {
+                log::error!("writing to the supervisor: {e}; later reports may be lost");
+            }
+            ReportError::Write
+        })
+    }
+}
+
+#[derive(Debug)]
+enum ReportError {
+    Frame(std::io::Error),
+    // The output has already logged the transport failure.
+    Write,
+}
+
+static SUPERVISOR_OUTPUT: LazyLock<SupervisorOutput> = LazyLock::new(SupervisorOutput::default);
+
+/// Best-effort diagnostics stop writing after a transport failure.
 fn send(m: &Msg) {
-    if !SEND_FAILED.load(Ordering::Relaxed)
-        && let Err(e) = send_checked(m)
+    if !SUPERVISOR_OUTPUT.failed()
+        && let Err(ReportError::Frame(e)) = send_checked(m)
     {
-        log_send_failure(&e);
+        log::error!("encoding a message to the supervisor: {e}");
     }
 }
 
-fn log_send_failure(e: &std::io::Error) {
-    if !SEND_FAILED.swap(true, Ordering::Relaxed) {
-        log::error!("writing to the supervisor: {e}; later reports may be lost");
-    }
-}
-
-fn send_checked(m: &Msg) -> std::io::Result<()> {
-    let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
-    if line.len() > crate::protocol::FRAME_MAX {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "worker message exceeds {} bytes",
-                crate::protocol::FRAME_MAX
-            ),
-        ));
-    }
-    write_stdout(line.as_bytes())
+fn send_checked(m: &Msg) -> Result<(), ReportError> {
+    SUPERVISOR_OUTPUT.send(m, write_stdout)
 }
 
 #[expect(
@@ -237,7 +273,9 @@ fn report_fatal(message: String) -> Exit {
         message: bounded(message, MESSAGE_BYTES),
     };
     if let Err(e) = send_checked(&msg) {
-        log_send_failure(&e);
+        if let ReportError::Frame(e) = e {
+            log::error!("encoding a fatal report to the supervisor: {e}");
+        }
         if let Msg::Fatal { message } = msg {
             log::error!("{message}");
         }
@@ -246,11 +284,9 @@ fn report_fatal(message: String) -> Exit {
 }
 
 fn greet() -> bool {
-    if let Err(e) = write_stdout(greeting().as_bytes()) {
-        log_send_failure(&e);
-        return false;
-    }
-    true
+    SUPERVISOR_OUTPUT
+        .write(greeting().as_bytes(), write_stdout)
+        .is_ok()
 }
 
 /// `seams` were read at process start, so a bad one never reaches here.
@@ -405,7 +441,9 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             }
         }
     };
-    let opts = BackupOptions::default().dry_run(job.dry_run);
+    let opts = BackupOptions::default()
+        .dry_run(job.dry_run)
+        .cancellation(SUPERVISOR_OUTPUT.cancellation.clone());
     // The backup bench's report counts this archive's source work.
     let source_work = std::sync::Arc::new(hodd_repo::SourceWork::default());
     let opts = if seams.bench_report.is_some() {
@@ -420,11 +458,13 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // `started` is the publication boundary: the supervisor records `commit = not` only
     // for a run whose whole output it read without this line, so nothing that can POST a
     // snapshot may come before it, and the archive must not run unless it was written.
-    if SEND_FAILED.load(Ordering::Relaxed) {
+    if SUPERVISOR_OUTPUT.failed() {
         return Exit::Fatal;
     }
     if let Err(e) = send_checked(&Msg::Started {}) {
-        log::error!("reporting the start of the walk: {e}");
+        if let ReportError::Frame(e) = e {
+            log::error!("reporting the start of the walk: {e}");
+        }
         return Exit::Fatal;
     }
     if let Err(e) = seams.hang(seams::HangPoint::AfterStarted) {
@@ -461,10 +501,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             snapshot_id: id.clone(),
         })
     {
-        log_send_failure(&e);
+        if let ReportError::Frame(e) = e {
+            log::error!("reporting the committed snapshot: {e}");
+        }
         return Exit::Fatal;
     }
-    if SEND_FAILED.load(Ordering::Relaxed) {
+    if SUPERVISOR_OUTPUT.failed() {
         return Exit::Fatal;
     }
 
@@ -508,14 +550,11 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     }
     // The supervisor settles the commit from what it read; a worker whose result was not
     // written does not claim success.
-    if let Err(e) = send_checked(&Msg::Result(result)) {
-        if e.kind() == std::io::ErrorKind::InvalidData {
-            return report_fatal(format!("reporting the worker result: {e}"));
-        }
-        log_send_failure(&e);
-        return Exit::Fatal;
+    match send_checked(&Msg::Result(result)) {
+        Ok(()) => Exit::Ok,
+        Err(ReportError::Frame(e)) => report_fatal(format!("reporting the worker result: {e}")),
+        Err(ReportError::Write) => Exit::Fatal,
     }
-    Exit::Ok
 }
 
 fn build_result(
@@ -663,6 +702,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn oversized_report_does_not_stop_the_archive() {
+        let output = SupervisorOutput::default();
+        let Err(error) = output.send(
+            &Msg::Warning {
+                message: "x".repeat(crate::protocol::FRAME_MAX),
+            },
+            |_| panic!("oversized frame reached stdout"),
+        ) else {
+            panic!("oversized report was accepted");
+        };
+        assert!(
+            matches!(error, ReportError::Frame(e) if e.kind() == std::io::ErrorKind::InvalidData)
+        );
+        assert!(!output.failed());
+        assert!(!output.cancellation.is_cancelled());
+        assert!(output.send(&Msg::Started {}, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn failed_protocol_write_cancels_the_archive() {
+        let output = SupervisorOutput::default();
+        let cancel = output.cancellation.clone();
+        let result = output.send(&Msg::Started {}, |_| {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        });
+        assert!(matches!(result, Err(ReportError::Write)));
+        assert!(output.failed());
+        assert!(cancel.is_cancelled());
+    }
 
     struct ChangedFiles;
 

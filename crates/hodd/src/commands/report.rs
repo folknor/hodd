@@ -87,6 +87,9 @@ fn write_status<W: Write>(out: &mut W, st: &Status, as_json: bool) -> Result<()>
     for r in &st.unresolved_runs {
         writeln!(out, "unresolved {r}")?;
     }
+    if st.omitted_unresolved_runs != 0 {
+        writeln!(out, "unresolved {} more run(s)", st.omitted_unresolved_runs)?;
+    }
     Ok(())
 }
 
@@ -358,6 +361,7 @@ mod tests {
             },
         ];
         status.unresolved_runs.push("previous-run".into());
+        status.omitted_unresolved_runs = 2;
 
         let mut output = Vec::new();
         write_status(&mut output, &status, false)?;
@@ -373,6 +377,7 @@ mod tests {
                 "warning    delayed\n",
                 "hook log   post (none: no output file was created)\n",
                 "unresolved previous-run\n",
+                "unresolved 2 more run(s)\n",
             )
         );
         Ok(())

@@ -203,3 +203,10 @@ has run on Windows yet, and short-name and link spellings of `-Stage` are still 
 `is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
 checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
 unproven. (vss, windows-scripts)
+
+## DEF-230 - A snapshot read failure during listing no longer names the snapshot
+
+`SnapshotFile::list_all` now decodes through the shared metadata stream, whose error arm carries
+no id, so a backend read failure while listing snapshots lost the old "Could not read snapshot
+file {id}" context: the operator sees the I/O error but not which snapshot file. Threading the id
+through the listed stream's errors restores it. (found reviewing the bounded snapshot listing)

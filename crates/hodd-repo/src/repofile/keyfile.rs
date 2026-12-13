@@ -30,6 +30,9 @@ pub const KEY_FILES_UNUSABLE: ErrorCode = ErrorCode::KeyFilesUnusable;
 /// belong to another repository (e.g. strays of an interrupted `init`).
 pub const CONFIG_UNDER_NO_KEY: ErrorCode = ErrorCode::ConfigUnderNoKey;
 
+// Each attempt has its own scrypt ceiling and its own bounded file read.
+const MAX_KEY_FILES_PER_OPEN: usize = 16;
+
 pub(super) mod constants {
     /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p)` bytes.
     ///
@@ -423,7 +426,7 @@ impl KeyFilePayload {
 /// Finds the key that opens the repository: a key file the password opens whose master key
 /// authenticates `config` (the stored config file).
 ///
-/// Every listed key file is considered, not only the first one the password opens: a
+/// Up to 16 listed key files are considered, until one authenticates the config. A
 /// stray key (left by an interrupted or losing `init` of an older version, or written by
 /// another tool) can hold another master key. Key files are read checked against their id
 /// (as restic does), with their listed size as a ceiling, itself capped by a fixed key-file
@@ -437,7 +440,7 @@ impl KeyFilePayload {
 /// # Errors
 ///
 /// * If `config` cannot be a ciphertext (too short, zero nonce).
-/// * If listing or reading key files fails.
+/// * If listing or reading key files fails, or the search reaches its per-open limit.
 /// * If the password opens key files but `config` authenticates under none of them (code
 ///   [`CONFIG_UNDER_NO_KEY`]), naming them and every unusable key file.
 /// * If there are no key files, or no key opened and some key files are unusable (code
@@ -454,7 +457,7 @@ pub(crate) fn find_key<B: ReadBackend>(
     // key files passed over, with why
     let mut findings: Vec<(Id, String)> = Vec::new();
     let mut opened_wrong_master = false;
-    for (id, size) in &listed {
+    for (id, size) in listed.iter().take(MAX_KEY_FILES_PER_OPEN) {
         let unwrapped = match read_key_file(be, id, *size)? {
             Ok((keyfile, _)) => keyfile.unwrap_master_key(passwd)?,
             Err(problem) => Unwrapped::Unusable(problem),
@@ -484,6 +487,20 @@ pub(crate) fn find_key<B: ReadBackend>(
     }
 
     let findings_text = format_passed_over_keys(&findings);
+    if listed.len() > MAX_KEY_FILES_PER_OPEN {
+        return Err(RusticError::new(
+            ErrorKind::Key,
+            "The key search stopped after {limit} files, leaving {omitted} untried. \
+             The password may be right.{findings}",
+        )
+        .attach_context("limit", MAX_KEY_FILES_PER_OPEN.to_string())
+        .attach_context(
+            "omitted",
+            (listed.len() - MAX_KEY_FILES_PER_OPEN).to_string(),
+        )
+        .attach_context("findings", findings_text)
+        .attach_error_code(KEY_FILES_UNUSABLE));
+    }
     if opened_wrong_master {
         return Err(RusticError::new(
             ErrorKind::Key,
@@ -752,6 +769,33 @@ mod tests {
                 "{problem}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn key_search_reports_untried_files_without_rejecting_password() -> anyhow::Result<()> {
+        let master = Key::new()?;
+        let config = master.encrypt_data(b"{}")?;
+        let mut listed = Vec::new();
+        let mut wrong_keys = std::collections::HashMap::new();
+        for _ in 0..MAX_KEY_FILES_PER_OPEN {
+            let bytes = Bytes::from(serde_json::to_vec(&keyfile(&master, "other")?)?);
+            let id = hash(&bytes);
+            listed.push((id, u32::try_from(bytes.len())?));
+            _ = wrong_keys.insert(id, bytes);
+        }
+        let right = serde_json::to_vec(&keyfile(&master, "pw")?)?;
+        listed.push((hash(&right), u32::try_from(right.len())?));
+        let be = ScriptedBackend::new(move |call| match *call {
+            Call::List(FileType::Key) => Ok(Reply::List(listed.clone())),
+            Call::Read(FileType::Key, id, _) => Ok(Reply::Bytes(wrong_keys[&id].clone())),
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(MAX_KEY_FILES_PER_OPEN + 1);
+
+        let err = find_key(&be, &"pw", &config).unwrap_err();
+        assert!(err.is_code(KEY_FILES_UNUSABLE));
+        assert_eq!(err.context_value("omitted"), Some("1"));
         Ok(())
     }
 

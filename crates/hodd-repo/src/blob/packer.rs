@@ -153,6 +153,26 @@ impl PackSizer {
     }
 }
 
+/// A cloneable stop signal for one archive.
+///
+/// Pass a clone to [`crate::BackupOptions::cancellation`] and call [`Self::cancel`]
+/// from any thread to request a cooperative stop. Use a fresh handle for each archive.
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveCancellation(Arc<AtomicBool>);
+
+impl ArchiveCancellation {
+    /// Requests a stop.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a stop has been requested, including by an archive failure.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// The stop signal of one backup, shared by its packers, its file archiver and its
 /// archive loop.
 ///
@@ -163,15 +183,15 @@ impl PackSizer {
 /// stopped stage returns [`Cancelled`] or [`Cancel::stopped`]). The backup returns the
 /// recorded cause ([`Cancel::take_cause`]) once every stage has been joined.
 ///
-/// It also carries the backup's observer, if any ([`Cancel::observed`]): every stage
+/// It also carries the backup's observer, if any ([`Cancel::with_cancellation`]): every stage
 /// that holds the stop signal reports to the same one.
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Arc<CancelState>);
 
 #[derive(Default)]
 struct CancelState {
-    /// Set once a cause is recorded or a thread is unwinding.
-    flag: AtomicBool,
+    /// Shared with an external caller when cancellation is enabled.
+    flag: ArchiveCancellation,
     /// The first recorded error.
     cause: Mutex<Option<Box<RusticError>>>,
     /// The backup's observer.
@@ -179,18 +199,27 @@ struct CancelState {
 }
 
 /// The message of [`Cancel::stopped`].
-const STOPPED: &str = "The backup was stopped by an earlier error.";
+const STOPPED: &str = "The backup was cancelled.";
 
-/// A stage stopped because the backup was cancelled; the cause is in its [`Cancel`].
+/// A stage stopped because the backup was cancelled. Fatal causes are recorded in [`Cancel`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cancelled;
 
 impl Cancel {
     /// A stop signal for a backup watched by `observer`; `None` watches nothing.
+    #[cfg(any(test, feature = "verify-pipelines", feature = "bench-harness"))]
     pub(crate) fn observed(observer: Option<Arc<dyn Observer>>) -> Self {
+        Self::with_cancellation(observer, ArchiveCancellation::default())
+    }
+
+    pub(crate) fn with_cancellation(
+        observer: Option<Arc<dyn Observer>>,
+        flag: ArchiveCancellation,
+    ) -> Self {
         Self(Arc::new(CancelState {
+            flag,
             observer,
-            ..CancelState::default()
+            cause: Mutex::default(),
         }))
     }
 
@@ -202,12 +231,12 @@ impl Cancel {
     /// The joining thread resumes the panic. Stop other stages without
     /// manufacturing a backup error or replacing a recorded cause.
     pub(crate) fn stop_for_panic(&self) {
-        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.flag.cancel();
     }
 
     /// Whether the backup has been stopped.
     pub(crate) fn is_set(&self) -> bool {
-        let stopped = self.0.flag.load(Ordering::SeqCst);
+        let stopped = self.0.flag.is_cancelled();
         if stopped && let Some(observer) = self.observer() {
             observer.cancel_observed(Instant::now());
         }
@@ -236,8 +265,8 @@ impl Cancel {
         if let (Some(at), Some(observer)) = (recorded, self.observer()) {
             observer.cancel_recorded(at);
         }
-        // after the cause: whoever sees the flag finds the cause
-        self.0.flag.store(true, Ordering::SeqCst);
+        // Publish this stop after recording the cause.
+        self.0.flag.cancel();
     }
 
     /// Records `err` (see [`Cancel::fail`]) and returns the error a stopped stage returns.

@@ -692,6 +692,27 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     run.finish(exit)
 }
 
+fn unresolved_run_sample(entries: &[Entry], current: &str) -> (Vec<String>, usize) {
+    use status::limits::{MAX_UNRESOLVED_RUNS, UNRESOLVED_RUN_ID_BYTES};
+
+    let mut unresolved = entries
+        .iter()
+        .filter(|e| e.is_unresolved() && e.run_id != current);
+    let sample = unresolved
+        .by_ref()
+        .take(MAX_UNRESOLVED_RUNS)
+        .map(|e| {
+            if e.run_id.len() <= UNRESOLVED_RUN_ID_BYTES {
+                e.run_id.clone()
+            } else {
+                let end = e.run_id.floor_char_boundary(UNRESOLVED_RUN_ID_BYTES - 3);
+                format!("{}...", &e.run_id[..end])
+            }
+        })
+        .collect();
+    (sample, unresolved.count())
+}
+
 fn reconciled_entry(listing: &SnapshotListing, host: &str, id: &str) -> Option<Entry> {
     let tag = run_tag(id);
     let found = listing
@@ -887,6 +908,12 @@ impl Run<'_> {
                                 "snapshot file {} is unreadable, left out of the listing: {}",
                                 id.to_hex().as_str(),
                                 e.display_log()
+                            ));
+                        }
+                        if s.omitted_unreadable != 0 {
+                            self.diagnostics.warn(format!(
+                                "{} additional snapshot file(s) unreadable",
+                                s.omitted_unreadable
                             ));
                         }
                         Some(s)
@@ -1818,12 +1845,8 @@ impl Run<'_> {
                 time: e.time,
                 snapshot_id: e.snapshot_id.clone(),
             });
-        let unresolved_runs = self
-            .entries
-            .iter()
-            .filter(|e| e.is_unresolved() && e.run_id != self.run_id)
-            .map(|e| e.run_id.clone())
-            .collect();
+        let (unresolved_runs, omitted_unresolved_runs) =
+            unresolved_run_sample(&self.entries, &self.run_id);
         let result = self.result.take().unwrap_or_default();
         // Only failures before this point can reach status; later lines (housekeeping,
         // the final record) are written after it.
@@ -1860,6 +1883,7 @@ impl Run<'_> {
         st.hooks = self.hooks;
         st.artifacts = result.artifacts;
         st.unresolved_runs = unresolved_runs;
+        st.omitted_unresolved_runs = omitted_unresolved_runs;
         st.last_success = last_success;
         st.repository_id = match self.repositories.as_slice() {
             [id] => Some(id.clone()),
@@ -2306,7 +2330,7 @@ mod tests {
             .to_snapshot()?;
         let mut listing = SnapshotListing {
             snapshots: vec![wrong_host],
-            unreadable: Vec::new(),
+            ..SnapshotListing::default()
         };
         let entry = reconciled_entry(&listing, "local", run).expect("complete listing");
         assert_eq!(entry.state, State::Not);
@@ -2324,6 +2348,26 @@ mod tests {
         assert_eq!(entry.time, expected_time);
         assert!(entry.reconciled);
         Ok(())
+    }
+
+    #[test]
+    fn unresolved_run_sample_bounds_count_and_id_bytes() {
+        use status::limits::{MAX_UNRESOLVED_RUNS, UNRESOLVED_RUN_ID_BYTES};
+
+        let mut entries = vec![
+            Entry::new("current", State::Started),
+            Entry::new("closed", State::Not),
+            Entry::new(&"\u{1f600}".repeat(UNRESOLVED_RUN_ID_BYTES), State::Started),
+        ];
+        entries.extend(
+            (1..MAX_UNRESOLVED_RUNS + 3).map(|i| Entry::new(&format!("run-{i}"), State::Started)),
+        );
+        let (sample, omitted) = unresolved_run_sample(&entries, "current");
+        assert_eq!(sample.len(), MAX_UNRESOLVED_RUNS);
+        assert!(sample[0].len() <= UNRESOLVED_RUN_ID_BYTES);
+        assert!(sample[0].ends_with("..."));
+        assert_eq!(sample[1], "run-1");
+        assert_eq!(omitted, 3);
     }
 
     #[test]

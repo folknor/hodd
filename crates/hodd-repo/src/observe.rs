@@ -1,7 +1,7 @@
 //! The backup pipeline's observation seam.
 //!
 //! One observer is attached to one archive, carried in the archive's [`Cancel`] state
-//! (`Cancel::observed`), so every stage that can stop the backup can also report to it.
+//! (`Cancel::with_cancellation`), so every stage that can stop the backup can also report to it.
 //! The shipped backup attaches none: each hook is one `Option` check. The benchmark
 //! (`bench`) and the parity verifier (`verify`) attach their own implementations per
 //! archive, so neither needs process-global or thread-local state, and the production

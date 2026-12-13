@@ -94,10 +94,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   that is zeroized when its last owner drops; key generation and scrypt write straight
   into it. Key-file plaintext and base64 buffers are zeroized, and AES, CTR and Poly1305
   state is scoped to each operation. The on-disk key format is unchanged.
-- `open` reads the config once and tries every key file the password opens until one
-  holds the master key the config authenticates under, instead of the first key the
-  password opens. Key files that cannot be used whatever the password (misnamed, not
-  JSON, a key derivation function other than scrypt, a salt other than 64 bytes, `N` not
+- `open` reads the config once and tries up to 16 listed key files until one holds
+  the master key the config authenticates under. If none of those does and the limit
+  left keys untried, the search reports C006 and the untried count. Key files that
+  cannot be used whatever the password (misnamed, not JSON, a key derivation function other than scrypt, a salt other than 64 bytes, `N` not
   a power of two above 1, scrypt parameters beyond hodd's limits, data too short or with
   a zero nonce, or a master key whose parts have the wrong length or are all zero) are
   skipped and reported, not fatal and not panics. If none opens: C007 when the password
@@ -257,7 +257,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   reads (`get_snapshot` takes no ceiling from its caller), index and snapshot
   enumeration and the password key search. A listed size can only tighten it.
   Enumeration lists sizes and bounds each read by them; a file over its bound is
-  reported as unreadable rather than ending a snapshot listing. Metadata saves and
+  reported as unreadable rather than ending a snapshot listing. Snapshot listing
+  uses the metadata decode budget, keeps every readable snapshot, and retains up to
+  20 unreadable-file diagnostics with a count of the remainder. Metadata saves and
   `init`'s key and config enforce the same ceiling before publishing, so whatever hodd
   writes it also reads back. The key search reports keys over either bound through
   the same path as other unusable keys. The default `read_full_into` buffers a bounded
@@ -464,6 +466,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
   snapshot after a stop (it does save the index, as above). Reads already under way finish before the archive returns the
   fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`).
+  `BackupOptions::cancellation` takes a public `ArchiveCancellation` handle that sets
+  the same flag from outside, checked before the archive starts and again after the
+  index is saved, before the snapshot write.
 - The pipeline uses scoped threads and bounded standard library channels.
   In `pipeline.rs`, each file reader or compressor
   reserves one slot before pulling input and announces it in input order.
@@ -492,8 +497,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   that closes a directory it never opened stops the backup with an internal error.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   The pack and index ages are checked on admission, not by a timer. The summary's
-  `backup_duration` (from `Archiver::new`) and `total_duration` (from the start of the
-  archive operation, a new `started` argument of `Archiver::new`) are monotonic elapsed
+  `backup_duration` (from `Archiver::with_cancel`) and `total_duration` (from the start
+  of the archive operation, a new `started` argument of `Archiver::with_cancel`) are monotonic elapsed
   times, not differences of wall-clock readings; `total_duration` is no longer measured
   from the snapshot `time`.
   Source iterators return scan failures with a required logical path, which the

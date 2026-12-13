@@ -308,6 +308,17 @@ try {
     } finally {
         Stop-Transcript | Out-Null
         Compress-Archive -LiteralPath $logs -DestinationPath $zip
+        if (-not $script:failed) {
+            try {
+                # Keep the diagnostic zip under the private ACL and remove the scratch state and credentials.
+                Get-ChildItem -LiteralPath $work -Force |
+                    Where-Object { $_.FullName -ne $zip } |
+                    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+            } catch {
+                $script:failed = $true
+                Write-Host "FAIL clean smoke scratch - $_"
+            }
+        }
         Write-Host "Diagnostic zip $zip"
         Write-Warning 'Review the diagnostic zip before sharing. Status and events can contain host labels and sensitive paths.'
     }

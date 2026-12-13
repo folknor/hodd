@@ -19,7 +19,7 @@
 //! User globs that require a literal separator at the end are rejected. To exclude a
 //! directory and prune its contents, write its path without the trailing separator.
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
 use serde::{Deserialize, Serialize};
@@ -595,8 +595,11 @@ impl ExcludeHostPaths {
             rejected,
         );
         let mut roots = Vec::new();
+        let mut seen = HashSet::new();
         if let Some(dir) = default {
-            roots.push(format!(r"{}\*", escape_glob(dir, true)));
+            let wildcard = format!(r"{}\*", escape_glob(dir, true));
+            _ = seen.insert(wildcard.clone());
+            roots.push(wildcard);
         }
         for path in &self.profile_image_paths {
             let Some(dir) = checked_anchor("ProfileImagePath", Some(path), rejected) else {
@@ -608,7 +611,7 @@ impl ExcludeHostPaths {
                 continue;
             }
             let escaped = escape_glob(dir, true);
-            if !roots.contains(&escaped) {
+            if seen.insert(escaped.clone()) {
                 roots.push(escaped);
             }
         }
@@ -785,6 +788,7 @@ fn expand_preset(
 ) -> Option<Vec<String>> {
     let preset = PRESETS.iter().find(|preset| preset.name == name)?;
     let mut globs: Vec<_> = preset.globs.iter().map(|&glob| glob.to_owned()).collect();
+    // Retain every relocated profile's rules so its excluded paths still match.
     for dir in (preset.host_roots)(host_paths, rejected) {
         globs.extend(
             preset

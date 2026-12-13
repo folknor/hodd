@@ -519,7 +519,7 @@ impl Repository<IndexedIdsStatus> {
     /// # Errors
     ///
     /// * An invalid-input error if `src` declares no roots ([`ReadSource::roots`]).
-    /// * The first fatal error of the backup.
+    /// * The first fatal error of the backup, or [`ErrorKind::Stopped`] on cancellation.
     ///
     /// Skipped entries and changed file lengths go to `diagnostics`. Check the returned
     /// summary for the source error count and unrepaired trees.

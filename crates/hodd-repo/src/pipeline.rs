@@ -179,6 +179,23 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn external_cancellation_stops_pipeline_admission() {
+        let cancellation = crate::ArchiveCancellation::default();
+        let cancel = Cancel::with_cancellation(None, cancellation.clone());
+        let pulls = AtomicUsize::new(0);
+        let input = (0..10).inspect(|_| {
+            _ = pulls.fetch_add(1, Ordering::SeqCst);
+            cancellation.cancel();
+        });
+        run(&cancel, None, |pipeline| {
+            let workers = NonZeroUsize::MIN;
+            let mut output = pipeline.ordered_map(input, workers, identity, identity);
+            assert_eq!(output.next(), None);
+        });
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn stalled_head_holds_the_entire_window() -> Result<()> {
         let pulls = AtomicUsize::new(0);
         let input = (0..100).inspect(|_| {

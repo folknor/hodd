@@ -54,7 +54,7 @@ pub(crate) struct Parallelism {
 impl Parallelism {
     /// The values for this host, computed and logged on first use. Read only by the
     /// public backup entry and the bench: the pipeline itself takes its widths as an
-    /// argument of `Archiver::new`, so tests and the verifier pin a host size instead of
+    /// argument of `Archiver::with_cancel`, so tests and the verifier pin a host size instead of
     /// running at whatever the machine has.
     pub(crate) fn host() -> Self {
         static HOST: OnceLock<Parallelism> = OnceLock::new();

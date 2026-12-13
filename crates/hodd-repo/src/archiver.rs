@@ -4,15 +4,12 @@ pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
 use std::num::NonZeroUsize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::{
     DataId,
-    observe::{Observer, Stage, Work},
+    observe::{Stage, Work},
     parallelism::Parallelism,
 };
 
@@ -161,6 +158,31 @@ pub(crate) struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
 }
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
+    /// Creates an observed archiver for the pipeline benchmark.
+    #[cfg(feature = "bench-harness")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        be: BE,
+        index: &'a I,
+        config: &RepoConfig,
+        parent: Parent,
+        snap: SnapshotFile,
+        started: Instant,
+        observer: Option<std::sync::Arc<dyn crate::observe::Observer>>,
+        widths: Parallelism,
+    ) -> RusticResult<Self> {
+        Self::with_cancel(
+            be,
+            index,
+            config,
+            parent,
+            snap,
+            started,
+            Cancel::observed(observer),
+            widths,
+        )
+    }
+
     /// Creates a new `Archiver`.
     ///
     /// # Arguments
@@ -171,7 +193,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
     /// * `started` - When the archive operation began, the origin of `total_duration`.
-    /// * `observer` - Watches this archive's pipeline; `None` for an unobserved backup.
+    /// * `cancel` - The archive stop signal and its optional observer.
     /// * `widths` - The file readers and both packers' compressors. The public backup
     ///   entry passes [`Parallelism::host`]; tests and the verifier pin a host size.
     ///
@@ -180,14 +202,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * If the repository chunker parameters are unsupported or a packer thread
     ///   could not start.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn with_cancel(
         be: BE,
         index: &'a I,
         config: &RepoConfig,
         parent: Parent,
         mut snap: SnapshotFile,
         started: Instant,
-        observer: Option<Arc<dyn Observer>>,
+        cancel: Cancel,
         widths: Parallelism,
     ) -> RusticResult<Self> {
         let chunker = config.chunker().for_backup()?;
@@ -196,7 +218,6 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         summary.backup_start = crate::repofile::snapshotfile::now_utc();
         let backup_started = Instant::now();
 
-        let cancel = Cancel::observed(observer);
         let file_archiver = FileArchiver::new(
             be.clone(),
             index,
@@ -413,7 +434,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let error_count = AtomicU64::new(0);
         let cancel = self.cancel.clone();
 
-        let walked = self.walk(src, diagnostics, &error_count);
+        let walked = if cancel.is_set() {
+            Err(Cancelled)
+        } else {
+            self.walk(src, diagnostics, &error_count)
+        };
         if let Some(observer) = cancel.observer() {
             observer.walk_finished();
         }
@@ -457,8 +482,6 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 return Err(err);
             }
         };
-        stopped()?;
-
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
         summary.parent_tree_read_failures = self.parent.tree_read_failures;
@@ -480,6 +503,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             _ = self.snap.tags.0.insert(UNREPAIRED_TREES_TAG.to_owned());
         }
 
+        // Admit the snapshot write only after the index is saved and the stop flag is clear.
+        stopped()?;
         let id = self
             .be
             .save_file(&self.snap)
@@ -536,8 +561,8 @@ mod tests {
         std::sync::LazyLock::new(|| [PathBuf::from("/src")]);
 
     use crate::{
-        BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions,
-        ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
+        ArchiveCancellation, BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id,
+        KeyOptions, ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
         backend::{
             decrypt::{DecryptReadBackend, ListedFile},
             node::{Metadata, Node, NodeType},
@@ -546,14 +571,16 @@ mod tests {
         blob::packer::PACK_WRITER_QUEUE,
         crypto::OVERHEAD,
         error::ErrorKind,
+        observe::Observer,
         repofile::{configfile::Chunker, indexfile::IndexFile},
     };
 
-    /// A local repository that fails pack writes after a configurable number of writes.
+    /// A local repository that can fail pack writes or request cancellation after a write.
     #[derive(Debug)]
     struct FailingPacks {
         inner: LocalBackend,
         packs_before_failure: AtomicUsize,
+        cancel_after_write: Option<(FileType, ArchiveCancellation)>,
     }
 
     impl ReadBackend for FailingPacks {
@@ -596,7 +623,13 @@ mod tests {
             {
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
             }
-            self.inner.write_bytes(file, id, content)
+            self.inner.write_bytes(file, id, content)?;
+            if let Some((kind, cancel)) = &self.cancel_after_write
+                && file.file_type() == *kind
+            {
+                cancel.cancel();
+            }
+            Ok(())
         }
 
         fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
@@ -703,6 +736,7 @@ mod tests {
         let backend = Arc::new(FailingPacks {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             packs_before_failure: AtomicUsize::new(usize::MAX),
+            cancel_after_write: None,
         });
         let config = ConfigOptions {
             set_chunker: Some(Chunker::FixedSize),
@@ -780,13 +814,20 @@ mod tests {
         let snapshots = backend.inner.list_with_size(FileType::Snapshot).unwrap();
         assert_eq!(snapshots.len(), 0, "a snapshot was saved");
 
-        let mut written: Vec<_> = backend
+        let written: Vec<_> = backend
             .list_with_size(FileType::Pack)?
             .into_iter()
             .map(|(id, _)| id)
             .collect();
         assert_eq!(written.len(), completed_packs);
 
+        assert_written_packs_indexed(&repo, written)
+    }
+
+    fn assert_written_packs_indexed(
+        repo: &Repository<crate::IndexedIdsStatus>,
+        mut written: Vec<Id>,
+    ) -> anyhow::Result<()> {
         let mut indexed = Vec::new();
         for index in repo.dbe().stream_all::<IndexFile>()? {
             match index? {
@@ -820,6 +861,51 @@ mod tests {
     #[test]
     fn a_failed_backup_indexes_its_completed_packs() -> anyhow::Result<()> {
         assert_backup_stops(FAILURE_TEST_FILES, 1)
+    }
+
+    fn assert_cancelled_after_write(kind: FileType) -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let cancellation = ArchiveCancellation::default();
+        let backend = Arc::new(FailingPacks {
+            inner: LocalBackend::new(dir.path().to_str().unwrap()),
+            packs_before_failure: AtomicUsize::new(usize::MAX),
+            cancel_after_write: Some((kind, cancellation.clone())),
+        });
+        let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let src = MisstatedSource(vec![(40, 40)]);
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let err = repo
+            .archive(
+                &BackupOptions::default().cancellation(cancellation.clone()),
+                None,
+                &src,
+                SnapshotOptions::default().to_snapshot()?,
+                &diagnostics,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Stopped);
+        assert!(cancellation.is_cancelled());
+        assert_eq!(backend.list_with_size(FileType::Snapshot)?.len(), 0);
+
+        let written: Vec<_> = backend
+            .list_with_size(FileType::Pack)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_ne!(written.len(), 0);
+        assert_written_packs_indexed(&repo, written)
+    }
+
+    #[test]
+    fn cancelling_a_pack_write_preserves_its_index_entry() -> anyhow::Result<()> {
+        assert_cancelled_after_write(FileType::Pack)
+    }
+
+    #[test]
+    fn cancellation_during_index_save_prevents_snapshot_publication() -> anyhow::Result<()> {
+        assert_cancelled_after_write(FileType::Index)
     }
 
     /// Files whose stat size is not the length their reader returns: each pair is

@@ -294,9 +294,10 @@ the test password file to the excludes. SmallBackup replaces the roots with the 
 drops the production excludes and requires VSS. Scripts read config facts and state paths
 from `hodd check-config --json`, never from the TOML or the human report. The small
 backup creates a fixture in the
-scratch directory by default. To resume at Restore in a later invocation, pass
-`-TestFolder` with the original fixture and `-Snapshot` with its snapshot ID.
-The zip, scratch files, and restore remain under the printed run directory.
+scratch directory by default. To resume at Restore in a later invocation, use a
+persistent `-TestFolder` for the backup and restore, and pass its snapshot ID with
+`-Snapshot`. Successful runs retain the diagnostic zip under the printed private
+run directory. Failed runs also retain their scratch files for diagnosis.
 
 ## Acknowledgements
 

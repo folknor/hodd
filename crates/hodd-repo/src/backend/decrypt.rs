@@ -380,23 +380,6 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
         parse_file::<F>(&data, id)
     }
 
-    /// Reads a listed file, separating refused or bad bytes from failures to obtain
-    /// bytes.
-    ///
-    /// # Errors
-    ///
-    /// A failed read returns an error without making a claim about the stored file.
-    /// A file over its bound, or whose bytes fail the id check or decoding, becomes an
-    /// unreadable entry. A caching backend already retries a cached id mismatch from the
-    /// store.
-    fn read_listed<F: RepoFile>(
-        &self,
-        id: F::Id,
-        listed: u32,
-    ) -> RusticResult<ListedFile<F::Id, F>> {
-        listed_result(id, self.get_file_at_most::<F>(&id, listed))
-    }
-
     /// Streams all files.
     ///
     /// Note: The result comes in arbitrary order!
@@ -1139,9 +1122,12 @@ mod tests {
         let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new()?, None, false);
         // Refused, not failed: one oversized file leaves the listing incomplete
         // rather than ending it.
-        let ListedFile::Unreadable(_, err) =
-            be.read_listed::<IndexFile>(Id::random()?.into(), u32::MAX)?
-        else {
+        let mut stream = be.stream_sized::<IndexFile>(vec![(Id::random()?.into(), u32::MAX)])?;
+        let file = stream
+            .next()
+            .expect("one listed file")
+            .expect("reader did not panic")?;
+        let ListedFile::Unreadable(_, err) = file else {
             anyhow::bail!("an oversized listed index was accepted");
         };
         assert!(err.is_code(FILE_TOO_LARGE));

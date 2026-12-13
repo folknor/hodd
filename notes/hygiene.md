@@ -46,35 +46,6 @@ only a count and samples. Proposed: a bounded nonblocking handoff on both sides 
 samples for status kept regardless; a regression with a blocked sink while supervision still
 reaches its deadline. (supervisor, operator)
 
-## HYG-043 - Growth bounded only by the input
-
-`BasicPacker::ids` (one id per new blob for the whole backup), `TreeArchiver::skipped`,
-`LiveReadFailures` marked bytes. `Journal::compact` keeps every unresolved run, so an
-unreachable repository for weeks grows the journal and `status.unresolved_runs`, which is not
-truncated before the event log and eventually tips it into the overflow notice.
-Uncapped reads of administrator-provisioned files are ruled correct (hodd bounds what the
-repository server sends, not local files or stdin); `config.rs` and `password.rs` say so at
-the read, while `hooks.rs` `read_manifest` and `journal.rs` `latest` still owe the same comment.
-`SnapshotFile::list_all` retains every parsed snapshot and decodes several at once outside the
-index decode budget (each read is bounded by its listed size and the snapshot stored-size
-ceiling), and `SnapshotListing.unreadable` holds an error with a
-backtrace per bad file. `find_key` tries every key file, each costing up to a second of
-scrypt, so thousands of well-formed foreign keys turn an open into hours. Exclude patterns
-multiply by profile count on a terminal server, deduplicated with O(n^2) `contains`.
-VSS-supplied counts size `Vec::with_capacity` directly. Cache directories per repository id grow
-forever; `TestDir` leaves directories when a process is killed; `server-smoke.ps1` leaves a
-`ProgramData\hodd-smoke-<guid>` per run with DPAPI copies of the test password;
-`fetch-interop-bins.sh` keeps every old asset. Proposed per item: caps with a counted
-overflow, `take(limit)` reads, a key-file or scrypt-work cap per open, `count.min(..)`
-capacities, smoke cleanup on success. The walker's frame listings and the local repository's
-leftover temporaries, once listed here, are in `bugs-defect.md`.
-(pipeline, operator, repocore, source, vss, storage, tooling)
-
-The 2026-12-13 verification hunt adds: the verifier's `supervise` creates the `TestDir` in the
-parent and kills the child on watchdog timeout, and cleanup still happens because the parent owns
-the drop; but a panicking parent, or a `brokkr` kill of the parent, leaves
-`data/test-scratch/<pid>-N` behind with no sweep of stale entries. Minor. (repo-verify)
-
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
 `ps/smoke-compare.ps1` is the only shared code. Each script has its own case runner, PASS and
@@ -269,14 +240,13 @@ still passes there. Either move that build through brokkr (and check the script 
 runner) or accept it. The identity deliberately covers source, not compiler or features.
 (supervisor)
 
-## HYG-017 - A worker that loses its supervisor mid-archive keeps archiving
+## HYG-043 - Archiver state grows with the backup
 
-Per-file errors now log at error level, and after a failed protocol write the worker stops sending
-diagnostics and exits at the next boundary before or after the archive. A write failure detected
-while the archive is already running is not acted on until the archive returns, because the
-public archive entry point exposes no cancellation handle. Either expose cooperative cancellation
-through hodd-repo and observe it in the pipeline and before snapshot publication, or accept that
-the supervisor's own termination bounds it. Separately, the worker's send-failed flag is also set
-by an oversize best-effort message (`InvalidData`), not only a dead pipe, so one too-large message
-would end the run as if the supervisor were gone; every best-effort message is bounded today, so
-it should be unreachable, but the two causes are one flag. (supervisor, operator)
+Status samples, snapshot-listing diagnostics, the key search and profile deduplication are now
+bounded; journal compaction keeps unresolved runs and the per-repository cache directories stay,
+both for reasons recorded at the code. What remains is in the archiver: `BasicPacker::ids` holds
+one id per new blob for the whole backup, `TreeArchiver::skipped` holds the ids of every skipped
+tree, and `LiveReadFailures` holds marked bytes. Options recorded by the fix pass: a bounded exact
+cache of published ids that may allow a redundant write, a disk-backed set for skipped-tree
+membership, and marked bytes kept under a byte budget with spill or a locator for a verified
+reread. (pipeline)

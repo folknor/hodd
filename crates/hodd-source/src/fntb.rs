@@ -22,6 +22,8 @@
 //! - glob metacharacters that are literal in Windows names (`[ ] { }`) are escaped as
 //!   character classes; `?` and `*` keep their wildcard meaning.
 
+use std::collections::HashSet;
+
 use hodd_vss::path::{is_drive, split_drive_absolute};
 
 use crate::excludes::{
@@ -234,6 +236,7 @@ pub fn to_globs(
     machine: &MachineFolders,
 ) -> (Vec<String>, Vec<String>) {
     let mut globs = Vec::new();
+    let mut seen = HashSet::new();
     let mut skipped = Vec::new();
     let mut rejected = Vec::new();
     for v in values {
@@ -247,7 +250,7 @@ pub fn to_globs(
             match entry_to_globs(&entry, host_paths, machine, &mut rejected) {
                 Ok(entries) => {
                     for glob in entries {
-                        if !globs.contains(&glob) {
+                        if seen.insert(glob.clone()) {
                             globs.push(glob);
                         }
                     }

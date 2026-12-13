@@ -21,6 +21,8 @@ use hodd_repo::jiff::Timestamp;
 /// Fixed sample and text bounds for run diagnostics.
 pub(crate) mod limits {
     pub(crate) const MAX_WARNINGS: usize = 50;
+    pub(crate) const MAX_UNRESOLVED_RUNS: usize = 20;
+    pub(crate) const UNRESOLVED_RUN_ID_BYTES: usize = 128;
     pub(crate) const MAX_ERRORS: usize = 50;
     pub(crate) const MAX_FILE_ERRORS: usize = 20;
     pub(crate) const MAX_NOTE_SAMPLES: usize = 5;
@@ -210,7 +212,10 @@ pub struct Status {
     pub warnings: Vec<String>,
     pub hooks: Vec<HookStatus>,
     pub artifacts: Vec<ArtifactCheck>,
+    /// Sample of earlier unresolved runs, in journal order.
     pub unresolved_runs: Vec<String>,
+    /// Earlier unresolved runs beyond the sample.
+    pub omitted_unresolved_runs: usize,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub last_success: Option<LastSuccess>,
     /// The repository id the state directory's journal is bound to, which
@@ -220,7 +225,7 @@ pub struct Status {
     pub repository_id: Option<String>,
 }
 
-pub const STATUS_VERSION: u32 = 4;
+pub const STATUS_VERSION: u32 = 5;
 
 impl Status {
     pub fn new(
@@ -254,6 +259,7 @@ impl Status {
             hooks: Vec::new(),
             artifacts: Vec::new(),
             unresolved_runs: Vec::new(),
+            omitted_unresolved_runs: 0,
             last_success: None,
             repository_id: None,
         }
@@ -442,6 +448,7 @@ mod tests {
         }];
         status.artifacts = report.artifacts;
         status.unresolved_runs = vec!["u".into()];
+        status.omitted_unresolved_runs = 3;
         status.last_success = Some(LastSuccess {
             // 2026-01-01T00:00:00Z
             time: Timestamp::constant(1_767_225_600, 0),
