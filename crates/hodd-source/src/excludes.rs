@@ -544,37 +544,36 @@ fn match_key(path: &Path) -> Cow<'_, [u8]> {
 }
 
 /// Raw exclusion inputs. Use [`ValidatedExcludes`] at the job boundary.
+///
+/// Serde serves only the worker job, whose rule this follows: every field written and
+/// required (an `Option` as `null`), unknown fields refused. Configuration builds the
+/// rules in code.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ExcludeRules {
-    #[serde(default)]
     pub presets: Vec<String>,
-    #[serde(default)]
     pub globs: Vec<String>,
     /// A directory containing an entry with one of these names is skipped entirely.
-    #[serde(default)]
     pub if_present: Vec<String>,
     /// Files larger than this many bytes are skipped.
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub larger_than: Option<u64>,
     /// Extra raw globs from the host (Windows `FilesNotToBackup`), already in glob form.
-    #[serde(default)]
     pub system_globs: Vec<String>,
     /// Host paths resolved by the supervisor before sending the rules to the worker.
-    #[serde(default)]
     pub host_paths: ExcludeHostPaths,
 }
 
-/// Local Windows directories used by host-dependent exclusions.
+/// Local Windows directories used by host-dependent exclusions. On the wire like
+/// [`ExcludeRules`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ExcludeHostPaths {
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub system_root: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub profiles_directory: Option<String>,
     /// Expanded local profile directories from registered SID entries' ProfileImagePath.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_image_paths: Vec<String>,
 }
 
@@ -1100,8 +1099,16 @@ mod tests {
         let received: ValidatedExcludes = serde_json::from_value(wire)?;
         assert_eq!(received.rules(), &rules);
         assert!(hit(&received.into_set(), r"D:\Shares\cache.tmp"));
-        assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"globs":["["]}"#).is_err());
-        assert!(serde_json::from_str::<ValidatedExcludes>(r#"{"presets":["nope"]}"#).is_err());
+        // Complete documents, so the refusal is the matcher's and not a missing field's.
+        for (field, bad) in [("globs", "["), ("presets", "nope")] {
+            let mut wire = serde_json::to_value(&rules)?;
+            wire[field] = serde_json::json!([bad]);
+            let err = serde_json::from_value::<ValidatedExcludes>(wire)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{field} `{bad}` accepted"))?
+                .to_string();
+            assert!(!err.contains("missing field"), "{err}");
+        }
         Ok(())
     }
 

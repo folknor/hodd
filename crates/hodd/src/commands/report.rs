@@ -67,6 +67,16 @@ pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
     for w in &st.warnings {
         writeln!(out, "warning    {w}")?;
     }
+    for h in st.hooks.iter().filter(|h| !h.ok) {
+        writeln!(
+            out,
+            "hook log   {} {}",
+            h.name,
+            h.log
+                .as_deref()
+                .unwrap_or("(none: no output file was created)")
+        )?;
+    }
     for r in &st.unresolved_runs {
         writeln!(out, "unresolved {r}")?;
     }

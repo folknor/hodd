@@ -3,8 +3,6 @@ use log::debug;
 
 use std::{path::PathBuf, sync::Arc};
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
     ReadSource,
     archiver::{Archiver, parent::Parent},
@@ -17,8 +15,7 @@ use crate::{
     repository::{IndexedIds, Repository},
 };
 
-#[derive(Clone, Default, Debug, Deserialize, Serialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Clone, Default, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 /// How the backup compares against its parent snapshot. The parent itself is chosen by
@@ -37,20 +34,17 @@ pub struct ParentOptions {
     pub ignore_inode: bool,
 }
 
-#[derive(Clone, Default, Debug, Deserialize, Serialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 /// Options for the `backup` command.
 pub struct BackupOptions {
     /// Dry-run mode: Don't write any data or snapshot
     pub dry_run: bool,
 
-    #[serde(flatten)]
     /// Options how to use a parent snapshot
     pub parent_opts: ParentOptions,
 
     /// Counts the backup's source work (files opened, chunks read) into this handle.
-    #[serde(skip)]
     pub source_work: Option<Arc<SourceWork>>,
 }
 

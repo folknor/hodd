@@ -126,7 +126,8 @@ foreach ($db in $Databases) {
     # VERIFYONLY succeeded, so the server has finished with the file.
     try { Move-Item -Force -LiteralPath $partial -Destination $final }
     catch { Remove-OwnPartial $partial; throw }
-    $files += [ordered]@{ path = $final; size = (Get-Item -LiteralPath $final).Length; kind = 'sql'; db = $db }
+    # hodd refuses any manifest field beyond path and size.
+    $files += [ordered]@{ path = $final; size = (Get-Item -LiteralPath $final).Length }
 }
 $conn.Close()
 

@@ -64,6 +64,8 @@ fn install_tls_provider() -> RusticResult<()> {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RestOptions {
     pub timeout: Duration,
+    /// Required on the worker job even when `None` (the protocol's strictness rule).
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub http_connect_timeout: Option<Duration>,
     pub retry: usize,
 }

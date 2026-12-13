@@ -331,8 +331,11 @@ pub enum Resolution {
     Outside,
 }
 
+// On the wire (hodd's worker job): every field written and required, unknown fields
+// refused, an `Option` as `null`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 struct RootEntry {
     drive: u16,
     original: Vec<Vec<u16>>,
@@ -342,10 +345,15 @@ struct RootEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 struct VolumeEntry {
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     name: Vec<u16>,
     /// Device path with one trailing `\`; `None` = not snapshotted.
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "serde::Deserialize::deserialize")
+    )]
     device: Option<Vec<u16>>,
     skip_reason: BlockReason,
     mounts: Vec<MountEdge>,
@@ -353,6 +361,7 @@ struct VolumeEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 struct MountEdge {
     folder: Vec<Vec<u16>>,
     child: usize,
@@ -375,6 +384,7 @@ pub struct ShadowMap {
 /// The wire form of [`ShadowMap`] before validation.
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UncheckedShadowMap {
     roots: Vec<RootEntry>,
     volumes: Vec<VolumeEntry>,
@@ -1136,6 +1146,39 @@ mod tests {
         bad.roots[0].volume = 99;
         let text = serde_json::to_string(&bad)?;
         assert!(serde_json::from_str::<ShadowMap>(&text).is_err());
+        Ok(())
+    }
+
+    /// Every level of the map refuses an unknown field and a missing one, `device`
+    /// included.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_is_strict_at_every_level() -> Result<(), serde_json::Error> {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let m = map(
+            &mut topo,
+            &[(r"C:\Data", V1, "Data")],
+            MountPolicy::Block,
+            UnsupportedVolume::Fail,
+        );
+        let value = serde_json::to_value(&m)?;
+        assert_eq!(serde_json::from_value::<ShadowMap>(value.clone())?, m);
+        for at in ["", "/roots/0", "/volumes/0", "/volumes/0/mounts/0"] {
+            let mut extra = value.clone();
+            if let Some(object) = extra.pointer_mut(at).and_then(|v| v.as_object_mut()) {
+                object.insert("unknown".into(), serde_json::Value::Bool(true));
+            }
+            assert!(serde_json::from_value::<ShadowMap>(extra).is_err(), "{at}");
+        }
+        let mut missing = value;
+        if let Some(object) = missing
+            .pointer_mut("/volumes/0")
+            .and_then(|v| v.as_object_mut())
+        {
+            object.remove("device");
+        }
+        assert!(serde_json::from_value::<ShadowMap>(missing).is_err());
         Ok(())
     }
 

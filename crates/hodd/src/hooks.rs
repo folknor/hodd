@@ -168,13 +168,19 @@ pub struct Limits {
     pub reap_ceiling: Deadline,
 }
 
+/// What a manifest hook writes: `{"run_id": ..., "files": [{"path": ..., "size": ...}]}`,
+/// nothing more. Unknown fields are refused, so a hook cannot promise something (a
+/// database name, a kind) that hodd silently drops. No version field: `run_id` binds
+/// the file to the run and the strict decode makes any shape change a loud failure.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     run_id: String,
     files: Vec<ManifestFile>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ManifestFile {
     path: String,
     size: u64,
@@ -303,7 +309,8 @@ pub fn run(
         bound: HOOK_REAP_TIMEOUT,
         ceiling: limits.reap_ceiling,
     };
-    let mut log_path = run_dir.hook_log(&hook.name);
+    // Set once the output file exists, so status never names a log that was not made.
+    let mut log: Option<String> = None;
     let mut cut_by_run = None;
     let no_time = |cutoff: Cutoff, cut_by_run: &mut Option<Cutoff>| {
         if cutoff != Cutoff::Own {
@@ -319,7 +326,7 @@ pub fn run(
         let run_dir = run_dir
             .absolute()
             .with_context(|| format!("resolving hook directory {}", run_dir.path().display()))?;
-        log_path = run_dir.hook_log(&hook.name);
+        let log_path = run_dir.hook_log(&hook.name);
         let manifest_path: Option<PathBuf> =
             hook.manifest.then(|| run_dir.hook_manifest(&hook.name));
         let run_dir = run_dir.path();
@@ -341,8 +348,10 @@ pub fn run(
         // copier whose end of file waits on every descendant holding the handle, a new
         // way to hang, for output of a program the operator configured. Old logs go with
         // their run directory (`prune_run_dirs`).
-        let log = std::fs::File::create(&log_path).context("creating hook output file")?;
-        let stdout = log.try_clone().context("duplicating hook output file")?;
+        let output = std::fs::File::create(&log_path)
+            .with_context(|| format!("creating hook output file {}", log_path.display()))?;
+        log = Some(log_path.display().to_string());
+        let stdout = output.try_clone().context("duplicating hook output file")?;
         let mut cmd = Command::new(program);
         cmd.env_clear();
         cmd.envs(env.0.iter().map(|(name, value)| (name, value)));
@@ -355,7 +364,7 @@ pub fn run(
             cmd.env(ENV_HODD_MANIFEST, m);
         }
         #[cfg(not(windows))]
-        cmd.stdin(Stdio::null()).stdout(stdout).stderr(log);
+        cmd.stdin(Stdio::null()).stdout(stdout).stderr(output);
         // Checked first: an interrupt observed before the spawn is a skip, not a failed
         // hook, even when the budget also ran out meanwhile.
         if crate::interrupt::requested() {
@@ -367,7 +376,7 @@ pub fn run(
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
         // a service, such as a SQL Server BACKUP, is not cancelled.
         #[cfg(windows)]
-        let child = platform::spawn_hook(&cmd, &stdout, &log);
+        let child = platform::spawn_hook(&cmd, &stdout, &output);
         #[cfg(not(windows))]
         let child = platform::spawn_contained(&mut cmd, &reap);
         let child = match child {
@@ -416,21 +425,20 @@ pub fn run(
                 ok: true,
                 secs,
                 error: None,
+                log,
             },
             artifacts,
             cut_by_run,
         },
         // Not logged here: the caller logs it at the severity the phase and policy give.
+        // The run id and log path are fields of the report, not part of this text.
         Err(e) => Outcome {
             status: HookStatus {
                 name: hook.name.clone(),
                 ok: false,
                 secs,
-                // Keep the log path in the existing diagnostic string for status v1.
-                error: Some(format!(
-                    "{e:#} (run {run_id}, hook log {})",
-                    log_path.display()
-                )),
+                error: Some(format!("{e:#}")),
+                log,
             },
             artifacts: Vec::new(),
             cut_by_run,
@@ -535,7 +543,7 @@ test "$HODD_RUN_ID" = r1 &&
 test "$HODD_PHASE" = before-snapshot &&
 test "$HODD_RESULT" = committed &&
 test -n "$HODD_MANIFEST" &&
-printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x"}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST"
+printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST"
 "#;
         let ok = hook("m", script, true, 10);
         let o = run(
@@ -550,11 +558,39 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         .context("hook was interrupted")?;
         assert!(o.status.ok, "{:?}", o.status);
         assert_eq!(
+            o.status.log.as_deref(),
+            Some(d.path().join("m.log").display().to_string().as_str())
+        );
+        assert_eq!(
             o.artifacts,
             vec![Artifact {
                 path: "/s/x.bak".into(),
                 size: 3
             }]
+        );
+        // A field hodd does not read is refused, not dropped.
+        let labelled = hook(
+            "k",
+            r#"printf '{"run_id":"r1","files":[{"path":"/s/x.bak","size":3,"db":"x"}]}' > "$HODD_MANIFEST""#,
+            true,
+            10,
+        );
+        let o = run(
+            &labelled,
+            "r1",
+            &RunDir::new(d.path().into()),
+            "",
+            limits(Duration::from_secs(10)),
+            &roots(),
+            &HookEnv::capture(),
+        )
+        .context("hook was interrupted")?;
+        assert!(!o.status.ok);
+        assert!(
+            o.status
+                .error
+                .context("hook has an error")?
+                .contains("unknown field")
         );
         let wrong = hook(
             "w",
@@ -736,6 +772,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         .context("hook was interrupted")?;
         assert!(!n.status.ok);
         assert_eq!(n.cut_by_run, Some(Cutoff::Soft));
+        // Never started, so no output file was made and none is named.
+        assert_eq!(n.status.log, None);
         let env = run(
             &hook(
                 "e",

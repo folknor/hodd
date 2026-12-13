@@ -151,7 +151,7 @@ fn manifest_hook(bak: &Path) -> String {
 [[hook]]
 name = "sql"
 when = "before-snapshot"
-command = ["/bin/sh", "-c", 'printf data > {bak}; printf "{{\"run_id\":\"%s\",\"files\":[{{\"path\":\"{bak}\",\"size\":4,\"kind\":\"sql\",\"db\":\"db\"}}]}}" "$HODD_RUN_ID" > "$HODD_MANIFEST"']
+command = ["/bin/sh", "-c", 'printf data > {bak}; printf "{{\"run_id\":\"%s\",\"files\":[{{\"path\":\"{bak}\",\"size\":4}}]}}" "$HODD_RUN_ID" > "$HODD_MANIFEST"']
 manifest = true
 timeout = "30s"
 "#,

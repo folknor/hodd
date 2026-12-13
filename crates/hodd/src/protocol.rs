@@ -5,6 +5,14 @@
 //! with the password. The worker opens with the key, authenticates the config and checks
 //! the expected repository ID. Both the protocol version and release must match.
 //! The worker answers with newline-delimited JSON [`Msg`]s on stdout.
+//!
+//! One rule for every type on the wire, nested ones from other crates included: every
+//! field is written, every field is required on read (an `Option` as `null`, through
+//! `deserialize_with`, since serde's derive would otherwise read a missing `Option` as
+//! `None`), and unknown fields are refused. No default stands in for a missing key.
+//! The rule governs the object form every writer produces; serde's derive also accepts
+//! a struct as a positional array, which no hodd writer emits and the rule does not cover.
+//! `strict_tests` holds a sample of every message and checks the rule at every level.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -59,7 +67,7 @@ pub(crate) fn write_job<T: AsRef<[u8]> + zeroize::Zeroize>(
 }
 
 /// Bump when the supervisor and worker can no longer safely interpret each other's messages.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 // The package version catches release skew. Distinguishing rebuilds of the same
 // release needs an identifier embedded by the build; the executable path can already
 // point at its replacement.
@@ -147,8 +155,6 @@ pub struct Job {
     pub release: String,
     pub verbosity: u8,
     pub run_id: String,
-    // Require a different key so legacy workers reject the job before opening the repo.
-    #[serde(rename = "repository-url")]
     pub repository: String,
     /// The id the supervisor's open found and the journal is bound to. The worker opens
     /// the URL again and refuses a repository with another id.
@@ -175,13 +181,41 @@ pub struct Job {
 
 /// Where the worker reads from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(from = "ResolverWire", into = "ResolverWire")]
 pub enum ResolverSpec {
     /// Live volume (`vss = "off"` / `"preferred"` fallback).
     Live,
     /// Through the VSS shadow devices: `SnapshotSet::map()` of the supervisor's set. The
     /// devices exist while the supervisor holds the set.
     Shadow { map: hodd_vss::path::ShadowMap },
+}
+
+/// [`ResolverSpec`] on the wire. serde's internally tagged unit variant ignores
+/// `deny_unknown_fields` (`{"kind":"live","x":1}` decodes), so `live` is an empty struct
+/// variant here, which does refuse an extra key.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum ResolverWire {
+    Live {},
+    Shadow { map: hodd_vss::path::ShadowMap },
+}
+
+impl From<ResolverWire> for ResolverSpec {
+    fn from(wire: ResolverWire) -> Self {
+        match wire {
+            ResolverWire::Live {} => Self::Live,
+            ResolverWire::Shadow { map } => Self::Shadow { map },
+        }
+    }
+}
+
+impl From<ResolverSpec> for ResolverWire {
+    fn from(spec: ResolverSpec) -> Self {
+        match spec {
+            ResolverSpec::Live => Self::Live {},
+            ResolverSpec::Shadow { map } => Self::Shadow { map },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,16 +225,23 @@ pub struct Artifact {
     pub size: u64,
 }
 
+/// What the worker found for one manifest artifact. `status.json` records it as the
+/// worker reported it, so this one type is both the wire and the status shape: both
+/// documents follow the same rule (every field written, every field required, unknown
+/// fields refused), and no second mirror type would carry a different rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactCheck {
     pub path: String,
     pub in_snapshot: bool,
-    // Also stored in status.json, where older reports can omit the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub problem: Option<String>,
 }
 
+/// The worker's snapshot counters, recorded unchanged in `status.json` (see
+/// [`ArtifactCheck`] for why the wire and status share it).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub files_new: u64,
     pub files_changed: u64,
@@ -212,14 +253,7 @@ pub struct Summary {
     pub total_bytes_processed: u64,
     pub error_count: u64,
     /// Distinct tree references the backup could not repair (`hodd-unrepaired-trees`).
-    // Also stored in status.json, including reports written before this counter existed.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub unrepaired_trees: u64,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
-const fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,7 +298,7 @@ pub enum Msg {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Context, Result};
+    use anyhow::Result;
 
     use super::*;
 
@@ -413,21 +447,6 @@ mod tests {
             bad_key["master-key"] = bad;
             assert!(serde_json::from_value::<Job>(bad_key).is_err());
         }
-
-        for field in value.as_object().context("job is an object")?.keys() {
-            let mut incomplete = value.clone();
-            incomplete
-                .as_object_mut()
-                .context("job is an object")?
-                .remove(field);
-            assert!(
-                serde_json::from_value::<Job>(incomplete).is_err(),
-                "{field}"
-            );
-        }
-        let mut with_unknown = value;
-        with_unknown["privileges"] = serde_json::json!([]);
-        assert!(serde_json::from_value::<Job>(with_unknown).is_err());
         Ok(())
     }
 
@@ -468,17 +487,209 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// The strictness rule in the module doc, checked over samples that populate every
+/// object the wire can carry.
+#[cfg(test)]
+pub(crate) mod strict_tests {
+    use anyhow::{Context, Result};
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+
+    use super::*;
+
+    /// JSON pointers of every object in `value`, the root included.
+    fn objects(value: &Value, at: &str, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                out.push(at.to_owned());
+                for (key, child) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    objects(child, &format!("{at}/{key}"), out);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    objects(child, &format!("{at}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks that `sample` decodes as `T` through the JSON text decoder, and that adding
+    /// an unknown key to any object in it, or removing any key from any object, makes it
+    /// fail. Every `Option` in the sample must appear (as a value or `null`).
+    pub(crate) fn assert_strict<T: DeserializeOwned>(sample: &Value) -> Result<()> {
+        let decode = |v: &Value| serde_json::from_str::<T>(&v.to_string());
+        decode(sample).with_context(|| format!("sample does not decode: {sample}"))?;
+        let mut pointers = Vec::new();
+        objects(sample, "", &mut pointers);
+        for at in pointers {
+            let mut extra = sample.clone();
+            extra
+                .pointer_mut(&at)
+                .and_then(Value::as_object_mut)
+                .context("pointer names an object")?
+                .insert("hodd-unknown-field".into(), Value::Bool(true));
+            assert!(decode(&extra).is_err(), "unknown field accepted at `{at}`");
+            let keys: Vec<String> = sample
+                .pointer(&at)
+                .and_then(Value::as_object)
+                .context("pointer names an object")?
+                .keys()
+                .cloned()
+                .collect();
+            for key in keys {
+                let mut missing = sample.clone();
+                missing
+                    .pointer_mut(&at)
+                    .and_then(Value::as_object_mut)
+                    .context("pointer names an object")?
+                    .remove(&key);
+                assert!(
+                    decode(&missing).is_err(),
+                    "missing `{key}` accepted at `{at}`"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn job(options: BackendOptions, parent: Option<String>) -> Result<Job> {
+        let rules = hodd_source::ExcludeRules {
+            presets: vec![hodd_source::WINDOWS_SYSTEM_PRESET.into()],
+            globs: vec!["*.tmp".into()],
+            if_present: vec![".nobackup".into()],
+            larger_than: Some(1),
+            system_globs: vec!["/x/*".into()],
+            host_paths: hodd_source::ExcludeHostPaths {
+                system_root: Some("C:\\Windows".into()),
+                profiles_directory: Some("C:\\Users".into()),
+                profile_image_paths: vec!["C:\\Users\\a".into()],
+            },
+        };
+        Ok(Job {
+            protocol_version: VERSION,
+            release: RELEASE.into(),
+            verbosity: 1,
+            run_id: "run".into(),
+            repository: "rest:https://nas/repo".into(),
+            repository_id: "id".into(),
+            repository_options: options,
+            master_key: MasterKey::new(Zeroizing::new([7; 64])),
+            cache_dir: "cache".into(),
+            roots: vec!["root".into()],
+            resolver: ResolverSpec::Live,
+            excludes: ValidatedExcludes::try_from(rules)?,
+            host: "host".into(),
+            tags: vec![tags::HODD_TAG.into()],
+            parent,
+            artifacts: vec![Artifact {
+                path: "root/x.bak".into(),
+                size: 3,
+            }],
+            dry_run: false,
+        })
+    }
 
     #[test]
-    fn msg_rejects_unknown_fields_and_missing_omitted_errors() -> Result<()> {
-        let mut value = serde_json::to_value(Msg::Result(WorkerResult::default()))?;
-        value["extra"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<Msg>(value.clone()).is_err());
-        let fields = value.as_object_mut().context("message is an object")?;
-        fields.remove("extra");
-        fields.remove("omitted_errors");
-        assert!(serde_json::from_value::<Msg>(value).is_err());
-        assert!(serde_json::from_str::<Msg>(r#"{"type":"started","extra":true}"#).is_err());
+    fn every_job_shape_is_strict() -> Result<()> {
+        let rest = crate::rest::RestOptions {
+            http_connect_timeout: Some(std::time::Duration::from_secs(1)),
+            ..crate::rest::RestOptions::default()
+        };
+        for (options, parent) in [
+            (BackendOptions::Rest(rest), Some("parent".to_owned())),
+            (
+                BackendOptions::Rest(crate::rest::RestOptions::default()),
+                None,
+            ),
+            (
+                BackendOptions::Local(crate::repo::LocalOptions::default()),
+                None,
+            ),
+        ] {
+            assert_strict::<Job>(&serde_json::to_value(job(options, parent)?)?)?;
+        }
+        let mut shadow = serde_json::to_value(job(
+            BackendOptions::Local(crate::repo::LocalOptions::default()),
+            None,
+        )?)?;
+        shadow["resolver"] = serde_json::to_value(ResolverSpec::Shadow {
+            map: hodd_vss::path::ShadowMap::default(),
+        })?;
+        assert_strict::<Job>(&shadow)
+    }
+
+    /// A fully populated report: `status.json` embeds the same summary and artifact checks.
+    pub(crate) fn worker_result() -> WorkerResult {
+        WorkerResult {
+            snapshot_id: Some("snap".into()),
+            parent_id: None,
+            summary: Summary {
+                files_new: 1,
+                files_changed: 2,
+                files_unmodified: 3,
+                dirs_new: 4,
+                data_added: 5,
+                data_added_packed: 6,
+                total_files_processed: 7,
+                total_bytes_processed: 8,
+                error_count: 9,
+                unrepaired_trees: 0,
+            },
+            errors: vec!["e".into()],
+            omitted_errors: 1,
+            warnings: vec!["w".into()],
+            artifacts: vec![
+                ArtifactCheck {
+                    path: "a".into(),
+                    in_snapshot: true,
+                    problem: None,
+                },
+                ArtifactCheck {
+                    path: "b".into(),
+                    in_snapshot: false,
+                    problem: Some("missing".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn every_message_is_strict() -> Result<()> {
+        for m in [
+            Msg::Started {},
+            Msg::Warning {
+                message: "w".into(),
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RecoveredRead {
+                    message: "m".into(),
+                },
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::CacheInitFailed {
+                    message: "m".into(),
+                },
+            },
+            // `RepositoryWarning::CacheWriteFailed` and `RestRetry` are internally tagged
+            // unit variants, which serde lets carry unknown keys despite
+            // `deny_unknown_fields`; they are left out until hodd-repo makes them empty
+            // struct variants, as `ResolverWire` does for `live`.
+            Msg::Committed {
+                snapshot_id: "abc".into(),
+            },
+            Msg::Result(worker_result()),
+            Msg::Fatal {
+                message: "x".into(),
+            },
+        ] {
+            let value = serde_json::to_value(&m)?;
+            assert_strict::<Msg>(&value).with_context(|| format!("{value}"))?;
+        }
         Ok(())
     }
 }

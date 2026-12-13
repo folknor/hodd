@@ -16,7 +16,7 @@ actions to be performed on the repository like listing snapshots and archiving d
 
 Besides this, various `*Option` types exist which allow to specify options for accessing a
 [`Repository`] or for the methods used within a [`Repository`]. Those types usually offer
-setter methods as well as implement [`serde::Serialize`] and [`serde::Deserialize`].
+setter methods.
 
 There are also lower level data types which represent the stored repository format or
 help accessing/writing it. Those are collected in the [`repofile`] module. These types typically

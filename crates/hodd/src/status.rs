@@ -82,44 +82,56 @@ pub enum VssRelease {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookStatus {
     pub name: String,
     pub ok: bool,
     pub secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub error: Option<String>,
+    /// The hook's output file; `null` when the hook failed before it was created.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub log: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriterStatus {
     pub name: String,
     /// `stable`, `waiting-for-backup-complete`, `failed-at-freeze`, ...
     pub state: String,
     /// `prepare` | `snapshot` | `complete`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub phase: Option<String>,
     /// The writer's failure HRESULT, when not `S_OK`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub failure: Option<String>,
     /// A finding about this writer was only a warning under the policy: its data may not be
     /// application-consistent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consistency_unverified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LastSuccess {
     /// Time the complete commit was recorded, or the snapshot time for a later
     /// reconciliation. Discovery of an old snapshot must not make it look fresh.
     pub time: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub snapshot_id: Option<String>,
 }
 
+/// The run report. It follows the worker protocol's rule (`crate::protocol`): every field
+/// written, every field required on read (an `Option` as `null`), unknown fields refused
+/// at every level. The summary and artifact checks are the worker's own types, recorded
+/// as reported. A change to any of it bumps [`STATUS_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     version: u32,
     /// The snapshot host; `null` when the run could not read the machine's host name, or
     /// was refused at admission before looking it up (the registered task limit).
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub host: Option<String>,
     pub run_id: String,
     pub started: String,
@@ -127,38 +139,41 @@ pub struct Status {
     pub exit_code: u8,
     pub commit: Commit,
     /// `complete` | `partial` | `null`.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub quality: Option<crate::journal::Quality>,
     pub cleanup: Cleanup,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub snapshot_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub parent_id: Option<String>,
     pub vss: Vss,
     /// How the snapshot set ended: `completed` | `complete-unconfirmed` (released, but
     /// `BackupComplete` not confirmed delivered) | `aborted` | `unfinished` (release could
     /// not be confirmed) | `left` (worker stuck, set not
-    /// released) | `failed` (`required` and creation failed); absent without a set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// released) | `failed` (`required` and creation failed); `null` without a set.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub vss_release: Option<VssRelease>,
     /// Writer statuses after Prepare, Snapshot and (when completed) BackupComplete.
     pub writers: Vec<WriterStatus>,
     /// Writer findings under the `vss-writers` policy: non-fatal ones of a used set, or
     /// the fatal ones that failed the set.
-    #[serde(default)]
     pub writer_findings: Vec<String>,
     pub summary: Summary,
     pub errors: Vec<String>,
-    #[serde(default)]
     pub warnings: Vec<String>,
     pub hooks: Vec<HookStatus>,
     pub artifacts: Vec<ArtifactCheck>,
     pub unresolved_runs: Vec<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub last_success: Option<LastSuccess>,
     /// The repository id the state directory's journal is bound to, which
     /// `unresolved_runs` and `last_success` belong to; `null` before the first open
     /// binds it. A run that fails before its open reports this binding unverified.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub repository_id: Option<String>,
 }
 
-pub const STATUS_VERSION: u32 = 1;
+pub const STATUS_VERSION: u32 = 2;
 
 impl Status {
     pub fn new(
@@ -289,7 +304,8 @@ fn write_waiting(path: &Path, status: &Status, wait: Duration) -> Result<String>
     Ok(text)
 }
 
-/// Checks the version before decoding fields. Unknown fields within that version are ignored.
+/// Checks the version before decoding fields, so a report of another version is refused
+/// as such rather than as a field mismatch. Within the version, decoding is strict.
 pub fn read(path: &Path) -> Result<Status> {
     #[derive(Deserialize)]
     struct Header {
@@ -339,8 +355,76 @@ mod tests {
         assert_eq!(v["vss"], "off");
         assert_eq!(v["version"], STATUS_VERSION);
         assert_eq!(v["cleanup"], "ok");
-        assert!(v.get("vss_release").is_none());
+        assert_eq!(v.get("vss_release"), Some(&serde_json::Value::Null));
         Ok(())
+    }
+
+    #[test]
+    fn every_status_field_is_strict() -> Result<()> {
+        let mut s = Status::new(
+            Some("db".into()),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            3,
+            Commit::Committed,
+        );
+        let report = crate::protocol::strict_tests::worker_result();
+        s.quality = Some(crate::journal::Quality::Partial);
+        s.snapshot_id = report.snapshot_id;
+        s.parent_id = Some("p".into());
+        s.vss = Vss::Used;
+        s.vss_release = Some(VssRelease::Completed);
+        s.writers = vec![WriterStatus {
+            name: "SqlServerWriter".into(),
+            state: "stable".into(),
+            phase: Some("complete".into()),
+            failure: None,
+            consistency_unverified: true,
+        }];
+        s.writer_findings = vec!["f".into()];
+        s.summary = report.summary;
+        s.errors = report.errors;
+        s.warnings = report.warnings;
+        s.hooks = vec![HookStatus {
+            name: "sql".into(),
+            ok: false,
+            secs: 1,
+            error: Some("exited with 1".into()),
+            log: Some("runs/r/sql.log".into()),
+        }];
+        // A sample of `None`s too, so a field that went back to being skipped when empty
+        // shows up as a missing key.
+        let blank = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
+        let mut early = s.hooks[0].clone();
+        early.error = None;
+        early.log = None;
+        let mut blank_hooks = blank.clone();
+        blank_hooks.hooks = vec![early];
+        for sample in [&blank, &blank_hooks] {
+            let value = serde_json::to_value(sample)?;
+            for key in [
+                "host",
+                "quality",
+                "vss_release",
+                "last_success",
+                "repository_id",
+            ] {
+                assert_eq!(value.get(key), Some(&serde_json::Value::Null), "{key}");
+            }
+            crate::protocol::strict_tests::assert_strict::<Status>(&value)?;
+        }
+        let hook = &serde_json::to_value(&blank_hooks)?["hooks"][0];
+        assert_eq!(hook.get("log"), Some(&serde_json::Value::Null));
+        assert_eq!(hook.get("error"), Some(&serde_json::Value::Null));
+        s.artifacts = report.artifacts;
+        s.unresolved_runs = vec!["u".into()];
+        s.last_success = Some(LastSuccess {
+            time: "t".into(),
+            snapshot_id: None,
+        });
+        s.repository_id = Some("id".into());
+        crate::protocol::strict_tests::assert_strict::<Status>(&serde_json::to_value(&s)?)
     }
 
     #[test]
