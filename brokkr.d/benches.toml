@@ -18,12 +18,13 @@ file = "benches/fixtures/pipeline-v1.json"
 
 [bench.backup]
 script_file = "../benches/backup/backup.lua"
-target = "hodd"
-features = ["bench-harness"]
+# The test driver: the same code as `hodd`, plus the worker report seam.
+target = "hodd-test"
+features = ["test-seams"]
 description = "Measure a first or few-edits CLI backup to a fresh local repository"
-version = 5
-date = 2026-12-12
-changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }, { version = 2, date = 2026-12-12, note = "Calibrated full-size baseline with separately labeled repeat arms" }, { version = 3, date = 2026-12-12, note = "Clone a fixed empty repository for each iteration" }, { version = 4, date = 2026-12-12, note = "Add an exclude-heavy small-file workload" }, { version = 5, date = 2026-12-12, note = "Generate configs with the required hodd format version" }]
+version = 6
+date = 2026-12-13
+changelog = [{ version = 1, date = 2026-12-12, note = "Initial local backup and worker measurement contract" }, { version = 2, date = 2026-12-12, note = "Calibrated full-size baseline with separately labeled repeat arms" }, { version = 3, date = 2026-12-12, note = "Clone a fixed empty repository for each iteration" }, { version = 4, date = 2026-12-12, note = "Add an exclude-heavy small-file workload" }, { version = 5, date = 2026-12-12, note = "Generate configs with the required hodd format version" }, { version = 6, date = 2026-12-13, note = "Measure the hodd-test driver, the only binary that writes the worker report" }]
 profile = "release"
 iterations = 1
 deadline = 900

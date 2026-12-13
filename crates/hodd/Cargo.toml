@@ -51,9 +51,24 @@ hodd-test-fixture.workspace = true
 workspace = true
 
 [features]
-# Disposable runner only. Never enable for a distributed executable.
-windows-test-worker = []
+# Builds the `hodd-test` driver. The `hodd` binary is the same whatever features are on:
+# the seams switch on the binary's name, not on this feature (see `worker/seams.rs`).
+test-seams = []
 bench-harness = ["hodd-repo/bench-harness"]
+
+# Both binaries compile `src/main.rs`; declaring `hodd` explicitly keeps it built once
+# `hodd-test` claims the same file.
+[[bin]]
+name = "hodd"
+path = "src/main.rs"
+
+# The end-to-end and benchmark driver: `hodd` plus the environment-selected test seams.
+# Never distributed. Its unit tests are `hodd`'s, so they run once.
+[[bin]]
+name = "hodd-test"
+path = "src/main.rs"
+required-features = ["test-seams"]
+test = false
 
 [[bin]]
 name = "hodd-bench"

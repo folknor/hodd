@@ -1,6 +1,8 @@
 //! `hodd worker`: reads the job from stdin, archives, reports on
 //! stdout. It never writes status; the supervisor does.
 
+pub mod seams;
+
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -11,7 +13,7 @@ use hodd_repo::{
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
 use hodd_source::source::{WalkNoteGroup, WalkNoteKind, WalkNoteSample};
-use hodd_source::{LiveResolver, PrefixResolver, Resolved, Resolver, ShadowSource};
+use hodd_source::{LiveResolver, Resolved, Resolver, ShadowSource};
 
 use crate::exit::Exit;
 use crate::protocol::{
@@ -92,7 +94,6 @@ impl BackupDiagnostics for EntryDiagnostics {
 enum AnyResolver {
     Live(LiveResolver),
     Shadow(hodd_vss::path::ShadowMap),
-    Prefix(Vec<PrefixResolver>),
 }
 
 impl Resolver for AnyResolver {
@@ -100,11 +101,6 @@ impl Resolver for AnyResolver {
         match self {
             Self::Live(r) => r.resolve(original),
             Self::Shadow(m) => Resolver::resolve(m, original),
-            Self::Prefix(list) => list
-                .iter()
-                .map(|r| r.resolve(original))
-                .find(|r| *r != Resolved::Outside)
-                .unwrap_or(Resolved::Outside),
         }
     }
 }
@@ -120,24 +116,6 @@ fn send_checked(m: &Msg) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Test seam, opt-in on Windows: with `HODD_FAKE_WORKER_HANG` equal to `point`, the
-/// worker writes its PID to `HODD_FAKE_WORKER_MARKER` (if set) and sleeps until killed,
-/// so the supervisor's deadline and Ctrl-C paths can be driven end to end.
-#[cfg(any(not(windows), feature = "windows-test-worker"))]
-fn fake_hang(point: &str) {
-    if std::env::var_os("HODD_FAKE_WORKER_HANG").is_some_and(|v| v == point) {
-        if let Some(marker) = std::env::var_os("HODD_FAKE_WORKER_MARKER") {
-            _ = std::fs::write(marker, std::process::id().to_string());
-        }
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-        }
-    }
-}
-
-#[cfg(all(windows, not(feature = "windows-test-worker")))]
-fn fake_hang(_point: &str) {}
-
 fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
 }
@@ -149,7 +127,14 @@ fn fatal(message: String) -> Exit {
 }
 
 pub fn run() -> Exit {
-    fake_hang("before-read");
+    // Read before anything else, so a bad seam fails the worker before it does any work.
+    let seams = match seams::worker() {
+        Ok(seams) => seams,
+        Err(e) => return fatal(e),
+    };
+    if let Err(e) = seams.hang(seams::HangPoint::BeforeRead) {
+        return fatal(e);
+    }
     // The job text holds the master key: every buffer it passes through is wiped on drop.
     let input = match read_job(&mut std::io::stdin().lock()) {
         Ok(input) => input,
@@ -179,7 +164,7 @@ pub fn run() -> Exit {
     }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
-    execute(job)
+    execute(job, &seams)
 }
 
 /// Reads all of `input` without leaving unwiped copies: growth copies into a new zeroizing
@@ -205,7 +190,7 @@ fn read_job(input: &mut impl Read) -> std::io::Result<zeroize::Zeroizing<Vec<u8>
     }
 }
 
-fn execute(job: Job) -> Exit {
+fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     let privileges: [String; 2] = ["SeBackupPrivilege".into(), "SeSecurityPrivilege".into()];
     let failed = crate::platform::enable_privileges(&privileges);
     if !failed.is_empty() {
@@ -252,11 +237,6 @@ fn execute(job: Job) -> Exit {
         ResolverSpec::Live => AnyResolver::Live(LiveResolver),
         // Deserialising the job validated the map.
         ResolverSpec::Shadow { map } => AnyResolver::Shadow(map.clone()),
-        ResolverSpec::Prefix { maps } => AnyResolver::Prefix(
-            maps.iter()
-                .map(|(from, to)| PrefixResolver::new(from, to))
-                .collect(),
-        ),
     };
     let src = ShadowSource::new(job.roots.clone(), resolver, excludes);
     let notes = src.notes();
@@ -302,16 +282,16 @@ fn execute(job: Job) -> Exit {
     };
     let opts = BackupOptions::default().dry_run(job.dry_run);
     // The backup bench's report counts this archive's source work.
-    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
     let source_work = std::sync::Arc::new(hodd_repo::SourceWork::default());
-    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
-    let opts = if std::env::var_os("HODD_BENCH_WORKER_REPORT").is_some() {
+    let opts = if seams.bench_report.is_some() {
         opts.source_work(std::sync::Arc::clone(&source_work))
     } else {
         opts
     };
 
-    fake_hang("before-started");
+    if let Err(e) = seams.hang(seams::HangPoint::BeforeStarted) {
+        return fatal(e);
+    }
     // `started` is the publication boundary: the supervisor records `commit = not` only
     // for a run whose whole output it read without this line, so nothing that can POST a
     // snapshot may come before it, and the archive must not run unless it was written.
@@ -319,7 +299,9 @@ fn execute(job: Job) -> Exit {
         log::error!("reporting the start of the walk: {e}");
         return Exit::Fatal;
     }
-    fake_hang("after-started");
+    if let Err(e) = seams.hang(seams::HangPoint::AfterStarted) {
+        return fatal(e);
+    }
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.
@@ -398,11 +380,15 @@ fn execute(job: Job) -> Exit {
             .map(|(kind, group)| render_notes(*kind, group)),
     );
     let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
-    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
-    if let Some(path) = std::env::var_os("HODD_BENCH_WORKER_REPORT")
-        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s, &source_work)
+    // A measurement never changes the run's outcome: the snapshot may already be committed,
+    // and the benchmark harness fails on its own when the report is missing.
+    if let Some(path) = &seams.bench_report
+        && let Err(err) = write_bench_report(path, &s, &source_work)
     {
-        return fatal(format!("writing worker benchmark report: {err:#}"));
+        log::error!(
+            "writing worker benchmark report {}: {err:#}",
+            path.display()
+        );
     }
     send(&Msg::Result(result));
     Exit::Ok
@@ -444,13 +430,15 @@ fn build_result(
     }
 }
 
-#[cfg(all(feature = "bench-harness", target_os = "linux"))]
 fn write_bench_report(
     path: &std::path::Path,
     summary: &hodd_repo::repofile::SnapshotSummary,
     source_work: &hodd_repo::SourceWork,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
+    if !cfg!(target_os = "linux") {
+        anyhow::bail!("the worker benchmark report reads /proc and needs Linux");
+    }
     let status = std::fs::read_to_string("/proc/self/status")?;
     let rss_kib: u64 = status
         .lines()

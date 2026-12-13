@@ -111,6 +111,17 @@ region = "string"
 require_live_paths = true
 message = "use the tag constants or helpers in crate::protocol::tags"
 
+# Only the seams module names a seam variable, so only it can read one. The integration
+# tests spell the names independently, as wire assertions.
+[[textlint]]
+name = "test-seam-owner"
+paths = ["crates/*/src/**/*.rs", "tools/*/src/**/*.rs"]
+exclude = ["crates/hodd/src/worker/seams.rs"]
+pattern = 'HODD_(?:FAKE|BENCH)_'
+region = "string"
+require_live_paths = true
+message = "read test seams through crate::worker::seams, and only in the hodd-test driver"
+
 [[textlint]]
 name = "backup-write-warnings"
 paths = [

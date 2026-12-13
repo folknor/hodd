@@ -182,9 +182,6 @@ pub enum ResolverSpec {
     /// Through the VSS shadow devices: `SnapshotSet::map()` of the supervisor's set. The
     /// devices exist while the supervisor holds the set.
     Shadow { map: hodd_vss::path::ShadowMap },
-    /// Each original root read from another directory (the Linux fake provider of the
-    /// end-to-end tests; never produced on Windows).
-    Prefix { maps: Vec<(PathBuf, PathBuf)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,15 +339,20 @@ mod tests {
             ResolverSpec::Shadow {
                 map: hodd_vss::path::ShadowMap::default(),
             },
-            ResolverSpec::Prefix {
-                maps: vec![("/a".into(), "/b".into())],
-            },
         ] {
             let text = serde_json::to_string(&r)?;
             let back: ResolverSpec = serde_json::from_str(&text)?;
             assert_eq!(format!("{back:?}"), format!("{r:?}"));
         }
         Ok(())
+    }
+
+    /// No job can ask a worker to read its roots from somewhere else: the remapping kind
+    /// the Linux fake VSS provider once sent is not part of the protocol.
+    #[test]
+    fn a_path_remap_is_not_a_resolver() {
+        let text = r#"{"kind":"prefix","maps":[["/a","/b"]]}"#;
+        assert!(serde_json::from_str::<ResolverSpec>(text).is_err());
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub use excludes::{
     ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, ValidatedExcludes,
     WINDOWS_SYSTEM_PRESET,
 };
-pub use resolve::{LiveResolver, PrefixResolver, Resolved, Resolver};
+pub use resolve::{LiveResolver, Resolved, Resolver};
 pub use roots::{
     ArtifactError, RootError, artifact_key, canonical_roots, check_aliases, parse_roots,
 };

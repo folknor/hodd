@@ -1,7 +1,9 @@
 //! End-to-end on Linux: the real `hodd` binary (supervisor + worker child) against a local
 //! repository. Covers exit codes, status, journal reconciliation, parent selection and the
 //! hook manifest check. The rest-server/restic interop test is in
-//! `rest_server.rs`.
+//! `rest_server.rs`. Cases that need a test seam (fake VSS, a hanging worker) run the
+//! `hodd-test` driver, built with the `test-seams` feature; the seam variable names are
+//! spelled here independently of the binary, as wire assertions.
 #![cfg(unix)]
 
 use std::fs;
@@ -12,7 +14,17 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn hodd_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hodd"));
+    command_for(env!("CARGO_BIN_EXE_hodd"))
+}
+
+/// The `hodd-test` driver: `hodd` plus the environment-selected test seams.
+#[cfg(feature = "test-seams")]
+fn driver_command() -> Command {
+    command_for(env!("CARGO_BIN_EXE_hodd-test"))
+}
+
+fn command_for(exe: &str) -> Command {
+    let mut command = Command::new(exe);
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
@@ -82,12 +94,22 @@ presets = ["pst"]
     }
 
     fn hodd(&self, args: &[&str]) -> Result<(i32, String)> {
-        self.hodd_env(args, &[])
+        self.run(hodd_command(), args, &[])
     }
 
-    /// With environment variables (the Linux fake VSS provider reads `HODD_FAKE_VSS*`).
+    /// The `hodd-test` driver with seam variables (`HODD_FAKE_*`).
+    #[cfg(feature = "test-seams")]
     fn hodd_env(&self, args: &[&str], env: &[(&str, &Path)]) -> Result<(i32, String)> {
-        let out = hodd_command()
+        self.run(driver_command(), args, env)
+    }
+
+    fn run(
+        &self,
+        mut command: Command,
+        args: &[&str],
+        env: &[(&str, &Path)],
+    ) -> Result<(i32, String)> {
+        let out = command
             .args(args)
             .arg("--config")
             .arg(self.config())
@@ -100,6 +122,7 @@ presets = ["pst"]
         ))
     }
 
+    #[cfg(feature = "test-seams")]
     fn vss_log(&self) -> Vec<String> {
         fs::read_to_string(self.path("vss.log"))
             .unwrap_or_default()
@@ -572,6 +595,7 @@ fn journal_read_failure_reaches_log_and_status() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-seams")]
 #[test]
 fn expired_hook_budget_skips_vss_and_worker() -> Result<()> {
     let e = Env::new()?;
@@ -619,23 +643,19 @@ on-failure = "warn"
     Ok(())
 }
 
-/// With the Linux fake VSS provider, the worker reads through the
-/// set's resolver, `complete` only after commit, `abort` otherwise, required/preferred.
+/// With the Linux fake VSS provider: `complete` only after commit, `abort` otherwise,
+/// required/preferred. The fake's worker reads live files.
+#[cfg(feature = "test-seams")]
 #[test]
 fn vss_modes_and_release() -> Result<()> {
     let e = Env::new()?;
     assert_eq!(e.hodd(&["init"])?.0, 0);
-    let shadow = e.path("shadow");
-    fs::create_dir_all(&shadow)?;
-    fs::write(shadow.join("frozen.txt"), b"frozen")?;
     let log = e.path("vss.log");
-    let ok: [(&str, &Path); 3] = [
+    let ok: [(&str, &Path); 2] = [
         ("HODD_FAKE_VSS", Path::new("ok")),
-        ("HODD_FAKE_VSS_SHADOW", &shadow),
         ("HODD_FAKE_VSS_LOG", &log),
     ];
 
-    // Used: the snapshot holds the "shadow" content under the original root.
     e.write_config("required", "")?;
     let (code, err) = e.hodd_env(&["backup"], &ok)?;
     assert_eq!(code, 0, "{err}");
@@ -643,8 +663,7 @@ fn vss_modes_and_release() -> Result<()> {
     assert_eq!(s["vss"], "used", "{s}");
     assert_eq!(s["vss_release"], "completed");
     assert_eq!(s["writers"][0]["name"], "Fake Writer");
-    assert_eq!(s["summary"]["total_files_processed"], 1, "{s}");
-    assert_eq!(s["summary"]["total_bytes_processed"], 6, "{s}");
+    assert_eq!(s["summary"]["total_files_processed"], 2, "{s}");
     assert_eq!(e.vss_log(), vec!["create", "complete"]);
 
     // Nothing committed (dry run) -> abort, never complete.
@@ -687,6 +706,11 @@ fn vss_modes_and_release() -> Result<()> {
     let s = e.status()?;
     assert_eq!(s["vss"], "fallback");
     assert!(s["vss_release"].is_null());
+    // The fallback is the fake's deliberate failure, not a harness mistake.
+    assert_eq!(
+        e.vss_log().last().map(String::as_str),
+        Some("create-failed")
+    );
     assert_eq!(s["summary"]["total_files_processed"], 2, "live files: {s}");
     assert!(
         s["warnings"].to_string().contains("reading live files"),
@@ -702,6 +726,7 @@ fn vss_modes_and_release() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-seams")]
 #[test]
 fn vss_release_is_bounded() -> Result<()> {
     let e = Env::new()?;
@@ -729,6 +754,7 @@ fn vss_release_is_bounded() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-seams")]
 #[test]
 fn vss_test_command() -> Result<()> {
     let e = Env::new()?;
@@ -744,15 +770,38 @@ fn vss_test_command() -> Result<()> {
     assert!(out.contains("Fake Writer"), "{out}");
     assert!(out.contains("aborted     ok"), "{out}");
     assert_eq!(e.vss_log(), vec!["create", "abort"]);
-    let (code, out) = e.hodd(&["vss-test"])?;
-    assert_eq!(code, 22, "{out}");
-    assert!(out.contains("VSS is only available on Windows"), "{out}");
 
     for mode in ["", "typo"] {
         let (code, out) = e.hodd_env(&["vss-test"], &[("HODD_FAKE_VSS", Path::new(mode))])?;
         assert_eq!(code, 22, "{out}");
         assert!(out.contains("invalid HODD_FAKE_VSS"), "{out}");
     }
+    Ok(())
+}
+
+/// The shipped binary takes nothing from the test seams, whatever features the build
+/// enabled: fake VSS and a worker hang point are ignored, so `required` VSS on Linux is
+/// unavailable (exit 22) and `off` backs up normally.
+#[test]
+fn shipped_binary_ignores_test_seams() -> Result<()> {
+    let e = Env::new()?;
+    let seams: [(&str, &Path); 3] = [
+        ("HODD_FAKE_VSS", Path::new("ok")),
+        ("HODD_FAKE_WORKER_HANG", Path::new("after-started")),
+        ("HODD_BENCH_WORKER_REPORT", Path::new("")),
+    ];
+    let (code, out) = e.run(hodd_command(), &["vss-test"], &seams)?;
+    assert_eq!(code, 22, "{out}");
+    assert!(out.contains("VSS is only available on Windows"), "{out}");
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    e.write_config("required", "")?;
+    let (code, out) = e.run(hodd_command(), &["backup"], &seams)?;
+    assert_eq!(code, 22, "{out}");
+    assert_eq!(e.status()?["commit"], "not");
+    e.write_config("off", "")?;
+    let (code, out) = e.run(hodd_command(), &["backup"], &seams)?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(e.status()?["commit"], "committed");
     Ok(())
 }
 
@@ -861,6 +910,7 @@ fn worker_can_finish_without_pidfd() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "test-seams")]
 #[test]
 fn stalled_worker_stdin_is_supervised() -> Result<()> {
     use std::process::Stdio;
@@ -888,7 +938,7 @@ fn stalled_worker_stdin_is_supervised() -> Result<()> {
             fs::remove_file(&marker)?;
             fs::remove_file(&log)?;
         }
-        let mut cmd = hodd_command();
+        let mut cmd = driver_command();
         cmd.args(["backup", "--config"])
             .arg(e.config())
             .env("HODD_FAKE_VSS", "ok")
@@ -940,6 +990,7 @@ fn stalled_worker_stdin_is_supervised() -> Result<()> {
 
 /// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
+#[cfg(feature = "test-seams")]
 #[test]
 fn worker_deadline_stop() -> Result<()> {
     let e = Env::new()?;
@@ -1028,13 +1079,14 @@ timeout = "30s"
 }
 
 /// SIGINT to the supervisor while the worker walks: killed, reaped, exit 130, `unknown`.
+#[cfg(feature = "test-seams")]
 #[test]
 fn interrupt_during_worker() -> Result<()> {
     let e = Env::new()?;
     assert_eq!(e.hodd(&["init"])?.0, 0);
     e.write_config("off", "")?;
     let marker = e.path("worker-hang");
-    let child = hodd_command()
+    let child = driver_command()
         .args(["backup", "--config"])
         .arg(e.config())
         .env("HODD_FAKE_WORKER_HANG", "after-started")

@@ -11,7 +11,51 @@ use hodd_repo::{
     BackupDiagnostics, BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource,
     Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions, SourceStage,
 };
-use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
+use hodd_source::{ExcludeRules, ExcludeSet, Resolved, Resolver, ShadowSource, parse_roots};
+
+/// Reads every original path under `from` from the same relative path under `to`, and
+/// blocks the listed originals and everything below them. Test-only: it maps Linux
+/// fixture paths, which a real `ShadowMap` (drive-letter roots) cannot express, so these
+/// tests cover the walk, not `ShadowMap`'s resolution.
+#[derive(Debug, Clone)]
+struct PrefixResolver {
+    from: PathBuf,
+    to: PathBuf,
+    blocked: Vec<PathBuf>,
+}
+
+impl PrefixResolver {
+    fn new(from: impl Into<PathBuf>, to: impl Into<PathBuf>) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into(),
+            blocked: Vec::new(),
+        }
+    }
+
+    /// The walker consults the resolver only for roots and mount points, so a block on an
+    /// ordinary directory has no effect there.
+    fn block(mut self, original: impl Into<PathBuf>) -> Self {
+        self.blocked.push(original.into());
+        self
+    }
+}
+
+impl Resolver for PrefixResolver {
+    fn resolve(&self, original: &Path) -> Resolved {
+        if self.blocked.iter().any(|b| original.starts_with(b)) {
+            return Resolved::Blocked {
+                reason: "blocked by the test resolver".into(),
+                at_entry: self.blocked.iter().any(|b| original == b),
+            };
+        }
+        match original.strip_prefix(&self.from) {
+            Ok(rel) if rel.as_os_str().is_empty() => Resolved::Read(self.to.clone()),
+            Ok(rel) => Resolved::Read(self.to.join(rel)),
+            Err(_) => Resolved::Outside,
+        }
+    }
+}
 
 /// Every per-entry diagnostic of the backups, rendered; the fixture backs up cleanly.
 #[derive(Default)]

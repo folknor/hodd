@@ -79,50 +79,6 @@ fn verbatim(original: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Test and fake resolver: every original path under `from` is read from the same
-/// relative path under `to`. Optionally some original directories are blocked.
-#[derive(Debug, Clone)]
-pub struct PrefixResolver {
-    from: PathBuf,
-    to: PathBuf,
-    blocked: Vec<PathBuf>,
-}
-
-impl PrefixResolver {
-    #[must_use]
-    pub fn new(from: impl Into<PathBuf>, to: impl Into<PathBuf>) -> Self {
-        Self {
-            from: from.into(),
-            to: to.into(),
-            blocked: Vec::new(),
-        }
-    }
-
-    /// Blocks `original` and everything below it. The walker consults the resolver only
-    /// for roots and mount points, so a block on an ordinary directory has no effect there.
-    #[must_use]
-    pub fn block(mut self, original: impl Into<PathBuf>) -> Self {
-        self.blocked.push(original.into());
-        self
-    }
-}
-
-impl Resolver for PrefixResolver {
-    fn resolve(&self, original: &Path) -> Resolved {
-        if self.blocked.iter().any(|b| original.starts_with(b)) {
-            return Resolved::Blocked {
-                reason: "blocked by path mapping policy".into(),
-                at_entry: self.blocked.iter().any(|b| original == b),
-            };
-        }
-        match original.strip_prefix(&self.from) {
-            Ok(rel) if rel.as_os_str().is_empty() => Resolved::Read(self.to.clone()),
-            Ok(rel) => Resolved::Read(self.to.join(rel)),
-            Err(_) => Resolved::Outside,
-        }
-    }
-}
-
 /// Reads through the VSS shadow devices recorded in the snapshot map.
 impl Resolver for ShadowMap {
     fn resolve(&self, original: &Path) -> Resolved {
@@ -187,31 +143,6 @@ fn from_wide(w: &[u16]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prefix_resolver_maps_and_blocks() {
-        let r = PrefixResolver::new("/orig", "/fixture").block("/orig/b");
-        assert_eq!(
-            r.resolve(Path::new("/orig")),
-            Resolved::Read("/fixture".into())
-        );
-        assert_eq!(
-            r.resolve(Path::new("/orig/a/x")),
-            Resolved::Read("/fixture/a/x".into())
-        );
-        assert!(matches!(
-            r.resolve(Path::new("/orig/b")),
-            Resolved::Blocked { at_entry: true, .. }
-        ));
-        assert!(matches!(
-            r.resolve(Path::new("/orig/b/c")),
-            Resolved::Blocked {
-                at_entry: false,
-                ..
-            }
-        ));
-        assert_eq!(r.resolve(Path::new("/elsewhere")), Resolved::Outside);
-    }
 
     #[test]
     fn live_resolver_is_identity_off_windows() {

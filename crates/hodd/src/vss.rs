@@ -8,11 +8,11 @@
 //!
 //! - Windows: [`system`] is `hodd_vss::SnapshotSet::for_paths` with
 //!   `ComSecurity::LocalRequester` and the configured writer policy.
-//! - Elsewhere there is no VSS. [`system`] is a fake driven by `HODD_FAKE_VSS` (unset: VSS
-//!   unavailable; `ok`; `fail`; `hang` = complete/abort never return; other values fail),
-//!   `HODD_FAKE_VSS_SHADOW` (a directory the first root is read from instead of the live
-//!   one) and `HODD_FAKE_VSS_LOG` (a file the fake appends `create`/`complete`/`abort` to).
-//!   It exists for the end-to-end tests and is not compiled on Windows.
+//! - Elsewhere there is no VSS: [`system`] always fails to create, so `required` exits 22
+//!   and `preferred` reads live files.
+//! - In the `hodd-test` driver off Windows, the fake VSS seam (`crate::worker::seams`)
+//!   replaces that with a fake set whose worker reads live files, for the end-to-end tests
+//!   of the modes and the release. The `hodd` binary never reads it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -89,17 +89,6 @@ struct Done(Option<Finished>);
 impl Pending for Done {
     fn wait(&mut self, _: Duration) -> Option<Finished> {
         self.0.take()
-    }
-}
-
-/// A release that never returns, in real time (`HODD_FAKE_VSS=hang`).
-#[cfg_attr(windows, allow(dead_code))]
-struct Hung;
-
-impl Pending for Hung {
-    fn wait(&mut self, timeout: Duration) -> Option<Finished> {
-        std::thread::sleep(timeout);
-        None
     }
 }
 
@@ -312,15 +301,39 @@ fn phase_is_creation(p: Phase) -> bool {
     matches!(p, Phase::Prepare | Phase::Snapshot)
 }
 
-/// The provider for this platform.
+/// The provider for this platform, or the fake one the test driver's seam selects.
 pub fn system() -> Box<dyn Provider> {
+    let seams = match crate::worker::seams::vss() {
+        Ok(seams) => seams,
+        Err(message) => return Box::new(Unavailable(message)),
+    };
     #[cfg(windows)]
     {
+        if seams.mode.is_some() {
+            return Box::new(Unavailable(
+                "the fake VSS provider does not exist on Windows".into(),
+            ));
+        }
         Box::new(win::System)
     }
     #[cfg(not(windows))]
     {
-        Box::new(fake::FakeSpec::from_env())
+        match seams.mode {
+            None => Box::new(Unavailable("VSS is only available on Windows".into())),
+            Some(mode) => Box::new(fake::Fake {
+                mode,
+                log: seams.log,
+            }),
+        }
+    }
+}
+
+/// A provider whose every create fails with `message`.
+struct Unavailable(String);
+
+impl Provider for Unavailable {
+    fn create(&self, _: &[PathBuf], _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+        Err(Failure::new(self.0.clone()))
     }
 }
 
@@ -515,94 +528,72 @@ mod win {
     }
 }
 
+/// The test driver's fake set (`crate::worker::seams`). The worker reads live files: a
+/// Linux root has no drive letter for a real `ShadowMap` to map, and a remapping resolver
+/// would be a test-only kind in the production worker protocol. What it proves is the
+/// supervisor's side: the modes, `complete` only after commit, `abort` otherwise, the
+/// bounded release.
 #[cfg(not(windows))]
 mod fake {
-    use std::ffi::OsStr;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    use super::{Created, Done, Failure, Finished, Hung, Options, Pending, Provider, ShadowSet};
+    use super::{Created, Done, Failure, Finished, Options, Pending, Provider, ShadowSet};
     use crate::protocol::ResolverSpec;
     use crate::status::WriterStatus;
+    use crate::worker::seams::{FAKE_VSS, FAKE_VSS_LOG, FakeVssMode};
 
-    #[derive(Clone, Copy)]
-    enum Mode {
-        Unavailable,
-        Ok,
-        Fail,
-        Hang,
+    pub struct Fake {
+        pub mode: FakeVssMode,
+        pub log: Option<PathBuf>,
     }
 
-    pub struct FakeSpec {
-        mode: Result<Mode, Failure>,
-        shadow: Option<PathBuf>,
-        log: Option<PathBuf>,
-    }
+    /// A release that never returns, in real time.
+    struct Hung;
 
-    impl FakeSpec {
-        pub fn from_env() -> Self {
-            let mode = match std::env::var_os("HODD_FAKE_VSS").as_deref() {
-                None => Ok(Mode::Unavailable),
-                Some(value) if value == OsStr::new("ok") => Ok(Mode::Ok),
-                Some(value) if value == OsStr::new("fail") => Ok(Mode::Fail),
-                Some(value) if value == OsStr::new("hang") => Ok(Mode::Hang),
-                Some(value) => Err(Failure::new(format!(
-                    "invalid HODD_FAKE_VSS value {value:?}; expected ok, fail, or hang"
-                ))),
-            };
-            Self {
-                mode,
-                shadow: std::env::var_os("HODD_FAKE_VSS_SHADOW").map(PathBuf::from),
-                log: std::env::var_os("HODD_FAKE_VSS_LOG").map(PathBuf::from),
-            }
+    impl Pending for Hung {
+        fn wait(&mut self, timeout: Duration) -> Option<Finished> {
+            std::thread::sleep(timeout);
+            None
         }
     }
 
+    /// Appends `event` to the log. A failure is printed, not swallowed: the test reading
+    /// the log then reports a missing event with the reason beside it.
     fn note(log: Option<&Path>, event: &str) {
-        if let Some(p) = log
-            && let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-        {
-            _ = writeln!(f, "{event}");
+        let Some(p) = log else { return };
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .and_then(|mut f| writeln!(f, "{event}"));
+        if let Err(e) = written {
+            log::error!("{FAKE_VSS_LOG}: appending {event} to {}: {e}", p.display());
         }
     }
 
-    impl Provider for FakeSpec {
+    impl Provider for Fake {
         fn create(
             &self,
-            roots: &[PathBuf],
+            _roots: &[PathBuf],
             _opts: &Options,
         ) -> Result<Box<dyn ShadowSet>, Failure> {
-            let mode = self.mode.clone()?;
-            match mode {
-                Mode::Ok | Mode::Hang => {}
-                Mode::Fail => {
-                    note(self.log.as_deref(), "create-failed");
-                    return Err(Failure {
-                        message: "fake VSS failure (HODD_FAKE_VSS=fail)".into(),
-                        findings: vec!["writer `Fake Writer` failed-at-freeze at snapshot".into()],
-                        cutoff: None,
-                    });
-                }
-                Mode::Unavailable => return Err(Failure::new("VSS is only available on Windows")),
+            if self.mode == FakeVssMode::Fail {
+                note(self.log.as_deref(), "create-failed");
+                return Err(Failure {
+                    message: format!("fake VSS failure ({FAKE_VSS}=fail)"),
+                    findings: vec!["writer `Fake Writer` failed-at-freeze at snapshot".into()],
+                    cutoff: None,
+                });
             }
             note(self.log.as_deref(), "create");
-            let maps = roots
-                .iter()
-                .enumerate()
-                .map(|(i, r)| match (&self.shadow, i) {
-                    (Some(s), 0) => (r.clone(), s.clone()),
-                    _ => (r.clone(), r.clone()),
-                })
-                .collect();
-            Ok(Box::new(Fake {
-                hang: matches!(mode, Mode::Hang),
+            Ok(Box::new(FakeSet {
+                hang: self.mode == FakeVssMode::Hang,
                 log: self.log.clone(),
                 created: Created {
                     set_id: None,
-                    resolver: ResolverSpec::Prefix { maps },
+                    resolver: ResolverSpec::Live,
                     writers: vec![WriterStatus {
                         name: "Fake Writer".into(),
                         state: "stable".into(),
@@ -617,13 +608,13 @@ mod fake {
         }
     }
 
-    struct Fake {
+    struct FakeSet {
         hang: bool,
         log: Option<PathBuf>,
         created: Created,
     }
 
-    impl Fake {
+    impl FakeSet {
         fn finish(&self, event: &str, notified: bool) -> Box<dyn Pending> {
             note(self.log.as_deref(), event);
             if self.hang {
@@ -637,7 +628,7 @@ mod fake {
         }
     }
 
-    impl ShadowSet for Fake {
+    impl ShadowSet for FakeSet {
         fn created(&self) -> &Created {
             &self.created
         }

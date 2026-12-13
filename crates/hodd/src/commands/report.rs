@@ -203,16 +203,6 @@ pub(super) fn vss_created(c: &Created) -> io::Result<()> {
             )?;
         }
         ResolverSpec::Live => writeln!(out, "resolver    live files")?,
-        ResolverSpec::Prefix { maps } => {
-            for (root, mapped) in maps {
-                writeln!(
-                    out,
-                    "root        {} mapped to {}",
-                    root.display(),
-                    mapped.display()
-                )?;
-            }
-        }
     }
     for w in &c.writers {
         writeln!(
