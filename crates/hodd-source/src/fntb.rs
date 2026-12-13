@@ -23,30 +23,69 @@ use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
 
 use crate::excludes::{ExcludeHostPaths, local_directory};
 
-const MACHINE_VARIABLES: &[&str] = &[
-    "SystemDrive",
-    "ProgramData",
-    "ProgramFiles",
-    "ProgramFiles(x86)",
-    "ProgramW6432",
-];
+/// The machine folders behind the `%VAR%` names an entry may use, resolved by the caller
+/// from the host's own records (the Windows directory and the shell's known folders), never
+/// from the process environment: under Task Scheduler that environment is whatever the task
+/// inherited, and a per-user variable there names SYSTEM's profile, not the user an entry was
+/// written for. Per-user variables (`%UserProfile%`, `%AppData%`, `%Temp%`, ...) are not
+/// expanded at all; `$UserProfile$` is hodd's per-profile form.
+///
+/// The names have native 64-bit meaning: `%ProgramFiles%` and `%ProgramW6432%` both name
+/// `program_files`, `%ProgramFiles(x86)%` names `program_files_x86`. `SystemRoot` and
+/// `windir` come from [`ExcludeHostPaths::system_root`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MachineFolders {
+    /// The drive holding Windows, as `D:`.
+    pub system_drive: Option<String>,
+    pub program_data: Option<String>,
+    pub program_files: Option<String>,
+    pub program_files_x86: Option<String>,
+}
+
+impl MachineFolders {
+    /// `SystemDrive` derived from a raw Windows directory (`D:\Windows`, or a drive root).
+    /// `None` unless the path is drive-absolute.
+    #[must_use]
+    pub fn system_drive_of(windows_directory: &str) -> Option<String> {
+        is_drive_absolute(windows_directory.as_bytes()).then(|| windows_directory[..2].to_owned())
+    }
+}
+
+/// Why a `%NAME%` reference did not expand.
+enum Unexpanded {
+    Unsupported(String),
+    Unavailable(String),
+}
 
 fn machine_variable(
     name: &str,
     host_paths: &ExcludeHostPaths,
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if name.eq_ignore_ascii_case("SystemRoot") || name.eq_ignore_ascii_case("windir") {
-        return host_paths.system_root().map(str::to_owned);
-    }
-    let &name = MACHINE_VARIABLES
-        .iter()
-        .find(|entry| entry.eq_ignore_ascii_case(name))?;
-    let value = lookup(name)?;
-    if name == "SystemDrive" {
-        return (value.len() == 2 && has_drive_prefix(value.as_bytes())).then_some(value);
-    }
-    local_directory(&value).map(str::to_owned)
+    machine: &MachineFolders,
+) -> Result<String, Unexpanded> {
+    let is = |n: &str| name.eq_ignore_ascii_case(n);
+    let value = if is("SystemRoot") || is("windir") {
+        host_paths.system_root().map(str::to_owned)
+    } else if is("SystemDrive") {
+        machine
+            .system_drive
+            .clone()
+            .filter(|v| v.len() == 2 && has_drive_prefix(v.as_bytes()))
+    } else {
+        let folder = if is("ProgramData") {
+            &machine.program_data
+        } else if is("ProgramFiles") || is("ProgramW6432") {
+            &machine.program_files
+        } else if is("ProgramFiles(x86)") {
+            &machine.program_files_x86
+        } else {
+            return Err(Unexpanded::Unsupported(name.to_owned()));
+        };
+        folder
+            .as_deref()
+            .and_then(local_directory)
+            .map(str::to_owned)
+    };
+    value.ok_or_else(|| Unexpanded::Unavailable(name.to_owned()))
 }
 
 /// Splits `REG_MULTI_SZ` data (UTF-16, NUL-separated, double-NUL-terminated) into strings.
@@ -59,9 +98,10 @@ fn parse_multi_sz(
         .map(String::from_utf16)
 }
 
-/// Expands `%NAME%` references with `lookup`. `None` if a referenced variable is unknown
-/// (the entry is then skipped by the caller); `%%` and an unpaired `%` stay literal.
-fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// Expands `%NAME%` references with `lookup`. The first reference that fails ends the
+/// expansion with its error (the entry is then skipped by the caller); `%%` and an unpaired
+/// `%` stay literal.
+fn expand_env<E>(s: &str, lookup: impl Fn(&str) -> Result<String, E>) -> Result<String, E> {
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {
@@ -83,7 +123,7 @@ fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String
         }
     }
     out.push_str(rest);
-    Some(out)
+    Ok(out)
 }
 
 fn escape(component: &str) -> String {
@@ -105,7 +145,7 @@ fn escape(component: &str) -> String {
 fn entry_to_globs(
     entry: &str,
     host_paths: &ExcludeHostPaths,
-    lookup: impl Fn(&str) -> Option<String>,
+    machine: &MachineFolders,
 ) -> Result<Vec<String>, String> {
     let mut e = entry.trim();
     let mut recursive = false;
@@ -118,8 +158,17 @@ fn entry_to_globs(
     if e.is_empty() {
         return Err("empty entry".into());
     }
-    let e = expand_env(e, |name| machine_variable(name, host_paths, &lookup))
-        .ok_or_else(|| format!("unsupported or unavailable machine variable in `{entry}`"))?;
+    let e =
+        expand_env(e, |name| machine_variable(name, host_paths, machine)).map_err(
+            |why| match why {
+                Unexpanded::Unsupported(name) => {
+                    format!("unsupported variable %{name}% in `{entry}`")
+                }
+                Unexpanded::Unavailable(name) => {
+                    format!("machine variable %{name}% unavailable on this host in `{entry}`")
+                }
+            },
+        )?;
     let (prefixes, path) = if let Some(rest) = strip_prefix_ci(&e, r"$UserProfile$\") {
         let roots = host_paths.profile_glob_roots();
         if roots.is_empty() {
@@ -181,12 +230,11 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// All entries of all values, converted; the second list holds skip messages.
-/// The lookup receives only canonical names from the machine-variable allowlist.
-/// SystemRoot and windir both use the supplied host path.
+/// `%VAR%` references expand only from `host_paths` and `machine` (see [`MachineFolders`]).
 pub fn to_globs(
     values: &[Vec<u16>],
     host_paths: &ExcludeHostPaths,
-    lookup: impl Fn(&str) -> Option<String>,
+    machine: &MachineFolders,
 ) -> (Vec<String>, Vec<String>) {
     let mut globs = Vec::new();
     let mut skipped = Vec::new();
@@ -196,7 +244,7 @@ pub fn to_globs(
                 skipped.push("FilesNotToBackup: skipped entry containing invalid UTF-16".into());
                 continue;
             };
-            match entry_to_globs(&entry, host_paths, &lookup) {
+            match entry_to_globs(&entry, host_paths, machine) {
                 Ok(entries) => {
                     for glob in entries {
                         if !globs.contains(&glob) {
@@ -216,12 +264,17 @@ mod tests {
     use super::*;
     use crate::{ExcludeRules, ExcludeSet};
 
-    fn env(name: &str) -> Option<String> {
-        match name.to_ascii_lowercase().as_str() {
-            "systemroot" | "windir" => Some(r"C:\Windows".into()),
-            "programdata" => Some(r"C:\ProgramData".into()),
-            _ => None,
+    fn machine() -> MachineFolders {
+        MachineFolders {
+            system_drive: Some("C:".into()),
+            program_data: Some(r"C:\ProgramData".into()),
+            program_files: Some(r"C:\Program Files\".into()),
+            program_files_x86: Some(r"C:\Program Files (x86)".into()),
         }
+    }
+
+    fn env(name: &str) -> Result<String, Unexpanded> {
+        machine_variable(name, &host_paths(), &machine())
     }
 
     fn host_paths() -> ExcludeHostPaths {
@@ -233,7 +286,7 @@ mod tests {
     }
 
     fn g(e: &str) -> Result<String, String> {
-        entry_to_globs(e, &host_paths(), env).map(|mut globs| {
+        entry_to_globs(e, &host_paths(), &machine()).map(|mut globs| {
             assert_eq!(globs.len(), 1);
             globs.remove(0)
         })
@@ -267,7 +320,7 @@ mod tests {
         value.extend([0xd800, 0]);
         value.extend(multi(&["C:\\good\u{1F600}"]));
 
-        let (globs, skipped) = to_globs(&[value], &host_paths(), env);
+        let (globs, skipped) = to_globs(&[value], &host_paths(), &machine());
         assert_eq!(globs, ["C:\\good\u{1F600}"]);
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].contains("invalid UTF-16"));
@@ -275,13 +328,69 @@ mod tests {
 
     #[test]
     fn env_expansion() {
-        assert_eq!(
-            expand_env(r"%SystemRoot%\x", env).expect("expands"),
-            r"C:\Windows\x"
+        let ok = |s: &str| expand_env(s, env).ok();
+        assert_eq!(ok(r"%SystemRoot%\x").as_deref(), Some(r"C:\Windows\x"));
+        assert_eq!(ok("100%% sure").as_deref(), Some("100% sure"));
+        assert_eq!(ok("50% off").as_deref(), Some("50% off"));
+        assert!(matches!(
+            expand_env("%nope%", env),
+            Err(Unexpanded::Unsupported(name)) if name == "nope"
+        ));
+    }
+
+    #[test]
+    fn every_machine_variable_expands_from_machine_folders() -> Result<(), String> {
+        assert_eq!(g(r"%SystemDrive%\x")?, r"C:\x");
+        assert_eq!(g(r"%programdata%\x")?, r"C:\ProgramData\x");
+        assert_eq!(g(r"%ProgramFiles%\x")?, r"C:\Program Files\x");
+        assert_eq!(g(r"%ProgramW6432%\x")?, r"C:\Program Files\x");
+        assert_eq!(g(r"%ProgramFiles(x86)%\x")?, r"C:\Program Files (x86)\x");
+        assert_eq!(g(r"%SystemRoot%\x")?, r"C:\Windows\x");
+        assert_eq!(g(r"%WINDIR%\x")?, r"C:\Windows\x");
+        Ok(())
+    }
+
+    #[test]
+    fn skip_messages_tell_unsupported_from_unavailable() {
+        let absent = MachineFolders {
+            system_drive: Some("C".into()),
+            program_data: Some(r"relative\ProgramData".into()),
+            ..MachineFolders::default()
+        };
+        let (globs, skipped) = to_globs(
+            &[multi(&[
+                r"%AppData%\x",
+                r"%SystemDrive%\x",
+                r"%ProgramData%\x",
+                r"%ProgramFiles%\x",
+                r"%ProgramFiles(x86)%\x",
+            ])],
+            &host_paths(),
+            &absent,
         );
-        assert_eq!(expand_env("100%% sure", env).expect("expands"), "100% sure");
-        assert_eq!(expand_env("50% off", env).expect("expands"), "50% off");
-        assert_eq!(expand_env("%nope%", env), None);
+        assert!(globs.is_empty());
+        assert_eq!(skipped.len(), 5);
+        assert!(
+            skipped[0].contains("unsupported variable %AppData%"),
+            "{skipped:?}"
+        );
+        for note in &skipped[1..] {
+            assert!(note.contains("unavailable on this host"), "{note}");
+        }
+    }
+
+    #[test]
+    fn system_drive_comes_from_a_drive_absolute_windows_directory() {
+        assert_eq!(
+            MachineFolders::system_drive_of(r"D:\Windows").as_deref(),
+            Some("D:")
+        );
+        assert_eq!(
+            MachineFolders::system_drive_of(r"D:\").as_deref(),
+            Some("D:")
+        );
+        assert_eq!(MachineFolders::system_drive_of("D:Windows"), None);
+        assert_eq!(MachineFolders::system_drive_of(r"\\host\share"), None);
     }
 
     #[test]
@@ -330,7 +439,7 @@ mod tests {
                 r"C:\Logs*\",
             ])],
             &host_paths(),
-            env,
+            &machine(),
         );
         assert_eq!(globs, [r"C:\Logs\file?.log"]);
         assert_eq!(skipped.len(), 5);
@@ -353,10 +462,15 @@ mod tests {
                 r"\Pagefile.sys",
             ])],
             &ExcludeHostPaths::default(),
-            |name| panic!("unexpected lookup of {name}"),
+            &machine(),
         );
         assert_eq!(globs, [r"?:\Pagefile.sys"]);
         assert_eq!(skipped.len(), 5);
+        assert!(
+            skipped[..3]
+                .iter()
+                .all(|n| n.contains("unsupported variable"))
+        );
     }
 
     #[test]
@@ -376,7 +490,7 @@ mod tests {
                 ]),
             ],
             &host_paths(),
-            env,
+            &machine(),
         );
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         let set = ExcludeSet::compile(&ExcludeRules {
@@ -421,7 +535,7 @@ mod tests {
         let (globs, skipped) = to_globs(
             &[multi(&[r"$UserProfile$\AppData\Local\Temp\**"])],
             &host_paths,
-            env,
+            &machine(),
         );
         assert!(skipped.is_empty());
         assert_eq!(globs, [r"D:\Staff\Europe\Anna[[]1[]]\AppData\Local\Temp\*"]);

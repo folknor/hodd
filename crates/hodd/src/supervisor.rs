@@ -350,8 +350,8 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
     exit
 }
 
-/// The run reads its ambient inputs (run id, wall clock, `Instant`, the FNTB environment,
-/// `current_exe`, `vss::system()`, interrupt state) where it acts on them, not through an
+/// The run reads its ambient inputs (run id, wall clock, `Instant`, the FNTB registry and
+/// machine folders, `current_exe`, `vss::system()`, interrupt state) where it acts on them, not through an
 /// injected context: every `Run` step is interleaved with repository, worker, hook and
 /// filesystem effects, so a context of those reads alone would make no step unit-testable.
 /// Instead each decision is a pure function over the facts observed (`settle`,
@@ -849,9 +849,9 @@ impl Run<'_> {
                 return;
             }
         };
-        let (globs, skipped) = hodd_source::fntb::to_globs(&values, &rules.host_paths, |name| {
-            std::env::var(name).ok()
-        });
+        // Machine variables come from the host's records, not this process's environment.
+        let machine = crate::platform::machine_folders(rules.host_paths.system_root.as_deref());
+        let (globs, skipped) = hodd_source::fntb::to_globs(&values, &rules.host_paths, &machine);
         for warning in skipped {
             self.diagnostics.warn(warning);
         }

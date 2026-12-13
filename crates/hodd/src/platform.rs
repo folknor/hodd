@@ -644,8 +644,15 @@ pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
     hodd_source::ExcludeHostPaths::default()
 }
 
+/// The machine folders FilesNotToBackup `%VAR%` references expand to. None off Windows.
+#[cfg(not(windows))]
+pub fn machine_folders(windows_directory: Option<&str>) -> hodd_source::fntb::MachineFolders {
+    let _ = windows_directory;
+    hodd_source::fntb::MachineFolders::default()
+}
+
 #[cfg(windows)]
-pub use self::win::{enable_privileges, exclude_host_paths, files_not_to_backup};
+pub use self::win::{enable_privileges, exclude_host_paths, files_not_to_backup, machine_folders};
 
 /// The physical DNS host name, the one stock restic (Go's `os.Hostname`) records, so
 /// hodd and restic agree on the host apart from case. Not `COMPUTERNAME`, the NetBIOS
@@ -1410,6 +1417,51 @@ mod win {
             profiles_directory: profile_list_value(PROFILE_LIST, "ProfilesDirectory"),
             profile_image_paths: profile_image_paths(),
         }
+    }
+
+    /// The machine folders FilesNotToBackup `%VAR%` references expand to, from the host's
+    /// own records rather than this process's environment (which a scheduled task inherits
+    /// and anyone can override): `SystemDrive` is the drive of `windows_directory` (the raw
+    /// `GetSystemWindowsDirectoryW` result), the rest are the shell's known folders. hodd
+    /// ships x64 only, so `FOLDERID_ProgramFiles` is the native folder.
+    pub fn machine_folders(windows_directory: Option<&str>) -> hodd_source::fntb::MachineFolders {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+        };
+        hodd_source::fntb::MachineFolders {
+            system_drive: windows_directory
+                .and_then(hodd_source::fntb::MachineFolders::system_drive_of),
+            program_data: known_folder(&FOLDERID_ProgramData),
+            program_files: known_folder(&FOLDERID_ProgramFiles),
+            program_files_x86: known_folder(&FOLDERID_ProgramFilesX86),
+        }
+    }
+
+    /// The configured path of a known folder, without checking that it exists: an
+    /// exclusion must still apply to a snapshot holding a folder the live volume lost.
+    fn known_folder(id: &windows_sys::core::GUID) -> Option<String> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+        let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: valid GUID pointer, null token (the machine's view), valid out-pointer.
+        let hr = unsafe {
+            SHGetKnownFolderPath(
+                id,
+                KF_FLAG_DONT_VERIFY.cast_unsigned(),
+                std::ptr::null_mut(),
+                &raw mut path,
+            )
+        };
+        let out = (hr >= 0 && !path.is_null()).then(|| {
+            // SAFETY: on success `path` is a NUL-terminated string the call allocated.
+            let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
+            // SAFETY: `len` characters precede the NUL.
+            String::from_utf16(unsafe { std::slice::from_raw_parts(path, len) }).ok()
+        });
+        // SAFETY: the call's allocation (or null) is freed once, on every outcome.
+        unsafe { CoTaskMemFree(path.cast()) };
+        out.flatten()
     }
 
     const PROFILE_LIST: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";

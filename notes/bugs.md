@@ -226,18 +226,18 @@ itself failed, because status.json is then the very thing that failed and the ev
 surviving record. The same hunt filed the trimming order that drops the status-write failure line
 first as its own defect. (binary-reporting)
 
-## BUG-213 - FilesNotToBackup variables expand from SYSTEM's environment
+## BUG-254 - The profiles directory expands from the process environment
 
-`add_files_not_to_backup` expands `%VAR%` in FilesNotToBackup entries from the supervisor's
-own environment. Under Task Scheduler as SYSTEM, `%USERPROFILE%` and `%APPDATA%` expand to the
-systemprofile, so per-user entries exclude the wrong place or nothing, with no warning. A
-non-UTF-8 value is treated as unset (`var`, not `var_os`). The machine variables also come
-from two sources of host truth (the process environment and `exclude_host_paths`). Fix: a
-decision (refuse per-user variables, or expand per profile from the profile list), then a
-unit test against `hodd_source::fntb::to_globs`. (supervisor, source)
-
-**Rec:** owner decision; expanding per profile matches how `user-caches` already multiplies by
-profile.
+`platform::win::profile_list_value` reads `ProfileList\ProfilesDirectory` (and each
+`ProfileImagePath`) with `RegGetValueW` without `RRF_NOEXPAND`, so their `REG_EXPAND_SZ`
+templates (`%SystemDrive%\Users`) expand from the supervisor's inherited environment. A task
+environment whose `SystemDrive` differs from the drive holding Windows anchors the
+`user-caches`, `onedrive` and FilesNotToBackup `$UserProfile$` globs on the wrong volume, and a
+template naming a per-user variable bypasses the FilesNotToBackup allowlist. FilesNotToBackup's
+own machine variables no longer read the environment (`fntb::MachineFolders`, filled from the
+Windows directory and the shell's known folders). Fix: `FOLDERID_UserProfiles` for the default
+directory, and expand `ProfileImagePath` templates from `MachineFolders`-style host values, or
+refuse a template naming anything else. (source)
 
 ## BUG-214 - One oversized FilesNotToBackup value fails all of them
 
