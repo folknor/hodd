@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
     Credentials, FileType, Open, OpenStatus, ReadBackend, ReadWarningSink, Repository,
-    RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
+    RepositoryOptions, RusticError, WriteBackend,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -89,16 +89,16 @@ impl RepoLocation {
         }
     }
 
-    pub fn backends(&self, options: &BackendOptions) -> Result<RepositoryBackends> {
-        self.backends_with_read_warnings(options, None, None)
+    pub fn backend(&self, options: &BackendOptions) -> Result<Arc<dyn WriteBackend>> {
+        self.backend_with_read_warnings(options, None, None)
     }
 
-    fn backends_with_read_warnings(
+    fn backend_with_read_warnings(
         &self,
         options: &BackendOptions,
         read_warnings: Option<ReadWarningSink>,
         budget: Option<Budget>,
-    ) -> Result<RepositoryBackends> {
+    ) -> Result<Arc<dyn WriteBackend>> {
         let backend: Arc<dyn WriteBackend> = match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => Arc::new(
                 RestBackend::new(url.as_str(), options, budget)
@@ -112,7 +112,7 @@ impl RepoLocation {
                 ));
             }
         };
-        Ok(RepositoryBackends::new(backend))
+        Ok(backend)
     }
 
     /// Repository existence, classified for exit codes. A `budget`
@@ -260,10 +260,10 @@ pub fn open_typed(
 ) -> Result<Repository<OpenStatus>, OpenError> {
     let be = RepoLocation::parse(url)
         .and_then(|location| {
-            location.backends_with_read_warnings(options, Some(Arc::clone(&read_warnings)), budget)
+            location.backend_with_read_warnings(options, Some(Arc::clone(&read_warnings)), budget)
         })
         .map_err(OpenError::Backend)?;
-    Repository::new(&self::options(cache_dir), &be)
+    Repository::new(&self::options(cache_dir), be)
         .open_with_read_warnings(credentials, read_warnings)
         .map_err(OpenError::Repository)
 }

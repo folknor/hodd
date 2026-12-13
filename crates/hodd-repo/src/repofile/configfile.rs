@@ -7,10 +7,9 @@ use crate::{
     backend::FileType,
     blob::{BlobType, packer::PackSizing},
     chunker::{ChunkerParams, rabin::check_polynomial},
-    define_new_id_struct,
     error::{ErrorKind, RusticError, RusticResult},
-    impl_repofile,
-    repofile::RepoFile,
+    id::define_new_id_struct,
+    repofile::{RepoFile, impl_repofile},
 };
 
 pub(crate) mod constants {
@@ -55,7 +54,7 @@ impl_repofile!(ConfigId, FileType::Config, ConfigFile);
 /// Fields restic or rustic write that hodd has no use for (`append_only`, the pack-size
 /// tolerance percents) are not kept: hodd never rewrites a config it read, and serde
 /// ignores unknown fields on read.
-pub struct ConfigFile {
+pub(crate) struct ConfigFile {
     /// Repository version.
     pub version: u32,
 
@@ -148,7 +147,7 @@ impl ConfigFile {
     #[must_use]
     /// A config of `version` with `id` and the chunker polynomial `poly`, every other
     /// setting left to its default.
-    pub fn new(version: u32, id: RepositoryId, poly: u64) -> Self {
+    pub(crate) fn new(version: u32, id: RepositoryId, poly: u64) -> Self {
         Self {
             version,
             id,
@@ -168,12 +167,6 @@ impl ConfigFile {
             extra_verify: None,
         }
     }
-
-    /// Get the chunker polynomial
-    #[must_use]
-    pub fn poly(&self) -> u64 {
-        self.chunker_polynomial
-    }
 }
 
 /// A repository config hodd can use, every default resolved and every value checked:
@@ -182,7 +175,6 @@ impl ConfigFile {
 pub struct RepoConfig {
     /// The id identifying the repository.
     pub id: RepositoryId,
-    version: u32,
     chunker: ChunkerParams,
     compression: Option<Level>,
     tree_packs: PackSizing,
@@ -220,7 +212,7 @@ impl RepoConfig {
     /// * If the chunker polynomial is reducible, or unusable by the Rabin chunker
     /// * If the chunk sizes are unusable by the configured chunker
     /// * If a pack size or pack size limit is zero
-    pub fn parse(file: &ConfigFile) -> RusticResult<Self> {
+    pub(crate) fn parse(file: &ConfigFile) -> RusticResult<Self> {
         // first: a hot half is unusable whatever else it holds, and saying so is the
         // useful diagnosis
         if file.is_hot == Some(true) {
@@ -270,19 +262,12 @@ impl RepoConfig {
         )?;
         Ok(Self {
             id: file.id,
-            version: file.version,
             chunker,
             compression,
             tree_packs,
             data_packs,
             extra_verify: file.extra_verify.unwrap_or(true),
         })
-    }
-
-    /// The repository version.
-    #[must_use]
-    pub fn version(&self) -> u32 {
-        self.version
     }
 
     /// The chunker parameters.
@@ -338,7 +323,7 @@ mod hex_polynomial {
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 /// Supported chunkers used to cut large files into Blobs.
-pub enum Chunker {
+pub(crate) enum Chunker {
     #[default]
     /// Rabin chunker - a content defined chunker (CDC) based on Rabin fingerprints
     Rabin,
@@ -393,9 +378,9 @@ mod tests {
     #[test]
     fn polynomial_reads_as_restic_does() {
         let config: ConfigFile = serde_json::from_str(&config_json("3da3358b4dc173")).unwrap();
-        assert_eq!(config.poly(), TEST_POLY);
+        assert_eq!(config.chunker_polynomial, TEST_POLY);
         let config: ConfigFile = serde_json::from_str(&config_json("3DA3358B4DC173")).unwrap();
-        assert_eq!(config.poly(), TEST_POLY);
+        assert_eq!(config.chunker_polynomial, TEST_POLY);
         for bad in [
             "",
             "+3da3358b4dc173",

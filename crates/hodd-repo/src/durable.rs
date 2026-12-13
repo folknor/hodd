@@ -175,7 +175,7 @@ impl TempFile {
         clippy::missing_panics_doc,
         reason = "the file is present until consumed"
     )]
-    pub fn file_mut(&mut self) -> &mut File {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
         #[allow(clippy::expect_used, reason = "only consuming methods take the file")]
         self.file.as_mut().expect("temporary file is open")
     }
@@ -359,7 +359,7 @@ impl Drop for TempFile {
 
 /// Whether `name` is exactly `prefix` followed by the random part [`TempFile`] gives it.
 #[must_use]
-pub fn is_temp_name(name: &str, prefix: &str) -> bool {
+pub(crate) fn is_temp_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == SUFFIX_LEN
             && suffix

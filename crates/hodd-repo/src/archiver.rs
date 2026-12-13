@@ -114,7 +114,7 @@ fn until_cancelled<I: Iterator>(
 
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 /// Tree stack empty
-pub struct TreeStackEmptyError;
+pub(crate) struct TreeStackEmptyError;
 
 /// The `Archiver` is responsible for archiving files and trees.
 /// It will read the file, chunk it, and write the chunks to the backend.
@@ -123,9 +123,8 @@ pub struct TreeStackEmptyError;
 ///
 /// * `BE` - The backend type.
 /// * `I` - The index to read from.
-#[allow(missing_debug_implementations)]
 #[allow(clippy::struct_field_names)]
-pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
+pub(crate) struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
     /// The `FileArchiver` is responsible for archiving files.
     file_archiver: FileArchiver<'a, I>,
 
@@ -250,7 +249,6 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// # Arguments
     ///
     /// * `src` - The source to archive.
-    /// * `skip_identical_parent` - Skip saving an identical tree when no trees are unrepaired.
     /// * `diagnostics` - Receives each skipped entry and each changed file length.
     ///
     /// # Errors
@@ -265,10 +263,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// [`Cancel`]). Reads already under way finish before the error is returned. The
     /// archive joins the pack writers and attempts to save pending index entries for
     /// completed packs before returning.
-    pub fn archive<R>(
+    pub(crate) fn archive<R>(
         self,
         src: &R,
-        skip_identical_parent: bool,
         diagnostics: &dyn BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
@@ -277,7 +274,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let cancel = self.cancel.clone();
-        let result = self.run(src, skip_identical_parent, diagnostics);
+        let result = self.run(src, diagnostics);
         if let Some(observer) = cancel.observer() {
             observer.archive_returning(cancel.is_set());
         }
@@ -407,12 +404,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     }
 
     /// [`Archiver::archive`], with every fatal error recorded in `self.cancel`.
-    fn run<R>(
-        mut self,
-        src: &R,
-        skip_identical_parent: bool,
-        diagnostics: &dyn BackupDiagnostics,
-    ) -> RusticResult<SnapshotFile>
+    fn run<R>(mut self, src: &R, diagnostics: &dyn BackupDiagnostics) -> RusticResult<SnapshotFile>
     where
         R: ReadSource + 'static,
         <R as ReadSource>::Open: Send,
@@ -488,19 +480,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             _ = self.snap.tags.0.insert(UNREPAIRED_TREES_TAG.to_owned());
         }
 
-        // Only against a root that was read: a parent whose root failed compared
-        // nothing, so an identical rebuilt root is still published.
-        // Publish the diagnostic marker even when the tree matches the parent.
-        if !skip_identical_parent
-            || !unrepaired.is_empty()
-            || Some(self.snap.tree) != self.parent.loaded_root()
-        {
-            let id = self
-                .be
-                .save_file(&self.snap)
-                .map_err(|err| cancel.record(err))?;
-            self.snap.id = id.into();
-        }
+        let id = self
+            .be
+            .save_file(&self.snap)
+            .map_err(|err| cancel.record(err))?;
+        self.snap.id = id.into();
 
         // The summary and tag carry the warning to the caller. Keep a bounded
         // sample for debugging repository damage.
@@ -553,8 +537,7 @@ mod tests {
 
     use crate::{
         BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions,
-        ReadBackend, Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions,
-        WriteBackend,
+        ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
         backend::{
             decrypt::{DecryptReadBackend, ListedFile},
             node::{Metadata, Node, NodeType},
@@ -721,7 +704,6 @@ mod tests {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             packs_before_failure: AtomicUsize::new(usize::MAX),
         });
-        let backends = RepositoryBackends::new(backend.clone());
         let config = ConfigOptions {
             set_chunker: Some(Chunker::FixedSize),
             set_chunk_size: Some(ByteSize::kib(16)),
@@ -731,7 +713,7 @@ mod tests {
             set_datapack_size_limit: Some(ByteSize::kib(64)),
             ..ConfigOptions::default()
         };
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &config)
             .unwrap()
             .to_indexed_ids()
@@ -809,7 +791,7 @@ mod tests {
         for index in repo.dbe().stream_all::<IndexFile>()? {
             match index? {
                 ListedFile::Read(_, index) => {
-                    indexed.extend(index.packs.into_iter().map(|pack| pack.id.into_inner()));
+                    indexed.extend(index.packs.into_iter().map(|pack| *pack.id));
                 }
                 ListedFile::Unreadable(_, err) => return Err(err.into()),
             }
@@ -875,9 +857,8 @@ mod tests {
     #[test]
     fn a_file_node_records_the_bytes_read_as_its_size() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
-        let backends =
-            RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
@@ -904,7 +885,7 @@ mod tests {
             ]
         );
         assert_eq!(diagnostics.source_errors(), []);
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let repo = Repository::new(&RepositoryOptions::default(), backend)
             .open(&crate::Credentials::password("test"))
             .unwrap()
             .to_indexed_ids()
@@ -983,9 +964,8 @@ mod tests {
     fn new_repo(
         dir: &hodd_test_fixture::TestDir,
     ) -> Repository<crate::repository::IndexedIdsStatus> {
-        let backends =
-            RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
-        Repository::new(&RepositoryOptions::default(), &backends)
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        Repository::new(&RepositoryOptions::default(), backend)
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
@@ -1054,7 +1034,7 @@ mod tests {
         )?;
         let repo = Repository::new(
             &RepositoryOptions::default(),
-            &RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap()))),
+            Arc::new(LocalBackend::new(dir.path().to_str().unwrap())),
         )
         .open(&crate::Credentials::password("test"))?
         .to_indexed_ids()?;
@@ -1073,22 +1053,20 @@ mod tests {
     }
 
     /// A parent whose root tree cannot be read is not recorded as the parent, and an
-    /// unchanged source that rebuilds the same root is still published (with the root
-    /// written again) under `skip_if_unchanged`: nothing was compared against it.
+    /// backup publishes a new snapshot and rewrites the root.
     #[test]
     fn a_parent_whose_root_cannot_be_read_is_not_the_parent() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
-        let backends =
-            RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
         let options = RepositoryOptions::default();
         let open = || {
-            Repository::new(&options, &backends)
+            Repository::new(&options, backend.clone())
                 .open(&crate::Credentials::password("test"))
                 .unwrap()
                 .to_indexed_ids()
                 .unwrap()
         };
-        let repo = Repository::new(&options, &backends)
+        let repo = Repository::new(&options, backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
@@ -1126,8 +1104,6 @@ mod tests {
         ))
         .unwrap();
 
-        let mut opts = opts;
-        opts.parent_opts.skip_if_unchanged = true;
         let (second, outcome) = repo
             .archive_with_parent_outcome(
                 &opts,
@@ -1145,7 +1121,6 @@ mod tests {
         assert_eq!(second.tree, first.tree);
         assert_eq!(second.parent, None);
         assert_eq!(second.parents, []);
-        // saved, not skipped (a skipped snapshot keeps the null id)
         assert_ne!(
             second.id,
             crate::repofile::snapshotfile::SnapshotId::default()

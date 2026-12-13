@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use jiff::{Span, ZonedDateTime};
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,9 +18,8 @@ use crate::{
     },
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
-    impl_repofile,
     parallelism::METADATA_READS,
-    repofile::RepoFile,
+    repofile::{RepoFile, impl_repofile},
 };
 
 /// [`SnapshotFileErrorKind`] describes the errors that can be returned for `SnapshotFile`s
@@ -80,32 +79,15 @@ impl SnapshotListing {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SnapshotOptions {
-    /// Label snapshot with given label
-    pub label: Option<String>,
-
     /// Tags to add to snapshot (can be specified multiple times)
     #[serde(with = "tag_lists")]
-    pub tags: Vec<StringList>,
-
-    /// Add description to snapshot
-    pub description: Option<String>,
-
-    /// Set the backup time manually (e.g. "2021-01-21 14:15:23+0000")
-    #[serde(default, with = "crate::repofile::optional_zoned_time")]
-    pub time: Option<ZonedDateTime>,
-
-    /// Mark snapshot as uneraseable
-    pub delete_never: bool,
-
-    /// Mark snapshot to be deleted after given duration (e.g. 10d)
-    #[serde(default, with = "crate::repofile::optional_span")]
-    pub delete_after: Option<Span>,
+    tags: Vec<StringList>,
 
     /// The snapshot's host name; empty when unset (never read from the machine)
-    pub host: Option<String>,
+    host: Option<String>,
 
     /// The summary's backup command; empty when unset (never read from argv)
-    pub command: Option<String>,
+    command: Option<String>,
 }
 
 impl SnapshotOptions {
@@ -216,22 +198,22 @@ pub struct SnapshotSummary {
     pub dirs_new: u64,
 
     /// Changed directories compared to the last (i.e. parent) snapshot
-    pub dirs_changed: u64,
+    pub(crate) dirs_changed: u64,
 
     /// Unchanged directories compared to the last (i.e. parent) snapshot
-    pub dirs_unmodified: u64,
+    pub(crate) dirs_unmodified: u64,
 
     /// Total processed directories
-    pub total_dirs_processed: u64,
+    pub(crate) total_dirs_processed: u64,
 
     /// Total size of all processed dirs
-    pub total_dirsize_processed: u64,
+    pub(crate) total_dirsize_processed: u64,
 
     /// Total number of data blobs added by this snapshot
-    pub data_blobs: u64,
+    pub(crate) data_blobs: u64,
 
     /// Total number of tree blobs added by this snapshot
-    pub tree_blobs: u64,
+    pub(crate) tree_blobs: u64,
 
     /// Total uncompressed bytes added by this snapshot
     pub data_added: u64,
@@ -240,19 +222,19 @@ pub struct SnapshotSummary {
     pub data_added_packed: u64,
 
     /// Total uncompressed bytes (new/changed files) added by this snapshot
-    pub data_added_files: u64,
+    pub(crate) data_added_files: u64,
 
     /// Total bytes for new/changed files added to the repository by this snapshot
-    pub data_added_files_packed: u64,
+    pub(crate) data_added_files_packed: u64,
 
     /// Total uncompressed bytes (new/changed directories) added by this snapshot
-    pub data_added_trees: u64,
+    pub(crate) data_added_trees: u64,
 
     /// Total bytes (new/changed directories) added to the repository by this snapshot
-    pub data_added_trees_packed: u64,
+    pub(crate) data_added_trees_packed: u64,
 
     /// The command used to make this backup
-    pub command: String,
+    pub(crate) command: String,
 
     /// Start time of the backup.
     ///
@@ -260,19 +242,19 @@ pub struct SnapshotSummary {
     ///
     /// This may differ from the snapshot `time`.
     #[serde(with = "crate::repofile::RusticTime")]
-    pub backup_start: ZonedDateTime,
+    pub(crate) backup_start: ZonedDateTime,
 
     /// The time that the backup has been finished.
     #[serde(with = "crate::repofile::RusticTime")]
-    pub backup_end: ZonedDateTime,
+    pub(crate) backup_end: ZonedDateTime,
 
     /// Duration of the backup in seconds, from `backup_start` to `backup_end`, measured on
     /// the monotonic clock (not the difference of the two wall-clock times)
-    pub backup_duration: f64,
+    pub(crate) backup_duration: f64,
 
     /// Duration of the archive operation in seconds, parent setup included, up to the end
     /// of the backup (before the snapshot write); monotonic
-    pub total_duration: f64,
+    pub(crate) total_duration: f64,
 
     /// Number of source files/directories that could not be read during this backup run.
     ///
@@ -372,7 +354,7 @@ impl SnapshotSummary {
 
 /// Options for deleting snapshots.
 #[derive(Serialize, Default, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum DeleteOption {
+pub(crate) enum DeleteOption {
     /// No delete option set.
     #[default]
     NotSet,
@@ -415,14 +397,14 @@ pub struct SnapshotFile {
 
     /// The Ids of all parent snapshots that this snapshot has been based on
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parents: Vec<SnapshotId>,
+    pub(crate) parents: Vec<SnapshotId>,
 
     /// The tree blob id where the contents of this snapshot are stored
     pub tree: TreeId,
 
     /// Label for the snapshot
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
+    pub(crate) label: String,
 
     /// The list of paths contained in this snapshot
     pub paths: StringList,
@@ -433,15 +415,15 @@ pub struct SnapshotFile {
 
     /// The username that started the backup run
     #[serde(default)]
-    pub username: String,
+    pub(crate) username: String,
 
     /// The uid of the username that started the backup run
     #[serde(default)]
-    pub uid: u32,
+    pub(crate) uid: u32,
 
     /// The gid of the username that started the backup run
     #[serde(default)]
-    pub gid: u32,
+    pub(crate) gid: u32,
 
     /// A list of tags for this snapshot
     #[serde(default)]
@@ -449,11 +431,11 @@ pub struct SnapshotFile {
 
     /// The original Id of this snapshot. This is stored when the snapshot is modified.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub original: Option<SnapshotId>,
+    pub(crate) original: Option<SnapshotId>,
 
     /// Options for deletion of the snapshot
     #[serde(default, skip_serializing_if = "DeleteOption::is_not_set")]
-    pub delete: DeleteOption,
+    pub(crate) delete: DeleteOption,
 
     /// Summary information about the backup run
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,7 +443,7 @@ pub struct SnapshotFile {
 
     /// A description of what is contained in this snapshot
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
 
     /// The snapshot Id (not stored within the JSON)
     #[serde(default, skip_serializing_if = "Id::is_null")]
@@ -511,27 +493,15 @@ impl SnapshotFile {
         // empty rather than reading the machine's name or this process's argv.
         let hostname = opts.host.clone().unwrap_or_default();
 
-        let time = opts.time.clone().unwrap_or_else(now_utc);
-
-        let delete = match (opts.delete_never, opts.delete_after) {
-            (true, _) => DeleteOption::Never,
-            (_, Some(duration)) => DeleteOption::After(time.saturating_add(duration)),
-            (false, None) => DeleteOption::NotSet,
-        };
-
         let command = opts.command.clone().unwrap_or_default();
 
-        // The description is taken as given: the library reads no file for it.
         let mut snap = Self {
-            time,
+            time: now_utc(),
             hostname,
-            label: opts.label.clone().unwrap_or_default(),
-            delete,
             summary: Some(SnapshotSummary {
                 command,
                 ..Default::default()
             }),
-            description: opts.description.clone(),
             ..Default::default()
         };
 
@@ -652,7 +622,8 @@ impl SnapshotFile {
     /// # Returns
     ///
     /// Returns whether snapshot was changed.
-    pub fn add_tags(&mut self, tag_lists: Vec<StringList>) -> bool {
+    #[cfg(test)]
+    fn add_tags(&mut self, tag_lists: Vec<StringList>) -> bool {
         let old_tags = self.tags.clone();
         self.tags.add_all(tag_lists);
 
@@ -668,61 +639,11 @@ impl SnapshotFile {
     /// # Returns
     ///
     /// Returns whether snapshot was changed.
-    pub fn set_tags(&mut self, tag_lists: Vec<StringList>) -> bool {
+    fn set_tags(&mut self, tag_lists: Vec<StringList>) -> bool {
         let old_tags = std::mem::take(&mut self.tags);
         self.tags.add_all(tag_lists);
 
         old_tags != self.tags
-    }
-
-    /// Remove tag lists from snapshot.
-    ///
-    /// # Arguments
-    ///
-    /// * `tag_lists` - The tag lists to remove
-    ///
-    /// # Returns
-    ///
-    /// Returns whether snapshot was changed.
-    pub fn remove_tags(&mut self, tag_lists: &[StringList]) -> bool {
-        let old_tags = self.tags.clone();
-        self.tags.remove_all(tag_lists);
-
-        old_tags != self.tags
-    }
-
-    /// Returns whether a snapshot must be deleted now
-    ///
-    /// # Arguments
-    ///
-    /// * `now` - The current time
-    #[must_use]
-    pub fn must_delete(&self, now: &ZonedDateTime) -> bool {
-        matches!(&self.delete, DeleteOption::After(time) if time < now)
-    }
-
-    /// Returns whether a snapshot must be kept now
-    ///
-    /// # Arguments
-    ///
-    /// * `now` - The current time
-    #[must_use]
-    pub fn must_keep(&self, now: &ZonedDateTime) -> bool {
-        match &self.delete {
-            DeleteOption::Never => true,
-            DeleteOption::After(time) if time >= now => true,
-            _ => false,
-        }
-    }
-
-    /// Convenience method to get parent snapshots which are stored in the `parent` or `parents` field.
-    #[must_use]
-    pub fn get_parents(&self) -> &[SnapshotId] {
-        if self.parents.is_empty() {
-            self.parent.as_slice()
-        } else {
-            &self.parents
-        }
     }
 }
 
@@ -780,42 +701,12 @@ impl StringList {
         self.0.contains(s)
     }
 
-    /// Returns whether a [`StringList`] contains all Strings of another [`StringList`].
-    ///
-    /// # Arguments
-    ///
-    /// * `sl` - The [`StringList`] to check
-    #[must_use]
-    pub fn contains_all(&self, sl: &Self) -> bool {
-        sl.0.is_subset(&self.0)
-    }
-
-    /// Returns whether a [`StringList`] matches a list of [`StringList`]s,
-    /// i.e. whether it contains all Strings of one the given [`StringList`]s.
-    ///
-    /// # Arguments
-    ///
-    /// * `sls` - The list of [`StringList`]s to check
-    #[must_use]
-    pub fn matches(&self, sls: &[Self]) -> bool {
-        sls.is_empty() || sls.iter().any(|sl| self.contains_all(sl))
-    }
-
-    /// Add a String to a [`StringList`].
-    ///
-    /// # Arguments
-    ///
-    /// * `s` - The String to add
-    pub fn add(&mut self, s: String) {
-        _ = self.0.insert(s);
-    }
-
     /// Add all Strings from another [`StringList`] to this [`StringList`].
     ///
     /// # Arguments
     ///
     /// * `sl` - The [`StringList`] to add
-    pub fn add_list(&mut self, mut sl: Self) {
+    pub(crate) fn add_list(&mut self, mut sl: Self) {
         self.0.append(&mut sl.0);
     }
 
@@ -824,7 +715,7 @@ impl StringList {
     /// # Arguments
     ///
     /// * `string_lists` - The [`StringList`]s to add
-    pub fn add_all(&mut self, string_lists: Vec<Self>) {
+    pub(crate) fn add_all(&mut self, string_lists: Vec<Self>) {
         for sl in string_lists {
             self.add_list(sl);
         }
@@ -850,27 +741,6 @@ impl StringList {
             })
             .collect::<SnapshotFileResult<BTreeSet<_>>>()?;
         Ok(())
-    }
-
-    /// Remove all Strings from all given [`StringList`]s from this [`StringList`].
-    ///
-    /// # Arguments
-    ///
-    /// * `string_lists` - The [`StringList`]s to remove
-    pub fn remove_all(&mut self, string_lists: &[Self]) {
-        for sl in string_lists {
-            self.0 = &self.0 - &sl.0;
-        }
-    }
-
-    /// Format this [`StringList`] using newlines
-    #[must_use]
-    pub fn formatln(&self) -> String {
-        self.0
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     /// Turn this [`StringList`] into an Iterator

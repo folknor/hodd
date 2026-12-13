@@ -18,7 +18,6 @@ pub(crate) mod constants {
     pub(crate) const HEX_LEN: usize = LEN * 2;
 }
 
-#[macro_export]
 /// Generate newtypes for `Id`s identifying Repository files
 macro_rules! define_new_id_struct {
     ($a:ident, $b: expr) => {
@@ -66,16 +65,10 @@ macro_rules! define_new_id_struct {
                 s.parse().map(Self)
             }
         }
-
-        impl $a {
-            /// impl `into_inner`
-            #[must_use]
-            pub fn into_inner(self) -> $crate::Id {
-                self.0
-            }
-        }
     };
 }
+
+pub(crate) use define_new_id_struct;
 
 /// `Id` is the hash id of an object.
 ///
@@ -180,7 +173,7 @@ impl Id {
     /// # Errors
     ///
     /// Returns an error if the operating system cannot provide entropy.
-    pub fn random() -> crate::RusticResult<Self> {
+    pub(crate) fn random() -> crate::RusticResult<Self> {
         let mut id = Self::default();
         crate::randomness::fill(&mut id.0)?;
         Ok(id)
@@ -207,7 +200,7 @@ impl Id {
 
     /// Returns the lowercase hexadecimal shard name for this id.
     #[must_use]
-    pub fn shard(self) -> String {
+    pub(crate) fn shard(self) -> String {
         Self::shard_from_byte(self.0[0])
     }
 
@@ -216,18 +209,8 @@ impl Id {
     }
 
     /// Checks if the [`Id`] is zero
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use hodd_repo::Id;
-    ///
-    /// let id = "0000000000000000000000000000000000000000000000000000000000000000".parse::<Id>().unwrap();
-    ///
-    /// assert!(id.is_null());
-    /// ```
     #[must_use]
-    pub fn is_null(&self) -> bool {
+    pub(crate) fn is_null(&self) -> bool {
         self == &Self::default()
     }
 }
@@ -332,12 +315,11 @@ mod tests {
 
     #[test]
     fn newtype_forwards_to_id() {
-        crate::define_new_id_struct!(TestId, "test");
+        define_new_id_struct!(TestId, "test");
         let id: TestId = LOWER.parse().unwrap();
         assert_eq!(id.to_string(), "01234567");
         assert_eq!(*id, LOWER.parse::<Id>().unwrap());
         assert_eq!(TestId::from(*id), id);
-        assert_eq!(id.into_inner(), *id);
         assert!("xyz".parse::<TestId>().is_err());
     }
 

@@ -18,8 +18,8 @@ mod mode;
 #[cfg(any(windows, test))]
 mod reparse;
 mod resolve;
-pub mod roots;
-pub mod source;
+pub(crate) mod roots;
+pub(crate) mod source;
 mod sys;
 mod winattrs;
 

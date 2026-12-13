@@ -12,7 +12,7 @@ use std::{
 use log::debug;
 
 use crate::{
-    Id, ReadSource, RepositoryBackends, RusticError,
+    Id, ReadSource, RusticError,
     backend::{
         FileType, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
@@ -130,11 +130,10 @@ pub struct Repository<S> {
 }
 
 impl Repository<()> {
-    /// Create a new, not yet opened repository from the given [`RepositoryOptions`] on
-    /// `backends`. Nothing is read until [`Self::open`] or [`Self::init`].
+    /// Set up a repository handle with the given options and write backend.
+    /// Nothing is read until [`Self::open`] or [`Self::init`].
     #[must_use]
-    pub fn new(opts: &RepositoryOptions, backends: &RepositoryBackends) -> Self {
-        let be = backends.repository();
+    pub fn new(opts: &RepositoryOptions, be: Arc<dyn WriteBackend>) -> Self {
         Self {
             name: be.location(),
             be,
@@ -155,7 +154,7 @@ impl<S> Repository<S> {
     /// # Returns
     ///
     /// The id of the config file or `None` if no config file is found
-    pub fn config_id(&self) -> RusticResult<Option<ConfigId>> {
+    pub(crate) fn config_id(&self) -> RusticResult<Option<ConfigId>> {
         let config_ids = self.be.list(FileType::Config)?;
         match config_ids.len() {
             1 => Ok(Some(ConfigId::from(config_ids[0]))),
@@ -391,15 +390,15 @@ impl<S: Open> Repository<S> {
         SnapshotFile::list_all(self.dbe())
     }
 
-    /// Turn the repository into the `IndexedIds` state by reading and storing a size-optimized index
+    /// Turn the repository into the [`IndexedIdsStatus`] state by reading and storing a size-optimized index
     ///
     /// # Errors
     ///
-    // TODO: Document errors
+    /// Returns an error if the index files cannot be listed, or one cannot be read.
     ///
     /// # Returns
     ///
-    /// The repository in the `IndexedIds` state
+    /// The repository in the [`IndexedIdsStatus`] state
     ///
     /// # Note
     ///
@@ -430,7 +429,7 @@ impl<S: Open> Repository<S> {
                     .ok()
             })
             .map_or_else(HashSet::new, |list| list.into_keys().collect());
-        let index = GlobalIndex::only_full_trees_with_unreferenced(self.dbe(), &mut unreferenced)?;
+        let index = GlobalIndex::load(self.dbe(), &mut unreferenced)?;
         if let Some(cache) = &cache {
             for id in &unreferenced {
                 if let Err(err) = cache.remove(FileType::Pack, id) {
@@ -467,7 +466,7 @@ impl<S: Open> Repository<S> {
     }
 }
 
-impl<S: IndexedTree> Repository<S> {
+impl Repository<IndexedIdsStatus> {
     /// Get a [`Tree`] by its id from the repository.
     ///
     /// The backup path does not need it; it is kept on purpose as the one-tree
@@ -483,7 +482,7 @@ impl<S: IndexedTree> Repository<S> {
     }
 
     pub(crate) fn index(&self) -> &impl ReadGlobalIndex {
-        self.status.index()
+        &self.status.index
     }
 
     /// Get a [`Node`] from a [`SnapshotFile`] and a `path`
@@ -497,7 +496,7 @@ impl<S: IndexedTree> Repository<S> {
     ///
     /// # Errors
     ///
-    // TODO: Document errors
+    /// Returns an error if the path is absent or a tree cannot be read or decoded.
     pub fn node_from_snapshot_and_path(
         &self,
         snap: &SnapshotFile,
@@ -507,7 +506,7 @@ impl<S: IndexedTree> Repository<S> {
     }
 }
 
-impl<S: IndexedIds> Repository<S> {
+impl Repository<IndexedIdsStatus> {
     /// Run a backup of `src` into `snap` (prefilled, modified and saved) with the parent
     /// the caller chose. There is no parent selection here: the caller picks the parent.
     ///
@@ -533,12 +532,12 @@ impl<S: IndexedIds> Repository<S> {
         diagnostics: &dyn crate::BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
-        S: IndexedIds,
         R: ReadSource + 'static,
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(self, opts, parent, src, snap, diagnostics)
+        self.archive_with_parent_outcome(opts, parent, src, snap, diagnostics)
+            .map(|(snapshot, _)| snapshot)
     }
 }
 
@@ -559,8 +558,8 @@ mod tests {
     fn open_error(config: &ConfigFile) -> anyhow::Result<String> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends);
+        let backend = Arc::new(backend);
+        let repo = Repository::new(&RepositoryOptions::default(), backend);
         let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
@@ -576,9 +575,9 @@ mod tests {
         let dir = hodd_test_fixture::TestDir::new()?;
         let cache_root = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
+        let backend = Arc::new(backend);
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
-        let repo = Repository::new(&opts, &backends);
+        let repo = Repository::new(&opts, backend);
         let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
@@ -636,8 +635,8 @@ mod tests {
     fn open_wrong_master_key_identifies_config_and_backend() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends);
+        let backend = Arc::new(backend);
+        let repo = Repository::new(&RepositoryOptions::default(), backend);
         let location = repo.name.clone();
         let repository_key = Key::new()?;
         let wrong_key = Key::new()?;

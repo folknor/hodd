@@ -13,8 +13,9 @@ use bytes::Bytes;
 use hodd_test_fixture::interop::Restic;
 use serde::Deserialize;
 
+use crate::blob::BlobId;
 use crate::{
-    BlobId, BlobType, DataId, FileType, ReadBackend, TreeId,
+    BlobType, DataId, FileType, ReadBackend, TreeId,
     backend::{
         decrypt::DecryptReadBackend,
         node::{Metadata, Node, NodeType},

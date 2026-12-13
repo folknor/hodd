@@ -141,7 +141,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        KeyOptions, Repository, RepositoryOptions,
         backend::{
             BackendFile, FileType, ReadBackend, WriteBackend,
             decrypt::{DecryptBackend, DecryptReadBackend, ListedFile},
@@ -159,8 +159,7 @@ mod tests {
     ) -> RusticResult<(Indexer<DecryptBackend<Key>>, Arc<LocalBackend>)> {
         let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
         let write_backend: Arc<dyn WriteBackend> = backend.clone();
-        let backends = RepositoryBackends::new(write_backend);
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let repo = Repository::new(&RepositoryOptions::default(), write_backend)
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         Ok((Indexer::new(repo.dbe().clone()), backend))

@@ -383,19 +383,6 @@ impl Node {
     }
 
     #[must_use]
-    /// Evaluates if this node is a special file
-    pub const fn is_special(&self) -> bool {
-        matches!(
-            self.node_type,
-            NodeType::Symlink { .. }
-                | NodeType::Dev { .. }
-                | NodeType::Chardev { .. }
-                | NodeType::Fifo
-                | NodeType::Socket
-        )
-    }
-
-    #[must_use]
     /// Get the node name as `OsStr`, undoing name escaping.
     ///
     /// Repository reads reject names that cannot be decoded. If a caller

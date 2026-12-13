@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     backend::FileType,
     blob::{BlobId, BlobType},
-    impl_repoid,
-    repofile::{RepoFile, packfile::PackHeaderRef},
+    repofile::{RepoFile, impl_repoid, packfile::PackHeaderRef},
 };
 
 use super::packfile::PackId;
@@ -19,7 +18,7 @@ impl_repoid!(IndexId, FileType::Index);
 ///
 /// They are usually stored in the repository under `/index/<ID>`
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
-pub struct IndexFile {
+pub(crate) struct IndexFile {
     /// which other index files are superseded by this (not actively used)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<Vec<IndexId>>,
@@ -42,13 +41,13 @@ impl RepoFile for IndexFile {
 impl IndexFile {
     #[must_use]
     /// the total count of all packs (marked or unmarked)
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.packs.len() + self.packs_to_delete.len() + self.packs_to_recover.len()
     }
 
     #[must_use]
     /// returns whether the index contains no packs (marked or unmarked) at all
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -64,7 +63,7 @@ impl IndexFile {
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 /// Index information about a `pack`
-pub struct IndexPack {
+pub(crate) struct IndexPack {
     /// pack Id
     pub id: PackId,
     /// Index information about contained blobs
@@ -109,23 +108,18 @@ impl IndexPack {
 
     /// Calculate the pack size from the contained blobs
     #[must_use]
-    pub fn pack_size(&self) -> u32 {
+    pub(crate) fn pack_size(&self) -> u32 {
         self.size.unwrap_or_else(|| {
             // Pack files use u32 offsets and sizes. Keep a malformed index sum from wrapping
             // when this legacy API narrows the wide calculation for the pack sizer.
             u32::try_from(PackHeaderRef::from_index_pack(self).pack_size()).unwrap_or(u32::MAX)
         })
     }
-
-    /// sets the time, but only if it is not already set
-    pub fn set_time_if_unset(&mut self, time: Timestamp) {
-        self.time = self.time.or(Some(time));
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Copy)]
 /// Index information about a `blob`
-pub struct IndexBlob {
+pub(crate) struct IndexBlob {
     /// Blob Id
     pub id: BlobId,
     #[serde(rename = "type")]

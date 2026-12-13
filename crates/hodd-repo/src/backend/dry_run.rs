@@ -12,10 +12,10 @@ use crate::{
 
 /// A backend implementation that does not actually write to the backend.
 #[derive(Clone, Debug)]
-pub struct DryRunBackend<BE: DecryptFullBackend> {
+pub(crate) struct DryRunBackend<BE: DecryptFullBackend> {
     /// The backend to use.
     be: BE,
-    /// Whether to actually write to the backend.
+    /// Whether to suppress writes to the backend.
     dry_run: bool,
 }
 
@@ -29,8 +29,8 @@ impl<BE: DecryptFullBackend> DryRunBackend<BE> {
     /// # Arguments
     ///
     /// * `be` - The backend to use.
-    /// * `dry_run` - Whether to actually write to the backend.
-    pub const fn new(be: BE, dry_run: bool) -> Self {
+    /// * `dry_run` - Whether to suppress writes to the backend.
+    pub(crate) const fn new(be: BE, dry_run: bool) -> Self {
         Self { be, dry_run }
     }
 }

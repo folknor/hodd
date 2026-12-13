@@ -7,8 +7,9 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 
+use crate::blob::BlobId;
 use crate::{
-    BackendFile, BlobId, BlobType, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError,
+    BackendFile, BlobType, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError,
     RusticResult, WriteBackend,
     backend::decrypt::{DecryptReadBackend, ListedFile},
     backends::LocalBackend,

@@ -192,37 +192,19 @@ impl ReadIndex for GlobalIndex {
 }
 
 impl GlobalIndex {
-    /// Create a new [`GlobalIndex`] from an [`Index`]
-    ///
-    /// # Type Parameters
-    ///
-    /// * `BE` - The backend type
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from
-    /// * `index` - The index to use
-    pub fn new_from_index(index: Index) -> Self {
+    pub(crate) fn new_from_index(index: Index) -> Self {
         Self {
             index: Arc::new(index),
         }
     }
 
-    /// Create a new [`GlobalIndex`] from an [`IndexCollector`]
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from
-    /// * `collector` - The [`IndexCollector`] to use
-    ///
-    /// # Errors
-    ///
-    /// * If the index could not be read
-    fn new_from_collector(
+    /// Load the index with full tree entries and data IDs. Remove every pack named
+    /// by an index file from `unreferenced`.
+    pub(crate) fn load(
         be: &impl DecryptReadBackend,
-        mut collector: IndexCollector,
         unreferenced: &mut HashSet<Id>,
     ) -> RusticResult<Self> {
+        let mut collector = IndexCollector::new();
         for index in be.stream_all::<IndexFile>()? {
             let index = match index? {
                 ListedFile::Read(_, file) => file,
@@ -245,28 +227,6 @@ impl GlobalIndex {
         }
 
         Ok(Self::new_from_index(collector.into_index()))
-    }
-
-    /// Create a new [`GlobalIndex`] with only full trees
-    ///
-    /// # Arguments
-    ///
-    /// * `be` - The backend to read from
-    ///
-    /// # Errors
-    ///
-    /// * If the index could not be read
-    pub fn only_full_trees(be: &impl DecryptReadBackend) -> RusticResult<Self> {
-        Self::new_from_collector(be, IndexCollector::new(), &mut HashSet::new())
-    }
-
-    /// [`GlobalIndex::only_full_trees`], also removing from `unreferenced` every pack id
-    /// an index file names (live, delete-marked or recover-marked).
-    pub(crate) fn only_full_trees_with_unreferenced(
-        be: &impl DecryptReadBackend,
-        unreferenced: &mut HashSet<Id>,
-    ) -> RusticResult<Self> {
-        Self::new_from_collector(be, IndexCollector::new(), unreferenced)
     }
 }
 

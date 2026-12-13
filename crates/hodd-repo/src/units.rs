@@ -8,7 +8,7 @@ pub(crate) const MIB_U64: u64 = 1 << 20;
 
 /// A byte count used by repository configuration options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ByteSize(pub u64);
+pub struct ByteSize(pub(crate) u64);
 
 impl ByteSize {
     /// Construct a byte count from kibibytes.
@@ -17,7 +17,8 @@ impl ByteSize {
     ///
     /// Panics if the byte count exceeds `u64::MAX`.
     #[must_use]
-    pub const fn kib(size: u64) -> Self {
+    #[cfg(any(test, feature = "verify-pipelines"))]
+    pub(crate) const fn kib(size: u64) -> Self {
         Self(size.checked_mul(1024).expect("kibibyte count exceeds u64"))
     }
 
@@ -36,7 +37,7 @@ impl ByteSize {
 
     /// Return the byte count.
     #[must_use]
-    pub const fn as_u64(self) -> u64 {
+    pub(crate) const fn as_u64(self) -> u64 {
         self.0
     }
 }

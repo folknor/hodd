@@ -4,10 +4,10 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{crypto::OVERHEAD, define_new_id_struct};
+use crate::id::define_new_id_struct;
 
 /// All [`BlobType`]s which are supported by the repository
-pub const ALL_BLOB_TYPES: [BlobType; 2] = [BlobType::Tree, BlobType::Data];
+pub(crate) const ALL_BLOB_TYPES: [BlobType; 2] = [BlobType::Tree, BlobType::Data];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// The type a `blob` or a `packfile` can have
@@ -79,16 +79,10 @@ impl<T> IntoIterator for BlobTypeMap<T> {
 
 define_new_id_struct!(BlobId, "blob");
 
-/// A marker trait for Ids which identify Blobs in pack files
-pub trait PackedId: Copy + Into<BlobId> + From<BlobId> {
-    /// The `BlobType` of the blob identified by the Id
-    const TYPE: BlobType;
-}
-
 /// Generate newtypes for `Id`s identifying packed blobs
 macro_rules! impl_blobid {
     ($a:ident, $b: expr) => {
-        $crate::define_new_id_struct!($a, concat!("blob of type", stringify!($b)));
+        $crate::id::define_new_id_struct!($a, concat!("blob of type", stringify!($b)));
         impl From<$crate::blob::BlobId> for $a {
             fn from(id: $crate::blob::BlobId) -> Self {
                 (*id).into()
@@ -98,9 +92,6 @@ macro_rules! impl_blobid {
             fn from(id: $a) -> Self {
                 (*id).into()
             }
-        }
-        impl $crate::blob::PackedId for $a {
-            const TYPE: $crate::blob::BlobType = $b;
         }
     };
 }
@@ -120,56 +111,10 @@ pub struct BlobLocation {
     pub uncompressed_length: Option<NonZeroU32>,
 }
 
-impl BlobLocation {
-    /// Get the length of the data contained in this blob
-    ///
-    /// The `length` originates from repository metadata and may be corrupt. A blob that is
-    /// shorter than the encryption overhead is reported as empty instead of
-    /// underflowing; reading such a blob fails later when decrypting.
-    pub const fn data_length(&self) -> u32 {
-        match self.uncompressed_length {
-            None => self.length.saturating_sub(OVERHEAD),
-            Some(length) => NonZeroU32::get(length),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cmp::Ordering;
-
-    #[test]
-    #[allow(clippy::unnecessary_wraps)]
-    fn test_data_length() -> anyhow::Result<()> {
-        let cases = [
-            (0, None, 0),  // corrupt: shorter than the encryption overhead
-            (31, None, 0), // corrupt: one byte short of the encryption overhead
-            (32, None, 0), // empty blob
-            (33, None, 1),
-            (1000, None, 968),
-            (0, NonZeroU32::new(7), 7), // compressed blobs report their uncompressed length
-            (1000, NonZeroU32::new(7), 7),
-        ];
-        for (length, uncompressed_length, expected) in cases {
-            let location = BlobLocation {
-                offset: 0,
-                length,
-                uncompressed_length,
-            };
-            assert_eq!(location.data_length(), expected, "{location:?}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_data_length_from_untrusted_index() {
-        // `length` comes straight from the (untrusted) index file
-        let location: BlobLocation =
-            serde_json::from_str(r#"{"offset":0,"length":5}"#).expect("valid json");
-        assert_eq!(location.uncompressed_length, None);
-        assert_eq!(location.data_length(), 0);
-    }
 
     #[test]
     fn test_blob_location_order_matches_equality() {

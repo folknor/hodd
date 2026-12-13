@@ -96,7 +96,7 @@ impl Key {
     /// # Errors
     ///
     /// Returns an error if the operating system cannot provide entropy.
-    pub fn new() -> RusticResult<Self> {
+    pub(crate) fn new() -> RusticResult<Self> {
         let mut key = Self::zeroed();
         crate::randomness::fill(key.fresh_bytes())?;
         Ok(key)

@@ -14,8 +14,8 @@ use crate::backend::{
 };
 
 use crate::{
-    ALL_FILE_TYPES, BackendFile, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError,
-    RusticResult, WriteBackend,
+    BackendFile, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
+    WriteBackend,
     durable::{sync_dir, sync_up_to},
 };
 
@@ -309,10 +309,8 @@ impl WriteBackend for LocalBackend {
             .attach_context("path", self.path.display().to_string())
         })?;
 
-        for tpe in ALL_FILE_TYPES {
-            if tpe != FileType::Config {
-                ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
-            }
+        for tpe in crate::backend::DIRECTORY_FILE_TYPES {
+            ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
         }
 
         let pack_dir = RepoLayout::Local.type_dir(&self.path, FileType::Pack);

@@ -27,8 +27,7 @@ mod linux {
 
     use anyhow::{Context, Result};
     use hodd_repo::{
-        ByteSize, ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
-        backends::LocalBackend,
+        ByteSize, ConfigOptions, KeyOptions, Repository, RepositoryOptions, backends::LocalBackend,
     };
     use hodd_test_fixture::interop::{self, Restic};
     use serde_json::Value;
@@ -522,13 +521,12 @@ vss = "off"
 
     fn init_pack_repository(path: &Path, compression: Option<i32>) -> Result<()> {
         let backend = Arc::new(LocalBackend::new(utf8_path(path)?));
-        let backends = RepositoryBackends::new(backend);
         let mut options = ConfigOptions::default();
         options.set_datapack_size = Some(ByteSize::mib(1));
         options.set_datapack_size_limit = Some(ByteSize::mib(1));
         options.set_datapack_growfactor = Some(0);
         options.set_compression = compression;
-        Repository::new(&RepositoryOptions::default(), &backends).init(
+        Repository::new(&RepositoryOptions::default(), backend).init(
             "secret",
             &KeyOptions::default(),
             &options,

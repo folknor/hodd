@@ -700,7 +700,7 @@ fn remove_stale_in_root(base: &CleanupDir<'_>, name: &OsStr, max_age: Duration) 
     base.remove_stale_files(now, max_age, |name| {
         crate::durable::is_temp_name(name, CACHEDIR_TAG_TEMP_PREFIX)
     });
-    for tpe in crate::ALL_FILE_TYPES {
+    for tpe in crate::backend::DIRECTORY_FILE_TYPES {
         let dirname = tpe.dirname();
         let tdir = match root.child(dirname.as_ref()) {
             Ok(tdir) => tdir,

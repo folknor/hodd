@@ -15,7 +15,9 @@ pub(crate) mod packfile;
 pub(crate) mod snapshotfile;
 
 /// Marker trait for repository files which are stored as JSON
-pub trait RepoFile: Serialize + DeserializeOwned + Sized + Send + Sync + 'static {
+pub(crate) trait RepoFile:
+    Serialize + DeserializeOwned + Sized + Send + Sync + 'static
+{
     /// The [`FileType`] associated with the repository file
     const TYPE: FileType;
     /// Indicate whether the files are stored encrypted
@@ -25,27 +27,23 @@ pub trait RepoFile: Serialize + DeserializeOwned + Sized + Send + Sync + 'static
 }
 
 /// Marker trait for Ids which identify repository files
-pub trait RepoId: Deref<Target = Id> + From<Id> + Sized + Copy + Send + Sync + 'static {
-    /// The [`FileType`] associated with Id type
-    const TYPE: FileType;
+pub(crate) trait RepoId:
+    Deref<Target = Id> + From<Id> + Sized + Copy + Send + Sync + 'static
+{
 }
 
-#[macro_export]
 /// Generate newtypes for `Id`s identifying Repository files
 macro_rules! impl_repoid {
     ($a:ident, $b: expr) => {
-        $crate::define_new_id_struct!($a, concat!("repository file of type", stringify!($b)));
-        impl $crate::repofile::RepoId for $a {
-            const TYPE: FileType = $b;
-        }
+        $crate::id::define_new_id_struct!($a, concat!("repository file of type", stringify!($b)));
+        impl $crate::repofile::RepoId for $a {}
     };
 }
 
-#[macro_export]
 /// Generate newtypes for `Id`s identifying Repository files implementing `RepoFile`
 macro_rules! impl_repofile {
     ($a:ident, $b: expr, $c: ty) => {
-        $crate::impl_repoid!($a, $b);
+        $crate::repofile::impl_repoid!($a, $b);
         impl RepoFile for $c {
             const TYPE: FileType = $b;
             type Id = $a;
@@ -53,18 +51,20 @@ macro_rules! impl_repofile {
     };
 }
 
+pub(crate) use {impl_repofile, impl_repoid};
+
 /// helper struct for serializing and deserializing
 ///
 /// This is used in order to stay compatible with the restic repository format.
-/// Its methods also support parsing and printing timestamps directly.
+/// It preserves the offset of stored zoned timestamps.
 #[derive(Debug, Clone, Copy)]
-pub struct RusticTime;
+pub(crate) struct RusticTime;
 
 impl RusticTime {
     /// best-effort parsing of a string into a `ZonedDateTime`.
     ///
     /// # Errors
-    pub fn parse(
+    pub(crate) fn parse(
         s: &str,
         default_time: Time,
         default_zone: TimeZone,
@@ -88,13 +88,13 @@ impl RusticTime {
     /// Uses 00:00 if no time is given and UTC if no zone is given.
     ///
     /// # Errors
-    pub fn parse_utc(s: &str) -> Result<ZonedDateTime, jiff::Error> {
+    pub(crate) fn parse_utc(s: &str) -> Result<ZonedDateTime, jiff::Error> {
         Self::parse(s, Time::MIN, TimeZone::UTC)
     }
 
     /// Display a `ZonedDateTime` in a restic-compatible way, i.e. with offset, but without timezone
     #[must_use]
-    pub fn to_string(source: &ZonedDateTime) -> String {
+    pub(crate) fn to_string(source: &ZonedDateTime) -> String {
         DateTimePrinter::new().timestamp_with_offset_to_string(&source.timestamp(), source.offset())
     }
 }
@@ -153,26 +153,6 @@ mod timestamp {
     }
 }
 
-mod span {
-    use super::{Cow, Deserialize, Deserializer, de};
-    use jiff::Span;
-
-    pub(super) fn serialize<S: serde::Serializer>(
-        value: &Span,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(value)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Span, D::Error> {
-        Cow::<str>::deserialize(deserializer)?
-            .parse()
-            .map_err(de::Error::custom)
-    }
-}
-
 // Apply the field's wire adapter only to present values. Serde handles JSON null.
 macro_rules! optional_adapter {
     ($name:ident, $t:ty, $serialize:literal, $deserialize:literal) => {
@@ -220,12 +200,6 @@ optional_adapter!(
     "RusticTime::serialize",
     "RusticTime::deserialize"
 );
-optional_adapter!(
-    optional_span,
-    jiff::Span,
-    "span::serialize",
-    "span::deserialize"
-);
 
 // Part of public API
 use crate::Id;
@@ -233,14 +207,16 @@ use crate::Id;
 pub use {
     crate::{
         backend::{
-            ALL_FILE_TYPES, FileType,
+            FileType,
             node::{ExtendedAttribute, Metadata, Node, NodeType},
         },
-        blob::{ALL_BLOB_TYPES, BlobType, tree::Tree},
+        blob::tree::Tree,
     },
-    configfile::{Chunker, ConfigFile, RepoConfig},
-    indexfile::{IndexBlob, IndexFile, IndexId, IndexPack},
+    configfile::RepoConfig,
+    snapshotfile::{SnapshotFile, SnapshotId, SnapshotSummary, StringList},
+};
+
+pub(crate) use {
+    configfile::ConfigFile,
     keyfile::{KeyFile, KeyId},
-    packfile::{HeaderEntry, PackHeaderLength, PackHeaderRef, PackId},
-    snapshotfile::{DeleteOption, SnapshotFile, SnapshotId, SnapshotSummary, StringList},
 };

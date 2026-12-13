@@ -19,8 +19,7 @@ use crate::{
     },
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
-    impl_repoid,
-    repofile::RepoFile,
+    repofile::{RepoFile, impl_repoid},
 };
 
 /// Error code of a key search that found no usable key and key files it could not use
@@ -107,7 +106,7 @@ impl_repoid!(KeyId, FileType::Key);
 ///
 /// They are usually stored in the repository under `/keys/<ID>`
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct KeyFile {
+pub(crate) struct KeyFile {
     /// Hostname where the key was created
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,

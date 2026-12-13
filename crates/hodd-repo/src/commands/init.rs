@@ -149,7 +149,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::{
-        Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        Credentials, KeyOptions, Repository, RepositoryOptions,
         backend::{FILE_EXISTS, WriteBackend},
         backends::LocalBackend,
         commands::config::ConfigOptions,
@@ -160,7 +160,7 @@ mod tests {
 
     fn repo(dir: &std::path::Path) -> Repository<()> {
         let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.to_str().unwrap()));
-        Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be))
+        Repository::new(&RepositoryOptions::default(), be)
     }
 
     #[test]
@@ -188,18 +188,12 @@ mod tests {
                 .map(|()| Reply::Written),
             _ => panic!("unexpected backend call: {call:?}"),
         });
-        let failing = Repository::new(
-            &RepositoryOptions::default(),
-            &RepositoryBackends::new(Arc::new(failing)),
-        );
+        let failing = Repository::new(&RepositoryOptions::default(), Arc::new(failing));
         let opts = KeyOptions::cheap_kdf();
         let config = ConfigOptions::default();
         let err = init(&failing, b"pw", &opts, &config).unwrap_err();
         assert!(err.display_log().contains("injected key write failure"));
-        let local = Repository::new(
-            &RepositoryOptions::default(),
-            &RepositoryBackends::new(local),
-        );
+        let local = Repository::new(&RepositoryOptions::default(), local);
         assert_eq!(local.be.list(FileType::Config)?, Vec::<Id>::new());
         let _ = init(&local, b"pw", &opts, &config)?;
         let _open = local.open(&Credentials::password("pw"))?;

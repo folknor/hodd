@@ -28,11 +28,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 
+use crate::blob::BlobId;
 use crate::{
-    BackupOptions, BlobId, BlobType, ConfigOptions, Credentials, ErrorKind, FileType, Id,
-    KeyOptions, OpenStatus, ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError,
-    ReadSourceOpen, Repository, RepositoryBackends, RepositoryOptions, RusticError,
-    SnapshotOptions,
+    BackupOptions, BlobType, ConfigOptions, Credentials, ErrorKind, FileType, Id, KeyOptions,
+    OpenStatus, ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
+    Repository, RepositoryOptions, RusticError, SnapshotOptions,
     archiver::{tree::TreeType, tree_archiver::TreeItem},
     backend::decrypt::DecryptBackend,
     blob::packer::{Cancel, PACK_WRITER_QUEUE, PackSizer, Packer},
@@ -445,17 +445,15 @@ struct Harness {
     store: Arc<Store>,
     config: RepoConfig,
     backend: DecryptBackend<Key>,
-    backends: RepositoryBackends,
     credentials: Credentials,
 }
 
 impl Harness {
     fn new(path: &Path, pack_kib: u64, compression: Option<i32>) -> Result<Self> {
         let store = Arc::new(Store::new(path)?);
-        let backends = RepositoryBackends::new(store.clone());
         let password_file = path.with_extension("password");
         std::fs::write(&password_file, PASSWORD)?;
-        let repo = Repository::new(&RepositoryOptions::default(), &backends).init(
+        let repo = Repository::new(&RepositoryOptions::default(), store.clone()).init(
             PASSWORD,
             &KeyOptions::default(),
             &ConfigOptions {
@@ -471,14 +469,13 @@ impl Harness {
             store,
             config: *repo.config(),
             backend: repo.dbe().clone(),
-            backends,
             credentials: Credentials::Masterkey(repo.master_key()),
         })
     }
 
     fn reopen(&self) -> Result<Repository<OpenStatus>> {
         Ok(
-            Repository::new(&RepositoryOptions::default(), &self.backends)
+            Repository::new(&RepositoryOptions::default(), self.store.clone())
                 .open(&self.credentials)?,
         )
     }

@@ -156,7 +156,7 @@ fn decode_file<T: From<Vec<u8>>>(
 /// This is a trait that is implemented by all backends that can decrypt data.
 /// It is implemented for all backends that implement `DecryptWriteBackend` and `DecryptReadBackend`.
 /// This trait is used by the `Repository` to decrypt data.
-pub trait DecryptFullBackend: DecryptWriteBackend + DecryptReadBackend {}
+pub(crate) trait DecryptFullBackend: DecryptWriteBackend + DecryptReadBackend {}
 
 impl<T: DecryptWriteBackend + DecryptReadBackend> DecryptFullBackend for T {}
 
@@ -208,7 +208,7 @@ impl<T> Drop for ListedStream<T> {
     }
 }
 
-pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
+pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Reports a successful read that had to use another copy.
     fn read_warnings(&self) -> &ReadWarningSink;
 
@@ -635,7 +635,7 @@ impl MetadataBudget<'_> {
     }
 }
 
-pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
+pub(crate) trait DecryptWriteBackend: WriteBackend + Clone + 'static {
     /// The type of the key.
     type Key: CryptoKey;
 
@@ -793,10 +793,12 @@ impl<C: CryptoKey> DecryptBackend<C> {
         Ok(data_encrypted)
     }
 
-    fn very_file(&self, data_encrypted: &[u8], data: &[u8]) -> RusticResult<()> {
+    fn verify_file(&self, data_encrypted: &[u8], data: &[u8]) -> RusticResult<()> {
         if self.extra_verify {
-            let check_data = decrypt_file(&self.key, data_encrypted)
-                .map_err(|err| err.overwrite_kind(ErrorKind::Verification))?;
+            let check_data = decrypt_file(&self.key, data_encrypted).map_err(|mut err| {
+                err.overwrite_kind(ErrorKind::Verification);
+                err
+            })?;
             if data != check_data {
                 return Err(
                     RusticError::new(
@@ -840,7 +842,7 @@ impl<C: CryptoKey> DecryptBackend<C> {
         Ok((data_encrypted, data_len, uncompressed_length))
     }
 
-    fn very_data(
+    fn verify_data(
         &self,
         data_encrypted: &[u8],
         uncompressed_length: Option<NonZeroU32>,
@@ -849,7 +851,10 @@ impl<C: CryptoKey> DecryptBackend<C> {
         if self.extra_verify {
             let data_check = self
                 .read_encrypted_from_partial(data_encrypted, uncompressed_length)
-                .map_err(|err| err.overwrite_kind(ErrorKind::Verification))?;
+                .map_err(|mut err| {
+                    err.overwrite_kind(ErrorKind::Verification);
+                    err
+                })?;
 
             if data != data_check {
                 return Err(
@@ -893,7 +898,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
 
         let id = hash(&data_encrypted);
         check_at_most(tpe, &id, data_encrypted.len() as u64, tpe.max_stored())?;
-        self.very_file(&data_encrypted, data)?;
+        self.verify_file(&data_encrypted, data)?;
 
         self.write_bytes(tpe.into(), &id, data_encrypted.into())?;
         Ok(id)
@@ -902,7 +907,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
     fn process_data(&self, data: &[u8]) -> RusticResult<(Vec<u8>, u32, Option<NonZeroU32>)> {
         let (data_encrypted, data_len, uncompressed_length) = self.encrypt_data(data)?;
 
-        self.very_data(&data_encrypted, uncompressed_length, data)?;
+        self.verify_data(&data_encrypted, uncompressed_length, data)?;
 
         Ok((data_encrypted, data_len, uncompressed_length))
     }
@@ -1061,9 +1066,9 @@ mod tests {
     fn opens_a_restic_key_and_config() -> Result<()> {
         let key = restic_fixture_key()?;
         let config: ConfigFile = serde_json::from_slice(&decrypt_file(&key, RESTIC_CONFIG)?)?;
-        assert_eq!(config.poly(), 0x002a_da07_b7f1_4555);
+        assert_eq!(config.version, 2);
+        assert_eq!(config.chunker_polynomial, 0x002a_da07_b7f1_4555);
         let parsed = RepoConfig::parse(&config)?;
-        assert_eq!(parsed.version(), 2);
         assert_eq!(
             parsed.id,
             "6d070e3ec335e29315950e31e70d4b5a69f17ff55a969de3899f8c833645b07e"
@@ -1485,7 +1490,7 @@ mod tests {
     fn verify_encrypt_file_ok() -> Result<()> {
         let (be, data) = init(true)?;
         let data_encrypted = be.encrypt_file(data)?;
-        be.very_file(&data_encrypted, data)?;
+        be.verify_file(&data_encrypted, data)?;
         Ok(())
     }
 
@@ -1500,12 +1505,12 @@ mod tests {
             assert_eq!(be.key().decrypt_data(&ciphertext)?.first(), Some(&marker));
 
             let err = be
-                .very_file(&ciphertext, br#"{"value":"different"}"#)
+                .verify_file(&ciphertext, br#"{"value":"different"}"#)
                 .unwrap_err();
             assert!(err.is_code(ErrorCode::VerificationMismatch), "{err}");
 
             ciphertext[NONCE_LEN as usize] ^= 1;
-            let err = be.very_file(&ciphertext, data).unwrap_err();
+            let err = be.verify_file(&ciphertext, data).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Verification);
             assert!(!err.is_code(ErrorCode::VerificationMismatch), "{err}");
         }
@@ -1516,7 +1521,7 @@ mod tests {
     fn verify_encrypt_data_ok() -> Result<()> {
         let (be, data) = init(true)?;
         let (data_encrypted, _, ul) = be.encrypt_data(data)?;
-        be.very_data(&data_encrypted, ul, data)?;
+        be.verify_data(&data_encrypted, ul, data)?;
         Ok(())
     }
 
@@ -1546,13 +1551,13 @@ mod tests {
             assert_eq!(uncompressed_length, expected_length);
 
             let err = be
-                .very_data(&ciphertext, uncompressed_length, b"wrong data")
+                .verify_data(&ciphertext, uncompressed_length, b"wrong data")
                 .unwrap_err();
             assert!(err.is_code(ErrorCode::VerificationMismatch), "{err}");
 
             ciphertext[NONCE_LEN as usize] ^= 1;
             let err = be
-                .very_data(&ciphertext, uncompressed_length, data)
+                .verify_data(&ciphertext, uncompressed_length, data)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Verification);
             assert!(!err.is_code(ErrorCode::VerificationMismatch), "{err}");

@@ -20,7 +20,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 - The crate writes backups, lists snapshots and provides tree lookup. Stock restic
   handles restore and maintenance. The caller supplies the backup source and chooses
-  the local backend or its own backend implementation.
+  the local backend or its own backend implementation. `Repository::new` takes the
+  shared write-backend handle directly.
 - The hodd binary owns run identifiers. Repository randomness stays internal to hodd-repo.
 
 - The backup pipeline has one observation seam (`src/observe.rs`), always compiled: an
@@ -61,9 +62,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Byte counts use in-tree IEC formatting. Repository errors own their strings and
   vectors.
 
-- No ambient defaults in snapshot creation: `SnapshotFile::from_options` leaves an unset
-  host or command empty instead of reading `gethostname()` or the process argv (the
-  `gethostname` dependency is gone). Snapshot, summary and pack times come from one
+- Snapshot creation accepts a host, command and tags and takes its time from the clock.
+  Stored label, description, time and retention metadata still decode from existing
+  snapshots. `SnapshotFile::from_options` leaves an unset host or command empty.
+  Snapshot, summary and pack times come from one
   crate-private `now_utc`, the wall clock in UTC rather than `ZonedDateTime::now`'s system
   zone, and `SnapshotSummary::default` samples it once for both start and end.
 
@@ -126,8 +128,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
-- `ConfigOptions` is the typed init API. Init creates a version 2 repository.
-  Key files still decode username and creation time.
+- `ConfigOptions` is the typed init API. Init creates a version 2 repository. hodd uses
+  the defaults. Verification and interop tests can override compression and data-pack
+  sizing, and crate tests can override chunking. Open still decodes supported settings
+  from existing configs. Key files still decode username and creation time.
 - The stored `ConfigFile` is only the wire form. `RepoConfig::parse` is the one rule for
   a usable config and the only way to the settings the crate uses (`Repository::config`
   returns a `RepoConfig`): not hot-only, version 1 or 2, a version 2 compression level
@@ -137,7 +141,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Every default is resolved there once. `open` refuses a config failing it, and `init`
   parses the config `ConfigOptions::apply` built before writing anything, so it never
   publishes one `open` would refuse. `chunker_polynomial` is a `u64`, read from its hex
-  string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
+  string with Go's `ParseUint` rules (no sign or prefix).
 - The Rabin rolling hash uses a fixed window to preserve restic chunk boundaries.
   Golden chunk fixtures pin those boundaries.
 - The Rabin iterator constructs the rolling hash from the same window definition used
@@ -381,9 +385,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   tree payloads without a byte cap so they remain available for repair when every live
   copy fails.
 - Backups record the number of distinct unrepaired tree references in
-  `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`; the
-  count is omitted when zero; affected snapshots are saved even when the tree matches the
-  parent and `skip_if_unchanged` is set.
+  `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`. The
+  count is omitted when zero.
 - `Repository::archive_with_parent_outcome` returns the snapshot and the result of
   loading its comparison parent. Snapshot summaries count parent tree lookups that could
   not use a live copy (including lookups recovered from a marked pack) and parent nodes
@@ -397,7 +400,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   its entries walk, and the archive takes the snapshot's `paths` from it rather than from
   a separate argument, so the two cannot differ.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
-  equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
+  equality.
 - `PackSizer` computes target sizes with saturating `u64` arithmetic, capped before
   narrowing to `u32`. `RepoConfig::parse` uses `PackSizing::resolve` to cap the
   stored limit at `PACK_TARGET_CEILING` (128 MiB, also the default limit). A stored
@@ -474,23 +477,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The parallelism caps apply within each process. NAS-wide request limits belong to
   server admission control, which can account for other clients and work still running
   after a client times out.
-- No parent selection: the caller picks the parent. `Repository::archive` takes the
-  parent snapshot (already read, e.g. by exact id with `Repository::get_snapshot`) or
-  none. `ParentOptions` keeps only `skip_if_unchanged`, `ignore_ctime` and
-  `ignore_inode`. Parent matching treats a ctime present on only one side as a mismatch
-  unless `ignore_ctime` is set; two missing timestamps compare equal. Processed bytes count
-  regular files only. Its `group_by`, `parents` and `force`, `Repository::archive_with_parent`,
-  `get_snapshot_from_str`, `get_snapshots_from_strs`, the `latest`/`latest~N` syntax and
-  `SnapshotGroup`/`SnapshotGroupCriterion` are removed. (Upstream's selection silently
-  skipped snapshot files it could not read, could return a placeholder snapshot or panic
-  for a mixed list with `latest`, and dropped a named parent it could not read.)
-- A backup has at most one parent, and records it in `parent`/`parents` only if its root
-  tree was read: a parent whose root fails to load compared nothing, so the snapshot
-  names no parent, every file is read, and `skip_if_unchanged` never skips it. (Upstream
-  recorded the chosen parents whatever loaded, and with several parents compared
-  `skip_if_unchanged` against the first root that loaded.) Directories without a parent
-  tree still take part in the walk's frame stack, and a walk that closes a directory it
-  never opened stops the backup with an internal error instead of dropping the entry.
+- The caller supplies the parent snapshot by exact id or passes none. Upstream's
+  parent selection, grouping and `latest`/`latest~N` syntax are absent. Parent matching
+  compares mtime and ctime, including whether each timestamp is present, and compares
+  inodes when both are nonzero. Processed bytes count regular files only. A successful
+  backup writes a snapshot even when its tree matches the parent. Dry runs suppress
+  repository writes.
+- A backup records its parent in `parent`/`parents` only if the parent's root tree was
+  read. If the root cannot be loaded, the backup reads every file and records no parent.
+  Directories without a parent tree still take part in the walk's frame stack. A walk
+  that closes a directory it never opened stops the backup with an internal error.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   The pack and index ages are checked on admission, not by a timer. The summary's
   `backup_duration` (from `Archiver::new`) and `total_duration` (from the start of the
@@ -499,7 +495,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   from the snapshot `time`.
   Source iterators return scan failures with a required logical path, which the
   archiver passes to the backup diagnostics.
-- `RusticTime` writes `Timestamp`s (node `mtime`/`atime`/`ctime`, index `time`) in UTC
+- The timestamp adapter writes `Timestamp`s (node `mtime`/`atime`/`ctime`, index `time`) in UTC
   instead of the system zone, so tree bytes and ids do not depend on the host's zone or
   DST. restic writes the local offset but reads any. `ZonedDateTime` fields (snapshot
   times, key `created`) still carry the offset they were built with.

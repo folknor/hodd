@@ -27,16 +27,15 @@ implement [`serde::Serialize`] and [`serde::Deserialize`].
 ```rust
 use std::sync::Arc;
 use hodd_repo::{
-    ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+    ConfigOptions, KeyOptions, Repository, RepositoryOptions,
     backends::LocalBackend,
 };
 
 # let dir = hodd_test_fixture::TestDir::new()?;
 # let path = dir.path().to_str().ok_or_else(|| anyhow::anyhow!("non-Unicode fixture path"))?;
 let backend = LocalBackend::new(path);
-let backends = RepositoryBackends::new(Arc::new(backend));
 
-let repo = Repository::new(&RepositoryOptions::default(), &backends)
+let repo = Repository::new(&RepositoryOptions::default(), Arc::new(backend))
     .init("password", &KeyOptions::default(), &ConfigOptions::default())?;
 let listing = repo.get_all_snapshots()?;
 assert!(listing.snapshots.is_empty() && listing.is_complete());
@@ -83,13 +82,13 @@ pub use jiff;
 
 pub use crate::{
     backend::{
-        ALL_FILE_TYPES, BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType,
-        ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
-        RepositoryBackends, WriteBackend, check_at_most, existing_file_conflict,
+        BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, ReadBackend,
+        ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend, check_at_most,
+        existing_file_conflict,
     },
-    blob::{BlobId, BlobType, DataId, PackedId, tree::TreeId},
+    blob::{BlobType, DataId, tree::TreeId},
     commands::{
-        backup::{BackupOptions, ParentOptions, ParentOutcome},
+        backup::{BackupOptions, ParentOutcome},
         config::ConfigOptions,
         key::KeyOptions,
     },
@@ -103,7 +102,7 @@ pub use crate::{
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},
     },
     repository::{
-        IndexedIds, IndexedIdsStatus, IndexedTree, Open, OpenStatus, ReadWarningSink, Repository,
-        RepositoryOptions, RepositoryWarning, credentials::Credentials, log_read_warning,
+        IndexedIdsStatus, Open, OpenStatus, ReadWarningSink, Repository, RepositoryOptions,
+        RepositoryWarning, credentials::Credentials, log_read_warning,
     },
 };

@@ -631,8 +631,7 @@ mod tests {
 
     use anyhow::Context as _;
     use hodd_repo::{
-        ConfigOptions, KeyOptions, ReadSource, ReadSourceEntry, ReadSourceError,
-        RepositoryBackends, RepositoryOptions,
+        ConfigOptions, KeyOptions, ReadSource, ReadSourceEntry, ReadSourceError, RepositoryOptions,
         backends::LocalBackend,
         repofile::{Metadata, Node, NodeType},
     };
@@ -674,12 +673,12 @@ mod tests {
     fn changed_file_reads_are_counted_and_sampled_in_worker_result() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let location = dir.path().join("repo");
-        let backends = RepositoryBackends::new(Arc::new(LocalBackend::new(
+        let backend = Arc::new(LocalBackend::new(
             location.to_str().context("non-UTF-8 repository path")?,
-        )));
+        ));
         let options = RepositoryOptions::default().cache_dir(dir.path().join("cache"));
         let diagnostics = EntryDiagnostics::default();
-        let repo = Repository::new(&options, &backends)
+        let repo = Repository::new(&options, backend)
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         let snap = repo.archive(

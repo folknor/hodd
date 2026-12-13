@@ -181,10 +181,10 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         );
                         return Err(FileError::Cancelled);
                     };
-                    let r = open.open().map_err(|err| {
+                    let r = open.open().map_err(|mut err| {
+                        err.overwrite_kind(ErrorKind::InputOutput);
                         source(
-                            err.overwrite_kind(ErrorKind::InputOutput)
-                                .prepend_guidance_line("Failed to open source file `{path}`")
+                            err.prepend_guidance_line("Failed to open source file `{path}`")
                                 .attach_context("path", path.display().to_string()),
                         )
                     })?;
@@ -289,7 +289,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        ConfigOptions, KeyOptions, Repository, RepositoryOptions,
         backend::node::{Metadata, NodeType},
         backends::LocalBackend,
         diagnostics::Recorded,
@@ -300,8 +300,8 @@ mod tests {
     fn matched_entries_count_bytes_only_for_regular_files() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let backend = Arc::new(backend);
+        let repo = Repository::new(&RepositoryOptions::default(), backend)
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         let be = repo.dbe().clone();

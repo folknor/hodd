@@ -347,7 +347,7 @@ fn archive_clean<BE: crate::backend::decrypt::DecryptFullBackend>(
     source: &Source,
 ) -> Result<(RusticResult<crate::repofile::SnapshotFile>, Instant)> {
     let diagnostics = crate::diagnostics::Recorded::default();
-    let outcome = archive.archive(source, false, &diagnostics);
+    let outcome = archive.archive(source, &diagnostics);
     let end = Instant::now();
     ensure!(
         diagnostics.source_errors().is_empty() && diagnostics.size_changes().is_empty(),
@@ -435,7 +435,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     let config = repository_config(nested)?;
     let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}));
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
-    let parent = Parent::new(&backend, &index, None, false, false);
+    let parent = Parent::new(&backend, &index, None);
     let mut snapshot = SnapshotOptions::default().to_snapshot()?;
     snapshot.paths.set_paths(&ROOT[..])?;
     let workers = Parallelism::host();

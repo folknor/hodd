@@ -379,7 +379,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        ConfigOptions, Credentials, KeyOptions, Repository, RepositoryOptions,
         archiver::parent::Parent, backends::LocalBackend, index::ReadIndex,
         index::indexer::Indexer,
     };
@@ -410,10 +410,10 @@ mod tests {
     fn unchanged_tree_missing_from_index_is_saved() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
+        let backend = Arc::new(backend);
         let opts = RepositoryOptions::default();
         let creds = Credentials::password("test");
-        let repo = Repository::new(&opts, &backends)
+        let repo = Repository::new(&opts, backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
 
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(id, root);
         assert_eq!(summary.dirs_unmodified, 1);
 
-        let repo = Repository::new(&opts, &backends)
+        let repo = Repository::new(&opts, backend)
             .open(&creds)?
             .to_indexed_ids()?;
         assert!(repo.index().has_tree(&root));
@@ -449,17 +449,17 @@ mod tests {
 
     type TestRepo = Repository<crate::repository::status::IndexedIdsStatus>;
 
-    fn test_repo(dir: &Path) -> RusticResult<(RepositoryBackends, TestRepo)> {
+    fn test_repo(dir: &Path) -> RusticResult<(Arc<dyn crate::WriteBackend>, TestRepo)> {
         let backend = LocalBackend::new(dir.to_str().unwrap());
-        let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+        let backend: Arc<dyn crate::WriteBackend> = Arc::new(backend);
+        let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
-        Ok((backends, repo))
+        Ok((backend, repo))
     }
 
-    fn reopen(backends: &RepositoryBackends) -> RusticResult<TestRepo> {
-        Repository::new(&RepositoryOptions::default(), backends)
+    fn reopen(backend: &Arc<dyn crate::WriteBackend>) -> RusticResult<TestRepo> {
+        Repository::new(&RepositoryOptions::default(), backend.clone())
             .open(&Credentials::password("test"))?
             .to_indexed_ids()
     }
@@ -501,10 +501,10 @@ mod tests {
     #[test]
     fn listed_but_unreadable_parent_tree_is_written_again() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
-        let (backends, repo) = test_repo(dir.path())?;
+        let (backend, repo) = test_repo(dir.path())?;
         let root = archive_root(&repo, None, &LiveReadFailures::default())?;
 
-        let repo = reopen(&backends)?;
+        let repo = reopen(&backend)?;
         let packs = tree_ids_packs(&repo, &root);
         assert_eq!(packs.len(), 1);
         std::fs::remove_file(crate::backend::layout::RepoLayout::Local.file_path(
@@ -515,17 +515,17 @@ mod tests {
 
         // The parent cannot read the root, so the archiver gets no parent,
         // rebuilds the same id, and must not trust `has_tree`.
-        let parent = Parent::new(repo.dbe(), repo.index(), Some(root), false, false);
+        let parent = Parent::new(repo.dbe(), repo.index(), Some(root));
         assert_eq!(parent.loaded_root(), None);
         assert!(parent.live_read_failures().contains(&root));
         let id = archive_root(&repo, parent.loaded_root(), &parent.live_read_failures())?;
         assert_eq!(id, root);
 
-        let repo = reopen(&backends)?;
+        let repo = reopen(&backend)?;
         assert_eq!(tree_ids_packs(&repo, &root).len(), 2);
         // Whichever copy the index tries first, the read succeeds.
         assert_eq!(repo.get_tree(&root)?.nodes.len(), 0);
-        let parent = Parent::new(repo.dbe(), repo.index(), Some(root), false, false);
+        let parent = Parent::new(repo.dbe(), repo.index(), Some(root));
         assert_eq!(parent.loaded_root(), Some(root));
         assert!(!parent.live_read_failures().contains(&root));
         Ok(())
@@ -607,7 +607,7 @@ mod tests {
         };
 
         let dir = hodd_test_fixture::TestDir::new()?;
-        let (backends, repo) = test_repo(dir.path())?;
+        let (backend, repo) = test_repo(dir.path())?;
         let empty = archive_root(&repo, None, &LiveReadFailures::default())?;
         let file = Node::new_node(OsStr::new("child"), NodeType::File, Metadata::default());
         let mut tree = Tree::new();
@@ -626,11 +626,11 @@ mod tests {
         let mut baseline = Node::new_node(baseline_name, NodeType::Dir, Metadata::default());
         baseline.subtree = Some(tree_id);
         let parent_root = write_single_node_tree(&repo, &baseline)?;
-        let repo = reopen(&backends)?;
+        let repo = reopen(&backend)?;
         let copies = repo.index().get_ids(BlobType::Tree, &blob_id);
         assert_eq!(copies.len(), 1);
         let old = &copies[0];
-        let mut parent = Parent::new(repo.dbe(), repo.index(), Some(parent_root), false, false);
+        let mut parent = Parent::new(repo.dbe(), repo.index(), Some(parent_root));
         assert_eq!(parent.loaded_root(), Some(parent_root));
         let failures = parent.live_read_failures();
         let indexer = Indexer::new(repo.dbe().clone()).into_shared();
@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(unrepaired, []);
         indexer.finalize()?;
 
-        let repo = reopen(&backends)?;
+        let repo = reopen(&backend)?;
         let copies = repo.index().get_ids(BlobType::Tree, &blob_id);
         assert_eq!(copies.len(), 2);
         let fresh = copies.iter().find(|entry| entry.pack != old.pack).unwrap();

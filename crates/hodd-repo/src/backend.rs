@@ -349,8 +349,8 @@ impl AtomicFile {
     }
 }
 
-/// All repository file types.
-pub const ALL_FILE_TYPES: [FileType; 4] = [
+/// Repository file types stored in directories instead of at the root.
+pub(crate) const DIRECTORY_FILE_TYPES: [FileType; 4] = [
     FileType::Key,
     FileType::Snapshot,
     FileType::Index,
@@ -640,12 +640,6 @@ impl BytesList {
         hasher.finalize()
     }
 
-    /// Turn this `BytesList` into  `Vec<Bytes>`
-    #[must_use]
-    pub fn into_vec(self) -> Vec<Bytes> {
-        self.0
-    }
-
     /// Get a `Bytes` slice
     #[must_use]
     pub fn slice(&self) -> &[Bytes] {
@@ -664,7 +658,7 @@ impl BytesList {
 
     /// Turn this `BytesList` into a `Read`er
     #[must_use]
-    pub fn reader(self) -> BytesListReader {
+    pub(crate) fn reader(self) -> BytesListReader {
         let mut remaining = self.0.into_iter();
         let reader = remaining.next().unwrap_or_default().reader();
         BytesListReader { remaining, reader }
@@ -672,7 +666,7 @@ impl BytesList {
 }
 
 #[derive(Debug)]
-pub struct BytesListReader {
+pub(crate) struct BytesListReader {
     remaining: std::vec::IntoIter<Bytes>,
     reader: Reader<Bytes>,
 }
@@ -893,37 +887,6 @@ pub trait ReadSource: Sync + Send {
     /// its descendants and each subtree contiguous. Sibling order is free: the parent
     /// looks nodes up by name, and tree serialization orders decoded names by bytes.
     fn entries(&self) -> Self::Iter;
-}
-
-/// The backends a repository can be initialized and operated on
-///
-/// # Note
-///
-/// This struct is used to initialize a [`Repository`].
-///
-/// [`Repository`]: crate::Repository
-// Retained for hodd-source integration tests that construct repositories directly.
-#[derive(Debug, Clone)]
-pub struct RepositoryBackends {
-    /// The main repository of this [`RepositoryBackends`].
-    repository: Arc<dyn WriteBackend>,
-}
-
-impl RepositoryBackends {
-    /// Creates a new [`RepositoryBackends`].
-    ///
-    /// # Arguments
-    ///
-    /// * `repository` - The main repository of this [`RepositoryBackends`].
-    pub fn new(repository: Arc<dyn WriteBackend>) -> Self {
-        Self { repository }
-    }
-
-    /// Returns the repository of this [`RepositoryBackends`].
-    #[must_use]
-    pub fn repository(&self) -> Arc<dyn WriteBackend> {
-        self.repository.clone()
-    }
 }
 
 #[cfg(test)]

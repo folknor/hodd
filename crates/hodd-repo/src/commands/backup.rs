@@ -12,40 +12,18 @@ use crate::{
     observe::{Observer, SourceWork},
     parallelism::Parallelism,
     repofile::{SnapshotFile, SnapshotId},
-    repository::{IndexedIds, Repository},
+    repository::{IndexedIdsStatus, Repository},
 };
-
-#[derive(Clone, Default, Debug)]
-#[allow(clippy::struct_excessive_bools)]
-#[non_exhaustive]
-/// How the backup compares against its parent snapshot. The parent itself is chosen by
-/// the caller of [`Repository::archive`]; there is no selection here.
-///
-/// The three switches are deliberately retained because tests exercise distinct
-/// behaviors with them. The hodd worker leaves all three at their defaults.
-pub struct ParentOptions {
-    /// Skip writing of snapshot if nothing changed w.r.t. the parent snapshot.
-    pub skip_if_unchanged: bool,
-
-    /// Ignore ctime changes when checking for modified files
-    pub ignore_ctime: bool,
-
-    /// Ignore inode number changes when checking for modified files
-    pub ignore_inode: bool,
-}
 
 #[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 /// Options for the `backup` command.
 pub struct BackupOptions {
     /// Dry-run mode: Don't write any data or snapshot
-    pub dry_run: bool,
-
-    /// Options how to use a parent snapshot
-    pub parent_opts: ParentOptions,
+    dry_run: bool,
 
     /// Counts the backup's source work (files opened, chunks read) into this handle.
-    pub source_work: Option<Arc<SourceWork>>,
+    source_work: Option<Arc<SourceWork>>,
 }
 
 impl BackupOptions {
@@ -91,7 +69,7 @@ impl ParentOutcome {
     }
 }
 
-impl<R: IndexedIds> Repository<R> {
+impl Repository<IndexedIdsStatus> {
     /// Archive a source and return the snapshot and the outcome of loading its parent.
     ///
     /// The caller chooses the parent as in [`Self::archive`]. Every skipped entry and
@@ -132,52 +110,11 @@ impl<R: IndexedIds> Repository<R> {
     }
 }
 
-/// Archive data, create a snapshot.
-///
-/// # Type Parameters
-///
-/// * `R` - The type of the indexed IDs (repository).
-/// * `S` - The type of the backup source.
-///
-/// # Arguments
-///
-/// * `repo` - The repository to use
-/// * `opts` - The backup options
-/// * `parent` - The parent snapshot the caller chose, if any (see [`Repository::archive`])
-/// * `src` - The source to backup
-/// * `snap` - The snapshot with raw information
-/// * `diagnostics` - Receives the per-entry diagnostics
-///
-/// # Errors
-///
-/// * The first fatal error of the backup ([`Archiver::archive`]).
-///
-/// # Returns
-///
-/// The snapshot pointing to the backup'ed data.
-pub(crate) fn archive<S, R>(
-    repo: &Repository<R>,
-    opts: &BackupOptions,
-    parent: Option<&SnapshotFile>,
-    src: &S,
-    snap: SnapshotFile,
-    diagnostics: &dyn BackupDiagnostics,
-) -> RusticResult<SnapshotFile>
-where
-    R: IndexedIds,
-    S: ReadSource + 'static,
-    <S as ReadSource>::Open: Send,
-    <S as ReadSource>::Iter: Send,
-{
-    repo.archive_with_parent_outcome(opts, parent, src, snap, diagnostics)
-        .map(|(snapshot, _)| snapshot)
-}
-
 /// [`Repository::archive_with_parent_outcome`], with this archive watched by `observer`
 /// and run at `widths` rather than the host's.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn archive_with_parent_outcome<S, R>(
-    repo: &Repository<R>,
+pub(crate) fn archive_with_parent_outcome<S>(
+    repo: &Repository<IndexedIdsStatus>,
     opts: &BackupOptions,
     parent: Option<&SnapshotFile>,
     src: &S,
@@ -187,7 +124,6 @@ pub(crate) fn archive_with_parent_outcome<S, R>(
     widths: Parallelism,
 ) -> RusticResult<(SnapshotFile, ParentOutcome)>
 where
-    R: IndexedIds,
     S: ReadSource + 'static,
     S::Open: Send,
     S::Iter: Send,
@@ -224,14 +160,7 @@ where
         )
     })?;
 
-    let parent_opts = &opts.parent_opts;
-    let mut tree = Parent::new(
-        repo.dbe(),
-        index,
-        parent.map(|parent| parent.tree),
-        parent_opts.ignore_ctime,
-        parent_opts.ignore_inode,
-    );
+    let mut tree = Parent::new(repo.dbe(), index, parent.map(|parent| parent.tree));
     // The lineage of the archive that runs, whatever `snap` carried: the parent only if
     // its root tree was there to compare against. A parent whose root failed to load
     // compared nothing (every file is read), so the snapshot does not claim it.
@@ -269,6 +198,6 @@ where
         observer,
         widths,
     )?;
-    let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, diagnostics)?;
+    let snapshot = archiver.archive(src, diagnostics)?;
     Ok((snapshot, outcome))
 }

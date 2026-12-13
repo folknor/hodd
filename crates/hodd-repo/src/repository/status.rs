@@ -14,21 +14,6 @@ pub trait Open {
     fn into_open_status(self) -> OpenStatus;
 }
 
-/// A repository which is indexed such that all tree blobs are contained in the index.
-pub trait IndexedTree: Open {
-    /// Returns the used indexes
-    fn index(&self) -> &GlobalIndex;
-}
-
-/// A repository which is indexed such that all tree blobs are contained in the index
-/// and additionally the `Id`s of data blobs are also contained in the index.
-///
-/// This is the only indexed state: hodd backs up and looks up trees, and never needs
-/// data blob locations. The upstream full-index state (data blob locations plus a blob
-/// cache, for restore) and the transitions that dropped data or the whole index were
-/// removed unused; a restore builds what it needs when it is designed.
-pub trait IndexedIds: IndexedTree {}
-
 /// Open Status: This repository is open, i.e. the password has been checked and the decryption key is available.
 #[derive(Debug)]
 pub struct OpenStatus {
@@ -51,7 +36,7 @@ impl Open for OpenStatus {
     }
 }
 
-/// Indexed Ids Status: The repository is open and the index contains tree packs and the ids for data packs.
+/// An open repository with tree locations and data IDs in its index.
 #[derive(Debug)]
 pub struct IndexedIdsStatus {
     /// The open status
@@ -68,11 +53,3 @@ impl Open for IndexedIdsStatus {
         self.open
     }
 }
-
-impl IndexedTree for IndexedIdsStatus {
-    fn index(&self) -> &GlobalIndex {
-        &self.index
-    }
-}
-
-impl IndexedIds for IndexedIdsStatus {}

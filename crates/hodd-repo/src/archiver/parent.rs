@@ -34,10 +34,6 @@ pub struct Parent {
     current: Option<Tree>,
     /// The frames of the enclosing directories, one per directory entered.
     stack: Vec<Option<Tree>>,
-    /// Ignore ctime when comparing nodes.
-    ignore_ctime: bool,
-    /// Ignore inode number when comparing nodes.
-    ignore_inode: bool,
     /// Parent trees no live copy of which could be read.
     failures: LiveReadFailures,
     /// Why the requested snapshot's root could not supply a baseline.
@@ -182,8 +178,6 @@ impl Parent {
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         root: Option<TreeId>,
-        ignore_ctime: bool,
-        ignore_inode: bool,
     ) -> Self {
         let failures = LiveReadFailures::default();
         let mut root_error = None;
@@ -204,8 +198,6 @@ impl Parent {
             root,
             current,
             stack: Vec::new(),
-            ignore_ctime,
-            ignore_inode,
             failures,
             root_error,
             tree_read_failures: parent_tree_read_failures,
@@ -235,7 +227,7 @@ impl Parent {
     }
 
     /// Whether the parent node named `name` matches `node` (type, size, mtime,
-    /// device id, and ctime and inode unless ignored).
+    /// device id, ctime, and inode unless either side records inode 0).
     /// Both timestamp comparisons require equal values or absence on both sides.
     /// A one-sided gap forces a reread. Matching two missing timestamps allows
     /// incremental backups when the source consistently cannot supply one.
@@ -252,9 +244,8 @@ impl Parent {
         };
         let p_meta = &p_node.meta;
         let meta = &node.meta;
-        let match_ctime = self.ignore_ctime || p_meta.ctime == meta.ctime;
-        let match_inode =
-            self.ignore_inode || p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
+        let match_ctime = p_meta.ctime == meta.ctime;
+        let match_inode = p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
         if p_node.node_type == node.node_type
             && p_meta.size == meta.size
             && p_meta.mtime == meta.mtime
@@ -404,49 +395,34 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unnecessary_wraps)]
-    fn is_parent_compares_inodes_unless_ignored() -> anyhow::Result<()> {
-        let cases = [(false, false), (true, true)];
-        for (ignore_inode, expected_match) in cases {
-            let parent_tree = Tree {
-                nodes: vec![file_with_inode(1)],
-            };
-            let parent = parent_over(parent_tree, false, ignore_inode);
-
-            let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
-
+    fn is_parent_compares_inodes() {
+        let parent = parent_over(Tree {
+            nodes: vec![file_with_inode(1)],
+        });
+        for (inode, expected_match) in [(0, true), (1, true), (2, false)] {
+            let result = parent.is_parent(&file_with_inode(inode), OsStr::new("file"));
             assert_eq!(
                 matches!(result, ParentResult::Matched(_)),
                 expected_match,
-                "{ignore_inode:?}"
+                "{inode}"
             );
         }
-        Ok(())
     }
 
     #[test]
-    fn is_parent_compares_ctime_unless_ignored() -> anyhow::Result<()> {
-        let cases = [(false, false), (true, true)];
-        for (ignore_ctime, expected_match) in cases {
-            let mut previous = file_with_inode(1);
-            previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
-            let mut current = previous.clone();
-            current.meta.ctime = Some(jiff::Timestamp::from_second(1)?);
-            let parent = parent_over(
-                Tree {
-                    nodes: vec![previous],
-                },
-                ignore_ctime,
-                false,
-            );
+    fn is_parent_compares_ctime() -> anyhow::Result<()> {
+        let mut previous = file_with_inode(1);
+        previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
+        let mut current = previous.clone();
+        current.meta.ctime = Some(jiff::Timestamp::from_second(1)?);
+        let parent = parent_over(Tree {
+            nodes: vec![previous],
+        });
 
-            let result = parent.is_parent(&current, OsStr::new("file"));
-            assert_eq!(
-                matches!(result, ParentResult::Matched(_)),
-                expected_match,
-                "{ignore_ctime:?}"
-            );
-        }
+        assert!(matches!(
+            parent.is_parent(&current, OsStr::new("file")),
+            ParentResult::NotMatched
+        ));
         Ok(())
     }
 
@@ -458,9 +434,8 @@ mod tests {
             (None, epoch, false),
             (epoch, None, false),
         ];
-        let modes = [(false, false), (false, true), (true, false), (true, true)];
         for (previous_time, current_time, expected_match) in cases {
-            for (is_ctime, ignore_ctime) in modes {
+            for is_ctime in [false, true] {
                 let mut previous = file_with_inode(1);
                 let mut current = previous.clone();
                 if is_ctime {
@@ -470,20 +445,16 @@ mod tests {
                     previous.meta.mtime = previous_time;
                     current.meta.mtime = current_time;
                 }
-                let parent = parent_over(
-                    Tree {
-                        nodes: vec![previous],
-                    },
-                    ignore_ctime,
-                    false,
-                );
+                let parent = parent_over(Tree {
+                    nodes: vec![previous],
+                });
 
                 let result = parent.is_parent(&current, OsStr::new("file"));
 
                 assert_eq!(
                     matches!(result, ParentResult::Matched(_)),
-                    expected_match || (is_ctime && ignore_ctime),
-                    "{previous_time:?}, {current_time:?}, {is_ctime}, {ignore_ctime}"
+                    expected_match,
+                    "{previous_time:?}, {current_time:?}, {is_ctime}"
                 );
             }
         }
@@ -498,13 +469,9 @@ mod tests {
             previous.meta.device_id = 7;
             let mut current = previous.clone();
             current.meta.device_id = device_id;
-            let parent = parent_over(
-                Tree {
-                    nodes: vec![previous],
-                },
-                false,
-                false,
-            );
+            let parent = parent_over(Tree {
+                nodes: vec![previous],
+            });
 
             let result = parent.is_parent(&current, OsStr::new("file"));
             assert_eq!(
@@ -521,13 +488,9 @@ mod tests {
         let parent_node = file_with_inode(1);
         let mut current = parent_node.clone();
         current.meta.size = 1;
-        let parent = parent_over(
-            Tree {
-                nodes: vec![parent_node.clone()],
-            },
-            false,
-            false,
-        );
+        let parent = parent_over(Tree {
+            nodes: vec![parent_node.clone()],
+        });
 
         assert!(matches!(
             parent.is_parent(&parent_node, OsStr::new("file")),
@@ -539,13 +502,11 @@ mod tests {
         ));
     }
 
-    fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {
+    fn parent_over(tree: Tree) -> Parent {
         Parent {
             root: None,
             current: Some(tree),
             stack: Vec::new(),
-            ignore_ctime,
-            ignore_inode,
             failures: LiveReadFailures::default(),
             root_error: None,
             tree_read_failures: 0,
@@ -559,13 +520,9 @@ mod tests {
         a.name = "a".into();
         let mut b = file_with_inode(2);
         b.name = "b".into();
-        let parent = parent_over(
-            Tree {
-                nodes: vec![a.clone(), b.clone()],
-            },
-            false,
-            false,
-        );
+        let parent = parent_over(Tree {
+            nodes: vec![a.clone(), b.clone()],
+        });
 
         for file in [&b, &a] {
             assert!(matches!(
@@ -583,17 +540,13 @@ mod tests {
         let dir = Node::new_node(OsStr::new("a"), NodeType::Dir, Metadata::default());
         let mut file = file_with_inode(1);
         file.name = "b".into();
-        let mut parent = parent_over(
-            Tree {
-                nodes: vec![dir, file.clone()],
-            },
-            false,
-            false,
-        );
+        let mut parent = parent_over(Tree {
+            nodes: vec![dir, file.clone()],
+        });
         let tmp = hodd_test_fixture::TestDir::new()?;
         let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap());
-        let backends = crate::RepositoryBackends::new(Arc::new(backend));
-        let repo = crate::Repository::new(&crate::RepositoryOptions::default(), &backends)
+        let backend = Arc::new(backend);
+        let repo = crate::Repository::new(&crate::RepositoryOptions::default(), backend)
             .init(
                 "test",
                 &crate::KeyOptions::cheap_kdf(),

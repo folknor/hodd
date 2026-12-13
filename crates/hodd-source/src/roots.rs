@@ -435,7 +435,7 @@ impl Roots {
     /// Accepts root labels exactly as [`Roots::parse`] emitted them (the worker job's):
     /// valid Unicode, each one unchanged by parsing, already in order, no overlap. Nothing
     /// is repaired, so a label never silently differs from the one VSS and hooks were given.
-    pub fn from_labels(labels: &[PathBuf]) -> Result<Self, RootError> {
+    pub(crate) fn from_labels(labels: &[PathBuf]) -> Result<Self, RootError> {
         from_labels_in(labels, HOST_GRAMMAR)
     }
 
@@ -448,11 +448,6 @@ impl Roots {
     #[must_use]
     pub fn as_paths(&self) -> &[PathBuf] {
         &self.0
-    }
-
-    #[must_use]
-    pub fn into_paths(self) -> Vec<PathBuf> {
-        self.0
     }
 }
 
@@ -559,7 +554,7 @@ mod tests {
     fn labels_are_accepted_only_as_parsing_emits_them() -> anyhow::Result<()> {
         let labels = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
         let ok = from_labels_in(&labels(&[r"C:\", r"D:\Shares"]), RootGrammar::Windows)?;
-        assert_eq!(ok.into_paths(), labels(&[r"C:\", r"D:\Shares"]));
+        assert_eq!(ok.as_paths(), labels(&[r"C:\", r"D:\Shares"]));
         let verbatim = hodd_vss::path::verbatim_disk_path(&wide(r"D:\Shares"))
             .map(|v| String::from_utf16_lossy(&v))
             .unwrap_or_default();
@@ -902,8 +897,8 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn unix_roots() -> anyhow::Result<()> {
-        let r = parse_roots(&["/b/", "/a/x"])?.into_paths();
-        assert_eq!(r, vec![PathBuf::from("/a/x"), PathBuf::from("/b")]);
+        let r = parse_roots(&["/b/", "/a/x"])?;
+        assert_eq!(r.as_paths(), [PathBuf::from("/a/x"), PathBuf::from("/b")]);
         assert!(matches!(
             parse_roots(&["/a", "/a/b"]),
             Err(RootError::Overlap(..))
@@ -915,7 +910,7 @@ mod tests {
             Err(RootError::Dots("/a/./b".into()))
         );
         assert_eq!(
-            parse_roots(&["/a//b/"])?.into_paths(),
+            parse_roots(&["/a//b/"])?.as_paths(),
             vec![PathBuf::from("/a/b")]
         );
         assert!(parse_roots(&["/a/.git", "/a..b"]).is_ok());
@@ -929,7 +924,7 @@ mod tests {
             Err(RootError::Invalid { .. })
         ));
         assert_eq!(
-            parse_roots_in(&[r"d:\x"], RootGrammar::Windows)?.into_paths(),
+            parse_roots_in(&[r"d:\x"], RootGrammar::Windows)?.as_paths(),
             vec![PathBuf::from(r"D:\x")]
         );
         Ok(())

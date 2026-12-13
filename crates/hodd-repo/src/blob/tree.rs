@@ -21,7 +21,7 @@ use crate::{
 /// [`TreeErrorKind`] describes the errors that can come up dealing with Trees
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 #[non_exhaustive]
-pub enum TreeErrorKind {
+pub(crate) enum TreeErrorKind {
     /// path should not contain current or parent dir
     ContainsCurrentOrParentDirectory,
     /// `serde_json` couldn't serialize the tree: `{0:?}`
@@ -107,7 +107,7 @@ impl Tree {
     /// # Errors
     ///
     /// * If the tree could not be serialized. This should never happen.
-    pub fn serialize(&self) -> TreeResult<(Vec<u8>, TreeId)> {
+    pub(crate) fn serialize(&self) -> TreeResult<(Vec<u8>, TreeId)> {
         let mut chunk = serde_json::to_vec(&self).map_err(TreeErrorKind::SerializingTreeFailed)?;
         // # COMPATIBILITY
         //

@@ -707,7 +707,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
 }
 
 /// The `BasicPacker` is responsible for packing blobs into pack files. It is a basic version providing the functionality without any I/O or encryption involved
-#[allow(missing_debug_implementations, clippy::module_name_repetitions)]
+#[allow(clippy::module_name_repetitions)]
 #[derive(Debug)]
 pub(crate) struct BasicPacker {
     /// The blob type to pack.

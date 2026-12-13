@@ -1,12 +1,10 @@
 use crate::{
-    backend::FileType,
     blob::BlobType,
     id::Id,
-    impl_repoid,
     repofile::indexfile::{IndexBlob, IndexPack},
 };
 
-impl_repoid!(PackId, FileType::Pack);
+crate::repofile::impl_repoid!(PackId, FileType::Pack);
 
 pub(super) mod constants {
     /// The overhead of compression and encryption
@@ -17,7 +15,7 @@ pub(super) mod constants {
 
 /// The length field within the pack header (which is the total length of the pack header)
 #[derive(Debug, Clone, Copy)]
-pub struct PackHeaderLength(pub u32);
+pub(crate) struct PackHeaderLength(pub u32);
 
 impl PackHeaderLength {
     /// Create a new [`PackHeaderLength`] from a [`u32`]
@@ -38,7 +36,7 @@ impl PackHeaderLength {
 
 /// An entry in the pack header
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeaderEntry {
+pub(crate) enum HeaderEntry {
     /// Entry for an uncompressed data blob
     Data {
         /// Lengths within a packfile
@@ -151,7 +149,7 @@ pub(crate) fn blob_pack_bytes(blob: &IndexBlob) -> u64 {
 
 /// Pack header entries borrowed from an index pack.
 #[derive(Debug, Clone)]
-pub struct PackHeaderRef<'a>(pub &'a [IndexBlob]);
+pub(crate) struct PackHeaderRef<'a>(pub &'a [IndexBlob]);
 
 impl<'a> PackHeaderRef<'a> {
     /// Create a new [`PackHeaderRef`] from a [`IndexPack`]

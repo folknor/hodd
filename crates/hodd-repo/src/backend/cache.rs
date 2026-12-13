@@ -498,7 +498,7 @@ impl WriteBackend for CachedBackend {
 
 /// Backend that caches data in a directory.
 #[derive(Clone, Debug)]
-pub struct Cache {
+pub(crate) struct Cache {
     /// The path to the cache.
     path: PathBuf,
 }
@@ -514,7 +514,7 @@ impl Cache {
     /// # Errors
     ///
     /// * If the cache directory could not be prepared or is a link or repository root.
-    pub fn new(
+    pub(crate) fn new(
         id: RepositoryId,
         mut path: PathBuf,
         read_warnings: &ReadWarningSink,
@@ -589,7 +589,7 @@ impl Cache {
 
     /// Returns the path to the location of this [`Cache`].
     #[must_use]
-    pub fn location(&self) -> &Path {
+    pub(crate) fn location(&self) -> &Path {
         &self.path
     }
 
@@ -600,7 +600,7 @@ impl Cache {
     /// * `tpe` - The type of the directory.
     /// * `id` - The id of the directory.
     #[must_use]
-    pub fn dir(&self, tpe: FileType, id: &Id) -> PathBuf {
+    fn dir(&self, tpe: FileType, id: &Id) -> PathBuf {
         RepoLayout::Cache.file_dir(&self.path, tpe, id)
     }
 
@@ -611,7 +611,7 @@ impl Cache {
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
     #[must_use]
-    pub fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
+    pub(crate) fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
         RepoLayout::Cache.file_path(&self.path, tpe, id)
     }
 
@@ -628,7 +628,7 @@ impl Cache {
     /// # Errors
     ///
     /// * If the cache directory could not be listed completely.
-    pub fn list_with_size(&self, tpe: FileType) -> RusticResult<HashMap<Id, u32>> {
+    pub(crate) fn list_with_size(&self, tpe: FileType) -> RusticResult<HashMap<Id, u32>> {
         Ok(RepoLayout::Cache
             .list(&self.path, tpe, true)?
             .into_iter()
@@ -685,7 +685,7 @@ impl Cache {
     ///
     /// * If the file could not be read.
     #[cfg(test)]
-    pub fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Option<Bytes>> {
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Option<Bytes>> {
         self.read_full_at_most(tpe, id, u32::MAX)
     }
 
@@ -695,12 +695,7 @@ impl Cache {
     /// # Errors
     ///
     /// * If the file could not be read or is longer than `limit`.
-    pub fn read_full_at_most(
-        &self,
-        tpe: FileType,
-        id: &Id,
-        limit: u32,
-    ) -> RusticResult<Option<Bytes>> {
+    fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Option<Bytes>> {
         trace!("cache reading tpe: {tpe:?}, id: {id}");
 
         let path = self.path(tpe, id);
@@ -730,7 +725,7 @@ impl Cache {
     /// # Errors
     ///
     /// * If the file could not be read.
-    pub fn read_partial(
+    fn read_partial(
         &self,
         tpe: FileType,
         id: &Id,
@@ -766,7 +761,12 @@ impl Cache {
     /// # Errors
     ///
     /// * If the file could not be written.
-    pub fn write_bytes(&self, tpe: FileType, id: &Id, content: &BytesList) -> RusticResult<()> {
+    pub(crate) fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        content: &BytesList,
+    ) -> RusticResult<()> {
         trace!("cache writing tpe: {tpe:?}, id: {id}");
         let dir = self.create_dir(tpe, id)?;
         let filename = self.path(tpe, id);
@@ -828,7 +828,7 @@ impl Cache {
     /// # Errors
     ///
     /// * If the file could not be removed.
-    pub fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+    pub(crate) fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         trace!("cache removing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
         match fs::remove_file(&filename) {

@@ -41,7 +41,7 @@ pub(crate) fn escape_glob(path: &str, literal_wildcards: bool) -> String {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct GlobError(&'static str);
+pub(crate) struct GlobError(&'static str);
 
 #[derive(Debug)]
 enum Token {
@@ -583,14 +583,8 @@ pub struct ExcludeHostPaths {
 impl ExcludeHostPaths {
     /// The usable Windows directory, with any trailing separator removed.
     #[must_use]
-    pub fn system_root(&self) -> Option<&str> {
+    pub(crate) fn system_root(&self) -> Option<&str> {
         local_directory(self.system_root.as_deref()?)
-    }
-
-    /// The usable default profiles directory, with any trailing separator removed.
-    #[must_use]
-    pub fn profiles_directory(&self) -> Option<&str> {
-        local_directory(self.profiles_directory.as_deref()?)
     }
 
     /// Glob prefixes for individual profiles and the one-level default directory pattern.
@@ -783,12 +777,6 @@ const PRESETS: &[Preset] = &[
         host_roots: |_, _| Vec::new(),
     },
 ];
-
-/// Expands a compiled-in preset. An unavailable host directory omits its dependent globs.
-#[must_use]
-pub fn preset(name: &str, host_paths: &ExcludeHostPaths) -> Option<Vec<String>> {
-    expand_preset(name, host_paths, &mut Vec::new())
-}
 
 fn expand_preset(
     name: &str,
@@ -996,7 +984,8 @@ impl ExcludeSet {
 
     /// True if the original path matches any glob.
     #[must_use]
-    pub fn is_excluded(&self, original: &Path) -> bool {
+    #[cfg(test)]
+    fn is_excluded(&self, original: &Path) -> bool {
         self.first_match(original).is_some()
     }
 
@@ -1054,10 +1043,8 @@ impl ExcludeSet {
     /// ASCII letters and otherwise compare exactly, the glob literal rule in the module
     /// docs; a name that is not valid Unicode never matches.
     #[must_use]
-    pub fn excluded_by_marker<'a>(
-        &self,
-        mut names: impl Iterator<Item = &'a std::ffi::OsStr>,
-    ) -> bool {
+    #[cfg(test)]
+    fn excluded_by_marker<'a>(&self, mut names: impl Iterator<Item = &'a std::ffi::OsStr>) -> bool {
         !self.if_present.is_empty()
             && names.any(|name| {
                 name.to_str()

@@ -103,54 +103,6 @@ Proposed: make `Display` the full hex with an explicit `.short()`. (storage, rep
 
 **Rec:** fix; an operator resolving damage with stock restic needs the full id.
 
-## HYG-035 - Upstream surface in hodd-repo that nothing uses
-
-The mechanical answer an earlier hunt gave still applies: hodd-repo and hodd-source export
-far more `pub` surface than hodd uses, so rustc's `dead_code` cannot see any of it; making
-each crate's API `pub(crate)` wherever hodd does not import it lets the lint report the
-rest. Found this time: `ConfigOptions` (none of its 12 setters has a production writer;
-production only passes the default), `SnapshotOptions` fields `label`, `description`, `time`,
-`delete_never`, `delete_after` and `SnapshotFile::must_delete`, `must_keep`, `remove_tags`,
-`get_parents`, `RusticTime::parse`/`parse_utc`, `StringList::matches` (stale doc mentions
-`merge` and `clap` features), `ParentOptions::ignore_ctime`/`ignore_inode` (never true in production),
-`skip_if_unchanged` (one test), four archive entry points for one operation,
-`repofile::MasterKey::new()`,
-`Repository::get_tree` ("future restore"), `ErrorKind::ExternalCommand`/`Other`, the stale
-`P` type parameter in docs and `TODO` markers; `RepositoryBackends` (a one-field wrapper
-whose comment wrongly calls it test-only), `DryRunBackend`'s pass-through `dry_run: false`
-arm, `Cache`'s wide `pub` surface, `ALL_FILE_TYPES` (holds four of five), `very_file`/
-`very_data` typos; `GlobalIndex::only_full_trees` (no caller; the collector parameter is
-always `new()`), `#[allow(missing_debug_implementations)]` on a type deriving `Debug`,
-`TreeStackEmptyError` (public only to be discarded). `randomness.rs` holds test helpers with
-an `eprintln!`. Proposed: delete or make
-`pub(crate)`; test-only constructors where tests need them. (repocore, storage, pipeline)
-
-**Rec:** delete. No deployments, no compatibility; `Repository::get_tree` waits on the restore
-decision in `todo.md`, everything else can go now.
-
-The 2026-12-13 design hunt adds, from two scopes. Storage: `RusticTime::parse`, the
-snapshot-option setters and similar parsing helpers in `repofile.rs` serve the removed
-snapshot-selection syntax and are worth an unused-code sweep. Pipeline: `ParentOptions` says
-itself that `skip_if_unchanged`, `ignore_ctime` and `ignore_inode` are "deliberately retained
-because tests exercise distinct behaviors"; the worker never sets them, yet they thread through
-`BackupOptions`, `backup.rs`, `Parent::new` and `is_parent`, and `skip_if_unchanged` produces the
-snapshot-with-null-id case callers must know about. If hodd's policy is fixed, the options should
-be fixed and the tests should test that policy; an option no product path sets is an untested
-product path waiting to happen (the null-id snapshot returned as success is exactly that).
-`BackupOptions` then collapses to `dry_run`, which is itself a backend wrapper (`DryRunBackend`)
-threaded as the `BE` type through every packer and could be a flag on the final write stage.
-(repo-storage, repo-pipeline)
-
-The 2026-12-13 verification hunt adds: nothing in `crates/hodd` sets `skip_if_unchanged`,
-`ignore_ctime` or `ignore_inode` (`worker.rs` uses `BackupOptions::default().dry_run(..)`), yet
-`parent.rs::is_parent_compares_inodes_unless_ignored` and `is_parent_compares_ctime_unless_ignored`
-spend half their cases on the `true` branch, and
-`archiver.rs::a_parent_whose_root_cannot_be_read_is_not_the_parent` sets `skip_if_unchanged =
-true`, so its central assertion ("saved, not skipped") is about a mode production never runs; the
-part that matters to hodd (the unreadable parent root is not recorded as `parent`, the root is
-rewritten) would hold without the flag. Proposed: delete the three options and the skip branch in
-the archiver, and reduce the tests to the production configuration. (repo-pipeline)
-
 ## HYG-043 - Growth bounded only by the input
 
 `BasicPacker::ids` (one id per new blob for the whole backup), `TreeArchiver::skipped`,
@@ -380,3 +332,9 @@ same-version source change is refused. CI's Windows job builds with plain `cargo
 still passes there. Either move that build through brokkr (and check the script runs on the
 runner) or accept it. The identity deliberately covers source, not compiler or features.
 (supervisor)
+
+## HYG-229 - Upstream leftovers the surface sweep did not reach
+
+The dead public surface of hodd-repo and hodd-source is gone. Left over from that sweep: the
+hodd-repo `randomness.rs` test helpers still print with `eprintln!`, and the `StringList` doc
+still mentions upstream's `merge` and `clap` features. (repocore)

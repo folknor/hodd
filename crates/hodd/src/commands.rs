@@ -188,8 +188,8 @@ fn init(path: &Path) -> Result<Exit> {
         &cfg.repository.password_file,
         cfg.repository.password_format,
     )?);
-    let be = cfg.repository_location.backends(&cfg.repository.options)?;
-    let repo = Repository::new(&crate::repo::options(None), &be)
+    let be = cfg.repository_location.backend(&cfg.repository.options)?;
+    let repo = Repository::new(&crate::repo::options(None), be)
         .init(
             pw.as_slice(),
             &KeyOptions::default().hostname(host),
