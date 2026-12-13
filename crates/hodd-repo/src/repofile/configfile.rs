@@ -203,8 +203,14 @@ impl RepoConfig {
     /// writer emits either, so no wire-level parity check is kept.
     ///
     /// A version 1 config compresses nothing whatever its `compression` field says, as
-    /// restic and rustic read it. A pack size limit above hodd's pack target ceiling is
-    /// lowered to it, not refused: the stored limit is a hint other tools may set higher.
+    /// restic and rustic read it.
+    ///
+    /// `PackSizing::resolve` clamps stored pack size limits to `PACK_TARGET_CEILING`
+    /// in `blob/packer.rs` to bound hodd's pack assembly memory. A stored limit gives
+    /// writers permission to grow up to it, so smaller writes respect it and hodd can
+    /// open valid repositories created by other tools. Stock restic ignores these
+    /// fields. `Config` in `internal/restic/config.go` has only `version`, `id`
+    /// and `chunker_polynomial`.
     ///
     /// # Errors
     ///

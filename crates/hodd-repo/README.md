@@ -253,11 +253,22 @@ in this directory, copied from upstream). hodd's changes are under the same term
   newly created directory durable, nor the entry of an identical file another writer
   published that a no-replace write accepts (open limitations; not yet run on Windows).
   The cache does not sync directories: a lost cache file is fetched again.
-- `AtomicFile` opens its own temporary files through `tempfile::Builder::make_in`.
-  On Windows this avoids `FILE_ATTRIBUTE_TEMPORARY`, which tempfile's own persist
-  would have cleared. On Unix the open requests mode `0666` subject to the umask.
-- `durable::sync_dir` (new, non-Windows): public directory fsync. `replace_file` and
-  `layout::sync_dir` now go through it. An empty path syncs the current directory.
+- `hodd_repo::durable::TempFile` handles temporary-file creation, cleanup and
+  publication. It creates a file exclusively beside its destination, using a caller
+  prefix followed by 32 lowercase hex digits, and retries collisions. The default
+  Unix mode is `0666` subject to the umask. Dropping an unpublished temporary closes
+  and removes it and logs cleanup failures. The local backend and cache use
+  `AtomicFile` as a wrapper over `TempFile` and publish through `TempFile::commit`,
+  which syncs the file and supports publishing without replacing an existing target.
+- Status, journal and password writes use `TempFile::replace_durably`. The password
+  uses `TempFile::create_with` for private access. `replace_durably` syncs the file
+  before renaming, then syncs the parent on Unix or uses a write-through rename by
+  handle on Windows. It requires a plain destination name outside the temporary
+  prefix and distinguishes publication failure from a Unix directory sync failure
+  after publication. These writers call `durable::remove_leftovers` under their
+  respective locks to sweep regular files with the exact temporary name pattern.
+- On Unix, `durable::sync_dir` also backs the local backend's `layout::sync_dir`.
+  An empty path syncs the current directory.
 - Opening the cache evicts, best effort, temporary files of killed writers older than a
   day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
   symbolic links and never removing a link). It does not coordinate with writers: one
@@ -327,12 +338,38 @@ in this directory, copied from upstream). hodd's changes are under the same term
   only the scan used.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
-- `PackSizer` computes target pack sizes with saturating `u64` arithmetic, capped at the
-  `PackSizing` limit before narrowing to `u32`. The config parse resolves that limit once:
-  the stored limit, lowered to `PACK_TARGET_CEILING` (128 MiB, restic's largest
-  `--pack-size`, where upstream allowed 4076 MiB), which is also the default. A stored
-  limit above the ceiling is a hint other tools may write, so it is lowered, not refused.
-  A pack can still exceed its target by one blob plus its header.
+- `PackSizer` computes target sizes with saturating `u64` arithmetic, capped before
+  narrowing to `u32`. `RepoConfig::parse` uses `PackSizing::resolve` to cap the
+  stored limit at `PACK_TARGET_CEILING` (128 MiB, also the default limit). A stored
+  limit gives writers permission to grow up to it. Smaller writes respect that
+  limit, so clamping preserves access to valid repositories created by other tools.
+  A pack can exceed its target by one blob plus its header.
+
+  The ceiling bounds hodd's own memory use. `BasicPacker` assembles a pack in a
+  `BytesList`, so a target approaching 4 GiB would let one pack hold that much
+  memory. The ceiling matches `MaxPackSize`, the largest writer target that
+  `New` in restic v0.20.0's `internal/repository/repository.go` accepts for
+  `--pack-size`. This keeps hodd within the range stock restic writes and bounds
+  the whole-pack reads of hodd's output.
+
+  Stock restic can read larger packs. Its `Config` in `internal/restic/config.go`
+  has only `version`, `id` and `chunker_polynomial`, so it ignores the pack sizing
+  fields rustic and hodd store. The format limits are 32-bit blob offsets and
+  lengths (`Index.store` in `internal/repository/index/index.go`) and a 16 MiB
+  encrypted header (`readRecords` in `internal/repository/pack/pack.go`).
+
+  For `check --read-data`, `Checker.ReadPacks` and `checkPackInner` in
+  `internal/repository/checker.go` stream through a hashing reader and a 4 MiB
+  buffered reader, decoding one blob at a time. Prune's `repack` in
+  `internal/repository/repack.go` and restore's `fileRestorer.downloadBlobs` in
+  `internal/restorer/filerestorer.go` use `streamPack` and `streamPackPart` in
+  `internal/repository/repository.go`. They split ranges before adding a blob
+  would make a range reach 32 MiB (twice `DefaultPackSize`), with at least one
+  blob per range. Whole-pack reads through `Repository.LoadRaw` in
+  `internal/repository/raw.go` are used by `cat pack` (`runCat` in
+  `cmd/restic/cmd_cat.go`), `repair packs` (`runRepairPacks` in
+  `cmd/restic/cmd_repair_packs.go`) and the debug-only `ExaminePack` in
+  `internal/repository/debug.go`.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
   stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without

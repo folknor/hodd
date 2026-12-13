@@ -44,15 +44,40 @@ pub(super) mod constants {
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 
-/// hodd's ceiling on a pack's target size: restic's largest `--pack-size`, so no pack
-/// hodd aims for is bigger than one stock restic could be told to write. A target is not
-/// a bound on the file: a pack closes once a blob takes it past the target, so it can
-/// exceed the target by one blob plus the pack header.
+/// Bounds hodd's own memory use. `BasicPacker` assembles each pack in a `BytesList`,
+/// so a target approaching 4 GiB would let one pack hold that much memory. The
+/// 128 MiB ceiling matches restic v0.20.0's largest writer target (`MaxPackSize`,
+/// enforced by `New` in `internal/repository/repository.go` for `--pack-size`).
+/// This stays within the range stock restic writes and bounds its whole-pack reads
+/// of hodd's output. A pack can exceed its target by one blob plus its header.
+///
+/// Stock restic can read larger packs. Its `Config` in `internal/restic/config.go`
+/// has only `version`, `id` and `chunker_polynomial`, so it ignores the pack sizing
+/// fields rustic and hodd store. The format limits are 32-bit blob offsets and
+/// lengths (`Index.store` in `internal/repository/index/index.go`) and a 16 MiB
+/// encrypted header (`readRecords` in `internal/repository/pack/pack.go`).
+///
+/// For `check --read-data`, `Checker.ReadPacks` and `checkPackInner` in
+/// `internal/repository/checker.go` stream through a hashing reader and a 4 MiB
+/// buffered reader, decoding one blob at a time. Prune's `repack` in
+/// `internal/repository/repack.go` and restore's `fileRestorer.downloadBlobs` in
+/// `internal/restorer/filerestorer.go` use `streamPack` and `streamPackPart` in
+/// `internal/repository/repository.go`. They split ranges before adding a blob
+/// would make a range reach 32 MiB (twice `DefaultPackSize`), with at least one
+/// blob per range. Whole-pack reads through `Repository.LoadRaw` in
+/// `internal/repository/raw.go` are used by `cat pack` (`runCat` in
+/// `cmd/restic/cmd_cat.go`), `repair packs` (`runRepairPacks` in
+/// `cmd/restic/cmd_repair_packs.go`) and the debug-only `ExaminePack` in
+/// `internal/repository/debug.go`.
+///
+/// A stored limit gives permission to grow up to it. Clamping it at parse time
+/// keeps writes within that permission and lets hodd open valid repositories
+/// created by tools that allow larger targets.
 pub(crate) const PACK_TARGET_CEILING: u32 = 128 * MIB_U32;
 
 /// One blob type's resolved pack sizing, parsed from the repository config.
 ///
-/// A stored size limit is a hint: the effective limit is the smaller of it and
+/// The effective limit is the smaller of the stored limit and
 /// [`PACK_TARGET_CEILING`], and the base is capped at that limit, so the target is the
 /// same at every repository size as capping the grown target would give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +92,10 @@ pub(crate) struct PackSizing {
 
 impl PackSizing {
     /// Resolves stored values. `field` names the config's pack fields in errors.
+    ///
+    /// A stored limit allows any smaller target, so clamp it to
+    /// [`PACK_TARGET_CEILING`] to bound the memory used by `BasicPacker`. This
+    /// preserves access to valid repositories created with higher limits.
     ///
     /// # Errors
     ///
