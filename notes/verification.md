@@ -855,20 +855,12 @@ attempt has fully torn down its requester before returning), and `Error.attempts
 `prior_failures` surfacing as hodd warnings. The second could be checked with an injected
 retryable fault (`VSS_E_SNAPSHOT_SET_IN_PROGRESS`) and a status assertion. (vss)
 
-## VER-056 - The hook environment test derives its expectation from the code under test
+## VER-056 - Two hook environment checks have limited coverage
 
-`hooks::tests::hook_environment_is_allowlisted` builds `expected` by filtering the test process's
-environment through the production `inherited_hook_env_name`, so any change to that predicate
-changes the expectation in lockstep; if it returned `true` for everything, the test would still
-pass as long as the environment round-trips. The negative assertions are vacuous:
-`!actual.contains("RESTIC_PASSWORD")` (never set by the test) and `test -z "$HODD_PASSWORD"` in
-`failure_and_timeout` (nothing sets `HODD_PASSWORD`). `windows_hook_environment_keeps_runtime_requirements_only`
-inspects only a constant list, on unix only, and cannot catch a leak. Proposed: spawn the hook
-with a deliberately poisoned parent environment - `RESTIC_PASSWORD`, `HODD_PASSWORD`, an
-arbitrary `SECRET_X` and a mixed-case `Path` (for Windows) set on the `Command`, or injected
-through a seam rather than the process environment - and assert the exact literal set `PATH,
-HODD_RUN_ID, HODD_PHASE, HODD_RESULT`. The Windows lifecycle `hook-argv` case already does this
-properly with `HODD_TEST_PRIVATE`; mirror it on Linux. (binary-control)
+- `failure_and_timeout` checks `test -z "$HODD_PASSWORD"` without setting `HODD_PASSWORD`
+  in the input environment, so it does not exercise filtering that variable.
+- `windows_hook_environment_keeps_runtime_requirements_only` runs only on Unix and checks
+  membership in `WINDOWS_HOOK_ENV` without spawning a hook. (binary-control)
 
 ## VER-057 - The interrupt paths the docs and exit enum claim are mostly untested
 

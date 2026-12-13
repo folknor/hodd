@@ -998,8 +998,8 @@ Both the binary-control and the binary-reporting hunter report this.
 
 Shape now (binary-control). One run's ending is described by `status::Commit` (Committed, Not,
 Unknown), `journal::State` (Started, Committed, Not, Unknown), `Quality` (separate, an
-`Option`), `Exit` (ten variants), `exit::Outcome` (Complete, Partial, Failed, Timeout, used only
-for `HODD_RESULT`), `supervisor::Ending` and `Settled { commit, ending, partial }`. `publish`
+`Option`), `Exit`, `exit::Outcome` (derived from `Exit` for after-hook `HODD_RESULT` and
+`eventlog::event_for`), `supervisor::Ending` and `Settled { commit, ending, partial }`. `publish`
 maps `Commit` to `State` by a manual `match`. The "complete or partial" rule is written twice:
 in `run_worker` (`error_count > 0 || unrepaired > 0`, plus artifact checks) and in `reconcile`
 (`error_count == 0 && unrepaired_trees == 0 && !tags.contains(UNREPAIRED_TREES_TAG)`), and they
@@ -1134,10 +1134,10 @@ the omitted count) stay as they are. Reach: `journal.rs` and the supervisor's hi
 (`entries`, `repositories`, `history_clean`, `listed_runs`) and the code around
 `check_binding`; contained.
 
-Related dependency direction (binary-control): `config.rs` imports `protocol::tags`,
-`status::is_reserved_name` and `hooks::HookCommand`. The first should come from lineage; the
-last is fine but shows the validated `Hook` type belongs with hooks. (binary-control,
-binary-reporting)
+Related dependency direction (binary-control): `config.rs` imports `protocol::tags` and
+`hooks::HookCommand`, and delegates layout validation to `state::check_layout`. The reserved
+name predicate is `state::is_reserved_name`. The tags should come from lineage. The `HookCommand`
+dependency suggests the validated `Hook` type belongs with hooks. (binary-control, binary-reporting)
 
 ## DES-051 - platform.rs is a catch-all, and the process layer reads interrupt state globally
 
