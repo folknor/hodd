@@ -29,7 +29,29 @@ EXEC (N'USE [$db]; CREATE TABLE dbo.probe (id int PRIMARY KEY); INSERT dbo.probe
     }
 }
 
-Test-Case 'hook-free VSS COPY adds no msdb history or one copy-only row' {
+Test-Case 'VSS inventory refuses a missing required writer' {
+    $missing = 'hodd-smoke-missing-writer'
+    $cfg = Join-Path $root 'sql-missing-writer.toml'
+    $missingState = Join-Path $root 'sql-missing-writer-state'
+    $policy = ConvertTo-Json -Compress -InputObject @('SqlServerWriter', $missing)
+    Write-E2eConfig $cfg @($source) $missingState -WriterPolicy $policy
+    $missingFacts = Get-E2eFacts $cfg @($source) $missingState
+    try {
+        Invoke-LoggedHodd 'sql-missing-writer' @('backup', '--config', $cfg) $missingFacts.exit_codes.vss_failed
+    } finally {
+        $statusPath = $missingFacts.state.status_file
+        if (Test-Path -LiteralPath $statusPath) {
+            Copy-Item -LiteralPath $statusPath -Destination (Join-Path $logs 'sql-missing-writer-status.json')
+        }
+    }
+    $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+    if ($status.exit_code -ne $missingFacts.exit_codes.vss_failed -or $status.commit -ne 'not' -or
+        $status.snapshot_id -or -not ($status.writer_findings -like "required writer *$missing* not present")) {
+        throw "Expected an uncommitted VSS inventory refusal for $missing"
+    }
+}
+
+Test-Case 'required SqlServerWriter completes hook-free VSS COPY with copy-only history' {
     $before = Invoke-Sql "SELECT COALESCE(MAX(backup_set_id), 0) FROM msdb.dbo.backupset;"
     Invoke-Hodd 'backup'
     $copyBackup = Assert-Backup
@@ -87,6 +109,10 @@ Test-Case 'backup with SQL hook and find its verified artifact in stock restic' 
     $listing = @(Invoke-Native $restic @('ls', $sqlStatus.snapshot_id, $path))
     $listing | Out-Host
     if ($listing -cnotcontains $path) { throw "Snapshot is missing $path" }
+}
+
+Test-Case 'stock restic check --read-data on the SQL repository' {
+    Invoke-Native $restic @('check', '--read-data')
 }
 
 Test-Case 'restore the SQL artifact from restic and run DBCC CHECKDB' {

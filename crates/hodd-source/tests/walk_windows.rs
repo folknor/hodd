@@ -20,6 +20,7 @@ use hodd_source::{
     Roots, ShadowSource, WalkNoteKind, canonical_roots, check_aliases,
 };
 use hodd_test_fixture::TestDir;
+use hodd_vss::{OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
 use windows_sys::Wdk::Storage::FileSystem::NtSetEaFile;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
@@ -413,6 +414,75 @@ fn relative_file_open_rejects_a_replaced_entry() -> anyhow::Result<()> {
         "{error:?}"
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "needs an elevated Windows VM and an explicit two-hop volume-mount fixture"]
+fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
+    let fixture = std::env::var_os("HODD_VSS_MOUNT_FIXTURE")
+        .filter(|path| !path.is_empty())
+        .context("set HODD_VSS_MOUNT_FIXTURE to a supported two-hop mount fixture")?;
+    let roots = canonical_roots(&roots(&[PathBuf::from(fixture)])?)?;
+    let [root] = roots.as_paths() else {
+        anyhow::bail!("expected one mount fixture root");
+    };
+    let first = root.join("v1");
+    let second = first.join("v2");
+    let probe = second.join("probe.txt");
+    let expected = fs::read(&probe)?;
+    let options = SnapshotOptions::new(WriterPolicy {
+        required: Vec::new(),
+        others: OtherWriters::Warn,
+    });
+    let set = SnapshotSet::for_paths(&[root], &options, None)?;
+    let Resolved::Read(root_shadow) = Resolver::resolve(set.map(), root) else {
+        anyhow::bail!("fixture root did not resolve into a shadow");
+    };
+    let Resolved::Read(first_shadow) = Resolver::resolve(set.map(), &first) else {
+        anyhow::bail!("first mount did not resolve into a shadow");
+    };
+    let Resolved::Read(second_shadow) = Resolver::resolve(set.map(), &second) else {
+        anyhow::bail!("second mount did not resolve into a shadow");
+    };
+    assert_ne!(first_shadow, second_shadow);
+    for device in [&first_shadow, &second_shadow] {
+        assert!(
+            set.snapshots()
+                .iter()
+                .any(|snapshot| &snapshot.device == device)
+        );
+        assert!(!root_shadow.starts_with(device));
+    }
+
+    let (entries, _) = collect(roots.clone(), set.map().clone(), &ExcludeRules::default())?;
+
+    assert!(entries.iter().all(|entry| entry.path.starts_with(root)));
+    for path in [&first, &second] {
+        let mount = entries
+            .iter()
+            .find(|entry| entry.path == *path)
+            .with_context(|| format!("missing mount entry {}", path.display()))?;
+        assert!(mount.node.is_dir());
+    }
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path == probe)
+        .context("missing original path for v1\\v2\\probe.txt")?;
+    assert!(entry.node.is_file());
+    assert_eq!(read(entry)?, expected);
+
+    // File openers retain directory handles into the shadow until dropped.
+    drop(entries);
+    let mut pending = set.abort();
+    loop {
+        match pending.wait(std::time::Duration::from_secs(600)) {
+            Ok(result) => {
+                result??;
+                return Ok(());
+            }
+            Err(still) => pending = still,
+        }
+    }
 }
 
 #[derive(Debug)]

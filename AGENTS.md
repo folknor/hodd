@@ -19,12 +19,12 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 - `brokkr check` - gremlins + textlint + clippy (including the Windows lint sweeps) + all tests
 - `brokkr check -p <crate>` - scope to one package (e.g. `-p hodd-repo`). You generally do not want to run this; a single `brokkr check` is faster than 2-3 `-p` runs
 - `brokkr check -- --test <file>` - forward args to `cargo test` (args after the second `--` go to the test binary)
-- `brokkr test -p <crate> <NAME>` - release-mode focused single-test runner. Always passes `--release --include-ignored --nocapture --test-threads=1`. `<NAME>` is a case-sensitive substring filter (matches both unit and integration tests). Streams the test's own stdout/stderr live and prints a `[test] PASS/FAIL` footer with wall time. Defaults to `--all-features`.
+- `brokkr test -p <crate> <NAME>` - focused single-test runner. In this workspace it builds the dev profile by default (`brokkr.toml` sets `[test] debug = true`), and it always passes `--include-ignored --nocapture --test-threads=1`. `<NAME>` is a case-sensitive substring filter (matches both unit and integration tests). Streams the test's own stdout/stderr live and prints a `[test] PASS/FAIL` footer with wall time. Defaults to `--all-features`.
   - `-p, --package <PKG>` - cargo package. Required in this workspace - there is no default package.
   - `-N, --repeat <N>` - run the test N times per sweep (flaky-test hunting).
   - `-j, --jobs <N>` - parallel cargo compile jobs.
   - `--raw` - bypass output filtering, print everything cargo emits.
-  - `--debug` - build and run the test in dev profile instead of release. Use this for subprocess-lifecycle / IPC / boot-path tests where release-LTO compile time dominates wall time and the optimization level doesn't change the behavior under test. `BROKKR_TEST_BIN_DIR` points at `<target>/debug` accordingly.
+  - `--debug` - build and run the test in dev profile instead of release (already the default in this workspace). Use this for subprocess-lifecycle / IPC / boot-path tests where release-LTO compile time dominates wall time and the optimization level doesn't change the behavior under test. `BROKKR_TEST_BIN_DIR` points at `<target>/debug` accordingly.
 - `brokkr fmt`, `brokkr run` - format, run
 
 ### Host setup

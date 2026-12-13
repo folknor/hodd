@@ -216,9 +216,6 @@ pub enum CancelResult {
     Cancelled,
     /// `VSS_S_ASYNC_CANCELLED`.
     AlreadyCancelled,
-    /// `VSS_S_ASYNC_FINISHED` (only reported when contradictory; a clean race win is not a
-    /// timeout).
-    Finished,
     /// A VSS operation error.
     OperationFailed(HResult),
     Unknown(HResult),
@@ -229,97 +226,27 @@ impl fmt::Display for CancelResult {
         match self {
             Self::Cancelled => f.write_str("cancelled"),
             Self::AlreadyCancelled => f.write_str("already cancelled"),
-            Self::Finished => f.write_str("operation already finished"),
             Self::OperationFailed(hr) => write!(f, "operation failed: {hr}"),
             Self::Unknown(hr) => write!(f, "unexpected result: {hr}"),
         }
     }
 }
 
-/// How the process-wide COM security is set up. No default: the caller must choose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComSecurity {
-    /// The crate calls `CoInitializeSecurity` with Microsoft's local-requester profile
-    /// (`RPC_C_AUTHN_LEVEL_PKT_PRIVACY`, `RPC_C_IMP_LEVEL_IDENTIFY`, `EOAC_NONE`), at most
-    /// once per process.
-    LocalRequester,
-    /// The host has already called `CoInitializeSecurity`.
-    HostManaged,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UnsupportedVolume {
-    #[default]
-    Fail,
-    Skip,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MountPolicy {
-    #[default]
-    Include,
-    Block,
-}
-
 #[derive(Debug, Clone)]
 pub struct SnapshotOptions {
-    com: ComSecurity,
     writers: WriterPolicy,
-    /// Soft budget for the whole create, retries included. Default 600 s.
-    timeout: Duration,
-    /// Requested limit for one async VSS operation. Default 180 s.
-    phase_timeout: Duration,
-    /// Retries after the first attempt. Default 2.
-    retries: u32,
-    unsupported: UnsupportedVolume,
-    mounts: MountPolicy,
     /// Test hooks for this snapshot request, including retries.
     #[cfg(feature = "fault-injection")]
     fault_injection: crate::fault::FaultInjection,
 }
 
 impl SnapshotOptions {
-    pub fn new(com: ComSecurity, writers: WriterPolicy) -> Self {
+    pub fn new(writers: WriterPolicy) -> Self {
         SnapshotOptions {
-            com,
             writers,
-            timeout: Duration::from_secs(600),
-            phase_timeout: Duration::from_secs(180),
-            retries: 2,
-            unsupported: UnsupportedVolume::Fail,
-            mounts: MountPolicy::Include,
             #[cfg(feature = "fault-injection")]
             fault_injection: crate::fault::FaultInjection::default(),
         }
-    }
-
-    /// Sets the whole-create budget, including retries. A caller with its own deadline
-    /// passes it to `SnapshotSet::start`, which ends the create at the earlier of the two.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Sets the per-operation limit. The effective value is capped by the create budget.
-    pub fn with_phase_timeout(mut self, phase_timeout: Duration) -> Self {
-        self.phase_timeout = phase_timeout;
-        self
-    }
-
-    pub fn with_retries(mut self, retries: u32) -> Self {
-        // The reported attempt count includes the first attempt.
-        self.retries = retries.min(u32::MAX - 1);
-        self
-    }
-
-    pub fn with_unsupported(mut self, unsupported: UnsupportedVolume) -> Self {
-        self.unsupported = unsupported;
-        self
-    }
-
-    pub fn with_mounts(mut self, mounts: MountPolicy) -> Self {
-        self.mounts = mounts;
-        self
     }
 
     #[cfg(feature = "fault-injection")]
@@ -328,32 +255,8 @@ impl SnapshotOptions {
         self
     }
 
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    pub fn phase_timeout(&self) -> Duration {
-        self.phase_timeout.min(self.timeout)
-    }
-
-    pub fn com(&self) -> ComSecurity {
-        self.com
-    }
-
     pub fn writers(&self) -> &WriterPolicy {
         &self.writers
-    }
-
-    pub fn retries(&self) -> u32 {
-        self.retries
-    }
-
-    pub fn unsupported(&self) -> UnsupportedVolume {
-        self.unsupported
-    }
-
-    pub fn mounts(&self) -> MountPolicy {
-        self.mounts
     }
 
     #[cfg(feature = "fault-injection")]
@@ -460,36 +363,6 @@ pub fn filetime_to_system_time(ticks: i64) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn phase_limit_respects_create_cap() {
-        let options = || {
-            SnapshotOptions::new(
-                ComSecurity::HostManaged,
-                WriterPolicy {
-                    required: Vec::new(),
-                    others: crate::OtherWriters::Fail,
-                },
-            )
-        };
-        let short = Duration::from_secs(30);
-        let phase = Duration::from_secs(90);
-        let opts = options().with_timeout(short).with_phase_timeout(phase);
-        assert_eq!(opts.timeout(), short);
-        assert_eq!(opts.phase_timeout(), short);
-        assert_eq!(
-            options()
-                .with_phase_timeout(phase)
-                .with_timeout(short)
-                .phase_timeout(),
-            short
-        );
-        assert_eq!(options().with_phase_timeout(phase).phase_timeout(), phase);
-        assert_eq!(
-            options().with_timeout(Duration::ZERO).phase_timeout(),
-            Duration::ZERO
-        );
-    }
 
     #[test]
     fn guid_layout_format_parse() -> Result<(), GuidParseError> {

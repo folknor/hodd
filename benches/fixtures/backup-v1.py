@@ -49,10 +49,11 @@ def clone_repository(fixture_path, repo):
     (repo / "keys" / key_id).write_bytes(base64.b64decode(fixture["key"], validate=True))
 
 
-def prepare(recipe_path, work, config, files, mib, repository_path=None):
+def prepare(recipe_path, work, config, files, mib, repository_path, max_runtime_seconds):
     recipe = load(recipe_path)
     name = recipe["recipe"]
     require(name in ("small-v1", "large-mixed-v1"), "unknown fixture recipe")
+    require(max_runtime_seconds > 0, "max-runtime must be positive")
     require(files <= recipe["files"], "file limit exceeds recipe")
     require(not mib or name == "large-mixed-v1", "MiB limit requires large-mixed-v1")
     count = files or recipe["files"]
@@ -106,7 +107,7 @@ def prepare(recipe_path, work, config, files, mib, repository_path=None):
         "[backup]\n"
         f"paths = [{quote(work / 'source')}]\n"
         f"state-dir = {quote(work / 'state')}\n"
-        'vss = "off"\nmax-runtime = "15m"\ncleanup-budget = "1m"\n',
+        f'vss = "off"\nmax-runtime = "{max_runtime_seconds}s"\ncleanup-budget = "1m"\n',
         encoding="utf-8",
     )
 
@@ -194,9 +195,9 @@ if __name__ == "__main__":
         require(sys.platform.startswith("linux") and Path("/proc/self/status").is_file(),
                 "backup benchmark needs Linux procfs for worker VmHWM")
     elif action == "prepare":
-        recipe, work, config, files, mib, *repository = args
+        recipe, work, config, files, mib, repository, max_runtime_seconds = args
         prepare(Path(recipe).absolute(), Path(work).absolute(), Path(config).absolute(),
-                int(files), int(mib), Path(repository[0]) if repository else None)
+                int(files), int(mib), Path(repository), int(max_runtime_seconds))
     elif action == "exclude-heavy":
         exclude_heavy(Path(args[0]), Path(args[1]))
     elif action == "mutate":

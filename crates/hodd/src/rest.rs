@@ -20,7 +20,6 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -40,6 +39,8 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+// A zero timeout would not enforce the remaining request budget.
+const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Installs graviola as the process-wide rustls provider (reqwest's `rustls-no-provider`).
 /// An earlier installation has unknown provenance, so only accept our own installation.
@@ -167,7 +168,7 @@ impl Budget {
         timeout.min(
             self.deadline
                 .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1)),
+                .max(MIN_REQUEST_TIMEOUT),
         )
     }
 }
@@ -1004,9 +1005,8 @@ fn retry<T, E: Transient + std::fmt::Display>(
     }
 }
 
-/// Sleeps `delay` in slices, returning false on an interrupt.
+/// Waits up to `delay`, returning false on an interrupt or a failed wait.
 fn backoff(delay: Duration) -> bool {
-    const SLICE: Duration = Duration::from_millis(100);
     let end = Instant::now() + delay;
     loop {
         if crate::interrupt::requested() {
@@ -1016,7 +1016,10 @@ fn backoff(delay: Duration) -> bool {
         if left.is_zero() {
             return true;
         }
-        sleep(left.min(SLICE));
+        if let Err(err) = crate::platform::wait_for_interrupt(left) {
+            warn!("could not wait before retrying REST request: {err}");
+            return false;
+        }
     }
 }
 

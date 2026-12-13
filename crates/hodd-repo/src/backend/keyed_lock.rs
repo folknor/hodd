@@ -16,12 +16,16 @@ struct Slot {
 /// Serialises work per key. Different keys never block each other.
 pub(crate) struct KeyedLock<K> {
     slots: Mutex<HashMap<K, Arc<Slot>>>,
+    #[cfg(test)]
+    waiting: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl<K> Default for KeyedLock<K> {
     fn default() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            waiting: None,
         }
     }
 }
@@ -47,7 +51,13 @@ impl<K: Eq + Hash + Clone> KeyedLock<K> {
         };
         // The map lock is released: waiting here blocks only this key.
         let mut held = relock(slot.held.lock());
+        #[cfg(test)]
+        let mut waiting = self.waiting.as_ref();
         while *held {
+            #[cfg(test)]
+            if let Some(waiting) = waiting.take() {
+                let _ = waiting.send(());
+            }
             held = relock(slot.released.wait(held));
         }
         *held = true;
@@ -84,10 +94,7 @@ impl<K: Eq + Hash> Drop for KeyedGuard<'_, K> {
 )]
 mod tests {
     use std::{
-        sync::{
-            Arc, Barrier,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, Barrier, mpsc::channel},
         thread,
         time::Duration,
     };
@@ -95,29 +102,50 @@ mod tests {
     use super::KeyedLock;
 
     #[test]
-    fn same_key_serialises() {
-        let lock = Arc::new(KeyedLock::<u32>::default());
-        let inside = Arc::new(AtomicUsize::new(0));
-        let max_inside = Arc::new(AtomicUsize::new(0));
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let (lock, inside, max_inside) = (lock.clone(), inside.clone(), max_inside.clone());
-                thread::spawn(move || {
-                    for _ in 0..20 {
-                        let _guard = lock.lock(7);
-                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                        _ = max_inside.fetch_max(now, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(1));
-                        _ = inside.fetch_sub(1, Ordering::SeqCst);
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            assert!(handle.join().is_ok());
-        }
-        assert_eq!(max_inside.load(Ordering::SeqCst), 1);
+    fn same_key_serialises() -> anyhow::Result<()> {
+        let (waiting, contended) = channel();
+        let lock = KeyedLock {
+            waiting: Some(waiting),
+            ..KeyedLock::default()
+        };
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let holder = lock.lock(7);
+            let slot = Arc::downgrade(&holder.slot);
+            let (acquired, entered) = channel();
+            let (leave, done) = channel::<()>();
+            let lock = &lock;
+            let waiter = scope.spawn(move || {
+                let guard = lock.lock(7);
+                if acquired.send(()).is_ok() {
+                    let _ = done.recv();
+                }
+                drop(guard);
+            });
+            contended.recv_timeout(Duration::from_secs(5))?;
+            // Taking the slot mutex proves the waiter has reached the condition
+            // wait (which releases it) or incorrectly taken the held slot.
+            let held = *super::relock(holder.slot.held.lock());
+            assert!(held);
+            assert!(matches!(
+                entered.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            drop(holder);
+            let acquired = entered.recv_timeout(Duration::from_secs(5));
+            if acquired.is_err()
+                && let Some(slot) = slot.upgrade()
+            {
+                // Let the scoped thread exit even if releasing the guard failed.
+                *super::relock(slot.held.lock()) = false;
+                slot.released.notify_all();
+            }
+            acquired?;
+            drop(leave);
+            assert!(waiter.join().is_ok());
+            Ok(())
+        })?;
         assert_eq!(lock.len(), 0);
+        Ok(())
     }
 
     #[test]

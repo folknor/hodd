@@ -14,7 +14,7 @@ mod storage;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    io::{self, Cursor, Read, Write},
+    io::{self, Cursor, Read},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
@@ -379,6 +379,13 @@ enum ArchiveFailure {
 
 type ArchiveOutcome = std::result::Result<SnapshotFile, ArchiveFailure>;
 
+/// Facts observed while the case ran, for the caller to report.
+#[derive(Debug, Default)]
+pub struct CaseResult {
+    /// Additional facts collected during the case.
+    pub observations: Vec<String>,
+}
+
 const PASSWORD: &str = "disposable pipeline verifier password";
 
 struct Harness {
@@ -426,7 +433,11 @@ impl Harness {
         )
     }
 
-    fn archive(&self, source: &Source, parent: Option<&SnapshotFile>) -> Result<ArchiveOutcome> {
+    fn archive(
+        &self,
+        source: &Source,
+        parent: Option<&SnapshotFile>,
+    ) -> Result<(ArchiveOutcome, Vec<String>)> {
         let repo = self.reopen()?.to_indexed_ids()?;
         let snapshot = SnapshotOptions::default().to_snapshot()?;
         self.store.arm(source.fault, Arc::clone(&source.probe));
@@ -449,19 +460,18 @@ impl Harness {
         match outcome {
             Ok(Ok((snapshot, _))) => {
                 check_diagnostics(source, &snapshot, &diagnostics)?;
-                Ok(Ok(snapshot))
+                Ok((Ok(snapshot), Vec::new()))
             }
-            Ok(Err(err)) => Ok(Err(ArchiveFailure::Returned(err))),
+            Ok(Err(err)) => Ok((Err(ArchiveFailure::Returned(err)), Vec::new())),
             Err(payload) if source.fault == Fault::WriterPanic => {
                 ensure!(
                     payload.downcast_ref::<&str>() == Some(&WRITER_PANIC),
                     "unexpected worker panic payload"
                 );
-                writeln!(
-                    io::stdout().lock(),
-                    "  pack writer panic propagated to the backup caller"
-                )?;
-                Ok(Err(ArchiveFailure::Panicked))
+                Ok((
+                    Err(ArchiveFailure::Panicked),
+                    vec!["  pack writer panic propagated to the backup caller".into()],
+                ))
             }
             Err(payload) if source.fault == Fault::FilePanic => {
                 ensure!(
@@ -472,11 +482,12 @@ impl Harness {
                     payload.downcast_ref::<&str>() == Some(&FILE_PANIC),
                     "unexpected file worker panic payload"
                 );
-                writeln!(
-                    io::stdout().lock(),
-                    "  file worker panic propagated to the backup caller: {FILE_PANIC}"
-                )?;
-                Ok(Err(ArchiveFailure::Panicked))
+                Ok((
+                    Err(ArchiveFailure::Panicked),
+                    vec![format!(
+                        "  file worker panic propagated to the backup caller: {FILE_PANIC}"
+                    )],
+                ))
             }
             Err(payload) => std::panic::resume_unwind(payload),
         }
@@ -601,7 +612,11 @@ fn widths() -> Parallelism {
 /// # Errors
 ///
 /// Returns an error if setup fails or the observed result violates the case.
-pub fn run_case(case: &str, work: &Path) -> Result<()> {
+///
+/// # Returns
+///
+/// Observations collected while the case ran.
+pub fn run_case(case: &str, work: &Path) -> Result<CaseResult> {
     let baseline = threads()?;
     let fault = match case {
         "same-input" | "chunked-content" | "incremental" | "dropped-packer" => Fault::None,
@@ -648,7 +663,7 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
     }
     let source = fixture.source(fault);
     let before = harness.pack_inventory()?;
-    let outcome = harness.archive(&source, None)?;
+    let (outcome, observations) = harness.archive(&source, None)?;
     check_threads(&baseline)?;
     check_gates(&source.probe, fault)?;
     match outcome {
@@ -665,7 +680,8 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
             check_success(case, fault, &source, &fixture, &harness, &snapshot, work)?;
         }
     }
-    check_threads(&baseline)
+    check_threads(&baseline)?;
+    Ok(CaseResult { observations })
 }
 
 fn check_gates(probe: &Probe, fault: Fault) -> Result<()> {
@@ -812,7 +828,8 @@ fn back_up_clean(
     harness: &Harness,
     previous: &storage::Blobs,
 ) -> Result<SnapshotFile> {
-    let snapshot = harness.archive(&fixture.source(Fault::None), None)??;
+    let (outcome, _) = harness.archive(&fixture.source(Fault::None), None)?;
+    let snapshot = outcome?;
     fixture.verify(harness, &snapshot, false, previous)?;
     Ok(snapshot)
 }

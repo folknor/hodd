@@ -13,6 +13,9 @@ disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "ambient wall clock; take the time as a parameter or mark the deliberate read" },
     { path = "std::env::args_os", reason = "process argv; callers name what they record" },
     { path = "std::env::args", reason = "process argv; clap parses it once in main" },
+    # Worker stdout is the supervisor protocol. Direct writers name their local exception
+    # with `#[expect]`; dependencies and subprocess output are outside this lint.
+    { path = "std::io::stdout", reason = "stdout is the worker protocol; route operator output through commands/report.rs or mark the deliberate writer" },
     # `thread::spawn` panics when the OS refuses a thread; `thread::Builder::spawn` returns
     # the error so the caller can stop what it started. Each remaining call says why a
     # panic is acceptable there in its `#[expect]`.
@@ -22,9 +25,9 @@ disallowed-methods = [
 disallowed-macros = [
     # The worker speaks newline-delimited JSON to the supervisor on stdout, and every crate it
     # links shares that stdout, so a stray print corrupts the protocol. Operator output goes
-    # through `commands/report.rs`. This does not catch direct `io::stdout()` writes or anything
-    # a dependency prints; only moving the protocol off stdout closes those. A build script's
-    # `cargo::` lines are the legitimate exception and take a scoped allow.
+    # through `commands/report.rs`. Other output is handled by `disallowed-methods` or remains
+    # outside this lint, including output from dependencies. A build script's `cargo::` lines
+    # are the legitimate exception and take a scoped allow.
     { path = "std::print", reason = "stdout carries the worker protocol; operator output goes through commands/report.rs" },
     { path = "std::println", reason = "stdout carries the worker protocol; operator output goes through commands/report.rs" },
 ]

@@ -74,12 +74,14 @@ pub enum ErrorKind {
     Injected,
     #[error("process is not native (running under WOW64 or emulation); refused by policy")]
     NotNative,
-    #[error("nothing to snapshot: no supported volume in the plan")]
-    NothingToSnapshot,
+    #[error("at least one source root is required")]
+    NoRoots,
     #[error("invalid path: {0}")]
     InvalidPath(#[source] PathError),
     #[error("source root {} is itself a reparse point; name its target instead", root.display())]
     RootIsReparsePoint { root: PathBuf },
+    #[error("source root {} changed before the snapshot (shadow path {})", root.display(), shadow.display())]
+    ShadowRootChanged { root: PathBuf, shadow: PathBuf },
     #[error("source root {} is not on a local volume", root.display())]
     NotLocal { root: PathBuf },
     #[error("mount cycle through volume {volume}")]

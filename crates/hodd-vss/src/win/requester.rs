@@ -11,7 +11,7 @@ use super::sys::*;
 use super::volume::{self, LiveTopology, from_pwstr, lossy, nul_terminated, to_path};
 use super::worker::{Creation, Session};
 use crate::error::{Error, ErrorKind};
-use crate::path::{BlockReason, ParsedPath, ShadowMap};
+use crate::path::{ParsedPath, ShadowMap};
 use crate::plan::{self, PlanError, SourceRoot};
 use crate::retry;
 use crate::types::{
@@ -20,12 +20,14 @@ use crate::types::{
 };
 use crate::writer::{WriterFinding, WriterPolicy, decide};
 
+// Retry contention and retryable writer failures within the same create budget.
+const CREATE_RETRIES: u32 = 2;
+
 /// Plain-data result of a successful create, handed to the caller's thread.
 #[derive(Debug)]
 pub(crate) struct Created {
     pub set_id: Guid,
     pub snapshots: Vec<Snapshot>,
-    pub skipped: Vec<(String, BlockReason)>,
     pub map: ShadowMap,
     pub inventory: Vec<WriterIdentity>,
     pub writers: Vec<WriterStatus>,
@@ -54,7 +56,7 @@ pub(crate) fn create(
         .map(|root| volume::discover(root, &budget))
         .collect::<Result<Vec<_>, _>>()?;
     let retried = retry::run(
-        opts.retries(),
+        CREATE_RETRIES,
         || budget.remaining(),
         || retry::jittered_backoff(RandomState::new().build_hasher().finish()),
         |e, backoff| {
@@ -159,8 +161,6 @@ fn steps(
     // Plan mount traversal and probe volume support before starting a set.
     let plan = plan::plan(
         sources,
-        opts.mounts(),
-        opts.unsupported(),
         &mut LiveTopology {
             components: &c,
             budget,
@@ -186,11 +186,6 @@ fn steps(
             )),
         }),
     })?;
-    let volumes = plan.snapshot_volumes();
-    if volumes.is_empty() {
-        return Err(Error::new(ErrorKind::NothingToSnapshot));
-    }
-
     let mut set_id = GUID::zeroed();
     budget.call("StartSnapshotSet", || unsafe {
         c.StartSnapshotSet(&mut set_id)
@@ -201,15 +196,13 @@ fn steps(
     // when aborting before PrepareForBackup have not been verified on Windows.
     session.abort_armed = true;
 
-    let mut snap_ids = Vec::with_capacity(volumes.len());
-    for &v in &volumes {
-        let mut name = nul_terminated(&plan.volumes[v].name);
+    for v in &plan.volumes {
+        let mut name = nul_terminated(&v.name);
         let mut id = GUID::zeroed();
         budget.call("AddToSnapshotSet", || unsafe {
             c.AddToSnapshotSet(name.as_mut_ptr(), GUID::zeroed(), &mut id)
         })?;
         session.snapshot_ids.push(id);
-        snap_ids.push((v, id));
     }
     // If writer preparation is unresolved, end the backup through the armed abort.
     run_async(budget, "PrepareForBackup", |p| unsafe {
@@ -260,20 +253,23 @@ fn steps(
     )?;
 
     // Read properties for the map. Teardown also uses the IDs to verify absence.
-    let mut snapshots = Vec::with_capacity(snap_ids.len());
-    let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
-    for (v, id) in snap_ids {
+    let mut snapshots = Vec::with_capacity(plan.volumes.len());
+    let mut devices = Vec::with_capacity(plan.volumes.len());
+    for (v, &id) in plan.volumes.iter().zip(&session.snapshot_ids) {
         let (device, ticks) = snapshot_properties(&c, id, Some(budget))?;
         let created = filetime_to_system_time(ticks).ok_or(ErrorKind::BadTimestamp { ticks })?;
         snapshots.push(Snapshot {
-            volume: lossy(&plan.volumes[v].name),
+            volume: lossy(&v.name),
             snapshot_id: guid(&id),
             device: to_path(&device),
             created,
         });
-        devices[v] = Some(device);
+        devices.push(device);
     }
-    let mut map = ShadowMap::from_plan(&plan, |i| devices[i].clone());
+    for (source, root) in sources.iter().zip(&plan.roots) {
+        volume::verify_root(source, &devices[root.volume], budget)?;
+    }
+    let mut map = ShadowMap::from_plan(&plan, |i| std::mem::take(&mut devices[i]));
     let mut warnings = Vec::new();
     volume::verify_edges(&mut map, &mut warnings, budget)?;
 
@@ -290,11 +286,6 @@ fn steps(
     Ok(Created {
         set_id: guid(&session.set_id),
         snapshots,
-        skipped: plan
-            .skipped()
-            .into_iter()
-            .map(|(n, r)| (lossy(&n), r))
-            .collect(),
         map,
         inventory,
         writers,

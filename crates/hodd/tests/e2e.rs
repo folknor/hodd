@@ -1,10 +1,9 @@
-//! End-to-end on Linux: the real `hodd` binary (supervisor + worker child) against a local
+//! End-to-end: the real `hodd` binary (supervisor + worker child) against a local
 //! repository. Covers exit codes, status, journal reconciliation, parent selection and the
 //! hook manifest check. The rest-server/restic interop test is in
 //! `rest_server.rs`. Cases that need a test seam (fake VSS, a hanging worker) run the
 //! `hodd-test` driver, built with the `test-seams` feature; the seam variable names are
 //! spelled here independently of the binary, as wire assertions.
-#![cfg(unix)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -31,6 +30,10 @@ fn command_for(exe: &str) -> Command {
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
+    }
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
     }
     command
 }
@@ -116,7 +119,11 @@ impl Env {
     }
 
     fn path(&self, p: &str) -> PathBuf {
-        self.dir.path().join(p)
+        let mut path = self.dir.path().to_path_buf();
+        for component in Path::new(p).components() {
+            path.push(component.as_os_str());
+        }
+        path
     }
 
     fn config(&self) -> PathBuf {
@@ -129,19 +136,21 @@ impl Env {
 
     /// `backup_extra` goes into `[backup]`, `extra` after `[exclude]`.
     fn write_config_backup(&self, vss: &str, backup_extra: &str, extra: &str) -> Result<()> {
-        let d = self.dir.path().display();
+        let repo = config_path(&self.path("repo"));
+        let password = config_path(&self.path("pw"));
+        let data = config_path(&self.path("data"));
         let text = format!(
             r#"
 version = 1
 
 [repository]
-url = "{d}/repo"
-password-file = "{d}/pw"
+url = {repo}
+password-file = {password}
 password-format = "plain"
 host = "testhost"
 
 [backup]
-paths = ["{d}/data"]
+paths = [{data}]
 vss = "{vss}"
 max-runtime = "10m"
 cleanup-budget = "1m"
@@ -254,30 +263,99 @@ impl FixtureFiles {
     }
 }
 
-fn manifest_hook(bak: &Path) -> String {
-    format!(
+fn config_path(path: &Path) -> toml::Value {
+    toml::Value::String(path.display().to_string())
+}
+
+// The Windows runner supplies pwsh. Use .NET file writes in its hooks so the result
+// and manifest are UTF-8 without a BOM or a trailing newline.
+fn hook_command(unix: &str, windows: &str) -> String {
+    let args: &[&str] = if cfg!(windows) {
+        &[
+            "pwsh.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows,
+        ]
+    } else {
+        &["/bin/sh", "-c", unix]
+    };
+    toml::Value::Array(
+        args.iter()
+            .map(|arg| toml::Value::String((*arg).into()))
+            .collect(),
+    )
+    .to_string()
+}
+
+fn shell_path(path: &Path) -> String {
+    shell_word(&path.display().to_string())
+}
+
+fn shell_word(word: &str) -> String {
+    if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn manifest_hook(bak: &Path) -> Result<String> {
+    let file = shell_path(bak);
+    let json_file = shell_word(&serde_json::to_string(bak)?);
+    let command = hook_command(
+        &format!(
+            r#"printf data > {file}; printf '{{"run_id":"%s","files":[{{"path":%s,"size":4}}]}}' "$HODD_RUN_ID" {json_file} > "$HODD_MANIFEST""#
+        ),
+        &format!(
+            r#"$ErrorActionPreference = 'Stop'; [IO.File]::WriteAllText({file}, 'data'); $manifest = @{{run_id=$env:HODD_RUN_ID; files=@(@{{path={file}; size=4}})}} | ConvertTo-Json -Compress; [IO.File]::WriteAllText($env:HODD_MANIFEST, $manifest)"#
+        ),
+    );
+    Ok(format!(
         r#"
 [[hook]]
 name = "sql"
 when = "before-snapshot"
-command = ["/bin/sh", "-c", 'printf data > {bak}; printf "{{\"run_id\":\"%s\",\"files\":[{{\"path\":\"{bak}\",\"size\":4}}]}}" "$HODD_RUN_ID" > "$HODD_MANIFEST"']
+command = {command}
 manifest = true
 timeout = "30s"
-"#,
-        bak = bak.display()
-    )
+"#
+    ))
 }
 
 fn record_result_hook(result: &Path) -> String {
+    let result = shell_path(result);
+    let command = hook_command(
+        &format!(r#"printf %s "$HODD_RESULT" > {result}"#),
+        &format!("[IO.File]::WriteAllText({result}, $env:HODD_RESULT)"),
+    );
     format!(
         r#"
 [[hook]]
 name = "cleanup"
 when = "always-after"
-command = ["/bin/sh", "-c", 'printf %s "$HODD_RESULT" > "{result}"']
-"#,
-        result = result.display(),
+command = {command}
+"#
     )
+}
+
+fn marker_command(path: &Path) -> String {
+    let path = shell_path(path);
+    hook_command(
+        &format!("touch {path}"),
+        &format!("[IO.File]::WriteAllText({path}, '')"),
+    )
+}
+
+fn assert_artifact_path(e: &Env, reported: &Value, artifact: &Path) -> Result<()> {
+    let data = e.path("data");
+    let roots = hodd_source::parse_roots(&[data.to_str().context("data root path")?])?;
+    let roots = hodd_source::canonical_roots(&roots)?;
+    let expected = roots.as_paths()[0].join(artifact.strip_prefix(data)?);
+    assert_eq!(reported, expected.to_str().context("artifact path")?);
+    Ok(())
 }
 
 #[test]
@@ -325,13 +403,16 @@ fn reconciled_success_uses_snapshot_time() -> Result<()> {
     // Stop the next backup after reconciliation so it cannot supersede the recovered run.
     e.write_config(
         "off",
-        r#"
+        &format!(
+            r#"
 [[hook]]
 name = "stop"
 when = "before-snapshot"
-command = ["/bin/false"]
+command = {}
 on-failure = "abort"
 "#,
+            hook_command("exit 1", "exit 1"),
+        ),
     )?;
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 21, "{err}");
@@ -379,7 +460,7 @@ fn manifest_artifact_is_committed() -> Result<()> {
     let e = Env::initialized()?;
     // First run with a manifest hook: complete, artifact found in the committed tree.
     let artifact = e.path("data/stage/db.bak");
-    e.write_config("off", &manifest_hook(&artifact))?;
+    e.write_config("off", &manifest_hook(&artifact)?)?;
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 0, "{err}");
     let s1 = e.status()?;
@@ -387,15 +468,24 @@ fn manifest_artifact_is_committed() -> Result<()> {
     assert_eq!(s1["quality"], "complete");
     assert_eq!(s1["exit_code"], 0);
     assert!(s1["parent_id"].is_null());
-    assert_eq!(
-        s1["artifacts"][0]["path"],
-        artifact.to_str().context("artifact path")?
-    );
+    assert_artifact_path(&e, &s1["artifacts"][0]["path"], &artifact)?;
     assert_eq!(s1["artifacts"][0]["in_snapshot"], true, "{s1}");
     assert_eq!(s1["hooks"][0]["ok"], true);
     let snap1 = s1["snapshot_id"].as_str().context("expected a string")?;
     assert_eq!(s1["last_success"]["snapshot_id"], snap1);
     assert_eq!(s1["summary"]["error_count"], 0);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "stock restic interop assets are pinned for Linux x86_64 only"
+)]
+fn stock_restic_checks_cli_local_repository() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let restic = hodd_test_fixture::interop::Restic::new(e.path("repo"), e.path("pw"))?;
+    restic.run(&["check", "--read-data"])?;
     Ok(())
 }
 
@@ -483,6 +573,14 @@ fn held_run_lock_preserves_status() -> Result<()> {
     let e = Env::with_complete_backup()?;
     let started = e.path("lock-holder-started");
     let release = e.path("lock-holder-release");
+    let started_path = shell_path(&started);
+    let release_path = shell_path(&release);
+    let command = hook_command(
+        &format!("touch {started_path}; while [ ! -e {release_path} ]; do sleep 0.05; done"),
+        &format!(
+            "[IO.File]::WriteAllText({started_path}, ''); while (![IO.File]::Exists({release_path})) {{ Start-Sleep -Milliseconds 50 }}"
+        ),
+    );
     e.write_config(
         "off",
         &format!(
@@ -491,10 +589,8 @@ fn held_run_lock_preserves_status() -> Result<()> {
 name = "hold"
 when = "before-snapshot"
 timeout = "60s"
-command = ["/bin/sh", "-c", 'touch "{started}"; while [ ! -e "{release}" ]; do sleep 0.05; done']
-"#,
-            started = started.display(),
-            release = release.display(),
+command = {command}
+"#
         ),
     )?;
     let before = e.status()?;
@@ -553,6 +649,7 @@ fn wrong_repository_password_is_refused() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn required_vss_on_unix_can_be_overridden() -> Result<()> {
     let e = Env::initialized()?;
@@ -569,14 +666,17 @@ fn hook_abort_and_partial() -> Result<()> {
     let e = Env::initialized()?;
 
     // A failing abort hook -> 21, no snapshot.
-    let extra = r#"
+    let extra = format!(
+        r#"
 [[hook]]
 name = "fails"
 when = "before-snapshot"
-command = ["/bin/sh", "-c", "exit 3"]
-"#;
+command = {}
+"#,
+        hook_command("exit 3", "exit 3"),
+    );
     let cleanup = e.path("cleanup-result");
-    e.write_config("off", &(extra.to_owned() + &record_result_hook(&cleanup)))?;
+    e.write_config("off", &(extra + &record_result_hook(&cleanup)))?;
     assert_eq!(e.hodd(&["backup"])?.0, 21);
     assert_eq!(fs::read_to_string(&cleanup)?, "failed");
     fs::remove_file(&cleanup)?;
@@ -594,23 +694,20 @@ command = ["/bin/sh", "-c", "exit 3"]
 [[hook]]
 name = "success"
 when = "after-success"
-command = ["/bin/sh", "-c", 'touch "{success}"']
+command = {}
 "#,
-        success = success.display(),
+        marker_command(&success),
     );
     e.write_config(
         "off",
-        &(manifest_hook(&bak) + &hook + &record_result_hook(&cleanup)),
+        &(manifest_hook(&bak)? + &hook + &record_result_hook(&cleanup)),
     )?;
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
     let s = e.status()?;
     assert_eq!(s["commit"], "committed");
     assert_eq!(s["quality"], "partial");
-    assert_eq!(
-        s["artifacts"][0]["path"],
-        bak.to_str().context("artifact path")?
-    );
+    assert_artifact_path(&e, &s["artifacts"][0]["path"], &bak)?;
     assert_eq!(s["artifacts"][0]["in_snapshot"], false);
     assert!(s["last_success"].is_null());
     assert!(!success.exists(), "after-success ran on a partial backup");
@@ -625,25 +722,40 @@ command = ["/bin/sh", "-c", 'touch "{success}"']
     Ok(())
 }
 
-fn require_unreadable(path: &Path) -> Result<()> {
+// Hold the returned handle through the backup. On Windows a sharing violation
+// denies content reads while leaving the directory entry visible to the walker.
+fn unreadable_file(path: &Path) -> Result<Option<fs::File>> {
+    fs::write(path, b"x")?;
+    #[cfg(unix)]
+    let (guard, denied) = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+        (None, |err: &std::io::Error| {
+            err.kind() == std::io::ErrorKind::PermissionDenied
+        })
+    };
+    #[cfg(windows)]
+    let (guard, denied) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let file = fs::OpenOptions::new().read(true).share_mode(0).open(path)?;
+        (Some(file), |err: &std::io::Error| {
+            err.raw_os_error()
+                .is_some_and(|code| code.cast_unsigned() == ERROR_SHARING_VIOLATION)
+        })
+    };
     match fs::File::open(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(err) if denied(&err) => Ok(guard),
         Err(err) => Err(err).with_context(|| format!("opening {}", path.display())),
-        Ok(_) => anyhow::bail!(
-            "mode-000 file {} is readable; this test requires an unprivileged user",
-            path.display()
-        ),
+        Ok(_) => anyhow::bail!("fixture {} is still readable", path.display()),
     }
 }
 
 #[test]
 fn unreadable_file_is_partial() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let e = Env::initialized()?;
-    let f = e.path("data/secret.txt");
-    fs::write(&f, b"x")?;
-    fs::set_permissions(&f, fs::Permissions::from_mode(0o000))?;
-    require_unreadable(&f)?;
+    let _unreadable = unreadable_file(&e.path("data/secret.txt"))?;
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
     let s = e.status()?;
@@ -660,17 +772,12 @@ fn unreadable_file_is_partial() -> Result<()> {
 
 #[test]
 fn missing_artifact_survives_file_error_cap() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let e = Env::initialized()?;
-    for i in 0..22 {
-        let file = e.path(&format!("data/unreadable-{i}.txt"));
-        fs::write(&file, b"x")?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
-        require_unreadable(&file)?;
-    }
+    let _unreadable = (0..22)
+        .map(|i| unreadable_file(&e.path(&format!("data/unreadable-{i}.txt"))))
+        .collect::<Result<Vec<_>>>()?;
 
-    let hook = manifest_hook(&e.path("data/stage/db.pst"));
+    let hook = manifest_hook(&e.path("data/stage/db.pst"))?;
     fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 3, "{err}");
@@ -735,8 +842,12 @@ fn state_directory_refuses_a_second_repository() -> Result<()> {
     e.append_started("a-open")?;
 
     let config = fs::read_to_string(e.config())?;
-    let repo = e.path("repo").display().to_string();
-    fs::write(e.config(), config.replace(&repo, &format!("{repo}2")))?;
+    let repo = config_path(&e.path("repo"));
+    let second = config_path(&e.path("repo2"));
+    fs::write(
+        e.config(),
+        config.replace(&format!("url = {repo}"), &format!("url = {second}")),
+    )?;
     assert_eq!(e.hodd(&["init"])?.0, 0);
     let (code, log) = e.hodd(&["backup"])?;
     assert_eq!(code, 1, "{log}");
@@ -824,22 +935,33 @@ fn journal_read_failure_reaches_log_and_status() -> Result<()> {
 fn expired_hook_budget_skips_vss_and_worker() -> Result<()> {
     let e = Env::initialized()?;
     let result = e.path("cleanup-result");
-    let hook = r#"
+    let hook = format!(
+        r#"
 [[hook]]
 name = "slow"
 when = "before-snapshot"
-command = ["/bin/sleep", "30"]
+command = {}
 timeout = "30s"
 on-failure = "warn"
-"#;
-    e.write_config(
-        "required",
-        &(hook.to_owned() + &record_result_hook(&result)),
-    )?;
-    // Leave startup time for repository open and a full second for reporting and cleanup.
+"#,
+        hook_command("exec /bin/sleep 30", "Start-Sleep -Seconds 30"),
+    );
+    e.write_config("required", &(hook + &record_result_hook(&result)))?;
+    // Keep the soft deadline at four seconds. Allow for PowerShell startup in cleanup.
+    let (runtime, cleanup) = if cfg!(windows) {
+        ("7s", "3s")
+    } else {
+        ("5s", "1s")
+    };
     let cfg = fs::read_to_string(e.config())?
-        .replace("max-runtime = \"10m\"", "max-runtime = \"5s\"")
-        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+        .replace(
+            "max-runtime = \"10m\"",
+            &format!("max-runtime = \"{runtime}\""),
+        )
+        .replace(
+            "cleanup-budget = \"1m\"",
+            &format!("cleanup-budget = \"{cleanup}\""),
+        );
     fs::write(e.config(), cfg)?;
 
     let (code, log) = e.hodd_env(
@@ -868,7 +990,7 @@ on-failure = "warn"
     Ok(())
 }
 
-/// With the Linux fake VSS provider: `complete` only after commit, `abort` otherwise,
+/// With the fake VSS provider: `complete` only after commit, `abort` otherwise,
 /// required/preferred. The fake's worker reads live files.
 #[cfg(feature = "test-seams")]
 #[test]
@@ -902,7 +1024,10 @@ fn vss_modes_and_release() -> Result<()> {
     fs::remove_file(&log)?;
     e.write_config(
         "required",
-        "[[hook]]\nname = \"f\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"exit 1\"]\n",
+        &format!(
+            "[[hook]]\nname = \"f\"\nwhen = \"before-snapshot\"\ncommand = {}\n",
+            hook_command("exit 1", "exit 1"),
+        ),
     )?;
     assert_eq!(e.hodd_env(&["backup"], &ok)?.0, 21);
     assert!(e.vss_log().is_empty());
@@ -1021,15 +1146,20 @@ fn shipped_binary_ignores_test_seams() -> Result<()> {
         ("HODD_FAKE_WORKER_HANG", Path::new("after-started")),
         ("HODD_BENCH_WORKER_REPORT", Path::new("")),
     ];
-    let (code, out) = e.run(hodd_command(), &["vss-test"], &seams)?;
-    assert_eq!(code, 22, "{out}");
-    assert!(out.contains("VSS is only available on Windows"), "{out}");
     assert_eq!(e.hodd(&["init"])?.0, 0);
-    e.write_config("required", "")?;
-    let (code, out) = e.run(hodd_command(), &["backup"], &seams)?;
-    assert_eq!(code, 22, "{out}");
-    assert_eq!(e.status()?["commit"], "not");
-    e.write_config("off", "")?;
+    #[cfg(unix)]
+    {
+        let (code, out) = e.run(hodd_command(), &["vss-test"], &seams)?;
+        assert_eq!(code, 22, "{out}");
+        assert!(out.contains("VSS is only available on Windows"), "{out}");
+        e.write_config("required", "")?;
+        let (code, out) = e.run(hodd_command(), &["backup"], &seams)?;
+        assert_eq!(code, 22, "{out}");
+        assert_eq!(e.status()?["commit"], "not");
+        e.write_config("off", "")?;
+    }
+    #[cfg(windows)]
+    let seams = [("HODD_FAKE_VSS", Path::new("invalid")), seams[1], seams[2]];
     let (code, out) = e.run(hodd_command(), &["backup"], &seams)?;
     assert_eq!(code, 0, "{out}");
     assert_eq!(e.status()?["commit"], "committed");
@@ -1048,6 +1178,7 @@ fn wait_for_file(path: &std::path::Path, what: &str) {
     }
 }
 
+#[cfg(unix)]
 fn process_is_live(pid: libc::pid_t) -> Result<bool> {
     // SAFETY: callers pass a positive PID, and signal zero only probes it.
     if unsafe { libc::kill(pid, 0) } != 0 {
@@ -1076,6 +1207,7 @@ fn process_is_live(pid: libc::pid_t) -> Result<bool> {
 
 /// SIGINT while a hook runs: the hook is killed, status is written, exit 130. The
 /// cleanup phase still runs and is told the run was interrupted; after-success is not.
+#[cfg(unix)]
 #[test]
 fn interrupt_exits_130_with_status() -> Result<()> {
     let e = Env::initialized()?;
@@ -1163,6 +1295,7 @@ command = ["/bin/sh", "-c", 'touch "{success}"']
 
 /// SIGINT while an always-after hook runs: the hook is not stopped, and the settled
 /// exit and `HODD_RESULT` are kept.
+#[cfg(unix)]
 #[test]
 fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
     let e = Env::new()?;
@@ -1391,10 +1524,10 @@ fn task_time_limit_refuses_an_outgrown_registration() -> Result<()> {
 [[hook]]
 name = "after"
 when = "always-after"
-command = ["/bin/sh", "-c", 'touch {}']
+command = {}
 timeout = "30s"
 "#,
-            marker.display()
+            marker_command(&marker)
         ),
     )?;
     // max-runtime 10m needs 10 + 30 minutes; a covering limit runs normally.
@@ -1422,62 +1555,200 @@ timeout = "30s"
     Ok(())
 }
 
-/// SIGINT to the supervisor while the worker walks: killed, reaped, exit 130, `unknown`.
-#[cfg(feature = "test-seams")]
+#[cfg(all(unix, feature = "test-seams"))]
 #[test]
 fn interrupt_during_worker() -> Result<()> {
-    let e = Env::new()?;
-    assert_eq!(e.hodd(&["init"])?.0, 0);
-    e.write_config("off", "")?;
+    interrupt_hanging_worker(WorkerInterrupt::Supervisor(libc::SIGINT))
+}
+
+#[cfg(all(unix, feature = "test-seams"))]
+#[test]
+fn sigterm_during_worker() -> Result<()> {
+    interrupt_hanging_worker(WorkerInterrupt::Supervisor(libc::SIGTERM))
+}
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[test]
+fn process_group_sigint_stops_supervised_worker() -> Result<()> {
+    interrupt_hanging_worker(WorkerInterrupt::Group)
+}
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[test]
+fn second_signal_hard_stop_takes_worker_with_it() -> Result<()> {
+    interrupt_hanging_worker(WorkerInterrupt::HardStop)
+}
+
+#[cfg(all(unix, feature = "test-seams"))]
+#[derive(Clone, Copy)]
+enum WorkerInterrupt {
+    Supervisor(libc::c_int),
+    #[cfg(target_os = "linux")]
+    Group,
+    #[cfg(target_os = "linux")]
+    HardStop,
+}
+
+#[cfg(all(unix, feature = "test-seams"))]
+fn interrupt_hanging_worker(mode: WorkerInterrupt) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let e = Env::initialized()?;
     let marker = e.path("worker-hang");
-    let child = driver_command()
+    let log = e.path("interrupt.stderr");
+    let mut child = driver_command()
         .args(["backup", "--config"])
         .arg(e.config())
         .env("HODD_FAKE_WORKER_HANG", "after-started")
         .env("HODD_FAKE_WORKER_MARKER", &marker)
-        .stderr(std::process::Stdio::piped())
+        .stderr(fs::File::create(&log)?)
+        .process_group(0)
         .spawn()?;
-    let t = std::time::Instant::now();
-    while !marker.exists() {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(30),
-            "worker never started"
+
+    let mut worker_pid = None;
+    let result = (|| -> Result<()> {
+        let supervisor = libc::pid_t::try_from(child.id())?;
+        let worker =
+            wait_for_interrupt_test("worker PID marker", || match fs::read_to_string(&marker) {
+                Ok(pid) if pid.is_empty() => Ok(None),
+                Ok(pid) => Ok(Some(pid.parse::<libc::pid_t>()?)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.into()),
+            })?;
+        anyhow::ensure!(worker > 0 && process_is_live(worker)?, "worker is not live");
+        worker_pid = Some(worker);
+
+        let terminal_state = match mode {
+            WorkerInterrupt::Supervisor(signal) => {
+                send_signal(supervisor, signal)?;
+                "unknown"
+            }
+            #[cfg(target_os = "linux")]
+            WorkerInterrupt::Group => {
+                // A terminal sends SIGINT to the foreground group. hodd starts the worker
+                // in its own group, so the supervisor still has to stop and reap it.
+                // SAFETY: getpgid only queries the named process.
+                let worker_group = unsafe { libc::getpgid(worker) };
+                anyhow::ensure!(worker_group == worker, "worker has no isolated group");
+                send_signal(-supervisor, libc::SIGINT)?;
+                "unknown"
+            }
+            #[cfg(target_os = "linux")]
+            WorkerInterrupt::HardStop => {
+                send_signal(supervisor, libc::SIGSTOP)?;
+                wait_for_interrupt_test("supervisor group stop", || {
+                    let mut status = 0;
+                    // SAFETY: status is writable and the named child belongs to this test.
+                    let waited = unsafe {
+                        libc::waitpid(supervisor, &mut status, libc::WUNTRACED | libc::WNOHANG)
+                    };
+                    if waited < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    Ok((waited == supervisor && libc::WIFSTOPPED(status)).then_some(()))
+                })?;
+                // Queue two distinct signals before resuming. Identical standard signals
+                // could coalesce, and sending into a running supervisor races its cleanup.
+                send_signal(supervisor, libc::SIGINT)?;
+                send_signal(supervisor, libc::SIGTERM)?;
+                send_signal(supervisor, libc::SIGCONT)?;
+                "started"
+            }
+        };
+
+        let status = wait_for_interrupt_test("supervisor exit", || Ok(child.try_wait()?))?;
+        anyhow::ensure!(
+            status.code() == Some(130),
+            "expected exit 130, got {status}: {}",
+            fs::read_to_string(&log)?
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        wait_for_interrupt_test("worker exit", || {
+            Ok((!process_is_live(worker)?).then_some(()))
+        })?;
+        worker_pid = None;
+        if terminal_state == "unknown" {
+            let status = e.status()?;
+            assert_eq!(status["exit_code"], 130);
+            assert_eq!(status["commit"], "unknown");
+            assert_eq!(status["cleanup"], "ok");
+        } else {
+            assert!(!e.path("state/status.json").exists());
+        }
+        assert_eq!(
+            e.journal()?.last().context("empty journal")?["state"],
+            terminal_state
+        );
+        Ok(())
+    })();
+    if result.is_err() {
+        _ = child.kill();
+        _ = child.wait();
+        // The test can fail specifically because the hanging worker survived.
+        if let Some(worker) = worker_pid
+            && process_is_live(worker).unwrap_or(false)
+        {
+            _ = send_signal(worker, libc::SIGKILL);
+        }
     }
-    let k = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()?;
-    assert!(k.success());
-    let out = child.wait_with_output()?;
-    assert_eq!(
-        out.status.code(),
-        Some(130),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = e.status()?;
-    assert_eq!(s["commit"], "unknown", "{s}");
-    assert_eq!(s["cleanup"], "ok", "{s}");
-    assert_eq!(
-        e.journal()?.last().context("empty list")?["state"],
-        "unknown"
-    );
-    Ok(())
+    result
+}
+
+#[cfg(all(unix, feature = "test-seams"))]
+fn send_signal(target: libc::pid_t, signal: libc::c_int) -> Result<()> {
+    // SAFETY: target is a child PID or the negative ID of its isolated process group.
+    if unsafe { libc::kill(target, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()).with_context(|| format!("signal {signal} to {target}"))
+    }
+}
+
+#[cfg(all(unix, feature = "test-seams"))]
+fn wait_for_interrupt_test<T>(
+    what: &str,
+    mut poll: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    loop {
+        if let Some(value) = poll()? {
+            return Ok(value);
+        }
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
 fn root_alias_is_rejected_at_run_time() -> Result<()> {
     let e = Env::new()?;
     assert_eq!(e.hodd(&["init"])?.0, 0);
+    #[cfg(unix)]
     std::os::unix::fs::symlink(e.path("data"), e.path("alias"))?;
+    // A junction exercises the same on-disk identity check without requiring the
+    // Windows symlink privilege or Developer Mode.
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(e.path("alias"))
+            .arg(e.path("data"))
+            .output()?;
+        assert!(
+            out.status.success(),
+            "mklink failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let data = config_path(&e.path("data"));
+    let alias = config_path(&e.path("alias/sub"));
     let text = fs::read_to_string(e.config())?.replace(
-        &format!("paths = [\"{}\"]", e.path("data").display()),
-        &format!(
-            "paths = [\"{}\", \"{}\"]",
-            e.path("data").display(),
-            e.path("alias/sub").display()
-        ),
+        &format!("paths = [{data}]"),
+        &format!("paths = [{data}, {alias}]"),
     );
     fs::write(e.config(), text)?;
     let (code, err) = e.hodd(&["backup"])?;

@@ -264,7 +264,7 @@ pub(super) fn run(
     let setup = (|| {
         native_only()?;
         let com = ComGuard::init()?;
-        if let Some(w) = security(opts.com())? {
+        if let Some(w) = security()? {
             warnings.push(w);
         }
         Ok::<_, Error>(com)

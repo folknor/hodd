@@ -102,7 +102,7 @@ impl RepoLocation {
         let backend: Arc<dyn WriteBackend> = match (self, options) {
             (Self::Rest(url), BackendOptions::Rest(options)) => Arc::new(
                 RestBackend::new(url.as_str(), options, budget)
-                    .map_err(|e| anyhow!(e.display_log()))?
+                    .map_err(|err| anyhow::Error::new(*err))?
                     .with_read_warnings(read_warnings),
             ),
             (Self::Local(path), BackendOptions::Local(_)) => Arc::new(local_backend(path)?),
@@ -217,6 +217,30 @@ fn classify(e: &RusticError) -> Exit {
     }
 }
 
+/// A repository open failure with its original cause.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("preparing the repository backend failed")]
+    Backend(#[source] anyhow::Error),
+    #[error("opening the repository failed")]
+    Repository(#[source] Box<RusticError>),
+}
+
+impl OpenError {
+    /// Render the failure at consumers that report an exit code and a message.
+    pub fn into_report(self) -> (Exit, String) {
+        match self {
+            Self::Backend(err) => {
+                let message = err
+                    .downcast_ref::<RusticError>()
+                    .map_or_else(|| format!("{err:#}"), RusticError::display_log);
+                (Exit::Fatal, message)
+            }
+            Self::Repository(err) => (classify(&err), err.display_log()),
+        }
+    }
+}
+
 pub fn open(
     url: &str,
     options: &BackendOptions,
@@ -225,14 +249,26 @@ pub fn open(
     read_warnings: ReadWarningSink,
     budget: Option<Budget>,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
+    open_typed(url, options, credentials, cache_dir, read_warnings, budget)
+        .map_err(OpenError::into_report)
+}
+
+pub fn open_typed(
+    url: &str,
+    options: &BackendOptions,
+    credentials: &Credentials,
+    cache_dir: Option<PathBuf>,
+    read_warnings: ReadWarningSink,
+    budget: Option<Budget>,
+) -> Result<Repository<OpenStatus>, OpenError> {
     let be = RepoLocation::parse(url)
         .and_then(|location| {
             location.backends_with_read_warnings(options, Some(Arc::clone(&read_warnings)), budget)
         })
-        .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
+        .map_err(OpenError::Backend)?;
     Repository::new(&self::options(cache_dir), &be)
         .open_with_read_warnings(credentials, read_warnings)
-        .map_err(|e| (classify(&e), e.display_log()))
+        .map_err(OpenError::Repository)
 }
 
 /// The warning for key files the open passed over, or `None` if it passed over none.

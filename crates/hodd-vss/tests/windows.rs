@@ -9,25 +9,30 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hodd_vss::path::ResolvedPath;
-use hodd_vss::{
-    ComSecurity, DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy,
-};
+use hodd_vss::path::{PathError, Resolution, ShadowMap};
+use hodd_vss::{DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 fn opts() -> SnapshotOptions {
-    SnapshotOptions::new(
-        ComSecurity::LocalRequester,
-        WriterPolicy {
-            required: Vec::new(),
-            others: OtherWriters::Warn,
-        },
-    )
+    SnapshotOptions::new(WriterPolicy {
+        required: Vec::new(),
+        others: OtherWriters::Warn,
+    })
+}
+
+fn resolve_shadow(map: &ShadowMap, path: &Path) -> Result<PathBuf, PathError> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let Resolution::Shadow(shadow) = map.resolve(&wide)? else {
+        panic!("fixture path did not resolve into a shadow: {path:?}");
+    };
+    Ok(PathBuf::from(OsString::from_wide(&shadow)))
 }
 
 /// Waits for a `complete` or `abort` to finish.
@@ -90,10 +95,7 @@ fn exclusive_file_reads_frozen_content() {
     let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
     held.write_all(b"-changed-after")
         .expect("write through the held handle");
-    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("the file resolves")
-    else {
-        panic!("not resolved into the shadow");
-    };
+    let shadow = resolve_shadow(set.map(), &file).expect("the file resolves");
     assert_eq!(
         std::fs::read(&shadow).expect("read the shadow copy"),
         b"frozen"
@@ -118,10 +120,7 @@ fn drop_without_finish_cleans_up() {
     let contents = b"drop cleanup probe";
     std::fs::write(&file, contents).expect("write the cleanup probe");
     let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
-    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("resolve the probe")
-    else {
-        panic!("probe did not resolve into the shadow");
-    };
+    let shadow = resolve_shadow(set.map(), &file).expect("resolve the probe");
     assert_eq!(
         std::fs::read(&shadow).expect("read the probe before drop"),
         contents
@@ -198,15 +197,9 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
     let probe = second.join("probe.txt");
     let expected = std::fs::read(&probe)?;
     let set = SnapshotSet::for_paths(&[&dir], &opts(), None)?;
-    let resolve_shadow = |path: &std::path::Path| {
-        let ResolvedPath::Shadow(shadow) = set.map().resolve_path(path)? else {
-            panic!("mount fixture path did not resolve into a shadow: {path:?}");
-        };
-        Ok::<_, hodd_vss::path::PathError>(shadow)
-    };
-    let root_shadow = resolve_shadow(&dir)?;
-    let first_device = resolve_shadow(&first)?;
-    let second_device = resolve_shadow(&second)?;
+    let root_shadow = resolve_shadow(set.map(), &dir)?;
+    let first_device = resolve_shadow(set.map(), &first)?;
+    let second_device = resolve_shadow(set.map(), &second)?;
     assert_ne!(first_device, second_device);
     for device in [&first_device, &second_device] {
         assert!(set.snapshots().iter().any(|s| &s.device == device));
@@ -217,7 +210,7 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
             .iter()
             .any(|s| root_shadow.starts_with(&s.device))
     );
-    let shadow = resolve_shadow(&probe)?;
+    let shadow = resolve_shadow(set.map(), &probe)?;
     assert_eq!(shadow, second_device.join("probe.txt"));
     assert_eq!(std::fs::read(shadow)?, expected);
     finish(set.abort())??;

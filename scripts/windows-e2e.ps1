@@ -31,6 +31,7 @@ $script:hoddInvocation = 0
 $repoRoot = Split-Path $PSScriptRoot
 Start-Transcript -Path (Join-Path $logs 'e2e.txt') | Out-Null
 . (Join-Path $PSScriptRoot 'hodd-facts.ps1')
+. (Join-Path $repoRoot 'ps/smoke-compare.ps1')
 
 function Test-Case([string]$Name, [scriptblock]$Body) {
     try {
@@ -48,13 +49,15 @@ function Invoke-Native([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited $LASTEXITCODE ($($Arguments -join ' '))" }
 }
 
-function Invoke-LoggedHodd([string]$Label, [string[]]$Arguments) {
+function Invoke-LoggedHodd([string]$Label, [string[]]$Arguments, [int]$ExpectedExit = 0) {
     if (-not $hodd) { throw 'Required hodd executable is unavailable' }
     $script:hoddInvocation++
     $prefix = Join-Path $logs ('hodd-{0:D2}-{1}' -f $script:hoddInvocation, $Label)
     $input | & $hodd @Arguments 2> "$prefix.stderr.txt" |
         Tee-Object -FilePath "$prefix.stdout.txt"
-    if ($LASTEXITCODE -ne 0) { throw "hodd $Label exited $LASTEXITCODE (see $prefix logs)" }
+    if ($LASTEXITCODE -ne $ExpectedExit) {
+        throw "hodd $Label exited $LASTEXITCODE, expected $ExpectedExit (see $prefix logs)"
+    }
 }
 
 function Invoke-Hodd([string]$Command, [string[]]$Extra = @()) {
@@ -107,7 +110,8 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
 # variant is never a text edit of another config, which would silently do nothing if
 # the other's spelling moved.
 function Write-E2eConfig([string]$Path, [string[]]$Roots, [string]$StateDir,
-    [string]$Runtime = '5m', [string]$Repository = $url, [string]$Extra = '', [string]$Vss = 'required') {
+    [string]$Runtime = '5m', [string]$Repository = $url, [string]$Extra = '', [string]$Vss = 'required',
+    [string]$WriterPolicy = '"lenient"') {
     $paths = ($Roots | ForEach-Object { "'$_'" }) -join ', '
     @"
 version = 1
@@ -119,7 +123,7 @@ password-format = "dpapi"
 paths = [$paths]
 state-dir = '$StateDir'
 vss = "$Vss"
-vss-writers = "lenient"
+vss-writers = $WriterPolicy
 max-runtime = "$Runtime"
 cleanup-budget = "30s"
 [status]
@@ -147,6 +151,105 @@ function Assert-Backup($status = (Read-Status)) {
         throw "Expected a complete VSS backup, got $($status | ConvertTo-Json -Depth 12 -Compress)"
     }
     $status
+}
+
+# Read the fixture root node and recurse by subtree ID so names need no path quoting.
+function Read-FixtureNodes([string]$Repository, [string]$Tree, [string]$Parent, [string]$OnlyName, $Nodes) {
+    $kind = if ($OnlyName) { 'tree' } else { 'blob' }
+    $raw = (Invoke-Native $restic @('--repo', $Repository, 'cat', $kind, $Tree)) -join "`n"
+    foreach ($node in ($raw | ConvertFrom-Json -AsHashtable).nodes) {
+        if ($OnlyName -and $node.name -cne $OnlyName) { continue }
+        $path = "$Parent/$($node.name)"
+        $Nodes.Add($path, $node)
+        if ($node.type -eq 'dir') {
+            if (-not $node.subtree) { throw "Missing subtree ID at $path" }
+            Read-FixtureNodes $Repository $node.subtree $path '' $Nodes
+        }
+    }
+}
+
+function Get-ComparableNode($Node) {
+    $generic = $Node.generic_attributes
+    $creation = $generic.'windows.creation_time'
+    $descriptor = $generic.'windows.security_descriptor'
+    $sddl = if ($descriptor) {
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new([Convert]::FromBase64String($descriptor), 0)
+        $sd.GetSddlForm([Security.AccessControl.AccessControlSections]::All)
+    }
+    # Stock restic's Windows stat truncates mtime and atime to seconds and uses
+    # mtime as ctime. Compare Windows metadata by value and the SD in SDDL.
+    [ordered]@{
+        type = $Node.type
+        size = [long]$Node.size
+        mtime = ([datetimeoffset]$Node.mtime).ToUnixTimeSeconds()
+        atime = ([datetimeoffset]$Node.atime).ToUnixTimeSeconds()
+        linktarget = $Node.linktarget
+        linktarget_raw = $Node.linktarget_raw
+        file_attributes = $generic.'windows.file_attributes'
+        creation_low = $creation.LowDateTime
+        creation_high = $creation.HighDateTime
+        security_descriptor = $sddl
+        extended_attributes = @($Node.extended_attributes | Sort-Object -CaseSensitive name |
+            ForEach-Object { [ordered]@{ name = $_.name; value = $_.value } })
+    }
+}
+
+function Compare-StockResticTree {
+    if (-not $backup.snapshot_id -or -not $longPayload) { throw 'Missing the hodd snapshot or payload fixture' }
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        # Use an independent repository so stock restic cannot reuse hodd's nodes.
+        $oracle = $url -replace '/smoke/$', '/oracle/'
+        Invoke-Native $restic @('--repo', $oracle, 'init') | Out-Host
+        $events = @(Invoke-Native $restic @('--repo', $oracle, 'backup', '--json', $source) |
+            ForEach-Object { $_ | ConvertFrom-Json })
+        $stockId = ($events | Where-Object message_type -eq 'summary').snapshot_id
+        if (-not $stockId) { throw 'Missing stock restic snapshot ID' }
+
+        $parent = '/' + $root.Substring(0, 1) + $root.Substring(2).Replace('\', '/')
+        $name = [IO.Path]::GetFileName($source)
+        $actual = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        Read-FixtureNodes $url "$($backup.snapshot_id):$parent" '' $name $actual
+        Read-FixtureNodes $oracle "${stockId}:$parent" '' $name $expected
+    } finally {
+        [Console]::OutputEncoding = $encoding
+    }
+    ConvertTo-Json -InputObject $actual -Depth 16 | Set-Content -LiteralPath (Join-Path $logs 'tree-hodd.json')
+    ConvertTo-Json -InputObject $expected -Depth 16 | Set-Content -LiteralPath (Join-Path $logs 'tree-restic.json')
+
+    $payload = "/$name/" + [IO.Path]::GetRelativePath($source, $longPayload).Replace('\', '/')
+    if (-not $actual.ContainsKey($payload) -or @($actual[$payload].content).Count -lt 2) {
+        throw 'Expected the hodd payload node to reference multiple data blobs'
+    }
+    $differences = foreach ($path in (@($actual.Keys) + @($expected.Keys) | Sort-Object -CaseSensitive -Unique)) {
+        if (-not $actual.ContainsKey($path) -or -not $expected.ContainsKey($path)) {
+            "$path is missing from one tree"
+            continue
+        }
+        $a = Get-ComparableNode $actual[$path]
+        $b = Get-ComparableNode $expected[$path]
+        if ($null -eq $a.file_attributes -or $null -eq $b.file_attributes) {
+            "$path is missing windows.file_attributes"
+        }
+        foreach ($key in $a.Keys) {
+            $left = ConvertTo-Json -InputObject $a[$key] -Depth 6 -Compress
+            $right = ConvertTo-Json -InputObject $b[$key] -Depth 6 -Compress
+            if ($left -cne $right) { "$path $key differs (hodd $left, restic $right)" }
+        }
+    }
+    if ($differences) {
+        $differences | Set-Content -LiteralPath (Join-Path $logs 'tree-differences.txt')
+        throw "Node metadata differs at $(@($differences).Count) fields or paths. See tree-differences.txt"
+    }
+    foreach ($link in 'junction', 'symlink') {
+        if (-not $actual.ContainsKey("/$name/$link") -or $actual["/$name/$link"].type -ne 'symlink' -or
+            -not $actual["/$name/$link"].linktarget) {
+            throw "Expected $link to be recorded as a symlink with a target"
+        }
+    }
+    Write-Host "Compared $($actual.Count) source nodes with stock restic"
 }
 
 # A demand start can verify the action, but it bypasses the scheduler's execution limit.
@@ -242,7 +345,7 @@ timeout = "15s"
 "@
         $backstopFacts = Get-E2eFacts $cfg @($source) $backstopState
         & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-            -Exe $hodd -Config $cfg -TaskName $taskName
+            -Exe $hodd -Config $cfg -TaskName $taskName -TaskPath $taskPath
         $registered = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
         $registered.Settings.ExecutionTimeLimit = 'PT1M'
         $eventLog = Get-WinEvent -ListLog $channel
@@ -349,10 +452,10 @@ try {
         $script:restServer = Get-ReleaseTool 'rest-server' $versions.REST_SERVER_VERSION
     }
 
-    Test-Case 'start loopback rest-server' {
+    Test-Case 'start append-only loopback rest-server' {
         $startupLog = Join-Path $logs 'rest-server.stderr.txt'
         $script:server = Start-Process -FilePath $restServer -PassThru -ArgumentList @(
-            '--listen', '127.0.0.1:0', '--no-auth', '--path', (Join-Path $root 'repository')
+            '--listen', '127.0.0.1:0', '--no-auth', '--append-only', '--path', (Join-Path $root 'repository')
         ) -RedirectStandardOutput (Join-Path $logs 'rest-server.stdout.txt') -RedirectStandardError $startupLog
         for ($attempt = 0; $attempt -lt 50; $attempt++) {
             if ($server.HasExited) { throw "rest-server exited $($server.ExitCode)" }
@@ -368,6 +471,8 @@ try {
     }
 
     Test-Case 'create source tree, explicit DACL, attributes and timestamps' {
+        $null = New-Item -ItemType Directory $source
+        if (-not $Sql) { Set-SmokeAclProbe $source }
         $null = New-Item -ItemType Directory (Join-Path $source 'nested\deeper') -Force
         $script:probe = Join-Path $source 'nested\deeper\metadata.txt'
         Set-Content -LiteralPath $probe -Value 'metadata and content'
@@ -389,6 +494,30 @@ try {
     }
 
     if (-not $Sql) {
+        Test-Case 'create long Unicode paths, multi-blob payload and links' {
+            $unicode = 'unicode-' + [char]0x00F8 + [char]::ConvertFromUtf32(0x1F642)
+            $deep = Join-Path $source (Join-Path ($unicode + ('a' * 100)) ('b' * 120))
+            $null = [IO.Directory]::CreateDirectory($deep)
+            $script:longPayload = Join-Path $deep 'multi-blob.bin'
+            if ($longPayload.Length -le 260) { throw 'Expected a path longer than MAX_PATH' }
+            # The zero prefix forces a Rabin split. The fixed-seed suffix exercises nonzero data.
+            $suffix = [byte[]]::new(2MB)
+            [Random]::new(4318).NextBytes($suffix)
+            $bytes = [byte[]]::new(3MB)
+            [Array]::Copy($suffix, 0, $bytes, 1MB, $suffix.Length)
+            [IO.File]::WriteAllBytes($longPayload, $bytes)
+
+            $outside = (New-Item -ItemType Directory (Join-Path $root 'link-target')).FullName
+            $sentinel = Join-Path $outside 'must-not-follow.txt'
+            Set-Content -LiteralPath $sentinel -Value 'outside the root'
+            $null = New-Item -ItemType Junction -Path (Join-Path $source 'junction') -Target $outside
+            $null = New-Item -ItemType SymbolicLink -Path (Join-Path $source 'symlink') -Target $sentinel
+
+            $directory = Join-Path $source 'nested\deeper'
+            [IO.File]::SetAttributes($directory, [IO.FileAttributes]'Directory, Hidden')
+            [IO.Directory]::SetCreationTimeUtc($directory, [datetime]'2002-03-04T05:06:07Z')
+            [IO.Directory]::SetLastWriteTimeUtc($directory, [datetime]'2005-06-07T08:09:10Z')
+        }
         Test-Case 'set an explicit SACL audit rule' {
             $acl = Get-Acl -LiteralPath $probe -Audit
             $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
@@ -401,7 +530,8 @@ try {
 
     Test-Case 'write VSS-required config and DPAPI password from stdin' {
         if (-not $url) { throw 'No test repository URL' }
-        Write-E2eConfig $config @($source) $state
+        $policy = if ($Sql) { '["SqlServerWriter"]' } else { '"lenient"' }
+        Write-E2eConfig $config @($source) $state -WriterPolicy $policy
         $password | Invoke-LoggedHodd 'password-set' @('password', 'set', '--config', $config)
         # check-config reads the password file, so the facts come after it exists.
         $script:facts = Get-E2eFacts $config @($source) $state
@@ -409,11 +539,10 @@ try {
 
     Test-Case 'hodd init' { Invoke-Hodd 'init' }
     Test-Case 'hodd check-config' { Invoke-Hodd 'check-config' }
-    Test-Case 'hodd vss-test' { Invoke-Hodd 'vss-test' }
-
     if ($Sql) {
         . (Join-Path $PSScriptRoot 'windows-sql.ps1')
     } else {
+        Test-Case 'hodd vss-test' { Invoke-Hodd 'vss-test' }
         Test-Case 'hold source file with share mode zero' {
             $script:held = [IO.File]::Open((Join-Path $source 'locked.txt'), 'Open', 'ReadWrite', 'None')
         }
@@ -452,35 +581,38 @@ try {
         $env:RESTIC_REPOSITORY = $url
         $env:RESTIC_PASSWORD = $password
         Test-Case 'stock restic check --read-data' { Invoke-Native $restic @('check', '--read-data') }
+        Test-Case 'whole source tree nodes agree with stock restic' {
+            Compare-StockResticTree
+        }
         Test-Case 'stock restic restore' {
             if (-not $backup.snapshot_id) { throw 'No successful backup snapshot' }
+            New-SmokeRestoreTarget $restore $source
             Invoke-Native $restic @('restore', $backup.snapshot_id, '--target', $restore)
             $script:restoredSource = Join-Path $restore ($source.Substring(0, 1) + $source.Substring(2))
             $script:restoredAccess = [IO.File]::GetLastAccessTimeUtc(
                 (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
         }
-        Test-Case 'restored paths and file contents' {
+        Test-Case 'restored long Unicode paths, payload bytes and link targets' {
             if (-not $restoredSource) { throw 'No restored tree' }
-            . (Join-Path $repoRoot 'ps/smoke-compare.ps1')
-            Compare-SmokeTree $source $restoredSource -Contents
+            Compare-SmokeTree $source $restoredSource -Contents -Links
         }
-        Test-Case 'restored owner and DACL' {
+        Test-Case 'restored owner, group and DACL against different defaults' {
             if (-not $restoredSource) { throw 'No restored tree' }
-            . (Join-Path $repoRoot 'ps/smoke-compare.ps1')
-            Compare-SmokeTree $source $restoredSource -Acl
+            Compare-SmokeTree $source $restoredSource -Acl -Links
         }
         Test-Case 'restored attributes and timestamps' {
             if (-not $restoredSource) { throw 'No restored tree' }
-            $copy = Join-Path $restoredSource 'nested\deeper\metadata.txt'
-            $original = Get-Item -LiteralPath $probe -Force
-            $restored = Get-Item -LiteralPath $copy -Force
-            foreach ($property in 'Attributes', 'CreationTimeUtc', 'LastWriteTimeUtc') {
-                if ($original.$property -ne $restored.$property) {
-                    throw "$property differs - source $($original.$property), restore $($restored.$property)"
+            foreach ($relative in 'nested\deeper', 'nested\deeper\metadata.txt') {
+                $original = Get-Item -LiteralPath (Join-Path $source $relative) -Force
+                $restored = Get-Item -LiteralPath (Join-Path $restoredSource $relative) -Force
+                foreach ($property in 'Attributes', 'CreationTimeUtc', 'LastWriteTimeUtc') {
+                    if ($original.$property -ne $restored.$property) {
+                        throw "$property differs at $relative - source $($original.$property), restore $($restored.$property)"
+                    }
                 }
             }
             # Like stock restic by default, hodd records mtime in the atime field.
-            if ($script:restoredAccess -ne $original.LastWriteTimeUtc) {
+            if ($script:restoredAccess -ne [IO.File]::GetLastWriteTimeUtc($probe)) {
                 throw "Restored last-access time differs from recorded mtime - $script:restoredAccess"
             }
         }
@@ -500,7 +632,7 @@ try {
         Test-Case 'register and run scheduled backup as SYSTEM' {
             $previous = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-                -Exe $hodd -Config $config -TaskName $taskName
+                -Exe $hodd -Config $config -TaskName $taskName -TaskPath $taskPath
             $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
             Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
             $info = Wait-ScheduledTaskRun $before ((Get-Date).AddMinutes(6))
@@ -518,8 +650,9 @@ try {
         Test-Case 'Application event renders scheduled status JSON' {
             if (-not $scheduled) { throw 'No successful scheduled run status' }
             $provider = $facts.event_log.source
-            if (-not $provider) { throw 'No event source in config facts' }
-            $record = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $started } -ErrorAction Stop |
+            $eventLogName = $facts.event_log.log
+            if (-not $provider -or -not $eventLogName) { throw 'No event source or log in config facts' }
+            $record = Get-WinEvent -FilterHashtable @{ LogName = $eventLogName; StartTime = $started } -ErrorAction Stop |
                 Where-Object { $_.ProviderName -eq $provider -and $_.Properties.Value -like "*$($scheduled.run_id)*" } |
                 Select-Object -First 1
             if (-not $record) { throw "No event for run $($scheduled.run_id)" }
@@ -572,39 +705,6 @@ timeout = "15s"
                 if ($journalEntry.state -ne 'not') { throw 'Expected the refusal to be journaled as not committed' }
             } finally {
                 Write-E2eConfig $config @($source) $state
-            }
-        }
-
-        Test-Case 'junction encoding agrees with stock restic' {
-            $dir = (New-Item -ItemType Directory (Join-Path $root 'junction-source')).FullName
-            $target = (New-Item -ItemType Directory (Join-Path $root 'junction-target')).FullName
-            Set-Content -LiteralPath (Join-Path $target 'must-not-follow.txt') -Value 'outside the root'
-            $null = New-Item -ItemType Junction -Path (Join-Path $dir 'junction') -Target $target
-            $cfg = Join-Path $root 'junction.toml'
-            $junctionState = Join-Path $root 'junction-state'
-            Write-E2eConfig $cfg @($dir) $junctionState
-            $statusPath = (Get-E2eFacts $cfg @($dir) $junctionState).state.status_file
-            try {
-                Invoke-LoggedHodd 'junction-backup' @('backup', '--config', $cfg)
-            } finally {
-                if (Test-Path -LiteralPath $statusPath) {
-                    Copy-Item -LiteralPath $statusPath -Destination (Join-Path $logs 'junction-status.json')
-                }
-            }
-            $hoddSnapshot = (Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json).snapshot_id
-            $resticEvents = @(Invoke-Native $restic @('backup', '--json', $dir) |
-                ForEach-Object { $_ | ConvertFrom-Json })
-            $resticSnapshot = ($resticEvents | Where-Object message_type -eq 'summary').snapshot_id
-            if (-not $hoddSnapshot -or -not $resticSnapshot) { throw 'Missing a junction fixture snapshot' }
-            $relative = '/' + $dir.Substring(0, 1) + $dir.Substring(2).Replace('\', '/')
-            $nodes = foreach ($id in $hoddSnapshot, $resticSnapshot) {
-                $raw = (Invoke-Native $restic @('cat', 'tree', "${id}:$relative")) -join "`n"
-                $raw | Set-Content -LiteralPath (Join-Path $logs "junction-$id.json")
-                ($raw | ConvertFrom-Json).nodes | Where-Object name -eq 'junction'
-            }
-            if (@($nodes).Count -ne 2 -or $nodes[0].type -ne 'symlink' -or $nodes[1].type -ne 'symlink' -or
-                $nodes[0].linktarget -cne $nodes[1].linktarget -or -not $nodes[0].linktarget) {
-                throw "Junction node or target differs from stock restic - $($nodes | ConvertTo-Json -Compress)"
             }
         }
 

@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     collections::HashMap,
     ffi::{OsStr, OsString},
     path::Path,
@@ -31,11 +30,10 @@ pub(crate) type ItemWithParent<O> = TreeType<(O, ParentResult<()>), ParentResult
 pub struct Parent {
     /// The id of the parent's root tree, if it was read.
     root: Option<TreeId>,
-    /// The parent tree of the current directory with the cursor into its nodes, if
-    /// the directory has one.
-    current: Option<(Tree, usize)>,
+    /// The current parent directory, sorted by native name for lookup.
+    current: Option<Tree>,
     /// The frames of the enclosing directories, one per directory entered.
-    stack: Vec<Option<(Tree, usize)>>,
+    stack: Vec<Option<Tree>>,
     /// Ignore ctime when comparing nodes.
     ignore_ctime: bool,
     /// Ignore inode number when comparing nodes.
@@ -107,12 +105,11 @@ fn load_parent_tree(
     if let LiveRead::Failed { marked } = live {
         failures.record(tree_id, marked);
     }
-    // The parent cursor follows the source's native sibling order. Repository
-    // order is defined separately by restic's decoded name bytes.
+    // Search by native name so matching is independent of the source walk order.
+    // Loaded trees can arrive in restic decoded-name-byte order or another order.
     let tree = tree.map(|mut tree| {
         if !tree.nodes.is_sorted_by(|a, b| a.name() <= b.name()) {
-            tree.nodes
-                .sort_by_cached_key(|node| node.name().into_owned());
+            tree.nodes.sort_unstable_by(|a, b| a.name().cmp(&b.name()));
         }
         tree
     });
@@ -195,7 +192,7 @@ impl Parent {
             let (tree, degraded) = load_parent_tree(be, index, &failures, id);
             parent_tree_read_failures += u64::from(degraded);
             match tree {
-                Ok(tree) => Some((id, (tree, 0))),
+                Ok(tree) => Some((id, tree)),
                 Err(err) => {
                     root_error = Some(err.display_log());
                     None
@@ -228,18 +225,13 @@ impl Parent {
         self.root
     }
 
-    /// The node named `name` in the current parent directory, if any. Names in a
-    /// tree are sorted and entries arrive in order, so the cursor only moves forward.
-    fn p_node(&mut self, name: &OsStr) -> Option<&Node> {
-        let (tree, idx) = self.current.as_mut()?;
-        loop {
-            let p_node = tree.nodes.get(*idx)?;
-            match (*p_node.name()).cmp(name) {
-                Ordering::Less => *idx += 1,
-                Ordering::Equal => break Some(p_node),
-                Ordering::Greater => break None,
-            }
-        }
+    /// The node named `name` in the current parent directory, if any.
+    fn p_node(&self, name: &OsStr) -> Option<&Node> {
+        let nodes = &self.current.as_ref()?.nodes;
+        let idx = nodes
+            .binary_search_by(|node| (*node.name()).cmp(name))
+            .ok()?;
+        nodes.get(idx)
     }
 
     /// Whether the parent node named `name` matches `node` (type, size, mtime,
@@ -254,17 +246,15 @@ impl Parent {
     /// read. A filesystem that reports a new id for the same volume (Linux `st_dev`
     /// after a reboot) only costs a reread. Unlike inode, zero is no wildcard:
     /// hodd always records the id, so a zero on one side is a gap, not a match.
-    fn is_parent(&mut self, node: &Node, name: &OsStr) -> ParentResult<&Node> {
-        let ignore_ctime = self.ignore_ctime;
-        let ignore_inode = self.ignore_inode;
+    fn is_parent(&self, node: &Node, name: &OsStr) -> ParentResult<&Node> {
         let Some(p_node) = self.p_node(name) else {
             return ParentResult::NotFound;
         };
         let p_meta = &p_node.meta;
         let meta = &node.meta;
-        let match_ctime = ignore_ctime || p_meta.ctime == meta.ctime;
+        let match_ctime = self.ignore_ctime || p_meta.ctime == meta.ctime;
         let match_inode =
-            ignore_inode || p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
+            self.ignore_inode || p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
         if p_node.node_type == node.node_type
             && p_meta.size == meta.size
             && p_meta.mtime == meta.mtime
@@ -303,7 +293,7 @@ impl Parent {
                                 path.display()
                             );
                         }
-                        loaded = Some((id, (tree, 0)));
+                        loaded = Some((id, tree));
                     }
                     Err(err) => debug!(
                         "could not load parent tree {} at {}: {}",
@@ -421,7 +411,7 @@ mod tests {
             let parent_tree = Tree {
                 nodes: vec![file_with_inode(1)],
             };
-            let mut parent = parent_over(parent_tree, false, ignore_inode);
+            let parent = parent_over(parent_tree, false, ignore_inode);
 
             let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
 
@@ -442,7 +432,7 @@ mod tests {
             previous.meta.ctime = Some(jiff::Timestamp::UNIX_EPOCH);
             let mut current = previous.clone();
             current.meta.ctime = Some(jiff::Timestamp::from_second(1)?);
-            let mut parent = parent_over(
+            let parent = parent_over(
                 Tree {
                     nodes: vec![previous],
                 },
@@ -480,7 +470,7 @@ mod tests {
                     previous.meta.mtime = previous_time;
                     current.meta.mtime = current_time;
                 }
-                let mut parent = parent_over(
+                let parent = parent_over(
                     Tree {
                         nodes: vec![previous],
                     },
@@ -508,7 +498,7 @@ mod tests {
             previous.meta.device_id = 7;
             let mut current = previous.clone();
             current.meta.device_id = device_id;
-            let mut parent = parent_over(
+            let parent = parent_over(
                 Tree {
                     nodes: vec![previous],
                 },
@@ -529,7 +519,7 @@ mod tests {
     fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {
         Parent {
             root: None,
-            current: Some((tree, 0)),
+            current: Some(tree),
             stack: Vec::new(),
             ignore_ctime,
             ignore_inode,
@@ -540,9 +530,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parent_matches_siblings_in_reverse_order() {
+        let mut a = file_with_inode(1);
+        a.name = "a".into();
+        let mut b = file_with_inode(2);
+        b.name = "b".into();
+        let parent = parent_over(
+            Tree {
+                nodes: vec![a.clone(), b.clone()],
+            },
+            false,
+            false,
+        );
+
+        for file in [&b, &a] {
+            assert!(matches!(
+                parent.is_parent(file, &file.name()),
+                ParentResult::Matched(_)
+            ));
+        }
+    }
+
     /// A directory without a parent tree, and one nested in it, each get a frame:
-    /// leaving them restores the enclosing tree and its cursor, so a later sibling
-    /// still matches; one more exit than entries is an error.
+    /// leaving them restores the enclosing tree, so a later sibling still
+    /// matches. One extra exit is an error.
     #[test]
     fn directories_without_parent_trees_keep_the_frames() -> anyhow::Result<()> {
         let dir = Node::new_node(OsStr::new("a"), NodeType::Dir, Metadata::default());

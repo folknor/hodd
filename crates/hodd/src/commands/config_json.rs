@@ -93,11 +93,6 @@ struct Hook<'a> {
     manifest: bool,
 }
 
-/// The Windows log the event source belongs to. `eventlog.rs` names it only in prose
-/// (it writes through the source, which `register-task.ps1` registers under this log);
-/// the constant belongs there once that module takes it.
-const EVENT_LOG: &str = "Application";
-
 #[derive(Serialize)]
 struct EventLog {
     enabled: bool,
@@ -105,6 +100,10 @@ struct EventLog {
     log: &'static str,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "check-config --json emits its configuration document as standalone command output"
+)]
 pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSet) -> Result<()> {
     let state = &cfg.state;
     let document = Document {
@@ -168,7 +167,7 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
         event_log: EventLog {
             enabled: cfg.event_log,
             source: crate::eventlog::SOURCE,
-            log: EVENT_LOG,
+            log: crate::eventlog::LOG,
         },
         task_time_limit_minutes: crate::supervisor::task_time_limit_minutes(cfg.max_runtime),
         exit_codes: crate::exit::Exit::ALL

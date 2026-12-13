@@ -8,7 +8,10 @@
 //! returning. Either way the guarantee assumes the containing directory's own entry is
 //! already durable: nothing here makes a newly created directory durable on Windows.
 //! Durability on filesystems other than NTFS rests on their own handling of write-through.
-//! The Windows code has not yet been run on Windows.
+//! Native Windows CI exercises replacement with an open NTFS reader, no-replace
+//! publication through the local backend, and password publication with the private
+//! opener. This covers file visibility and collision behavior. Crash durability and
+//! write-through behavior on other filesystems require separate verification.
 
 #![allow(unsafe_code)]
 
@@ -431,6 +434,14 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         } else {
             dir
         };
+        #[cfg(test)]
+        tests::SYNC_TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace
+                    .calls
+                    .push((dir.to_path_buf(), std::fs::read(&trace.target)));
+            }
+        });
         File::open(dir).and_then(|directory| directory.sync_all())
     }
     #[cfg(windows)]
@@ -520,6 +531,11 @@ fn publish_noclobber(tmp: &Path, target: &Path) -> io::Result<bool> {
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn rename_exclusive(tmp: &Path, target: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    #[cfg(test)]
+    if tests::EXCLUSIVE_RENAME_UNSUPPORTED.replace(false) {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
 
     let c_path = |path: &Path| {
         CString::new(path.as_os_str().as_bytes())
@@ -692,6 +708,14 @@ mod win {
 
     /// One `SetFileInformationByHandle` rename of `file` to `name` (no NUL terminator).
     fn set_rename_info(file: &std::fs::File, name: &[u16], class: Class) -> io::Result<()> {
+        #[cfg(test)]
+        if matches!(class, Class::PosixReplace)
+            && super::tests::POSIX_RENAME_UNSUPPORTED.replace(false)
+        {
+            return Err(io::Error::from_raw_os_error(
+                ERROR_NOT_SUPPORTED.cast_signed(),
+            ));
+        }
         let too_long = || io::Error::new(io::ErrorKind::InvalidInput, "path too long");
         let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
         let size = (name_offset + (name.len() + 1) * 2).max(size_of::<FILE_RENAME_INFO>());
@@ -741,12 +765,127 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(not(windows))]
+    pub(super) struct SyncTrace {
+        pub(super) target: PathBuf,
+        pub(super) calls: Vec<(PathBuf, io::Result<Vec<u8>>)>,
+    }
+
+    thread_local! {
+        #[cfg(not(windows))]
+        pub(super) static SYNC_TRACE: std::cell::RefCell<Option<SyncTrace>> = const {
+            std::cell::RefCell::new(None)
+        };
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        pub(super) static EXCLUSIVE_RENAME_UNSUPPORTED: std::cell::Cell<bool> = const {
+            std::cell::Cell::new(false)
+        };
+        #[cfg(windows)]
+        pub(super) static POSIX_RENAME_UNSUPPORTED: std::cell::Cell<bool> = const {
+            std::cell::Cell::new(false)
+        };
+    }
+
     fn names(dir: &Path) -> anyhow::Result<Vec<String>> {
         let mut names = std::fs::read_dir(dir)?
             .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         names.sort();
         Ok(names)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn hard_link_fallback_preserves_occupied_targets_and_removes_temps() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let target = dir.path().join("out");
+        for (content, published) in [(b"first".as_slice(), true), (b"second".as_slice(), false)] {
+            let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?;
+            tmp.write_all(content)?;
+            EXCLUSIVE_RENAME_UNSUPPORTED.set(true);
+            assert_eq!(tmp.commit(&target, false)?, published);
+            assert!(!EXCLUSIVE_RENAME_UNSUPPORTED.get());
+            assert_eq!(std::fs::read(&target)?, b"first");
+            assert_eq!(names(dir.path())?, ["out"]);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn durable_replace_falls_back_to_legacy_rename() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let target = dir.path().join("out");
+        std::fs::write(&target, b"old")?;
+        let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?;
+        tmp.write_all(b"new")?;
+        POSIX_RENAME_UNSUPPORTED.set(true);
+        tmp.replace_durably(OsStr::new("out"))?;
+        assert!(!POSIX_RENAME_UNSUPPORTED.get());
+        assert_eq!(std::fs::read(target)?, b"new");
+        assert_eq!(names(dir.path())?, ["out"]);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn assert_directory_syncs_after_publish(
+        target: PathBuf,
+        expected_dirs: &[&Path],
+        publish: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        SYNC_TRACE.set(Some(SyncTrace {
+            target,
+            calls: Vec::new(),
+        }));
+        let result = publish();
+        let trace = SYNC_TRACE
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing sync trace"))?;
+        result?;
+        assert_eq!(trace.calls.len(), expected_dirs.len());
+        for ((dir, content_at_sync), expected_dir) in trace.calls.into_iter().zip(expected_dirs) {
+            assert_eq!(dir.as_path(), *expected_dir);
+            assert_eq!(content_at_sync?, b"new");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn durable_replace_syncs_directory_after_publishing() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let target = dir.path().join("out");
+        std::fs::write(&target, b"old")?;
+        let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?;
+        tmp.write_all(b"new")?;
+        assert_directory_syncs_after_publish(target, &[dir.path()], || {
+            Ok(tmp.replace_durably(OsStr::new("out"))?)
+        })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn local_publish_syncs_directory_chain_after_publishing() -> anyhow::Result<()> {
+        use crate::{
+            BackendFile, FileType, WriteBackend, backends::LocalBackend, crypto::hasher::hash,
+        };
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = dir
+            .path()
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("test repository path must be UTF-8"))?;
+        let backend = LocalBackend::new(path);
+        backend.create()?;
+        let content = bytes::Bytes::from_static(b"new");
+        let id = hash(&content);
+        let hex = id.to_hex();
+        let data = dir.path().join(FileType::Pack.dirname());
+        let shard = data.join(id.shard());
+        let target = shard.join(hex);
+        assert_directory_syncs_after_publish(target, &[&shard, &data, dir.path()], || {
+            Ok(backend.write_bytes(BackendFile::UnclassifiedPack, &id, content.into())?)
+        })
     }
 
     #[cfg(not(windows))]

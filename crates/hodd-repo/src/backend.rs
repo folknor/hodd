@@ -819,8 +819,8 @@ pub trait ReadSource: Sync + Send {
     fn roots(&self) -> &[PathBuf];
 
     /// Entries must be unique logical paths, depth-first with each directory preceding
-    /// its descendants and each subtree contiguous. Siblings use native path order,
-    /// which the parent cursor expects. Tree serialization orders decoded names by bytes.
+    /// its descendants and each subtree contiguous. Sibling order is free: the parent
+    /// looks nodes up by name, and tree serialization orders decoded names by bytes.
     fn entries(&self) -> Self::Iter;
 }
 
@@ -886,6 +886,27 @@ mod atomic_file_tests {
                 .len(),
             1
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_no_replace_publishes_once_and_cleans_up_after_collision() -> anyhow::Result<()> {
+        let dir = TestDir::new()?;
+        let target = dir.path().join("store");
+        for (content, published) in [(b"first".as_slice(), true), (b"second".as_slice(), false)] {
+            assert_eq!(
+                write_atomically(dir.path(), "store", &target, content, None, false)?,
+                published
+            );
+            assert_eq!(fs::read(&target)?, b"first");
+            let mut entries = fs::read_dir(dir.path())?;
+            assert_eq!(
+                entries.next().transpose()?.map(|entry| entry.path()),
+                Some(target.clone())
+            );
+            assert!(entries.next().is_none());
+        }
         Ok(())
     }
 

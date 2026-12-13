@@ -519,12 +519,6 @@ pub fn is_reserved_name(c: &[u16]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockReason {
-    /// `MountPolicy::Block`.
-    MountPolicy,
-    /// The source root's own volume was skipped (`UnsupportedVolume::Skip`).
-    VolumeSkipped,
-    /// A mounted child volume is unsupported by VSS and was skipped.
-    VolumeUnsupported,
     /// The mount point in the parent shadow did not match the live topology.
     MountChanged,
 }
@@ -532,9 +526,6 @@ pub enum BlockReason {
 impl fmt::Display for BlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::MountPolicy => "MountPolicy",
-            Self::VolumeSkipped => "VolumeSkipped",
-            Self::VolumeUnsupported => "VolumeUnsupported",
             Self::MountChanged => "MountChanged",
         })
     }
@@ -553,7 +544,7 @@ pub enum Resolution {
     /// `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...`. Valid only while the
     /// snapshot set lives: the device disappears when the set is completed or aborted.
     Shadow(Vec<u16>),
-    /// The path is at or below a mount (or a skipped root) that must not be read: the
+    /// The path is at or below a mount that must not be read: the
     /// caller must not descend, and must not fall back to the live path.
     Blocked {
         mount: Vec<u16>,
@@ -564,7 +555,7 @@ pub enum Resolution {
 }
 
 // On the wire (hodd's worker job): every field written and required, unknown fields
-// refused, an `Option` as `null`.
+// refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -581,13 +572,8 @@ struct RootEntry {
 struct VolumeEntry {
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     name: Vec<u16>,
-    /// Device path with one trailing `\`; `None` = not snapshotted.
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "serde::Deserialize::deserialize")
-    )]
-    device: Option<Vec<u16>>,
-    skip_reason: BlockReason,
+    /// Device path with one trailing `\`.
+    device: Vec<u16>,
     mounts: Vec<MountEdge>,
 }
 
@@ -654,10 +640,10 @@ pub(crate) struct EdgeCheck {
 #[cfg(any(windows, test))]
 impl ShadowMap {
     /// Builds the map from a plan; `device(i)` gives the shadow device of planned volume `i`
-    /// (with one trailing `\`), or `None` when it was not snapshotted.
+    /// (with one trailing `\`).
     pub(crate) fn from_plan(
         plan: &crate::plan::Plan,
-        mut device: impl FnMut(usize) -> Option<Vec<u16>>,
+        mut device: impl FnMut(usize) -> Vec<u16>,
     ) -> Self {
         let volumes = plan
             .volumes
@@ -665,15 +651,14 @@ impl ShadowMap {
             .enumerate()
             .map(|(i, v)| VolumeEntry {
                 name: v.name.clone(),
-                device: if v.snapshot { device(i) } else { None },
-                skip_reason: v.skip_reason.unwrap_or(BlockReason::VolumeSkipped),
+                device: device(i),
                 mounts: v
                     .edges
                     .iter()
                     .map(|e| MountEdge {
                         folder: e.folder.clone(),
                         child: e.child,
-                        state: e.state,
+                        state: EdgeState::Crossable,
                     })
                     .collect(),
             })
@@ -695,12 +680,11 @@ impl ShadowMap {
         let operator = self.edge_spellings();
         let mut out = Vec::new();
         for (vi, v) in self.volumes.iter().enumerate() {
-            let Some(device) = &v.device else { continue };
             for (ei, e) in v.mounts.iter().enumerate() {
                 if e.state != EdgeState::Crossable {
                     continue;
                 }
-                let mut shadow_folder = device.clone();
+                let mut shadow_folder = v.device.clone();
                 join_into(&mut shadow_folder, &e.folder);
                 out.push(EdgeCheck {
                     volume: vi,
@@ -785,8 +769,8 @@ impl ShadowMap {
         out
     }
 
-    pub(crate) fn block_edge(&mut self, volume: usize, edge: usize, reason: BlockReason) {
-        self.volumes[volume].mounts[edge].state = EdgeState::Blocked(reason);
+    pub(crate) fn block_edge(&mut self, volume: usize, edge: usize) {
+        self.volumes[volume].mounts[edge].state = EdgeState::Blocked(BlockReason::MountChanged);
     }
 }
 
@@ -810,9 +794,7 @@ impl ShadowMap {
             }
         }
         for (i, v) in self.volumes.iter().enumerate() {
-            if let Some(d) = &v.device
-                && !is_shadow_device(d)
-            {
+            if !is_shadow_device(&v.device) {
                 return Err(format!(
                     "volume {i}: device must be a GLOBALROOT device with one trailing `\\`"
                 ));
@@ -836,8 +818,8 @@ impl ShadowMap {
         Ok(())
     }
 
-    /// Every registered root as the caller spelled it ([`ParsedPath::original`]), skipped
-    /// ones included, in the order the snapshot set was asked for them. A holder of the
+    /// Every registered root as the caller spelled it ([`ParsedPath::original`]), in
+    /// request order. A holder of the
     /// map compares these with its own roots: [`ShadowMap::resolve`] picks the longest
     /// registered root, so a map built for another root list would read a root through
     /// a different volume instead of answering `Outside`.
@@ -891,12 +873,6 @@ impl ShadowMap {
             out
         };
         let mut vol = root.volume;
-        if self.volumes[vol].device.is_none() {
-            return Ok(Resolution::Blocked {
-                mount: spelling(0),
-                reason: self.volumes[vol].skip_reason,
-            });
-        }
         // `root.rel` is the handle-derived location of the root on its own volume, so the
         // path to it cannot end at or pass through a mount folder of that volume: the handle
         // would have been on the child. An edge there (planned by another scope sharing the
@@ -931,70 +907,19 @@ impl ShadowMap {
                 .find(|e| !e.folder.is_empty() && rem[consumed..].starts_with(&e.folder));
             let Some(edge) = hit else { break };
             consumed += edge.folder.len();
-            let mount = spelling(consumed.saturating_sub(rel_len));
             match edge.state {
-                EdgeState::Blocked(reason) => return Ok(Resolution::Blocked { mount, reason }),
-                EdgeState::Crossable => {
-                    vol = edge.child;
-                    if self.volumes[vol].device.is_none() {
-                        return Ok(Resolution::Blocked {
-                            mount,
-                            reason: self.volumes[vol].skip_reason,
-                        });
-                    }
+                EdgeState::Blocked(reason) => {
+                    return Ok(Resolution::Blocked {
+                        mount: spelling(consumed.saturating_sub(rel_len)),
+                        reason,
+                    });
                 }
+                EdgeState::Crossable => vol = edge.child,
             }
         }
-        // Every volume reached above was checked for a device; this arm cannot be taken.
-        let Some(mut out) = self.volumes[vol].device.clone() else {
-            return Ok(Resolution::Blocked {
-                mount: spelling(consumed.saturating_sub(rel_len)),
-                reason: self.volumes[vol].skip_reason,
-            });
-        };
+        let mut out = self.volumes[vol].device.clone();
         join_into(&mut out, &rem[consumed..]);
         Ok(Resolution::Shadow(out))
-    }
-}
-
-#[cfg(windows)]
-pub use self::win_path::ResolvedPath;
-
-#[cfg(windows)]
-mod win_path {
-    use super::{BlockReason, PathError, Resolution, ShadowMap};
-    use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::{Path, PathBuf};
-
-    /// [`Resolution`] with `PathBuf`s.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum ResolvedPath {
-        /// Valid only while the snapshot set lives.
-        Shadow(PathBuf),
-        Blocked {
-            mount: PathBuf,
-            reason: BlockReason,
-        },
-        Outside,
-    }
-
-    fn to_path(w: &[u16]) -> PathBuf {
-        PathBuf::from(OsString::from_wide(w))
-    }
-
-    impl ShadowMap {
-        pub fn resolve_path(&self, p: &Path) -> Result<ResolvedPath, PathError> {
-            let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
-            Ok(match self.resolve(&wide)? {
-                Resolution::Shadow(s) => ResolvedPath::Shadow(to_path(&s)),
-                Resolution::Blocked { mount, reason } => ResolvedPath::Blocked {
-                    mount: to_path(&mount),
-                    reason,
-                },
-                Resolution::Outside => ResolvedPath::Outside,
-            })
-        }
     }
 }
 
@@ -1092,7 +1017,6 @@ pub(crate) fn mount_folder_components(volume: &[u16], path: &[u16]) -> Option<Ve
 mod tests {
     use super::*;
     use crate::plan::tests::{FakeTopo, plan_for};
-    use crate::{MountPolicy, UnsupportedVolume};
 
     pub(crate) fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -1117,14 +1041,8 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn block_reason_display_matches_serde() -> Result<(), serde_json::Error> {
-        for reason in [
-            BlockReason::MountPolicy,
-            BlockReason::VolumeSkipped,
-            BlockReason::VolumeUnsupported,
-            BlockReason::MountChanged,
-        ] {
-            assert_eq!(serde_json::to_value(reason)?, reason.to_string());
-        }
+        let reason = BlockReason::MountChanged;
+        assert_eq!(serde_json::to_value(reason)?, reason.to_string());
         Ok(())
     }
 
@@ -1320,24 +1238,19 @@ mod tests {
     const V2: &str = r"\\?\Volume{22222222-0000-0000-0000-000000000000}\";
     const V3: &str = r"\\?\Volume{33333333-0000-0000-0000-000000000000}\";
 
-    fn dev(i: usize) -> Option<Vec<u16>> {
-        Some(w(&format!(
+    fn dev(i: usize) -> Vec<u16> {
+        w(&format!(
             r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy{}\",
             i + 1
-        )))
+        ))
     }
 
     fn shadow(s: &str) -> Resolution {
         Resolution::Shadow(w(s))
     }
 
-    fn map(
-        topo: &mut FakeTopo,
-        roots: &[(&str, &str, &str)],
-        mounts: MountPolicy,
-        unsupported: UnsupportedVolume,
-    ) -> ShadowMap {
-        let plan = plan_for(topo, roots, mounts, unsupported).expect("plan");
+    fn map(topo: &mut FakeTopo, roots: &[(&str, &str, &str)]) -> ShadowMap {
+        let plan = plan_for(topo, roots).expect("plan");
         ShadowMap::from_plan(&plan, dev)
     }
 
@@ -1349,12 +1262,7 @@ mod tests {
     fn built_maps_validate_and_broken_ones_do_not() {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        );
+        let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         assert_eq!(m.validate(), Ok(()));
         assert_eq!(ShadowMap::default().validate(), Ok(()));
         let mut bad = m.clone();
@@ -1364,7 +1272,7 @@ mod tests {
         bad.volumes[0].mounts[0].child = 99;
         assert!(bad.validate().is_err());
         let mut bad = m.clone();
-        bad.volumes[0].device = Some(w(r"\\?\GLOBALROOT\Device\X"));
+        bad.volumes[0].device = w(r"\\?\GLOBALROOT\Device\X");
         assert!(bad.validate().is_err());
         let mut bad = m.clone();
         bad.roots[0].drive = u16::from(b'c');
@@ -1394,7 +1302,7 @@ mod tests {
             r"\\?\C:\X\",
         ] {
             let mut bad = ok.clone();
-            bad.volumes[0].device = Some(w(device));
+            bad.volumes[0].device = w(device);
             assert!(bad.validate().is_err(), "{device}");
         }
         // Components that would split or escape differently when opened.
@@ -1470,15 +1378,8 @@ mod tests {
         for name in ["odd.", "aux.c", "trail ", "COM1.log"] {
             let mut topo = FakeTopo::default();
             topo.mount(V1, &format!(r"Data\{name}\m1\"), V2);
-            let m = map(
-                &mut topo,
-                &[(r"C:\Data", V1, "Data")],
-                MountPolicy::Include,
-                UnsupportedVolume::Fail,
-            );
-            let device = dev(1)
-                .map(|d| String::from_utf16_lossy(&d))
-                .unwrap_or_default();
+            let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+            let device = String::from_utf16_lossy(&dev(1));
             assert_eq!(
                 res(&m, &format!(r"C:\Data\{name}\m1\x")),
                 shadow(&format!("{device}x")),
@@ -1496,12 +1397,8 @@ mod tests {
     fn serde_roundtrip_keeps_resolution() -> Result<(), serde_json::Error> {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Block,
-            UnsupportedVolume::Fail,
-        );
+        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+        m.block_edge(0, 0);
         let text = serde_json::to_string(&m)?;
         let back: ShadowMap = serde_json::from_str(&text)?;
         assert_eq!(back, m);
@@ -1523,12 +1420,7 @@ mod tests {
     fn serde_is_strict_at_every_level() -> Result<(), serde_json::Error> {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Block,
-            UnsupportedVolume::Fail,
-        );
+        let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         let value = serde_json::to_value(&m)?;
         assert_eq!(serde_json::from_value::<ShadowMap>(value.clone())?, m);
         for at in ["", "/roots/0", "/volumes/0", "/volumes/0/mounts/0"] {
@@ -1538,6 +1430,10 @@ mod tests {
             }
             assert!(serde_json::from_value::<ShadowMap>(extra).is_err(), "{at}");
         }
+        let mut null_device = value.clone();
+        null_device["volumes"][0]["device"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<ShadowMap>(null_device).is_err());
+
         let mut missing = value;
         if let Some(object) = missing
             .pointer_mut("/volumes/0")
@@ -1555,8 +1451,6 @@ mod tests {
         let m = map(
             &mut topo,
             &[(r"C:\Data", V1, r"Data"), (r"C:\Data\Deep", V2, r"")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
         );
         assert_eq!(
             res(&m, r"C:\Data"),
@@ -1599,12 +1493,7 @@ mod tests {
             &String::from_utf16(&folder_path).expect("valid UTF-16"),
             V2,
         );
-        let m = map(
-            &mut topo,
-            &[(r"C:\DATA", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        );
+        let m = map(&mut topo, &[(r"C:\DATA", V1, "Data")]);
         assert_eq!(
             m.crossable_edges()[0].operator.as_deref(),
             Some(w(r"C:\DATA\Mount").as_slice())
@@ -1624,12 +1513,7 @@ mod tests {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
         topo.mount(V2, r"inner\m2\", V3);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        );
+        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         assert_eq!(
             res(&m, r"C:\Data\m1"),
             shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\")
@@ -1643,19 +1527,12 @@ mod tests {
             shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\z")
         );
 
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Block,
-            UnsupportedVolume::Fail,
-        );
+        m.block_edge(0, 0);
         assert_eq!(
             res(&m, r"C:\Data\m1\f"),
             Resolution::Blocked {
                 mount: w(r"C:\Data\m1"),
-                reason: BlockReason::MountPolicy
+                reason: BlockReason::MountChanged
             }
         );
         assert_eq!(
@@ -1665,16 +1542,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_mount_changed_and_skipped() {
+    fn verify_mount_changed() {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        topo.unsupported(V3);
-        let mut m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data"), (r"E:\", V3, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Skip,
-        );
+        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         let edges = m.crossable_edges();
         assert_eq!(edges.len(), 1);
         assert_eq!(
@@ -1683,19 +1554,12 @@ mod tests {
         );
         assert_eq!(edges[0].child, w(V2));
         assert_eq!(edges[0].operator, Some(w(r"C:\Data\m1")));
-        m.block_edge(edges[0].volume, edges[0].edge, BlockReason::MountChanged);
+        m.block_edge(edges[0].volume, edges[0].edge);
         assert_eq!(
             res(&m, r"C:\Data\m1"),
             Resolution::Blocked {
                 mount: w(r"C:\Data\m1"),
                 reason: BlockReason::MountChanged
-            }
-        );
-        assert_eq!(
-            res(&m, r"E:\x"),
-            Resolution::Blocked {
-                mount: w(r"E:\"),
-                reason: BlockReason::VolumeSkipped
             }
         );
     }
@@ -1706,12 +1570,7 @@ mod tests {
         // or under that folder, so the folder became a mount after discovery.
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let mut m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        );
+        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         let comps = |s: &str| s.split('\\').map(w).collect::<Vec<_>>();
         for (orig, rel) in [(r"X\M", r"Data\m1"), (r"Y", r"Data\m1\deep")] {
             m.roots.push(RootEntry {
@@ -1729,9 +1588,9 @@ mod tests {
         assert_eq!(res(&m, r"C:\X\M"), blocked(r"C:\X\M"));
         assert_eq!(res(&m, r"C:\X\M\child"), blocked(r"C:\X\M"));
         assert_eq!(res(&m, r"C:\Y\f"), blocked(r"C:\Y"));
-        // The same holds for a blocked edge, whatever its own reason.
+        // The same holds for a blocked edge.
         let mut b = m.clone();
-        b.block_edge(0, 0, BlockReason::MountPolicy);
+        b.block_edge(0, 0);
         assert_eq!(res(&b, r"C:\Y"), blocked(r"C:\Y"));
         // The root that legitimately reaches the edge still crosses it, and only it spells it.
         assert_eq!(
@@ -1747,12 +1606,7 @@ mod tests {
         // so it resolves to an error and no root spells the edge.
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let mut m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        );
+        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         m.roots.push(RootEntry {
             drive: u16::from(b'C'),
             original: vec![w("Data"), w("m1")],
@@ -1767,25 +1621,5 @@ mod tests {
             }
         );
         assert_eq!(m.crossable_edges()[0].operator, None);
-    }
-
-    #[test]
-    fn resolve_unsupported_child_blocked() {
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        topo.unsupported(V2);
-        let m = map(
-            &mut topo,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Skip,
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\m1\q"),
-            Resolution::Blocked {
-                mount: w(r"C:\Data\m1"),
-                reason: BlockReason::VolumeUnsupported
-            }
-        );
     }
 }

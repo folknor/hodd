@@ -11,11 +11,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, FindFirstVolumeMountPointW, FindNextVolumeMountPointW,
-    FindVolumeMountPointClose, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
-    OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo,
+    FindFirstVolumeMountPointW, FindNextVolumeMountPointW, FindVolumeMountPointClose,
+    GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeNameForVolumeMountPointW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, OPEN_EXISTING,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -25,8 +26,8 @@ use super::com::Budget;
 use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, BlockReason, ParsedPath, ShadowMap, is_extended_unc_path, mount_folder_components,
-    nt_volume_name, parse_reparse_link, split_volume_path, wide_eq_ascii_ci,
+    BACKSLASH, ParsedPath, ShadowMap, is_extended_unc_path, mount_folder_components,
+    nt_volume_name, parse_reparse_link, push_component, split_volume_path, wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
 
@@ -86,8 +87,8 @@ impl Drop for Handle {
     }
 }
 
-/// Opens `path` without following a final reparse point, with no data access.
-fn open_no_follow(path: &[u16], budget: &Budget) -> Result<Handle, Error> {
+/// Opens `path` without following a final reparse point.
+fn open_no_follow(path: &[u16], access: u32, budget: &Budget) -> Result<Handle, Error> {
     const OP: &str = "CreateFileW";
     budget.check(OP)?;
     let z = nul_terminated(path);
@@ -95,7 +96,7 @@ fn open_no_follow(path: &[u16], budget: &Budget) -> Result<Handle, Error> {
     let h = unsafe {
         CreateFileW(
             z.as_ptr(),
-            0,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -124,22 +125,8 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
             root: to_path(&original),
         }));
     }
-    let h = open_no_follow(&root.verbatim(), budget)?;
-    budget.check("GetFileInformationByHandleEx")?;
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: buffer of the declared size for this information class.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            h.0,
-            FileAttributeTagInfo,
-            (&raw mut info).cast(),
-            TAG_INFO_SIZE,
-        )
-    };
-    if ok == 0 {
-        return Err(win32_err("GetFileInformationByHandleEx", &original));
-    }
-    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let h = open_no_follow(&root.verbatim(), FILE_READ_ATTRIBUTES, budget)?;
+    if is_reparse_point(&h, &original, budget)? {
         return Err(Error::new(ErrorKind::RootIsReparsePoint {
             root: to_path(&original),
         }));
@@ -171,7 +158,85 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
         original: root.clone(),
         volume,
         rel,
+        file_id: file_id(&h, &original, budget)?,
     })
+}
+
+fn is_reparse_point(h: &Handle, path: &[u16], budget: &Budget) -> Result<bool, Error> {
+    budget.check("GetFileInformationByHandleEx")?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: buffer of the declared size for this information class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h.0,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            TAG_INFO_SIZE,
+        )
+    };
+    if ok == 0 {
+        return Err(win32_err("GetFileInformationByHandleEx", path));
+    }
+    Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+fn file_id(h: &Handle, path: &[u16], budget: &Budget) -> Result<[u8; 16], Error> {
+    const OP: &str = "GetFileInformationByHandleEx(FileIdInfo)";
+    #[expect(clippy::cast_possible_truncation, reason = "a small fixed-size struct")]
+    const SIZE: u32 = size_of::<FILE_ID_INFO>() as u32;
+    budget.check(OP)?;
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: buffer of the declared size for this information class.
+    let ok = unsafe { GetFileInformationByHandleEx(h.0, FileIdInfo, (&raw mut info).cast(), SIZE) };
+    if ok == 0 {
+        return Err(win32_err(OP, path));
+    }
+    if info.FileId.Identifier == [0; 16] {
+        return Err(Error::new(ErrorKind::Win32 {
+            op: OP,
+            path: Some(to_path(path)),
+            source: io::Error::new(io::ErrorKind::Unsupported, "filesystem returned no file ID"),
+        }));
+    }
+    Ok(info.FileId.Identifier)
+}
+
+/// Validate the discovered location before handing out any map. A no-follow open
+/// only protects its final component, so check each ancestor before opening the next.
+/// The device came from this root's planned volume and the shadow is read-only.
+pub(crate) fn verify_root(
+    source: &SourceRoot,
+    device: &[u16],
+    budget: &Budget,
+) -> Result<(), Error> {
+    let mut path = device.to_vec();
+    let changed = |shadow: &[u16]| {
+        Error::new(ErrorKind::ShadowRootChanged {
+            root: to_path(&source.original.original()),
+            shadow: to_path(shadow),
+        })
+    };
+    let open_plain = |path: &[u16]| {
+        let handle = open_no_follow(path, FILE_READ_ATTRIBUTES, budget)?;
+        if is_reparse_point(&handle, path, budget)? {
+            return Err(changed(path));
+        }
+        Ok(handle)
+    };
+    if let Some((leaf, ancestors)) = source.rel.split_last() {
+        for component in ancestors {
+            push_component(&mut path, component);
+            open_plain(&path)?;
+        }
+        push_component(&mut path, leaf);
+    }
+    // Compare the full ID on the planned volume's shadow. Opening the bare device
+    // with its trailing separator opens the root directory for drive-root sources.
+    let handle = open_plain(&path)?;
+    if file_id(&handle, &path, budget)? != source.file_id {
+        return Err(changed(&path));
+    }
+    Ok(())
 }
 
 fn query_final_path(
@@ -214,7 +279,7 @@ fn normalized_mount_folder(
 ) -> Result<Vec<Vec<u16>>, Error> {
     let mut path = volume.to_vec();
     path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
-    let handle = open_no_follow(&path, budget)?;
+    let handle = open_no_follow(&path, 0, budget)?;
     let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
     mount_folder_components(volume, &final_path).ok_or_else(|| {
         Error::new(ErrorKind::Win32 {
@@ -346,7 +411,7 @@ pub(crate) fn verify_edges(
                     lossy(folder),
                     lossy(&edge.child)
                 ));
-                map.block_edge(edge.volume, edge.edge, BlockReason::MountChanged);
+                map.block_edge(edge.volume, edge.edge);
             }
         }
     }
@@ -358,7 +423,7 @@ const REPARSE_WORDS: u32 = MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 4;
 
 /// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
 fn read_mount_target(path: &[u16], budget: &Budget) -> Result<Option<Vec<u16>>, Error> {
-    let h = open_no_follow(path, budget)?;
+    let h = open_no_follow(path, 0, budget)?;
     let mut buf = vec![0u32; REPARSE_WORDS as usize];
     let mut returned = 0u32;
     budget.check("DeviceIoControl")?;
@@ -396,4 +461,29 @@ fn read_mount_target(path: &[u16], budget: &Budget) -> Result<Option<Vec<u16>>, 
     Ok(parse_reparse_link(&bytes)
         .filter(|link| link.symlink_flags.is_none())
         .map(|link| link.substitute_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::path::parse;
+
+    #[test]
+    fn root_verification_rejects_a_different_file_id() -> anyhow::Result<()> {
+        // Use the test executable on its live volume to exercise the same handle
+        // queries deterministically, without a VSS provider or a race with capture.
+        let exe = std::env::current_exe()?;
+        let wide: Vec<_> = exe.as_os_str().encode_wide().collect();
+        let parsed = parse(&wide)?;
+        let budget = Budget::until(Instant::now() + Duration::from_secs(30));
+        let mut source = discover(&parsed, &budget)?;
+        verify_root(&source, &source.volume, &budget)?;
+        source.file_id[0] ^= 1;
+        let error = verify_root(&source, &source.volume, &budget).expect_err("ID mismatch");
+        assert!(matches!(error.kind, ErrorKind::ShadowRootChanged { .. }));
+        Ok(())
+    }
 }

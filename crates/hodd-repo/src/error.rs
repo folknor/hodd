@@ -2,54 +2,15 @@
 //!
 //! ## Error handling rules
 //!
-//! ### Visibility
+//! Public fallible repository operations return [`RusticResult`]. Internal operations
+//! can use a local error type when callers need to distinguish its variants. Convert it
+//! at the API boundary with actionable guidance and preserve the original source.
 //!
-//! All `pub fn` (associated) functions need to return a `Result<T, RusticError> (==RusticResult<T>)`, if they are fallible.
-//! As they are user facing and will cross the API boundary we need to make sure they are high-quality errors containing all
-//! needed information and actionable guidance.
-//!
-//! `pub(crate) fn` visibility should use a local error and thus a Result and error type limited in visibility, e.g.
-//! `pub(crate) type ArchiverResult<T> = Result<T, ArchiverErrorKind>`.
-//!
-//! ### Downgrading and Forwarding
-//!
-//! `RusticError`s should **not** be downgraded, instead we **upgrade** the function signature to contain a `RusticResult`.
-//! For instance, if a function returns `Result<T, ArchiverErrorKind>` and we discover an error path that contains a `RusticError`,
-//! we don't need to convert that into an `ArchiverErrorKind`, we should change the function signature, so it returns either a
-//! `Result<T, RusticError> (==RusticResult<T>)` or nested results like `RusticResult<Result<T, ArchiverErrorKind>>`.
-//! So even if the visibility of that function is `fn` or `pub(crate) fn` it should return a `RusticResult` containing a `RusticError`.
-//!
-//! If we `map_err` or `and_then` a `RusticError`, we don't want to create a new `RusticError` from it, but just attach some context
-//! to it, e.g. `map_err(|e| e.attach_context("key", "value"))`, so we don't lose the original error. We can also change the error
-//! kind with `map_err(|e| e.overwrite_kind(ErrorKind::NewKind))`. If we want to pre- or append to the guidance, we can use
-//! `map_err(|e| e.append_guidance_line("new line"))` or `map_err(|e| e.prepend_guidance_line("new line"))`.
-//! Guidance is a template. Use literal templates and pass interpolated values through
-//! `attach_context` so braces in those values are displayed verbatim. Attach a matching
-//! context entry for each placeholder in the template.
-//!
-//! ### Conversion and Nested Results
-//!
-//! Converting between different error kinds or their variants e.g. `TreeErrorKind::Channel` -> `ArchiverErrorKind::Channel`
-//! should seldom happen (probably never?), as the caller is most likely not setup to handle such errors from a different layer,
-//! so at this point, we should return either a `RusticError` indicating this is a hard error. Or use a nested Result, e.g.
-//! `Result<Result<T, TreeErrorKind>, RusticError>`.
-//!
-//! Local error types in `pub fn` (associated) functions need to be manually converted into a `RusticError` with a good error message
-//! and other important information, e.g. actionable guidance for the user.
-//!
-//! ### Backend traits
-//!
-//! By using `RusticResult` in our `Backend` traits, we also make sure, we get back presentable errors for our users.
-//! We had them before as type erased errors, that we just bubbled up. Now we can provide more context and guidance.
-//!
-//! ### Traits
-//!
-//! All traits and implementations of (foreign) traits should use `RusticResult` as return type or `Box<RusticError>` as `Self::Err`.
-//!
-//! ### Display and Debug
-//!
-//! All types that we want to attach to an error should implement `Display` and `Debug` to provide a good error message and a nice way
-//! to display the error.
+//! When forwarding a [`RusticError`], attach context to the original error to preserve
+//! its source and code. Guidance is a template. Use literal templates and pass values
+//! through `attach_context` so braces in values are displayed verbatim. Attach a matching
+//! context entry for each placeholder. Context is printed in operator logs, so attach
+//! only values safe to disclose.
 
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
@@ -221,13 +182,9 @@ impl Display for RusticError {
                 .try_for_each(|((key, value), _)| writeln!(f, "- {key}: {value}"))?;
         }
 
-        if let Some(cause) = &self.source {
-            writeln!(f)?;
-            writeln!(f, "Caused by:")?;
-            writeln!(f, "{cause}")?;
-            if let Some(source) = cause.source() {
-                write!(f, " : (source: {source})")?;
-            }
+        if self.source.is_some() {
+            write!(f, "\nCaused by:")?;
+            self.write_causes(f, "\n- ")?;
             writeln!(f)?;
         }
 
@@ -337,30 +294,45 @@ impl RusticError {
     ///
     /// This is a more concise version of the error message.
     pub fn display_log(&self) -> String {
-        use std::fmt::Write;
+        let mut message = String::new();
+        _ = self.write_log_message(&mut message);
+        _ = self.write_causes(&mut message, ": caused by: ");
+        message
+    }
 
-        let mut fmt = String::new();
-
-        let (guidance, _) = self.render_guidance();
-        _ = write!(fmt, "Error: {guidance}");
-
-        _ = write!(fmt, " (kind: related to {}", self.kind);
-
+    fn write_log_message(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        let (guidance, used_context) = self.render_guidance();
+        write!(out, "Error: {guidance} (kind: related to {}", self.kind)?;
         if let Some(code) = &self.error_code {
-            _ = write!(fmt, ", code: {code}");
+            write!(out, ", code: {code}")?;
         }
+        write!(out, ")")?;
 
-        _ = write!(fmt, ")");
-
-        if let Some(cause) = &self.source {
-            _ = write!(fmt, ": caused by: {cause}");
-
-            if let Some(source) = cause.source() {
-                _ = write!(fmt, " : (source: {source})");
+        for ((key, value), used) in self.context.iter().zip(used_context) {
+            if !used {
+                write!(out, " {key}={value}")?;
             }
         }
 
-        fmt
+        Ok(())
+    }
+
+    fn write_causes(&self, out: &mut impl fmt::Write, separator: &str) -> fmt::Result {
+        let mut source = std::error::Error::source(self);
+        while let Some(cause) = source {
+            write!(out, "{separator}")?;
+            let rustic = cause
+                .downcast_ref::<Self>()
+                .or_else(|| cause.downcast_ref::<Box<Self>>().map(Box::as_ref));
+            if let Some(rustic) = rustic {
+                // Render this level only. The loop visits its sources next.
+                rustic.write_log_message(out)?;
+            } else {
+                write!(out, "{cause}")?;
+            }
+            source = cause.source();
+        }
+        Ok(())
     }
 }
 
@@ -455,9 +427,28 @@ mod tests {
         assert!(display.contains("Message:\n{reason} {reason} unreadable {unknown}\n"));
         assert!(display.contains("Context:\n- path: duplicate\n- detail: extra\n"));
         assert!(!display.contains("- reason:"));
-        assert!(
-            err.display_log()
-                .starts_with("Error: {reason} {reason} unreadable {unknown} (")
-        );
+        let log = err.display_log();
+        assert!(log.starts_with("Error: {reason} {reason} unreadable {unknown} ("));
+        assert!(log.ends_with(" path=duplicate detail=extra"));
+        assert!(!log.contains("reason="));
+    }
+
+    #[test]
+    fn both_displays_walk_the_entire_source_chain_once() {
+        let inner = RusticError::with_source(ErrorKind::Other, "inner guidance", "root cause")
+            .attach_context("detail", "extra");
+        let middle = RusticError::with_source(ErrorKind::Other, "middle guidance", inner);
+        let outer = RusticError::with_source(ErrorKind::Other, "outer guidance", *middle);
+
+        for rendered in [outer.to_string(), outer.display_log()] {
+            for part in [
+                "middle guidance",
+                "inner guidance",
+                "detail=extra",
+                "root cause",
+            ] {
+                assert_eq!(rendered.matches(part).count(), 1, "{rendered}");
+            }
+        }
     }
 }

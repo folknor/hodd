@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, ErrorKind};
-use crate::path::{self, BlockReason};
+use crate::path;
 use crate::types::{Completion, Guid, Snapshot, SnapshotOptions, WriterIdentity, WriterStatus};
 use crate::writer::WriterFinding;
 use com::Budget;
@@ -32,9 +32,10 @@ fn worker_panic(payload: &(dyn Any + Send)) -> ErrorKind {
     ErrorKind::WorkerPanicked { message }
 }
 
-/// Longest create budget an `Instant` is asked to hold when neither the caller's deadline
-/// nor `now + timeout` is representable: the longest single COM wait.
+/// Poll interval for the synchronous wrapper, capped by the create deadline.
 const LONGEST_WAIT: Duration = Duration::from_millis(4_294_967_294);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+const PHASE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A live, writer-coordinated shadow copy set.
 ///
@@ -126,10 +127,10 @@ impl<T> Finishing<T> {
 }
 
 impl SnapshotSet {
-    /// Starts creating a snapshot set covering the volumes behind `roots` (and, per
-    /// `opts.mounts()`, volumes mounted below them). The create's budget ends at the
-    /// earlier of `deadline` and `opts.timeout()` from now, fixed here before the worker
-    /// thread starts, so thread and COM setup count against it. The budget gates entry
+    /// Starts creating a snapshot set covering the volumes behind `roots` and volumes mounted
+    /// below them. The create budget ends at the earlier of `deadline` and 600 seconds
+    /// from now, fixed before the worker starts so thread and COM setup count against it.
+    /// The budget gates entry
     /// into synchronous COM calls; [`Creating::wait`] is the hard bound on the caller.
     pub fn start(
         roots: &[impl AsRef<Path>],
@@ -143,14 +144,12 @@ impl SnapshotSet {
                 path::parse(&wide).map_err(|e| Error::new(ErrorKind::InvalidPath(e)))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let now = Instant::now();
-        let deadline = match (deadline, now.checked_add(opts.timeout())) {
-            (Some(d), Some(cap)) => d.min(cap),
-            (Some(d), None) => d,
-            (None, Some(cap)) => cap,
-            (None, None) => now + LONGEST_WAIT,
-        };
-        let budget = Budget::by(deadline, opts.phase_timeout());
+        if parsed.is_empty() {
+            return Err(ErrorKind::NoRoots.into());
+        }
+        let cap = Instant::now() + CREATE_TIMEOUT;
+        let deadline = deadline.map_or(cap, |deadline| deadline.min(cap));
+        let budget = Budget::by(deadline, PHASE_TIMEOUT);
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let (commands, command_rx) = mpsc::channel();
         let opts = opts.clone();
@@ -193,11 +192,6 @@ impl SnapshotSet {
 
     pub fn snapshots(&self) -> &[Snapshot] {
         &self.data.snapshots
-    }
-
-    /// Volumes that were skipped (`UnsupportedVolume::Skip`).
-    pub fn skipped(&self) -> &[(String, BlockReason)] {
-        &self.data.skipped
     }
 
     pub fn map(&self) -> &path::ShadowMap {

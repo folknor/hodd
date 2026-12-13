@@ -15,6 +15,10 @@ struct Args {
     cycles: usize,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "hodd-bench writes its command result as JSON to stdout"
+)]
 fn main() -> Result<()> {
     let args = Args::parse();
     let report = hodd_repo::bench::run_pipeline(&args.fixture, &args.scenario, args.cycles)?;

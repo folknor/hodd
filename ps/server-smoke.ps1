@@ -80,7 +80,8 @@ $job = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'system-arguments.json'
 & $job.exe check-config --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # check-config only proves the password file is readable. Listing snapshots also proves
-# SYSTEM can decrypt it and reach the repository; it only reads.
+# SYSTEM can decrypt it and reach the repository. It reads the repository and writes no
+# cache.
 & $job.exe snapshots --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
 exit $LASTEXITCODE
 '@ | Set-Content -LiteralPath $worker
@@ -145,6 +146,7 @@ function Get-FixturePath {
     $folder = Join-Path $work 'fixture'
     if (-not (Test-Path -LiteralPath $folder)) {
         $null = New-Item -ItemType Directory $folder
+        Set-SmokeAclProbe $folder
         Set-Content -LiteralPath (Join-Path $folder 'probe.txt') -Value 'hodd server smoke fixture'
     }
     $folder
@@ -214,7 +216,9 @@ function Restore-TestFolder {
     }
     $folder = Get-FixturePath
     $resticPath = '/' + $folder.Substring(0, 1) + $folder.Substring(2).Replace('\', '/')
-    $target = (New-Item -ItemType Directory (Join-Path $work 'restore')).FullName
+    $target = Join-Path $work 'restore'
+    $aclProbe = if (-not $TestFolder) { $folder }
+    New-SmokeRestoreTarget $target $aclProbe
     & $ResticExe --repo $TestRepositoryUrl --password-file $ResticPasswordFile restore $id `
         --target $target --include $resticPath 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "restic restore exited $LASTEXITCODE" }

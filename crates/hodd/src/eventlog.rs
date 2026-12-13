@@ -1,8 +1,9 @@
-//! Windows event log output: Application log, one
-//! event per run with the status JSON as the message, shortened when needed. The source
-//! ([`SOURCE`]) is registered by `ps/register-task.ps1` (`EventLog.CreateEventSource`, which registers the
-//! .NET runtime's event message file, whose messages are `%1` for every id). Publication follows
-//! the status write. Runs that return before publishing status send no event.
+//! Windows Application log output. With event logging enabled, an admitted run sends its
+//! status JSON, shortened when needed, after attempting the status write. A refusal after
+//! configuration loads and before status publication sends its exit code and reason instead.
+//! A configuration load failure precedes the event-log setting and is reported on stderr.
+//! The source ([`SOURCE`]) is registered by `ps/register-task.ps1` (`EventLog.CreateEventSource`,
+//! which registers the .NET runtime's event message file, whose messages are `%1` for every id).
 
 use std::path::Path;
 
@@ -32,6 +33,10 @@ pub fn event_for(exit: Exit) -> (u32, Level) {
 /// The Application log event source. `ps/register-task.ps1` registers it under the name
 /// `hodd check-config --event-source` prints.
 pub const SOURCE: &str = "hodd";
+
+/// The Windows log [`SOURCE`] belongs to: hodd writes through the source, which
+/// `ps/register-task.ps1` registers under this log. `check-config --json` reports it.
+pub const LOG: &str = "Application";
 
 /// UTF-16 budget for one insertion string, with room for its terminating NUL.
 #[cfg(any(windows, test))]
@@ -111,6 +116,7 @@ fn message(text: &str, status_path: &Path, tail: Tail) -> serde_json::Result<Str
         },
         "host": status["host"].take(),
         "run_id": status["run_id"].take(),
+        "log": status["log"].take(),
         "exit_code": status["exit_code"].take(),
         "errors": status["errors"].take(),
         "warnings": status["warnings"].take(),
@@ -126,6 +132,7 @@ fn message(text: &str, status_path: &Path, tail: Tail) -> serde_json::Result<Str
 
     // A configured host, path, or write error can itself exhaust the budget.
     shorten_notice_field(&mut notice["host"]);
+    shorten_notice_field(&mut notice["log"]);
     if status_failed
         && let Some(error) = notice["errors"]
             .as_array_mut()
@@ -156,20 +163,57 @@ fn shorten_notice_field(field: &mut Value) {
     }
 }
 
-/// Writes one event. Errors are returned for the log, never fatal.
+#[cfg(any(windows, test))]
+fn refusal_message(exit: Exit, run_id: Option<&str>, reason: &str) -> serde_json::Result<String> {
+    let mut notice = json!({
+        "run_id": run_id,
+        "exit_code": exit.code(),
+        "message": reason,
+    });
+    let text = serde_json::to_string(&notice)?;
+    if text.encode_utf16().count() <= MAX_MESSAGE {
+        return Ok(text);
+    }
+    shorten_notice_field(&mut notice["message"]);
+    serde_json::to_string(&notice)
+}
+
+/// Writes one status event. Errors are returned for the log, never fatal.
 #[cfg(windows)]
 pub fn write(exit: Exit, json: &str, status_path: &Path, tail: Tail) -> std::io::Result<()> {
-    let (id, level) = event_for(exit);
-    crate::platform::write_event(SOURCE, id, level, &message(json, status_path, tail)?)
+    write_message(exit, &message(json, status_path, tail)?)
 }
 
 #[cfg(not(windows))]
 pub fn write(exit: Exit, _json: &str, _status_path: &Path, _tail: Tail) -> std::io::Result<()> {
+    skip_event(exit);
+    Ok(())
+}
+
+/// Writes a refusal event for an attempt that never reached status publication.
+#[cfg(windows)]
+pub fn write_refusal(exit: Exit, run_id: Option<&str>, reason: &str) -> std::io::Result<()> {
+    write_message(exit, &refusal_message(exit, run_id, reason)?)
+}
+
+#[cfg(not(windows))]
+pub fn write_refusal(exit: Exit, _run_id: Option<&str>, _reason: &str) -> std::io::Result<()> {
+    skip_event(exit);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_message(exit: Exit, text: &str) -> std::io::Result<()> {
+    let (id, level) = event_for(exit);
+    crate::platform::write_event(SOURCE, id, level, text)
+}
+
+#[cfg(not(windows))]
+fn skip_event(exit: Exit) {
     log::debug!(
         "event log (Windows only): event {} not written",
         event_for(exit).0
     );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -181,6 +225,26 @@ mod tests {
     const WARNING_SUMMARY: &str = "3 more warnings not shown. See the run log for details.";
     const RETRY_SUMMARY: &str =
         "Repository REST retries scheduled: 4. See the run log for details.";
+
+    #[test]
+    fn refusals_report_the_exit_and_reason_without_a_status_file() -> serde_json::Result<()> {
+        let text = refusal_message(Exit::Locked, None, "run lock held")?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text)?,
+            json!({"exit_code": 11, "run_id": null, "message": "run lock held"})
+        );
+
+        let reason = format!("maintenance window {}", "\u{1F600}".repeat(MAX_MESSAGE));
+        let text = refusal_message(Exit::MaintenanceWindow, Some("run"), &reason)?;
+        assert!(text.encode_utf16().count() <= MAX_MESSAGE);
+        let notice: Value = serde_json::from_str(&text)?;
+        assert_eq!(notice["exit_code"], 23);
+        assert_eq!(notice["run_id"], "run");
+        assert!(notice["message"].as_str().is_some_and(|message| {
+            message.starts_with("maintenance window ") && message.ends_with("...")
+        }));
+        Ok(())
+    }
 
     #[test]
     fn ids() {
@@ -244,6 +308,7 @@ mod tests {
             "host": "backup-host",
             "run_id": "run",
             "exit_code": 3,
+            "log": "runs/run/hodd.log",
             "artifacts": ["\u{1F600}".repeat(MAX_MESSAGE)],
             "errors": [ERROR_SUMMARY],
             "warnings": [],
@@ -257,6 +322,7 @@ mod tests {
         assert!(text.encode_utf16().count() <= MAX_MESSAGE);
         let notice: Value = serde_json::from_str(&text)?;
         assert_eq!(notice["status_file"], STATUS_PATH);
+        assert_eq!(notice["log"], "runs/run/hodd.log");
         assert_eq!(notice["host"], "backup-host");
         assert_eq!(notice["run_id"], "run");
         assert_eq!(notice["exit_code"], 3);

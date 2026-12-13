@@ -146,7 +146,8 @@ impl HookEnv {
 }
 
 /// Captures the environment for a worker spawn: the hook runtime allowlist, the
-/// proxy variables, Unix `TMPDIR`, and in hodd-test builds the worker seam controls.
+/// proxy variables, Unix `TMPDIR`, the TLS root overrides where supported, and in
+/// hodd-test builds the worker seam controls.
 pub(crate) fn worker_environment() -> Vec<(OsString, OsString)> {
     std::env::vars_os()
         .filter(|(name, _)| inherited_worker_env_name(name, seams::DRIVER))
@@ -168,8 +169,16 @@ const WORKER_PROXY_ENV: &[&str] = &[
     "no_proxy",
 ];
 
+// On Linux reqwest's platform verifier loads roots through rustls-native-certs, which
+// honours these overrides. The Windows verifier uses the platform trust store instead.
+// hodd builds only for Windows and Linux (the guard in platform.rs).
+const WORKER_USES_NATIVE_CERT_OVERRIDES: bool = cfg!(target_os = "linux");
+
 fn inherited_worker_env_name(name: &OsStr, driver: bool) -> bool {
     if inherited_hook_env_name(name) || (cfg!(unix) && name == "TMPDIR") {
+        return true;
+    }
+    if WORKER_USES_NATIVE_CERT_OVERRIDES && (name == "SSL_CERT_FILE" || name == "SSL_CERT_DIR") {
         return true;
     }
     let listed = |list: &[&str]| {
@@ -279,7 +288,7 @@ pub fn runs_on_interrupt(when: HookWhen) -> OnInterrupt {
     }
 }
 
-/// Parses a manifest for this run and requires absolute artifact paths inside a
+/// Parses a nonempty manifest for this run and requires absolute artifact paths inside a
 /// configured root (`roots`), so that every listed file can be in the snapshot. Each
 /// path is replaced by its archive key ([`hodd_source::artifact_key`]): the filesystem,
 /// not a guessed case rule, decides which root holds it and how it is spelled, so the
@@ -294,6 +303,9 @@ fn read_manifest(path: &Path, run_id: &str, roots: &Roots) -> Result<Vec<Artifac
             "manifest run_id `{}` is not this run (`{run_id}`)",
             m.run_id
         );
+    }
+    if m.files.is_empty() {
+        bail!("manifest must list at least one artifact");
     }
     m.files
         .into_iter()
@@ -488,7 +500,7 @@ pub fn run(
         };
         // A console close stops the hook here. The shared reap path cuts the reap at the
         // close deadline, just as it does for the worker.
-        let status = match child.supervise(stop, &reap, on_interrupt) {
+        let status = match child.supervise(stop, &reap, None, on_interrupt, || Ok(())) {
             ChildOutcome::Exited(status, _) => status,
             ChildOutcome::Stopped { reason, gone } => {
                 let error = match reason {
@@ -754,6 +766,38 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
                 .error
                 .context("hook has an error")?
                 .contains("outside every configured root")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn empty_manifest_fails_the_hook() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let empty = hook(
+            "empty",
+            r#"printf '{"run_id":"r1","files":[]}' > "$HODD_MANIFEST""#,
+            true,
+            10,
+        );
+        let outcome = run(
+            &empty,
+            "r1",
+            &RunDir::new(d.path().into()),
+            "",
+            limits(Duration::from_secs(10)),
+            Some(&roots()?),
+            &HookEnv::capture(),
+        )
+        .context("hook was interrupted")?;
+        assert!(!outcome.status.ok);
+        assert!(outcome.artifacts.is_empty());
+        assert!(
+            outcome
+                .status
+                .error
+                .context("hook has an error")?
+                .contains("manifest must list at least one artifact")
         );
         Ok(())
     }
@@ -1093,6 +1137,11 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         assert!(inherits("no_proxy", false));
         assert_eq!(inherits("Https_Proxy", false), cfg!(windows));
         assert!(!inherited_hook_env_name(OsStr::new("HTTPS_PROXY")));
+        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            assert_eq!(inherits(name, false), WORKER_USES_NATIVE_CERT_OVERRIDES);
+            assert!(!inherited_hook_env_name(OsStr::new(name)));
+        }
+        assert!(!inherits("ssl_cert_file", true));
         for name in [
             seams::FAKE_WORKER_HANG,
             seams::FAKE_WORKER_MARKER,
@@ -1106,6 +1155,10 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             seams::FAKE_VSS_LOG,
             "HODD_PASSWORD",
             "RESTIC_PASSWORD",
+            "RUST_LOG",
+            "RUST_BACKTRACE",
+            "LLVM_PROFILE_FILE",
+            "SSLKEYLOGFILE",
             ENV_HODD_RUN_ID,
         ] {
             assert!(!inherits(name, true));

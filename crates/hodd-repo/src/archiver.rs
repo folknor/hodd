@@ -140,7 +140,7 @@ pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
     /// The backend to write to.
     be: BE,
 
-    /// The backend to write to.
+    /// The repository index the parent walk reads parent trees through.
     index: &'a I,
 
     /// The `SnapshotFile` to write to.
@@ -334,18 +334,22 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // handle beginning and ending of trees
             let iter = TreeIterator::new(iter);
 
-            // use parent snapshot; a directory closed that was never opened breaks the
-            // walk's contract, so the backup stops rather than drop the entry
+            // Parent follows the walk before file reads. TreeArchiver follows the
+            // same markers after file reads, when it can assemble completed nodes.
+            // The ordered map preserves marker order, and FileArchiver only errors
+            // on file entries, so dropping those errors preserves marker balance.
             let parent_cancel = cancel.clone();
             let (parent, be, index) = (&mut self.parent, &self.be, self.index);
-            let iter = iter.map_while(move |item| {
-                parent.process(be, index, item).ok().or_else(|| {
-                    parent_cancel.fail(RusticError::new(
+            let iter = iter.map_while(move |item| match parent.process(be, index, item) {
+                Ok(item) => Some(item),
+                Err(err) => {
+                    parent_cancel.fail(RusticError::with_source(
                         ErrorKind::Internal,
                         "The backup walk closed a directory it had not opened.",
+                        err,
                     ));
                     None
-                })
+                }
             });
             let observer = cancel.observer();
             let iter = iter.map(move |item| Work::track(observer, Stage::Files, item, 0));

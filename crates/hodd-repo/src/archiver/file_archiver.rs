@@ -261,9 +261,13 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     ///
     /// The statistics of the archiver.
     ///
+    /// # Errors
+    ///
+    /// * If the backup stops while the packer finishes.
+    ///
     /// # Panics
     ///
-    /// * If the channel could not be dropped
+    /// * If the packer thread panicked. Finalization resumes that panic.
     pub(crate) fn finalize(self) -> RusticResult<PackerStats> {
         self.data_packer.finalize()
     }

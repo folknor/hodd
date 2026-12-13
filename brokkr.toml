@@ -222,3 +222,16 @@ except = ['^windows_core::link!\("(?:vssapi|ole32)\.dll" "system" fn ']
 pattern = '\blink!\s*\('
 require_live_paths = true
 message = "generate only VSS and COM entry points; take plain Win32 calls from windows-sys"
+
+# Production millisecond intervals need names. Test code can use literal timings.
+# Keep the constructor on the declaration line so textlint can see the owner.
+[[textlint]]
+name = "named-millisecond-duration"
+paths = ["crates/hodd/src/**/*.rs"]
+pattern = '\bDuration\s*::\s*from_millis\s*\('
+except = ['^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+[A-Z][A-Z0-9_]*\s*:\s*Duration\s*=\s*Duration\s*::\s*from_millis\s*\([^;]*\);\s*$']
+region = "code"
+multiline = true
+test_code = "skip"
+require_live_paths = true
+message = "name production millisecond durations in a const declaration"

@@ -110,8 +110,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
 /// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
 /// run reconciled later, the snapshot's own time. The report prints before the verdict.
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
-    let cfg = Config::load(path)?;
-    let st = crate::status::read(&cfg.status_file(&cfg.state))?;
+    let st = crate::status::read(&Config::locate_status(path)?)?;
     report::status(&st, json)?;
     let Some(max) = max_age else {
         return Ok(Exit::Ok);
@@ -175,14 +174,10 @@ fn freshness(
 /// Reads a new password from stdin or an interactive console and stores it using the
 /// configured password format. See `crate::password` for the Windows file protection.
 fn password_set(path: &Path) -> Result<Exit> {
-    let cfg = Config::load(path)?;
+    let (password_file, password_format) = Config::locate_password(path)?;
     let pw = crate::password::read_new()?;
-    crate::password::store(
-        &cfg.repository.password_file,
-        cfg.repository.password_format,
-        &pw,
-    )?;
-    log::info!("wrote {}", cfg.repository.password_file.display());
+    crate::password::store(&password_file, password_format, &pw)?;
+    log::info!("wrote {}", password_file.display());
     Ok(Exit::Ok)
 }
 
@@ -209,16 +204,17 @@ fn init(path: &Path) -> Result<Exit> {
 }
 
 fn snapshots(path: &Path, json: bool) -> Result<Exit> {
-    let cfg = Config::load(path)?;
+    let repository = Config::load_snapshot_repository(path)?;
     let pw = zeroize::Zeroizing::new(crate::password::load(
-        &cfg.repository.password_file,
-        cfg.repository.password_format,
+        &repository.password_file,
+        repository.password_format,
     )?);
+    // Listing can run alongside a backup or under another account. Leave its cache off.
     let repo = match crate::repo::open(
-        &cfg.repository.url,
-        &cfg.repository.options,
+        &repository.url,
+        &repository.options,
         &hodd_repo::Credentials::password(&*pw),
-        Some(cfg.state.cache()),
+        None,
         std::sync::Arc::new(hodd_repo::log_read_warning),
         None,
     ) {
@@ -259,11 +255,11 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
 fn vss_test(path: &Path, seams: &crate::worker::seams::VssSeams) -> Result<Exit> {
     let cfg = Config::load(path)?;
     // Installed before the set exists, so an interrupt cannot end the process with the
-    // set held. Read `requested()` before `done()`, which clears it.
+    // set held. `take()` ends the operation and reports a recorded interrupt in one
+    // atomic swap, so no interrupt is lost between the check and the reset.
     crate::interrupt::install();
     let result = vss_test_inner(&cfg, &*crate::vss::system(seams));
-    let interrupted = crate::interrupt::requested();
-    crate::interrupt::done();
+    let interrupted = crate::interrupt::take();
     if interrupted {
         if let Err(e) = &result {
             log::error!("{e:#}");
@@ -530,6 +526,35 @@ mod tests {
         assert_eq!(
             run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
             Exit::Ok.code()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_command_accepts_an_invalid_exclude() -> Result<()> {
+        let (_dir, config, status_file) = status_command_fixture()?;
+        let text = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            &config,
+            format!("{text}\n[exclude]\nlarger-than = 'invalid'\n"),
+        )?;
+        let Err(error) = Config::load(&config) else {
+            panic!("full config accepted an invalid exclude");
+        };
+        assert!(format!("{error:#}").contains("[exclude] larger-than"));
+        let status = crate::status::Status::new(
+            Some("test".into()),
+            "run".into(),
+            "started".into(),
+            "finished".into(),
+            0,
+            crate::status::Commit::Committed,
+        );
+        std::fs::write(status_file, serde_json::to_vec(&status)?)?;
+        assert_eq!(run_status_command(&config, None).code(), Exit::Ok.code());
+        assert_eq!(
+            run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
+            Exit::Stale.code()
         );
         Ok(())
     }

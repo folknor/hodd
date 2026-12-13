@@ -215,7 +215,6 @@ mod tests {
                 {
                     "name": w("volume1"),
                     "device": w(&device(1)),
-                    "skip_reason": "VolumeSkipped",
                     "mounts": [{
                         "folder": edge,
                         "child": 1,
@@ -225,7 +224,6 @@ mod tests {
                 {
                     "name": w("volume2"),
                     "device": w(&device(2)),
-                    "skip_reason": "VolumeSkipped",
                     "mounts": [],
                 },
             ],

@@ -77,9 +77,12 @@ With `manifest = true`, hodd requires a valid manifest for the run and checks it
 listed artifacts in the committed snapshot. If the hook or manifest fails under
 `on-failure = "warn"`, the backup can still commit, but it reports `partial`,
 skips `after-success` hooks, and does not advance `status --max-age` freshness. Such a
-snapshot carries the tag `hodd-manifest-failed`. Every hodd snapshot also carries `hodd`
-and `hodd-run=<run_id>`; `[backup] tags` adds your own, and config validation refuses
-`hodd-manifest-failed` and any `hodd-run=` tag there.
+snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run checked artifacts
+carries `hodd-artifact-checks`: if that run ended before reporting the checks, the next
+run finds the snapshot and records it as `partial`, since the checks were never reported.
+Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
+your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
+and any `hodd-run=` tag there.
 
 ## Set up
 
@@ -106,6 +109,10 @@ when VSS is enabled. The SQL hook takes real `COPY_ONLY` backups and updates the
 stage. A dry run updates `status.json` as the latest run and can bind an unbound
 local journal to the repository.
 
+Repository write verification is on when the stored repository config omits
+`extra_verify`: before publishing, hodd decrypts the prepared data, decompresses it when
+applicable, and checks it matches the original bytes.
+
 Keep a copy of the repository password off the server. Without it the backups cannot be
 read. `password set` refuses an empty password, surrounding whitespace and a leading UTF-8
 BOM, so the password you typed is the one the repository uses. To restore with restic, put
@@ -124,8 +131,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File ps\register-task.ps1 -At 20:00
 
 This registers a daily task running as SYSTEM, plus hodd's event log source. Re-run it
 after raising `max-runtime`; until then, backups refuse to start. Pick a start time whose
-allowance (`max-runtime` plus 30 minutes) ends before `no-start-after`; with the config
-above, 20:00 leaves room until 04:00 and 22:00 would be refused (exit 23).
+allowance ends before `no-start-after`. Use `hodd check-config --task-time-limit` to
+see the allowance in minutes, including hodd's margin.
 
 ## Check
 
@@ -137,8 +144,12 @@ above, 20:00 leaves room until 04:00 and 22:00 would be refused (exit 23).
 
 `--max-age` judges the last complete backup, even if a later attempt failed. It exits 30
 (stale) when the status records no complete backup or the last one is older, and 1 when it
-cannot judge: a missing or unreadable status file, a config that does not load, or a time
-in the future.
+cannot judge: a missing or unreadable status file, an unreadable config or invalid status
+location, or a malformed or future success time. `status` reads the status location from
+the config. `snapshots` reads the repository and password settings and lists snapshots
+with caching disabled. `password set` reads the password settings and checks the file
+against the state layout. These commands still require valid TOML and a supported config
+version, and can run while unrelated backup settings are under repair.
 
 ### Exit codes
 
@@ -157,12 +168,15 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 20 | `timeout` | `max-runtime` cut the run; `commit` in status says whether a snapshot landed |
 | 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
 | 22 | `vss_failed` | `vss = "required"` and the snapshot set failed |
-| 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (`max-runtime` rounded up to minutes, plus 30 minutes), or the system time zone could not be determined (checked after the run lock) |
+| 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (reported by `check-config --task-time-limit`), or the system time zone could not be determined (checked after the run lock) |
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
 
-A run refused before it starts (11, 23, a config that does not load) writes no status and
-no event. Every other backup publishes one event and gives after hooks its result as
+A run refused before the journal admits it (11, 23, a run directory that already exists)
+leaves the previous `status.json` in place. When `event-log` is enabled, hodd still
+records such a refusal as an event with its exit code and reason, as it does for every
+refusal after the configuration loads. A configuration that does not load goes to stderr
+only, since the event-log setting is not known yet. Every other backup publishes one event and gives after hooks its result as
 `HODD_RESULT`; both are fixed by how the backup settled, before status is written, so a
 status write that fails after the hooks ran exits 1 with the event 1002 while the hooks saw
 `ok`. A second interrupt ends the process at once with 130 on Unix and publishes nothing.
@@ -176,11 +190,15 @@ status write that fails after the hooks ran exits 1 with the event 1002 while th
 | `interrupted` | 1002 | 130 |
 
 Details of each run go to the configured status file (`status.json` by default) and, when
-`event-log` is enabled, the Application event log. An event too large for the log keeps
-the earliest diagnostic samples and says how many it omitted. Each run's full log,
+`event-log` is enabled, the Windows event log named by `event_log.log` in
+`check-config --json`. An event too large for the log keeps the earliest diagnostic
+samples and says how many it omitted. Each run's full log,
 every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,
-the run id on every line); only the newest run directories are kept. A run refused before
-it starts (lock held, `no-start-after`, a config that does not load) logs only to stderr.
+the run id on every line); only the newest run directories are kept. When hodd creates a
+run log, `status.json` gives its path in `log` (`null` when the log could not be created,
+in which case the details are on stderr). A run refused before its run log opens (lock
+held, `no-start-after`, a config that does not load) logs to stderr; the first two also
+send the refusal event described above when `event-log` is enabled.
 `-v` adds hodd's debug lines, `-vv` its trace lines.
 
 ## Restore
@@ -202,9 +220,9 @@ restic shows Windows paths as `/C/...`.
 hodd does not take repository locks yet, so `restic forget --prune` must never run while a
 backup does. Prune only inside the maintenance window, with rest-server stopped, after
 confirming no backup is still running. With `no-start-after` configured, hodd refuses to
-start when `max-runtime` rounded up to minutes plus 30 minutes would reach the window, but
-that is an admission check, not a guarantee: synchronous work in flight when `max-runtime`
-expires can outlast the allowance. `restic check` verifies the repository.
+start when the allowance reported by `check-config --task-time-limit` would reach the
+window. Synchronous work in flight when `max-runtime` expires can outlast the allowance.
+`restic check` verifies the repository.
 
 ## Upgrade
 
@@ -214,16 +232,20 @@ There is no service. Replace `hodd.exe` while no backup is running, then run
 ## Testing on Windows
 
 Once the workflow is on the default branch, start it with
-`gh workflow run windows.yml`. Use `-f sql=true` to also install SQL Server 2022
-Express and test the SQL hook and VSS writer. The workflow pins `windows-2022`
+`gh workflow run windows.yml`. The Windows end-to-end job backs up to an append-only
+rest-server, checks the repository data with stock restic, and restores a fixture with
+long Unicode paths, links and NTFS metadata. Use `-f sql=true` to also install SQL Server
+2022 Express: that job verifies that the required SqlServerWriter completes a VSS backup,
+checks the SQL repository with stock restic, and restores the hook's native `COPY_ONLY`
+backup for `DBCC CHECKDB`. The workflow pins `windows-2022`
 to keep the Windows Server version stable across runner label migrations.
 Download `hodd-x86_64-pc-windows-msvc` and `windows-logs` from the run. The SQL
 job publishes `windows-sql-logs`.
 
 On a real server, use elevated PowerShell 7.2 or later. The default run checks
-the config as your account and as SYSTEM, where it also lists snapshots to prove SYSTEM
-can decrypt the password file and reach the repository, then prints the diagnostic zip
-path.
+the config as your account and as SYSTEM. The SYSTEM check decrypts the password file
+and reads snapshots from the repository with caching disabled. The script prints the
+diagnostic zip path.
 
 ```powershell
 .\ps\server-smoke.ps1 -Exe $h -Config $c

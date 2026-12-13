@@ -344,14 +344,15 @@ impl Packer {
         compressors: usize,
     ) -> Self {
         let aborted = Arc::new(AtomicBool::new(false));
-        let raw_packer = RwLock::new(RawPacker::new(
+        let mut raw_packer = RawPacker::new(
             be.clone(),
             blob_type,
             indexer,
             pack_sizer,
             aborted.clone(),
             cancel.clone(),
-        ));
+        );
+        let admitted_ids = raw_packer.basic.ids.clone();
 
         let (tx, rx) = sync_channel(0);
         let thread_aborted = aborted.clone();
@@ -374,10 +375,10 @@ impl Packer {
                     // An early skip before compression. `add_raw` makes the decision;
                     // a blob admitted after this check is dropped there.
                     .filter(|(_, id)| {
-                        !raw_packer
+                        !admitted_ids
                             .read()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .has(id)
+                            .contains(id)
                     });
                 let iter = pipeline.readahead(iter);
                 let iter = iter.map(|item: (Bytes, BlobId)| {
@@ -406,8 +407,6 @@ impl Packer {
                     }
                     let (data, id, data_len, ul) = item?;
                     raw_packer
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
                         .add_raw(data.into(), &id, data_len, ul)
                         .map_err(|err| {
                             cancel.fail(err);
@@ -418,9 +417,6 @@ impl Packer {
             if let Some(observer) = cancel.observer() {
                 observer.joined(stage);
             }
-            let mut raw_packer = raw_packer
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner);
             if aborted.load(Ordering::SeqCst) {
                 // Drop joins the writer and discards the unfinished pack.
                 return Ok(PackerStats::default());
@@ -516,7 +512,7 @@ impl Drop for Packer {
     }
 }
 
-// TODO: add documentation!
+/// What one packer added in a backup, applied to the snapshot summary per blob type.
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct PackerStats {
     /// The number of blobs added
@@ -705,10 +701,6 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             .is_some_and(|writer| writer.send((file, id, index)));
         if sent { Ok(()) } else { self.writer_gone() }
     }
-
-    fn has(&self, id: &BlobId) -> bool {
-        self.basic.has(id)
-    }
 }
 
 /// The `BasicPacker` is responsible for packing blobs into pack files. It is a basic version providing the functionality without any I/O or encryption involved
@@ -734,7 +726,9 @@ pub(crate) struct BasicPacker {
     /// write stops the backup, and a dropped packer means the backup is not committed.
     /// The set is per packer, so per blob type; the index looks blobs up by type and id,
     /// and a data blob whose bytes equal a tree blob's must still be stored as data.
-    ids: HashSet<BlobId>,
+    /// Only the filter reads this concurrently. The consumer alone admits ids, and
+    /// pack assembly, hashing and queue sends never hold the ids lock.
+    ids: Arc<RwLock<HashSet<BlobId>>>,
     /// The pack sizer
     pack_sizer: PackSizer,
     /// The packer stats
@@ -756,7 +750,7 @@ impl BasicPacker {
             count: 0,
             created: Instant::now(),
             index: IndexPack::default(),
-            ids: HashSet::new(),
+            ids: Arc::default(),
             pack_sizer,
             stats: PackerStats::default(),
         }
@@ -830,7 +824,11 @@ impl BasicPacker {
         self.index
             .add(*id, self.blob_type, offset, len, uncompressed_length);
         self.count += 1;
-        let _ = self.ids.insert(*id);
+        let _ = self
+            .ids
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(*id);
 
         Ok(true)
     }
@@ -901,11 +899,16 @@ impl BasicPacker {
 
     /// Whether this packer admitted `id` in this backup.
     pub fn has(&self, id: &BlobId) -> bool {
-        self.ids.contains(id)
+        self.ids
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 }
 
-// TODO: add documentation
+/// Writes finished packs of one blob type to the backend and hands their index entries
+/// to the shared indexer.
+///
 /// # Type Parameters
 ///
 /// * `BE` - The backend type.
@@ -920,7 +923,12 @@ pub(crate) struct FileWriterHandle<BE: DecryptWriteBackend> {
 }
 
 impl<BE: DecryptWriteBackend> FileWriterHandle<BE> {
-    // TODO: add documentation
+    /// Writes one pack under `id` and returns its index entry with the id and write time
+    /// set.
+    ///
+    /// # Errors
+    ///
+    /// * If the backend write fails.
     fn process(&self, load: (BytesList, PackId, IndexPack)) -> RusticResult<IndexPack> {
         let (file, id, mut index) = load;
         index.id = id;
@@ -1625,6 +1633,26 @@ mod tests {
                 Ok(PackEvent::Offered)
             ));
         }
+        // With the consumer stuck in the send, the input filter can still skip
+        // duplicates. Send more than the input handoffs alone can hold.
+        std::thread::scope(|scope| {
+            let (skipped, wait_for_skips) = channel();
+            let packer = &packer;
+            let producer = scope.spawn(move || {
+                let (data, _) = blob(0, 2000);
+                for _ in 0..4 {
+                    packer.add(data.clone(), first).unwrap();
+                }
+                skipped.send(()).unwrap();
+            });
+            let result = wait_for_skips.recv_timeout(TEST_TIMEOUT / 2);
+            if result.is_err() {
+                // Unblock the writer before the scope joins the producer.
+                _ = release.send(());
+            }
+            producer.join().unwrap();
+            result.unwrap();
+        });
         assert_eq!(store.done(), 0);
         drop_while_writing(packer, &release);
         assert_eq!(store.done(), 1, "drop must finish the admitted write");

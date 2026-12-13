@@ -1,5 +1,5 @@
 # Registers the scheduled task that runs `hodd backup` as SYSTEM, and hodd's event log
-# source in the Application log. Run elevated in PowerShell 7.2 or later. Idempotent:
+# source in the log reported by hodd. Run elevated in PowerShell 7.2 or later. Idempotent:
 # re-running replaces the task with the given settings.
 #
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 20:00
@@ -13,7 +13,7 @@
 # - MultipleInstancesPolicy IgnoreNew: a run still going is never doubled;
 # - StartWhenAvailable off: a missed start is not caught up later, where it could land in
 #   the maintenance window;
-# - ExecutionTimeLimit = max-runtime + 30 min: the outer backstop. Task Scheduler then ends
+# - ExecutionTimeLimit from hodd check-config: the outer backstop. Task Scheduler then ends
 #   hodd without notice; the job object takes the worker with it and the next run
 #   reconciles the journal. The limit is fixed at registration and also passed to `backup`
 #   as --task-time-limit-minutes; a run whose config needs more refuses to start (fatal
@@ -21,7 +21,9 @@
 #   needed). Lowering max-runtime leaves the old, looser backstop in place;
 # - battery conditions off.
 #
-# Unproven until run on Windows.
+# The Windows end-to-end checks (scripts/windows-e2e.ps1) register the task with this script
+# and run it as SYSTEM. Their time-limit backstop case, where Task Scheduler ends the run
+# and the next timed trigger still starts, needs a Windows run to prove it.
 
 #Requires -Version 7.2
 #Requires -RunAsAdministrator
@@ -30,7 +32,7 @@ param(
     # Daily start time (local).
     [Parameter(Mandatory = $true)][string]$At,
     [string]$Exe = 'C:\Program Files\hodd\hodd.exe',
-    [string]$Config = 'C:\ProgramData\hodd\hodd.toml',
+    [string]$Config = '',
     [string]$TaskName = 'hodd backup',
     [string]$TaskPath = '\hodd\',
     # Overrides the runtime used to calculate the task limit only (at least the configured max-runtime).
@@ -69,21 +71,31 @@ function Quote-WindowsCommandLineArgument([string]$Argument) {
 $exeFile = Get-Item -LiteralPath $Exe -Force
 if ($exeFile -isnot [System.IO.FileInfo]) { throw "hodd is not a file: $Exe" }
 $Exe = $exeFile.FullName
-$configFile = Get-Item -LiteralPath $Config -Force
-if ($configFile -isnot [System.IO.FileInfo]) { throw "config is not a file: $Config" }
-$Config = $configFile.FullName
 
 function Invoke-ConfigProbe([string]$Label, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "hodd check-config $Label failed ($LASTEXITCODE)" }
 }
 
-# Validate the config and ask hodd for the complete Task Scheduler limit.
-$checkArgs = @('check-config', '--config', $Config, '--task-time-limit')
-if ($MaxRuntime -ne '') {
-    $checkArgs += "--task-max-runtime=$MaxRuntime"
+# With no explicit config, let hodd select its default. Use the absolute path it
+# reports when registering the task, which runs with a different working directory.
+$checkArgs = @('check-config', '--json')
+if ($PSBoundParameters.ContainsKey('Config')) {
+    $configFile = Get-Item -LiteralPath $Config -Force
+    if ($configFile -isnot [System.IO.FileInfo]) { throw "config is not a file: $Config" }
+    $checkArgs += @('--config', $configFile.FullName)
 }
-$limitOutput = Invoke-ConfigProbe 'task-time-limit' $checkArgs
+$json = Invoke-ConfigProbe 'json' $checkArgs
+$effective = ConvertFrom-Json -InputObject ($json -join [Environment]::NewLine)
+$Config = [string]$effective.config
+if ([string]::IsNullOrWhiteSpace($Config)) { throw 'hodd check-config did not return a config path' }
+
+$limitOutput = $effective.task_time_limit_minutes
+if ($MaxRuntime -ne '') {
+    $limitOutput = Invoke-ConfigProbe 'task-time-limit' @(
+        'check-config', '--config', $Config, '--task-time-limit', "--task-max-runtime=$MaxRuntime"
+    )
+}
 
 $limitMinutes = 0
 if (-not [int]::TryParse([string]$limitOutput, [System.Globalization.NumberStyles]::None,
@@ -114,20 +126,21 @@ $settings.StartWhenAvailable = $false
 # for every event id is the insertion string, so hodd's status JSON shows up as the
 # message. That file lives in the PowerShell installation; if an upgrade moves it, the
 # Event Viewer shows "description cannot be found" until the source is re-created.
-# The source name comes from hodd itself so the two cannot drift apart.
-$sourceOutput = Invoke-ConfigProbe 'event-source' @('check-config', '--config', $Config, '--event-source')
-$source = ([string]$sourceOutput).Trim()
-if ($source -eq '') { throw 'hodd check-config did not return an event source name' }
+$source = [string]$effective.event_log.source
+$expectedLog = [string]$effective.event_log.log
+if ([string]::IsNullOrWhiteSpace($source) -or [string]::IsNullOrWhiteSpace($expectedLog)) {
+    throw 'hodd check-config did not return an event source and log name'
+}
 if ([System.Diagnostics.EventLog]::SourceExists($source)) {
-    # A source belongs to exactly one log; hodd writes to Application. A source of the same
-    # name under another log would take hodd's events there, so refuse rather than guess.
+    # A source belongs to exactly one log. An existing registration controls where
+    # hodd's events go, so a mismatched log requires correcting the registration.
     $log = [System.Diagnostics.EventLog]::LogNameFromSourceName($source, '.')
-    if ($log -ne 'Application') {
-        throw "event source $source is registered under the $log log, not Application; remove it ([System.Diagnostics.EventLog]::DeleteEventSource('$source')) and re-run"
+    if ($log -ne $expectedLog) {
+        throw "event source $source is registered under $log, expected $expectedLog; remove it ([System.Diagnostics.EventLog]::DeleteEventSource('$source')) and re-run"
     }
 } else {
-    [System.Diagnostics.EventLog]::CreateEventSource($source, 'Application')
-    Write-Host "registered event source $source (Application log)"
+    [System.Diagnostics.EventLog]::CreateEventSource($source, $expectedLog)
+    Write-Host "registered event source $source ($expectedLog log)"
 }
 
 Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `

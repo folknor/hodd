@@ -1,8 +1,9 @@
 //! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive_with_parent_outcome`.
 //!
-//! Iterator contract (hodd-repo `archiver/tree.rs`, `archiver/parent.rs`): depth-first,
-//! each subtree contiguous, a directory before its descendants, logical paths unique,
-//! siblings in `Path` order. Roots are sorted and non-overlapping ([`crate::roots`]).
+//! Iterator contract (hodd-repo `ReadSource::entries`): depth-first, each subtree
+//! contiguous, a directory before its descendants, logical paths unique. The contract
+//! leaves sibling order free; this source emits siblings in `Path` order. Roots are
+//! sorted and non-overlapping ([`crate::roots`]).
 //!
 //! Original paths control excludes, tree placement and scan diagnostics. Read paths are
 //! resolved for roots and verified mount crossings. Ordinary directories stay on the

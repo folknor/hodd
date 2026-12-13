@@ -31,7 +31,9 @@ use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
-use crate::protocol::tags::{HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of, run_tag};
+use crate::protocol::tags::{
+    ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of, run_tag,
+};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
 use crate::state::StateDir;
@@ -168,6 +170,7 @@ struct Run<'a> {
     hook_env: hooks::HookEnv,
     args: Args,
     run_id: String,
+    log: Option<String>,
     /// The snapshot host, resolved once after the journal records the start so a lookup
     /// failure ends the run through `finish` like any other; `None` when it failed.
     host: Option<String>,
@@ -416,7 +419,7 @@ enum OpenLog {
 }
 
 /// Creates the run's directory and its log, and copies the logger's lines into it.
-fn open_run_log(state: &StateDir, run_id: &str) -> Result<(), OpenLog> {
+fn open_run_log(state: &StateDir, run_id: &str) -> Result<String, OpenLog> {
     let dir = state.run(run_id);
     match dir.create() {
         Ok(()) => {}
@@ -435,13 +438,25 @@ fn open_run_log(state: &StateDir, run_id: &str) -> Result<(), OpenLog> {
         .open(&path)
         .map_err(|e| OpenLog::Failed(format!("no run log: creating {}: {e}", path.display())))?;
     crate::logging::attach_file(file);
-    Ok(())
+    Ok(path.display().to_string())
 }
 
 pub fn backup(cfg: &Config, args: Args) -> Exit {
     interrupt::install();
     let exit = backup_inner(cfg, args);
-    interrupt::done();
+    interrupt::take();
+    exit
+}
+
+/// Refusals before journal admission preserve the previous report. The event is
+/// independent of the state directory and can report failures opening it.
+fn refuse(cfg: &Config, exit: Exit, run_id: Option<&str>, reason: &str) -> Exit {
+    log::error!("{reason}");
+    if cfg.event_log
+        && let Err(err) = crate::eventlog::write_refusal(exit, run_id, reason)
+    {
+        log::error!("writing the event log entry: {err}");
+    }
     exit
 }
 
@@ -459,19 +474,26 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     let mut lock = match lock::acquire(&cfg.state) {
         Ok(Some(l)) => l,
         Ok(None) => {
-            log::error!("another hodd run holds {}", cfg.state.lock_file().display());
-            return Exit::Locked;
+            return refuse(
+                cfg,
+                Exit::Locked,
+                None,
+                &format!("another hodd run holds {}", cfg.state.lock_file().display()),
+            );
         }
         Err(e) => {
-            log::error!("{e:#}");
-            return Exit::Fatal;
+            return refuse(cfg, Exit::Fatal, None, &format!("{e:#}"));
         }
     };
     let run_id = match RunId::random() {
         Ok(id) => id.to_string(),
         Err(err) => {
-            log::error!("could not generate a run ID: {err}");
-            return Exit::Fatal;
+            return refuse(
+                cfg,
+                Exit::Fatal,
+                None,
+                &format!("could not generate a run ID: {err}"),
+            );
         }
     };
     // From here every line carries the run, the refusals before the run log included.
@@ -480,8 +502,12 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // opening the run log and writing the journal cannot move the deadline later.
     let start = Instant::now();
     let Some(deadline) = start.checked_add(cfg.max_runtime) else {
-        log::error!("max-runtime exceeds the supported monotonic deadline");
-        return Exit::Fatal;
+        return refuse(
+            cfg,
+            Exit::Fatal,
+            Some(&run_id),
+            "max-runtime exceeds the supported monotonic deadline",
+        );
     };
     #[expect(
         clippy::disallowed_methods,
@@ -492,10 +518,14 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         let zone = match TimeZone::try_system() {
             Ok(zone) => zone,
             Err(e) => {
-                log::error!(
-                    "refusing to start: cannot evaluate no-start-after without the system time zone: {e}"
+                return refuse(
+                    cfg,
+                    Exit::MaintenanceWindow,
+                    Some(&run_id),
+                    &format!(
+                        "refusing to start: cannot evaluate no-start-after without the system time zone: {e}"
+                    ),
                 );
-                return Exit::MaintenanceWindow;
             }
         };
         let now = started.to_zoned_datetime(zone);
@@ -504,24 +534,31 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         let allowance = Duration::from_secs(task_time_limit_minutes(cfg.max_runtime) * 60);
         log::info!("evaluating no-start-after at {now}");
         if w.intersects(&now, allowance) {
-            log::error!(
-                "refusing to start at {now}: the {allowance:?} allowance reaches the maintenance window ({w})"
+            return refuse(
+                cfg,
+                Exit::MaintenanceWindow,
+                Some(&run_id),
+                &format!(
+                    "refusing to start at {now}: the {allowance:?} allowance reaches the maintenance window ({w})"
+                ),
             );
-            return Exit::MaintenanceWindow;
         }
     }
     // Every state path of the run comes from the lock's resolved directory.
     let state = lock.state().clone();
-    // The run log starts here: the refusals above (lock, run id, window) reach stderr
-    // only, and every attempt past them, including those that publish a refusal, has one.
-    let log_warning = match open_run_log(&state, &run_id) {
-        Ok(()) => None,
+    // Open the run log before journal admission so it also covers refusals that publish
+    // status. A log creation failure is reported with the run's other warnings.
+    let (log, log_warning) = match open_run_log(&state, &run_id) {
+        Ok(path) => (Some(path), None),
         Err(OpenLog::Taken(e)) => {
-            log::error!("run directory already exists, not reusing it: {e}");
-            return Exit::Fatal;
+            return refuse(
+                cfg,
+                Exit::Fatal,
+                Some(&run_id),
+                &format!("run directory already exists, not reusing it: {e}"),
+            );
         }
-        // Logged with the run's other warnings once diagnostics exist.
-        Err(OpenLog::Failed(warning)) => Some(warning),
+        Err(OpenLog::Failed(warning)) => (None, Some(warning)),
     };
     let mut journal = Journal::new(&mut lock);
     let start_error = journal.append(&Entry::new(&run_id, State::Started)).err();
@@ -574,6 +611,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         cfg,
         args,
         run_id,
+        log,
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
@@ -658,7 +696,7 @@ impl Run<'_> {
     }
 
     fn deadline_before(&mut self, step: &str) -> Exit {
-        self.diagnostics.stopped(format!(
+        self.diagnostics.error(format!(
             "worker deadline expired before {step} ({}s max-runtime with {}s reserved for cleanup)",
             self.cfg.max_runtime.as_secs(),
             self.cfg.cleanup_budget.as_secs()
@@ -748,7 +786,7 @@ impl Run<'_> {
         // This is the run's only password open: the worker opens with the master key it
         // recovers, so every key derivation of the run happens here (one per candidate key
         // file the search tries) and passed-over keys are reported once.
-        let listed = crate::repo::open(
+        let listed = crate::repo::open_typed(
             &cfg.repository.url,
             &cfg.repository.options,
             &hodd_repo::Credentials::password(&*password),
@@ -756,6 +794,7 @@ impl Run<'_> {
             read_warnings,
             Some(budget.clone()),
         )
+        .map_err(crate::repo::OpenError::into_report)
         .map(|repo| {
             // Taken before anything else can fail, so it reaches status whatever follows.
             if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
@@ -853,7 +892,7 @@ impl Run<'_> {
             Hooks::Done => {}
             Hooks::Abort => return Exit::HookAbort,
             Hooks::Deadline(name) => {
-                self.diagnostics.stopped(format!(
+                self.diagnostics.error(format!(
                     "worker deadline expired during before-snapshot hook {name} ({}s max-runtime with {}s reserved for cleanup)",
                     self.cfg.max_runtime.as_secs(),
                     self.cfg.cleanup_budget.as_secs()
@@ -873,6 +912,9 @@ impl Run<'_> {
         let mut tags = vec![HODD_TAG.to_string(), run_tag(&self.run_id)];
         if self.manifest_failed {
             tags.push(MANIFEST_FAILURE_TAG.to_string());
+        }
+        if !self.artifacts.is_empty() {
+            tags.push(ARTIFACT_CHECKS_TAG.to_string());
         }
         // Config validation refuses reserved tags through `protocol::tags::is_reserved`;
         // this filter only keeps `hodd` from being listed twice.
@@ -915,7 +957,7 @@ impl Run<'_> {
     }
 
     fn interrupted(&mut self) -> Exit {
-        self.diagnostics.stopped("interrupted".into());
+        self.diagnostics.error("interrupted".into());
         Exit::Interrupted
     }
 
@@ -1162,7 +1204,9 @@ impl Run<'_> {
     /// A run not found is `not` only if the listing is complete; otherwise its snapshot
     /// may be one of the unreadable files, and it stays unresolved. A match supplies
     /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
-    /// verification is not replayed during reconciliation.
+    /// verification is not replayed: a snapshot whose job carried artifact checks
+    /// ([`ARTIFACT_CHECKS_TAG`]) reconciles as partial, since only the worker's final
+    /// result, which this run never recorded, says whether they passed.
     fn reconcile(&mut self, listing: &SnapshotListing) {
         let snaps = &listing.snapshots;
         let open: Vec<String> = self
@@ -1185,6 +1229,7 @@ impl Run<'_> {
                             if sum.error_count == 0
                                 && sum.unrepaired_trees == 0
                                 && !s.tags.contains(MANIFEST_FAILURE_TAG)
+                                && !s.tags.contains(ARTIFACT_CHECKS_TAG)
                                 && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
                         {
                             Quality::Complete
@@ -1446,7 +1491,7 @@ impl Run<'_> {
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
         let stop_at = self.soft_bound();
-        let outcome = child.supervise_with_output(stop_at, &reap, Some(&output), || {
+        let outcome = child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
             self.drain(&rx, &mut started, &mut fatal);
             if let Ok(Err(err)) = handoff.try_recv() {
                 return Err(io::Error::new(
@@ -1554,7 +1599,7 @@ impl Run<'_> {
         }
         let r = match settled.ending {
             Ending::Stopped(Stop::Deadline) => {
-                self.diagnostics.stopped(format!(
+                self.diagnostics.error(format!(
                     "worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
                     self.start.elapsed().as_secs(),
                     self.cfg.max_runtime.as_secs(),
@@ -1744,6 +1789,7 @@ impl Run<'_> {
             exit.code(),
             self.commit,
         );
+        st.log = self.log;
         st.quality = self.quality;
         st.cleanup = self.cleanup;
         st.snapshot_id = self.snapshot_id;
@@ -1764,6 +1810,8 @@ impl Run<'_> {
             [id] => Some(id.clone()),
             _ => None,
         };
+        // A failed status write leaves the run without its report. Log it as an error
+        // and include it in the event even though it cannot reach the status file.
         let json = match status::write(&self.cfg.status_file(&self.state), &st) {
             Ok(json) => self.cfg.event_log.then_some(Ok(json)),
             Err(err) => {
@@ -1800,7 +1848,9 @@ impl Run<'_> {
             }
         }
         // Housekeeping after the outcome is published: it may be slow or fail, and
-        // neither changes how the run ended.
+        // neither changes how the run ended. Compaction failures are warnings in the
+        // log because the outcome has already been published. Journal temporary cleanup
+        // logs its own leftover removal failures and returns explicit discard failures.
         if self.journal_intact
             && let Err(err) = self
                 .journal
@@ -1928,12 +1978,6 @@ mod diagnostics {
             self.errors.push(message);
         }
 
-        /// A controlled stop is a warning in the log and a failure in run status.
-        pub(super) fn stopped(&mut self, message: String) {
-            log::warn!("{message}");
-            self.errors.push(message);
-        }
-
         pub(super) fn warn(&mut self, message: String) {
             log::warn!("{message}");
             if self.warnings.len() < MAX_WARNINGS {
@@ -1985,20 +2029,24 @@ mod diagnostics {
             worker_errors: Vec<String>,
             omitted_errors: u64,
         ) -> Tail {
+            let details = if status.log.is_some() {
+                "See the run log for details."
+            } else {
+                "See stderr for details."
+            };
             status.errors = self.errors;
-            // The worker already logged the individual file errors.
+            // The worker owns logging individual file errors, including those omitted
+            // here. Their log level is set at the source in the worker.
             status.errors.extend(worker_errors);
             if omitted_errors > 0 {
-                let message = format!(
-                    "{omitted_errors} more file errors not shown. See the run log for details."
-                );
+                let message = format!("{omitted_errors} more file errors not shown. {details}");
                 log::error!("{message}");
                 status.errors.push(message);
             }
             let samples = self.warnings.len();
             if self.omitted_warnings > 0 {
                 self.warnings.push(format!(
-                    "{} more warnings not shown. See the run log for details.",
+                    "{} more warnings not shown. {details}",
                     self.omitted_warnings
                 ));
             }
@@ -2010,13 +2058,13 @@ mod diagnostics {
             }
             if self.cache_write_failures > 0 {
                 self.warnings.push(format!(
-                    "Repository cache write failures: {}. See the run log for details.",
+                    "Repository cache write failures: {}. {details}",
                     self.cache_write_failures
                 ));
             }
             if self.rest_retries > 0 {
                 self.warnings.push(format!(
-                    "Repository REST retries scheduled: {}. See the run log for details.",
+                    "Repository REST retries scheduled: {}. {details}",
                     self.rest_retries
                 ));
             }
@@ -2108,6 +2156,7 @@ mod tests {
             0,
             Commit::Not,
         );
+        st.log = Some("runs/r/hodd.log".into());
         d.write_status(&mut st, Vec::new(), 0);
         assert_eq!(st.warnings.len(), diagnostics::MAX_WARNINGS + 2);
         assert_eq!(
@@ -2144,15 +2193,16 @@ mod tests {
             0,
             Commit::Not,
         );
-        d.write_status(&mut st, Vec::new(), 0);
+        d.write_status(&mut st, Vec::new(), 2);
+        assert_eq!(
+            st.errors,
+            ["2 more file errors not shown. See stderr for details."]
+        );
         let n = diagnostics::MAX_WARNINGS + 3;
         assert_eq!(st.warnings[diagnostics::MAX_WARNINGS - 1], "r1");
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS],
-            format!(
-                "{} more warnings not shown. See the run log for details.",
-                n - 2
-            )
+            format!("{} more warnings not shown. See stderr for details.", n - 2)
         );
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS + 1],
@@ -2160,9 +2210,12 @@ mod tests {
         );
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS + 2],
-            format!("Repository cache write failures: {n}. See the run log for details.")
+            format!("Repository cache write failures: {n}. See stderr for details.")
         );
-        assert!(st.warnings[diagnostics::MAX_WARNINGS + 3].contains(&format!(": {n}.")));
+        assert_eq!(
+            st.warnings[diagnostics::MAX_WARNINGS + 3],
+            format!("Repository REST retries scheduled: {n}. See stderr for details.")
+        );
     }
 
     /// A worker that exited on its own and was read to the end.

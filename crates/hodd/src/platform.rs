@@ -13,6 +13,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(not(any(target_os = "linux", windows)))]
+compile_error!("hodd supports only Windows and Linux");
+
 use std::io;
 use std::path::Path;
 #[cfg(not(windows))]
@@ -20,9 +23,11 @@ use std::process::Command;
 use std::process::ExitStatus;
 #[cfg(not(windows))]
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::deadline::{Cutoff, Deadline};
+use crate::interrupt;
 
 #[cfg(windows)]
 use self::win::{Child, Group};
@@ -208,25 +213,10 @@ impl ContainedChild {
         terminate_and_reap(&mut self.child, reap, watch)
     }
 
-    /// Waits for process exit, interrupt (per `on_interrupt`) or deadline, then stops the
-    /// child as [`supervise_with_output`](Self::supervise_with_output) does.
-    pub fn supervise(self, stop: Deadline, reap: &Reap, on_interrupt: OnInterrupt) -> ChildOutcome {
-        self.supervise_inner(stop, reap, None, on_interrupt, || Ok(()))
-    }
-
-    /// Waits for process exit, interrupt, output, or deadline. The group is killed
-    /// before the exit status is collected, so its Unix group id is still pinned.
-    pub fn supervise_with_output(
-        self,
-        stop: Deadline,
-        reap: &Reap,
-        output: Option<&Wake>,
-        drain: impl FnMut() -> io::Result<()>,
-    ) -> ChildOutcome {
-        self.supervise_inner(stop, reap, output, OnInterrupt::Stop, drain)
-    }
-
-    fn supervise_inner(
+    /// Waits for process exit, interrupt (per `on_interrupt`), output, or deadline.
+    /// The group is killed before collecting the exit status, while the Linux group
+    /// id is still pinned.
+    pub fn supervise(
         mut self,
         stop: Deadline,
         reap: &Reap,
@@ -277,7 +267,7 @@ impl ContainedChild {
                 Ok(remaining) => remaining,
                 Err(cutoff) => break ChildStop::Deadline(cutoff),
             };
-            if on_interrupt == OnInterrupt::Stop && interrupt_requested() {
+            if on_interrupt == OnInterrupt::Stop && interrupt::requested() {
                 break ChildStop::Interrupt;
             }
             if let Err(error) = drained.and_then(|()| wait_ready(Some(&watch), output, remaining)) {
@@ -291,7 +281,7 @@ impl ContainedChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for ContainedChild {
     fn drop(&mut self) {
         // Stop and supervision disarm the group before reaping. On an early drop,
@@ -343,13 +333,13 @@ fn terminate_and_reap(
 }
 
 /// A coalescing, nonblocking wakeup. Producers publish their state before notifying.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub struct Wake {
     read: std::os::unix::net::UnixStream,
     write: std::os::unix::net::UnixStream,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Wake {
     pub fn new() -> io::Result<Self> {
         let (read, write) = std::os::unix::net::UnixStream::pair()?;
@@ -364,7 +354,8 @@ impl Wake {
         loop {
             // SAFETY: live socket and a readable byte. write is async-signal-safe.
             if unsafe { libc::write(self.write.as_raw_fd(), (&raw const byte).cast(), 1) } >= 0
-                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                // SAFETY: errno points to this thread's errno storage.
+                || unsafe { *libc::__errno_location() } != libc::EINTR
             {
                 // A full socket already has a pending wakeup.
                 return;
@@ -385,10 +376,21 @@ pub struct Wake(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl Wake {
     pub fn new() -> io::Result<Self> {
+        Self::event(false)
+    }
+
+    fn event(manual_reset: bool) -> io::Result<Self> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::CreateEventW;
-        // SAFETY: creates an unnamed, non-inheritable, auto-reset event.
-        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        // SAFETY: creates an unnamed, non-inheritable, initially unsignalled event.
+        let handle = unsafe {
+            CreateEventW(
+                std::ptr::null(),
+                i32::from(manual_reset),
+                0,
+                std::ptr::null(),
+            )
+        };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -403,17 +405,84 @@ impl Wake {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-pub struct Wake;
+// The supervisor thread is the sole consumer across child and output waits.
+// Handlers can still be in flight after deregistration, so keep both wakes alive.
+static INTERRUPT_WAKE: OnceLock<Wake> = OnceLock::new();
 
-#[cfg(not(any(unix, windows)))]
-impl Wake {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self)
+// Repository file readers can retry concurrently. Leave this wake signalled for
+// all of them until the interruptible operation ends.
+static RETRY_WAKE: OnceLock<Wake> = OnceLock::new();
+
+pub(crate) fn init_interrupt_wake() -> io::Result<()> {
+    if INTERRUPT_WAKE.get().is_none() {
+        _ = INTERRUPT_WAKE.set(Wake::new()?);
     }
-
-    pub fn notify(&self) {}
+    if RETRY_WAKE.get().is_none() {
+        #[cfg(target_os = "linux")]
+        let wake = Wake::new()?;
+        #[cfg(windows)]
+        let wake = Wake::event(true)?;
+        _ = RETRY_WAKE.set(wake);
+    }
+    reset_retry_wake()
 }
+
+/// Unsignals the broadcast retry wake. An operation that ends after an interrupt
+/// must not leave it signalled, or a later retry backoff would return at once and spin.
+pub(crate) fn reset_retry_wake() -> io::Result<()> {
+    if let Some(wake) = RETRY_WAKE.get() {
+        #[cfg(target_os = "linux")]
+        wake.clear();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Threading::ResetEvent;
+            // SAFETY: the manual-reset event is live.
+            if unsafe { ResetEvent(wake.0.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Linux signal handler may call this after the wakes have been initialized.
+pub(crate) fn notify_interrupt() {
+    if let Some(wake) = INTERRUPT_WAKE.get() {
+        wake.notify();
+    }
+    if let Some(wake) = RETRY_WAKE.get() {
+        wake.notify();
+    }
+}
+
+/// Waits for the broadcast interrupt wake without consuming it.
+pub(crate) fn wait_for_interrupt(remaining: Duration) -> io::Result<()> {
+    let Some(wake) = RETRY_WAKE.get() else {
+        std::thread::sleep(remaining);
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        poll_ready(
+            &mut [libc::pollfd {
+                fd: wake.read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }],
+            remaining,
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        wait_handles(&[wake.0.as_raw_handle()], remaining)
+    }
+}
+
+#[cfg(target_os = "linux")]
+const CHILD_EXIT_POLL: Duration = Duration::from_millis(100);
 
 /// A missing pidfd selects bounded polling through supervision and reap.
 #[cfg(target_os = "linux")]
@@ -458,39 +527,26 @@ impl ProcessWait {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-struct ProcessWait;
-
-#[cfg(not(any(target_os = "linux", windows)))]
-impl ProcessWait {
-    fn new(_: &Child) -> io::Result<Self> {
-        Ok(Self)
-    }
-}
-
 /// Waits for a wakeup until the next deadline. The caller checks the conditions again
 /// after every wake, including an interrupted syscall or a rounded-up timer.
 pub fn wait_for_output(output: &Wake, remaining: Duration) -> io::Result<()> {
     wait_ready(None, Some(output), remaining)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn wait_ready(
     child: Option<&ProcessWait>,
     output: Option<&Wake>,
     remaining: Duration,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let interrupt = interrupt_handler::wake();
+    let interrupt = INTERRUPT_WAKE.get();
     let fd = |wake: Option<&Wake>| wake.map_or(-1, |wake| wake.read.as_raw_fd());
-    #[cfg(target_os = "linux")]
     let process_fd = child
         .and_then(|watch| watch.0.as_ref())
         .map_or(-1, AsRawFd::as_raw_fd);
-    #[cfg(not(target_os = "linux"))]
-    let process_fd = -1;
     let remaining = if child.is_some() && process_fd == -1 {
-        remaining.min(Duration::from_millis(100))
+        remaining.min(CHILD_EXIT_POLL)
     } else {
         remaining
     };
@@ -499,20 +555,27 @@ fn wait_ready(
         events: libc::POLLIN,
         revents: 0,
     });
-    let millis = remaining.as_nanos().div_ceil(1_000_000);
-    let timeout = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);
-    // SAFETY: fds is a live array of three poll descriptors.
-    if unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) } < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    poll_ready(&mut fds, remaining)?;
     for (entry, wake) in fds[1..].iter().zip([interrupt, output]) {
         if entry.revents != 0
             && let Some(wake) = wake
         {
             wake.clear();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn poll_ready(fds: &mut [libc::pollfd], remaining: Duration) -> io::Result<()> {
+    let millis = remaining.as_nanos().div_ceil(1_000_000);
+    let timeout = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);
+    let count = fds.len() as libc::nfds_t;
+    // SAFETY: fds is a live array of count poll descriptors.
+    if unsafe { libc::poll(fds.as_mut_ptr(), count, timeout) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
     Ok(())
@@ -525,11 +588,9 @@ fn wait_ready(
     remaining: Duration,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::WAIT_FAILED;
-    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
     let handles = [
         child.map(|child| child.0.as_raw_handle()),
-        interrupt_handler::wake().map(|wake| wake.0.as_raw_handle()),
+        INTERRUPT_WAKE.get().map(|wake| wake.0.as_raw_handle()),
         output.map(|wake| wake.0.as_raw_handle()),
     ];
     let mut active = [std::ptr::null_mut(); 3];
@@ -538,23 +599,27 @@ fn wait_ready(
         active[count] = handle;
         count += 1;
     }
+    wait_handles(&active[..count], remaining)
+}
+
+#[cfg(windows)]
+fn wait_handles(
+    handles: &[windows_sys::Win32::Foundation::HANDLE],
+    remaining: Duration,
+) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
     let millis = remaining.as_nanos().div_ceil(1_000_000);
     let timeout = u32::try_from(millis).unwrap_or(u32::MAX).min(u32::MAX - 1);
-    let count = u32::try_from(count).map_err(io::Error::other)?;
-    // SAFETY: the first count handles are live and the array outlives the wait.
-    if unsafe { WaitForMultipleObjects(count, active.as_ptr(), 0, timeout) } == WAIT_FAILED {
+    let count = u32::try_from(handles.len()).map_err(io::Error::other)?;
+    // SAFETY: the count handles are live and the array outlives the wait.
+    if unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout) } == WAIT_FAILED {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-fn wait_ready(_: Option<&ProcessWait>, _: Option<&Wake>, remaining: Duration) -> io::Result<()> {
-    std::thread::sleep(remaining.min(Duration::from_millis(100)));
-    Ok(())
-}
-
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn prepare(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
@@ -563,30 +628,27 @@ fn prepare(cmd: &mut Command) {
     // publish after the next run reconciled it. The spawning thread is the supervisor's
     // main thread, which lives for the whole supervision. Only the direct child: hook
     // descendants and setuid executables (which clear the setting) can survive.
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: getpid is a plain syscall, taken before the fork.
-        let parent = unsafe { libc::getpid() };
-        // SAFETY: the closure only makes async-signal-safe syscalls.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // The parent may have died before prctl took effect.
-                if libc::getppid() != parent {
-                    // No allocation after fork: a raw errno, ESRCH for "parent gone".
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
+    // SAFETY: getpid is a plain syscall, taken before the fork.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure only makes async-signal-safe syscalls.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have died before prctl took effect.
+            if libc::getppid() != parent {
+                // No allocation after fork: a raw errno, ESRCH for "parent gone".
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
 /// Whether the child has exited, without reaping it: until it is reaped its pid pins the
 /// process group id, so the group can still be signalled safely.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
     let pid = libc::id_t::from(child.id());
     loop {
@@ -615,12 +677,12 @@ fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
 
 /// The child's process group (Unix). `pgid` is cleared once the group was signalled, or
 /// when it must not be: see [`ContainedChild`].
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct Group {
     pgid: Option<libc::pid_t>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Group {
     fn adopt(child: &Child) -> io::Result<Self> {
         let pgid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
@@ -646,7 +708,7 @@ impl Group {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 #[expect(clippy::unwrap_used, reason = "the test panics on any setup failure")]
 mod tests {
     use std::io::Read;
@@ -685,29 +747,6 @@ mod tests {
 #[cfg(windows)]
 fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|s| s.is_some())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn prepare(_cmd: &mut Command) {}
-
-#[cfg(not(any(unix, windows)))]
-fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
-    child.try_wait().map(|s| s.is_some())
-}
-
-/// No grouping exists here: only the direct child is killed.
-#[cfg(not(any(unix, windows)))]
-struct Group;
-
-#[cfg(not(any(unix, windows)))]
-impl Group {
-    fn adopt(_child: &Child) -> io::Result<Self> {
-        Ok(Self)
-    }
-
-    fn kill(&mut self) {}
-
-    fn disarm(&mut self) {}
 }
 
 /// Privileges are a Windows concept. Off Windows there are no failures to report.
@@ -1844,11 +1883,17 @@ mod password_os {
     use anyhow::{Result, bail};
 
     pub fn unprotect(_blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
+        bail!(
+            "password-format = \"dpapi\" needs Windows DPAPI; on this platform set \
+             password-format = \"plain\" and protect the password file with its permissions"
+        )
     }
 
     pub fn protect(_data: &[u8]) -> Result<Vec<u8>> {
-        bail!("password-format = \"dpapi\" needs Windows; use \"plain\" for tests")
+        bail!(
+            "password-format = \"dpapi\" needs Windows DPAPI; on this platform set \
+             password-format = \"plain\" and protect the password file with its permissions"
+        )
     }
 
     /// Creates `path` (must not exist) with mode 0600.
@@ -1876,7 +1921,11 @@ mod password_os {
     }
 
     pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(path)
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
     }
 
     pub struct EchoGuard {
@@ -2198,280 +2247,4 @@ pub fn write_event(
     // SAFETY: handle from RegisterEventSourceW, released once.
     unsafe { DeregisterEventSource(h) };
     err.map_or(Ok(()), Err)
-}
-
-pub use self::interrupt_handler::{
-    close_deadline as interrupt_close_deadline, done as interrupt_done,
-    install as install_interrupt, requested as interrupt_requested,
-};
-
-mod interrupt_handler {
-    use std::io;
-    use std::sync::Mutex;
-    #[cfg(any(unix, windows))]
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use std::time::{Duration, Instant};
-
-    const IDLE: u8 = 0;
-    const ACTIVE: u8 = 1;
-    const REQUESTED: u8 = 2;
-    /// Requested by a console close, logoff or shutdown: Windows ends the process soon.
-    const CLOSING: u8 = 3;
-
-    /// How long a close-class console handler holds the process open. Windows allows a
-    /// close event about 5 s before it ends the process anyway.
-    const CLOSE_GRACE: Duration = Duration::from_secs(4);
-    /// The part of [`CLOSE_GRACE`] kept for the journal and status writes: cleanup waits
-    /// end this long before the handler returns.
-    const CLOSE_RESERVE: Duration = Duration::from_secs(1);
-
-    static STATE: AtomicU8 = AtomicU8::new(IDLE);
-    static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
-    /// When the first close-class event arrived; set before the state turns `CLOSING`.
-    static CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
-    #[cfg(windows)]
-    static DONE: std::sync::Condvar = std::sync::Condvar::new();
-
-    // Keep the wakeup alive for the process lifetime: a handler may still be in
-    // flight when its registration is removed.
-    #[cfg(any(unix, windows))]
-    static WAKE: OnceLock<super::Wake> = OnceLock::new();
-
-    #[cfg(any(unix, windows))]
-    pub(super) fn wake() -> Option<&'static super::Wake> {
-        WAKE.get()
-    }
-
-    #[cfg(any(unix, windows))]
-    fn notify() {
-        if let Some(event) = wake() {
-            event.notify();
-        }
-    }
-
-    pub fn requested() -> bool {
-        matches!(STATE.load(Ordering::SeqCst), REQUESTED | CLOSING)
-    }
-
-    /// After a console close, logoff or shutdown: the instant by which cleanup waits must
-    /// end so status can still be written before Windows ends the process.
-    pub fn close_deadline() -> Option<Instant> {
-        CLOSE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(|at| at + CLOSE_GRACE - CLOSE_RESERVE)
-    }
-
-    // Command dispatch owns one interruptible operation at a time.
-    pub fn install() {
-        let mut registration = REGISTRATION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if registration.is_some() {
-            return;
-        }
-        STATE.store(ACTIVE, Ordering::SeqCst);
-        match register() {
-            Ok(handler) => *registration = Some(handler),
-            Err(err) => {
-                STATE.store(IDLE, Ordering::SeqCst);
-                log::warn!("could not install the interrupt handler: {err}");
-            }
-        }
-    }
-
-    fn register() -> io::Result<Registration> {
-        #[cfg(any(unix, windows))]
-        if WAKE.get().is_none() {
-            _ = WAKE.set(super::Wake::new()?);
-        }
-        Registration::install()
-    }
-
-    pub fn done() {
-        let mut registration = REGISTRATION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        STATE.store(IDLE, Ordering::SeqCst);
-        *CLOSE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        #[cfg(windows)]
-        DONE.notify_all();
-        drop(registration.take());
-    }
-
-    #[cfg(any(unix, windows))]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Request {
-        First,
-        Repeat,
-        Inactive,
-    }
-
-    /// Raises the state to at least `to`. Lock-free, so safe in a signal handler.
-    #[cfg(any(unix, windows))]
-    fn request(to: u8) -> Request {
-        match STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-            (s != IDLE).then_some(s.max(to))
-        }) {
-            Ok(ACTIVE) => Request::First,
-            Ok(_) => Request::Repeat,
-            Err(_) => Request::Inactive,
-        }
-    }
-
-    #[cfg(unix)]
-    struct Registration(Vec<(libc::c_int, libc::sigaction)>);
-
-    #[cfg(unix)]
-    impl Registration {
-        fn install() -> io::Result<Self> {
-            /// A second SIGINT/SIGTERM exits with the table's interrupted code.
-            const HARD_STOP: libc::c_int = crate::exit::Exit::Interrupted.code() as libc::c_int;
-
-            extern "C" fn on_signal(_sig: libc::c_int) {
-                // A second SIGINT/SIGTERM (any mix) is a hard stop: the journal entry stays
-                // `started` for the next run to reconcile. On Linux the worker and hook
-                // leaders carry a parent-death SIGKILL (`prepare`), so they go too.
-                // Preserve the interrupted thread's errno around the wakeup write.
-                #[cfg(target_os = "linux")]
-                // SAFETY: errno points to this thread's errno storage.
-                let errno = unsafe { libc::__errno_location() };
-                #[cfg(target_os = "linux")]
-                // SAFETY: as above.
-                let saved = unsafe { *errno };
-                match request(REQUESTED) {
-                    Request::First => notify(),
-                    // SAFETY: _exit is async-signal-safe. The code is a constant from the
-                    // exit table, evaluated at compile time.
-                    Request::Repeat => unsafe { libc::_exit(HARD_STOP) },
-                    Request::Inactive => {}
-                }
-                #[cfg(target_os = "linux")]
-                // SAFETY: restore this thread's errno.
-                unsafe {
-                    *errno = saved;
-                };
-            }
-
-            let handler: extern "C" fn(libc::c_int) = on_signal;
-            let mut registration = Self(Vec::with_capacity(2));
-            // SAFETY: zero-initialize the C structures. Set the handler and mask before
-            // registration and supply writable storage for the previous disposition.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler as libc::sighandler_t;
-                action.sa_flags = libc::SA_RESTART;
-                if libc::sigemptyset(&raw mut action.sa_mask) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                for sig in [libc::SIGINT, libc::SIGTERM] {
-                    let mut previous = std::mem::zeroed::<libc::sigaction>();
-                    if libc::sigaction(sig, &raw const action, &raw mut previous) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    registration.0.push((sig, previous));
-                }
-            }
-            Ok(registration)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Registration {
-        fn drop(&mut self) {
-            for (sig, previous) in self.0.drain(..).rev() {
-                // SAFETY: restore the action returned by sigaction for this signal.
-                if unsafe { libc::sigaction(sig, &raw const previous, std::ptr::null_mut()) } != 0 {
-                    log::warn!(
-                        "could not restore signal {sig}: {}",
-                        io::Error::last_os_error()
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
-        use windows_sys::Win32::System::Console::{
-            CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-        };
-
-        if !matches!(
-            kind,
-            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
-        ) {
-            // Ctrl-C/Break: the first is handled; a repeat falls through to the system's
-            // default handler, which ends the process (best effort: the exit code is the
-            // system's, not 130). Closing the job at exit takes the worker.
-            return match request(REQUESTED) {
-                Request::First => {
-                    notify();
-                    1
-                }
-                Request::Repeat | Request::Inactive => 0,
-            };
-        }
-        // The first close-class event fixes the grace; repeats share it. The time is
-        // published before the state turns CLOSING, so consumers see both together.
-        let at = *CLOSE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert_with(Instant::now);
-        if request(CLOSING) == Request::Inactive {
-            return 0;
-        }
-        notify();
-        // Windows ends the process when the handler returns or its own deadline expires.
-        let close = CLOSE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remaining = (at + CLOSE_GRACE).saturating_duration_since(Instant::now());
-        drop(DONE.wait_timeout_while(close, remaining, |_| requested()));
-        1
-    }
-
-    #[cfg(windows)]
-    struct Registration;
-
-    #[cfg(windows)]
-    impl Registration {
-        fn install() -> io::Result<Self> {
-            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
-            // SAFETY: on_console has the required signature and a static address.
-            if unsafe { SetConsoleCtrlHandler(Some(on_console), 1) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self)
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for Registration {
-        fn drop(&mut self) {
-            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
-            // SAFETY: remove the same function registered by install.
-            if unsafe { SetConsoleCtrlHandler(Some(on_console), 0) } == 0 {
-                log::warn!(
-                    "could not remove the console control handler: {}",
-                    io::Error::last_os_error()
-                );
-            }
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    struct Registration;
-
-    #[cfg(not(any(unix, windows)))]
-    impl Registration {
-        fn install() -> io::Result<Self> {
-            Ok(Self)
-        }
-    }
 }

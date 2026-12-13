@@ -30,7 +30,7 @@ where
 /// [`NodeErrorKind`] describes the errors that can be returned by an action utilizing a node in Backends
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 #[non_exhaustive]
-pub enum NodeErrorKind<'a> {
+pub enum NodeErrorKind {
     /// Unexpected EOF while parsing filename: `{file_name}`
     UnexpectedEOF {
         /// The filename
@@ -46,31 +46,25 @@ pub enum NodeErrorKind<'a> {
         /// The filename
         file_name: String,
     },
-    /// Parsing hex chars {chars:?} failed for `{hex}` in filename: `{file_name}` : `{source}`
+    /// Parsing hex escape failed for `{hex}` in filename: `{file_name}` : `{source}`
     ParsingHexFailed {
         /// The filename
         file_name: String,
         /// The hex string
         hex: String,
-        /// The remaining chars
-        chars: std::str::Chars<'a>,
         /// The error that occurred
         source: ParseIntError,
     },
-    /// Parsing unicode chars {chars:?} failed for `{target}` in filename: `{file_name}` : `{source}`
+    /// Parsing unicode escape failed in filename: `{file_name}` : `{source}`
     ParsingUnicodeFailed {
         /// The filename
         file_name: String,
-        /// The target type
-        target: String,
-        /// The remaining chars
-        chars: std::str::Chars<'a>,
         /// The error that occurred
         source: ParseIntError,
     },
 }
 
-pub(crate) type NodeResult<'a, T> = Result<T, NodeErrorKind<'a>>;
+pub(crate) type NodeResult<T> = Result<T, NodeErrorKind>;
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 /// A node within the tree hierarchy
@@ -81,6 +75,7 @@ pub struct Node {
     ///
     /// * This contains an escaped variant of the name in order to handle non-unicode filenames.
     /// * Don't access this field directly, use the [`Node::name()`] method instead!
+    #[serde(deserialize_with = "deserialize_node_name")]
     pub name: String,
     #[serde(flatten)]
     /// Information about node type
@@ -403,22 +398,81 @@ impl Node {
     #[must_use]
     /// Get the node name as `OsStr`, undoing name escaping.
     ///
-    /// A name that does not unescape is returned as stored.
+    /// Repository reads reject names that cannot be decoded. If a caller
+    /// assigns a malformed name directly, decoding logs the error and returns
+    /// the stored spelling.
     pub fn name(&self) -> Cow<'_, OsStr> {
         match self.name_bytes() {
             Cow::Borrowed(_) => Cow::Borrowed(OsStr::new(&self.name)),
             #[cfg(not(windows))]
             Cow::Owned(bytes) => Cow::Owned(OsStr::from_bytes(&bytes).to_os_string()),
             #[cfg(windows)]
-            Cow::Owned(bytes) => windows_path_from_bytes(&bytes)
-                .map_or_else(|| Cow::Borrowed(OsStr::new(&self.name)), Cow::Owned),
+            Cow::Owned(bytes) => windows_path_from_bytes(&bytes).map_or_else(
+                || {
+                    log::warn!("Invalid Windows WTF-8 in node name {:?}", self.name);
+                    Cow::Borrowed(OsStr::new(&self.name))
+                },
+                Cow::Owned,
+            ),
         }
     }
 
     /// Decoded name bytes, the key used by restic to order a tree.
     pub(crate) fn name_bytes(&self) -> Cow<'_, [u8]> {
-        unescape_filename_bytes(&self.name).unwrap_or(Cow::Borrowed(self.name.as_bytes()))
+        unescape_filename_bytes(&self.name).unwrap_or_else(|err| {
+            log::warn!("{err}");
+            Cow::Borrowed(self.name.as_bytes())
+        })
     }
+}
+
+fn deserialize_node_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    let decoded = unescape_filename_bytes(&name).map_err(serde::de::Error::custom)?;
+    #[cfg(windows)]
+    if let Cow::Owned(bytes) = decoded
+        && windows_wide_from_bytes(&bytes).is_none()
+    {
+        return Err(serde::de::Error::custom(format_args!(
+            "Invalid Windows WTF-8 in node name {name:?}"
+        )));
+    }
+    #[cfg(not(windows))]
+    drop(decoded);
+    Ok(name)
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_malformed_node_names() {
+    for name in [r"bad\q", r"bad\xGG", r"bad\xA", r"bad\x+1", "bad\\"] {
+        let json = serde_json::json!({ "name": name, "type": "file" });
+        assert!(serde_json::from_value::<Node>(json).is_err(), "{name:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn rejects_invalid_windows_node_name_bytes() {
+    let json = serde_json::json!({ "name": r"bad\xff", "type": "file" });
+    let err = serde_json::from_value::<Node>(json).unwrap_err();
+    assert!(err.to_string().contains("Invalid Windows WTF-8"));
+}
+
+#[cfg(test)]
+#[test]
+fn preserves_restic_node_name_encoding() {
+    #[cfg(windows)]
+    let (name, bytes): (&str, &[u8]) = (r"lone\xed\xa0\x80", b"lone\xed\xa0\x80");
+    #[cfg(not(windows))]
+    let (name, bytes): (&str, &[u8]) = (r"raw\xff", b"raw\xff");
+    let json = serde_json::json!({ "name": name, "type": "file" });
+    let node: Node = serde_json::from_value(json).unwrap();
+    assert_eq!(node.name_bytes().as_ref(), bytes);
+    assert_eq!(serde_json::to_value(&node).unwrap()["name"], name);
 }
 
 // Go's Windows filesystem APIs encode UTF-16 as WTF-8. Valid pairs become a
@@ -533,7 +587,7 @@ fn escape_filename_bytes(mut input: &[u8]) -> String {
 ///
 /// * `s` - The escaped filename
 // inspired by the enquote crate
-fn unescape_filename_bytes(s: &str) -> NodeResult<'_, Cow<'_, [u8]>> {
+fn unescape_filename_bytes(s: &str) -> NodeResult<Cow<'_, [u8]>> {
     if !s.contains('\\') {
         return Ok(Cow::Borrowed(s.as_bytes()));
     }
@@ -565,26 +619,24 @@ fn unescape_filename_bytes(s: &str) -> NodeResult<'_, Cow<'_, [u8]>> {
                             'v' => u.push(b'\x0b'),
                             // hex
                             'x' => {
-                                let hex = take(&mut chars, 2);
+                                let hex = take_hex(&mut chars, 2, s)?;
                                 u.push(u8::from_str_radix(&hex, 16).map_err(|err| {
                                     NodeErrorKind::ParsingHexFailed {
                                         file_name: s.to_string(),
                                         hex: hex.clone(),
-                                        chars: chars.clone(),
                                         source: err,
                                     }
                                 })?);
                             }
                             // unicode
                             'u' => {
-                                let n = u32::from_str_radix(&take(&mut chars, 4), 16).map_err(
-                                    |err| NodeErrorKind::ParsingUnicodeFailed {
+                                let hex = take_hex(&mut chars, 4, s)?;
+                                let n = u32::from_str_radix(&hex, 16).map_err(|err| {
+                                    NodeErrorKind::ParsingUnicodeFailed {
                                         file_name: s.to_string(),
-                                        target: "u32".to_string(),
-                                        chars: chars.clone(),
                                         source: err,
-                                    },
-                                )?;
+                                    }
+                                })?;
                                 let c = std::char::from_u32(n).ok_or_else(|| {
                                     NodeErrorKind::InvalidUnicode {
                                         file_name: s.to_string(),
@@ -595,14 +647,13 @@ fn unescape_filename_bytes(s: &str) -> NodeResult<'_, Cow<'_, [u8]>> {
                                 u.extend_from_slice(&bytes);
                             }
                             'U' => {
-                                let n = u32::from_str_radix(&take(&mut chars, 8), 16).map_err(
-                                    |err| NodeErrorKind::ParsingUnicodeFailed {
+                                let hex = take_hex(&mut chars, 8, s)?;
+                                let n = u32::from_str_radix(&hex, 16).map_err(|err| {
+                                    NodeErrorKind::ParsingUnicodeFailed {
                                         file_name: s.to_string(),
-                                        target: "u32".to_string(),
-                                        chars: chars.clone(),
                                         source: err,
-                                    },
-                                )?;
+                                    }
+                                })?;
                                 let c = std::char::from_u32(n).ok_or_else(|| {
                                     NodeErrorKind::InvalidUnicode {
                                         file_name: s.to_string(),
@@ -631,14 +682,20 @@ fn unescape_filename_bytes(s: &str) -> NodeResult<'_, Cow<'_, [u8]>> {
     Ok(Cow::Owned(u))
 }
 
-#[inline]
-// Iterator#take cannot be used because it consumes the iterator
-fn take<I: Iterator<Item = char>>(iterator: &mut I, n: usize) -> String {
-    let mut s = String::with_capacity(n);
-    for _ in 0..n {
-        s.push(iterator.next().unwrap_or_default());
+fn take_hex(chars: &mut std::str::Chars<'_>, n: usize, name: &str) -> NodeResult<String> {
+    let hex: String = chars.take(n).collect();
+    if hex.chars().count() != n {
+        return Err(NodeErrorKind::UnexpectedEOF {
+            file_name: name.to_string(),
+        });
     }
-    s
+    // Integer parsing accepts a leading plus, but restic escapes require hex digits.
+    if hex.starts_with('+') {
+        return Err(NodeErrorKind::UnrecognizedEscape {
+            file_name: name.to_string(),
+        });
+    }
+    Ok(hex)
 }
 
 #[cfg(not(windows))]
@@ -676,7 +733,7 @@ mod tests {
         }
     }
 
-    fn unescape_filename(s: &str) -> NodeResult<'_, Cow<'_, OsStr>> {
+    fn unescape_filename(s: &str) -> NodeResult<Cow<'_, OsStr>> {
         unescape_filename_bytes(s).map(|bytes| match bytes {
             Cow::Borrowed(bytes) => Cow::Borrowed(OsStr::from_bytes(bytes)),
             Cow::Owned(bytes) => Cow::Owned(OsStr::from_bytes(&bytes).to_os_string()),

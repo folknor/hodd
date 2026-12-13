@@ -270,8 +270,8 @@ impl KeyFile {
 
         let wrapping_key = Key::derive(passwd.as_ref(), &salt, &params).map_err(|err| {
             RusticError::with_source(
-                ErrorKind::Key,
-                "Output length invalid. Please check the key file and password.",
+                ErrorKind::Internal,
+                "scrypt output length invalid while generating a key file.",
                 err,
             )
         })?;
@@ -356,8 +356,11 @@ fn seal_master_key(
     framed.resize(end, 0);
     // Limit the writer so plaintext can never trigger a buffer reallocation.
     let mut output = &mut framed[NONCE_LEN as usize..end];
+    // Serializing a well-formed in-memory key into its sized buffer cannot fail on
+    // repository input, so a failure is an internal error, not a key error.
     serde_json::to_writer(&mut output, master).map_err(|err| {
-        RusticError::with_source(ErrorKind::Key, "Could not serialize master key.", err)
+        RusticError::with_source(ErrorKind::Internal, "Could not serialize master key.", err)
+            .ask_report()
     })?;
     let unused = output.len();
     framed.truncate(end - unused);
@@ -869,12 +872,44 @@ mod tests {
 
     #[test]
     fn a_truncated_key_beside_the_right_one_does_not_stop_the_search() -> anyhow::Result<()> {
-        let r = repo()?;
-        let mut damaged = keyfile(&Key::new()?, "pw")?;
+        let master = Key::new()?;
+        let config = master.encrypt_data(b"{}")?;
+        let mut damaged = keyfile(&master, "pw")?;
         damaged.data.truncate(20);
-        _ = store(&r.be, &damaged);
-        let good = store(&r.be, &keyfile(&r.master, "pw")?);
-        assert_eq!(*find_key(&r.be, &"pw", &r.config).unwrap().id, good);
+        let damaged = Bytes::from(serde_json::to_vec(&damaged)?);
+        let good = Bytes::from(serde_json::to_vec(&keyfile(&master, "pw")?)?);
+        let damaged_id = hash(&damaged);
+        let good_id = hash(&good);
+        let listing = vec![
+            (damaged_id, u32::try_from(damaged.len())?),
+            (good_id, u32::try_from(good.len())?),
+        ];
+        let be = ScriptedBackend::new(move |call| match *call {
+            Call::List(FileType::Key) => Ok(Reply::List(listing.clone())),
+            Call::Read(FileType::Key, id, limit) => {
+                let data = if id == damaged_id {
+                    &damaged
+                } else {
+                    assert_eq!(id, good_id);
+                    &good
+                };
+                crate::check_at_most(FileType::Key, &id, data.len() as u64, limit)?;
+                Ok(Reply::Bytes(data.clone()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(3);
+
+        let found = find_key(&be, &"pw", &config)?;
+        assert_eq!(*found.id, good_id);
+        let [(id, problem)] = found.passed_over.as_slice() else {
+            anyhow::bail!("expected one skipped key, got {:?}", found.passed_over);
+        };
+        assert_eq!(*id, damaged_id);
+        assert_eq!(
+            problem,
+            "its encrypted master key is shorter than its nonce and MAC"
+        );
         Ok(())
     }
 

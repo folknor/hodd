@@ -15,7 +15,8 @@
 #   manifest = true
 #
 # Runs as SYSTEM (NT AUTHORITY\SYSTEM must be sysadmin on the instance), and the SQL Server
-# service account must be able to write -Stage. Unproven until run on a SQL host.
+# service account must be able to write -Stage. The optional SQL job in the Windows
+# testing workflow exercises this hook against SQL Server Express.
 
 # System.Data.SqlClient remains the provider used by this PowerShell 7 deployment. Moving to
 # Microsoft.Data.SqlClient requires packaging its assembly with the hook.

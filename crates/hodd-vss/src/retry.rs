@@ -8,10 +8,11 @@ use crate::error::Error;
 
 /// The shortest backoff between attempts.
 const BACKOFF_MIN: Duration = Duration::from_secs(5);
-/// The jitter spread above [`BACKOFF_MIN`], inclusive: backoffs run 5-15 s.
+/// The jitter spread above [`BACKOFF_MIN`], inclusive: backoffs run from [`BACKOFF_MIN`] to
+/// [`BACKOFF_MIN`] plus this many milliseconds.
 const BACKOFF_SPREAD_MS: u64 = 10_000;
 
-/// A backoff in the 5-15 s range, chosen by `random`.
+/// A backoff from [`BACKOFF_MIN`] up to [`BACKOFF_SPREAD_MS`] above it, chosen by `random`.
 pub(crate) fn jittered_backoff(random: u64) -> Duration {
     BACKOFF_MIN + Duration::from_millis(random % (BACKOFF_SPREAD_MS + 1))
 }
@@ -91,7 +92,7 @@ mod tests {
     }
 
     fn fatal() -> Error {
-        Error::new(ErrorKind::NothingToSnapshot)
+        Error::new(ErrorKind::NoRoots)
     }
 
     /// Runs the loop over scripted attempt results with a fake clock: `budget` is the
@@ -181,7 +182,7 @@ mod tests {
             vec![Err(retryable()), Err(fatal())],
         );
         let e = out.expect_err("the terminal failure is returned");
-        assert!(matches!(e.kind, ErrorKind::NothingToSnapshot));
+        assert!(matches!(e.kind, ErrorKind::NoRoots));
         assert_eq!(e.attempts, 2);
         assert_eq!(e.prior_failures.len(), 1);
         assert!(e.prior_failures[0].kind.is_retryable());

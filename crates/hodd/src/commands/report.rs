@@ -21,6 +21,10 @@ fn json<W: Write, T: serde::Serialize + ?Sized>(out: &mut W, value: &T) -> Resul
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "status is operator output from the standalone hodd command"
+)]
 pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     write_status(&mut out, st, as_json)
@@ -87,6 +91,10 @@ fn write_status<W: Write>(out: &mut W, st: &Status, as_json: bool) -> Result<()>
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "snapshot listings are operator output from the standalone hodd command"
+)]
 pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     write_snapshots(&mut out, snaps, as_json)
@@ -112,6 +120,10 @@ fn write_snapshots<W: Write>(out: &mut W, snaps: &[SnapshotFile], as_json: bool)
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the scheduled task consumes this hodd command output"
+)]
 pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
     writeln!(
         io::stdout().lock(),
@@ -120,10 +132,18 @@ pub(super) fn task_time_limit(max_runtime: Duration) -> io::Result<()> {
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the event source is operator output from the standalone hodd command"
+)]
 pub(super) fn event_source() -> io::Result<()> {
     writeln!(io::stdout().lock(), "{}", crate::eventlog::SOURCE)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "configuration diagnostics are operator output from the standalone hodd command"
+)]
 pub(super) fn check_config(
     cfg: &Config,
     host: &str,
@@ -209,6 +229,10 @@ pub(super) fn check_config(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "VSS creation details are operator output from the standalone hodd command"
+)]
 pub(super) fn vss_created(c: &Created) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "created     {}", c.label())?;
@@ -252,6 +276,10 @@ pub(super) fn vss_failure(failure: &Failure) {
     log::error!("VSS snapshot set failed: {}", failure.message);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "VSS cleanup details are operator output from the standalone hodd command"
+)]
 pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> Result<Exit> {
     let mut out = io::stdout().lock();
     match release {

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::hooks::HookCommand;
 use crate::protocol::tags;
@@ -45,6 +45,56 @@ pub fn default_path() -> PathBuf {
 #[derive(Deserialize)]
 struct ConfigVersion {
     version: Option<toml::Value>,
+}
+
+// Lightweight commands project just the fields they use. The TOML and format version
+// must still be valid, but unrelated backup settings can be under repair.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StateLocation {
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+struct StatusLocation {
+    file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct StatusPaths {
+    #[serde(default)]
+    backup: StateLocation,
+    #[serde(default)]
+    status: StatusLocation,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct PasswordSettings {
+    password_file: PathBuf,
+    #[serde(default)]
+    password_format: PasswordFormat,
+}
+
+#[derive(Deserialize)]
+struct PasswordConfig {
+    #[serde(flatten)]
+    paths: StatusPaths,
+    repository: PasswordSettings,
+}
+
+#[derive(Deserialize)]
+struct SnapshotConfig {
+    repository: SnapshotRepository,
+}
+
+#[derive(Deserialize)]
+struct SnapshotRepository {
+    url: String,
+    #[serde(flatten)]
+    password: PasswordSettings,
+    #[serde(default)]
+    options: toml::Table,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -352,15 +402,49 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        // Not canonicalize: on Windows that yields a `\\?\` verbatim path, under which
-        // config-relative paths joined with `/` stop being separated. `parse` makes the
-        // path absolute.
-        // Read whole and uncapped on purpose: hodd bounds what the repository server sends,
-        // not files the local administrator provisions. Whoever can make this file huge can
-        // already rewrite it.
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
-        Self::parse(&text, path)
+        Self::parse(&read_config(path)?, path)
+    }
+
+    pub fn locate_status(path: &Path) -> Result<PathBuf> {
+        let (path, config): (_, StatusPaths) = load_fields(path)?;
+        let (state, status) =
+            resolve_status_paths(&path, config.backup.state_dir.as_deref(), config.status.file.as_deref())?;
+        Ok(status.unwrap_or_else(|| state.default_status()))
+    }
+
+    pub fn locate_password(path: &Path) -> Result<(PathBuf, PasswordFormat)> {
+        let (path, config): (_, PasswordConfig) = load_fields(path)?;
+        let (state, status) = resolve_status_paths(
+            &path,
+            config.paths.backup.state_dir.as_deref(),
+            config.paths.status.file.as_deref(),
+        )?;
+        let password =
+            resolve_password_path(config_directory(&path)?, &config.repository.password_file)?;
+        // Password setup writes to disk, so check the same collisions as a backup.
+        state::check_layout(
+            &state,
+            status.as_deref().unwrap_or(&state.default_status()),
+            &password,
+            &path,
+        )?;
+        Ok((password, config.repository.password_format))
+    }
+
+    pub fn load_snapshot_repository(path: &Path) -> Result<RepositoryConfig> {
+        let (path, config): (_, SnapshotConfig) = load_fields(path)?;
+        let repository = config.repository;
+        let dir = config_directory(&path)?;
+        let mut url = repository.url;
+        let location = resolve_repository_location(dir, &mut url)?;
+        Ok(RepositoryConfig {
+            url,
+            password_file: resolve_password_path(dir, &repository.password.password_file)?,
+            password_format: repository.password.password_format,
+            host: None,
+            options: resolve_backend_options(&location, repository.options)
+                .context("[repository.options]")?,
+        })
     }
 
     pub fn parse(text: &str, path: &Path) -> Result<Self> {
@@ -369,9 +453,7 @@ impl Config {
     }
 
     fn from_raw(mut raw: RawConfig, path: PathBuf) -> Result<Self> {
-        let config_dir = path
-            .parent()
-            .context("config path has no parent directory")?;
+        let config_dir = config_directory(&path)?;
         let roots = parse_roots(&raw.backup.paths).context("[backup] paths")?;
         let max_runtime = raw.backup.max_runtime;
         // register-task.ps1 reads the rounded limit, including the margin, as an Int32.
@@ -510,30 +592,10 @@ impl Config {
                 manifest: h.manifest,
             });
         }
-        // These three are created by hodd, so they are used in the lexically normalized
-        // form `check_layout` validates (see `state::normalize`).
-        let state = StateDir::new(state::normalize(
-            &raw.backup
-                .state_dir
-                .as_deref()
-                .map(|dir| resolve_config_path(config_dir, dir))
-                .transpose()
-                .context("[backup] state-dir")?
-                .unwrap_or_else(|| config_dir.to_path_buf()),
-        ));
-        let status_override = raw
-            .status
-            .file
-            .as_deref()
-            .map(|file| resolve_config_path(config_dir, file).map(|f| state::normalize(&f)))
-            .transpose()
-            .context("[status] file")?;
-        // Password setup loads this config before creating the file. Any
-        // check-config readability check belongs in that command's preflight.
-        raw.repository.password_file = state::normalize(
-            &resolve_config_path(config_dir, &raw.repository.password_file)
-                .context("[repository] password-file")?,
-        );
+        let (state, status_override) =
+            resolve_status_paths(&path, raw.backup.state_dir.as_deref(), raw.status.file.as_deref())?;
+        raw.repository.password_file =
+            resolve_password_path(config_dir, &raw.repository.password_file)?;
         state::check_layout(
             &state,
             status_override
@@ -542,24 +604,7 @@ impl Config {
             &raw.repository.password_file,
             &path,
         )?;
-        let mut repository_location =
-            RepoLocation::parse(&raw.repository.url).context("[repository] url")?;
-        let relative = match &repository_location {
-            RepoLocation::Local(dir) if !dir.is_absolute() => Some(dir.clone()),
-            _ => None,
-        };
-        if let Some(dir) = relative {
-            let resolved = resolve_config_path(config_dir, &dir).context("[repository] url")?;
-            // The worker job and the other commands carry the string form, so it must
-            // name the resolved directory too. `local:` accepts any path verbatim.
-            raw.repository.url = format!(
-                "local:{}",
-                resolved
-                    .to_str()
-                    .context("[repository] url: local repository path must be valid UTF-8")?
-            );
-            repository_location = RepoLocation::Local(resolved);
-        }
+        let repository_location = resolve_repository_location(config_dir, &mut raw.repository.url)?;
         let RepositoryConfig {
             url,
             password_file,
@@ -648,14 +693,79 @@ impl Config {
     }
 }
 
+fn read_config(path: &Path) -> Result<String> {
+    // The local administrator provisions this file, so read it whole and uncapped.
+    std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))
+}
+
+fn load_fields<T: DeserializeOwned>(path: &Path) -> Result<(PathBuf, T)> {
+    let text = read_config(path)?;
+    let path = absolute_config_path(path)?;
+    let config = read_fields(&text, &path)?;
+    Ok((path, config))
+}
+
+fn config_directory(path: &Path) -> Result<&Path> {
+    path.parent().context("config path has no parent directory")
+}
+
+fn resolve_status_paths(
+    path: &Path,
+    state_dir: Option<&Path>,
+    status_file: Option<&Path>,
+) -> Result<(StateDir, Option<PathBuf>)> {
+    let dir = config_directory(path)?;
+    // Use the normalized spelling that the layout check compares.
+    let state = StateDir::new(state::normalize(
+        &state_dir
+            .map(|state| resolve_config_path(dir, state))
+            .transpose()
+            .context("[backup] state-dir")?
+            .unwrap_or_else(|| dir.to_path_buf()),
+    ));
+    let status = status_file
+        .map(|file| resolve_config_path(dir, file).map(|f| state::normalize(&f)))
+        .transpose()
+        .context("[status] file")?;
+    Ok((state, status))
+}
+
+fn resolve_password_path(dir: &Path, file: &Path) -> Result<PathBuf> {
+    let file = resolve_config_path(dir, file).context("[repository] password-file")?;
+    Ok(state::normalize(&file))
+}
+
+fn resolve_repository_location(dir: &Path, url: &mut String) -> Result<RepoLocation> {
+    let location = RepoLocation::parse(url).context("[repository] url")?;
+    if let RepoLocation::Local(local) = &location
+        && !local.is_absolute()
+    {
+        let resolved = resolve_config_path(dir, local).context("[repository] url")?;
+        // The worker job and other commands carry the string form as well.
+        *url = format!(
+            "local:{}",
+            resolved
+                .to_str()
+                .context("[repository] url: local repository path must be valid UTF-8")?
+        );
+        return Ok(RepoLocation::Local(resolved));
+    }
+    Ok(location)
+}
+
 fn absolute_config_path(path: &Path) -> Result<PathBuf> {
+    // Keep the non-verbatim Windows spelling so joined paths still recognize '/'.
     std::path::absolute(path).with_context(|| format!("resolving config {}", path.display()))
 }
 
 /// The version gate, then this release's schema.
 fn read_raw(text: &str, path: &Path) -> Result<RawConfig> {
+    read_fields(text, path)
+}
+
+fn read_fields<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
     let parse_context = || format!("parsing config {}", path.display());
-    // Read the version before applying this release's schema. Parse from the original
+    // Read the version before applying the requested schema. Parse from the original
     // text again after the gate so schema errors retain their source locations.
     let header: ConfigVersion = toml::from_str(text).with_context(parse_context)?;
     let Some(version) = header.version else {
@@ -950,6 +1060,41 @@ event-log = true
             panic!("accepted an unknown table in version 1");
         };
         assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn lightweight_repository_reads_keep_password_write_collision_checks() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = absolute_config_path(&dir.path().join("hodd.toml"))?;
+        let parent = config_directory(&path)?;
+        let text = concat!(
+            "version = 1\n",
+            "[repository]\n",
+            "url = 'local:repo'\n",
+            "password-file = 'secret'\n",
+            "[backup]\n",
+            "state-dir = 'state'\n",
+            "paths = false\n",
+        );
+        std::fs::write(&path, text)?;
+        assert!(Config::load(&path).is_err());
+        let repository = Config::load_snapshot_repository(&path)?;
+        assert_eq!(repository.password_file, parent.join("secret"));
+        assert_eq!(
+            repository.url,
+            format!("local:{}", parent.join("repo").display())
+        );
+        assert_eq!(
+            Config::locate_password(&path)?,
+            (repository.password_file, repository.password_format)
+        );
+
+        std::fs::write(&path, text.replace("'secret'", "'hodd.toml'"))?;
+        let Err(error) = Config::locate_password(&path) else {
+            panic!("password setup accepted the config file as the password file");
+        };
+        assert!(format!("{error:#}").contains("the config file"));
         Ok(())
     }
 
@@ -1275,7 +1420,12 @@ password-file = "PASSWORD"
     #[test]
     fn configured_tags_cannot_set_run_metadata() -> Result<()> {
         let path = Path::new("x.toml");
-        for tag in ["hodd-run=", "hodd-run=x", "hodd-manifest-failed"] {
+        for tag in [
+            tags::run_tag(""),
+            tags::run_tag("x"),
+            tags::MANIFEST_FAILURE_TAG.to_owned(),
+            tags::ARTIFACT_CHECKS_TAG.to_owned(),
+        ] {
             let text = EXAMPLE.replace(r#"tags = ["site"]"#, &format!(r#"tags = ["{tag}"]"#));
             let Err(error) = Config::parse(&text, path) else {
                 panic!("accepted reserved tag `{tag}`");

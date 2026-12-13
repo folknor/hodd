@@ -3,8 +3,7 @@
 //! components. A supported, crossable child adds its entire volume as a scope, so
 //! nested mounts are found by walking the child's own topology.
 
-use crate::path::{BACKSLASH, BlockReason, EdgeState, ParsedPath};
-use crate::{MountPolicy, UnsupportedVolume};
+use crate::path::{BACKSLASH, ParsedPath};
 
 /// A parsed source root and its handle-derived location on the live volume.
 #[derive(Debug, Clone)]
@@ -14,6 +13,9 @@ pub(crate) struct SourceRoot {
     pub volume: Vec<u16>,
     /// Volume-relative components.
     pub rel: Vec<Vec<u16>>,
+    /// File ID from the same handle that supplied the volume-relative path.
+    #[cfg(windows)]
+    pub file_id: [u8; 16],
 }
 
 /// Live mount topology and VSS support probe.
@@ -48,18 +50,13 @@ pub(crate) enum PlanError<E> {
 pub(crate) struct PlannedEdge {
     pub folder: Vec<Vec<u16>>,
     pub child: usize,
-    pub state: EdgeState,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedVolume {
     pub name: Vec<u16>,
-    /// Probed and supported, and reachable: goes into the snapshot set.
-    pub snapshot: bool,
-    /// Set when the volume was skipped.
-    pub skip_reason: Option<BlockReason>,
     pub edges: Vec<PlannedEdge>,
-    supported: Option<bool>,
+    probed: bool,
     folders: Option<Vec<Vec<Vec<u16>>>>,
     whole_expanded: bool,
 }
@@ -78,21 +75,6 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Indices of the volumes to add to the snapshot set.
-    pub fn snapshot_volumes(&self) -> Vec<usize> {
-        (0..self.volumes.len())
-            .filter(|&i| self.volumes[i].snapshot)
-            .collect()
-    }
-
-    /// Volumes that were probed and skipped.
-    pub fn skipped(&self) -> Vec<(Vec<u16>, BlockReason)> {
-        self.volumes
-            .iter()
-            .filter_map(|v| v.skip_reason.map(|r| (v.name.clone(), r)))
-            .collect()
-    }
-
     fn volume_index(&mut self, name: &[u16]) -> usize {
         if let Some(i) = self
             .volumes
@@ -103,10 +85,8 @@ impl Plan {
         }
         self.volumes.push(PlannedVolume {
             name: name.to_vec(),
-            snapshot: false,
-            skip_reason: None,
             edges: Vec::new(),
-            supported: None,
+            probed: false,
             folders: None,
             whole_expanded: false,
         });
@@ -116,39 +96,25 @@ impl Plan {
 
 struct Planner<'a, T: Topology> {
     topo: &'a mut T,
-    mounts: MountPolicy,
-    unsupported: UnsupportedVolume,
     plan: Plan,
 }
 
 impl<T: Topology> Planner<'_, T> {
-    /// Probes a volume once; returns whether it is (or would be) snapshotted.
-    fn probe(&mut self, vol: usize, skip_reason: BlockReason) -> Result<bool, PlanError<T::Error>> {
-        let supported = match self.plan.volumes[vol].supported {
-            Some(s) => s,
-            None => {
-                let name = self.plan.volumes[vol].name.clone();
-                let s = self.topo.is_supported(&name).map_err(PlanError::Topology)?;
-                self.plan.volumes[vol].supported = Some(s);
-                s
+    fn probe(&mut self, vol: usize) -> Result<(), PlanError<T::Error>> {
+        let volume = &mut self.plan.volumes[vol];
+        if !volume.probed {
+            if !self
+                .topo
+                .is_supported(&volume.name)
+                .map_err(PlanError::Topology)?
+            {
+                return Err(PlanError::Unsupported {
+                    volume: volume.name.clone(),
+                });
             }
-        };
-        if supported {
-            self.plan.volumes[vol].snapshot = true;
-            self.plan.volumes[vol].skip_reason = None;
-            return Ok(true);
+            volume.probed = true;
         }
-        match self.unsupported {
-            UnsupportedVolume::Fail => Err(PlanError::Unsupported {
-                volume: self.plan.volumes[vol].name.clone(),
-            }),
-            UnsupportedVolume::Skip => {
-                if self.plan.volumes[vol].skip_reason.is_none() {
-                    self.plan.volumes[vol].skip_reason = Some(skip_reason);
-                }
-                Ok(false)
-            }
-        }
+        Ok(())
     }
 
     fn folders(&mut self, vol: usize) -> Result<Vec<Vec<Vec<u16>>>, PlanError<T::Error>> {
@@ -221,27 +187,13 @@ impl<T: Topology> Planner<'_, T> {
             if ancestry.contains(&child) {
                 return Err(PlanError::MountCycle { volume: child_name });
             }
-            let state = match self.mounts {
-                MountPolicy::Block => EdgeState::Blocked(BlockReason::MountPolicy),
-                MountPolicy::Include => {
-                    if self.probe(child, BlockReason::VolumeUnsupported)? {
-                        EdgeState::Crossable
-                    } else {
-                        EdgeState::Blocked(BlockReason::VolumeUnsupported)
-                    }
-                }
-            };
-            self.plan.volumes[vol].edges.push(PlannedEdge {
-                folder,
-                child,
-                state,
-            });
-            if state == EdgeState::Crossable {
-                ancestry.push(child);
-                let r = self.expand(child, &[], ancestry);
-                ancestry.pop();
-                r?;
-            }
+            self.probe(child)?;
+            self.plan.volumes[vol]
+                .edges
+                .push(PlannedEdge { folder, child });
+            ancestry.push(child);
+            self.expand(child, &[], ancestry)?;
+            ancestry.pop();
         }
         Ok(())
     }
@@ -250,14 +202,10 @@ impl<T: Topology> Planner<'_, T> {
 /// Plans the snapshot set: probes the root volumes and every crossable mounted child.
 pub(crate) fn plan<T: Topology>(
     roots: &[SourceRoot],
-    mounts: MountPolicy,
-    unsupported: UnsupportedVolume,
     topo: &mut T,
 ) -> Result<Plan, PlanError<T::Error>> {
     let mut p = Planner {
         topo,
-        mounts,
-        unsupported,
         plan: Plan::default(),
     };
     for root in roots {
@@ -271,10 +219,8 @@ pub(crate) fn plan<T: Topology>(
     for i in 0..p.plan.roots.len() {
         let vol = p.plan.roots[i].volume;
         let rel = p.plan.roots[i].rel.clone();
-        if p.probe(vol, BlockReason::VolumeSkipped)? {
-            let mut ancestry = vec![vol];
-            p.expand(vol, &rel, &mut ancestry)?;
-        }
+        p.probe(vol)?;
+        p.expand(vol, &rel, &mut vec![vol])?;
     }
     Ok(p.plan)
 }
@@ -332,6 +278,8 @@ pub(crate) mod tests {
             original: parse(&w(original)).expect("test root parses"),
             volume: w(volume),
             rel: split_components(&w(rel)),
+            #[cfg(windows)]
+            file_id: [0; 16],
         }
     }
 
@@ -339,11 +287,9 @@ pub(crate) mod tests {
     pub(crate) fn plan_for(
         topo: &mut FakeTopo,
         roots: &[(&str, &str, &str)],
-        mounts: MountPolicy,
-        unsupported: UnsupportedVolume,
     ) -> Result<Plan, PlanError<String>> {
         let roots: Vec<SourceRoot> = roots.iter().map(|(o, v, r)| source_root(o, v, r)).collect();
-        plan(&roots, mounts, unsupported, topo)
+        plan(&roots, topo)
     }
 
     const V1: &str = r"\\?\Volume{1}\";
@@ -358,13 +304,11 @@ pub(crate) mod tests {
         let p = plan_for(
             &mut t,
             &[(r"C:\Data", V1, "Data"), (r"C:\Data\x", V1, r"Data\x")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
         )
         .expect("planning succeeds");
         // V2 is outside every scope: never probed, never snapshotted.
         assert_eq!(t.probes, vec![w(V1), w(V3)]);
-        assert_eq!(p.snapshot_volumes().len(), 2);
+        assert_eq!(p.volumes.len(), 2);
         assert_eq!(p.volumes[0].edges.len(), 1);
     }
 
@@ -373,80 +317,19 @@ pub(crate) mod tests {
         let mut t = FakeTopo::default();
         t.mount(V1, r"Data\m\", V2);
         t.mount(V2, r"n\", V3);
-        let p = plan_for(
-            &mut t,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect("planning succeeds");
-        assert_eq!(p.snapshot_volumes(), vec![0, 1, 2]);
+        let p = plan_for(&mut t, &[(r"C:\Data", V1, "Data")]).expect("planning succeeds");
+        assert_eq!(p.volumes.len(), 3);
+        assert_eq!(t.probes, vec![w(V1), w(V2), w(V3)]);
     }
 
     #[test]
-    fn block_policy_does_not_probe() {
-        let mut t = FakeTopo::default();
-        t.mount(V1, r"Data\m\", V2);
-        t.mount(V2, r"n\", V3);
-        let p = plan_for(
-            &mut t,
-            &[(r"C:\Data", V1, "Data")],
-            MountPolicy::Block,
-            UnsupportedVolume::Fail,
-        )
-        .expect("planning succeeds");
-        assert_eq!(t.probes, vec![w(V1)]);
-        assert_eq!(p.snapshot_volumes(), vec![0]);
-        assert_eq!(
-            p.volumes[0].edges[0].state,
-            EdgeState::Blocked(BlockReason::MountPolicy)
-        );
-    }
-
-    #[test]
-    fn unsupported_fail_and_skip() {
+    fn unsupported_child_fails_planning() {
         let mut t = FakeTopo::default();
         t.mount(V1, r"m\", V2);
         t.mount(V2, r"n\", V3);
         t.unsupported(V2);
-        let e = plan_for(
-            &mut t,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect_err("planning fails");
+        let e = plan_for(&mut t, &[(r"C:\", V1, "")]).expect_err("planning fails");
         assert!(matches!(e, PlanError::Unsupported { volume } if volume == w(V2)));
-        let mut t2 = FakeTopo::default();
-        t2.mount(V1, r"m\", V2);
-        t2.mount(V2, r"n\", V3);
-        t2.unsupported(V2);
-        let p = plan_for(
-            &mut t2,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Skip,
-        )
-        .expect("planning succeeds");
-        // V3 is reachable only through the skipped edge: never added.
-        assert_eq!(p.snapshot_volumes(), vec![0]);
-        assert!(!t2.probes.contains(&w(V3)));
-        assert_eq!(p.skipped(), vec![(w(V2), BlockReason::VolumeUnsupported)]);
-    }
-
-    #[test]
-    fn skipped_root_volume() {
-        let mut t = FakeTopo::default();
-        t.unsupported(V1);
-        let p = plan_for(
-            &mut t,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Skip,
-        )
-        .expect("planning succeeds");
-        assert!(p.snapshot_volumes().is_empty());
-        assert_eq!(p.skipped(), vec![(w(V1), BlockReason::VolumeSkipped)]);
     }
 
     #[test]
@@ -454,13 +337,7 @@ pub(crate) mod tests {
         let mut t = FakeTopo::default();
         t.mount(V1, r"m\", V2);
         t.mount(V2, r"back\", V1);
-        let e = plan_for(
-            &mut t,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect_err("planning fails");
+        let e = plan_for(&mut t, &[(r"C:\", V1, "")]).expect_err("planning fails");
         assert!(matches!(e, PlanError::MountCycle { volume } if volume == w(V1)));
     }
 
@@ -469,13 +346,7 @@ pub(crate) mod tests {
         let mut t = FakeTopo::default();
         t.mount(V1, r"M\", V2);
         t.mount(V1, r"M\J\", V3);
-        let e = plan_for(
-            &mut t,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect_err("planning fails");
+        let e = plan_for(&mut t, &[(r"C:\", V1, "")]).expect_err("planning fails");
         assert!(matches!(
             e,
             PlanError::OverlappingMounts { volume, outer, inner }
@@ -488,13 +359,7 @@ pub(crate) mod tests {
         t2.mount(V1, r"M\", V2);
         t2.mount(V1, r"MJ\", V3);
         t2.mount(V1, r"m\", V3);
-        let p = plan_for(
-            &mut t2,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect("planning succeeds");
+        let p = plan_for(&mut t2, &[(r"C:\", V1, "")]).expect("planning succeeds");
         assert_eq!(p.volumes[0].edges.len(), 3);
     }
 
@@ -504,13 +369,7 @@ pub(crate) mod tests {
         t.mount(V1, r"a\", V2);
         t.mount(V1, r"b\", V3);
         t.mount(V3, r"c\", V2);
-        let p = plan_for(
-            &mut t,
-            &[(r"C:\", V1, "")],
-            MountPolicy::Include,
-            UnsupportedVolume::Fail,
-        )
-        .expect("planning succeeds");
-        assert_eq!(p.snapshot_volumes().len(), 3);
+        let p = plan_for(&mut t, &[(r"C:\", V1, "")]).expect("planning succeeds");
+        assert_eq!(p.volumes.len(), 3);
     }
 }

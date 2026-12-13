@@ -117,6 +117,10 @@ fn kill_descendants(pid: u32) -> Result<()> {
     signal("KILL", &found)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the standalone verifier reports its case list, progress, and observations to stdout"
+)]
 fn run() -> Result<()> {
     #[expect(
         clippy::disallowed_methods,
@@ -126,10 +130,14 @@ fn run() -> Result<()> {
     if let [flag, case, work] = args.as_slice()
         && flag == "--case-child"
     {
-        return run_case(
+        let result = run_case(
             case.to_str().context("non-Unicode case name")?,
             Path::new(work),
-        );
+        )?;
+        for observation in result.observations {
+            writeln!(io::stdout().lock(), "{observation}")?;
+        }
+        return Ok(());
     }
     if args.as_slice() == ["--list"] || args.as_slice() == ["--help"] {
         writeln!(

@@ -7,7 +7,7 @@ use windows_core::HRESULT;
 
 use super::sys::*;
 use crate::error::{Error, ErrorKind, HResult};
-use crate::types::{CancelResult, ComSecurity};
+use crate::types::CancelResult;
 
 pub(crate) fn hres(hr: HRESULT) -> HResult {
     HResult(hr.0)
@@ -57,41 +57,36 @@ impl Drop for ComGuard {
 // retried during that run. Keep the process-wide initialization result shared by callers.
 static SECURITY: OnceLock<i32> = OnceLock::new();
 
-/// Applies the COM security choice. Returns a warning to record, if any.
-pub(crate) fn security(choice: ComSecurity) -> Result<Option<String>, Error> {
-    match choice {
-        ComSecurity::HostManaged => Ok(None),
-        ComSecurity::LocalRequester => {
-            let hr = HRESULT(*SECURITY.get_or_init(|| {
-                // SAFETY: all pointer arguments are null/None as documented; -1 lets COM
-                // choose authentication services.
-                unsafe {
-                    CoInitializeSecurity(
-                        std::ptr::null_mut(),
-                        -1,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY.cast_unsigned(),
-                        RPC_C_IMP_LEVEL_IDENTIFY.cast_unsigned(),
-                        std::ptr::null(),
-                        EOAC_NONE.cast_unsigned(),
-                        std::ptr::null(),
-                    )
-                }
-                .0
-            }));
-            if hr == S_OK {
-                Ok(None)
-            } else if hr == RPC_E_TOO_LATE {
-                Ok(Some(
-                    "COM security already fixed by the process; policy unknown \
-                     (writer callbacks may fail with access-denied events)"
-                        .into(),
-                ))
-            } else {
-                Err(com_err("CoInitializeSecurity", hr))
-            }
+/// Initializes process-wide COM security for the local requester once.
+pub(crate) fn security() -> Result<Option<String>, Error> {
+    let hr = HRESULT(*SECURITY.get_or_init(|| {
+        // SAFETY: all pointer arguments are null/None as documented; -1 lets COM
+        // choose authentication services.
+        unsafe {
+            CoInitializeSecurity(
+                std::ptr::null_mut(),
+                -1,
+                std::ptr::null(),
+                std::ptr::null(),
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY.cast_unsigned(),
+                RPC_C_IMP_LEVEL_IDENTIFY.cast_unsigned(),
+                std::ptr::null(),
+                EOAC_NONE.cast_unsigned(),
+                std::ptr::null(),
+            )
         }
+        .0
+    }));
+    if hr == S_OK {
+        Ok(None)
+    } else if hr == RPC_E_TOO_LATE {
+        Ok(Some(
+            "COM security already fixed by the process; policy unknown \
+             (writer callbacks may fail with access-denied events)"
+                .into(),
+        ))
+    } else {
+        Err(com_err("CoInitializeSecurity", hr))
     }
 }
 

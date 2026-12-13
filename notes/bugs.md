@@ -63,24 +63,6 @@ folder outside the scope that fails to open fails planning. Discovering mounts b
 from the scope roots would avoid that. A Windows run to confirm the normalization is still
 outstanding. (vss-tooling)
 
-## BUG-093 - A root's ancestry can change into an unplanned reparse point unnoticed
-
-`ShadowMap::resolve` now fails a root (`Blocked(MountChanged)`) when any mount edge of its
-volume sits at or above its handle-derived `rel`. What no edge check can see is an
-ancestor of a root (or the root itself) that became a junction, symlink or mount folder
-after discovery when no scope planned it as an edge: the shadow path `device + rel` is
-then followed by the OS in the snapshot to wherever the new reparse point leads. Catching
-it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow and check
-it is not a reparse point and has the discovered file id), not more resolver logic.
-(vss-tooling)
-
-hodd-source walks a root's ancestors on the shadow top down, opening each without following its
-final component and refusing a reparse point (`check_shadow_ancestors`). Which read paths are
-shadow paths is now hodd-vss's one predicate (`classify_shadow_path`): the requester refuses a
-device outside that shape at ingestion, map deserialisation refuses it too, and a malformed
-`GLOBALROOT` path fails the check instead of passing as live. What remains is the file-id half
-(the discovered root id compared on the shadow), and running all of it on Windows.
-
 ## BUG-204 - Status and journal publication after a console close are unbounded
 
 `platform.rs` keeps `CLOSE_RESERVE = 1 s` of `CLOSE_GRACE = 4 s` "for the journal and status
@@ -91,23 +73,6 @@ directory), the status temporary write, its rename and directory sync. None of i
 and Windows ends the process about 5 s after the event, so on a slow or wedged disk status is
 lost. Nothing measures whether 1 s covers it. Fix needs either a measured reserve or writes that
 can give up, which plain file I/O cannot. (supervisor)
-
-## BUG-216 - hodd snapshots writes into the task's cache without the run lock
-
-`snapshots` opens the repository with `cache_dir = <state-dir>/cache`. Run by an interactive
-Administrator it writes cache files into SYSTEM's state directory with the admin's ownership,
-racing a running backup's cache writes (no run lock is taken) and surviving the task's
-cleanup; `init` uses no cache at all. With a config-relative default, `hodd snapshots
---config .\hodd.toml` from a checkout creates `./cache/`. Fix: no cache for `snapshots`, or a
-per-user cache, never the task's directory without the lock. (operator)
-
-The 2026-12-13 defect hunt adds: `server-smoke.ps1`'s CheckSystem step runs `hodd snapshots` as
-SYSTEM against the production config, and the generated check-system.ps1 comment ("it only
-reads") and the README ("lists snapshots to prove SYSTEM ...") describe it as read-only. It opens
-the repository with `Some(cfg.cache_dir())`, so it writes or repairs the production cache under
-the production state directory (`backend::cache` replaces damaged files, as `windows-cache.ps1`
-shows). The repository is untouched and scheduled runs are SYSTEM anyway, so impact is low; the
-wording should say it reads the repository, not that it only reads. (windows-scripts)
 
 ## BUG-218 - The packer still panics if its writer thread cannot start
 

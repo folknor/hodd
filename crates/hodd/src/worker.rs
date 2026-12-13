@@ -171,6 +171,10 @@ fn log_send_failure(e: &std::io::Error) {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker stdout carries newline-delimited messages to the supervisor"
+)]
 fn send_checked(m: &Msg) -> std::io::Result<()> {
     let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
     let mut out = std::io::stdout().lock();

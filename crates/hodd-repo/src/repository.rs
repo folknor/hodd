@@ -184,6 +184,9 @@ impl<S> Repository<S> {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::open`].
+    ///
+    /// The crypto layer receives ciphertext only. The repository open path owns the
+    /// backend location and the stored config id for any file-specific diagnostic.
     pub fn open_with_read_warnings(
         self,
         credentials: &Credentials,
@@ -319,7 +322,7 @@ impl<S: Open> Repository<S> {
         &self.status.open_status().config
     }
 
-    // TODO: add documentation!
+    /// The backend that reads and decrypts files using the open repository's key.
     pub(crate) fn dbe(&self) -> &DecryptBackend<Key> {
         &self.status.open_status().dbe
     }

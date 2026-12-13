@@ -175,6 +175,8 @@ pub struct ListedStream<T> {
     rx: Option<Receiver<T>>,
     stop: Arc<AtomicBool>,
     coordinator: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    worker_count: Receiver<usize>,
 }
 
 impl<T> Iterator for ListedStream<T> {
@@ -437,6 +439,8 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         let work = Mutex::new(list.into_iter());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        #[cfg(test)]
+        let (spawned, worker_count) = sync_channel(1);
 
         // A paused stream blocks only its own readers.
         let coordinator = thread::Builder::new()
@@ -476,6 +480,9 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
                         }
                     };
                     let handles: Vec<_> = (0..workers).map(|_| scope.spawn(read)).collect();
+                    // A read callback cannot distinguish a missing worker from a late one.
+                    #[cfg(test)]
+                    let _ = spawned.send(handles.len());
                     for handle in handles {
                         if let Err(payload) = handle.join() {
                             resume_unwind(payload);
@@ -494,6 +501,8 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             rx: Some(rx),
             stop,
             coordinator: Some(coordinator),
+            #[cfg(test)]
+            worker_count,
         })
     }
 }
@@ -1154,21 +1163,25 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_reads_no_more_files_at_once_than_its_limit() -> Result<()> {
-        use std::sync::atomic::AtomicUsize;
+    fn a_stream_runs_exactly_its_limit_of_reads_in_parallel() -> Result<()> {
+        use std::{sync::mpsc::channel, time::Duration};
 
-        let r = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let m = most.clone();
-        let rx = stream_of(24, move |_| {
-            let now = r.fetch_add(1, Ordering::SeqCst) + 1;
-            _ = m.fetch_max(now, Ordering::SeqCst);
-            thread::sleep(std::time::Duration::from_millis(10));
-            _ = r.fetch_sub(1, Ordering::SeqCst);
+        let (started, reads) = channel();
+        let (release, wait) = sync_channel::<()>(0);
+        let wait = Mutex::new(wait);
+        let count = METADATA_READS + 1;
+        let stream = stream_of(count, move |_| {
+            let _ = started.send(());
+            // All first-wave reads stay in flight until the sender is dropped.
+            let _ = wait.lock().unwrap_or_else(PoisonError::into_inner).recv();
         })?;
-        assert_eq!(rx.count(), 24);
-        let most = most.load(Ordering::SeqCst);
-        assert!(most <= METADATA_READS, "{most} reads at once");
+        let timeout = Duration::from_secs(5);
+        let spawned = stream.worker_count.recv_timeout(timeout);
+        let first_wave = (0..METADATA_READS).try_for_each(|_| reads.recv_timeout(timeout));
+        drop(release);
+        assert_eq!(spawned?, METADATA_READS);
+        first_wave?;
+        assert_eq!(stream.count(), count);
         Ok(())
     }
 
@@ -1202,12 +1215,18 @@ mod tests {
 
     #[test]
     fn paused_stream_is_independent_and_drop_joins_its_readers() -> Result<()> {
-        let (started, reads) = sync_channel(16);
+        let (started, reads) = std::sync::mpsc::channel();
         let owner = Arc::new(started);
         let reader = Arc::clone(&owner);
         let paused = stream_of(100, move |_| {
-            assert!(reader.try_send(()).is_ok());
+            assert!(reader.send(()).is_ok());
         })?;
+        assert_eq!(
+            paused
+                .worker_count
+                .recv_timeout(std::time::Duration::from_secs(5))?,
+            METADATA_READS
+        );
         for _ in 0..METADATA_READS {
             reads.recv_timeout(std::time::Duration::from_secs(5))?;
         }
@@ -1215,6 +1234,34 @@ mod tests {
         drop(paused);
         assert_eq!(Arc::strong_count(&owner), 1);
         assert_eq!(reads.try_iter().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_stream_propagates_an_in_flight_read_panic() -> Result<()> {
+        let (started, reads) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let wait = Mutex::new(wait);
+        let stream = stream_of(1, move |_| {
+            assert!(started.send(()).is_ok());
+            if wait
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .is_ok()
+            {
+                std::panic::panic_any(123_u32);
+            }
+        })?;
+        let started = reads.recv_timeout(std::time::Duration::from_secs(5));
+        if started.is_ok() {
+            release.send(())?;
+        }
+        drop(release);
+        started?;
+        let result = catch_unwind(AssertUnwindSafe(|| drop(stream)));
+        let panic = result.err().and_then(|err| err.downcast::<u32>().ok());
+        assert_eq!(panic.as_deref(), Some(&123));
         Ok(())
     }
 

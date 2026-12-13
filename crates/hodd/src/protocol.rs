@@ -80,6 +80,10 @@ pub(crate) mod tags {
     /// Marks a snapshot whose run had a failed required manifest hook under warn, so
     /// journal reconciliation keeps the run partial.
     pub const MANIFEST_FAILURE_TAG: &str = "hodd-manifest-failed";
+    /// Marks a snapshot whose job carried manifest artifact checks. Only the worker's
+    /// final result reports those checks, so reconciliation, which finds the snapshot
+    /// without that result, keeps such a run partial instead of replaying the checks.
+    pub const ARTIFACT_CHECKS_TAG: &str = "hodd-artifact-checks";
 
     pub fn run_tag(id: &str) -> String {
         format!("{RUN_TAG_PREFIX}{id}")
@@ -92,7 +96,7 @@ pub(crate) mod tags {
     /// Tags that config must reject because they carry run metadata. The plain
     /// `hodd` marker is harmless in config and the supervisor drops the duplicate.
     pub fn is_reserved(tag: &str) -> bool {
-        tag == MANIFEST_FAILURE_TAG || run_id_of(tag).is_some()
+        tag == MANIFEST_FAILURE_TAG || tag == ARTIFACT_CHECKS_TAG || run_id_of(tag).is_some()
     }
 }
 
@@ -679,13 +683,20 @@ pub(crate) mod strict_tests {
                 "roots": [{ "drive": 67, "original": [[68]], "volume": 0, "rel": [] }],
                 "volumes": [{
                     "name": [86],
-                    "device": null,
-                    "skip_reason": "VolumeSkipped",
+                    "device": shadow_device(),
                     "mounts": [{ "folder": [[109]], "child": 0, "state": "Crossable" }],
                 }],
             },
         });
         assert_strict::<Job>(&shadow)
+    }
+
+    fn shadow_device() -> Vec<u16> {
+        let device = format!(
+            "{}HarddiskVolumeShadowCopy1\\",
+            hodd_vss::path::SHADOW_DEVICE_NAMESPACE
+        );
+        device.encode_utf16().collect()
     }
 
     fn wide(paths: &[&str]) -> Vec<Vec<u16>> {
@@ -719,8 +730,8 @@ pub(crate) mod strict_tests {
         value["resolver"] = serde_json::json!({
             "kind": "shadow",
             "map": { "roots": [{ "drive": 67, "original": [], "volume": 0, "rel": [] }],
-                     "volumes": [{ "name": [86], "device": null,
-                                   "skip_reason": "VolumeSkipped", "mounts": [] }] },
+                     "volumes": [{ "name": [86], "device": shadow_device(),
+                                   "mounts": [] }] },
         });
         let shadow: Job = serde_json::from_value(value)?;
         assert!(shadow.check_resolver_roots().is_err());

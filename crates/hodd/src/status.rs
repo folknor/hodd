@@ -134,6 +134,9 @@ pub struct Status {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub host: Option<String>,
     pub run_id: String,
+    /// The run log path, or `null` when the run could not create it.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub log: Option<String>,
     pub started: String,
     pub finished: String,
     pub exit_code: u8,
@@ -173,7 +176,7 @@ pub struct Status {
     pub repository_id: Option<String>,
 }
 
-pub const STATUS_VERSION: u32 = 2;
+pub const STATUS_VERSION: u32 = 3;
 
 impl Status {
     pub fn new(
@@ -188,6 +191,7 @@ impl Status {
             version: STATUS_VERSION,
             host,
             run_id,
+            log: None,
             started,
             finished,
             exit_code,
@@ -346,6 +350,7 @@ mod tests {
             3,
             Commit::Committed,
         );
+        status.log = Some("runs/r/hodd.log".into());
         status.quality = Some(crate::journal::Quality::Partial);
         status.cleanup = Cleanup::Warnings;
         status.snapshot_id = Some("s".into());
@@ -467,6 +472,7 @@ mod tests {
             let value = serde_json::to_value(sample)?;
             for key in [
                 "host",
+                "log",
                 "quality",
                 "vss_release",
                 "last_success",

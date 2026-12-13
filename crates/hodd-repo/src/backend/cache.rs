@@ -89,7 +89,9 @@ pub struct CachedBackend {
     be: Arc<dyn WriteBackend>,
     /// The cache.
     cache: Cache,
-    /// we need some locking to prevent parallel write access on cache files
+    /// Serializes cache changes for the same id. A fill holds the guard across the
+    /// store read, including network retries and backoff, through cache publication.
+    /// A removal of that id waits for the fill; other ids can proceed.
     lock_pool: Arc<KeyedLock<Id>>,
     read_warnings: ReadWarningSink,
 }
@@ -944,6 +946,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cache_root_refuses_a_directory_junction() -> anyhow::Result<()> {
+        use std::process::Command;
+
+        let base = hodd_test_fixture::TestDir::new()?;
+        let id = RepositoryId::default();
+        let name = id.to_hex();
+        let root = base.path().join(name.as_str());
+        let target = base.path().join("target");
+        fs::create_dir(&target)?;
+        fs::write(target.join("marker"), b"untouched")?;
+        let output = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j", name.as_str(), "target"])
+            .current_dir(base.path())
+            .output()?;
+        anyhow::ensure!(output.status.success(), "mklink /j failed: {output:?}");
+
+        let metadata = fs::symlink_metadata(&root);
+        let result = Cache::new(id, base.path().to_path_buf());
+        fs::remove_dir(root)?;
+        assert!(is_link(&metadata?));
+        assert!(result.is_err());
+        assert!(!base.path().join("CACHEDIR.TAG").exists());
+        assert_eq!(fs::read(target.join("marker"))?, b"untouched");
+        Ok(())
+    }
+
     fn cache() -> anyhow::Result<(hodd_test_fixture::TestDir, Cache)> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let cache = Cache::new(RepositoryId::default(), dir.path().to_path_buf()).unwrap();
@@ -1250,6 +1280,58 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn written_cache_file_inherits_the_shard_acl() -> anyhow::Result<()> {
+        use std::process::Command;
+
+        let (_dir, cache) = cache()?;
+        let content = Bytes::from_static(b"content");
+        let id = hash(&content);
+        let shard = cache.dir(FileType::Index, &id);
+        let cached = cache.path(FileType::Index, &id);
+        let plain = shard.join("plain");
+        fs::create_dir_all(&shard)?;
+        let powershell = |script: &str| -> anyhow::Result<()> {
+            let output = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("HODD_TEST_ACL_SHARD", &shard)
+                .env("HODD_TEST_ACL_CACHED", &cached)
+                .env("HODD_TEST_ACL_PLAIN", &plain)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "ACL fixture failed: {output:?}");
+            Ok(())
+        };
+        // Give the shard a known, inheritable rule even under a restricted profile.
+        powershell(
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $acl = Get-Acl -LiteralPath $env:HODD_TEST_ACL_SHARD
+            $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;${sid})(A;OIIO;FR;;;WD)", 'Access')
+            Set-Acl -LiteralPath $env:HODD_TEST_ACL_SHARD -AclObject $acl
+            "#,
+        )?;
+        _ = File::create(&plain)?;
+        cache.write_bytes(FileType::Index, &id, &content.into())?;
+        powershell(
+            r"
+            $ErrorActionPreference = 'Stop'
+            $actual = Get-Acl -LiteralPath $env:HODD_TEST_ACL_CACHED
+            $plain = Get-Acl -LiteralPath $env:HODD_TEST_ACL_PLAIN
+            if ($actual.GetSecurityDescriptorSddlForm('Access') -ne
+                $plain.GetSecurityDescriptorSddlForm('Access')) {
+                throw 'Cached file DACL differs from a plain sibling'
+            }
+            $inherited = $actual.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
+            if ('S-1-1-0' -notin $inherited.IdentityReference.Value) {
+                throw 'Cached file is missing the inherited Everyone rule'
+            }
+            ",
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn a_range_past_the_end_of_the_pack_is_an_error() -> anyhow::Result<()> {
         let (_dir, cache) = cache()?;
@@ -1266,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_writes_of_one_file_all_succeed_and_leave_the_content() -> anyhow::Result<()> {
+    fn repeated_writes_from_multiple_threads_leave_one_complete_cache_file() -> anyhow::Result<()> {
         let (_dir, cache) = cache()?;
         let content: Bytes = (0..crate::units::MIB_U32)
             .map(|i: u32| (i % 251) as u8)

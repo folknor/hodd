@@ -28,13 +28,13 @@ const MAX_SKIPPED_TREE_BYTES: usize = 64 * crate::units::MIB_USIZE;
 
 pub(crate) type TreeItem = TreeType<(ParentResult<()>, u64), ParentResult<TreeId>>;
 
-/// The `TreeArchiver` is responsible for archiving trees.
+/// Assembles the snapshot's trees from the walk's tree markers and finished nodes, and
+/// packs each tree the index does not already hold (or that this backup could not read
+/// from any listed copy).
 ///
 /// # Type Parameters
 ///
 /// * `I` - The index to read from.
-///
-// TODO: Add documentation
 pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     /// The current tree.
     tree: Tree,
@@ -132,8 +132,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// # Errors
     ///
-    /// * If the tree stack is empty.
-    // TODO: Add more errors!
+    /// * If the tree stack is empty (an internal error).
+    /// * Any error of finishing a tree; see `backup_tree`.
     pub(crate) fn add(&mut self, item: TreeItem) -> RusticResult<()> {
         if let Some(observer) = self.cancel.observer() {
             observer.tree_item(&item);
@@ -194,7 +194,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         self.tree.add(node);
     }
 
-    /// Backups the current tree.
+    /// Sorts and serializes the current tree, counts it in the summary, and packs it
+    /// unless the index already holds it (a listed tree is remembered for repair instead).
     ///
     /// # Arguments
     ///
@@ -203,7 +204,9 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// # Errors
     ///
-    /// * If sending the message to the raw packer fails.
+    /// * If the tree holds two nodes with the same name (invalid input).
+    /// * If the tree cannot be serialized (an internal error).
+    /// * [`Cancel::stopped`] if the tree packer has stopped; the cause is in the [`Cancel`].
     ///
     /// # Returns
     ///
@@ -305,15 +308,17 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         Ok(unrepaired)
     }
 
-    /// Finalizes the tree archiver.
+    /// Finishes the root tree, writes repairs for skipped trees that later failed to
+    /// read, and waits for the tree packer.
     ///
     /// # Arguments
     ///
-    /// * `parent_tree` - The parent tree.
+    /// * `parent_tree` - The parent snapshot's root tree, if any.
     ///
     /// # Errors
     ///
-    /// * If sending the message to the raw packer fails.
+    /// * Any error of finishing the root tree; see `backup_tree`.
+    /// * [`Cancel::stopped`] if the tree packer has stopped; the cause is in the [`Cancel`].
     ///
     /// # Returns
     ///
@@ -323,7 +328,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// # Panics
     ///
-    /// * If the channel of the tree packer is not dropped.
+    /// * If the tree packer's thread panicked (the panic is resumed).
     pub(crate) fn finalize(
         mut self,
         parent_tree: Option<TreeId>,

@@ -379,7 +379,8 @@ impl Fixture {
         generate(work, &["mutate", "."])?;
         let edited = Self::load(work)?;
         let source = edited.source(Fault::None);
-        let snapshot = harness.archive(&source, Some(parent))??;
+        let (outcome, _) = harness.archive(&source, Some(parent))?;
+        let snapshot = outcome?;
         ensure!(
             snapshot.parent == Some(parent.id),
             "incremental backup did not record the seed as its parent"

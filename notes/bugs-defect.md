@@ -46,25 +46,6 @@ vss, storage, tooling)
 serialises the start of every directory. The hunter suggests prefetching parent trees in their
 own stage. Not a claim break. (repo-pipeline)
 
-## DEF-011 - Locks held across I/O: the indexer upload, the packer and the cache fill
-
-The pipeline hunt reports that `Indexer::save` uploads the index file while holding the shared
-indexer's write lock, blocking both pack writers for the duration of the upload. Not a claim
-break, a throughput observation.
-
-The earlier hygiene account of the same mechanism, moved here: `SharedIndexer::add` takes the
-write lock and `Indexer::add` calls `save()` (a full index upload) inside it, so the other pack
-writer blocks for the upload and a slow NAS stalls both; `finalize` does likewise. The
-compression consumer holds `raw_packer.write()` across `save()`, which blocks on the
-`sync_channel(1)` to the writer while the early-skip filter waits on `raw_packer.read()`; the
-pack is also hashed under that lock. `CachedBackend` holds the per-id `KeyedLock` across the
-whole store read, including REST retries and backoff, so a stalled fill blocks a remove of the
-same pack. Proposed there: take the full `IndexFile` or pack out under the lock and upload or
-send after releasing; give the filter its own copy of admitted ids; document `KeyedLock` as
-held across network I/O. That entry's recommendation was to fix the indexer and packer locks
-and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc comment only.
-(repo-pipeline; earlier hygiene: pipeline, storage)
-
 ## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
 
 `Fixture::walk` takes all directory and file metadata from `fixture.json` instead of `stat`.
@@ -119,36 +100,6 @@ Admission now refuses (exit 23) when `max-runtime` plus the task margin reaches 
 status writes) can still outlast that allowance, so admission alone does not make a prune inside
 the window exclusive of a backup. Closing it needs prune to check that no backup is running, or
 a shared exclusion between backup and prune (repository locks hodd does not take). (binary-control)
-
-## DEF-048 - Refusals before status reach neither status.json nor the event log
-
-Claims broken: `StatusConfig::event_log` in `config.rs` ("Windows event log entry per run") and
-the README ("Details of each run are in status.json and the Application event log"). A run refused
-by the held run lock (exit 11), by the maintenance window (exit 23), or by a lock or run-id failure
-writes neither status nor an event, deliberately per the comment in `backup_inner`. On a
-scheduled box the only trace that tonight's backup refused to start because the window check
-fired is Task Scheduler's last-result code. The control hunter calls the code's intent clear and
-defensible (do not clobber the last status) and the "per run" doc claim the wrong side; at
-minimum the event log, append-only and clobbering nothing, could take a line for refusals.
-(binary-control)
-
-The earlier hygiene account of the same mechanism, moved here: a held run lock (exit 11), a
-`no-start-after` refusal, a config parse failure, a run id generation failure, and IO errors
-creating or syncing the state directory all return before any status write or event. For a broken
-state directory that means a server silently stops backing up while status keeps reporting the
-last success, and with `event-log = true` the Application log is silent on exactly those nights.
-Proposed there: a pre-run failure path that writes the event (it needs no state directory) and a
-minimal status when the status directory is writable; enforce with an e2e test using an
-unwritable state directory. Its recommendation was to fix, noting the item is already in
-`todo.md` ("emit an event for refusals") and that the hunt added the broken state directory case.
-(binary-control; earlier hygiene: supervisor, operator)
-
-The 2026-12-13 design hunt adds: a run refused at admission still rewrites `status.json` with
-the previous `last_success` carried over through the journal, so freshness keeps working; a run
-that never gets that far (for example the config fails to load in the task) writes no status and
-no event, and only `status --max-age` notices, and only once the window lapses. The `eventlog.rs`
-module doc ("Runs that return before publishing status send no event") is true but hides this
-case, which deserves a line in the README's monitoring section. (binary-reporting)
 
 ## DEF-052 - Parent selection and reconciliation disagree about the host
 
@@ -249,13 +200,6 @@ argument to a Windows file path first. (windows-scripts)
 Every script and the SQL hook now declare `#Requires -Version 7.2`. CI runs 7.4, so 7.2 itself is
 never exercised; the smoke and e2e stderr redirections rely on 7.2 behaviour. (windows-scripts)
 
-## DEF-219 - Artifact checks are not replayed on reconciliation, and an empty manifest passes
-
-A run lost after a valid manifest reaches the worker can be reconciled as complete even if its
-artifact check would have failed, because reconciliation does not replay those checks. And a
-valid manifest with `files: []` is accepted, so a manifest hook can produce no checks at all while
-the run reports its artifacts verified. (found while making a failed required manifest partial)
-
 ## DEF-220 - A concurrent spawn outside hodd's paths can inherit its stdio duplicates
 
 Windows worker and hook spawns now pass an explicit three-handle list, and the spawn lock that
@@ -284,12 +228,24 @@ has run on Windows yet, and short-name and link spellings of `-Stage` are still 
 checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
 unproven. (vss, windows-scripts)
 
-## DEF-225 - The worker's cleared environment drops TLS trust and diagnostic overrides
+## DEF-226 - Mount-edge verification follows ancestor reparse points
 
-On Unix the worker now starts from `env_clear()` with only `PATH`, `TMPDIR`, the proxy variables
-and (under hodd-test) the worker seams. `SSL_CERT_FILE` and `SSL_CERT_DIR` no longer reach it, so
-a REST repository behind a private CA that the supervisor reaches through those overrides may
-fail in the worker; `RUST_LOG`, `RUST_BACKTRACE` and coverage variables such as
-`LLVM_PROFILE_FILE` are dropped too. Check which of these the TLS stack hodd builds actually
-reads, and allow those into `hooks::worker_environment()` if any. (found reviewing the worker
-environment allowlist)
+Shadow roots are now verified top-down without following reparse points, but mount-edge
+verification in hodd-vss `win/volume.rs` still opens the full folder path with protection on the
+final component only, so a reparse point on an ancestor below a verified root can redirect that
+metadata lookup. (found while adding shadow-root file-id verification)
+
+## DEF-227 - Concurrent keyed-lock guard drops can leave an idle slot
+
+In hodd-repo `backend/keyed_lock.rs`, two guards for one key dropped concurrently can each
+observe the other's `Arc` reference before either releases it, so neither removes the entry and
+an idle slot stays in the map. It costs memory per distinct key, not correctness. (found while
+gating the keyed-lock test)
+
+## DEF-228 - The worker drops REQUEST_METHOD, which changes reqwest proxy selection
+
+reqwest's system proxy matcher (hyper-util) ignores proxy variables when `REQUEST_METHOD` is set,
+the CGI guard. The worker inherits the proxy variables but not `REQUEST_METHOD`, so where it is
+set the supervisor goes direct while the worker uses the proxy. Unlikely for a scheduled task;
+either pass it through with the proxy variables or document it. (found while checking the TLS
+variables)

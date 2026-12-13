@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
+use crate::types::{Guid, Phase, WriterIdentity, WriterStatus};
+
+#[cfg(any(windows, test))]
+use crate::types::{StatusReport, WriterState};
 
 /// Which writers matter. No default: the caller decides per host before the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,19 +90,14 @@ impl fmt::Display for WriterFinding {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Verdict {
+pub(crate) struct Verdict {
     pub fatal: Vec<WriterFinding>,
     pub warnings: Vec<WriterFinding>,
 }
 
-impl Verdict {
-    /// Instance ids named by warnings: their statuses get `consistency_unverified`.
-    pub fn warned_instances(&self) -> Vec<Guid> {
-        warned_instances(&self.warnings)
-    }
-}
-
+#[cfg(any(windows, test))]
 pub(crate) fn warned_instances(warnings: &[WriterFinding]) -> Vec<Guid> {
     let mut instances = Vec::new();
     for finding in warnings {
@@ -118,6 +116,7 @@ pub(crate) fn warned_instances(warnings: &[WriterFinding]) -> Vec<Guid> {
     instances
 }
 
+#[cfg(any(windows, test))]
 fn healthy(phase: Phase, s: &WriterStatus) -> bool {
     if s.failure.0 != 0 {
         return false;
@@ -140,7 +139,8 @@ fn healthy(phase: Phase, s: &WriterStatus) -> bool {
 /// [`OtherWriters::Fail`] even with an empty inventory, or if any required writer
 /// matched. Otherwise it is a warning. The requester still treats failed backup
 /// operations such as PrepareForBackup as errors under any writer policy.
-pub fn decide(
+#[cfg(any(windows, test))]
+pub(crate) fn decide(
     policy: &WriterPolicy,
     phase: Phase,
     inventory: &[WriterIdentity],
@@ -371,7 +371,7 @@ mod tests {
         );
         assert!(warn.fatal.is_empty());
         assert_eq!(warn.warnings.len(), 1);
-        assert_eq!(warn.warned_instances(), vec![g(1)]);
+        assert_eq!(warned_instances(&warn.warnings), vec![g(1)]);
     }
 
     #[test]
@@ -407,7 +407,7 @@ mod tests {
         );
         assert!(v.fatal.is_empty());
         assert_eq!(v.warnings.len(), 1);
-        assert_eq!(v.warned_instances(), vec![a.instance_id]);
+        assert_eq!(warned_instances(&v.warnings), vec![a.instance_id]);
         let none_fail = policy(vec![], OtherWriters::Fail);
         for phase in [Phase::Prepare, Phase::Snapshot] {
             for inventory in [&[][..], std::slice::from_ref(&a)] {

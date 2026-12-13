@@ -7,7 +7,7 @@
 //! live reads.
 //!
 //! - Windows: [`system`] is `hodd_vss::SnapshotSet::for_paths` with
-//!   `ComSecurity::LocalRequester` and the configured writer policy.
+//!   the local requester COM profile and the configured writer policy.
 //! - Elsewhere there is no VSS: [`system`] always fails to create, so `required` exits 22
 //!   and `preferred` reads live files.
 //! - In the `hodd-test` driver off Windows, the fake VSS seam (`crate::worker::seams`)
@@ -17,8 +17,8 @@
 use std::time::{Duration, Instant};
 
 use hodd_vss::{
-    BlockReason, Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport,
-    WriterFinding, WriterPolicy, WriterSelector, path::ShadowMap,
+    Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport, WriterFinding,
+    WriterPolicy, WriterSelector, path::ShadowMap,
 };
 
 use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
@@ -37,7 +37,7 @@ pub struct Created {
     pub writers: Vec<WriterStatus>,
     /// Non-fatal writer findings under the policy (`consistency_unverified`).
     pub findings: Vec<String>,
-    /// Other warnings (retried attempts, skipped volumes, COM security).
+    /// Other warnings (retried attempts, mount verification, COM security).
     pub warnings: Vec<String>,
 }
 
@@ -317,7 +317,6 @@ fn created_from_snapshot(
     writer_warnings: &[WriterFinding],
     warnings: &[String],
     prior_failures: &[hodd_vss::Error],
-    skipped: &[(String, BlockReason)],
 ) -> Created {
     let mut warnings = warnings.to_vec();
     // The requester logs retries at debug level only; these warnings report their causes.
@@ -325,11 +324,6 @@ fn created_from_snapshot(
         prior_failures
             .iter()
             .map(|e| format!("VSS attempt failed and was retried: {e}")),
-    );
-    warnings.extend(
-        skipped
-            .iter()
-            .map(|(v, r)| format!("volume {v} not snapshotted: {r}")),
     );
     Created {
         set_id: Some(set_id),
@@ -441,7 +435,7 @@ mod win {
 
     use std::time::{Duration, Instant};
 
-    use hodd_vss::{ComSecurity, Finishing, SnapshotOptions, SnapshotSet};
+    use hodd_vss::{Finishing, SnapshotOptions, SnapshotSet};
 
     use super::{
         CLOSE_POLL, Created, Failure, Finished, Options, Pending, Provider, ShadowSet,
@@ -459,7 +453,7 @@ mod win {
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             // The library ends the create at the earlier of this deadline and its own
             // default budget; this wait also ends at a console close.
-            let o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone());
+            let o = SnapshotOptions::new(opts.writers.clone());
             let mut creating = SnapshotSet::start(roots.as_paths(), &o, opts.deadline.instant())
                 .map_err(|e| Failure::from_error(&e))?;
             let set = loop {
@@ -488,7 +482,6 @@ mod win {
                 set.writer_warnings(),
                 set.warnings(),
                 set.prior_failures(),
-                set.skipped(),
             );
             for s in set.snapshots() {
                 log::info!(
@@ -1084,7 +1077,7 @@ mod tests {
     }
 
     fn snapshot_error() -> hodd_vss::Error {
-        hodd_vss::Error::new(hodd_vss::ErrorKind::NothingToSnapshot)
+        hodd_vss::Error::new(hodd_vss::ErrorKind::NoRoots)
     }
 
     fn successful_completion() -> Completion {
@@ -1113,7 +1106,6 @@ mod tests {
             ))],
             &["requester warning".into()],
             &[snapshot_error()],
-            &[("volume-id".into(), BlockReason::VolumeUnsupported)],
         );
 
         assert_eq!(created.set_id, Some(Guid::NIL));
@@ -1130,8 +1122,7 @@ mod tests {
             created.warnings,
             [
                 "requester warning",
-                "VSS attempt failed and was retried: nothing to snapshot: no supported volume in the plan",
-                "volume volume-id not snapshotted: VolumeUnsupported",
+                "VSS attempt failed and was retried: at least one source root is required",
             ]
         );
     }
@@ -1204,7 +1195,7 @@ mod tests {
         assert_eq!(
             result.messages,
             [
-                "after BackupComplete: writer status unavailable: nothing to snapshot: no supported volume in the plan"
+                "after BackupComplete: writer status unavailable: at least one source root is required"
             ]
         );
 
@@ -1215,7 +1206,7 @@ mod tests {
         assert!(result.writers.is_empty());
         assert_eq!(
             result.messages,
-            ["BackupComplete: nothing to snapshot: no supported volume in the plan"]
+            ["BackupComplete: at least one source root is required"]
         );
     }
 
@@ -1232,7 +1223,7 @@ mod tests {
             assert!(result.writers.is_empty());
             assert_eq!(
                 result.messages,
-                ["abort: nothing to snapshot: no supported volume in the plan"]
+                ["abort: at least one source root is required"]
             );
         }
 
@@ -1241,7 +1232,7 @@ mod tests {
         assert!(result.writers.is_empty());
         assert_eq!(
             result.messages,
-            ["complete: nothing to snapshot: no supported volume in the plan"]
+            ["complete: at least one source root is required"]
         );
     }
 

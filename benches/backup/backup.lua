@@ -1,5 +1,8 @@
 -- Prepare the iteration and seed its parent before timing the supervisor.
 local fixture_tool = "benches/fixtures/backup-v1.py"
+-- Keep in sync with the backup bench deadline in brokkr.d/benches.toml.
+local backup_deadline_seconds = 900
+local setup_margin_seconds = 180
 
 function validate(p, keys)
     if p.mode == "few-edits" and keys.fixture ~= "small-v1" then
@@ -24,8 +27,12 @@ function bench(p)
     local work = scratch("case")
     local cfg = output("hodd.toml")
     local report = output("worker.json")
+    local backup_runs = p.mode == "few-edits" and 2 or 1
+    local max_runtime_seconds = math.floor(
+        (backup_deadline_seconds - setup_margin_seconds) / backup_runs)
     binary_with({program = fixture_tool, writes = {work, cfg}}, "prepare",
-        p.fixture.file, work, cfg, tostring(p.files or 0), tostring(p.mib or 0), p.repository.file):ok()
+        p.fixture.file, work, cfg, tostring(p.files or 0), tostring(p.mib or 0),
+        p.repository.file, tostring(max_runtime_seconds)):ok()
     if p.excludes == "heavy" then
         binary_with({program = fixture_tool, writes = {work, cfg}},
             "exclude-heavy", work, cfg):ok()

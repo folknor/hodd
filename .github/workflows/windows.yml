@@ -16,6 +16,9 @@ jobs:
     # Pin the Server release so a windows-latest migration does not change the VSS baseline.
     runs-on: windows-2022
     timeout-minutes: 60
+    outputs:
+      # Read by the sql job, which needs the uploaded release executable.
+      release_built: ${{ steps.build_release.outcome == 'success' }}
     env:
       RUST_BACKTRACE: '1'
     steps:
@@ -23,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build release executable
+        id: build_release
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
           cargo build --locked --release --target x86_64-pc-windows-msvc -p hodd --bin hodd 2>&1 |
@@ -40,12 +44,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: ./scripts/windows-vss.ps1 -LogDirectory windows-logs
       - name: Build the hodd-test driver for the worker-hang lifecycle cases
+        id: build_lifecycle_driver
         if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p hodd --bin hodd-test --features test-seams 2>&1 |
             Tee-Object windows-logs/lifecycle-build.txt
       - name: Windows end-to-end checks
-        if: ${{ !cancelled() }}
+        # Run despite unrelated test failures, but only when both executables exist.
+        if: ${{ !cancelled() && steps.build_release.outcome == 'success' && steps.build_lifecycle_driver.outcome == 'success' }}
         run: |
           ./scripts/windows-e2e.ps1 -Exe target/x86_64-pc-windows-msvc/release/hodd.exe `
             -DriverExe target/debug/hodd-test.exe -LogDirectory windows-logs
@@ -56,10 +62,10 @@ jobs:
           path: windows-logs/
 
   sql:
-    if: ${{ !cancelled() && inputs.sql }}
+    # Run despite test failures in the windows job, but skip when the release build
+    # failed: there is no executable to download.
+    if: ${{ !cancelled() && inputs.sql && needs.windows.outputs.release_built == 'true' }}
     needs: windows
-    # Run independently of test failures if the release executable was built.
-    # The artifact download will report a missing executable if the build itself failed.
     runs-on: windows-2022
     timeout-minutes: 45
     steps:

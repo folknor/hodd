@@ -65,7 +65,7 @@ pub(crate) fn key_file(opts: &KeyOptions, pass: &[u8], key: &Key) -> RusticResul
 
     let data = serde_json::to_vec(&keyfile).map_err(|err| {
         RusticError::with_source(
-            ErrorKind::InputOutput,
+            ErrorKind::Internal,
             "Failed to serialize keyfile to JSON.",
             err,
         )

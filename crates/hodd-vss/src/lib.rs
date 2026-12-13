@@ -10,6 +10,8 @@
 //! # Walker contract
 //!
 //! - Keep the original path for backup identity. Multiple aliases can reach the same shadow path.
+//!   Before returning a set, the requester checks each root's shadow path for reparse points
+//!   and requires its filesystem file ID to match the one read during discovery.
 //! - Never fall back to the live path. A [`path::Resolution::Blocked`] root is unreadable.
 //!   At a blocked mount edge, classify the entry in the parent shadow without following it.
 //!   An ordinary directory there stays on the parent shadow.
@@ -46,7 +48,7 @@ mod win;
 pub use error::{CleanupIssue, Error, ErrorKind, HResult};
 pub use path::BlockReason;
 pub use types::*;
-pub use writer::{OtherWriters, Verdict, WriterFinding, WriterPolicy, WriterSelector, decide};
+pub use writer::{OtherWriters, WriterFinding, WriterPolicy, WriterSelector};
 
 // The requester and its in-flight create and release handles.
 #[cfg(windows)]

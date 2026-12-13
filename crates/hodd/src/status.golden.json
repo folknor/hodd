@@ -1,7 +1,8 @@
 {
-  "version": 2,
+  "version": 3,
   "host": "db",
   "run_id": "r",
+  "log": "runs/r/hodd.log",
   "started": "a",
   "finished": "b",
   "exit_code": 3,
