@@ -16,6 +16,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Changes from upstream
 
+- The hodd binary owns run identifiers. Repository randomness stays internal to hodd-repo.
+
 - The backup pipeline has one observation seam (`src/observe.rs`), always compiled: an
   observer attached to one archive, carried in the archive's `Cancel`, sees items enter
   and leave the ordered file map, the compression maps and the pack writers, the stop

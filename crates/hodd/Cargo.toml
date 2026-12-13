@@ -19,6 +19,8 @@ reqwest.workspace = true
 rustls-graviola.workspace = true
 bytes.workspace = true
 zeroize.workspace = true
+getrandom = "0.4"
+thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -33,6 +33,7 @@ use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed, Wake};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
+use crate::run_id::RunId;
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Finish, Release, ShadowSet, Start};
 
@@ -375,7 +376,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     };
-    let run_id = match hodd_repo::RunId::random() {
+    let run_id = match RunId::random() {
         Ok(id) => id.to_string(),
         Err(err) => {
             log::error!("could not generate a run ID: {err}");
