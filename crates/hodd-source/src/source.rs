@@ -15,11 +15,11 @@
 //! Alternate data streams are outside the walk. Nodes record link counts without encoding
 //! hard-link relationships between paths.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use hodd_repo::jiff::Timestamp;
@@ -38,9 +38,7 @@ use crate::winattrs::WindowsMetadataNote;
 
 use self::reader::BackupReader;
 
-const MAX_NOTE_SAMPLES: usize = 5;
-
-/// Warning categories collected during the walk. Entry errors go through hodd-repo.
+/// Warning categories raised during the walk. Entry errors go through hodd-repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WalkNoteKind {
     BlockedMount,
@@ -52,47 +50,27 @@ pub enum WalkNoteKind {
     Timestamp,
 }
 
-/// A retained warning example. Run-level warnings have no associated path.
-#[derive(Debug, Clone)]
-pub struct WalkNoteSample {
-    pub path: Option<PathBuf>,
-    pub detail: String,
+/// Where the walk reports every note, one call per item, as it is raised. Required, like
+/// hodd-repo's `BackupDiagnostics`: notes are product output. What is kept (a full log,
+/// counts, samples for status) is the sink's decision, not the walk's. Run-level notes
+/// have no path. Called from the archive's reader threads.
+pub trait NoteSink: Send + Sync {
+    fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str);
 }
 
-/// The full count and the first few examples of a warning kind.
-#[derive(Debug, Clone, Default)]
-pub struct WalkNoteGroup {
-    pub count: u64,
-    pub samples: Vec<WalkNoteSample>,
-}
+/// The walk's handle on its [`NoteSink`].
+#[derive(Clone)]
+struct Notes(Arc<dyn NoteSink>);
 
-/// Warnings collected during the walk, with independent sample limits per kind.
-#[derive(Debug, Clone, Default)]
-pub struct Notes(Arc<Mutex<BTreeMap<WalkNoteKind, WalkNoteGroup>>>);
+impl std::fmt::Debug for Notes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Notes")
+    }
+}
 
 impl Notes {
     fn warn(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
-        let mut groups = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let group = groups.entry(kind).or_default();
-        group.count += 1;
-        if group.samples.len() < MAX_NOTE_SAMPLES {
-            group.samples.push(WalkNoteSample {
-                path: path.map(Path::to_path_buf),
-                detail: detail.to_owned(),
-            });
-        }
-    }
-
-    /// Take a snapshot of the warning counts and samples for the caller's diagnostic sink.
-    #[must_use]
-    pub fn groups(&self) -> BTreeMap<WalkNoteKind, WalkNoteGroup> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.note(kind, path, detail);
     }
 
     #[cfg(any(windows, test))]
@@ -138,22 +116,18 @@ struct Shared<R> {
 }
 
 impl<R: Resolver> ShadowSource<R> {
-    /// The roots are walked in their order and declared as the snapshot's paths.
+    /// The roots are walked in their order and declared as the snapshot's paths. Every
+    /// walk note goes to `notes`.
     #[must_use]
-    pub fn new(roots: Roots, resolver: R, excludes: ExcludeSet) -> Self {
+    pub fn new(roots: Roots, resolver: R, excludes: ExcludeSet, notes: Arc<dyn NoteSink>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 roots,
                 resolver,
                 excludes,
-                notes: Notes::default(),
+                notes: Notes(notes),
             }),
         }
-    }
-
-    #[must_use]
-    pub fn notes(&self) -> Notes {
-        self.shared.notes.clone()
     }
 }
 
@@ -724,6 +698,47 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
 mod tests {
     use super::*;
 
+    /// Every note the walk raised, in order.
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<(WalkNoteKind, Option<PathBuf>, String)>>);
+
+    impl NoteSink for Recorded {
+        fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((kind, path.map(Path::to_path_buf), detail.to_owned()));
+        }
+    }
+
+    impl Recorded {
+        /// The path and detail of every note of `kind`.
+        fn of(&self, kind: WalkNoteKind) -> Vec<(Option<PathBuf>, String)> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(k, ..)| *k == kind)
+                .map(|(_, path, detail)| (path.clone(), detail.clone()))
+                .collect()
+        }
+    }
+
+    /// A source over no roots whose notes are recorded.
+    #[cfg(unix)]
+    fn recorded_source<R: Resolver>(
+        resolver: R,
+    ) -> anyhow::Result<(ShadowSource<R>, Arc<Recorded>)> {
+        let notes = Arc::new(Recorded::default());
+        let source = ShadowSource::new(
+            Roots::none(),
+            resolver,
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
+            Arc::clone(&notes) as Arc<dyn NoteSink>,
+        );
+        Ok((source, notes))
+    }
+
     #[cfg(unix)]
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
         result.map_err(|e| anyhow::anyhow!("{e:?}"))
@@ -814,11 +829,7 @@ mod tests {
                 is_volume_mount,
                 recall: false,
             };
-            let source = ShadowSource::new(
-                Roots::none(),
-                MountResolver(resolution),
-                ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
-            );
+            let (source, notes) = recorded_source(MountResolver(resolution))?;
             let mut walk = source.entries();
             let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
             assert_eq!(entry.path, original);
@@ -832,16 +843,12 @@ mod tests {
                 assert_eq!(content, "shadow data");
             }
             assert!(walk.next().is_none());
-            let groups = source.notes().groups();
-            let group = groups.get(&WalkNoteKind::BlockedMount);
-            if let Some(detail) = note {
-                let group = group.ok_or_else(|| anyhow::anyhow!("note group present"))?;
-                assert_eq!(group.count, 1);
-                assert_eq!(group.samples.len(), 1);
-                assert_eq!(group.samples[0].path.as_deref(), Some(original.as_path()));
-                assert_eq!(group.samples[0].detail, detail);
-            } else {
-                assert!(group.is_none());
+            let blocked = notes.of(WalkNoteKind::BlockedMount);
+            match note {
+                Some(detail) => {
+                    assert_eq!(blocked, [(Some(original.clone()), detail.to_owned())]);
+                }
+                None => assert!(blocked.is_empty()),
             }
         }
         Ok(())
@@ -876,11 +883,7 @@ mod tests {
             is_volume_mount: true,
             recall: true,
         };
-        let source = ShadowSource::new(
-            Roots::none(),
-            Crossing(shadow.clone()),
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
-        );
+        let (source, notes) = recorded_source(Crossing(shadow.clone()))?;
         let mut walk = source.entries();
         let original = PathBuf::from("/original/mount");
         let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
@@ -894,8 +897,7 @@ mod tests {
         assert_eq!(entry.node.node_type, NodeType::Dir);
         assert_eq!(next_entry(walk.next())?.path, original.join("file"));
         assert!(walk.next().is_none());
-        let groups = source.notes().groups();
-        assert_eq!(groups[&WalkNoteKind::BlockedMount].count, 1);
+        assert_eq!(notes.of(WalkNoteKind::BlockedMount).len(), 1);
         Ok(())
     }
 
@@ -908,11 +910,7 @@ mod tests {
         let dir = fixture.path().join("dir");
         std::fs::create_dir(&dir)?;
         let st = sys::stat(&dir, &sys::SdPolicy::default())?;
-        let source = ShadowSource::new(
-            Roots::none(),
-            crate::LiveResolver,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
-        );
+        let (source, _) = recorded_source(crate::LiveResolver)?;
         let walk = source.entries();
         assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_ok());
         // The original stays alive under another name, so its inode cannot be reused.
@@ -940,11 +938,7 @@ mod tests {
         std::fs::write(dir.join("child"), b"must not be listed")?;
         let file = fixture.path().join("file");
         std::fs::write(&file, b"file content")?;
-        let source = ShadowSource::new(
-            Roots::none(),
-            crate::LiveResolver,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
-        );
+        let (source, notes) = recorded_source(crate::LiveResolver)?;
         let mut walk = source.entries();
 
         let mut st = sys::stat(&dir, &sys::SdPolicy::default())?;
@@ -991,11 +985,10 @@ mod tests {
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "");
 
-        let groups = source.notes().groups();
-        let group = &groups[&WalkNoteKind::MetadataOnly];
-        assert_eq!(group.count, 2);
+        let metadata_only = notes.of(WalkNoteKind::MetadataOnly);
+        assert_eq!(metadata_only.len(), 2);
         assert_eq!(
-            group.samples[0].detail,
+            metadata_only[0].1,
             "directory recorded empty, children not read (cloud placeholder (not hydrated))"
         );
         Ok(())
@@ -1027,12 +1020,11 @@ mod tests {
     }
 
     #[test]
-    fn noisy_metadata_warnings_preserve_other_groups_and_the_run_warning() {
-        let notes = Notes::default();
+    fn windows_metadata_notes_carry_their_kind_and_path() {
+        let recorded = Arc::new(Recorded::default());
+        let notes = Notes(Arc::clone(&recorded) as Arc<dyn NoteSink>);
         let path = Path::new("/original/file");
-        for _ in 0..101 {
-            notes.windows_metadata(path, &WindowsMetadataNote::AccessDenied);
-        }
+        notes.windows_metadata(path, &WindowsMetadataNote::AccessDenied);
         notes.windows_metadata(
             path,
             &WindowsMetadataNote::SecurityDescriptor("SD error".into()),
@@ -1043,26 +1035,24 @@ mod tests {
         );
         notes.windows_metadata(path, &WindowsMetadataNote::SaclDropped);
 
-        let groups = notes.groups();
-        let denied = &groups[&WalkNoteKind::SecurityDescriptorAndExtendedAttributes];
-        assert_eq!(denied.count, 101);
-        assert_eq!(denied.samples.len(), MAX_NOTE_SAMPLES);
         for kind in [
+            WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
             WalkNoteKind::SecurityDescriptor,
             WalkNoteKind::ExtendedAttributes,
         ] {
-            let group = &groups[&kind];
-            assert_eq!(group.count, 1);
-            assert_eq!(group.samples[0].path.as_deref(), Some(path));
+            let of = recorded.of(kind);
+            assert_eq!(of.len(), 1, "{kind:?}");
+            assert_eq!(of[0].0.as_deref(), Some(path));
         }
-        let sacl = &groups[&WalkNoteKind::SaclDropped];
-        assert_eq!(sacl.count, 1);
-        assert_eq!(sacl.samples[0].path, None);
+        let sacl = recorded.of(WalkNoteKind::SaclDropped);
+        assert_eq!(sacl.len(), 1);
+        assert_eq!(sacl[0].0, None);
     }
 
     #[test]
     fn unrepresentable_timestamp_is_omitted_with_a_warning() {
-        let notes = Notes::default();
+        let recorded = Arc::new(Recorded::default());
+        let notes = Notes(Arc::clone(&recorded) as Arc<dyn NoteSink>);
         let far_future = SystemTime::UNIX_EPOCH
             .checked_add(std::time::Duration::from_secs(300_000_000_000))
             .expect("the test timestamp is representable by SystemTime");
@@ -1076,13 +1066,12 @@ mod tests {
             )
             .is_none()
         );
-        let groups = notes.groups();
-        let group = &groups[&WalkNoteKind::Timestamp];
-        assert_eq!(group.count, 1);
+        let timestamps = recorded.of(WalkNoteKind::Timestamp);
+        assert_eq!(timestamps.len(), 1);
         assert_eq!(
-            group.samples[0].path.as_deref(),
+            timestamps[0].0.as_deref(),
             Some(Path::new("/original/file"))
         );
-        assert!(group.samples[0].detail.starts_with("mtime timestamp"));
+        assert!(timestamps[0].1.starts_with("mtime timestamp"));
     }
 }

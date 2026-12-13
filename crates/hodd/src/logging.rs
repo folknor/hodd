@@ -56,7 +56,6 @@ pub fn floor(target: &str, verbosity: u8) -> LevelFilter {
 
 /// The run log of the backup in progress.
 struct RunLog {
-    tag: String,
     file: Mutex<File>,
     /// The first failed write, reported in status by [`take_file_error`].
     error: Mutex<Option<String>>,
@@ -65,12 +64,16 @@ struct RunLog {
 struct Logger {
     role: OnceLock<Role>,
     verbosity: AtomicU8,
+    /// `run <id>`, set once the backup has its run id, before its log file exists, so
+    /// refusals between the two carry the run too.
+    tag: OnceLock<String>,
     run: OnceLock<RunLog>,
 }
 
 static LOGGER: Logger = Logger {
     role: OnceLock::new(),
     verbosity: AtomicU8::new(0),
+    tag: OnceLock::new(),
     run: OnceLock::new(),
 };
 
@@ -92,8 +95,8 @@ impl Logger {
             _ = writeln!(io::stderr().lock(), "{body}");
             return;
         }
-        let line = match self.run.get() {
-            Some(run) => format!("{} {} {body}\n", now(), run.tag),
+        let line = match self.tag.get() {
+            Some(tag) => format!("{} {tag} {body}\n", now()),
             None => format!("{} {body}\n", now()),
         };
         _ = io::stderr().lock().write_all(line.as_bytes());
@@ -129,12 +132,14 @@ impl Log for Logger {
 
     fn log(&self, r: &Record<'_>) {
         if self.enabled(r.metadata()) {
-            self.emit(&format!(
-                "hodd[{}] {}: {}",
-                std::process::id(),
-                tag(r.level()),
-                r.args()
-            ));
+            let message = r.args().to_string();
+            for line in lines(&message) {
+                self.emit(&format!(
+                    "hodd[{}] {}: {line}",
+                    std::process::id(),
+                    tag(r.level())
+                ));
+            }
         }
     }
 
@@ -154,11 +159,22 @@ pub fn set_verbosity(verbose: u8) {
     log::set_max_level(floor(env!("CARGO_CRATE_NAME"), verbose));
 }
 
-/// Tags every later line with `run_id` and copies it into `file`. Once per process: a
-/// backup is one run.
-pub fn begin_run(run_id: &str, file: File) {
+/// The lines of a message, each logged as its own stamped record so no line in the log
+/// or the relay lacks its stamp. An empty message is one empty record.
+fn lines(message: &str) -> impl Iterator<Item = &str> {
+    let empty = message.is_empty().then_some("");
+    message.lines().chain(empty)
+}
+
+/// Tags every later line with `run_id`. Once per process: a backup is one run. Messages
+/// never spell the run themselves; the tag is the logger's.
+pub fn tag_run(run_id: &str) {
+    _ = LOGGER.tag.set(format!("run {run_id}"));
+}
+
+/// Copies every later line into `file`, the run's log. Once per process.
+pub fn attach_file(file: File) {
     _ = LOGGER.run.set(RunLog {
-        tag: format!("run {run_id}"),
         file: Mutex::new(file),
         error: Mutex::new(None),
     });
@@ -245,6 +261,13 @@ mod tests {
         assert_eq!(floor("reqwest::connect", 2), LevelFilter::Warn);
         assert_eq!(floor("hoddish", 2), LevelFilter::Warn);
         assert_eq!(floor("jiff", 0), LevelFilter::Warn);
+    }
+
+    #[test]
+    fn every_line_of_a_message_is_its_own_record() {
+        assert_eq!(lines("a\r\nb\nc").collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(lines("").collect::<Vec<_>>(), [""]);
+        assert_eq!(lines("one").collect::<Vec<_>>(), ["one"]);
     }
 
     #[test]

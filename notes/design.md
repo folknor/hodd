@@ -1067,9 +1067,9 @@ beside `protocol.rs`. (binary-control)
 ## DES-049 - The worker protocol carries rendered English, duplicated facts and misplaced helpers
 
 - Presentation in the worker. `WorkerResult.warnings: Vec<String>` and `Msg::Warning` carry
-  text the worker already rendered (`render_notes`, `render_warning`, the parent-tree
-  messages), which the supervisor adds to diagnostics. Walk notes are structured in hodd-source
-  (`WalkNoteGroup`, `WalkNoteKind`) and lose that structure at the process boundary, so status
+  text the worker already rendered (`headline`, `render_warning`, the parent-tree
+  messages), which the supervisor adds to diagnostics. Walk notes are structured in the worker
+  (`NoteGroup` per `WalkNoteKind`) and lose that structure at the process boundary, so status
   cannot count or classify them, and wording changes happen in the wrong process. Send
   structured notes and render them in one place, in the supervisor or diagnostics.
 - `Summary` copies `SnapshotSummary` by hand. `build_result` copies the fields one by one, and

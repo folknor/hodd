@@ -466,7 +466,10 @@ fn missing_artifact_survives_file_error_cap() -> Result<()> {
             .contains("db.pst missing from the snapshot"),
         "{s}"
     );
-    assert_eq!(errors[21], "2 more file errors not shown");
+    assert_eq!(
+        errors[21],
+        "2 more file errors not shown. See the run log for details."
+    );
     Ok(())
 }
 
@@ -656,11 +659,9 @@ on-failure = "warn"
     assert_eq!(s["commit"], "not");
     assert_eq!(s["hooks"][0]["ok"], false, "{s}");
     let error = s["errors"][0].as_str().context("expected a string")?;
+    // Status carries the run in run_id; the text does not repeat it.
     assert!(
-        error.starts_with(&format!(
-            "run {}: worker deadline expired before VSS (",
-            s["run_id"].as_str().context("expected a string")?
-        )),
+        error.starts_with("worker deadline expired before VSS ("),
         "{s}"
     );
     let warning = s["warnings"][0].as_str().context("expected a string")?;

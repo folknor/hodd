@@ -413,7 +413,7 @@ enum OpenLog {
     Failed(String),
 }
 
-/// Creates the run's directory and its log, and tags the logger with the run.
+/// Creates the run's directory and its log, and copies the logger's lines into it.
 fn open_run_log(state: &StateDir, run_id: &str) -> Result<(), OpenLog> {
     let dir = state.run(run_id);
     match dir.create() {
@@ -432,7 +432,7 @@ fn open_run_log(state: &StateDir, run_id: &str) -> Result<(), OpenLog> {
         .create_new(true)
         .open(&path)
         .map_err(|e| OpenLog::Failed(format!("no run log: creating {}: {e}", path.display())))?;
-    crate::logging::begin_run(run_id, file);
+    crate::logging::attach_file(file);
     Ok(())
 }
 
@@ -472,12 +472,14 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     };
+    // From here every line carries the run, the refusals before the run log included.
+    crate::logging::tag_run(&run_id);
     if let Some(w) = cfg.no_start_after {
         let zone = match TimeZone::try_system() {
             Ok(zone) => zone,
             Err(e) => {
                 log::warn!(
-                    "run {run_id}: no-start-after is using UTC because the system time zone could not be determined: {e}"
+                    "no-start-after is using UTC because the system time zone could not be determined: {e}"
                 );
                 TimeZone::UTC
             }
@@ -488,13 +490,13 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             reason = "the maintenance window is judged against the local wall clock"
         )]
         let now = Timestamp::now().to_zoned_datetime(zone);
-        log::info!("run {run_id}: evaluating no-start-after at {now}");
+        log::info!("evaluating no-start-after at {now}");
         if w.contains(
             u32::from(now.hour().unsigned_abs()),
             u32::from(now.minute().unsigned_abs()),
         ) {
             log::error!(
-                "run {run_id}: refusing to start inside the maintenance window (no-start-after) at {now}"
+                "refusing to start inside the maintenance window (no-start-after) at {now}"
             );
             return Exit::MaintenanceWindow;
         }
@@ -506,7 +508,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     let log_warning = match open_run_log(&state, &run_id) {
         Ok(()) => None,
         Err(OpenLog::Taken(e)) => {
-            log::error!("run {run_id}: run directory already exists, not reusing it: {e}");
+            log::error!("run directory already exists, not reusing it: {e}");
             return Exit::Fatal;
         }
         // Logged with the run's other warnings once diagnostics exist.
@@ -603,10 +605,8 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     }
     run.diagnostics.journal_lines_omitted(omitted_journal_lines);
     if let Some(err) = start_error {
-        run.diagnostics.error(format!(
-            "run {}: cannot write the run journal: {err:#}",
-            run.run_id
-        ));
+        run.diagnostics
+            .error(format!("cannot write the run journal: {err:#}"));
         return run.publish_status(Exit::Fatal);
     }
     if let Some(refusal) = refusal {
@@ -660,8 +660,7 @@ impl Run<'_> {
 
     fn deadline_before(&mut self, step: &str) -> Exit {
         self.diagnostics.stopped(format!(
-            "run {}: worker deadline expired before {step} ({}s max-runtime with {}s reserved for cleanup)",
-            self.run_id,
+            "worker deadline expired before {step} ({}s max-runtime with {}s reserved for cleanup)",
             self.cfg.max_runtime.as_secs(),
             self.cfg.cleanup_budget.as_secs()
         ));
@@ -857,8 +856,7 @@ impl Run<'_> {
             Hooks::Abort => return Exit::HookAbort,
             Hooks::Deadline(name) => {
                 self.diagnostics.stopped(format!(
-                    "run {}: worker deadline expired during before-snapshot hook {name} ({}s max-runtime with {}s reserved for cleanup)",
-                    self.run_id,
+                    "worker deadline expired during before-snapshot hook {name} ({}s max-runtime with {}s reserved for cleanup)",
                     self.cfg.max_runtime.as_secs(),
                     self.cfg.cleanup_budget.as_secs()
                 ));
@@ -914,8 +912,7 @@ impl Run<'_> {
     }
 
     fn interrupted(&mut self) -> Exit {
-        self.diagnostics
-            .stopped(format!("run {}: interrupted", self.run_id));
+        self.diagnostics.stopped("interrupted".into());
         Exit::Interrupted
     }
 
@@ -940,8 +937,7 @@ impl Run<'_> {
             self.add_files_not_to_backup(&mut rules);
         }
         ValidatedExcludes::try_from(rules).map_err(|e| {
-            self.diagnostics
-                .error(format!("run {}: job exclusions: {e}", self.run_id));
+            self.diagnostics.error(format!("job exclusions: {e}"));
             Exit::Fatal
         })
     }
@@ -1014,18 +1010,16 @@ impl Run<'_> {
                 self.vss = Vss::Fallback;
                 self.writer_findings.extend(f.findings);
                 self.diagnostics.warn(format!(
-                    "run {}: VSS snapshot set failed, reading live files: {}",
-                    self.run_id, f.message
+                    "VSS snapshot set failed, reading live files: {}",
+                    f.message
                 ));
                 Ok(ResolverSpec::Live)
             }
             Start::Failed(f) => {
                 self.vss_release = Some(VssRelease::Failed);
                 self.writer_findings.extend(f.findings);
-                self.diagnostics.error(format!(
-                    "run {}: VSS snapshot set failed: {}",
-                    self.run_id, f.message
-                ));
+                self.diagnostics
+                    .error(format!("VSS snapshot set failed: {}", f.message));
                 Err(Exit::VssFailed)
             }
             Start::Shadow(set) => {
@@ -1377,8 +1371,7 @@ impl Run<'_> {
         let (mut child, handoff, relay) = match spawn() {
             Ok(started) => started,
             Err((e, worker)) => {
-                self.diagnostics
-                    .error(format!("run {}: starting worker: {e}", self.run_id));
+                self.diagnostics.error(format!("starting worker: {e}"));
                 if let Worker::Unconfirmed = worker {
                     self.diagnostics
                         .error("worker exit unconfirmed after a failed start".into());
@@ -1412,7 +1405,7 @@ impl Run<'_> {
         });
 
         let mut started = false;
-        let mut fatal: Option<String> = None;
+        let mut fatal = false;
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
         let stop_at = self.soft_bound();
@@ -1438,13 +1431,11 @@ impl Run<'_> {
                     ChildStop::Deadline(_) => stop = Some(Stop::Deadline),
                     ChildStop::Interrupt => stop = Some(Stop::Interrupt),
                     ChildStop::WaitFailed(e) => {
-                        self.diagnostics
-                            .error(format!("run {}: waiting for worker: {e}", self.run_id));
+                        self.diagnostics.error(format!("waiting for worker: {e}"));
                     }
                 }
                 if let Err(unconfirmed) = &gone {
-                    self.diagnostics
-                        .error(format!("run {}: worker {unconfirmed}", self.run_id));
+                    self.diagnostics.error(format!("worker {unconfirmed}"));
                 }
                 gone
             }
@@ -1468,10 +1459,10 @@ impl Run<'_> {
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
                 let Ok(remaining) = join_by.live().remaining(Instant::now()) else {
-                    self.diagnostics.warn(format!(
-                        "run {}: the worker's output did not end by its deadline; its report is incomplete",
-                        self.run_id
-                    ));
+                    self.diagnostics.warn(
+                        "the worker's output did not end by its deadline; its report is incomplete"
+                            .into(),
+                    );
                     break;
                 };
                 if let Err(err) = crate::platform::wait_for_output(&output, remaining) {
@@ -1508,7 +1499,7 @@ impl Run<'_> {
             started,
             committed: self.commit == Commit::Committed,
             report_complete,
-            fatal: fatal.is_some(),
+            fatal,
             has_result: self.result.is_some(),
         });
         self.commit = settled.commit;
@@ -1518,8 +1509,7 @@ impl Run<'_> {
         match settled.ending {
             Ending::Stopped(Stop::Deadline) => {
                 self.diagnostics.stopped(format!(
-                    "run {}: worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
-                    self.run_id,
+                    "worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
                     self.start.elapsed().as_secs(),
                     self.cfg.max_runtime.as_secs(),
                     self.cfg.cleanup_budget.as_secs()
@@ -1527,11 +1517,8 @@ impl Run<'_> {
                 return Exit::Timeout;
             }
             Ending::Stopped(Stop::Interrupt) => return self.interrupted(),
-            Ending::Failed(exit) => {
-                let msg = fatal.expect("settled as failed");
-                self.diagnostics.error(msg);
-                return exit;
-            }
+            // The worker's message was recorded when it arrived.
+            Ending::Failed(exit) => return exit,
             Ending::NoReport(exit) => {
                 let outcome = match exit_status {
                     Some(status) => status.to_string(),
@@ -1542,10 +1529,8 @@ impl Run<'_> {
                 } else {
                     ""
                 };
-                self.diagnostics.error(format!(
-                    "run {}: worker ended{after} without a report ({outcome})",
-                    self.run_id
-                ));
+                self.diagnostics
+                    .error(format!("worker ended{after} without a report ({outcome})"));
                 return exit;
             }
             Ending::Reported => {}
@@ -1596,7 +1581,7 @@ impl Run<'_> {
 
     /// Handles at most [`QUEUE`] queued messages, so a worker writing as fast as this
     /// consumes cannot keep supervision from checking the clock and interrupts.
-    fn drain(&mut self, rx: &Receiver<Msg>, started: &mut bool, fatal: &mut Option<String>) {
+    fn drain(&mut self, rx: &Receiver<Msg>, started: &mut bool, fatal: &mut bool) {
         for m in rx.try_iter().take(QUEUE) {
             match m {
                 Msg::Started {} => *started = true,
@@ -1618,7 +1603,14 @@ impl Run<'_> {
                     }
                     self.result = Some(r);
                 }
-                Msg::Fatal { message } => *fatal = Some(message),
+                // Recorded on receipt, so a stop that settles the exit still keeps the
+                // worker's explanation. The worker does not log what it sends.
+                Msg::Fatal { message } => {
+                    if !*fatal {
+                        self.diagnostics.error(message);
+                    }
+                    *fatal = true;
+                }
             }
         }
     }
@@ -1731,7 +1723,7 @@ impl Run<'_> {
         let json = match status::write(&self.cfg.status_file(&self.state), &st) {
             Ok(json) => self.cfg.event_log.then_some(Ok(json)),
             Err(err) => {
-                let message = format!("run {}: writing status: {err:#}", self.run_id);
+                let message = format!("writing status: {err:#}");
                 log::error!("{message}");
                 if exit == Exit::Ok {
                     exit = Exit::Fatal;
@@ -1944,13 +1936,15 @@ mod diagnostics {
             // The worker already logged the individual file errors.
             status.errors.extend(worker_errors);
             if omitted_errors > 0 {
-                let message = format!("{omitted_errors} more file errors not shown");
+                let message = format!(
+                    "{omitted_errors} more file errors not shown. See the run log for details."
+                );
                 log::error!("{message}");
                 status.errors.push(message);
             }
             if self.omitted_warnings > 0 {
                 self.warnings.push(format!(
-                    "{} more warnings not shown. See the log for details.",
+                    "{} more warnings not shown. See the run log for details.",
                     self.omitted_warnings
                 ));
             }
@@ -1962,13 +1956,13 @@ mod diagnostics {
             }
             if self.cache_write_failures > 0 {
                 self.warnings.push(format!(
-                    "Repository cache write failures: {}. See the log for details.",
+                    "Repository cache write failures: {}. See the run log for details.",
                     self.cache_write_failures
                 ));
             }
             if self.rest_retries > 0 {
                 self.warnings.push(format!(
-                    "Repository REST retries scheduled: {}. See the log for details.",
+                    "Repository REST retries scheduled: {}. See the run log for details.",
                     self.rest_retries
                 ));
             }
@@ -2058,7 +2052,7 @@ mod tests {
         assert_eq!(st.warnings.len(), diagnostics::MAX_WARNINGS + 2);
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS],
-            "7 more warnings not shown. See the log for details."
+            "7 more warnings not shown. See the run log for details."
         );
         assert!(st.warnings[diagnostics::MAX_WARNINGS + 1].starts_with("Repository REST retries"));
     }
@@ -2096,7 +2090,7 @@ mod tests {
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS],
             format!(
-                "{} more warnings not shown. See the log for details.",
+                "{} more warnings not shown. See the run log for details.",
                 n - 2
             )
         );
@@ -2106,7 +2100,7 @@ mod tests {
         );
         assert_eq!(
             st.warnings[diagnostics::MAX_WARNINGS + 2],
-            format!("Repository cache write failures: {n}. See the log for details.")
+            format!("Repository cache write failures: {n}. See the run log for details.")
         );
         assert!(st.warnings[diagnostics::MAX_WARNINGS + 3].contains(&format!(": {n}.")));
     }

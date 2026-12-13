@@ -11,7 +11,9 @@ use hodd_repo::{
     BackupDiagnostics, BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource,
     Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions, SourceStage,
 };
-use hodd_source::{ExcludeRules, ExcludeSet, Resolved, Resolver, ShadowSource, parse_roots};
+use hodd_source::{
+    ExcludeRules, ExcludeSet, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind, parse_roots,
+};
 
 /// Reads every original path under `from` from the same relative path under `to`, and
 /// blocks the listed originals and everything below them. Test-only: it maps Linux
@@ -90,6 +92,22 @@ impl BackupDiagnostics for Diagnostics {
     }
 }
 
+/// Every walk note raised, rendered; the fixture walks without any.
+#[derive(Default)]
+struct Notes(Diagnostics);
+
+impl NoteSink for Notes {
+    fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
+        self.0.push(format!("{kind:?} {path:?}: {detail}"));
+    }
+}
+
+fn notes() -> (Arc<Notes>, Arc<dyn NoteSink>) {
+    let notes = Arc::new(Notes::default());
+    let sink = Arc::clone(&notes) as Arc<dyn NoteSink>;
+    (notes, sink)
+}
+
 /// Folds an error that is `Debug` but not `std::error::Error` into `anyhow`.
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
     result.map_err(|e| anyhow::anyhow!("{e:?}"))
@@ -131,20 +149,18 @@ fn rules() -> ExcludeRules {
     }
 }
 
-fn source(fix: &Path) -> anyhow::Result<ShadowSource<PrefixResolver>> {
+fn source(fix: &Path) -> anyhow::Result<(ShadowSource<PrefixResolver>, Arc<Notes>)> {
     let roots = parse_roots(&["/orig/data", "/orig/other.txt"])?;
     let resolver = PrefixResolver::new("/orig", fix).block("/orig/data/blocked");
-    Ok(ShadowSource::new(
-        roots,
-        resolver,
-        ExcludeSet::compile(&rules())?,
-    ))
+    let (notes, sink) = notes();
+    let src = ShadowSource::new(roots, resolver, ExcludeSet::compile(&rules())?, sink);
+    Ok((src, notes))
 }
 
 #[test]
 fn walk_order_excludes_and_replaced_mount() -> anyhow::Result<()> {
     let fix = fixture()?;
-    let src = source(fix.path())?;
+    let (src, notes) = source(fix.path())?;
     let paths = ok(src
         .entries()
         .map(|e| e.map(|e| (e.path.display().to_string(), e.node.node_type.to_string())))
@@ -170,7 +186,7 @@ fn walk_order_excludes_and_replaced_mount() -> anyhow::Result<()> {
     // `blocked` is mapped as blocked but is an ordinary directory in the snapshot (a mount
     // folder replaced by a directory): it is read in full, from where its parent led.
     assert_eq!(paths, expect);
-    assert!(src.notes().groups().is_empty());
+    assert!(notes.0.lines().is_empty());
     Ok(())
 }
 
@@ -182,6 +198,7 @@ fn missing_root_is_an_error_entry() -> anyhow::Result<()> {
         roots,
         PrefixResolver::new("/orig", fix.path()),
         ExcludeSet::compile(&ExcludeRules::default())?,
+        notes().1,
     );
     let items: Vec<_> = src.entries().collect();
     assert_eq!(items.len(), 1);
@@ -193,10 +210,12 @@ fn missing_root_is_an_error_entry() -> anyhow::Result<()> {
 fn blocked_root_is_an_error() -> anyhow::Result<()> {
     let fix = fixture()?;
     let roots = parse_roots(&["/orig/data"])?;
+    let (notes, sink) = notes();
     let src = ShadowSource::new(
         roots,
         PrefixResolver::new("/orig", fix.path()).block("/orig/data"),
         ExcludeSet::compile(&ExcludeRules::default())?,
+        sink,
     );
     let items: Vec<_> = src.entries().collect();
     assert_eq!(items.len(), 1);
@@ -205,7 +224,7 @@ fn blocked_root_is_an_error() -> anyhow::Result<()> {
     };
     assert_eq!(error.path, std::path::Path::new("/orig/data"));
     assert!(error.error.display_log().contains("is blocked"));
-    assert!(src.notes().groups().is_empty());
+    assert!(notes.0.lines().is_empty());
     Ok(())
 }
 
@@ -220,7 +239,12 @@ fn roots_are_exempt_from_excludes_but_children_are_not() -> anyhow::Result<()> {
         larger_than: Some(0),
         ..ExcludeRules::default()
     })?;
-    let src = ShadowSource::new(roots, PrefixResolver::new("/orig", fix.path()), excludes);
+    let src = ShadowSource::new(
+        roots,
+        PrefixResolver::new("/orig", fix.path()),
+        excludes,
+        notes().1,
+    );
     let paths = ok(src
         .entries()
         .map(|item| item.map(|entry| entry.path.display().to_string()))
@@ -244,7 +268,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     for name in ["data", "other.txt"] {
         fs::rename(fix.path().join(name), shadow.join(name))?;
     }
-    let src = source(&shadow)?;
+    let (src, _) = source(&shadow)?;
     for entry in src.entries() {
         let entry = ok(entry)?;
         assert!(entry.path.starts_with("/orig"), "{}", entry.path.display());

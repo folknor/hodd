@@ -3,17 +3,18 @@
 
 pub mod seams;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hodd_repo::{
     BackupDiagnostics, BackupOptions, Id, IndexedIdsStatus, Repository, SnapshotOptions,
     SourceStage,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
-use hodd_source::source::{WalkNoteGroup, WalkNoteKind, WalkNoteSample};
-use hodd_source::{LiveResolver, Resolved, Resolver, ShadowSource};
+use hodd_source::{LiveResolver, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind};
 
 use crate::exit::Exit;
 use crate::protocol::{
@@ -21,7 +22,8 @@ use crate::protocol::{
 };
 
 const MAX_FILE_ERRORS: usize = 20;
-const MAX_CHANGED_FILE_SAMPLES: usize = 5;
+/// Samples status keeps of each note kind; the run log has every note.
+const MAX_NOTE_SAMPLES: usize = 5;
 
 #[derive(Debug, Clone, Default)]
 struct ErrorSample {
@@ -39,29 +41,81 @@ impl ErrorSample {
     }
 }
 
-/// Collects bounded samples of the archiver's per-entry diagnostics.
+/// A kind of note status summarises in one warning line: the walk's notes, then files
+/// that changed while being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NoteKey {
+    Walk(WalkNoteKind),
+    ChangedFile,
+}
+
+/// A retained example. Run-level notes have no path.
+#[derive(Debug, Clone)]
+struct NoteSample {
+    path: Option<PathBuf>,
+    detail: String,
+}
+
+/// The full count and the first few examples of a note kind.
+#[derive(Debug, Clone, Default)]
+struct NoteGroup {
+    count: u64,
+    samples: Vec<NoteSample>,
+}
+
+impl NoteGroup {
+    /// The only way a note is counted and sampled.
+    fn record(&mut self, path: Option<&Path>, detail: &str) {
+        self.count += 1;
+        if self.samples.len() < MAX_NOTE_SAMPLES {
+            self.samples.push(NoteSample {
+                path: path.map(Path::to_path_buf),
+                detail: detail.to_owned(),
+            });
+        }
+    }
+}
+
+/// The worker's sink for the archive's per-entry diagnostics and the walk's notes. Every
+/// item is logged as it arrives (the run log is the full record); status gets bounded
+/// samples.
 #[derive(Debug, Default)]
 struct EntryDiagnostics {
     errors: Mutex<ErrorSample>,
-    changed_files: Mutex<WalkNoteGroup>,
+    notes: Mutex<BTreeMap<NoteKey, NoteGroup>>,
 }
 
 impl EntryDiagnostics {
-    fn changed_file_warning(&self) -> Option<String> {
-        let group = self
-            .changed_files
+    fn note(&self, key: NoteKey, path: Option<&Path>, detail: &str) {
+        match path {
+            Some(path) => log::warn!("{}: {}: {detail}", headline(key), path.display()),
+            None => log::warn!("{}: {detail}", headline(key)),
+        }
+        self.notes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        (group.count > 0).then(|| render_warning("files changed while being read", &group))
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .record(path, detail);
+    }
+
+    /// One status warning per note kind seen: its full count and the retained samples.
+    fn note_warnings(&self) -> Vec<String> {
+        self.notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(key, group)| render_warning(headline(*key), group))
+            .collect()
     }
 }
 
 impl BackupDiagnostics for EntryDiagnostics {
     fn source_error(&self, path: &Path, stage: SourceStage, message: &str) {
         let line = format!("{stage} {}: {message}", path.display());
-        // Every error is logged, beyond the sample status keeps: the log is the only
-        // full record of which files this backup missed. It is a stream to the
-        // inherited stderr, not state hodd keeps; retention belongs to its sink.
+        // Every error is logged, beyond the sample status keeps: the run log is the only
+        // full record of which files this backup missed. The worker's stderr is relayed
+        // into it on a best-effort basis, and it is kept as long as its run directory.
         log::warn!("{line}");
         self.errors
             .lock()
@@ -70,17 +124,17 @@ impl BackupDiagnostics for EntryDiagnostics {
     }
 
     fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
-        let mut group = self
-            .changed_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        group.count += 1;
-        if group.samples.len() < MAX_CHANGED_FILE_SAMPLES {
-            group.samples.push(WalkNoteSample {
-                path: Some(path.to_path_buf()),
-                detail: format!("stat size {stat_size} bytes, read {read_size} bytes"),
-            });
-        }
+        self.note(
+            NoteKey::ChangedFile,
+            Some(path),
+            &format!("stat size {stat_size} bytes, read {read_size} bytes"),
+        );
+    }
+}
+
+impl NoteSink for EntryDiagnostics {
+    fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
+        Self::note(self, NoteKey::Walk(kind), path, detail);
     }
 }
 
@@ -100,8 +154,21 @@ impl Resolver for AnyResolver {
     }
 }
 
+/// Set once a protocol write has failed and been logged.
+static SEND_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Sends `m`; a failure is logged once per process, since a dead reader fails every later
+/// write too.
 fn send(m: &Msg) {
-    _ = send_checked(m);
+    if let Err(e) = send_checked(m) {
+        log_send_failure(&e);
+    }
+}
+
+fn log_send_failure(e: &std::io::Error) {
+    if !SEND_FAILED.swap(true, Ordering::Relaxed) {
+        log::error!("writing to the supervisor: {e}; later reports may be lost");
+    }
 }
 
 fn send_checked(m: &Msg) -> std::io::Result<()> {
@@ -115,9 +182,16 @@ fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
 }
 
+/// Reports a fatal error to the supervisor, which logs and records it. The worker logs it
+/// only when the report cannot be written, so it appears in the run log once.
 pub fn fatal(message: String) -> Exit {
-    log::error!("{message}");
-    send(&Msg::Fatal { message });
+    let msg = Msg::Fatal { message };
+    if let Err(e) = send_checked(&msg) {
+        log_send_failure(&e);
+        if let Msg::Fatal { message } = msg {
+            log::error!("{message}");
+        }
+    }
     Exit::Fatal
 }
 
@@ -196,7 +270,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         return fatal(e);
     }
     let roots = job.roots.clone();
-    let diagnostics = EntryDiagnostics::default();
+    let diagnostics = Arc::new(EntryDiagnostics::default());
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
@@ -234,8 +308,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         // Deserialising the job validated the map.
         ResolverSpec::Shadow { map } => AnyResolver::Shadow(map.clone()),
     };
-    let src = ShadowSource::new(roots, resolver, excludes);
-    let notes = src.notes();
+    let src = ShadowSource::new(
+        roots,
+        resolver,
+        excludes,
+        Arc::clone(&diagnostics) as Arc<dyn NoteSink>,
+    );
 
     let program_version = format!("hodd {}", env!("CARGO_PKG_VERSION"));
     let mut snap_opts = SnapshotOptions::default()
@@ -304,18 +382,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.
     let (snap, parent_outcome) =
-        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &diagnostics) {
+        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &*diagnostics) {
             Ok(result) => result,
             Err(e) => {
-                let notes = notes
-                    .groups()
-                    .iter()
-                    .map(|(kind, group)| render_notes(*kind, group))
-                    .collect::<Vec<_>>();
                 for message in parent_warning
                     .into_iter()
-                    .chain(notes)
-                    .chain(diagnostics.changed_file_warning())
+                    .chain(diagnostics.note_warnings())
                 {
                     send(&Msg::Warning { message });
                 }
@@ -365,12 +437,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             s.parent_nodes_rejected
         ));
     }
-    warnings.extend(
-        notes
-            .groups()
-            .iter()
-            .map(|(kind, group)| render_notes(*kind, group)),
-    );
+    warnings.extend(diagnostics.note_warnings());
     let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
     // A measurement never changes the run's outcome: the snapshot may already be committed,
     // and the benchmark harness fails on its own when the report is missing.
@@ -382,7 +449,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             path.display()
         );
     }
-    send(&Msg::Result(result));
+    // The supervisor settles the commit from what it read; a worker whose result was not
+    // written does not claim success.
+    if let Err(e) = send_checked(&Msg::Result(result)) {
+        log_send_failure(&e);
+        return Exit::Fatal;
+    }
     Exit::Ok
 }
 
@@ -390,11 +462,10 @@ fn build_result(
     snap: &SnapshotFile,
     s: &SnapshotSummary,
     snapshot_id: Option<String>,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
     artifacts: Vec<ArtifactCheck>,
     diagnostics: &EntryDiagnostics,
 ) -> WorkerResult {
-    warnings.extend(diagnostics.changed_file_warning());
     let sample = diagnostics
         .errors
         .lock()
@@ -447,23 +518,23 @@ fn write_bench_report(
     Ok(())
 }
 
-/// One status warning for a kind of walk note: its full count and the retained samples.
-fn render_notes(kind: WalkNoteKind, group: &WalkNoteGroup) -> String {
-    let what = match kind {
-        WalkNoteKind::BlockedMount => "volume mount folders not read",
-        WalkNoteKind::MetadataOnly => "entries backed up as metadata only",
-        WalkNoteKind::SecurityDescriptor => "security descriptors not read",
-        WalkNoteKind::ExtendedAttributes => "extended attributes not read",
-        WalkNoteKind::SecurityDescriptorAndExtendedAttributes => {
+/// What a note kind's status line and log lines lead with.
+fn headline(key: NoteKey) -> &'static str {
+    match key {
+        NoteKey::Walk(WalkNoteKind::BlockedMount) => "volume mount folders not read",
+        NoteKey::Walk(WalkNoteKind::MetadataOnly) => "entries backed up as metadata only",
+        NoteKey::Walk(WalkNoteKind::SecurityDescriptor) => "security descriptors not read",
+        NoteKey::Walk(WalkNoteKind::ExtendedAttributes) => "extended attributes not read",
+        NoteKey::Walk(WalkNoteKind::SecurityDescriptorAndExtendedAttributes) => {
             "security descriptors and extended attributes not read"
         }
-        WalkNoteKind::SaclDropped => "SACLs not backed up",
-        WalkNoteKind::Timestamp => "timestamps omitted",
-    };
-    render_warning(what, group)
+        NoteKey::Walk(WalkNoteKind::SaclDropped) => "SACLs not backed up",
+        NoteKey::Walk(WalkNoteKind::Timestamp) => "timestamps omitted",
+        NoteKey::ChangedFile => "files changed while being read",
+    }
 }
 
-fn render_warning(what: &str, group: &WalkNoteGroup) -> String {
+fn render_warning(what: &str, group: &NoteGroup) -> String {
     let samples: Vec<String> = group
         .samples
         .iter()
@@ -596,7 +667,14 @@ mod tests {
             &diagnostics,
         )?;
         let summary = snap.summary.as_ref().context("missing snapshot summary")?;
-        let result = build_result(&snap, summary, None, vec![], vec![], &diagnostics);
+        let result = build_result(
+            &snap,
+            summary,
+            None,
+            diagnostics.note_warnings(),
+            vec![],
+            &diagnostics,
+        );
 
         assert_eq!(result.summary.total_files_processed, 8);
         assert_eq!(result.summary.total_bytes_processed, 24);
@@ -623,5 +701,49 @@ mod tests {
             5
         );
         Ok(())
+    }
+
+    /// A noisy kind is counted in full but sampled to its limit, without crowding out
+    /// other kinds or a run-level note; kinds are reported in a fixed order.
+    #[test]
+    fn noisy_notes_keep_other_kinds_and_the_run_level_note() {
+        let diagnostics = EntryDiagnostics::default();
+        let path = Path::new("/original/file");
+        for _ in 0..101 {
+            NoteSink::note(
+                &diagnostics,
+                WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
+                Some(path),
+                "denied",
+            );
+        }
+        diagnostics.file_size_changed(path, 10, 3);
+        NoteSink::note(
+            &diagnostics,
+            WalkNoteKind::SaclDropped,
+            None,
+            "no privilege",
+        );
+        NoteSink::note(
+            &diagnostics,
+            WalkNoteKind::SecurityDescriptor,
+            Some(path),
+            "SD",
+        );
+
+        let warnings = diagnostics.note_warnings();
+        assert_eq!(
+            warnings,
+            [
+                "security descriptors not read: 1 (/original/file: SD)".to_owned(),
+                format!(
+                    "security descriptors and extended attributes not read: 101 (e.g. {})",
+                    ["/original/file: denied"; MAX_NOTE_SAMPLES].join("; ")
+                ),
+                "SACLs not backed up: 1 (no privilege)".to_owned(),
+                "files changed while being read: 1 (/original/file: stat size 10 bytes, read 3 bytes)"
+                    .to_owned(),
+            ]
+        );
     }
 }
