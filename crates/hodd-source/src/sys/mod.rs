@@ -21,7 +21,8 @@ use hodd_repo::repofile::NodeType;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
-    Dir, entry_name, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+    Dir, entry_name, identity_chain, open, open_at, open_dir, open_dir_at, path_identity,
+    read_dir, stat, stat_at,
 };
 
 #[cfg(not(windows))]

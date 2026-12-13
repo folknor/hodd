@@ -73,8 +73,9 @@ fn canonical_spelling(
 fn same_ignoring_case(a: &[u16], b: &[u16]) -> bool {
     let mut a = char::decode_utf16(a.iter().copied());
     let mut b = char::decode_utf16(b.iter().copied());
-    // Compare corresponding characters so a case expansion cannot turn an alias
-    // with a different number of characters into a match.
+    // Only tells a case change from an 8.3 alias in a name the volume already matched;
+    // it is not a matching rule. Compare corresponding characters so a case expansion
+    // cannot turn an alias with a different number of characters into a match.
     loop {
         match (a.next(), b.next()) {
             (None, None) => return true,
@@ -174,6 +175,167 @@ pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
             roots[j].display().to_string(),
         )),
         None => Ok(skipped),
+    }
+}
+
+/// Why a hook manifest's artifact path has no key in the archive.
+#[derive(Debug, thiserror::Error)]
+pub enum ArtifactError {
+    #[error("{0}")]
+    Invalid(PathError),
+    #[error("`.`/`..` components are not accepted")]
+    Dots,
+    #[error("outside every configured root")]
+    Outside,
+    #[error("names both `{0}` and `{1}` through links; which root archives it is ambiguous")]
+    Ambiguous(String, String),
+    #[error("could not tell which root holds it: `{path}`: {cause}")]
+    Lookup { path: String, cause: std::io::Error },
+    #[error("its on-disk spelling is not valid Unicode")]
+    NotUnicode,
+}
+
+/// The path under which a hook manifest's artifact is archived, for the exact lookup in
+/// the committed snapshot tree. `roots` are the canonical roots the walker starts from,
+/// and the key always begins with one of them, spelled as it is there.
+///
+/// No case rule is guessed here, because NTFS case-insensitivity is a per-volume upcase
+/// table and a per-directory flag, not a portable fold. On Windows the filesystem decides:
+/// a root matches when the artifact's leading components equal it exactly (no I/O), or
+/// otherwise when that prefix opens to the root's volume and file id (a case variant, a
+/// short name, a link). Each component below the root is then respelled with the entry
+/// name the directory returns; from the first miss on, the manifest's spelling is kept, so
+/// a missing artifact still reaches the snapshot check and is reported there. This is live
+/// spelling at manifest read: a later rename before the shadow is taken, or a link below
+/// the root that the walker records instead of crossing, makes the snapshot check fail
+/// loudly rather than pass. Off Windows (the test seam), components compare exactly.
+pub fn artifact_key(path: &str, roots: &[PathBuf]) -> Result<String, ArtifactError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        let roots: Vec<Vec<u16>> = roots
+            .iter()
+            .map(|root| root.as_os_str().encode_wide().collect())
+            .collect();
+        let key = windows_artifact_key(&wide, &roots, sys::path_identity, sys::entry_name)?;
+        String::from_utf16(&key).map_err(|_| ArtifactError::NotUnicode)
+    }
+    #[cfg(not(windows))]
+    {
+        let path = Path::new(path);
+        if path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+            || path
+                .to_str()
+                .is_some_and(|s| s.split('/').any(|s| s == "."))
+        {
+            return Err(ArtifactError::Dots);
+        }
+        let comps: Vec<_> = path.components().collect();
+        if roots.iter().any(|root| {
+            let root: Vec<_> = root.components().collect();
+            comps.starts_with(&root)
+        }) {
+            Ok(path.to_string_lossy().into_owned())
+        } else {
+            Err(ArtifactError::Outside)
+        }
+    }
+}
+
+/// The Windows rule of [`artifact_key`] with the file system calls passed in: `identity`
+/// opens a drive-absolute path and returns its volume and file id, `lookup` returns the
+/// directory entry name of a drive-absolute path's last component.
+#[cfg(any(windows, test))]
+fn windows_artifact_key(
+    path: &[u16],
+    roots: &[Vec<u16>],
+    mut identity: impl FnMut(&[u16]) -> std::io::Result<FileId>,
+    mut lookup: impl FnMut(&[u16]) -> Option<Vec<u16>>,
+) -> Result<Vec<u16>, ArtifactError> {
+    let path = parse(path).map_err(|e| match e {
+        PathError::DotComponent => ArtifactError::Dots,
+        e => ArtifactError::Invalid(e),
+    })?;
+    let roots: Vec<_> = roots.iter().filter_map(|r| parse(r).ok()).collect();
+    let within =
+        |root: &hodd_vss::path::ParsedPath| path.components().len() >= root.components().len();
+    let exact = roots.iter().find(|root| {
+        within(root)
+            && root.drive() == path.drive()
+            && path.components().starts_with(root.components())
+    });
+    let root = if let Some(root) = exact {
+        root
+    } else {
+        let mut matched = None;
+        let mut inconclusive = None;
+        for root in roots.iter().filter(|root| within(root)) {
+            let mut prefix = path.drive_root();
+            join_components(&mut prefix, &path.components()[..root.components().len()]);
+            let prefix_id = match identity(&prefix) {
+                Ok(id) => id,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(cause) => {
+                    inconclusive.get_or_insert((prefix, cause));
+                    continue;
+                }
+            };
+            match identity(&root.original()) {
+                Ok(id) if id == prefix_id => {
+                    if let Some(other) = matched.replace(root) {
+                        return Err(ArtifactError::Ambiguous(
+                            String::from_utf16_lossy(&other.original()),
+                            String::from_utf16_lossy(&root.original()),
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(cause) => {
+                    inconclusive.get_or_insert((root.original(), cause));
+                }
+            }
+        }
+        if let Some((path, cause)) = inconclusive {
+            // One match does not prove it is the only one.
+            return Err(ArtifactError::Lookup {
+                path: String::from_utf16_lossy(&path),
+                cause,
+            });
+        }
+        matched.ok_or(ArtifactError::Outside)?
+    };
+    let mut key = root.original();
+    let mut respelling = true;
+    for component in &path.components()[root.components().len()..] {
+        if key.len() > 3 {
+            key.push(u16::from(b'\\'));
+        }
+        let start = key.len();
+        key.extend_from_slice(component);
+        if respelling {
+            match lookup(&key).filter(|name| String::from_utf16(name).is_ok()) {
+                Some(name) => {
+                    key.truncate(start);
+                    key.extend(name);
+                }
+                None => respelling = false,
+            }
+        }
+    }
+    Ok(key)
+}
+
+#[cfg(any(windows, test))]
+fn join_components(out: &mut Vec<u16>, components: &[Vec<u16>]) {
+    for component in components {
+        if out.len() > 3 {
+            out.push(u16::from(b'\\'));
+        }
+        out.extend_from_slice(component);
     }
 }
 
@@ -333,6 +495,96 @@ mod tests {
             assert_eq!(canonical, parsed.original());
         }
         Ok(())
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    /// Fake volume: case-insensitive names, `D:\Data\Jump` is a link to `E:\Ex\Ports`.
+    fn fake_identity(path: &[u16]) -> std::io::Result<FileId> {
+        let path = String::from_utf16_lossy(path).to_ascii_lowercase();
+        let index = match path.as_str() {
+            r"d:\data" => 1,
+            r"d:\data\stage" => 2,
+            r"e:\ex\ports" | r"d:\data\jump" => 3,
+            r"d:\locked" => {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            _ => return Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+        Ok(id(index))
+    }
+
+    fn fake_lookup(path: &[u16]) -> Option<Vec<u16>> {
+        let path = String::from_utf16_lossy(path);
+        let name = path.rsplit('\\').next()?;
+        match name.to_ascii_lowercase().as_str() {
+            "sql" => Some(wide("Sql")),
+            "x.bak" => Some(wide("X.bak")),
+            _ => None,
+        }
+    }
+
+    fn key(path: &str, roots: &[&str]) -> Result<String, ArtifactError> {
+        let roots: Vec<_> = roots.iter().map(|r| wide(r)).collect();
+        windows_artifact_key(&wide(path), &roots, fake_identity, fake_lookup)
+            .map(|k| String::from_utf16_lossy(&k))
+    }
+
+    #[test]
+    fn artifact_key_takes_the_root_label_and_the_on_disk_spelling() -> anyhow::Result<()> {
+        // Exact prefix: no identity lookup, suffix respelled until the first miss.
+        assert_eq!(
+            key(r"D:\Data\Stage\sql\x.bak", &[r"D:\Data\Stage"])?,
+            r"D:\Data\Stage\Sql\X.bak"
+        );
+        assert_eq!(
+            key(r"D:\Data\Stage\nope\x.bak", &[r"D:\Data\Stage"])?,
+            r"D:\Data\Stage\nope\x.bak"
+        );
+        // A case variant of the root is the root by identity and gets the root's label.
+        assert_eq!(
+            key(r"d:\DATA\stage\sql\x.bak", &[r"D:\Data\Stage"])?,
+            r"D:\Data\Stage\Sql\X.bak"
+        );
+        // An artifact that is a root itself.
+        assert_eq!(
+            key(r"d:\data\stage", &[r"D:\Data\Stage"])?,
+            r"D:\Data\Stage"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_key_refusals() {
+        assert!(matches!(
+            key(r"D:\Other\x.bak", &[r"D:\Data\Stage"]),
+            Err(ArtifactError::Outside)
+        ));
+        assert!(matches!(
+            key(r"D:\Data\Stage\..\x", &[r"D:\Data\Stage"]),
+            Err(ArtifactError::Dots)
+        ));
+        assert!(matches!(
+            key(r"D:\Data\x:ads", &[r"D:\Data"]),
+            Err(ArtifactError::Invalid(_))
+        ));
+        // A link under one root to another root: an exact prefix wins.
+        assert_eq!(
+            key(r"D:\Data\Jump\x.bak", &[r"D:\Data", r"E:\Ex\Ports"]).ok(),
+            Some(r"D:\Data\Jump\x.bak".to_string())
+        );
+        // Without one, two identity matches are ambiguous.
+        assert!(matches!(
+            key(r"d:\DATA\jump\x.bak", &[r"D:\Data", r"E:\Ex\Ports"]),
+            Err(ArtifactError::Ambiguous(..))
+        ));
+        // An unreadable prefix leaves the match inconclusive.
+        assert!(matches!(
+            key(r"D:\Locked\x.bak", &[r"D:\Data"]),
+            Err(ArtifactError::Lookup { .. })
+        ));
     }
 
     #[test]

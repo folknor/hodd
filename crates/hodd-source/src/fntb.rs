@@ -7,7 +7,7 @@
 //! subdirectories". Only supported machine variables are expanded. A path without a
 //! drive (`\Pagefile.sys`) applies to every volume.
 //!
-//! Mapping to globs (globset syntax as compiled by [`crate::ExcludeSet`], case-insensitive,
+//! Mapping to globs (glob syntax as compiled by [`crate::ExcludeSet`], ASCII case folded,
 //! `\` separators):
 //!
 //! - `dir\* /s`, `dir\*.* /s` → `dir\**` (the directory itself is kept, as an empty dir);

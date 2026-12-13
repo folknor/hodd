@@ -394,7 +394,17 @@ impl Config {
             {
                 bail!("hook name `{}`: use [A-Za-z0-9_-]", h.name);
             }
-            if hooks.iter().any(|x: &Hook| x.name == h.name) {
+            // The name is a file stem in the run directory (`<name>.log`): a DOS device
+            // name would open the device, and names that differ only in letter case are
+            // one file on NTFS. The allowed alphabet is ASCII, so ASCII folding is exact.
+            let probe: Vec<u16> = format!(r"C:\{}", h.name).encode_utf16().collect();
+            if hodd_vss::path::parse(&probe) == Err(hodd_vss::path::PathError::ReservedName) {
+                bail!("hook name `{}` is a reserved DOS device name", h.name);
+            }
+            if hooks
+                .iter()
+                .any(|x: &Hook| x.name.eq_ignore_ascii_case(&h.name))
+            {
                 bail!("hook `{}` defined twice", h.name);
             }
             // Manifest artifacts are checked by the worker in the committed snapshot,
@@ -460,7 +470,7 @@ impl Config {
         ] {
             if crate::status::is_reserved_name(file) {
                 bail!(
-                    "{key}: names beginning with `{}` are reserved for the status lock and temporaries: {}",
+                    "{key}: names beginning with `{}` are reserved for hodd's locks and temporaries: {}",
                     crate::status::RESERVED_PREFIX,
                     file.display()
                 );
@@ -782,6 +792,47 @@ file = "reports/status.json"
     }
 
     #[test]
+    fn hook_names_are_file_stems_on_ntfs() -> Result<()> {
+        let path = std::env::current_dir()?.join("example").join("hodd.toml");
+        let config = |a: &str, b: &str| {
+            let text = format!(
+                r#"
+version = 1
+
+[repository]
+url = "rest:https://example.com/repo"
+password-file = "password"
+
+[backup]
+paths = ['C:\']
+state-dir = "state"
+
+[[hook]]
+name = "{a}"
+when = "before-snapshot"
+command = ["x"]
+
+[[hook]]
+name = "{b}"
+when = "always-after"
+command = ["x"]
+"#
+            );
+            Config::parse(&text, &path).map_err(|e| format!("{e:#}"))
+        };
+        assert!(config("sql", "export").is_ok());
+        assert!(config("SQL", "sql").is_err_and(|e| e.contains("defined twice")));
+        for device in ["con", "NUL", "Aux", "prn", "com1", "LPT9"] {
+            assert!(
+                config("sql", device).is_err_and(|e| e.contains("reserved DOS device")),
+                "{device}"
+            );
+        }
+        assert!(config("sql", "console").is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn status_lock_namespace_is_reserved() -> Result<()> {
         let dir = std::env::current_dir()?.join("example");
         let base = r#"
@@ -797,6 +848,8 @@ paths = ['C:\']
         for (password, status) in [
             (".hodd-status.lock", "status.json"),
             ("password", ".HODD-STATUS.tmp-x"),
+            (".hodd-password.lock", "status.json"),
+            ("password", ".hodd-journal.tmp-x"),
         ] {
             let text =
                 base.replace("PASSWORD", password) + &format!("\n[status]\nfile = \"{status}\"\n");

@@ -847,6 +847,13 @@ fn identity(path: &Path) -> io::Result<FileId> {
     file_id(&f, &by_handle(&f)?)
 }
 
+/// Volume and file id of a drive-absolute path, opened by its verbatim spelling and following links.
+pub fn path_identity(path: &[u16]) -> io::Result<FileId> {
+    let verbatim = hodd_vss::path::verbatim_disk_path(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not drive-absolute"))?;
+    identity(Path::new(&OsString::from_wide(&verbatim)))
+}
+
 fn final_path(file: &File, volume_format: u32) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; 512];
     loop {

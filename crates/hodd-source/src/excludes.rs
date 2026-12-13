@@ -1,7 +1,15 @@
 //! Exclude rules for presets, globs, `if-present`, and `larger-than`.
 //!
 //! Globs match the **original** path after converting backslashes to slashes and folding
-//! ASCII case. A pattern without a drive prefix or leading separator matches at any depth.
+//! ASCII case. Glob literals fold ASCII letters and otherwise compare UTF-8 bytes after that
+//! normalization; `?` and character classes operate on bytes. This is hodd's own portable
+//! rule, not NTFS lookup: NTFS folds through a per-volume upcase table and can be made
+//! case-sensitive per directory, so a pattern written `\u{e9}` does not match `\u{c9}`, and an
+//! ASCII case variant in a case-sensitive directory is excluded too. ASCII is the boundary
+//! because it is the only fold every upcase table agrees on and that never changes a
+//! character's encoded width, which `?` and classes count. The same rule holds on Linux,
+//! where it over-excludes on a case-sensitive filesystem; Linux runs are a test seam.
+//! A pattern without a drive prefix or leading separator matches at any depth.
 //! For example, `pagefile.sys` becomes `**/pagefile.sys`. The drive wildcard `?:/` is anchored.
 //! A whole `**` component is recursive. `*`, `?`, and character classes stay within a
 //! component. Wildcards operate on UTF-8 bytes. Braces provide alternation.
@@ -894,8 +902,9 @@ impl ExcludeSet {
         self.larger_than
     }
 
-    /// True if a directory with these entry names is excluded by `if-present`. Names compare
-    /// ASCII-case-insensitively, as NTFS does for the usual marker names.
+    /// True if a directory with these entry names is excluded by `if-present`. Names fold
+    /// ASCII letters and otherwise compare exactly, the glob literal rule in the module
+    /// docs; a name that is not valid Unicode never matches.
     #[must_use]
     pub fn excluded_by_marker<'a>(
         &self,
@@ -1205,7 +1214,10 @@ mod glob_compatibility {
         "x/foo/bar",
     ];
 
-    // Captured from globset 0.4.22 after hodd's pattern and path normalization.
+    // Captured from globset 0.4.22 after hodd's pattern and path normalization, and kept
+    // as hodd's own rule (module docs), not as a promise of globset parity. The
+    // e-acute rows pin the ASCII-only literal fold; the non-ASCII class rows pin byte
+    // classes, not a Unicode class meaning.
     // Each byte in an answer row corresponds to the same index in PATHS.
     // None means the pattern failed to compile.
     #[rustfmt::skip]

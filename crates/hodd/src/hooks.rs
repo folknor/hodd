@@ -7,7 +7,7 @@
 //! child processes, but work already handed to a service can continue after a hook stops.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(windows))]
 use std::process::Stdio;
@@ -162,35 +162,11 @@ pub fn phase(when: HookWhen) -> &'static str {
     }
 }
 
-/// One path component for comparison: Windows paths are case-insensitive (drive letters
-/// included), Unix paths are not.
-fn component_key(component: Component<'_>) -> String {
-    let text = component.as_os_str().to_string_lossy();
-    if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text.into_owned()
-    }
-}
-
-/// Whether the absolute `path` lies in or under one of `roots`. A path with `.` or `..`
-/// components is refused rather than normalised.
-fn within_roots(path: &Path, roots: &[PathBuf]) -> bool {
-    if path
-        .components()
-        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-    {
-        return false;
-    }
-    let keys: Vec<String> = path.components().map(component_key).collect();
-    roots.iter().any(|root| {
-        let root: Vec<String> = root.components().map(component_key).collect();
-        keys.starts_with(&root)
-    })
-}
-
 /// Parses a manifest for this run and requires absolute artifact paths inside a
-/// configured root (`roots`), so that every listed file can be in the snapshot.
+/// configured root (`roots`), so that every listed file can be in the snapshot. Each
+/// path is replaced by its archive key ([`hodd_source::artifact_key`]): the filesystem,
+/// not a guessed case rule, decides which root holds it and how it is spelled, so the
+/// worker's exact lookup in the committed snapshot uses the spelling the walker records.
 /// The worker checks file type and size against the committed snapshot.
 fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Artifact>> {
     let text = std::fs::read_to_string(path)
@@ -208,16 +184,9 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
             if !Path::new(&f.path).is_absolute() {
                 bail!("manifest artifact path `{}` must be absolute", f.path);
             }
-            if !within_roots(Path::new(&f.path), roots) {
-                bail!(
-                    "manifest artifact path `{}` is outside every configured root",
-                    f.path
-                );
-            }
-            Ok(Artifact {
-                path: f.path,
-                size: f.size,
-            })
+            let path = hodd_source::artifact_key(&f.path, roots)
+                .map_err(|e| anyhow!("manifest artifact path `{}`: {e}", f.path))?;
+            Ok(Artifact { path, size: f.size })
         })
         .collect()
 }
@@ -614,11 +583,13 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
     #[test]
     fn artifact_paths_must_lie_under_a_root() {
         let roots = [PathBuf::from("/s"), PathBuf::from("/data/db")];
-        assert!(within_roots(Path::new("/s/x.bak"), &roots));
-        assert!(within_roots(Path::new("/data/db/a/b.bak"), &roots));
-        assert!(!within_roots(Path::new("/data/dbx/b.bak"), &roots));
-        assert!(!within_roots(Path::new("/s/../etc/passwd"), &roots));
-        assert!(!within_roots(Path::new("/t/x.bak"), &roots));
+        let within = |p: &str| hodd_source::artifact_key(p, &roots).is_ok();
+        assert!(within("/s/x.bak"));
+        assert!(within("/data/db/a/b.bak"));
+        assert!(!within("/data/dbx/b.bak"));
+        assert!(!within("/s/../etc/passwd"));
+        assert!(!within("/s/./x.bak"));
+        assert!(!within("/t/x.bak"));
     }
 
     /// Waits for `pid` to disappear. A killed orphan is reaped by init, briefly a zombie.
