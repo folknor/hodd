@@ -942,24 +942,12 @@ mod win {
     }
 
     fn user_path(path: &Path) -> io::Result<Vec<u16>> {
-        // CreateProcess uses a DOS path for the current directory. Strip a
-        // verbatim prefix only if normalizing the result preserves its spelling.
-        use std::path::{Component, Prefix};
+        // CreateProcess and cmd.exe want DOS paths. Strip a verbatim prefix only if
+        // normalizing the result preserves its spelling. That is a lexical guard: it does
+        // not prove every consumer accepts the result (a long path still may not).
         let original = wide_string(path.as_os_str())?;
-        let candidate = match path.components().next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::VerbatimDisk(_) => {
-                    Some(OsString::from_wide(&original[4..original.len() - 1]))
-                }
-                Prefix::VerbatimUNC(..) => {
-                    let mut wide = original.clone();
-                    wide[6] = u16::from(b'\\');
-                    Some(OsString::from_wide(&wide[6..wide.len() - 1]))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
+        let candidate = hodd_vss::path::dos_spelling(&original[..original.len() - 1])
+            .map(|wide| OsString::from_wide(&wide));
         if let Some(candidate) = candidate
             && std::path::absolute(&candidate)
                 .is_ok_and(|absolute| absolute.as_os_str() == candidate)

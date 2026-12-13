@@ -27,6 +27,10 @@ packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
 
+# No companion rule for drive offsets (`[..2]`, `[2..]`, `len() > 3`): no code outside
+# hodd-vss's path.rs slices at a drive offset today, and a literal rule for those offsets
+# hits only repository pack sharding, hex id tests and placeholder parsing. A caller could
+# still slice after a helper call or a match, which no lexical rule sees.
 [[textlint]]
 name = "drive-prefix-owner"
 paths = ["crates/**/*.rs", "tools/**/*.rs"]
@@ -41,7 +45,9 @@ message = "use hodd_vss::path::has_drive_prefix or is_drive_absolute"
 [[textlint]]
 name = "verbatim-prefix-owner"
 paths = ["crates/**/*.rs", "tools/**/*.rs"]
-exclude = ["crates/hodd-vss/src/path.rs"]
+# durable.rs: hodd-repo's long-path rename cannot depend on hodd-vss; it emits the disk and
+# UNC verbatim prefixes after std's prefix parser has classified the destination.
+exclude = ["crates/hodd-vss/src/path.rs", "crates/hodd-repo/src/durable.rs"]
 # API documentation, an explanation of canonicalize, and path fixtures.
 except = [
     '^    /// .*\x5c{2}\?\x5c(?:Volume\{(?:\.\.\.|g)\}|\x5c?GLOBALROOT\x5cDevice\x5cHarddiskVolumeShadowCopyN)',
@@ -160,6 +166,16 @@ region = "code"
 multiline = true
 require_live_paths = true
 message = "report backup warnings through the backup diagnostics instead of calling warn!"
+
+# The logger tags every line of a backup with its run once the run id exists, and status
+# carries run_id beside its texts, so no message spells "run <id>: " itself. Lines naming
+# another run (reconciliation) have no colon after the id.
+[[textlint]]
+name = "hand-written-run-tag"
+paths = ["crates/hodd/src/**/*.rs"]
+pattern = '"run \{[^}]*\}: '
+require_live_paths = true
+message = "the logger tags the run and status has run_id; drop the hand-written run prefix"
 
 [[textlint]]
 name = "repository-library-info"

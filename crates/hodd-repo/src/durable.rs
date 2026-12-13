@@ -557,7 +557,7 @@ mod win {
                     ERROR_INVALID_FUNCTION,
                 ]
                 .iter()
-                .any(|&code| err.raw_os_error() == i32::try_from(code).ok()) =>
+                .any(|&code| err.raw_os_error() == Some(code.cast_signed())) =>
             {
                 set_rename_info(file, &name, Class::Legacy { replace: true }).map_err(|legacy| {
                     io::Error::new(
@@ -570,28 +570,57 @@ mod win {
         }
     }
 
-    /// `target` made absolute, as UTF-16 without a NUL terminator. It is not given the
-    /// long-path prefix `std::fs::rename` adds, so a target past `MAX_PATH` relies on the
-    /// system's long-path support (an open limitation). The fix is a lexical conversion of
-    /// the whole destination, disk and UNC forms both, keeping the caller's namespace (the
-    /// mapped drive or the share the caller named), so the rename and the collision check
-    /// that follows it name the same place. Not `canonicalize` of the parent: that resolves
-    /// junctions and mapped drives to a second spelling, needs a normalized-name query that
-    /// can fail on SMB, and can diverge from the path the collision check reads. The
-    /// verbatim-prefix grammar lives in `hodd_vss::path`, which this crate does not depend
-    /// on, and it refuses UNC paths, so it does not serve here as it stands.
+    /// `target` as a long-path destination, UTF-16 without a NUL terminator: the whole
+    /// path made absolute (`GetFullPathNameW`, the normalization Win32 applies to the same
+    /// spelling) and then given the verbatim prefix, `\\?\` for a disk path and `\\?\UNC\`
+    /// for a share, so a target past `MAX_PATH` does not depend on system long-path
+    /// support. The caller's namespace is kept (the mapped drive or the share it named), so
+    /// the rename and the `std::fs` collision check that follows, which normalizes the same
+    /// input the same way, name the same place. Already verbatim disk and UNC paths pass
+    /// unchanged. Device-namespace, NT-prefixed and other verbatim forms are refused: a
+    /// repository does not live there, and passing them through would leave them without
+    /// the long-path form. Not `canonicalize`: that resolves junctions and mapped drives
+    /// to a second spelling and needs a normalized-name query that can fail on SMB. The
+    /// prefix is spelled here rather than through `hodd_vss::path`, which this crate does
+    /// not depend on; classification is std's prefix parser, with no grammar of its own.
     fn wide_absolute(target: &Path) -> io::Result<Vec<u16>> {
-        let wide: Vec<u16> = std::path::absolute(target)?
-            .as_os_str()
-            .encode_wide()
-            .collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(
+        use std::path::{Component, Prefix};
+
+        let refuse = |what: &str| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "path contains a NUL character",
-            ));
+                format!("{what}: `{}`", target.display()),
+            )
+        };
+        let raw: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if raw.starts_with(&r"\??\".encode_utf16().collect::<Vec<_>>()) {
+            return Err(refuse("NT namespace paths are not accepted"));
         }
-        Ok(wide)
+        let absolute = std::path::absolute(target)?;
+        let mut components = absolute.components();
+        let prefix = match components.next() {
+            Some(Component::Prefix(prefix)) => prefix.kind(),
+            _ => return Err(refuse("not a disk or UNC path")),
+        };
+        let rooted = matches!(components.next(), Some(Component::RootDir));
+        let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        let named_share = |server: &std::ffi::OsStr, share: &std::ffi::OsStr| {
+            !server.is_empty() && !share.is_empty()
+        };
+        let out = match prefix {
+            Prefix::Disk(_) if rooted => [r"\\?\".encode_utf16().collect(), wide].concat(),
+            Prefix::UNC(server, share) if named_share(server, share) => {
+                // `\\server\share...` becomes `\\?\UNC\server\share...`.
+                [r"\\?\UNC".encode_utf16().collect(), wide[1..].to_vec()].concat()
+            }
+            Prefix::VerbatimDisk(_) if rooted => wide,
+            Prefix::VerbatimUNC(server, share) if named_share(server, share) => wide,
+            _ => return Err(refuse("not a disk or UNC path")),
+        };
+        if out.contains(&0) {
+            return Err(refuse("path contains a NUL character"));
+        }
+        Ok(out)
     }
 
     #[derive(Clone, Copy)]

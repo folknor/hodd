@@ -45,14 +45,10 @@ pub struct LiveResolver;
 
 impl Resolver for LiveResolver {
     fn resolve(&self, original: &Path) -> Resolved {
-        match verbatim(original) {
-            Some(read) => Resolved::Read(read),
-            None => Resolved::Blocked {
-                reason: "expected a local drive-absolute path".into(),
-                // Names no mount: a mount point falls back to a link, a root fails.
-                at_entry: false,
-            },
-        }
+        // Every original the walker asks about is a `Roots` root (drive-absolute on
+        // Windows) or one joined with enumerated names, so a path that is not drive-absolute
+        // is under no root: the walker reports `Outside` as an internal error.
+        verbatim(original).map_or(Resolved::Outside, Resolved::Read)
     }
 }
 

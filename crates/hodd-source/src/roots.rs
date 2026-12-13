@@ -196,6 +196,10 @@ pub enum ArtifactError {
     Lookup { path: String, cause: std::io::Error },
     #[error("its on-disk spelling is not valid Unicode")]
     NotUnicode,
+    /// A root passed in is not in the root grammar. Callers pass `Roots` labels, so this is
+    /// a caller bug rather than a manifest fault.
+    #[error("configured root `{root}` is not a valid root: {source}")]
+    InvalidRoot { root: String, source: PathError },
 }
 
 /// The path under which a hook manifest's artifact is archived, for the exact lookup in
@@ -263,7 +267,17 @@ fn windows_artifact_key(
         PathError::DotComponent => ArtifactError::Dots,
         e => ArtifactError::Invalid(e),
     })?;
-    let roots: Vec<_> = roots.iter().filter_map(|r| parse(r).ok()).collect();
+    // Every root is parsed before any matching, so a root outside the grammar is an error
+    // whatever the artifact, never silently skipped.
+    let roots = roots
+        .iter()
+        .map(|r| {
+            parse(r).map_err(|source| ArtifactError::InvalidRoot {
+                root: String::from_utf16_lossy(r),
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let within =
         |root: &hodd_vss::path::ParsedPath| path.components().len() >= root.components().len();
     let exact = roots.iter().find(|root| {
@@ -655,6 +669,17 @@ mod tests {
         let roots: Vec<_> = roots.iter().map(|r| wide(r)).collect();
         windows_artifact_key(&wide(path), &roots, fake_identity, fake_lookup)
             .map(|k| String::from_utf16_lossy(&k))
+    }
+
+    #[test]
+    fn artifact_key_refuses_a_root_outside_the_grammar() {
+        assert!(matches!(
+            key(r"D:\Data\x.bak", &[r"D:\Data", r"\\server\share"]),
+            Err(ArtifactError::InvalidRoot {
+                source: PathError::Unc,
+                ..
+            })
+        ));
     }
 
     #[test]

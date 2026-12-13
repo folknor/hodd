@@ -3,11 +3,13 @@
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
 //!
 //! This module is hodd's one Windows path grammar: the root grammar (`parse`), the lenient
-//! walker split, drive and verbatim helpers, NT and volume-GUID names, the shadow device
-//! shape. It stays in this crate rather than a separate path crate: hodd-source needs
-//! `ShadowMap` from here in any case, so a split would not drop that dependency, and the
-//! repository's long-path rename needs disk and UNC destinations, which this grammar
-//! (refusing UNC by design) would not serve.
+//! walker split, drive and verbatim helpers (both directions, the DOS spelling of a
+//! verbatim UNC path included), NT and volume-GUID names, the shadow device shape. It stays
+//! in this crate rather than a separate path crate: hodd-source needs `ShadowMap` from here
+//! in any case, so a split would not drop that dependency. The one other place that spells
+//! a verbatim prefix is hodd-repo's write-through rename (`durable.rs`), which cannot depend
+//! on this crate: it classifies the destination with std's prefix parser and only emits the
+//! prefix, with no component grammar of its own. Source-root parsing refuses UNC.
 
 use std::fmt;
 
@@ -189,6 +191,29 @@ pub fn verbatim_disk_path(path: &[u16]) -> Option<Vec<u16>> {
     } else {
         is_drive_absolute(path).then(|| prefix_verbatim(path))
     }
+}
+
+/// The DOS spelling of a verbatim disk path (`\\?\X:\...` to `X:\...`) or verbatim UNC path
+/// (`\\?\UNC\server\share...` to `\\server\share...`), the tail kept as supplied. `None`
+/// for anything else, including `\\?\X:` without its root separator and a UNC path with an
+/// empty server or share. The `UNC` marker is matched in upper case only, as std's prefix
+/// parser does. This is a candidate only: whether DOS parsing reads it back unchanged
+/// (trailing dots and spaces, `.` components, length) is the caller's check.
+#[must_use]
+pub fn dos_spelling(path: &[u16]) -> Option<Vec<u16>> {
+    let rest = path.strip_prefix(VERBATIM_PREFIX)?;
+    if is_drive_absolute(rest) {
+        return Some(rest.to_vec());
+    }
+    let unc = rest.strip_prefix(&[u16::from(b'U'), u16::from(b'N'), u16::from(b'C'), BACKSLASH])?;
+    let mut parts = unc.splitn(3, |&c| c == BACKSLASH);
+    let (server, share) = (parts.next()?, parts.next()?);
+    if server.is_empty() || share.is_empty() {
+        return None;
+    }
+    let mut out = vec![BACKSLASH, BACKSLASH];
+    out.extend_from_slice(unc);
+    Some(out)
 }
 
 /// Splits a drive-absolute path into its drive (`C:`) and the rest, which starts with the
@@ -1177,6 +1202,37 @@ mod tests {
             r"C:/dir",
         ] {
             assert_eq!(verbatim_disk_path(&w(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn dos_spelling_strips_only_well_formed_verbatim_prefixes() {
+        assert_eq!(
+            dos_spelling(&w(r"\\?\c:\dir\odd.")),
+            Some(w(r"c:\dir\odd."))
+        );
+        assert_eq!(dos_spelling(&w(r"\\?\C:\")), Some(w(r"C:\")));
+        assert_eq!(
+            dos_spelling(&w(r"\\?\UNC\server\share\dir")),
+            Some(w(r"\\server\share\dir"))
+        );
+        assert_eq!(
+            dos_spelling(&w(r"\\?\UNC\server\share")),
+            Some(w(r"\\server\share"))
+        );
+        for path in [
+            r"C:\dir",
+            r"\\server\share",
+            r"\\?\C:",
+            r"\\?\C:dir",
+            r"\\?\UNC\server",
+            r"\\?\UNC\\share",
+            r"\\?\UNC\server\",
+            r"\\?\unc\server\share",
+            r"\\?\GLOBALROOT\Device\X",
+            r"\\.\C:\dir",
+        ] {
+            assert_eq!(dos_spelling(&w(path)), None, "{path}");
         }
     }
 
