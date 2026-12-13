@@ -56,15 +56,6 @@ spelling, so two spellings of the state directory are live in one run. Proposed:
 resolved path the only source for every state path, a `StateDir` type returned by `acquire`.
 (binary-control)
 
-## HYG-002 - `RunId` lives in hodd-repo only for the binary
-
-`RunId` (UUID v4 run identifiers, a binary-protocol concept) is defined in hodd-repo's
-`randomness.rs` and re-exported from its `lib.rs` only for the binary (hooks, supervisor,
-status). Temporary-file naming no longer uses it: every temporary is a
-`durable::TempFile` named `<prefix><32 hex>`. Proposed: move `RunId` into the binary, which
-needs a public randomness fill from hodd-repo or its own `getrandom` call (the clippy.toml
-CSPRNG rule applies). (repo-storage)
-
 ## HYG-003 - Three ancestor-sync loops with disagreeing cfg predicates
 
 `local.rs` `write_file` (to the repository root on every write), `local.rs` `create` (every
@@ -72,10 +63,11 @@ ancestor to `/`), `lock.rs` `sync_ancestors` (every ancestor of the state direct
 `layout::sync_dir` is `cfg(unix)`, `durable::sync_dir` `cfg(not(windows))`, and `lock.rs` and
 `journal.rs` wrap their calls in their own `#[cfg(not(windows))]`. The `write_file` loop stops
 on `Path` equality, so a root spelled with `..` would fsync to `/` on every pack write.
-`durable::sync_dir` maps an empty path to `.` and `journal.rs` restates it with
-`parent().unwrap_or_else(|| Path::new("."))`. Proposed: one `durable::sync_up_to(dir,
-root)` with one cfg. `lock.rs` refusing a run when any ancestor up to `/` cannot be opened is
-a host assumption (some CI sandboxes). (storage, supervisor)
+`durable::sync_dir` maps an empty path to `.`. The two parent lookups in `journal.rs` fall
+back to `.` when there is no parent. `status.rs` and `password.rs` also fall back to `.`
+for an empty parent path. Proposed: one `durable::sync_up_to(dir, root)` with one cfg.
+`lock.rs` refusing a run when any ancestor up to `/` cannot be opened is a host assumption
+(some CI sandboxes). (storage, supervisor)
 
 ## HYG-005 - Repository size ceilings and buffer sizes scattered, with no single table
 
@@ -489,65 +481,42 @@ monitoring integrators rely on it. (binary-reporting)
 
 ## HYG-026 - Ambient dependencies with no injection point
 
-`Parallelism::get()` is a process global from `available_parallelism()`: no test can run the
-archiver, packers or enumerations at a chosen width, `verify.rs` branches on it, `decrypt.rs`
-tests read the value under test from the global, and there is no operator override when the
-host misreports (container quotas, processor groups). The clock: `Archiver::new` takes
-`started` but reads `now_utc()` and `Instant::now()` itself; `FileWriterHandle::process`,
-`BasicPacker` and `Indexer` read the clock (so neither age flush has a test);
-`SnapshotFile`/`SnapshotSummary` read it inside `Default`, so any `..Default::default()`
-reads the clock; `layout::remove_stale_in_root` reads `SystemTime::now()`;
-`requester::create` hard-wires `Instant::now()`, `RandomState` jitter and
-`thread::sleep`, so a Windows test hitting `VSS_E_SNAPSHOT_SET_IN_PROGRESS` waits out real
-5-15 s backoffs. The REST backoff, `status::LOCK_WAIT`, `HOOK_REAP_TIMEOUT`, `KEPT_RUN_DIRS`
-and `COMPACT_SLACK` make tests wait or loop. The scrypt writer cost is inline, so every test
-through `Repository::init` runs a real 128 MiB scrypt, and the keyfile tests duplicate
-`generate` to avoid it. `hooks::run` reads `vars_os()` at spawn, and `hooks::prune_run_dirs`
-orders by directory mtime. `SnapshotFile::from_options` reads a `description_from` file in the
-library (nothing sets it). `Backtrace::capture()` on every `RusticError` consults
-`RUST_BACKTRACE` and prints a developer hint into operator text, for expected outcomes too.
-Proposed: build `Parallelism` at open and hand it in (delete `get()`); a `Clock`;
-`KeyOptions::scrypt_cost` validated against the reader limits; injectable waits; prune by
-journal order; capture backtraces only for `ask_report`. (pipeline, storage, repocore, vss,
-operator)
+What remains after the scrypt cost, the enumeration width, `description_from`, the backtrace
+hint and the status lock wait were settled:
 
-**Rec:** `Parallelism` injection and the scrypt cost first: both also cut test time and the
-first gives an operator override.
+- **Archive widths.** `Parallelism::get()` (a process-global `OnceLock` over
+  `available_parallelism()`) is still read inside `Archiver::archive` (file readers) and
+  `Packer::new` (compressors), so every archiver-level test runs at the host's widths: the window
+  sizes in `assert_backup_stops`'s bound and which stage orderings occur depend on the machine,
+  and the 1-core and 2-core configurations (the small Windows servers hodd targets) run only on
+  such hosts. Fix: build one `Parallelism` and pass it through `Archiver::new` to the archiver
+  and both packers (delete `get()`), then run the pipeline tests at 1, 2 and 4 cores. Not done
+  with the rest because `Archiver::new` and `Packer::new` are also called from `verify.rs` and
+  `bench/pipeline.rs`, and `verify.rs`'s slow-head case `ensure!`s two file readers where it
+  could pin `Parallelism::for_cores(4)` instead. A second, width-taking constructor beside the
+  host-default one was rejected as duplicate API. An operator override of the widths is not
+  wanted: the caps are fixed internal values, not settings.
+- **Test waits.** `requester::create` hard-wires `Instant::now()`, `RandomState` jitter and
+  `thread::sleep` around `retry::run` (which already takes them as closures), so a Windows test
+  hitting `VSS_E_SNAPSHOT_SET_IN_PROGRESS` waits out real 5-15 s backoffs. The REST backoff,
+  `HOOK_REAP_TIMEOUT`, `KEPT_RUN_DIRS` and `COMPACT_SLACK` make tests wait or loop. The
+  `release_*` tests in `hodd/src/vss.rs` use real threads and 200 to 500 ms deadlines, every hang
+  helper sleeps 30 s on a leaked thread, the assertions are loose (`< 5 s`), and the "already
+  expired run deadline" case accepts `Completed` or `Unfinished`; `release_until` already
+  injects `close`, and injecting the clock too would make them deterministic and instant. The
+  rule to apply: a constant that bounds a wait is a parameter of the function that waits.
+- **Hooks.** `hooks::run` reads `vars_os()` at spawn (hand it an environment snapshot taken
+  once), and `hooks::prune_run_dirs` orders by directory mtime where the journal knows run
+  order.
+- **Backtraces.** `RusticError::new` still calls `Backtrace::capture()` for every error,
+  expected outcomes included; capture only for `ask_report` errors. (Operators never saw it:
+  hodd renders `display_log`, which omits the backtrace.)
+- **Production scrypt in tests outside hodd-repo.** The public `KeyOptions` always writes at
+  the production cost by design, so tests that init through it from other crates (the hodd
+  worker test, hodd-source `tests/walk.rs`, the hodd e2e tests, `verify.rs`'s fixture, the
+  crate doctest) still pay 128 MiB derivations on init and every open.
 
-The 2026-12-13 design hunt adds: `Parallelism::get()` is a global `OnceLock` read deep inside
-`Packer::new` and `Archiver::walk`, so tests cannot vary worker counts per backup; passing it in
-would make stage-count tests possible without a process per configuration. The `parallelism.rs`
-doc also documents `metadata_reads`, an index-loading concern, in the pipeline's parallelism
-module. (repo-pipeline)
-
-The 2026-12-13 verification hunt adds, from four scopes. Repo-pipeline: every archiver-level test
-goes through `Parallelism::get()`, so window sizes in `assert_backup_stops`'s bound and which
-stage ordering occurs depend on the machine, and the 1-core and 2-core configurations (the small
-Windows servers hodd targets) are exercised only on such hosts; `Parallelism::for_cores` is unit
-tested, but no archive test can pin it. Thread a `Parallelism` into `archive` (or a test override)
-and run the pipeline tests at 1, 2 and 4 cores. Repo-storage: the `keyfile()` test helper
-re-implements `KeyFile::generate` (salt, `Key::derive`, `seal_master_key`, the struct fields,
-`kdf: "scrypt"`) only for cheap scrypt parameters, so every key-file test except the init tests
-exercises the helper's output, not the writer's; a bug in `generate` (n computed wrong, a field
-omitted, the `created` format) is seen by no keyfile.rs test, the init tests round-trip only
-through hodd's own reader, and the restic cross-check is the interop test alone. `generate`
-hard-codes `Params::new(17, 8, 1)`, so `init_key_write_failure_leaves_no_config_and_can_be_retried`,
-`interrupted_init_resumes_with_the_published_key` (which also calls `key_file` directly) and
-`init_then_open_with_the_password` each run one or two 128 MiB derivations, plus one for the
-wrong-password attempt, markedly slow in a debug profile, and the same cost recurs in every hodd
-e2e test that inits a repository (and, per the binary-control hunter, on every hodd invocation's
-open). Proposed: a params argument or `cfg(test)` cost knob on `generate`, deleting the helper so
-tests and production build key files with one function; one test keeps production parameters,
-ideally by asserting n, r and p of the written file rather than paying for them.
-Binary-reporting: `status.rs::write_waits_for_the_status_lock_and_then_fails` sleeps the full
-`LOCK_WAIT` (5 s) on every run to prove a loop gives up; make the wait a parameter of an inner
-function (or a `cfg(test)` constant) and test with 100 ms. VSS: the `release_*` tests in
-`hodd/src/vss.rs` use real threads and 200 to 500 ms deadlines, every hang helper sleeps 30 s on a
-leaked thread, and the assertions are loose (`< 5 s`); the "already expired run deadline" case
-accepts `Completed` or `Unfinished`, proving only "does not hang and dispatches", weaker than the
-comment's "still dispatches the release" (which the following deadline poll does check).
-`release_until` already injects `close`; injecting the clock too would make them deterministic and
-instant. Low priority. (repo-pipeline, repo-storage, binary-reporting, vss)
+(pipeline, storage, vss, operator)
 
 ## HYG-027 - Repository ids in operator messages are the eight-character short form
 
@@ -684,7 +653,7 @@ The mechanical answer an earlier hunt gave still applies: hodd-repo and hodd-sou
 far more `pub` surface than hodd uses, so rustc's `dead_code` cannot see any of it; making
 each crate's API `pub(crate)` wherever hodd does not import it lets the lint report the
 rest. Found this time: `ConfigOptions` (none of its 12 setters has a production writer;
-production only passes the default), `SnapshotOptions` fields `label`, `description`, `description_from`, `time`,
+production only passes the default), `SnapshotOptions` fields `label`, `description`, `time`,
 `delete_never`, `delete_after` and `SnapshotFile::must_delete`, `must_keep`, `remove_tags`,
 `get_parents`, `RusticTime::parse`/`parse_utc`, `StringList::matches` (stale doc mentions
 `merge` and `clap` features), `ParentOptions::ignore_ctime`/`ignore_inode` (never true in production),
@@ -934,7 +903,7 @@ five times (smoke uses `--iinclude`, sql `--include`, none handles UNC or verbat
 scheduled-task run-and-poll loop twice with its comment copied word for word and unrelated
 timeouts. Nine generators hand-write config TOML, two by `.Replace()` on an existing config,
 which silently does nothing if quoting changes. The interop pins file is parsed by three
-parsers with different rules (the Rust one would read `0.20.0\r` from a CRLF checkout), each
+parsers with different rules (shell, PowerShell and `hodd_test_fixture::interop`), each
 restating asset names, and release verification exists twice (shell with `gh`, PowerShell
 unauthenticated). The SQL Chocolatey pin lives inline in `windows-sql.ps1`, outside the pins
 file. Operator text is scraped as an interface: the `check-config` report by regex, the debug
@@ -1213,10 +1182,9 @@ returns the stored name when WTF-8 decoding fails, so a damaged name sorts and r
 its escaped spelling with nothing logged; `NodeErrorKind` carries a cloned `Chars` iterator of
 the name. `DryRunBackend::hash_write_full` returns `Id::default()`, and the worker must know to
 guard the snapshot id with `!job.dry_run`; returning the real hash would remove the case.
-`ConfigFile::extra_verify()` defaults to true and nothing sets it, so every blob is
-decrypted and decompressed again after writing, undocumented in hodd's README.
-`AtomicFile::commit` relies on ownership flow for the documented "remove before syncing the
-directory" order. (storage)
+`RepoConfig::extra_verify` defaults to true when the stored config omits it. The write path
+checks the prepared data by decrypting it and decompressing it when applicable before
+publication. Hodd's README does not document this default. (storage)
 
 ## HYG-058 - Source walker events recorded once, inconsistently or not at all
 
@@ -1260,8 +1228,6 @@ unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
 
 - `ByteSize::kib`/`mib` are `const fn` with unchecked multiplication; `ByteSize`'s `Display`
   indexes a hand-maintained array (repocore).
-- `PackSizer::add_size` panics on overflow in debug; `saturating_add` would match the rest
-  (pipeline).
 - `pipeline::ordered_map` asserts `workers > 0`, held by arithmetic in `for_cores`;
   `NonZeroUsize` would hold it by type (pipeline).
 - `Parent` uses `InvalidInput` for an entry with no parent directory, only reachable for a
@@ -1302,3 +1268,15 @@ creates the worker in its job at process creation and has no adopt step that cou
 the child started, so nothing is reaped there. The parameter exists for the Unix path, where
 `spawn_contained` reaps the child if adopting it into its process group fails. A cfg-shaped
 signature; it pairs with the unified-spawn proposal for `platform.rs` in `design.md`. (supervisor)
+
+## HYG-092 - Exclude matching replaces ill-formed names lossily
+
+`excludes::match_key` (`crates/hodd-source/src/excludes.rs`) builds the matching key with
+`Path::to_string_lossy`, so every unpaired UTF-16 surrogate in a Windows name becomes U+FFFD
+(three UTF-8 bytes) before matching. Two distinct ill-formed names then present the same key to
+every exclude glob, and byte-counting wildcards (`?`, byte classes) see a width the real name
+does not have. hodd-vss's path grammar round-trips such names deliberately, and the walker backs
+them up, so the exclude decision is the one place they are normalised, silently. The marker
+check (`excluded_by_marker`) takes the other route and skips non-UTF-8 entry names. Proposed:
+state the rule (ill-formed names never match a literal, or match by their WTF-8 bytes) and test
+it with a name holding a lone surrogate. (source)

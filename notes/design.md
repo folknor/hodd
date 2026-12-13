@@ -93,10 +93,9 @@ the hash. Special cases follow the sentinel: `verify_file_id` and `verify_file_i
 type directory for it; `RestBackend::url` and `write_new` special-case it (`Ok(()) if tpe ==
 FileType::Config`). `ConfigFile` implements `RepoFile` with a `ConfigId` through
 `impl_repofile!`, but the config is never read or written through the generic path: `open`
-decrypts it by hand, `init` encrypts it by hand. `LocalBackend::write_bytes` passes `replace =
-tpe == FileType::Config`, the only replacing write in the repository; its only purpose was
-config rewrite, which the README says was removed, so replacement is a live code path with no
-caller.
+decrypts it by hand, `init` encrypts it by hand. `LocalBackend::write_bytes` passes
+`replace = tpe == FileType::Config`. The config rewrite command is gone, and repository
+initialization uses `write_new`.
 
 Cost. Every new file operation has to remember the config exemption; a missed one is either a
 false C004 or a check that silently skips. The sentinel id leaks into the binary (`repo.rs`
@@ -105,10 +104,8 @@ probes with `list(FileType::Config)`).
 Right shape. The config as a singleton in the `Store` API: `config_exists() -> bool`,
 `read_config(limit)`, `put_config_new(bytes)`. `FileKind` then covers only the four
 id-addressed kinds, and `ConfigId`, the config's `RepoFile` impl, `config_id()`, the
-`verify_file_id` exemption and the replacing local write all go. `durable`'s by-handle
-`publish_file(replace = true)` stays only if something else needs it. The hodd-repo README
-entry "Local content-addressed writes ... explicit config updates still support replacement"
-describes a capability with no caller; the code path should go, and the sentence with it.
+`verify_file_id` exemption and the local config replacement path all go. The cache relies
+on replacing publication through `TempFile::commit`.
 
 Reach: medium. `backend.rs`, `layout.rs`, `local.rs`, `rest.rs`, `repository.rs`, `init.rs`,
 `decrypt.rs`, `configfile.rs`, the binary's `repo.rs`. (repo-storage)

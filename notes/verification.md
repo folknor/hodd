@@ -98,8 +98,13 @@ PowerShell. (windows-scripts)
 
 ## VER-005 - The interop test's input barely exercises the pipeline or the pack format
 
-`restic_reads_what_hodd_wrote` (`crates/hodd/tests/rest_server.rs`) is the only Linux check of
-the restorability invariant. Its input is `a.txt` (5 bytes, later 6) and `sub/b.bin`, 3 MiB of
+Narrowed: `brokkr run verify` now ends every case with stock `restic check --read-data` and an
+exact-id restore, so stock restic reads many-blob, multi-pack, compressed and uncompressed,
+deduplicated, deeper-tree and incremental repositories written through the local backend. That
+fixture is still one chunk per file with plain files and directories only, and it is not in
+`brokkr check`. What follows is what remains for `restic_reads_what_hodd_wrote`
+(`crates/hodd/tests/rest_server.rs`), the only check under `brokkr check`. Its input is
+`a.txt` (5 bytes, later 6) and `sub/b.bin`, 3 MiB of
 the constant byte `0x07`. A constant non-zero byte gives a constant Rabin hash, so the chunker
 finds no boundary before the 8 MiB maximum and `b.bin` is one chunk (or identical chunks that
 dedup to one blob); it compresses to a few hundred bytes. Each run writes roughly two data
@@ -131,9 +136,10 @@ byte. The cost is seconds. The storage hunter's structural summary: one cheap,
 platform-independent, binary-free layer of restic-produced fixtures that hodd must read, and one
 restic-run layer that reads what hodd wrote with realistic data, over both rest-server and a
 local directory; today the middle is thick with self-round-trips and the only restic oracle is
-fed two blobs. The repo-verify hunter would fold the interop test into a merged verifier that
-ends every case with stock `restic check --read-data` and `restore` (the verifier-divergence
-entry in `bugs-defect.md`). (repo-storage, repo-pipeline, repo-verify, source,
+fed two blobs. The shared runner (`hodd_test_fixture::interop::Restic`) is what a format corpus
+would use: a deterministic file over the chunk maximum, a zero run, incompressible data and the
+edge nodes above, with stock restic's decoded tree asserting that several content ids really
+appeared. (repo-storage, repo-pipeline, repo-verify, source,
 binary-reporting)
 
 ## VER-006 - The interop restore compares file bytes only, not metadata
@@ -166,22 +172,20 @@ restic, from any machine"; it leans towards the code being wrong, with synthetic
 carrying metadata a non-root restore tolerates, as stock restic's do. (repo-storage,
 binary-reporting)
 
-## VER-008 - Local-backend repositories are never shown to stock restic
+## VER-008 - Local-backend repositories meet stock restic only outside brokkr check
 
 `LocalBackend` is a production path (`repo.rs` accepts local paths and `local:`;
 `local_backend`) and owns its own layout code in `backend/layout.rs`: type directories,
-two-hex shards, `RENAME_NOREPLACE` or hard-link publication, temp names, file modes. The only
-places that run stock restic (`rest_server.rs`, and `windows-e2e.ps1` on CI) go through
-rest-server. `layout.rs`'s tests check the listing against the same layout code that wrote it,
-so a layout mistake (a wrong shard for `data/`, a type directory name, temp files left where
-restic lists) is mirrored on both sides and invisible. Every `e2e.rs` test writes a local
+two-hex shards, `RENAME_NOREPLACE` or hard-link publication, temp names, file modes. Stock
+restic now reads local repositories written through that layout in every `brokkr run verify`
+case (`restic check --read-data` and a restore), but that program is not in `brokkr check`,
+and it drives the repository API, not the CLI's local configuration. Under `brokkr check` the
+only stock-restic runs (`rest_server.rs`) go through rest-server, and `layout.rs`'s tests check
+the listing against the same layout code that wrote it. Every `e2e.rs` test writes a local
 repository (tags, parent selection, reconciliation, partial runs) and none runs `restic check`
-or `restore` on it, so the suite proves self-consistency, not interop; the `e2e.rs` header
-says it covers status and journal reconciliation, and readers should not take it as interop
-evidence. Proposed: run `restic check --read-data` and `restic restore` against a local
-repository hodd wrote, in the interop file (a few lines, no server), and add a `restic check
---read-data` step to the e2e `Env` teardown; if local repositories are only a test convenience,
-README and `repo.rs` should say so. (repo-storage, binary-reporting)
+or `restore` on it, so the suite proves self-consistency, not interop. Proposed: a `restic check
+--read-data` step in the e2e `Env` teardown through `hodd_test_fixture::interop::Restic`.
+(repo-storage, binary-reporting)
 
 ## VER-009 - Interop coverage silently disappears off Linux x86_64
 
@@ -288,8 +292,8 @@ agree; any fixture with escaped or non-UTF-8 names would make the verifier wrong
   rule, not a realistic fatal source error.
 - same-input: tree ids are content hashes of serialized trees, equal across pack sizes and
   compression settings by construction, so the case catches only non-deterministic serialization
-  or ordering; worth catching, but less than the README's "parity" framing suggests.
-- Gate timeouts: `GATE_TIMEOUT` (5 s) inside the gates and the 60 s watchdog in `supervise` are
+  or ordering; its two repositories are also each restored by stock restic.
+- Gate timeouts: `GATE_TIMEOUT` (5 s) inside the gates and the watchdog in `supervise` are
   timing-coupled; under a loaded host, slow-head or pack-write-failure can report "second reader
   did not finish" or "full pack did not reach the writer". These are false failures, not false
   passes.
@@ -433,13 +437,12 @@ does not say which framing it verified. (repo-storage)
 ## VER-026 - Timing-based concurrency tests in storage
 
 - `a_stream_reads_no_more_files_at_once_than_its_limit` (`decrypt.rs`) sleeps 10 ms per read and
-  asserts the observed maximum concurrency is `<= Parallelism::get().metadata_reads`: a one-sided
-  bound that a fully sequential stream passes. `Parallelism::get()` is process-global,
-  host-derived state, so the bound changes with the CI machine's core count.
-- `paused_stream_is_independent_and_drop_joins_its_readers` waits for exactly `metadata_reads`
+  asserts the observed maximum concurrency is `<= METADATA_READS`: a one-sided bound that a fully
+  sequential stream passes.
+- `paused_stream_is_independent_and_drop_joins_its_readers` waits for exactly `METADATA_READS`
   reads, then asserts `try_iter().count() == 0` after drop. If the pool admits one read more than
   the limit, it can land after the waits and before the drop and the assertion flakes, or a fast
-  scheduler hides it. Host-dependent again.
+  scheduler hides it.
 - `same_key_serialises` (`keyed_lock.rs`) uses 1 ms sleeps: fine as a smoke test, but its pass is
   probabilistic on a loaded host (a broken lock can still see a maximum of 1).
 - `concurrent_writes_of_one_file_all_succeed_and_leave_the_content` (`cache.rs`) writes 1 MiB 80

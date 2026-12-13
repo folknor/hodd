@@ -191,89 +191,20 @@ and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc 
 `p.finish()` is called only on the success path of `Archiver::run`; a failed backup leaves the
 progress open. Cosmetic, and dependent on the progress implementation. (repo-pipeline)
 
-## DEF-015 - The verifier cannot see restic-format divergence
+## DEF-016 - Nothing asserts what a failed backup leaves in data/
 
-Claim at stake: the central "restorable by stock restic" contract that the verify scope is
-framed around. `Fixture::verify` and `check_tree` build the expected tree with hodd-repo's own
-`Tree::serialize`, read it back with hodd-repo's own `Tree::from_backend`, and compare blobs
-decrypted by hodd-repo's own `read_first`. Node metadata comes from the fixture and reaches the
-archiver unchanged (`Source::entries` hands over `entry.node`), so the only thing checked is
-how the pipeline routes that node. A serialization change that breaks restic compatibility
-(field order, `generic_attributes` placement, time format, compression framing) passes every
-verifier case, because both sides of the comparison move together. The README's own claims
-(it constructs expected trees and compares the sets of indexed ids) are true; it is just not a
-restorability check, and nothing in the scope invokes restic.
-
-The restorability proof lives entirely in `crates/hodd/tests/rest_server.rs` (`restic check
---read-data`, `ls`, `restore`), which covers only the happy path. None of the verifier's fault
-and recovery cases (the repository after a failed backup, after a panic, after a skipped source
-error, an incremental run with a parent) is ever shown to stock restic. The hunter names that as
-the real gap. Proposed fix: an optional per-case "restic check --read-data plus restore-compare"
-step in the verifier when `interop-bin/` is present. (repo-verify)
-
-The 2026-12-13 design hunt adds: the name promises the central invariant while the code checks
-internal consistency. `tools/hodd-verify/README.md` is titled "Backup pipeline parity", the
-repository password is "disposable parity verifier password", and the error text says "the
-parity verifier", so a reader believes the faulty-run repositories are proven restorable; the
-oracle and the system under test share the serializer, the node model, the index reader
-(`GlobalIndex`, `storage::read_index` over `DecryptReadBackend::stream_all`) and the crypto, so a
-bug in `Node`'s JSON shape, tree ordering or pack framing passes on both sides. The repositories
-most likely to be subtly wrong (after a cancelled pack write, a skipped file, an incremental
-reusing a parent, a dropped packer, a successful backup after a failed one) are exactly the ones
-that never meet restic. Proposed shape: split the two questions. Pipeline behaviour (cancel, first
-cause, no snapshot after failure, thread joins, ordering under a slow head, the open set of an
-incremental) is what verify does now and should be renamed to say so (fault cases, not parity).
-Restorability gets one reusable oracle ("given a repository directory and password, run `restic
-check --read-data`, `restic restore` the latest snapshot, and diff against the expected tree"),
-living next to the interop test machinery (probably in `hodd-test-fixture` or a new test-support
-crate) and applied to every repository a fault case leaves behind when `interop-bin/` is present;
-the fixture already knows the expected plaintext and metadata, so the diff is cheap. The in-crate
-structural comparison is still worth keeping, since it pins exact blob-id sets restic will not
-report, but it should be described as what it is. Reach: a README rename, a shared oracle
-helper, one call per case. (repo-verify)
-
-The 2026-12-13 verification hunt adds, from three scopes. Repo-verify: the README claims the
-tool constructs expected trees from fixture metadata and plaintext and reads back the published
-snapshots, trees and data; the expected tree comes from production `Node::new_node`,
-`Tree::serialize` and `hash`, and the comparison reads through production `DecryptBackend`,
-`GlobalIndex`, `read_first`, `Tree::from_backend` and `IndexFile` parsing, so drift of node JSON
-field naming, tree serialization, pack header layout or index encoding away from restic moves
-writer and checker together and every case passes. Two machines sit side by side and neither
-proves the contract alone: the verifier checks a lot (dedup, incremental reuse, failure recovery,
-thread leaks, first-cause errors) but never meets restic, and the interop test meets restic with
-a two-file repository. The hunter's structural move is to merge them: every verifier case ends
-with stock `restic check --read-data` and a stock `restic restore` of its repository (dedup,
-2048-file incrementals, a clean backup after a failed one, leftover packs from injected write
-failures), keeping the structural checks (blob-set equality, opens, summaries, threads), needing
-no second decoder, and the merged tool joins `brokkr check` on Linux x86_64. Repo-pipeline: the
-same mirror (`check_tree` with production `Node`, `Tree::serialize`, `hash`, `Tree::from_backend`,
-`DecryptBackend`, `IndexCollector`) proves "hodd-repo reads back what hodd-repo wrote, with the
-tree id hodd-repo would compute", not restic compatibility; run `restic check --read-data` and
-`restic ls --json` against each case's repository with the binaries already in `interop-bin/`.
-Repo-storage: tools/hodd-verify is the largest data-shape exerciser in the repository and never
-invokes restic; its README does not claim restic compatibility, so no doc is wrong, but it is the
-natural place for a final `restic check --read-data` per case, which would also cure the thin
-interop input. (repo-verify, repo-pipeline, repo-storage)
-
-## DEF-016 - The post-failure check passes with orphaned or duplicate packs
-
-Claims at stake: the hodd-verify README ("verifies a subsequent backup in the affected
-repository") and the archiver and packer doc's promise that a failed backup's dropped packer
-writes no queued pack. `verify()` compares `locations.keys()`, the set of indexed `(type, id)`,
-against the expected set, which misses packs in `data/` that no index references (a failed run
-can write a pack and die before indexing it) and the same blob indexed in two packs (the set
-collapses them). Only `dropped-packer` lists `FileType::Pack` to prove nothing was published;
-`pack-write-failure`, `final-pack-write-failure`, `fatal-source-error`, `worker-panic` and
-`pack-writer-panic` check `no_snapshot()` and nothing else. So "after a failed backup the
-repository holds no stray packs and the recovery backup duplicates no data" is never asserted,
-though the packer doc claims the first half. Orphan packs are legal in restic (prune cleans
-them), so this is a test-strength gap against the documented abort behaviour, not a format
-break. (repo-verify)
-
-The 2026-12-13 verification hunt adds: `verify` asserts the indexed blob set equals the expected
-set and never looks at unindexed packs left in `data/` after an injected write failure, and
-`no_snapshot` checks only snapshots. Whether stock restic `check` accepts such a repository is
-exactly what a per-case restic check would answer. (repo-verify)
+Claims at stake: the archiver and packer doc's promise that a failed backup's dropped packer
+writes no queued pack. The verifier now requires each blob to be indexed exactly once (checked on
+the raw index locations before any collector collapses them) and runs stock `restic check
+--read-data` plus a restore on every snapshot a case publishes, including each failure case's
+recovery backup. What remains: packs in `data/` that no index references are never counted.
+Only `dropped-packer` lists `FileType::Pack`; `pack-write-failure`, `final-pack-write-failure`,
+`fatal-source-error`, `worker-panic` and `pack-writer-panic` check `no_snapshot()` and the
+recovery. Stock restic 0.20 does not close this: `check` reports orphaned packs as non-critical
+(`cmd_check.go`) and `--read-data` reads only indexed packs. Orphan packs are legal in restic
+(prune removes them), so this is a test-strength gap against the documented abort behaviour, not
+a format break. A fix makes the injected fault deterministic and asserts, right after the failure,
+which pack writes were admitted and which were published. (repo-verify)
 
 ## DEF-017 - The pipeline bench cancel scenario accepts a lost failure
 
@@ -357,10 +288,11 @@ the manifest would go unnoticed, because the verifier feeds those same nodes to 
 The 2026-12-13 verification hunt adds: node metadata in the verifier is tautological. Its
 `Source` hands the archiver the very `Node` values `Fixture::walk` built from `fixture.json`, and
 `check_tree` expects those same nodes back; the verifier never touches hodd-source and never
-stats anything. Mode, mtime and size go from the manifest back to the manifest; owner, ctime,
-inode, ACLs and `generic_attributes` are never set, so never checked. It proves the archiver does
-not mangle nodes it is handed, nothing about metadata capture; fine for a pipeline-ordering tool,
-but the README's "parity" framing suggests more. (repo-verify)
+stats anything. Mode, mtime and size go from the manifest back to the manifest (a stock restic
+restore now proves restic reads them back as written); owner is set to the restoring user only so
+that restore's lchown is a no-op; ctime, inode, ACLs and `generic_attributes` are never set, so
+never checked. It proves the archiver does not mangle nodes it is handed, nothing about metadata
+capture. (repo-verify)
 
 ## DEF-026 - Unix setuid, setgid and sticky bits are stored as raw octal, not Go FileMode bits
 
@@ -1101,3 +1033,17 @@ temporary. A process killed between create and rename leaves it, and the cache's
 eviction recognises only `<64 hex>-tmp-` names, so it stays. Harmless and bounded by one per
 kill during cache open. Proposed: let the eviction also recognise this one name, under its age
 cutoff. (found with the shared temporary-file writer)
+
+## DEF-114 - The pack assembler's byte count can overflow u32 on one oversized blob
+
+`BasicPacker::write_data` (`crates/hodd-repo/src/blob/packer.rs`) converts each blob's length
+to `u32` with a checked `try_into`, but then adds it to the running pack size with a plain
+`self.size += len` on a `u32`. That running size is the offset `add_raw` records in the pack's
+index entry for the next blob. The packer flushes only after a blob is added, so a pack already
+holding up to the 128 MiB target can take one more blob just under 4 GiB (trees are not
+chunked, so a huge directory's tree blob is the realistic case) and wrap the counter: a panic
+with overflow checks on, and silently wrong index offsets in a release build, which sets no
+`overflow-checks`. `PackSizer::add_size` saturates, but that is a different counter. Proposed:
+`checked_add` returning the same error `add_raw` already maps, or refuse a blob that cannot fit
+the pack before writing it. Unlikely in practice, but the failure is a corrupt pack index rather
+than an error. (found in the review of the pack target ceiling)
