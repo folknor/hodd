@@ -517,7 +517,6 @@ mod tests {
         let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap());
         let backends = crate::RepositoryBackends::new(Arc::new(backend));
         let repo = crate::Repository::new(&crate::RepositoryOptions::default(), &backends)
-            .unwrap()
             .init(
                 "test",
                 &crate::KeyOptions::cheap_kdf(),

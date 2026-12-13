@@ -358,7 +358,7 @@ impl Harness {
         let backends = RepositoryBackends::new(store.clone());
         let password_file = path.with_extension("password");
         std::fs::write(&password_file, PASSWORD)?;
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
+        let repo = Repository::new(&RepositoryOptions::default(), &backends).init(
             PASSWORD,
             &KeyOptions::default(),
             &ConfigOptions {
@@ -381,7 +381,7 @@ impl Harness {
 
     fn reopen(&self) -> Result<Repository<OpenStatus>> {
         Ok(
-            Repository::new(&RepositoryOptions::default(), &self.backends)?
+            Repository::new(&RepositoryOptions::default(), &self.backends)
                 .open(&self.credentials)?,
         )
     }

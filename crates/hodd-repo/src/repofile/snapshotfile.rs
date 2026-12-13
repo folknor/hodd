@@ -20,7 +20,6 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
     parallelism::METADATA_READS,
-    progress::Progress,
     repofile::RepoFile,
 };
 
@@ -574,13 +573,9 @@ impl SnapshotFile {
     /// * If a snapshot file could not be read (as opposed to found bad or refused for its
     ///   size). Reads
     ///   not yet started are then skipped.
-    pub(crate) fn list_all<B: DecryptReadBackend>(
-        be: &B,
-        p: &Progress,
-    ) -> RusticResult<SnapshotListing> {
+    pub(crate) fn list_all<B: DecryptReadBackend>(be: &B) -> RusticResult<SnapshotListing> {
         // Each read is bounded by its listed size, as in `stream_all`.
         let ids = be.list_with_size(FileType::Snapshot)?;
-        p.set_length(ids.len() as u64);
         // Synchronous, so every listed id has an outcome (a panic in a read propagates).
         // Its own workers rather than a shared pool, so a paused stream elsewhere cannot
         // hold the threads this needs (see `METADATA_READS`).
@@ -603,7 +598,6 @@ impl SnapshotFile {
                 let Some((pos, (id, size))) = next else { break };
                 let id = SnapshotId::from(id);
                 let res = be.read_listed::<Self>(id, size);
-                p.inc(1);
                 match res {
                     Ok(file) => done.push((pos, file)),
                     Err(err) => {
@@ -904,7 +898,6 @@ mod tests {
             scripted::{Call, Reply, ScriptedBackend},
         },
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
-        progress::NoProgress,
     };
     use anyhow::{Context as _, Result};
     use bytes::Bytes;
@@ -1050,7 +1043,7 @@ mod tests {
         let _ = files.insert(understated, files[&ids[0]].clone());
 
         let be = listing_backend(key, files, None, Some(understated));
-        let listing = SnapshotFile::list_all(&be, &Progress::new(NoProgress)).unwrap();
+        let listing = SnapshotFile::list_all(&be).unwrap();
 
         let mut read: Vec<_> = listing.snapshots.iter().map(|s| *s.id).collect();
         read.sort();
@@ -1094,7 +1087,7 @@ mod tests {
             .to_zoned_datetime(TimeZone::UTC);
         let (files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
         let be = listing_backend(key, files, Some(ids[0]), None);
-        assert!(SnapshotFile::list_all(&be, &Progress::new(NoProgress)).is_err());
+        assert!(SnapshotFile::list_all(&be).is_err());
         Ok(())
     }
 

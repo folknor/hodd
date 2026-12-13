@@ -36,7 +36,7 @@ use hodd_repo::{
 let backend = LocalBackend::new(path);
 let backends = RepositoryBackends::new(Arc::new(backend));
 
-let repo = Repository::new(&RepositoryOptions::default(), &backends)?
+let repo = Repository::new(&RepositoryOptions::default(), &backends)
     .init("password", &KeyOptions::default(), &ConfigOptions::default())?;
 let listing = repo.get_all_snapshots()?;
 assert!(listing.snapshots.is_empty() && listing.is_complete());
@@ -67,7 +67,6 @@ pub(crate) mod index;
 pub(crate) mod observe;
 pub(crate) mod parallelism;
 mod pipeline;
-pub(crate) mod progress;
 mod randomness;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
@@ -97,7 +96,6 @@ pub use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
     observe::SourceWork,
-    progress::{NoProgressBars, ProgressBars},
     repofile::{
         keyfile::format_passed_over_keys,
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},

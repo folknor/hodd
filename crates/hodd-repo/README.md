@@ -238,8 +238,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Centralized local repository and cache paths (`backend::layout::RepoLayout`) while
   preserving the restic on-disk layout and existing cache directory structure. The disk
   cache defaults to off and is enabled with the `RepositoryOptions::cache_dir` builder.
-  Existing serialized options still accept `cache-dir` and `no-cache`, with `no-cache`
-  taking precedence on input. Buffered full reads can reuse verified cached packs, and
+  `RepositoryOptions` is not serializable: nothing stores or transmits it. Buffered full reads can reuse verified cached packs, and
   pack listings evict stale cached copies.
 - Local and cached range reads share the same bounds check. The decrypt backend takes
   its compression and write-verification settings from the repository config at
@@ -510,14 +509,15 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Per-entry backup diagnostics have their own sink, `BackupDiagnostics`, a required
   argument of every archive entry point with no default method bodies: a skipped entry
   (scan or archival stage, under the file's own path rather than its directory) and a
-  changed file length. They no longer travel through the progress traits, whose default
-  bodies logged them; `RusticProgress` keeps only progress, `ProgressType`,
-  `HiddenProgress` and `is_hidden` are gone, and the archiver takes no progress. A file
+  changed file length. The progress layer that used to carry them is gone entirely
+  (`Progress`, `RusticProgress`, `ProgressBars`, `NoProgressBars`,
+  `Repository::new_with_progress`); hodd showed no progress, and `Repository::new`
+  cannot fail. A file
   entry without a reader, or whose path does not end in its node's name, stops the
   backup with an internal error instead of being counted as a skipped file, even when
   its parent matches.
 - The library writes no `info!`: its trace lines (password check, cache location,
-  parent choice, init, parallelism, progress titles) are `debug!`. What an operator
+  parent choice, init, parallelism) are `debug!`. What an operator
   needs is returned or reported through a sink.
 - `ExtendedAttribute` is re-exported from `hodd_repo::repofile`, so a source can build
   node attributes from raw bytes; the serializer keeps restic's base64 form.

@@ -211,7 +211,6 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             credentials
         },
         Some(job.cache_dir.clone()),
-        hodd_repo::NoProgressBars,
         std::sync::Arc::new(send_read_warning),
         // The supervisor bounds the worker by killing it.
         None,
@@ -590,7 +589,7 @@ mod tests {
         )));
         let options = RepositoryOptions::default().cache_dir(dir.path().join("cache"));
         let diagnostics = EntryDiagnostics::default();
-        let repo = Repository::new(&options, &backends)?
+        let repo = Repository::new(&options, &backends)
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         let snap = repo.archive(

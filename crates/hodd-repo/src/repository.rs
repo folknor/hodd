@@ -1,3 +1,7 @@
+// serde's derive on `RepositoryWarning` emits a field-identifier enum with no variants for each
+// empty struct variant, outside the item an attribute on the enum could reach.
+#![allow(clippy::empty_enums)]
+
 pub(crate) mod credentials;
 pub(crate) mod status;
 
@@ -24,7 +28,6 @@ use crate::{
     crypto::aespoly1305::Key,
     error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
-    progress::{NoProgressBars, Progress, ProgressBars},
     repofile::{
         ConfigFile, RepoConfig, SnapshotFile, Tree,
         configfile::ConfigId,
@@ -49,9 +52,13 @@ pub enum RepositoryWarning {
         message: String,
     },
     /// A best-effort cache write failed. Details are already in the log.
-    CacheWriteFailed,
-    /// A REST retry was scheduled. Details are already in the log.
-    RestRetry,
+    ///
+    /// An empty struct variant, not a unit one: serde lets an internally tagged unit
+    /// variant carry unknown keys despite `deny_unknown_fields`.
+    CacheWriteFailed {},
+    /// A REST retry was scheduled. Details are already in the log. Empty struct variant for
+    /// the same reason as [`Self::CacheWriteFailed`].
+    RestRetry {},
 }
 
 /// Receives repository warnings, possibly concurrently on repository threads.
@@ -75,8 +82,7 @@ enum CacheChoice {
 }
 
 /// Options for using and opening a [`Repository`].
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(from = "RepositoryOptionsSerde", into = "RepositoryOptionsSerde")]
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct RepositoryOptions {
     cache: CacheChoice,
@@ -88,35 +94,6 @@ impl RepositoryOptions {
     pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.cache = CacheChoice::At(path.into());
         self
-    }
-}
-
-// Preserve the serialized options accepted before the cache became a single choice.
-#[derive(Default, serde::Deserialize, serde::Serialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-struct RepositoryOptionsSerde {
-    no_cache: bool,
-    cache_dir: Option<PathBuf>,
-}
-
-impl From<RepositoryOptionsSerde> for RepositoryOptions {
-    fn from(options: RepositoryOptionsSerde) -> Self {
-        match (options.no_cache, options.cache_dir) {
-            (false, Some(path)) => Self::default().cache_dir(path),
-            _ => Self::default(),
-        }
-    }
-}
-
-impl From<RepositoryOptions> for RepositoryOptionsSerde {
-    fn from(options: RepositoryOptions) -> Self {
-        match options.cache {
-            CacheChoice::Off => Self::default(),
-            CacheChoice::At(path) => Self {
-                no_cache: false,
-                cache_dir: Some(path),
-            },
-        }
     }
 }
 
@@ -140,67 +117,26 @@ pub struct Repository<S> {
     /// The options used for this repository
     opts: RepositoryOptions,
 
-    /// The progress bar to use
-    pb: Arc<dyn ProgressBars>,
-
     /// The status
     status: S,
 }
 
 impl Repository<()> {
-    /// Create a new repository from the given [`RepositoryOptions`] (without progress bars)
-    ///
-    /// # Arguments
-    ///
-    /// * `opts` - The options to use for the repository
-    /// * `backends` - The backends to create/access a repository on
-    ///
-    /// # Errors
-    ///
-    /// * If no repository is given
-    /// * If the specified backend cannot be loaded, e.g. is not supported
-    pub fn new(opts: &RepositoryOptions, backends: &RepositoryBackends) -> RusticResult<Self> {
-        Self::new_with_progress(opts, backends, NoProgressBars {})
-    }
-
-    /// Create a new repository from the given [`RepositoryOptions`] with given progress bars
-    ///
-    /// # Type Parameters
-    ///
-    /// * `P` - The type of the progress bar
-    ///
-    /// # Arguments
-    ///
-    /// * `opts` - The options to use for the repository
-    /// * `backends` - The backends to create/access a repository on
-    /// * `pb` - The progress bars to use
-    ///
-    /// # Errors
-    ///
-    /// * If no repository is given
-    /// * If the specified backend cannot be loaded, e.g. is not supported
-    pub fn new_with_progress<P: ProgressBars>(
-        opts: &RepositoryOptions,
-        backends: &RepositoryBackends,
-        pb: P,
-    ) -> RusticResult<Self> {
+    /// Create a new, not yet opened repository from the given [`RepositoryOptions`] on
+    /// `backends`. Nothing is read until [`Self::open`] or [`Self::init`].
+    #[must_use]
+    pub fn new(opts: &RepositoryOptions, backends: &RepositoryBackends) -> Self {
         let be = backends.repository();
-        Ok(Self {
+        Self {
             name: be.location(),
             be,
             opts: opts.clone(),
-            pb: Arc::new(pb),
             status: (),
-        })
+        }
     }
 }
 
 impl<S> Repository<S> {
-    /// Start a new progress titled `prefix`.
-    pub(crate) fn progress(&self, prefix: &str) -> Progress {
-        self.pb.progress(prefix)
-    }
-
     /// Returns the Id of the config file
     ///
     /// # Errors
@@ -372,7 +308,6 @@ impl<S> Repository<S> {
             name: self.name,
             be: self.be,
             opts: self.opts,
-            pb: self.pb,
             status: open,
         }
     }
@@ -432,10 +367,7 @@ impl<S: Open> Repository<S> {
     ///
     /// * If the snapshot files could not be listed, or one could not be read at all.
     pub fn get_all_snapshots(&self) -> RusticResult<SnapshotListing> {
-        let p = self.progress("getting snapshots...");
-        let result = SnapshotFile::list_all(self.dbe(), &p);
-        p.finish();
-        result
+        SnapshotFile::list_all(self.dbe())
     }
 
     /// Turn the repository into the `IndexedIds` state by reading and storing a size-optimized index
@@ -475,11 +407,7 @@ impl<S: Open> Repository<S> {
                     .ok()
             })
             .map_or_else(HashSet::new, |list| list.into_keys().collect());
-        let index = GlobalIndex::only_full_trees_with_unreferenced(
-            self.dbe(),
-            &self.progress(""),
-            &mut unreferenced,
-        )?;
+        let index = GlobalIndex::only_full_trees_with_unreferenced(self.dbe(), &mut unreferenced)?;
         if let Some(cache) = &cache {
             for id in &unreferenced {
                 if let Err(err) = cache.remove(FileType::Pack, id) {
@@ -506,7 +434,6 @@ impl<S: Open> Repository<S> {
             name: self.name,
             be: self.be,
             opts: self.opts,
-            pb: self.pb,
             status,
         }
     }
@@ -605,7 +532,7 @@ mod tests {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)?;
+        let repo = Repository::new(&RepositoryOptions::default(), &backends);
         let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;
@@ -623,7 +550,7 @@ mod tests {
         let backend = LocalBackend::new(dir.path().to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default().cache_dir(cache_root.path());
-        let repo = Repository::new(&opts, &backends)?;
+        let repo = Repository::new(&opts, &backends);
         let key = Key::new()?;
         let credentials = Credentials::Masterkey(key.clone());
         repo.be.create()?;

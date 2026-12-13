@@ -396,7 +396,7 @@ mod tests {
         let backends = RepositoryBackends::new(Arc::new(backend));
         let opts = RepositoryOptions::default();
         let creds = Credentials::password("test");
-        let repo = Repository::new(&opts, &backends)?
+        let repo = Repository::new(&opts, &backends)
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
 
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(id, root);
         assert_eq!(summary.dirs_unmodified, 1);
 
-        let repo = Repository::new(&opts, &backends)?
+        let repo = Repository::new(&opts, &backends)
             .open(&creds)?
             .to_indexed_ids()?;
         assert!(repo.index().has_tree(&root));
@@ -435,14 +435,14 @@ mod tests {
     fn test_repo(dir: &Path) -> RusticResult<(RepositoryBackends, TestRepo)> {
         let backend = LocalBackend::new(dir.to_str().unwrap());
         let backends = RepositoryBackends::new(Arc::new(backend));
-        let repo = Repository::new(&RepositoryOptions::default(), &backends)?
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         Ok((backends, repo))
     }
 
     fn reopen(backends: &RepositoryBackends) -> RusticResult<TestRepo> {
-        Repository::new(&RepositoryOptions::default(), backends)?
+        Repository::new(&RepositoryOptions::default(), backends)
             .open(&Credentials::password("test"))?
             .to_indexed_ids()
     }

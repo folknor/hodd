@@ -262,7 +262,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     let backend = LocalBackend::new(repo_path);
     let backends = RepositoryBackends::new(Arc::new(backend));
     let creds = Credentials::password("test");
-    let repo = ok(Repository::new(&RepositoryOptions::default(), &backends))?;
+    let repo = Repository::new(&RepositoryOptions::default(), &backends);
     let repo = ok(repo.init("test", &KeyOptions::default(), &ConfigOptions::default()))?;
     let repo = ok(repo.to_indexed_ids())?;
     // The snapshot's paths are the source's own roots.
@@ -278,7 +278,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     );
 
     // The in-memory index predates the backup: reopen to see the new trees.
-    let repo = ok(Repository::new(&RepositoryOptions::default(), &backends))?;
+    let repo = Repository::new(&RepositoryOptions::default(), &backends);
     let repo = ok(repo.open(&creds))?;
     let repo = ok(repo.to_indexed_ids())?;
 

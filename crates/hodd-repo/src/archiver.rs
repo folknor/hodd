@@ -672,7 +672,6 @@ mod tests {
             ..ConfigOptions::default()
         };
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
-            .unwrap()
             .init("test", &KeyOptions::cheap_kdf(), &config)
             .unwrap()
             .to_indexed_ids()
@@ -761,7 +760,6 @@ mod tests {
         let backends =
             RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
-            .unwrap()
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
@@ -789,7 +787,6 @@ mod tests {
         );
         assert_eq!(diagnostics.source_errors(), []);
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
-            .unwrap()
             .open(&crate::Credentials::password("test"))
             .unwrap()
             .to_indexed_ids()
@@ -871,7 +868,6 @@ mod tests {
         let backends =
             RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
         Repository::new(&RepositoryOptions::default(), &backends)
-            .unwrap()
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
@@ -941,7 +937,7 @@ mod tests {
         let repo = Repository::new(
             &RepositoryOptions::default(),
             &RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap()))),
-        )?
+        )
         .open(&crate::Credentials::password("test"))?
         .to_indexed_ids()?;
         let err = repo
@@ -969,14 +965,12 @@ mod tests {
         let options = RepositoryOptions::default();
         let open = || {
             Repository::new(&options, &backends)
-                .unwrap()
                 .open(&crate::Credentials::password("test"))
                 .unwrap()
                 .to_indexed_ids()
                 .unwrap()
         };
         let repo = Repository::new(&options, &backends)
-            .unwrap()
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()

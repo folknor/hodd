@@ -422,7 +422,7 @@ fn report_cache_write_failure(
         "Error in cache backend writing {tpe:?},{id}: {}",
         err.display_log()
     );
-    read_warnings(RepositoryWarning::CacheWriteFailed);
+    read_warnings(RepositoryWarning::CacheWriteFailed {});
 }
 
 /// Adds the failure of the cached copy to the error of the store copy.

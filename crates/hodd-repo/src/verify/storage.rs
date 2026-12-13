@@ -78,9 +78,7 @@ impl Store {
 pub(super) fn read_index(backend: &impl DecryptReadBackend) -> Result<(IndexCollector, Locations)> {
     let mut collector = IndexCollector::new();
     let mut blobs = Locations::new();
-    for result in backend
-        .stream_all::<IndexFile>(&crate::progress::Progress::new(crate::progress::NoProgress))?
-    {
+    for result in backend.stream_all::<IndexFile>()? {
         let index = match result? {
             ListedFile::Read(_, index) => index,
             ListedFile::Unreadable(_, error) => return Err(error.into()),

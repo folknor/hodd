@@ -982,7 +982,7 @@ fn retry<T, E: Transient + std::fmt::Display>(
                 }
                 warn!("REST error {e}, retrying in {delay:?}");
                 if let Some(read_warnings) = read_warnings {
-                    read_warnings(RepositoryWarning::RestRetry);
+                    read_warnings(RepositoryWarning::RestRetry {});
                 }
                 if !backoff(delay) {
                     return Err(e);
@@ -1658,7 +1658,7 @@ mod tests {
             assert_eq!(rx.try_iter().count(), requests);
             assert_eq!(
                 warnings_rx.try_iter().collect::<Vec<_>>(),
-                vec![RepositoryWarning::RestRetry; requests - 1]
+                vec![RepositoryWarning::RestRetry {}; requests - 1]
             );
         }
     }

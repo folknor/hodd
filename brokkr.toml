@@ -154,7 +154,6 @@ paths = [
     "crates/hodd-repo/src/blob/**/*.rs",
     "crates/hodd-repo/src/diagnostics.rs",
     "crates/hodd-repo/src/index/indexer.rs",
-    "crates/hodd-repo/src/progress.rs",
 ]
 pattern = '\bwarn\s*!'
 region = "code"

@@ -29,7 +29,6 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     parallelism::METADATA_READS,
-    progress::Progress,
     repofile::{RepoConfig, RepoFile},
 };
 
@@ -397,10 +396,6 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// Note: The result comes in arbitrary order!
     ///
-    /// # Arguments
-    ///
-    /// * `p` - The progress bar.
-    ///
     /// # Errors
     ///
     /// Fails if the backend cannot list the files. Individual read outcomes are sent
@@ -412,7 +407,6 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// config is bounded by its type alone.
     fn stream_all<F: RepoFile>(
         &self,
-        p: &Progress,
     ) -> RusticResult<impl Iterator<Item = RusticResult<ListedFile<F::Id, F>>>> {
         let list = self.list_with_size(F::TYPE)?;
         let list: Vec<_> = list
@@ -428,7 +422,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             })
             .collect();
         Ok(self
-            .stream_sized(list, p)?
+            .stream_sized(list)?
             .map(|outcome| outcome.unwrap_or_else(|payload| resume_unwind(payload))))
     }
 
@@ -436,15 +430,9 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// [`ReadBackend::read_full_at_most`]).
     ///
     /// Failed reads and unreadable files are sent through the receiver.
-    fn stream_sized<F: RepoFile>(
-        &self,
-        list: Vec<(F::Id, u32)>,
-        p: &Progress,
-    ) -> StreamResult<F::Id, F> {
-        p.set_length(list.len() as u64);
+    fn stream_sized<F: RepoFile>(&self, list: Vec<(F::Id, u32)>) -> StreamResult<F::Id, F> {
         let (tx, rx) = sync_channel(0);
         let be = self.clone();
-        let p = p.clone();
         let workers = METADATA_READS.min(list.len()).max(1);
         let work = Mutex::new(list.into_iter());
         let stop = Arc::new(AtomicBool::new(false));
@@ -476,7 +464,6 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
                         break;
                     };
                     let file = listed_result(id, result);
-                    p.inc(1);
                     if tx.send(file).is_err() {
                         break;
                     }
@@ -1007,7 +994,6 @@ mod tests {
     use crate::{
         backend::scripted::{Call, Reply, ScriptedBackend},
         crypto::aespoly1305::Key,
-        progress::{NoProgress, Progress},
         repofile::indexfile::{IndexFile, IndexId},
     };
     use anyhow::Result;
@@ -1089,7 +1075,7 @@ mod tests {
             _ => panic!("unexpected backend call: {call:?}"),
         });
         let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new()?, None, false);
-        Ok(be.stream_sized::<IndexFile>(list, &Progress::new(NoProgress))?)
+        Ok(be.stream_sized::<IndexFile>(list)?)
     }
 
     #[test]

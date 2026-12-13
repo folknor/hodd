@@ -469,10 +469,10 @@ mod tests {
                 },
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::CacheWriteFailed,
+                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {},
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::RestRetry,
+                warning: hodd_repo::RepositoryWarning::RestRetry {},
             },
             Msg::Committed {
                 snapshot_id: "abc".into(),
@@ -676,10 +676,12 @@ pub(crate) mod strict_tests {
                     message: "m".into(),
                 },
             },
-            // `RepositoryWarning::CacheWriteFailed` and `RestRetry` are internally tagged
-            // unit variants, which serde lets carry unknown keys despite
-            // `deny_unknown_fields`; they are left out until hodd-repo makes them empty
-            // struct variants, as `ResolverWire` does for `live`.
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {},
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RestRetry {},
+            },
             Msg::Committed {
                 snapshot_id: "abc".into(),
             },

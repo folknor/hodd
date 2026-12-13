@@ -752,7 +752,6 @@ impl Run<'_> {
             &cfg.repository.options,
             &hodd_repo::Credentials::password(&*password),
             Some(self.state.cache()),
-            hodd_repo::NoProgressBars,
             read_warnings,
             Some(budget.clone()),
         )
@@ -1868,8 +1867,8 @@ mod diagnostics {
                         self.omitted += 1;
                     }
                 }
-                RepositoryWarning::CacheWriteFailed => self.cache_write_failures += 1,
-                RepositoryWarning::RestRetry => self.rest_retries += 1,
+                RepositoryWarning::CacheWriteFailed {} => self.cache_write_failures += 1,
+                RepositoryWarning::RestRetry {} => self.rest_retries += 1,
             }
         }
     }
@@ -1899,8 +1898,8 @@ mod diagnostics {
             match warning {
                 RepositoryWarning::RecoveredRead { message }
                 | RepositoryWarning::CacheInitFailed { message } => self.warn(message),
-                RepositoryWarning::CacheWriteFailed => self.cache_write_failures += 1,
-                RepositoryWarning::RestRetry => self.rest_retries += 1,
+                RepositoryWarning::CacheWriteFailed {} => self.cache_write_failures += 1,
+                RepositoryWarning::RestRetry {} => self.rest_retries += 1,
             }
         }
 
@@ -2040,7 +2039,7 @@ mod tests {
         for n in 0..diagnostics::MAX_WARNINGS + 7 {
             d.warn(format!("w{n}"));
         }
-        d.repository_warning(hodd_repo::RepositoryWarning::RestRetry);
+        d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {});
         let mut st = Status::new(
             Some("h".into()),
             "r".into(),
@@ -2071,8 +2070,8 @@ mod tests {
             batch.record(RepositoryWarning::RecoveredRead {
                 message: format!("r{n}"),
             });
-            batch.record(RepositoryWarning::RestRetry);
-            batch.record(RepositoryWarning::CacheWriteFailed);
+            batch.record(RepositoryWarning::RestRetry {});
+            batch.record(RepositoryWarning::CacheWriteFailed {});
         }
         d.absorb(&mut batch);
         // The batch is emptied: a second absorb adds nothing.

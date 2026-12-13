@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::{
-    Credentials, FileType, Open, OpenStatus, ProgressBars, ReadBackend, ReadWarningSink,
-    Repository, RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
+    Credentials, FileType, Open, OpenStatus, ReadBackend, ReadWarningSink, Repository,
+    RepositoryBackends, RepositoryOptions, RusticError, WriteBackend,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -218,12 +218,11 @@ fn classify(e: &RusticError) -> Exit {
     }
 }
 
-pub fn open<P: ProgressBars>(
+pub fn open(
     url: &str,
     options: &BackendOptions,
     credentials: &Credentials,
     cache_dir: Option<PathBuf>,
-    pb: P,
     read_warnings: ReadWarningSink,
     budget: Option<Budget>,
 ) -> Result<Repository<OpenStatus>, (Exit, String)> {
@@ -232,8 +231,8 @@ pub fn open<P: ProgressBars>(
             location.backends_with_read_warnings(options, Some(Arc::clone(&read_warnings)), budget)
         })
         .map_err(|e| (Exit::Fatal, format!("{e:#}")))?;
-    Repository::new_with_progress(&self::options(cache_dir), &be, pb)
-        .and_then(|r| r.open_with_read_warnings(credentials, read_warnings))
+    Repository::new(&self::options(cache_dir), &be)
+        .open_with_read_warnings(credentials, read_warnings)
         .map_err(|e| (classify(&e), e.display_log()))
 }
 

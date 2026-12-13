@@ -11,7 +11,6 @@ use crate::{
     blob::{BlobId, BlobLocation, BlobType, DataId, tree::TreeId},
     error::{RusticError, RusticResult},
     index::binarysorted::{Index, IndexCollector},
-    progress::Progress,
     repofile::{indexfile::IndexFile, packfile::PackId},
 };
 
@@ -214,7 +213,6 @@ impl GlobalIndex {
     /// # Arguments
     ///
     /// * `be` - The backend to read from
-    /// * `p` - The progress tracker
     /// * `collector` - The [`IndexCollector`] to use
     ///
     /// # Errors
@@ -222,12 +220,10 @@ impl GlobalIndex {
     /// * If the index could not be read
     fn new_from_collector(
         be: &impl DecryptReadBackend,
-        p: &Progress,
         mut collector: IndexCollector,
         unreferenced: &mut HashSet<Id>,
     ) -> RusticResult<Self> {
-        p.set_title("reading index...");
-        for index in be.stream_all::<IndexFile>(p)? {
+        for index in be.stream_all::<IndexFile>()? {
             let index = match index? {
                 ListedFile::Read(_, file) => file,
                 // Missing index entries can change which blobs are trusted for backup.
@@ -248,8 +244,6 @@ impl GlobalIndex {
             collector.extend_marked(index.packs_to_recover);
         }
 
-        p.finish();
-
         Ok(Self::new_from_index(collector.into_index()))
     }
 
@@ -258,23 +252,21 @@ impl GlobalIndex {
     /// # Arguments
     ///
     /// * `be` - The backend to read from
-    /// * `p` - The progress tracker
     ///
     /// # Errors
     ///
     /// * If the index could not be read
-    pub fn only_full_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(), &mut HashSet::new())
+    pub fn only_full_trees(be: &impl DecryptReadBackend) -> RusticResult<Self> {
+        Self::new_from_collector(be, IndexCollector::new(), &mut HashSet::new())
     }
 
     /// [`GlobalIndex::only_full_trees`], also removing from `unreferenced` every pack id
     /// an index file names (live, delete-marked or recover-marked).
     pub(crate) fn only_full_trees_with_unreferenced(
         be: &impl DecryptReadBackend,
-        p: &Progress,
         unreferenced: &mut HashSet<Id>,
     ) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(), unreferenced)
+        Self::new_from_collector(be, IndexCollector::new(), unreferenced)
     }
 }
 

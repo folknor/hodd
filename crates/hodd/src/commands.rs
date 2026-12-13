@@ -196,9 +196,7 @@ fn init(path: &Path) -> Result<Exit> {
         cfg.repository.password_format,
     )?);
     let be = cfg.repository_location.backends(&cfg.repository.options)?;
-    let repo =
-        Repository::new(&crate::repo::options(None), &be).map_err(|e| anyhow!(e.display_log()))?;
-    let repo = repo
+    let repo = Repository::new(&crate::repo::options(None), &be)
         .init(
             pw.as_slice(),
             &KeyOptions::default().hostname(host),
@@ -220,7 +218,6 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         &cfg.repository.options,
         &hodd_repo::Credentials::password(&*pw),
         Some(cfg.state.cache()),
-        hodd_repo::NoProgressBars,
         std::sync::Arc::new(hodd_repo::log_read_warning),
         None,
     ) {

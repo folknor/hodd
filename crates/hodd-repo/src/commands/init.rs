@@ -144,7 +144,7 @@ mod tests {
 
     fn repo(dir: &std::path::Path) -> Repository<()> {
         let be: Arc<dyn WriteBackend> = Arc::new(LocalBackend::new(dir.to_str().unwrap()));
-        Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be)).unwrap()
+        Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be))
     }
 
     #[test]
@@ -175,7 +175,7 @@ mod tests {
         let failing = Repository::new(
             &RepositoryOptions::default(),
             &RepositoryBackends::new(Arc::new(failing)),
-        )?;
+        );
         let opts = KeyOptions::cheap_kdf();
         let config = ConfigOptions::default();
         let err = init(&failing, b"pw", &opts, &config).unwrap_err();
@@ -183,7 +183,7 @@ mod tests {
         let local = Repository::new(
             &RepositoryOptions::default(),
             &RepositoryBackends::new(local),
-        )?;
+        );
         assert_eq!(local.be.list(FileType::Config)?, Vec::<Id>::new());
         let _ = init(&local, b"pw", &opts, &config)?;
         let _open = local.open(&Credentials::password("pw"))?;
