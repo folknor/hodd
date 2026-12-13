@@ -1,7 +1,25 @@
 //! Hooks run argv commands in the run directory with a cleared environment. They receive
 //! the allowlisted host variables, `HODD_RUN_ID`, `HODD_PHASE` and `HODD_RESULT`. Manifest
 //! hooks also receive an absolute `HODD_MANIFEST` path. Before-snapshot hooks get an empty
-//! result, and after hooks get the outcome from `exit::Outcome::hook_result`.
+//! result, and after hooks get the outcome from `exit::Outcome::hook_result`: `ok`,
+//! `partial`, `failed`, `timeout` or `interrupted`. It is the backup's ending as settled
+//! before the after hooks; nothing that happens during them changes it.
+//!
+//! Phases. `before-snapshot` runs before VSS and the worker. `after-success` runs only
+//! when the backup ended `ok` with a committed snapshot: not on a partial, a timeout, a
+//! failure after the commit or a dry run, so a hook that acts on success (deleting a
+//! stage, truncating logs) does not act on a snapshot whose artifact check failed. It
+//! keys on the settled exit only: a manifest hook with `on-failure = "warn"` that failed
+//! contributed no artifacts to check, and such a run can still end `ok`.
+//! `always-after` is the cleanup phase: one pass for every run that reaches its ending,
+//! interrupted runs included, within what is left of `max-runtime` and of a console
+//! close's grace. An interrupt neither skips nor stops it (see [`runs_on_interrupt`]);
+//! the other phases start nothing after one. A run refused before its work (task time
+//! limit, run journal not writable, the admission refusals before that) ran no hook and
+//! runs none. A hard kill, a repeated interrupt or a panic can prevent or truncate the
+//! pass, so a cleanup hook is idempotent, touches only what its run owns, and does not
+//! assume the work it cleans up after has stopped (a SQL `BACKUP` handed to the server
+//! outlives a killed hook).
 //! Keep secrets out of argv, which Windows process auditing can log.
 //! Output goes to `<state>/runs/<run_id>/<name>.log`. The process group or job contains
 //! child processes, but work already handed to a service can continue after a hook stops.
@@ -18,7 +36,7 @@ use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
 use crate::deadline::{Cutoff, Deadline};
-use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed};
+use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed};
 use crate::protocol::Artifact;
 use crate::run_id::RunId;
 use crate::state::RunDir;
@@ -194,6 +212,17 @@ pub fn phase(when: HookWhen) -> &'static str {
     }
 }
 
+/// What an interrupt does to a hook of phase `when`. `always-after` is the cleanup phase:
+/// an interrupt neither skips nor stops it, so a run cut short still cleans up what its
+/// before-snapshot hooks staged. Every other phase starts nothing after an interrupt, and
+/// a running hook of it is stopped.
+pub fn runs_on_interrupt(when: HookWhen) -> OnInterrupt {
+    match when {
+        HookWhen::AlwaysAfter => OnInterrupt::RunOn,
+        HookWhen::BeforeSnapshot | HookWhen::AfterSuccess => OnInterrupt::Stop,
+    }
+}
+
 /// Parses a manifest for this run and requires absolute artifact paths inside a
 /// configured root (`roots`), so that every listed file can be in the snapshot. Each
 /// path is replaced by its archive key ([`hodd_source::artifact_key`]): the filesystem,
@@ -318,8 +347,10 @@ pub fn run(
         }
         anyhow!("no time left to start hook ({cutoff} has passed)")
     };
+    let on_interrupt = runs_on_interrupt(hook.when);
     let r = (|| -> Result<Vec<Artifact>> {
-        if let Err(cutoff) = stop.remaining(start) {
+        // Live: a console close already recorded leaves a hook no time to start.
+        if let Err(cutoff) = stop.live().remaining(start) {
             return Err(no_time(cutoff, &mut cut_by_run));
         }
         let (program, args) = (hook.command.program(), hook.command.args());
@@ -366,11 +397,12 @@ pub fn run(
         #[cfg(not(windows))]
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(output);
         // Checked first: an interrupt observed before the spawn is a skip, not a failed
-        // hook, even when the budget also ran out meanwhile.
-        if crate::interrupt::requested() {
+        // hook, even when the budget also ran out meanwhile. An always-after hook is
+        // started anyway: it is the cleanup an interrupted run still owes.
+        if on_interrupt == OnInterrupt::Stop && crate::interrupt::requested() {
             return Err(anyhow::Error::new(NotStarted));
         }
-        if let Err(cutoff) = stop.remaining(Instant::now()) {
+        if let Err(cutoff) = stop.live().remaining(Instant::now()) {
             return Err(no_time(cutoff, &mut cut_by_run));
         }
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
@@ -388,7 +420,7 @@ pub fn run(
         };
         // A console close stops the hook here. The shared reap path cuts the reap at the
         // close deadline, just as it does for the worker.
-        let status = match child.supervise(stop, &reap, || {}) {
+        let status = match child.supervise(stop, &reap, on_interrupt) {
             ChildOutcome::Exited(status, _) => status,
             ChildOutcome::Stopped { reason, gone } => {
                 let error = match reason {

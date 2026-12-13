@@ -36,15 +36,20 @@ pub enum Outcome {
     Partial,
     Failed,
     Timeout,
+    /// Stopped by an interrupt: `always-after` hooks run on it and must tell it from a
+    /// failure.
+    Interrupted,
 }
 
 impl Outcome {
+    /// `HODD_RESULT` for after hooks.
     pub fn hook_result(self) -> &'static str {
         match self {
             Self::Complete => "ok",
             Self::Partial => "partial",
             Self::Failed => "failed",
             Self::Timeout => "timeout",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -61,7 +66,7 @@ impl Exit {
             Self::Timeout => (20, Outcome::Timeout),
             Self::HookAbort => (21, Outcome::Failed),
             Self::VssFailed => (22, Outcome::Failed),
-            Self::Interrupted => (130, Outcome::Failed),
+            Self::Interrupted => (130, Outcome::Interrupted),
         }
     }
 

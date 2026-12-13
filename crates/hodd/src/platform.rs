@@ -36,6 +36,17 @@ pub enum ChildStop {
     WaitFailed(io::Error),
 }
 
+/// What an interrupt (Ctrl-C, SIGINT/SIGTERM, console close) does to a supervised child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnInterrupt {
+    /// The child is stopped at once.
+    Stop,
+    /// The child runs on: cleanup work an interrupted run still owes. Only its own stop
+    /// deadline, cut by a console close as soon as one is recorded, ends the wait; a
+    /// repeated interrupt remains the process's hard stop.
+    RunOn,
+}
+
 /// Proof that the direct child of a spawn is not running: it never started, or its exit
 /// was observed. Only this module constructs it, so holding one is evidence, not a flag.
 /// It says nothing about descendants (on Unix they can leave the group), so a consumer
@@ -190,20 +201,30 @@ impl ContainedChild {
         terminate_and_reap(&mut self.child, reap, watch)
     }
 
-    pub fn supervise(self, stop: Deadline, reap: &Reap, mut drain: impl FnMut()) -> ChildOutcome {
-        self.supervise_with_output(stop, reap, None, || {
-            drain();
-            Ok(())
-        })
+    /// Waits for process exit, interrupt (per `on_interrupt`) or deadline, then stops the
+    /// child as [`supervise_with_output`](Self::supervise_with_output) does.
+    pub fn supervise(self, stop: Deadline, reap: &Reap, on_interrupt: OnInterrupt) -> ChildOutcome {
+        self.supervise_inner(stop, reap, None, on_interrupt, || Ok(()))
     }
 
     /// Waits for process exit, interrupt, output, or deadline. The group is killed
     /// before the exit status is collected, so its Unix group id is still pinned.
     pub fn supervise_with_output(
+        self,
+        stop: Deadline,
+        reap: &Reap,
+        output: Option<&Wake>,
+        drain: impl FnMut() -> io::Result<()>,
+    ) -> ChildOutcome {
+        self.supervise_inner(stop, reap, output, OnInterrupt::Stop, drain)
+    }
+
+    fn supervise_inner(
         mut self,
         stop: Deadline,
         reap: &Reap,
         output: Option<&Wake>,
+        on_interrupt: OnInterrupt,
         mut drain: impl FnMut() -> io::Result<()>,
     ) -> ChildOutcome {
         let watch = match ProcessWait::new(&self.child) {
@@ -238,11 +259,18 @@ impl ContainedChild {
                     break ChildStop::WaitFailed(e);
                 }
             }
-            let remaining = match stop.remaining(Instant::now()) {
+            // A child stopped by an interrupt keeps its plain bound: a close is itself an
+            // interrupt and stops it below, labelled as one. A child that runs on re-reads
+            // the close every pass; the close's wake brings the wait back here.
+            let stop_now = match on_interrupt {
+                OnInterrupt::Stop => stop,
+                OnInterrupt::RunOn => stop.live(),
+            };
+            let remaining = match stop_now.remaining(Instant::now()) {
                 Ok(remaining) => remaining,
                 Err(cutoff) => break ChildStop::Deadline(cutoff),
             };
-            if interrupt_requested() {
+            if on_interrupt == OnInterrupt::Stop && interrupt_requested() {
                 break ChildStop::Interrupt;
             }
             if let Err(error) = drained.and_then(|()| wait_ready(Some(&watch), output, remaining)) {
@@ -727,11 +755,12 @@ mod win {
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcessToken,
+        PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
 
     // Serialize hodd's spawns while their temporary inheritable stdio handles exist.
@@ -847,6 +876,8 @@ mod win {
                 stdout_write.as_raw_handle(),
                 stderr_write.as_raw_handle(),
             ],
+            // The worker shares the console and dies with its default handling.
+            0,
         )
         .map_err(|error| {
             io::Error::new(error.kind(), format!("creating worker in its job: {error}"))
@@ -883,6 +914,10 @@ mod win {
         environment.push(0);
         let cwd = cmd.get_current_dir().map(user_path).transpose()?;
         let stdin = File::open(r"\\.\NUL")?;
+        // A console hook starts without hodd's console, so a Ctrl-C or close event on it
+        // does not reach the hook by itself: hodd's supervision is the one stop path, and
+        // an always-after hook can run on after an interrupt. GUI programs ignore the
+        // flag, and a hook can still attach to a console itself.
         spawn_in_job(
             &application,
             command,
@@ -893,6 +928,7 @@ mod win {
                 stdout.as_raw_handle(),
                 stderr.as_raw_handle(),
             ],
+            CREATE_NO_WINDOW,
         )
     }
 
@@ -1138,6 +1174,7 @@ mod win {
         environment: Option<&[u16]>,
         cwd: Option<&[u16]>,
         stdio: [HANDLE; 3],
+        extra_flags: PROCESS_CREATION_FLAGS,
     ) -> io::Result<super::ContainedChild> {
         let group = create_job()?;
         let jobs = [group.job];
@@ -1203,7 +1240,7 @@ mod win {
                 null(),
                 null(),
                 1,
-                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | extra_flags,
                 environment.map_or(null(), |block| block.as_ptr().cast()),
                 cwd.map_or(null(), <[u16]>::as_ptr),
                 (&raw const startup).cast(),

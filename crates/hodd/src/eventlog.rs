@@ -20,7 +20,7 @@ pub fn event_for(exit: Exit) -> (u32, Level) {
         Outcome::Complete => (1000, Level::Information),
         Outcome::Partial => (1001, Level::Warning),
         Outcome::Timeout => (1003, Level::Error),
-        Outcome::Failed => (1002, Level::Error),
+        Outcome::Failed | Outcome::Interrupted => (1002, Level::Error),
     }
 }
 

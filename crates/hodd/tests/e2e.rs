@@ -352,8 +352,12 @@ command = ["/bin/sh", "-c", "exit 3"]
     assert_eq!(s["hooks"][0]["ok"], false);
 
     // Manifest naming a file that is excluded from the backup -> committed but partial.
+    // A partial snapshot may lack exactly what a success hook would delete: after-success
+    // does not run, and the cleanup phase is told `partial`.
     e.write_config("off", "")?;
     let bak = e.path("data/stage/db.pst");
+    let success = e.path("success-ran");
+    let cleanup = e.path("cleanup-result");
     let hook = format!(
         r#"
 [[hook]]
@@ -361,8 +365,20 @@ name = "sql"
 when = "before-snapshot"
 command = ["/bin/sh", "-c", 'printf data > {bak}; printf "{{\"run_id\":\"%s\",\"files\":[{{\"path\":\"{bak}\",\"size\":4}}]}}" "$HODD_RUN_ID" > "$HODD_MANIFEST"']
 manifest = true
+
+[[hook]]
+name = "success"
+when = "after-success"
+command = ["/bin/sh", "-c", 'touch {success}']
+
+[[hook]]
+name = "cleanup"
+when = "always-after"
+command = ["/bin/sh", "-c", 'printf %s "$HODD_RESULT" > {cleanup}']
 "#,
-        bak = bak.display()
+        bak = bak.display(),
+        success = success.display(),
+        cleanup = cleanup.display(),
     );
     fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
     let (code, err) = e.hodd(&["backup"])?;
@@ -372,6 +388,8 @@ manifest = true
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["artifacts"][0]["in_snapshot"], false);
     assert!(s["last_success"].is_null());
+    assert!(!success.exists(), "after-success ran on a partial backup");
+    assert_eq!(fs::read_to_string(&cleanup)?, "partial");
 
     // A partial run is no parent: the next run reads everything again.
     e.write_config("off", "")?;
@@ -805,35 +823,46 @@ fn shipped_binary_ignores_test_seams() -> Result<()> {
     Ok(())
 }
 
-/// SIGINT while a hook runs: the hook is killed, status is written, exit 130.
+/// Waits until `path` exists.
+fn wait_for_file(path: &std::path::Path, what: &str) {
+    let t = std::time::Instant::now();
+    while !path.exists() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(30),
+            "{what} never appeared"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// SIGINT while a hook runs: the hook is killed, status is written, exit 130. The
+/// cleanup phase still runs and is told the run was interrupted; after-success is not.
 #[test]
 fn interrupt_exits_130_with_status() -> Result<()> {
     let e = Env::new()?;
     assert_eq!(e.hodd(&["init"])?.0, 0);
+    let started = e.path("slow-started");
+    let cleanup = e.path("cleanup-result");
+    let success = e.path("success-ran");
     e.write_config(
         "off",
-        "[[hook]]\nname = \"slow\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"sleep 30\"]\n",
+        &format!(
+            "[[hook]]\nname = \"slow\"\nwhen = \"before-snapshot\"\ncommand = [\"/bin/sh\", \"-c\", \"touch '{}'; sleep 30\"]\n\
+             [[hook]]\nname = \"success\"\nwhen = \"after-success\"\ncommand = [\"/bin/sh\", \"-c\", \"touch '{}'\"]\n\
+             [[hook]]\nname = \"cleanup\"\nwhen = \"always-after\"\ncommand = [\"/bin/sh\", \"-c\", \"printf %s \\\"$HODD_RESULT\\\" > '{}'\"]\n",
+            started.display(),
+            success.display(),
+            cleanup.display(),
+        ),
     )?;
     let child = hodd_command()
         .args(["backup", "--config"])
         .arg(e.config())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    // Wait until the hook runs (its log file exists), then interrupt the supervisor only.
+    // Wait until the hook's own process runs, then interrupt the supervisor only.
     let t = std::time::Instant::now();
-    while !fs::read_dir(e.path("state/runs"))
-        .map(|mut d| {
-            d.next()
-                .is_some_and(|r| r.is_ok_and(|r| r.path().join("slow.log").exists()))
-        })
-        .unwrap_or(false)
-    {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(30),
-            "hook never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for_file(&started, "the slow hook's start marker");
     let k = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
@@ -852,9 +881,64 @@ fn interrupt_exits_130_with_status() -> Result<()> {
     let s = e.status()?;
     assert_eq!(s["exit_code"], 130);
     assert_eq!(s["commit"], "not");
-    assert_eq!(s["hooks"][0]["ok"], false);
+    let hooks = s["hooks"].as_array().context("hooks is an array")?;
+    let hook = |name: &str| hooks.iter().find(|h| h["name"] == name);
+    assert_eq!(hook("slow").context("slow hook recorded")?["ok"], false);
+    assert!(hook("success").is_none());
+    assert_eq!(
+        hook("cleanup").context("cleanup hook recorded")?["ok"],
+        true
+    );
+    assert_eq!(fs::read_to_string(&cleanup)?, "interrupted");
+    assert!(!success.exists(), "after-success ran on an interrupted run");
     let j = e.journal()?;
     assert_eq!(j.last().context("empty list")?["state"], "not");
+    Ok(())
+}
+
+/// SIGINT while an always-after hook runs: the hook is not stopped, and the settled
+/// exit and `HODD_RESULT` are kept.
+#[test]
+fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
+    let e = Env::new()?;
+    assert_eq!(e.hodd(&["init"])?.0, 0);
+    let started = e.path("cleanup-started");
+    let release = e.path("cleanup-release");
+    let done = e.path("cleanup-done");
+    // The hook holds until the test releases it after the signal, so the interrupt
+    // provably lands while it runs. Its own timeout bounds the hold.
+    e.write_config(
+        "off",
+        &format!(
+            "[[hook]]\nname = \"cleanup\"\nwhen = \"always-after\"\ntimeout = \"60s\"\ncommand = [\"/bin/sh\", \"-c\", \"touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; printf %s \\\"$HODD_RESULT\\\" > '{}'\"]\n",
+            started.display(),
+            release.display(),
+            done.display(),
+        ),
+    )?;
+    let child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    wait_for_file(&started, "the cleanup hook's start marker");
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    assert!(k.success());
+    // Give the supervisor time to observe the signal before the hook may finish.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fs::write(&release, b"")?;
+    let out = child.wait_with_output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&done)?, "ok");
+    let s = e.status()?;
+    assert_eq!(s["hooks"][0]["ok"], true);
     Ok(())
 }
 

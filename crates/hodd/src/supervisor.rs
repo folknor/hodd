@@ -31,7 +31,7 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed, Wake};
+use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
@@ -618,7 +618,8 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     }
     // The exit says how the backup ended. An interrupt arriving after `main()` returns
     // (during the release or the after hooks) does not rewrite it: a committed run stays
-    // 0/3 with `commit` and `snapshot_id` to match. It only stops further hooks.
+    // 0/3 with `commit` and `snapshot_id` to match. It only stops further hooks other
+    // than always-after ones.
     let exit = run.main();
     if matches!(run.worker, Worker::Unconfirmed) {
         run.cleanup = run.cleanup.max(Cleanup::WorkerStuck);
@@ -1252,9 +1253,10 @@ impl Run<'_> {
         let cfg = self.cfg;
         let run_dir = self.state.run(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
-            // An interrupt (a console close is one too) starts no further hook, in either
-            // phase. One that arrives after the backup's ending is settled skips the after
-            // hooks still to come but leaves the exit as it is.
+            // An interrupt (a console close is one too) starts no further before-snapshot
+            // or after-success hook. One that arrives after the backup's ending is settled
+            // skips those still to come but leaves the exit as it is. Always-after hooks
+            // run regardless, within the bounds below cut by any console close.
             let skipped = |me: &mut Self| {
                 let why = if interrupt::close_deadline().is_some() {
                     "the console is closing"
@@ -1264,7 +1266,7 @@ impl Run<'_> {
                 me.diagnostics
                     .warn(format!("hook {} not run: {why}", h.name));
             };
-            if interrupt::requested() {
+            if hooks::runs_on_interrupt(when) == OnInterrupt::Stop && interrupt::requested() {
                 skipped(self);
                 continue;
             }
@@ -1616,25 +1618,17 @@ impl Run<'_> {
         }
     }
 
-    /// Runs after hooks, then publishes the final journal state and status.
+    /// Runs after hooks, then publishes the final journal state and status. `exit` is the
+    /// backup's settled ending and the hooks' `HODD_RESULT`; nothing after it changes
+    /// either. `after-success` needs a complete committed snapshot (a dry run commits
+    /// nothing); `always-after` runs on every ending, an interrupt included (the phase
+    /// contract is in the `hooks` module doc).
     fn finish(mut self, exit: Exit) -> Exit {
         let result = exit.outcome().hook_result();
-        if exit == Exit::Interrupted {
-            if self
-                .cfg
-                .hooks
-                .iter()
-                .any(|h| h.when != HookWhen::BeforeSnapshot)
-            {
-                self.diagnostics
-                    .warn("after hooks skipped: interrupted".into());
-            }
-        } else {
-            if self.commit == Commit::Committed {
-                _ = self.run_hooks(HookWhen::AfterSuccess, result);
-            }
-            _ = self.run_hooks(HookWhen::AlwaysAfter, result);
+        if exit == Exit::Ok && self.commit == Commit::Committed {
+            _ = self.run_hooks(HookWhen::AfterSuccess, result);
         }
+        _ = self.run_hooks(HookWhen::AlwaysAfter, result);
         self.publish(exit)
     }
 
