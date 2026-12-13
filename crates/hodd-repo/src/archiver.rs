@@ -3,6 +3,7 @@ pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
+use std::num::NonZeroUsize;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -157,7 +158,7 @@ pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
     backup_started: Instant,
 
     /// Files read and chunked at once (`Parallelism::file_readers`).
-    file_readers: usize,
+    file_readers: NonZeroUsize,
 }
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
@@ -326,6 +327,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                         }
                         parent.to_path_buf()
                     } else {
+                        // Other ReadSource implementations can supply an invalid non-directory root.
                         path_cancel.fail(
                             RusticError::new(
                                 ErrorKind::InvalidInput,
@@ -785,8 +787,8 @@ mod tests {
             assert!((distinct..=distinct + 1).contains(&at_failure));
         } else {
             let max_pulled = (completed_packs + 1 + PACK_WRITER_QUEUE + 1) * FILES_PER_PACK
-                + widths.file_readers
-                + widths.data_compressors
+                + widths.file_readers.get()
+                + widths.data_compressors.get()
                 + 4;
             assert!(
                 pulled <= max_pulled,
@@ -1114,15 +1116,14 @@ mod tests {
         let packs: Vec<_> =
             crate::index::ReadIndex::get_ids(repo.index(), BlobType::Tree, &root_blob)
                 .into_iter()
-                .map(|e| e.pack.to_hex())
+                .map(|e| e.pack)
                 .collect();
         assert_eq!(packs.len(), 1);
-        std::fs::remove_file(
-            dir.path()
-                .join("data")
-                .join(&packs[0][..2])
-                .join(&*packs[0]),
-        )
+        std::fs::remove_file(crate::backend::layout::RepoLayout::Local.file_path(
+            dir.path(),
+            FileType::Pack,
+            &packs[0],
+        ))
         .unwrap();
 
         let mut opts = opts;

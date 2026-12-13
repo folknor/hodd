@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hodd_repo::repofile::NodeType;
 
 use super::{
-    Entry, FileId, IdScheme, IdentityChanged, Kind, Names, SdPolicy, Stat,
-    append_resolved_ancestors, verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
+    verify,
 };
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
@@ -49,7 +49,7 @@ pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir
     open_dir(&parent.0.join(name), Some(expect))
 }
 
-pub fn read_dir(dir: &Dir) -> io::Result<Names> {
+pub fn read_dir(dir: &Dir) -> io::Result<Vec<Entry>> {
     // std::fs::ReadDir omits the current and parent directory entries.
     fs::read_dir(&*dir.0)?
         .map(|e| {
@@ -141,6 +141,7 @@ fn lstat(path: &Path) -> io::Result<Stat> {
             MODE_DEVICE | MODE_CHAR_DEVICE,
         )
     } else {
+        // Preserve metadata for types outside the recognized Unix file kinds.
         (Kind::MetadataOnly("unknown file type".into()), 0)
     };
     Ok(Stat {

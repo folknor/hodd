@@ -19,20 +19,33 @@ use hodd_repo::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::lock::RunLock;
+use crate::status::Commit;
 
-crate::status::display_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum State {
-        /// Written before anything else; a hard kill leaves it. A power loss before the
-        /// run's binding step can still erase it with a newly created journal (see
-        /// `Journal::append_line`).
-        Started => "started",
-        /// A snapshot with this run's tag exists.
-        Committed => "committed",
-        /// Definitely no snapshot.
-        Not => "not",
-        /// Could not tell (timeout, lost reply); resolved by a later run.
-        Unknown => "unknown",
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum State {
+    /// Written before anything else; a hard kill leaves it. A power loss before the
+    /// run's binding step can still erase it with a newly created journal (see
+    /// `Journal::append_line`).
+    #[serde(rename = "started")]
+    Started,
+    /// The outcome of an attempt, which can still need reconciliation.
+    #[serde(untagged)]
+    Settled(Commit),
+}
+
+#[allow(non_upper_case_globals, reason = "outcome aliases for journal callers")]
+impl State {
+    pub const Committed: Self = Self::Settled(Commit::Committed);
+    pub const Not: Self = Self::Settled(Commit::Not);
+    pub const Unknown: Self = Self::Settled(Commit::Unknown);
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started => f.write_str("started"),
+            Self::Settled(commit) => std::fmt::Display::fmt(commit, f),
+        }
     }
 }
 
@@ -55,7 +68,7 @@ impl Quality {
 pub struct Entry {
     pub run_id: String,
     pub state: State,
-    pub time: String,
+    pub time: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +91,7 @@ impl Entry {
         Self {
             run_id: run_id.to_string(),
             state,
-            time: time.to_string(),
+            time,
             snapshot_id: None,
             quality: None,
             reconciled: false,
@@ -431,18 +444,30 @@ mod tests {
     use crate::state::StateDir;
 
     #[test]
-    fn state_display_matches_serde() -> Result<()> {
-        use crate::status::Commit;
-
+    fn state_roundtrips_with_the_shared_commit_spelling() -> Result<()> {
         for (state, spelling) in [
             (State::Started, "started"),
             (State::Committed, Commit::Committed.as_str()),
             (State::Not, Commit::Not.as_str()),
             (State::Unknown, Commit::Unknown.as_str()),
         ] {
-            assert_eq!(serde_json::to_value(state)?, spelling);
+            let value = serde_json::to_value(state)?;
+            assert_eq!(value, spelling);
+            assert_eq!(serde_json::from_value::<State>(value)?, state);
             assert_eq!(state.to_string(), spelling);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_time_roundtrips_as_a_timestamp_string() -> Result<()> {
+        let time = "2026-01-01T00:00:00.123456789Z";
+        let entry = Entry::at("r", State::Committed, time.parse()?);
+        let mut value = serde_json::to_value(&entry)?;
+        assert_eq!(value["time"], time);
+        assert_eq!(serde_json::from_value::<Entry>(value.clone())?, entry);
+        value["time"] = "invalid".into();
+        assert!(serde_json::from_value::<Entry>(value).is_err());
         Ok(())
     }
 

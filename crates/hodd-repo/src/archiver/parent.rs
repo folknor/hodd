@@ -296,10 +296,10 @@ impl Parent {
                         loaded = Some((id, tree));
                     }
                     Err(err) => debug!(
-                        "could not load parent tree {} at {}: {}",
+                        "could not load parent tree {} at {}: {:?}",
                         id.to_hex().as_str(),
                         path.display(),
-                        err.display_log()
+                        err.kind()
                     ),
                 }
             } else {

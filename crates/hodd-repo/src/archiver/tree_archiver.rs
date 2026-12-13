@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
@@ -96,7 +97,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         summary: SnapshotSummary,
         failures: LiveReadFailures,
         cancel: Cancel,
-        compressors: usize,
+        compressors: NonZeroUsize,
     ) -> RusticResult<Self> {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Tree),
@@ -431,7 +432,7 @@ mod tests {
             SnapshotSummary::default(),
             LiveReadFailures::default(),
             Cancel::default(),
-            1,
+            NonZeroUsize::MIN,
         )?;
         let (id, summary, _) = archiver.finalize(Some(root))?;
         indexer.finalize()?;
@@ -479,7 +480,7 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
-            1,
+            NonZeroUsize::MIN,
         )?;
         let (id, _, unrepaired) = archiver.finalize(parent)?;
         assert_eq!(unrepaired, []);
@@ -506,8 +507,11 @@ mod tests {
         let repo = reopen(&backends)?;
         let packs = tree_ids_packs(&repo, &root);
         assert_eq!(packs.len(), 1);
-        let pack = packs[0].to_hex();
-        std::fs::remove_file(dir.path().join("data").join(&pack[..2]).join(&*pack)).unwrap();
+        std::fs::remove_file(crate::backend::layout::RepoLayout::Local.file_path(
+            dir.path(),
+            crate::FileType::Pack,
+            &packs[0],
+        ))?;
 
         // The parent cannot read the root, so the archiver gets no parent,
         // rebuilds the same id, and must not trust `has_tree`.
@@ -548,7 +552,7 @@ mod tests {
             SnapshotSummary::default(),
             LiveReadFailures::default(),
             Cancel::default(),
-            1,
+            NonZeroUsize::MIN,
         )?;
         original.add(TreeType::Other((
             PathBuf::new(),
@@ -638,7 +642,7 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
-            1,
+            NonZeroUsize::MIN,
         )?;
         if use_marked {
             archiver.skipped_tree_budget = expected.len();

@@ -620,12 +620,13 @@ command = {command}
 #[test]
 fn maintenance_window_allowance_refusal_preserves_run_state() -> Result<()> {
     let e = Env::with_complete_backup()?;
+    let result = e.path("maintenance-result");
     // A full day's allowance reaches the daily window at any UTC start time.
     let config = fs::read_to_string(e.config())?.replace(
         r#"max-runtime = "10m""#,
         "max-runtime = \"24h\"\nno-start-after = \"04:00-07:00\"",
     );
-    fs::write(e.config(), config)?;
+    fs::write(e.config(), config + &record_result_hook(&result))?;
     let status = e.status()?;
     let journal = e.journal()?;
     let mut command = hodd_command();
@@ -638,6 +639,7 @@ fn maintenance_window_allowance_refusal_preserves_run_state() -> Result<()> {
     );
     assert_eq!(e.status()?, status);
     assert_eq!(e.journal()?, journal);
+    assert!(!result.exists(), "the refused run invoked a cleanup hook");
     Ok(())
 }
 

@@ -377,6 +377,10 @@ fn qp(p: i32, g: Polynom64) -> Polynom64 {
 }
 
 #[cfg(test)]
+/// The polynomial used in the restic chunker test vectors.
+pub(crate) const TEST_POLY: u64 = 0x003D_A335_8B4D_C173;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::randomness::fill_seeded;
@@ -395,7 +399,7 @@ mod tests {
     const MAX_SIZE: usize = 8 * MIB_USIZE;
 
     fn chunker<R: Read + Send>(reader: R, size_hint: usize) -> ChunkIter<R> {
-        let poly = 0x003D_A335_8B4D_C173;
+        let poly = TEST_POLY;
         let params = RabinParams::new(SIZE, MIN_SIZE, MAX_SIZE).unwrap();
         ChunkIter::new(poly, params, reader, size_hint)
     }
@@ -429,7 +433,7 @@ mod tests {
         fill_seeded(23, &mut data);
 
         let params = RabinParams::new(SMALL_SIZE, SMALL_MIN_SIZE, SMALL_MAX_SIZE).unwrap();
-        let chunks = ChunkIter::new(0x003D_A335_8B4D_C173, params, Cursor::new(&data), 0)
+        let chunks = ChunkIter::new(TEST_POLY, params, Cursor::new(&data), 0)
             .collect::<RusticResult<Vec<_>>>()
             .unwrap();
 
@@ -468,10 +472,9 @@ mod tests {
             }
         }
 
-        const POLY: u64 = 0x003D_A335_8B4D_C173;
         let mut data = vec![0u8; MIN + 2];
         fill_seeded(23, &mut data);
-        let mut rabin = Rabin64::new_with_polynom(POLY);
+        let mut rabin = Rabin64::new_with_polynom(TEST_POLY);
         let mut window = data[MIN - constants::WINDOW_SIZE..MIN].iter().copied();
         _ = rabin.reset_and_prefill_window(&mut window);
         rabin.slide(data[MIN - 1]);
@@ -483,7 +486,7 @@ mod tests {
 
         let mut params = RabinParams::new(MIN, MIN, MIN + 2).unwrap();
         params.split_mask = split_mask;
-        let expected = ChunkIter::new(POLY, params, Cursor::new(data.clone()), 0)
+        let expected = ChunkIter::new(TEST_POLY, params, Cursor::new(data.clone()), 0)
             .next()
             .unwrap()
             .unwrap();
@@ -493,7 +496,7 @@ mod tests {
             min_size: MIN,
             buffer_requests: Vec::new(),
         };
-        let mut chunker = ChunkIter::new(POLY, params, reader, 0);
+        let mut chunker = ChunkIter::new(TEST_POLY, params, reader, 0);
 
         let chunk = chunker.next().unwrap().unwrap();
         assert_eq!(chunk.len(), MIN + 2);

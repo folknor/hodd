@@ -207,7 +207,7 @@ pub(super) fn check_config(
             "{:<CONFIG_LABEL_WIDTH$} {} {} {program} ({args} arguments) timeout {}s",
             "hook",
             h.name,
-            crate::hooks::phase(h.when),
+            h.when,
             h.timeout.as_secs()
         )?;
     }
@@ -306,7 +306,7 @@ pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{Cleanup, Commit, HookStatus};
+    use crate::status::{Cleanup, Commit, HookStatus, LastSuccess};
 
     #[test]
     fn status_json_output_parses_as_the_status() -> Result<()> {
@@ -319,6 +319,10 @@ mod tests {
             Commit::Committed,
         );
         status.cleanup = Cleanup::Warnings;
+        status.last_success = Some(LastSuccess {
+            time: "2026-01-01T00:00:00Z".parse()?,
+            snapshot_id: Some("snapshot".into()),
+        });
         let mut output = Vec::new();
         write_status(&mut output, &status, true)?;
         assert_eq!(serde_json::from_slice::<Status>(&output)?, status);

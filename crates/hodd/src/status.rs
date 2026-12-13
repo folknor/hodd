@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::deadline::Deadline;
 use crate::protocol::{ArtifactCheck, Summary};
 use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
+use hodd_repo::jiff::Timestamp;
 
 // Declare each variant's serialized and operator-facing spelling together.
 macro_rules! display_enum {
@@ -132,7 +133,7 @@ pub struct WriterStatus {
 pub struct LastSuccess {
     /// Time the complete commit was recorded, or the snapshot time for a later
     /// reconciliation. Discovery of an old snapshot must not make it look fresh.
-    pub time: String,
+    pub time: Timestamp,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub snapshot_id: Option<String>,
 }
@@ -192,7 +193,7 @@ pub struct Status {
     pub repository_id: Option<String>,
 }
 
-pub const STATUS_VERSION: u32 = 3;
+pub const STATUS_VERSION: u32 = 4;
 
 impl Status {
     pub fn new(
@@ -415,7 +416,8 @@ mod tests {
         status.artifacts = report.artifacts;
         status.unresolved_runs = vec!["u".into()];
         status.last_success = Some(LastSuccess {
-            time: "t".into(),
+            // 2026-01-01T00:00:00Z
+            time: Timestamp::constant(1_767_225_600, 0),
             snapshot_id: Some("last".into()),
         });
         status.repository_id = Some("id".into());
@@ -432,6 +434,17 @@ mod tests {
             serde_json::from_str::<Status>(include_str!("status.golden.json"))?,
             status
         );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_last_success_time_is_refused_on_read() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = dir.path().join("status.json");
+        let mut value = serde_json::to_value(golden_status())?;
+        value["last_success"]["time"] = "invalid".into();
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        assert!(read(&path).is_err());
         Ok(())
     }
 
@@ -525,7 +538,7 @@ mod tests {
         s.artifacts = report.artifacts;
         s.unresolved_runs = vec!["u".into()];
         s.last_success = Some(LastSuccess {
-            time: "t".into(),
+            time: Timestamp::UNIX_EPOCH,
             snapshot_id: None,
         });
         s.repository_id = Some("id".into());

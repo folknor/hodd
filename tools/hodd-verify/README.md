@@ -43,6 +43,7 @@ permission bits and mtimes, with no path missing or extra.
 
 Each case runs in a subprocess under a watchdog. Gates wait for pipeline
 events within that case budget. On timeout the watchdog kills the case's
-descendants (such as a hung restic) before the case itself.
+descendants (such as a hung restic) before the case itself, and reports any
+gate that was still active.
 Scratch repositories live under the shared test scratch root (`data/test-scratch`
 in the checkout, or `HODD_TEST_SCRATCH`) and are removed after each case.

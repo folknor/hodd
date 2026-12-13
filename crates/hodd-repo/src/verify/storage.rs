@@ -55,7 +55,9 @@ impl Store {
         if fault == Fault::SlowWriter && first {
             // One pack is in this write and the queue fills behind it. A further
             // submission is made before send(), which can proceed once we release.
-            probe.wait(|state| state.data_writer_submissions > 1 + PACK_WRITER_QUEUE);
+            probe.wait("slow-writer: waiting for writer queue pressure", |state| {
+                state.data_writer_submissions > 1 + PACK_WRITER_QUEUE
+            });
             probe.mark(Event::SlowWriterReleased);
         }
         if matches!(fault, Fault::PackWrite | Fault::FinalWrite) {

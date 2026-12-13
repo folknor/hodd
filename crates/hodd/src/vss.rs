@@ -6,7 +6,7 @@
 //! required fails the run on creation failure, and preferred warns and falls back to
 //! live reads.
 //!
-//! - Windows: [`system`] is `hodd_vss::SnapshotSet::for_paths` with
+//! - Windows: [`system`] is `hodd_vss::SnapshotSet::start_with_notify` with
 //!   the local requester COM profile and the configured writer policy.
 //! - Elsewhere there is no VSS: [`system`] always fails to create, so `required` exits 22
 //!   and `preferred` reads live files.
@@ -80,7 +80,8 @@ pub trait ShadowSet: Send {
 /// A release in progress.
 pub trait Pending: Send {
     /// Waits up to `timeout`: `Some` once the release is over (a lost release thread is a
-    /// failed [`Finished`]), `None` while it may still finish.
+    /// failed [`Finished`]), `None` while it may still finish. An interrupt can wake the
+    /// wait early so the caller can re-read the close deadline.
     fn wait(&mut self, timeout: Duration) -> Option<Finished>;
 }
 
@@ -115,7 +116,6 @@ pub struct Failure {
 }
 
 impl Failure {
-    #[cfg_attr(windows, allow(dead_code))]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -206,10 +206,6 @@ pub enum Finish {
     Abort,
 }
 
-/// How often a VSS wait re-reads the console-close deadline, which a close can set while
-/// the wait is under way.
-const CLOSE_POLL: Duration = Duration::from_millis(100);
-
 /// The bound named in an unfinished release's message. `Own` is `vss-cleanup-timeout`.
 pub fn release_bound(cutoff: Cutoff, cleanup_timeout: Duration) -> String {
     match cutoff {
@@ -251,11 +247,11 @@ fn release_until(
     loop {
         // The configured deadline wins a tie, so a close seen at the same moment does not
         // relabel a wait the timeout already ended.
-        let slice = match wait.with_close(close()).remaining(now()) {
-            Ok(left) => left.min(CLOSE_POLL),
+        let remaining = match wait.with_close(close()).remaining(now()) {
+            Ok(left) => left,
             Err(cutoff) => return Release::Unfinished { completing, cutoff },
         };
-        if let Some(f) = pending.wait(slice) {
+        if let Some(f) = pending.wait(remaining) {
             return if completing {
                 Release::Completed(f)
             } else {
@@ -433,15 +429,17 @@ impl Provider for Unavailable {
 mod win {
     //! Unproven until run on Windows.
 
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use hodd_vss::{Finishing, SnapshotOptions, SnapshotSet};
 
     use super::{
-        CLOSE_POLL, Created, Failure, Finished, Options, Pending, Provider, ShadowSet,
-        created_from_snapshot, finish_abort, finish_complete,
+        Created, Failure, Finished, Options, Pending, Provider, ShadowSet, created_from_snapshot,
+        finish_abort, finish_complete,
     };
     use crate::config::ValidatedRoots;
+    use crate::platform::{Wake, wait_for_output};
 
     pub struct System;
 
@@ -454,26 +452,37 @@ mod win {
             // The library ends the create at the earlier of this deadline and its own
             // default budget; this wait also ends at a console close.
             let o = SnapshotOptions::new(opts.writers.clone());
-            let mut creating = SnapshotSet::start(roots.as_paths(), &o, opts.deadline.instant())
-                .map_err(|e| Failure::from_error(&e))?;
+            let wake = Arc::new(
+                Wake::new()
+                    .map_err(|e| Failure::new(format!("creating VSS readiness event: {e}")))?,
+            );
+            let notify = Arc::clone(&wake);
+            let mut creating = SnapshotSet::start_with_notify(
+                roots.as_paths(),
+                &o,
+                opts.deadline.instant(),
+                move || notify.notify(),
+            )
+            .map_err(|e| Failure::from_error(&e))?;
             let set = loop {
                 let deadline = opts.deadline.live();
-                let slice = match deadline.remaining(Instant::now()) {
-                    Ok(left) => left.min(CLOSE_POLL),
-                    // Dropping `creating` abandons the create; the worker tears it down.
-                    Err(cutoff) => return Err(Failure::cut(cutoff)),
-                };
-                match creating.wait(slice) {
+                let now = Instant::now();
+                // Dropping `creating` abandons the create; the worker tears it down.
+                let remaining = deadline.remaining(now).map_err(Failure::cut)?;
+                match creating.wait(Duration::ZERO) {
                     Ok(Ok(set)) => break set,
                     Ok(Err(e)) => {
                         // The library's own timeout at our deadline is our cutoff.
-                        return Err(match deadline.remaining(Instant::now()) {
+                        return Err(match opts.deadline.live().remaining(Instant::now()) {
                             Err(cutoff) => Failure::cut(cutoff),
                             Ok(_) => Failure::from_error(&e),
                         });
                     }
                     Err(still) => creating = still,
                 }
+                let library = creating.deadline().saturating_duration_since(now);
+                wait_for_output(&wake, remaining.min(library))
+                    .map_err(|e| Failure::new(format!("waiting for VSS create: {e}")))?;
             };
             let created = created_from_snapshot(
                 set.set_id(),
@@ -492,13 +501,14 @@ mod win {
                     s.device.display()
                 );
             }
-            Ok(Box::new(Real { set, created }))
+            Ok(Box::new(Real { set, created, wake }))
         }
     }
 
     struct Real {
         set: SnapshotSet,
         created: Created,
+        wake: Arc<Wake>,
     }
 
     impl ShadowSet for Real {
@@ -510,6 +520,7 @@ mod win {
             Box::new(Waiting {
                 finishing: Some(self.set.complete(deadline)),
                 done: finish_complete,
+                wake: self.wake,
             })
         }
 
@@ -517,6 +528,7 @@ mod win {
             Box::new(Waiting {
                 finishing: Some(self.set.abort()),
                 done: finish_abort,
+                wake: self.wake,
             })
         }
 
@@ -529,12 +541,19 @@ mod win {
     struct Waiting<T, F> {
         finishing: Option<Finishing<T>>,
         done: F,
+        wake: Arc<Wake>,
     }
 
     impl<T: Send, F: Fn(Result<T, hodd_vss::Error>) -> Finished + Send> Pending for Waiting<T, F> {
         fn wait(&mut self, timeout: Duration) -> Option<Finished> {
             let finishing = self.finishing.take()?;
-            match finishing.wait(timeout) {
+            if let Err(e) = wait_for_output(&self.wake, timeout) {
+                return Some(Finished {
+                    messages: vec![format!("waiting for VSS release: {e}")],
+                    ..Finished::default()
+                });
+            }
+            match finishing.wait(Duration::ZERO) {
                 Ok(outcome) => Some((self.done)(outcome)),
                 Err(still) => {
                     self.finishing = Some(still);
@@ -692,32 +711,52 @@ mod tests {
 
     /// A fake monotonic clock that only [`Stalled`] waits move, recording each wait.
     #[derive(Clone)]
-    struct FakeClock(Arc<Mutex<(Instant, Vec<Duration>)>>);
+    struct FakeClock(Arc<Mutex<ClockState>>);
+
+    struct ClockState {
+        now: Instant,
+        waits: Vec<Duration>,
+        wake: Option<Instant>,
+    }
 
     impl FakeClock {
         fn new(at: Instant) -> Self {
-            Self(Arc::new(Mutex::new((at, Vec::new()))))
+            Self(Arc::new(Mutex::new(ClockState {
+                now: at,
+                waits: Vec::new(),
+                wake: None,
+            })))
+        }
+        fn wake_at(&self, at: Instant) {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).wake = Some(at);
         }
         fn now(&self) -> Instant {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).now
         }
         fn waits(&self) -> Vec<Duration> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .1
+                .waits
                 .clone()
         }
     }
 
-    /// A release that never returns, each wait advancing `FakeClock` by the slice asked.
+    /// A release that never returns. A wait advances the clock to its timeout or wake.
     struct Stalled(FakeClock);
 
     impl Pending for Stalled {
         fn wait(&mut self, timeout: Duration) -> Option<Finished> {
             let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 += timeout;
-            state.1.push(timeout);
+            let until = state.now + timeout;
+            match state.wake {
+                Some(wake) if wake <= until => {
+                    state.now = wake;
+                    state.wake = None;
+                }
+                _ => state.now = until,
+            }
+            state.waits.push(timeout);
             None
         }
     }
@@ -864,8 +903,7 @@ mod tests {
         ));
         assert_eq!(log.get(), vec!["complete", "abort"]);
 
-        // A release that never returns is waited for in close-poll slices, the last one
-        // cut to what is left of the timeout.
+        // With no wake, the pending release gets the full timeout.
         let clock = FakeClock::new(t);
         assert!(matches!(
             release_until(
@@ -880,10 +918,7 @@ mod tests {
                 cutoff: Cutoff::Own
             }
         ));
-        assert_eq!(
-            clock.waits(),
-            [100, 100, 50].map(Duration::from_millis).to_vec()
-        );
+        assert_eq!(clock.waits(), vec![Duration::from_millis(250)]);
     }
 
     #[test]
@@ -960,16 +995,16 @@ mod tests {
     fn release_wait_ends_at_a_close_recorded_mid_wait() {
         let t = Instant::now();
         let clock = FakeClock::new(t);
+        // The wake arrives 300 ms into the wait and leaves 50 ms of close grace.
+        let close_seen = t + Duration::from_millis(300);
+        let close_deadline = t + Duration::from_millis(350);
+        clock.wake_at(close_seen);
+        let close = || (clock.now() >= close_seen).then_some(close_deadline);
         let set = Box::new(TestSet {
             log: Log::default(),
             hang: Some(clock.clone()),
             created: created(),
         });
-        // The close is recorded 300 ms into a wait the timeout would hold for a minute,
-        // and ends it 50 ms later.
-        let close = || {
-            (clock.now() >= t + Duration::from_millis(300)).then(|| t + Duration::from_millis(350))
-        };
         assert!(matches!(
             release_until(
                 set,
@@ -983,10 +1018,39 @@ mod tests {
                 cutoff: Cutoff::Close
             }
         ));
+        assert_eq!(clock.now(), close_deadline);
         assert_eq!(
             clock.waits(),
-            [100, 100, 100, 50].map(Duration::from_millis).to_vec()
+            [Duration::from_secs(60), Duration::from_millis(50)]
         );
+    }
+
+    #[test]
+    fn release_close_tie_keeps_the_configured_cutoff() {
+        let t = Instant::now();
+        let clock = FakeClock::new(t);
+        let close_seen = t + Duration::from_millis(300);
+        let bound = Duration::from_millis(350);
+        clock.wake_at(close_seen);
+        let set = Box::new(TestSet {
+            log: Log::default(),
+            hang: Some(clock.clone()),
+            created: created(),
+        });
+        assert!(matches!(
+            release_until(
+                set,
+                Finish::Abort,
+                wait(t, bound),
+                || (clock.now() >= close_seen).then_some(t + bound),
+                || clock.now()
+            ),
+            Release::Unfinished {
+                completing: false,
+                cutoff: Cutoff::Own
+            }
+        ));
+        assert_eq!(clock.waits(), [bound, Duration::from_millis(50)]);
     }
 
     #[test]

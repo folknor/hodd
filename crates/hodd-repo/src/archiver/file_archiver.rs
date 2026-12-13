@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::{io::Read, num::NonZeroUsize};
 
 use crate::{
     archiver::{
@@ -94,7 +94,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         config: &RepoConfig,
         chunker: ChunkerParams,
         cancel: Cancel,
-        compressors: usize,
+        compressors: NonZeroUsize,
     ) -> RusticResult<Self> {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Data),
@@ -313,7 +313,7 @@ mod tests {
             repo.config(),
             repo.config().chunker().for_backup()?,
             Cancel::default(),
-            1,
+            NonZeroUsize::MIN,
         )?;
         let diagnostics = Recorded::default();
         let size = 7;

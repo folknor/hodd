@@ -59,19 +59,19 @@ const QUEUE: usize = 8;
 fn take_worker_job<T>(
     pending: &mut Option<T>,
     greeting: &Receiver<String>,
+    expected: &str,
     stop_at: Deadline,
 ) -> io::Result<Option<T>> {
     if pending.is_none() || stop_at.remaining(Instant::now()).is_err() || interrupt::requested() {
         return Ok(None);
     }
-    let Ok(version) = greeting.try_recv() else {
+    let Ok(received) = greeting.try_recv() else {
         return Ok(None);
     };
-    // This catches a different version, not a rebuild of the same version.
-    if version != crate::worker::package_version() {
+    if received != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "worker package version does not match the supervisor",
+            "worker build greeting does not match the supervisor",
         ));
     }
     Ok(pending.take())
@@ -1344,7 +1344,7 @@ impl Run<'_> {
                     reap_ceiling: Deadline::never(),
                 },
             };
-            log::info!("hook {} ({})", h.name, hooks::phase(when));
+            log::info!("hook {} ({})", h.name, when);
             let Some(o) = hooks::run(
                 h,
                 &self.run_id,
@@ -1454,11 +1454,11 @@ impl Run<'_> {
                 let wake = NotifyOnDrop(reader_output);
                 let finished_tx = finished_tx;
                 let mut stdout = BufReader::new(stdout);
-                let Some(version) = protocol::read_greeting(&mut stdout) else {
+                let Some(received) = protocol::read_greeting(&mut stdout) else {
                     _ = finished_tx.send(false);
                     return;
                 };
-                let sent = greeting_tx.send(version).is_ok();
+                let sent = greeting_tx.send(received).is_ok();
                 wake.0.notify();
                 let clean = sent
                     && accepted.recv().is_ok()
@@ -1508,7 +1508,7 @@ impl Run<'_> {
         let mut pending = Some((job, handoff_tx));
         let outcome = child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
             if let Some(((stdin, encoded, accept_report), tx)) =
-                take_worker_job(&mut pending, &greeting, stop_at)?
+                take_worker_job(&mut pending, &greeting, crate::worker::greeting(), stop_at)?
             {
                 let wake = Arc::clone(&output);
                 // Killing the worker releases a blocked write. Only this sender owns
@@ -1792,7 +1792,7 @@ impl Run<'_> {
             .rev()
             .find(|e| e.is_good())
             .map(|e| LastSuccess {
-                time: e.time.clone(),
+                time: e.time,
                 snapshot_id: e.snapshot_id.clone(),
             });
         let unresolved_runs = self
@@ -1938,7 +1938,8 @@ mod diagnostics {
         pub(super) fn record(&mut self, warning: RepositoryWarning) {
             match warning {
                 RepositoryWarning::RecoveredRead { message }
-                | RepositoryWarning::CacheInitFailed { message } => {
+                | RepositoryWarning::CacheInitFailed { message }
+                | RepositoryWarning::CacheMaintenanceFailed { message } => {
                     log::warn!("{message}");
                     if self.messages.len() < MAX_WARNINGS {
                         self.messages.push(message);
@@ -1946,8 +1947,15 @@ mod diagnostics {
                         self.omitted += 1;
                     }
                 }
-                RepositoryWarning::CacheWriteFailed {} => self.cache_write_failures += 1,
-                RepositoryWarning::RestRetry {} => self.rest_retries += 1,
+                // Counted kinds: the detail goes to the log, the count to status.
+                RepositoryWarning::CacheWriteFailed { message } => {
+                    log::warn!("{message}");
+                    self.cache_write_failures += 1;
+                }
+                RepositoryWarning::RestRetry { message } => {
+                    log::warn!("{message}");
+                    self.rest_retries += 1;
+                }
             }
         }
     }
@@ -1970,9 +1978,17 @@ mod diagnostics {
         pub(super) fn repository_warning(&mut self, warning: RepositoryWarning) {
             match warning {
                 RepositoryWarning::RecoveredRead { message }
-                | RepositoryWarning::CacheInitFailed { message } => self.warn(message),
-                RepositoryWarning::CacheWriteFailed {} => self.cache_write_failures += 1,
-                RepositoryWarning::RestRetry {} => self.rest_retries += 1,
+                | RepositoryWarning::CacheInitFailed { message }
+                | RepositoryWarning::CacheMaintenanceFailed { message } => self.warn(message),
+                // Counted kinds: the detail goes to the log, the count to status.
+                RepositoryWarning::CacheWriteFailed { message } => {
+                    log::warn!("{message}");
+                    self.cache_write_failures += 1;
+                }
+                RepositoryWarning::RestRetry { message } => {
+                    log::warn!("{message}");
+                    self.rest_retries += 1;
+                }
             }
         }
 
@@ -2073,6 +2089,7 @@ mod tests {
 
         fn supervise_greeting(
             greeting: &str,
+            expected: &str,
             budget: Duration,
         ) -> anyhow::Result<(ChildOutcome, bool, Vec<u8>)> {
             // Echo any stdin bytes. With stdin held open, the child only ends
@@ -2096,8 +2113,8 @@ mod tests {
             let (outcome, echoed) = thread::scope(|scope| -> anyhow::Result<_> {
                 let reader = scope.spawn(|| {
                     let mut stdout = BufReader::new(stdout);
-                    if let Some(version) = protocol::read_greeting(&mut stdout) {
-                        _ = tx.send(version);
+                    if let Some(received) = protocol::read_greeting(&mut stdout) {
+                        _ = tx.send(received);
                         output.notify();
                     }
                     let mut echoed = Vec::new();
@@ -2107,7 +2124,7 @@ mod tests {
                 let stop_at = Deadline::after(Instant::now(), budget);
                 let outcome =
                     child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
-                        if let Some(stdin) = take_worker_job(&mut stdin, &rx, stop_at)? {
+                        if let Some(stdin) = take_worker_job(&mut stdin, &rx, expected, stop_at)? {
                             protocol::write_job(stdin, zeroize::Zeroizing::new(JOB.to_vec()))?;
                         }
                         Ok(())
@@ -2122,23 +2139,33 @@ mod tests {
 
         #[test]
         fn mismatched_greeting_gets_no_job_bytes() -> anyhow::Result<()> {
-            let version = crate::worker::package_version();
-            let wrong = if version == "0.0.0" { "10.0.0" } else { "0.0.0" };
-            let (outcome, withheld, echoed) =
-                supervise_greeting(&format!("{wrong}\n"), Duration::from_secs(5))?;
-            assert!(matches!(
-                outcome,
-                ChildOutcome::Stopped { reason: ChildStop::WaitFailed(error), gone: Ok(_) }
-                    if error.kind() == io::ErrorKind::InvalidData
-            ));
-            assert!(withheld);
-            assert!(echoed.is_empty());
+            let source = format!("source:{}", "a".repeat(64));
+            let other_source = format!("source:{}", "b".repeat(64));
+            for (received, expected) in [
+                ("0.1.0", "0.2.0"),
+                (source.as_str(), other_source.as_str()),
+                (source.as_str(), "0.1.0"),
+                ("0.1.0", source.as_str()),
+            ] {
+                let (outcome, withheld, echoed) =
+                    supervise_greeting(&format!("{received}\n"), expected, Duration::from_secs(5))?;
+                assert!(matches!(
+                    outcome,
+                    ChildOutcome::Stopped { reason: ChildStop::WaitFailed(error), gone: Ok(_) }
+                        if error.kind() == io::ErrorKind::InvalidData
+                ));
+                assert!(withheld);
+                assert!(echoed.is_empty());
+            }
             Ok(())
         }
 
         fn assert_greeting_timeout(greeting: &str) -> anyhow::Result<()> {
-            let (outcome, withheld, echoed) =
-                supervise_greeting(greeting, Duration::from_millis(100))?;
+            let (outcome, withheld, echoed) = supervise_greeting(
+                greeting,
+                crate::worker::greeting(),
+                Duration::from_millis(100),
+            )?;
             assert!(matches!(
                 outcome,
                 ChildOutcome::Stopped {
@@ -2158,17 +2185,20 @@ mod tests {
 
         #[test]
         fn malformed_greeting_times_out() -> anyhow::Result<()> {
-            assert_greeting_timeout("0.1.0!\n")
+            assert_greeting_timeout("0.1.0!\n")?;
+            assert_greeting_timeout("source:abc\n")
         }
 
         #[test]
         fn matching_greeting_proceeds() -> anyhow::Result<()> {
-            let version = crate::worker::package_version();
-            let (outcome, withheld, echoed) =
-                supervise_greeting(&format!("{version}\n"), Duration::from_secs(5))?;
-            assert!(matches!(outcome, ChildOutcome::Exited(status, _) if status.success()));
-            assert!(!withheld);
-            assert_eq!(echoed, JOB);
+            let source = format!("source:{}", "a".repeat(64));
+            for expected in ["0.1.0", source.as_str(), crate::worker::greeting()] {
+                let (outcome, withheld, echoed) =
+                    supervise_greeting(&format!("{expected}\n"), expected, Duration::from_secs(5))?;
+                assert!(matches!(outcome, ChildOutcome::Exited(status, _) if status.success()));
+                assert!(!withheld);
+                assert_eq!(echoed, JOB);
+            }
             Ok(())
         }
     }
@@ -2237,7 +2267,9 @@ mod tests {
         for n in 0..diagnostics::MAX_WARNINGS + 7 {
             d.warn(format!("w{n}"));
         }
-        d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {});
+        d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {
+            message: "retry".into(),
+        });
         let mut st = Status::new(
             Some("h".into()),
             "r".into(),
@@ -2269,8 +2301,12 @@ mod tests {
             batch.record(RepositoryWarning::RecoveredRead {
                 message: format!("r{n}"),
             });
-            batch.record(RepositoryWarning::RestRetry {});
-            batch.record(RepositoryWarning::CacheWriteFailed {});
+            batch.record(RepositoryWarning::RestRetry {
+                message: "retry".into(),
+            });
+            batch.record(RepositoryWarning::CacheWriteFailed {
+                message: "cache write".into(),
+            });
         }
         d.absorb(&mut batch);
         // The batch is emptied: a second absorb adds nothing.

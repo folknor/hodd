@@ -205,15 +205,6 @@ of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, 
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
 
-## VER-202 - Exit 10 and 23 have untested edges
-
-Exit 10 now comes from both the REST probe and the open path (an empty config listing). Unpinned:
-a REST `HEAD 200` on the probe followed by `HEAD 404` on open (10) and by `GET 404` on the config
-read (1); a terminal `302` without `Location` in the backend listing (an error, not missing; the
-probe's table covers it); and on Windows, a regular file in the local repository's path prefix,
-where `metadata(root/config)` may report `NotFound` and turn a malformed path into 10 instead of
-1. (HYG-011 landing)
-
 ## VER-013 - Incremental reuse is proven only partly in brokkr check
 
 `e2e.rs` and `rest_server.rs` now assert exact parent, unmodified and changed counts. What
@@ -271,12 +262,6 @@ repo-pipeline)
 The interop test now compares restored mode, uid, gid, mtime and link target with the source, and
 selected `cat tree` fields of a file, directory and symlink with a stock-restic backup. Full
 node-field parity and atime and ctime are not compared. (repo-pipeline, source)
-
-## VER-016 - Verifier gate stalls get only the watchdog diagnostic
-
-The weak verifier cases are strengthened and the short gate deadlines are gone; a stalled gate
-now reports only the case-wide watchdog failure, not which gate stalled. Reporting the active
-gate from the child would make it specific. (repo-verify)
 
 ## VER-030 - The Windows walker tests have not run
 

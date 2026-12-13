@@ -183,8 +183,7 @@ impl Rabin64 {
 mod tests {
     use super::*;
 
-    /// The polynomial restic's tests and our chunker tests use.
-    const MOD_POLYNOM: Polynom64 = 0x003D_A335_8B4D_C173;
+    use crate::chunker::rabin::TEST_POLY;
 
     #[test]
     fn polynom_degree() {
@@ -217,14 +216,14 @@ mod tests {
             59, 169, 139, 53, 59, 55, 65, 242, 73, 60, 198, 45, 22, 56, 90, 81, 181,
         ];
 
-        let mut rabin1 = Rabin64::new_with_polynom(MOD_POLYNOM);
-        let mut rabin2 = Rabin64::new_with_polynom(MOD_POLYNOM);
+        let mut rabin1 = Rabin64::new_with_polynom(TEST_POLY);
+        let mut rabin2 = Rabin64::new_with_polynom(TEST_POLY);
 
         // Block by block, no optimization, used raw modulo formula.
         for i in 0..data.len() {
             let block = &data[i.saturating_sub(WINDOW_SIZE - 1)..=i];
             rabin1.reset();
-            rabin1.hash_block(block, MOD_POLYNOM);
+            rabin1.hash_block(block, TEST_POLY);
 
             rabin2.slide(data[i]);
 
@@ -236,8 +235,8 @@ mod tests {
     fn prefill_matches_sliding() {
         let data: Vec<u8> = (0..=u8::MAX).cycle().take(200).collect();
 
-        let mut slid = Rabin64::new_with_polynom(MOD_POLYNOM);
-        let mut prefilled = Rabin64::new_with_polynom(MOD_POLYNOM);
+        let mut slid = Rabin64::new_with_polynom(TEST_POLY);
+        let mut prefilled = Rabin64::new_with_polynom(TEST_POLY);
         slid.reset();
         for &b in &data[..WINDOW_SIZE - 1] {
             slid.slide(b);

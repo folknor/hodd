@@ -998,9 +998,10 @@ fn retry<T, E: Transient>(
                     );
                     return Err(e);
                 }
-                warn!("REST error {}, retrying in {delay:?}", e.diagnostic());
-                if let Some(read_warnings) = read_warnings {
-                    read_warnings(RepositoryWarning::RestRetry {});
+                let message = format!("REST error {}, retrying in {delay:?}", e.diagnostic());
+                match read_warnings {
+                    Some(read_warnings) => read_warnings(RepositoryWarning::RestRetry { message }),
+                    None => warn!("{message}"),
                 }
                 if !backoff(delay) {
                     return Err(e);
@@ -1319,6 +1320,7 @@ impl WriteBackend for RestBackend {
         trace!("writing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         let length = content.size();
+        // Reqwest needs a replayable body to follow 307 and 308 redirects.
         let mut body = Vec::with_capacity(length);
         for b in content.slice() {
             body.extend_from_slice(b);
@@ -1716,11 +1718,30 @@ mod tests {
                 expected
             );
             assert_eq!(rx.try_iter().count(), requests);
-            assert_eq!(
-                warnings_rx.try_iter().collect::<Vec<_>>(),
-                vec![RepositoryWarning::RestRetry {}; requests - 1]
-            );
+            let warnings: Vec<_> = warnings_rx.try_iter().collect();
+            assert_eq!(warnings.len(), requests - 1);
+            assert!(warnings.iter().all(|warning| matches!(
+                warning,
+                RepositoryWarning::RestRetry { message } if message.contains("retrying in")
+            )));
         }
+    }
+
+    #[test]
+    fn config_listing_rejects_redirect_without_location() -> anyhow::Result<()> {
+        let (url, rx) = server("302 Found");
+        let options = RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        };
+        let backend = RestBackend::new(&url, &options, None)?.without_backoff();
+
+        let error = unwrap_error(backend.list_with_size(FileType::Config));
+        assert!(error.display_log().contains("HTTP 302"), "{error}");
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0][0].starts_with("head /repo/config "));
+        Ok(())
     }
 
     #[test]

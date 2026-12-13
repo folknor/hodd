@@ -21,7 +21,7 @@ mod resolve;
 pub mod roots;
 pub mod source;
 mod sys;
-pub mod winattrs;
+mod winattrs;
 
 pub use excludes::{
     ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, RejectedAnchor, ValidatedExcludes,
@@ -32,3 +32,4 @@ pub use roots::{
     ArtifactError, RootError, Roots, artifact_key, canonical_roots, check_aliases, parse_roots,
 };
 pub use source::{BackupFile, NoteSink, ShadowSource, ShadowWalk, WalkNoteKind};
+pub use winattrs::{CREATION_TIME, FILE_ATTRIBUTES, SECURITY_DESCRIPTOR};

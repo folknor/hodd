@@ -120,7 +120,7 @@ fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Ex
         reason = "--max-age measures against the reader's wall clock"
     )]
     let now = hodd_repo::jiff::Timestamp::now();
-    Ok(match freshness(st.last_success.as_ref(), now, max)? {
+    Ok(match freshness(st.last_success.as_ref(), now, max) {
         Freshness::Fresh => Exit::Ok,
         Freshness::NoRecordedSuccess => {
             log::error!("no complete backup recorded; --max-age fails");
@@ -148,27 +148,24 @@ enum Freshness {
 }
 
 /// The `--max-age` decision over the recorded last success and the reader's clock. The
-/// boundary is inclusive: a backup exactly `max` old is fresh. A malformed time is an error.
+/// boundary is inclusive: a backup exactly `max` old is fresh. A malformed time was
+/// already refused when the status was read.
 fn freshness(
     last: Option<&crate::status::LastSuccess>,
     now: hodd_repo::jiff::Timestamp,
     max: SignedDuration,
-) -> Result<Freshness> {
+) -> Freshness {
     let Some(last) = last else {
-        return Ok(Freshness::NoRecordedSuccess);
+        return Freshness::NoRecordedSuccess;
     };
-    let t: hodd_repo::jiff::Timestamp = last
-        .time
-        .parse()
-        .with_context(|| format!("last_success time `{}`", last.time))?;
-    let age = now.duration_since(t);
-    Ok(if age.is_negative() {
+    let age = now.duration_since(last.time);
+    if age.is_negative() {
         Freshness::Future
     } else if age <= max {
         Freshness::Fresh
     } else {
         Freshness::Stale(age)
-    })
+    }
 }
 
 /// Reads a new password from stdin or an interactive console and stores it using the
@@ -488,10 +485,12 @@ mod tests {
             crate::status::Commit::Committed,
         );
         status.last_success = Some(crate::status::LastSuccess {
-            time: "not-a-time".into(),
+            time: hodd_repo::jiff::Timestamp::UNIX_EPOCH,
             snapshot_id: Some("snapshot".into()),
         });
-        std::fs::write(&status_file, serde_json::to_vec(&status)?)?;
+        let mut value = serde_json::to_value(&status)?;
+        value["last_success"]["time"] = "not-a-time".into();
+        std::fs::write(&status_file, serde_json::to_vec(&value)?)?;
         assert_eq!(
             run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
             Exit::Fatal.code()
@@ -506,7 +505,7 @@ mod tests {
     )]
     fn status_max_age_accepts_a_recent_partial_run_with_a_prior_complete_success() -> Result<()> {
         let (_dir, config, status_file) = status_command_fixture()?;
-        let last_success_time = hodd_repo::jiff::Timestamp::now().to_string();
+        let last_success_time = hodd_repo::jiff::Timestamp::now();
         std::thread::sleep(Duration::from_millis(2));
         let partial_time = hodd_repo::jiff::Timestamp::now().to_string();
         let mut status = crate::status::Status::new(
@@ -563,29 +562,30 @@ mod tests {
     fn freshness_covers_every_branch() -> Result<()> {
         let now: hodd_repo::jiff::Timestamp = "2026-12-13T12:00:00Z".parse()?;
         let max = SignedDuration::from_hours(24);
-        let at = |time: &str| crate::status::LastSuccess {
-            time: time.into(),
-            snapshot_id: None,
+        let at = |time: &str| -> Result<crate::status::LastSuccess> {
+            Ok(crate::status::LastSuccess {
+                time: time.parse()?,
+                snapshot_id: None,
+            })
         };
-        assert_eq!(freshness(None, now, max)?, Freshness::NoRecordedSuccess);
+        assert_eq!(freshness(None, now, max), Freshness::NoRecordedSuccess);
         assert_eq!(
-            freshness(Some(&at("2026-12-13T11:00:00Z")), now, max)?,
+            freshness(Some(&at("2026-12-13T11:00:00Z")?), now, max),
             Freshness::Fresh
         );
         // Inclusive: exactly max old is fresh.
         assert_eq!(
-            freshness(Some(&at("2026-12-12T12:00:00Z")), now, max)?,
+            freshness(Some(&at("2026-12-12T12:00:00Z")?), now, max),
             Freshness::Fresh
         );
         assert_eq!(
-            freshness(Some(&at("2026-12-11T12:00:00Z")), now, max)?,
+            freshness(Some(&at("2026-12-11T12:00:00Z")?), now, max),
             Freshness::Stale(SignedDuration::from_hours(48))
         );
         assert_eq!(
-            freshness(Some(&at("2026-12-13T12:00:01Z")), now, max)?,
+            freshness(Some(&at("2026-12-13T12:00:01Z")?), now, max),
             Freshness::Future
         );
-        assert!(freshness(Some(&at("yesterday")), now, max).is_err());
         Ok(())
     }
 

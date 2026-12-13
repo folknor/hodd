@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fmt::{self, Display},
+    fmt,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use log::{trace, warn};
+use log::trace;
 
 use crate::{
     ReadWarningSink, RepositoryWarning,
@@ -59,21 +59,6 @@ fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
     _ = tmp.commit(&path, true)?;
     Ok(())
 }
-
-#[derive(Debug)]
-struct CacheRemovalErrors(Vec<RusticError>);
-
-impl Display for CacheRemovalErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} cache file(s) could not be removed", self.0.len())?;
-        for (index, error) in self.0.iter().enumerate() {
-            write!(f, "\n{}: {error}", index + 1)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for CacheRemovalErrors {}
 
 /// Backend that caches data.
 ///
@@ -214,12 +199,16 @@ impl ReadBackend for CachedBackend {
         let list = self.be.list_with_size(tpe)?;
 
         if tpe.may_be_cached()
-            && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
+            && let Err(err) = self
+                .cache
+                .remove_not_in_list(tpe, &list, &self.read_warnings)
         {
-            warn!(
-                "Error in cache backend removing files {tpe:?}: {}",
-                err.display_log()
-            );
+            (self.read_warnings)(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!(
+                    "cache: cannot list cached {tpe} files: {}",
+                    err.display_log()
+                ),
+            });
         }
 
         Ok(list)
@@ -423,11 +412,20 @@ fn report_cache_write_failure(
     id: &Id,
     err: &RusticError,
 ) {
-    warn!(
-        "Error in cache backend writing {tpe}:{id}: {}",
-        err.display_log()
-    );
-    read_warnings(RepositoryWarning::CacheWriteFailed {});
+    read_warnings(RepositoryWarning::CacheWriteFailed {
+        message: format!("cache: cannot write {tpe}:{id}: {}", err.display_log()),
+    });
+}
+
+fn report_cache_removal_failure(
+    read_warnings: &ReadWarningSink,
+    tpe: FileType,
+    id: &Id,
+    err: &RusticError,
+) {
+    read_warnings(RepositoryWarning::CacheMaintenanceFailed {
+        message: format!("cache: cannot remove {tpe}:{id}: {}", err.display_log()),
+    });
 }
 
 /// Adds the failure of the cached copy to the error of the store copy.
@@ -491,10 +489,7 @@ impl WriteBackend for CachedBackend {
         if tpe.may_be_cached() {
             let _guard = self.lock_pool.lock(*id);
             if let Err(err) = self.cache.remove(tpe, id) {
-                warn!(
-                    "Error in cache backend removing {tpe}:{id}: {}",
-                    err.display_log()
-                );
+                report_cache_removal_failure(&self.read_warnings, tpe, id, &err);
             }
         }
         self.be.remove(tpe, id)
@@ -519,7 +514,11 @@ impl Cache {
     /// # Errors
     ///
     /// * If the cache directory could not be prepared or is a link or repository root.
-    pub fn new(id: RepositoryId, mut path: PathBuf) -> RusticResult<Self> {
+    pub fn new(
+        id: RepositoryId,
+        mut path: PathBuf,
+        read_warnings: &ReadWarningSink,
+    ) -> RusticResult<Self> {
         // Inherited directory ACLs are acceptable for the encrypted cache files.
         fs::create_dir_all(&path).map_err(|err| {
             RusticError::with_source(
@@ -583,7 +582,7 @@ impl Cache {
         }
 
         // Sweep the shared base and this repository only where traversal can be pinned.
-        remove_stale_cache_temps(&path, STALE_TEMP_AGE);
+        remove_stale_cache_temps(&path, STALE_TEMP_AGE, read_warnings.as_ref());
 
         Ok(Self { path })
     }
@@ -638,6 +637,7 @@ impl Cache {
 
     /// Removes cached files absent from the given list or whose size differs.
     ///
+    /// Removal failures go to the warning sink and all removals are attempted.
     /// The list reflects an earlier observation of the store. A concurrent fill
     /// can publish a good copy that this pass then evicts.
     ///
@@ -645,37 +645,31 @@ impl Cache {
     ///
     /// * `tpe` - The type of the files.
     /// * `list` - The list of files.
+    /// * `read_warnings` - Receives each failed removal.
     ///
     /// # Errors
     ///
     /// * If the cache directory could not be read.
-    /// * If one or more cache files could not be removed (all removals are attempted).
-    pub fn remove_not_in_list(&self, tpe: FileType, list: &Vec<(Id, u32)>) -> RusticResult<()> {
+    fn remove_not_in_list(
+        &self,
+        tpe: FileType,
+        list: &[(Id, u32)],
+        read_warnings: &ReadWarningSink,
+    ) -> RusticResult<()> {
         let mut list_cache = self.list_with_size(tpe)?;
-        let mut errors = Vec::new();
-        // remove present files from the cache list
         for (id, size) in list {
-            if let Some(cached_size) = list_cache.remove(id)
-                && &cached_size != size
+            if list_cache
+                .remove(id)
+                .is_some_and(|cached_size| cached_size != *size)
+                && let Err(err) = self.remove(tpe, id)
             {
-                // remove cache files with non-matching size
-                if let Err(err) = self.remove(tpe, id) {
-                    errors.push(*err);
-                }
+                report_cache_removal_failure(read_warnings, tpe, id, &err);
             }
         }
-        // remove all remaining (i.e. not present in repo) cache files
         for id in list_cache.keys() {
             if let Err(err) = self.remove(tpe, id) {
-                errors.push(*err);
+                report_cache_removal_failure(read_warnings, tpe, id, &err);
             }
-        }
-        if !errors.is_empty() {
-            return Err(RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to remove some files from the cache.",
-                CacheRemovalErrors(errors),
-            ));
         }
         Ok(())
     }
@@ -865,6 +859,10 @@ mod tests {
         crypto::hasher::hash,
     };
 
+    fn test_warning_sink() -> ReadWarningSink {
+        Arc::new(crate::repository::log_read_warning)
+    }
+
     #[test]
     fn a_torn_cachedir_tag_is_repaired_and_a_good_one_kept() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
@@ -896,7 +894,7 @@ mod tests {
         let id = RepositoryId::default();
         symlink(repo.path(), cache.path().join(id.to_hex()))?;
 
-        assert!(Cache::new(id, cache.path().to_path_buf()).is_err());
+        assert!(Cache::new(id, cache.path().to_path_buf(), &test_warning_sink()).is_err());
         assert!(temp.exists());
         Ok(())
     }
@@ -920,7 +918,7 @@ mod tests {
         anyhow::ensure!(output.status.success(), "mklink /j failed: {output:?}");
 
         let metadata = fs::symlink_metadata(&root);
-        let result = Cache::new(id, base.path().to_path_buf());
+        let result = Cache::new(id, base.path().to_path_buf(), &test_warning_sink());
         fs::remove_dir(root)?;
         assert!(is_link(&metadata?));
         assert!(result.is_err());
@@ -931,7 +929,11 @@ mod tests {
 
     fn cache() -> anyhow::Result<(hodd_test_fixture::TestDir, Cache)> {
         let dir = hodd_test_fixture::TestDir::new()?;
-        let cache = Cache::new(RepositoryId::default(), dir.path().to_path_buf()).unwrap();
+        let cache = Cache::new(
+            RepositoryId::default(),
+            dir.path().to_path_buf(),
+            &test_warning_sink(),
+        )?;
         Ok((dir, cache))
     }
 
@@ -1050,6 +1052,34 @@ mod tests {
 
         assert_eq!(be.list_with_size(FileType::Pack)?, Vec::new());
         assert_eq!(cache.read_full(FileType::Pack, &id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_listing_failure_reaches_the_sink_without_failing_the_store_listing()
+    -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let pack_dir = RepoLayout::Cache.type_dir(cache.location(), FileType::Pack);
+        fs::create_dir(&pack_dir)?;
+        fs::write(pack_dir.join("aa"), b"not a shard directory")?;
+        let mock = ScriptedBackend::new(|call| match call {
+            Call::List(FileType::Pack) => Ok(Reply::List(Vec::new())),
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(1);
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let warnings = warnings.clone();
+            Arc::new(move |warning: RepositoryWarning| warnings.lock().unwrap().push(warning))
+        };
+        let be = CachedBackend::new_cache(Arc::new(mock), cache, sink);
+
+        assert_eq!(be.list_with_size(FileType::Pack)?, []);
+        assert!(matches!(
+            warnings.lock().unwrap().as_slice(),
+            [RepositoryWarning::CacheMaintenanceFailed { message }]
+                if message.contains("cannot list cached")
+        ));
         Ok(())
     }
 

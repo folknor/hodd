@@ -1,6 +1,7 @@
 //! Bounded stages for the archive walk and the packers.
 
 use std::{
+    num::NonZeroUsize,
     panic::resume_unwind,
     sync::{
         Arc, Mutex,
@@ -107,7 +108,7 @@ impl<'s> Pipeline<'s, '_> {
     pub(crate) fn ordered_map<I, F, T>(
         &mut self,
         input: I,
-        workers: usize,
+        workers: NonZeroUsize,
         transform: F,
         yielded: fn(T) -> T,
     ) -> impl Iterator<Item = T> + Send + 's + use<'s, I, F, T>
@@ -116,7 +117,7 @@ impl<'s> Pipeline<'s, '_> {
         F: Fn(I::Item) -> T + Send + Sync + 's,
         T: Send + 's,
     {
-        assert!(workers > 0);
+        let workers = workers.get();
         let input = Arc::new(Mutex::new(input.fuse()));
         let transform = Arc::new(transform);
         let (announce, order) = sync_channel(workers);
@@ -189,7 +190,7 @@ mod tests {
         run(&Cancel::default(), None, |pipeline| -> Result<()> {
             let map = pipeline.ordered_map(
                 input,
-                4,
+                NonZeroUsize::new(4).unwrap(),
                 |i| {
                     if i == 0 {
                         assert!(
@@ -224,7 +225,8 @@ mod tests {
             2
         }));
         run(&Cancel::default(), None, |pipeline| -> Result<()> {
-            let mut map = pipeline.ordered_map(input, 2, identity, identity);
+            let mut map =
+                pipeline.ordered_map(input, NonZeroUsize::new(2).unwrap(), identity, identity);
             assert_eq!(map.next(), Some(1));
             ack.send(())?;
             assert!(map.eq([2]));
@@ -262,7 +264,8 @@ mod tests {
         });
         run(&Cancel::default(), None, |pipeline| {
             let input = pipeline.readahead(input);
-            let map = pipeline.ordered_map(input, 2, identity, identity);
+            let map =
+                pipeline.ordered_map(input, NonZeroUsize::new(2).unwrap(), identity, identity);
             assert_eq!(pipeline.readahead(map).next(), Some(0));
         });
         // One consumed, one at each readahead and two in the map. A
@@ -282,7 +285,7 @@ mod tests {
         run(&cancel, None, |pipeline| {
             let map = pipeline.ordered_map(
                 input,
-                2,
+                NonZeroUsize::new(2).unwrap(),
                 |i| {
                     if i == 0 {
                         // Keep the head from yielding until both slots are occupied.
@@ -316,7 +319,7 @@ mod tests {
             run(&cancel, None, |pipeline| -> Result<()> {
                 let map = pipeline.ordered_map(
                     0..32,
-                    2,
+                    NonZeroUsize::new(2).unwrap(),
                     |i| {
                         if i == 1 {
                             assert!(started.send(()).is_ok());

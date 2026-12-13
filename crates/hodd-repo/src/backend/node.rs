@@ -399,30 +399,21 @@ impl Node {
     /// Get the node name as `OsStr`, undoing name escaping.
     ///
     /// Repository reads reject names that cannot be decoded. If a caller
-    /// assigns a malformed name directly, decoding logs the error and returns
-    /// the stored spelling.
+    /// assigns a malformed name directly, decoding returns the stored spelling.
     pub fn name(&self) -> Cow<'_, OsStr> {
         match self.name_bytes() {
             Cow::Borrowed(_) => Cow::Borrowed(OsStr::new(&self.name)),
             #[cfg(not(windows))]
             Cow::Owned(bytes) => Cow::Owned(OsStr::from_bytes(&bytes).to_os_string()),
             #[cfg(windows)]
-            Cow::Owned(bytes) => windows_path_from_bytes(&bytes).map_or_else(
-                || {
-                    log::warn!("Invalid Windows WTF-8 in node name {:?}", self.name);
-                    Cow::Borrowed(OsStr::new(&self.name))
-                },
-                Cow::Owned,
-            ),
+            Cow::Owned(bytes) => windows_path_from_bytes(&bytes)
+                .map_or_else(|| Cow::Borrowed(OsStr::new(&self.name)), Cow::Owned),
         }
     }
 
     /// Decoded name bytes, the key used by restic to order a tree.
     pub(crate) fn name_bytes(&self) -> Cow<'_, [u8]> {
-        unescape_filename_bytes(&self.name).unwrap_or_else(|err| {
-            log::warn!("{err}");
-            Cow::Borrowed(self.name.as_bytes())
-        })
+        unescape_filename_bytes(&self.name).unwrap_or(Cow::Borrowed(self.name.as_bytes()))
     }
 }
 

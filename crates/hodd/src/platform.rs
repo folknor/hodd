@@ -357,7 +357,8 @@ impl Wake {
                 // SAFETY: errno points to this thread's errno storage.
                 || unsafe { *libc::__errno_location() } != libc::EINTR
             {
-                // A full socket already has a pending wakeup.
+                // Signal handlers cannot report unexpected failures through normal logging.
+                // For a live nonblocking socket pair, EAGAIN means a wake is pending.
                 return;
             }
         }
@@ -1583,11 +1584,10 @@ mod win {
         const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
         let mut out = Vec::new();
         let mut result = Ok(());
+        // Reuse the name buffer and retain the largest data buffer needed so far.
+        let mut name = vec![0u16; 16_384];
+        let mut data = vec![0u8; 64 * 1024];
         for index in 0u32.. {
-            // Value names are at most 16,383 characters; data is read in a generous buffer
-            // and retried larger on ERROR_MORE_DATA.
-            let mut name = vec![0u16; 16_384];
-            let mut data = vec![0u8; 64 * 1024];
             let r = loop {
                 let mut name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
                 let mut data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);

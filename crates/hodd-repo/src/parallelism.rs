@@ -44,11 +44,11 @@ pub(crate) struct Parallelism {
     /// Logical cores the host offers this process.
     pub(crate) cores: usize,
     /// Files read and chunked at once by the archiver.
-    pub(crate) file_readers: usize,
+    pub(crate) file_readers: NonZeroUsize,
     /// Data blobs compressed and encrypted at once.
-    pub(crate) data_compressors: usize,
+    pub(crate) data_compressors: NonZeroUsize,
     /// Tree blobs compressed and encrypted at once.
-    pub(crate) tree_compressors: usize,
+    pub(crate) tree_compressors: NonZeroUsize,
 }
 
 impl Parallelism {
@@ -79,14 +79,14 @@ impl Parallelism {
         let file_readers = if cores >= 4 { 3 } else { cores.min(2) };
         Self {
             cores,
-            file_readers,
-            data_compressors: cores.min(3),
-            tree_compressors: 1,
+            file_readers: NonZeroUsize::new(file_readers).unwrap_or(NonZeroUsize::MIN),
+            data_compressors: NonZeroUsize::new(cores.min(3)).unwrap_or(NonZeroUsize::MIN),
+            tree_compressors: NonZeroUsize::MIN,
         }
     }
 
     /// The compression workers of the packer for `blob_type`.
-    pub(crate) fn compressors(&self, blob_type: BlobType) -> usize {
+    pub(crate) fn compressors(&self, blob_type: BlobType) -> NonZeroUsize {
         match blob_type {
             BlobType::Data => self.data_compressors,
             BlobType::Tree => self.tree_compressors,
@@ -104,9 +104,9 @@ mod tests {
             Parallelism::for_cores(64),
             Parallelism {
                 cores: 64,
-                file_readers: 3,
-                data_compressors: 3,
-                tree_compressors: 1,
+                file_readers: NonZeroUsize::new(3).unwrap(),
+                data_compressors: NonZeroUsize::new(3).unwrap(),
+                tree_compressors: NonZeroUsize::MIN,
             }
         );
     }
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn one_core_gets_one_worker_per_cpu_stage() {
         let p = Parallelism::for_cores(1);
-        assert_eq!((p.file_readers, p.data_compressors), (1, 1));
+        assert_eq!((p.file_readers.get(), p.data_compressors.get()), (1, 1));
         assert_eq!(Parallelism::for_cores(0).cores, 1);
     }
 }

@@ -4,7 +4,7 @@
 //! travels here, never in argv or env). The supervisor alone unlocks the repository
 //! with the password. The worker opens with the key, authenticates the config and checks
 //! the expected repository ID. Before the supervisor sends the job, the worker
-//! writes its package version followed by a newline on stdout.
+//! writes its source identity or package version followed by a newline on stdout.
 //! After a matching greeting, stdout carries newline-delimited JSON [`Msg`]s.
 //!
 //! One rule for every type on the wire, nested ones from other crates included: every
@@ -68,29 +68,37 @@ pub(crate) fn write_job<T: AsRef<[u8]> + zeroize::Zeroize>(
     result
 }
 
-const MAX_GREETING_VERSION_LEN: usize = 128;
-const _: () = assert!(crate::worker::package_version().len() <= MAX_GREETING_VERSION_LEN);
+const MAX_GREETING_LEN: usize = 128;
+const _: () = assert!(crate::worker::package_version().len() <= MAX_GREETING_LEN);
 
-/// Read one bounded version line, leaving subsequent output in the reader.
+/// Read one bounded greeting line, leaving subsequent output in the reader.
+/// Source identities have a prefix outside the package-version alphabet.
 pub(crate) fn read_greeting(mut stdout: impl Read) -> Option<String> {
-    let mut version = Vec::new();
+    let mut line = Vec::new();
     let mut byte = [0];
     loop {
         stdout.read_exact(&mut byte).ok()?;
         if byte == *b"\n" {
             break;
         }
-        if version.len() == MAX_GREETING_VERSION_LEN {
+        if line.len() == MAX_GREETING_LEN {
             return None;
         }
-        version.push(byte[0]);
+        line.push(byte[0]);
     }
-    if version.is_empty()
-        || !version.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
-        return None;
-    }
-    String::from_utf8(version).ok()
+    let line = String::from_utf8(line).ok()?;
+    let valid = if let Some(identity) = line.strip_prefix("source:") {
+        identity.len() == 64
+            && identity
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    } else {
+        !line.is_empty()
+            && line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    };
+    valid.then_some(line)
 }
 
 /// Tags shared by run creation, reconciliation and parent selection.
@@ -545,10 +553,19 @@ mod tests {
                 },
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {},
+                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {
+                    message: "cache: cannot write pack:abc: disk full".into(),
+                },
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::RestRetry {},
+                warning: hodd_repo::RepositoryWarning::CacheMaintenanceFailed {
+                    message: "cache: cannot remove pack:abc: access denied".into(),
+                },
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RestRetry {
+                    message: "REST error HTTP 503, retrying in 1s".into(),
+                },
             },
             Msg::Committed {
                 snapshot_id: "abc".into(),
@@ -808,10 +825,19 @@ pub(crate) mod strict_tests {
                 },
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {},
+                warning: hodd_repo::RepositoryWarning::CacheWriteFailed {
+                    message: "m".into(),
+                },
             },
             Msg::RepositoryWarning {
-                warning: hodd_repo::RepositoryWarning::RestRetry {},
+                warning: hodd_repo::RepositoryWarning::CacheMaintenanceFailed {
+                    message: "m".into(),
+                },
+            },
+            Msg::RepositoryWarning {
+                warning: hodd_repo::RepositoryWarning::RestRetry {
+                    message: "m".into(),
+                },
             },
             Msg::Committed {
                 snapshot_id: "abc".into(),

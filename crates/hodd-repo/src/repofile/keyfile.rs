@@ -286,12 +286,13 @@ impl KeyFile {
 
         Ok(Self {
             hostname,
+            // Key creation has no explicit operator identity to record.
             username: None,
             kdf: "scrypt".to_string(),
             n: 2_u32.pow(u32::from(params.log_n())),
             r: params.r(),
             p: params.p(),
-            created: None,
+            created: Some(super::snapshotfile::now_utc()),
             data,
             salt,
         })
@@ -463,9 +464,10 @@ pub(crate) fn find_key<B: ReadBackend>(
             Unwrapped::Rejected => {}
             Unwrapped::Unusable(problem) => findings.push((*id, problem)),
             Unwrapped::Opened(key) => {
-                if key.decrypt_data(config).is_ok() {
+                if let Ok(config) = key.decrypt_data(config) {
                     return Ok(FoundKey {
                         key,
+                        config,
                         #[cfg(test)]
                         id: KeyId::from(*id),
                         passed_over: findings,
@@ -520,6 +522,8 @@ pub(crate) fn find_key<B: ReadBackend>(
 pub(crate) struct FoundKey {
     /// The master key.
     pub(crate) key: Key,
+    /// The config plaintext that authenticated under `key`, still encoded.
+    pub(crate) config: Vec<u8>,
     // Key selection tests assert which file matched the config.
     #[cfg(test)]
     pub(crate) id: KeyId,

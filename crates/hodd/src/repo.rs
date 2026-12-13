@@ -290,7 +290,53 @@ pub fn passed_over_keys_warning<S: Open>(repo: &Repository<S>) -> Option<String>
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
     use super::*;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server thread: a thread that cannot start fails the test"
+    )]
+    fn scripted_rest_server(responses: Vec<&'static str>) -> (String, mpsc::Receiver<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for status in responses {
+                let (mut stream, _) = listener.accept().expect("accept a connection");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).expect("read a request line") == 0 {
+                        break;
+                    }
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                tx.send(lines).expect("the receiver outlives the server");
+                let reply =
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                stream
+                    .write_all(reply.as_bytes())
+                    .expect("write the response");
+            }
+        });
+        (format!("rest:http://{addr}/repo/"), rx)
+    }
+
+    fn request_lines(rx: &mpsc::Receiver<Vec<String>>) -> Vec<String> {
+        rx.try_iter()
+            .map(|lines| lines.into_iter().next().unwrap_or_default())
+            .collect()
+    }
 
     #[test]
     fn local_repository_paths() -> Result<()> {
@@ -366,6 +412,113 @@ mod tests {
         std::fs::remove_dir(&config)?;
         std::fs::write(&config, b"config")?;
         assert!(location.probe(&options, None, None).is_ok());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_probe_rejects_a_file_in_the_repository_path_prefix() -> Result<()> {
+        let root = hodd_test_fixture::TestDir::new()?;
+        let path = root.path().join("repo");
+        std::fs::write(&path, b"not a directory")?;
+        let location = RepoLocation::Local(path);
+        let options = BackendOptions::Local(LocalOptions::default());
+
+        let Err((exit, _)) = location.probe(&options, None, None) else {
+            anyhow::bail!(
+                "a file in the repository path prefix was treated as a missing repository"
+            );
+        };
+        assert_eq!(exit, Exit::Fatal);
+        Ok(())
+    }
+
+    #[test]
+    fn rest_probe_404_is_repository_missing() -> Result<()> {
+        let (url, rx) = scripted_rest_server(vec!["404 Not Found"]);
+        let location = RepoLocation::parse(&url)?;
+        let options = BackendOptions::Rest(RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        });
+
+        let Err((exit, _)) = location.probe(&options, None, None) else {
+            anyhow::bail!("a REST config 404 was treated as an existing repository");
+        };
+        assert_eq!(exit, Exit::RepoMissing);
+        assert_eq!(
+            request_lines(&rx),
+            vec!["head /repo/config http/1.1".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rest_probe_then_open_config_404_is_repository_missing() -> Result<()> {
+        let (url, rx) = scripted_rest_server(vec!["200 OK", "404 Not Found"]);
+        let location = RepoLocation::parse(&url)?;
+        let options = BackendOptions::Rest(RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        });
+        assert!(location.probe(&options, None, None).is_ok());
+
+        let warnings: ReadWarningSink = std::sync::Arc::new(|_| {});
+        let result = open(
+            &url,
+            &options,
+            &Credentials::password(b"unused"),
+            None,
+            warnings,
+            None,
+        );
+        let (exit, _) = match result {
+            Err(failure) => failure,
+            Ok(_) => return Err(anyhow!("repository open unexpectedly succeeded")),
+        };
+        assert_eq!(exit, Exit::RepoMissing);
+        assert_eq!(
+            request_lines(&rx),
+            vec![
+                "head /repo/config http/1.1".to_owned(),
+                "head /repo/config http/1.1".to_owned(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rest_config_read_404_after_successful_probe_is_fatal() -> Result<()> {
+        let (url, rx) = scripted_rest_server(vec!["200 OK", "200 OK", "404 Not Found"]);
+        let location = RepoLocation::parse(&url)?;
+        let options = BackendOptions::Rest(RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        });
+        assert!(location.probe(&options, None, None).is_ok());
+
+        let warnings: ReadWarningSink = std::sync::Arc::new(|_| {});
+        let result = open(
+            &url,
+            &options,
+            &Credentials::password(b"unused"),
+            None,
+            warnings,
+            None,
+        );
+        let (exit, _) = match result {
+            Err(failure) => failure,
+            Ok(_) => return Err(anyhow!("repository open unexpectedly succeeded")),
+        };
+        assert_eq!(exit, Exit::Fatal);
+        assert_eq!(
+            request_lines(&rx),
+            vec![
+                "head /repo/config http/1.1".to_owned(),
+                "head /repo/config http/1.1".to_owned(),
+                "get /repo/config http/1.1".to_owned(),
+            ]
+        );
         Ok(())
     }
 }

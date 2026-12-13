@@ -9,7 +9,7 @@ use anyhow::Result;
 use hodd_source::ExcludeSet;
 use serde::Serialize;
 
-use crate::config::{Config, OnFailure, PasswordFormat, VssMode, VssWriters};
+use crate::config::{Config, HookWhen, OnFailure, PasswordFormat, VssMode, VssWriters};
 use crate::repo::{BackendOptions, RepoLocation};
 
 #[derive(Serialize)]
@@ -85,7 +85,7 @@ struct Pattern<'a> {
 #[derive(Serialize)]
 struct Hook<'a> {
     name: &'a str,
-    phase: &'static str,
+    phase: HookWhen,
     program: Option<&'a str>,
     arguments: usize,
     timeout_secs: u64,
@@ -155,7 +155,7 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
                 let mut argv = h.command.argv();
                 Hook {
                     name: &h.name,
-                    phase: crate::hooks::phase(h.when),
+                    phase: h.when,
                     program: argv.next(),
                     arguments: argv.count(),
                     timeout_secs: h.timeout.as_secs(),
@@ -178,4 +178,30 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
     let text = serde_json::to_string_pretty(&document)?;
     writeln!(io::stdout().lock(), "{text}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_json_uses_the_config_phase_spelling() -> Result<()> {
+        for (phase, spelling) in [
+            (HookWhen::BeforeSnapshot, "before-snapshot"),
+            (HookWhen::AfterSuccess, "after-success"),
+            (HookWhen::AlwaysAfter, "always-after"),
+        ] {
+            let hook = Hook {
+                name: "example",
+                phase,
+                program: None,
+                arguments: 0,
+                timeout_secs: 1,
+                on_failure: OnFailure::Abort,
+                manifest: false,
+            };
+            assert_eq!(serde_json::to_value(hook)?["phase"], spelling);
+        }
+        Ok(())
+    }
 }

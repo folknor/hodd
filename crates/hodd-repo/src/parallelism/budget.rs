@@ -74,8 +74,8 @@ mod tests {
                 + (compressors as u64 + 2 + handoff) * stored
                 + (2 + PACK_WRITER_QUEUE as u64) * pack
         };
-        let total = packer(widths.file_readers, widths.data_compressors)
-            + packer(1, widths.tree_compressors)
+        let total = packer(widths.file_readers.get(), widths.data_compressors.get())
+            + packer(1, widths.tree_compressors.get())
             + MAX_SKIPPED_TREE_BYTES as u64;
 
         let ceiling = 2560 * MIB_USIZE as u64;

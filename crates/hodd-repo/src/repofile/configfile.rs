@@ -372,9 +372,10 @@ impl FromStr for Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Id, blob::packer::PACK_TARGET_CEILING, commands::config::ConfigOptions};
-
-    const POLY: u64 = 0x003D_A335_8B4D_C173;
+    use crate::{
+        Id, blob::packer::PACK_TARGET_CEILING, chunker::rabin::TEST_POLY,
+        commands::config::ConfigOptions,
+    };
 
     #[test]
     fn chunker_display() {
@@ -392,9 +393,9 @@ mod tests {
     #[test]
     fn polynomial_reads_as_restic_does() {
         let config: ConfigFile = serde_json::from_str(&config_json("3da3358b4dc173")).unwrap();
-        assert_eq!(config.poly(), POLY);
+        assert_eq!(config.poly(), TEST_POLY);
         let config: ConfigFile = serde_json::from_str(&config_json("3DA3358B4DC173")).unwrap();
-        assert_eq!(config.poly(), POLY);
+        assert_eq!(config.poly(), TEST_POLY);
         for bad in [
             "",
             "+3da3358b4dc173",
@@ -408,7 +409,7 @@ mod tests {
             );
         }
         let written =
-            serde_json::to_value(ConfigFile::new(2, RepositoryId::default(), POLY)).unwrap();
+            serde_json::to_value(ConfigFile::new(2, RepositoryId::default(), TEST_POLY)).unwrap();
         assert_eq!(written["chunker_polynomial"], "3da3358b4dc173");
     }
 
@@ -434,7 +435,7 @@ mod tests {
     #[test]
     fn compression_resolves_as_restic_reads_it() {
         let parse = |version, compression| {
-            let mut config = ConfigFile::new(version, RepositoryId::default(), POLY);
+            let mut config = ConfigFile::new(version, RepositoryId::default(), TEST_POLY);
             config.compression = compression;
             RepoConfig::parse(&config).map(|parsed| parsed.compression())
         };
@@ -449,7 +450,7 @@ mod tests {
 
     #[test]
     fn pack_sizing_is_checked_and_capped_at_parse() {
-        let mut config = ConfigFile::new(2, RepositoryId::default(), POLY);
+        let mut config = ConfigFile::new(2, RepositoryId::default(), TEST_POLY);
         config.datapack_size_limit = Some(u32::MAX);
         config.datapack_size = Some(u32::MAX);
         let parsed = RepoConfig::parse(&config).unwrap();

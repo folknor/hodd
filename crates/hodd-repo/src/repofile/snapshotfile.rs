@@ -726,6 +726,7 @@ impl SnapshotFile {
     }
 }
 
+// Keep equality aligned with the time ordering used to select snapshots.
 impl PartialEq<Self> for SnapshotFile {
     fn eq(&self, other: &Self) -> bool {
         self.time.eq(&other.time)

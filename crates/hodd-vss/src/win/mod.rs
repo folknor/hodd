@@ -10,7 +10,8 @@ mod worker;
 use std::any::Any;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, ErrorKind};
@@ -53,6 +54,41 @@ const PHASE_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct SnapshotSet {
     data: Created,
     commands: Sender<Command>,
+    notify: Option<Notify>,
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// A single reply. Publish its value or disconnect before waking the receiver.
+pub(super) struct Reply<T> {
+    sender: Sender<T>,
+    // Fields drop in declaration order. Disconnect before notifying on worker loss.
+    _notify: NotifyOnDrop,
+}
+
+impl<T> Reply<T> {
+    fn channel(notify: Option<Notify>) -> (Self, Receiver<T>) {
+        let (sender, receiver) = mpsc::channel();
+        let reply = Self {
+            sender,
+            _notify: NotifyOnDrop(notify),
+        };
+        (reply, receiver)
+    }
+
+    fn send(self, value: T) -> Result<(), SendError<T>> {
+        self.sender.send(value)
+    }
+}
+
+struct NotifyOnDrop(Option<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        if let Some(notify) = &self.0 {
+            notify();
+        }
+    }
 }
 
 // A buffered send can succeed just before the receiver is dropped. Keep the
@@ -79,9 +115,15 @@ pub struct Creating {
     ready: Receiver<Ready>,
     commands: Sender<Command>,
     deadline: Instant,
+    notify: Option<Notify>,
 }
 
 impl Creating {
+    /// The absolute create bound, including the library's own cap.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     /// Waits up to `timeout` for the create. `Err(self)` only when this slice ran out and the
     /// create may still finish; every other outcome is terminal: the set, the create's
     /// failure, its own deadline passing (`Timeout`) or the worker's loss.
@@ -101,6 +143,7 @@ impl Creating {
                 .map(|data| SnapshotSet {
                     data,
                     commands: self.commands,
+                    notify: self.notify,
                 })),
             Err(RecvTimeoutError::Timeout) => Err(self),
             Err(RecvTimeoutError::Disconnected) => Ok(Err(Error::new(ErrorKind::WorkerLost))),
@@ -137,6 +180,29 @@ impl SnapshotSet {
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
     ) -> Result<Creating, Error> {
+        Self::start_inner(roots, opts, deadline, None)
+    }
+
+    /// Like [`start`](Self::start), with a readiness callback for each create and
+    /// finish reply, including worker loss. The callback runs after publication or
+    /// disconnection, possibly before the initiating method returns. It must return
+    /// promptly and must not panic. Use a persistent wake such as an event, and call
+    /// [`Creating::wait`] or [`Finishing::wait`] with zero timeout to read the outcome.
+    pub fn start_with_notify(
+        roots: &[impl AsRef<Path>],
+        opts: &SnapshotOptions,
+        deadline: Option<Instant>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Creating, Error> {
+        Self::start_inner(roots, opts, deadline, Some(Arc::new(notify)))
+    }
+
+    fn start_inner(
+        roots: &[impl AsRef<Path>],
+        opts: &SnapshotOptions,
+        deadline: Option<Instant>,
+        notify: Option<Notify>,
+    ) -> Result<Creating, Error> {
         let parsed = roots
             .iter()
             .map(|r| {
@@ -150,14 +216,14 @@ impl SnapshotSet {
         let cap = Instant::now() + CREATE_TIMEOUT;
         let deadline = deadline.map_or(cap, |deadline| deadline.min(cap));
         let budget = Budget::by(deadline, PHASE_TIMEOUT);
-        let (ready_tx, ready) = mpsc::sync_channel(1);
+        let (ready_tx, ready) = Reply::channel(notify.clone());
         let (commands, command_rx) = mpsc::channel();
         let opts = opts.clone();
         std::thread::Builder::new()
             .name("hodd-vss".into())
             .spawn(move || {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker::run(&parsed, &opts, budget, &ready_tx, &command_rx);
+                    worker::run(&parsed, &opts, budget, ready_tx, &command_rx);
                 }));
                 if let Err(payload) = run {
                     log::warn!("{}", worker_panic(payload.as_ref()));
@@ -168,6 +234,7 @@ impl SnapshotSet {
             ready,
             commands,
             deadline,
+            notify,
         })
     }
 
@@ -224,8 +291,8 @@ impl SnapshotSet {
         &self.data.prior_failures
     }
 
-    fn send<T>(self, command: impl FnOnce(Sender<T>) -> Command) -> Finishing<T> {
-        let (reply, rx) = mpsc::channel();
+    fn send<T>(self, command: impl FnOnce(Reply<T>) -> Command) -> Finishing<T> {
+        let (reply, rx) = Reply::channel(self.notify);
         // A send to a lost worker drops the reply sender with it: the wait sees WorkerLost.
         _ = self.commands.send(command(reply));
         Finishing { reply: rx }
@@ -265,5 +332,39 @@ impl std::fmt::Debug for SnapshotSet {
             .field("set_id", &self.data.set_id)
             .field("snapshots", &self.data.snapshots)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn reply_notifies_after_publication_or_disconnect() {
+        for value in [Some(42), None] {
+            let (sender, receiver) = mpsc::channel();
+            let receiver = Mutex::new(receiver);
+            let (observed, result) = mpsc::channel();
+            let reply = Reply {
+                sender,
+                _notify: NotifyOnDrop(Some(Arc::new(move || {
+                    let receiver = receiver
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    assert!(observed.send(receiver.try_recv()).is_ok());
+                }))),
+            };
+            if let Some(value) = value {
+                assert!(reply.send(value).is_ok());
+            } else {
+                drop(reply);
+            }
+            assert_eq!(
+                result.try_recv(),
+                Ok(value.ok_or(TryRecvError::Disconnected))
+            );
+        }
     }
 }

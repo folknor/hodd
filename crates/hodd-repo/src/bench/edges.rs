@@ -39,8 +39,14 @@ impl Occupancy {
     }
 
     fn remove(&mut self, bytes: usize) {
-        self.current -= 1;
-        self.bytes -= bytes;
+        self.current = self
+            .current
+            .checked_sub(1)
+            .expect("ticket occupancy underflow");
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .expect("ticket byte occupancy underflow");
     }
 }
 
@@ -220,7 +226,11 @@ impl Ticket for EdgeTicket {
         if after_request {
             increment(&mut counters.after_request);
         }
-        sink.retained = sink.retained - self.bytes + bytes;
+        sink.retained = sink
+            .retained
+            .checked_sub(self.bytes)
+            .expect("retained ticket bytes underflow")
+            + bytes;
         sink.peak_retained = sink.peak_retained.max(sink.retained);
         drop(sink);
         self.state = Some(state);
@@ -236,6 +246,9 @@ impl Ticket for EdgeTicket {
             counters.total.dropped += 1;
             counters.after_request.dropped += u64::from(after_request);
         }
-        sink.retained -= self.bytes;
+        sink.retained = sink
+            .retained
+            .checked_sub(self.bytes)
+            .expect("retained ticket bytes underflow");
     }
 }

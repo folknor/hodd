@@ -1,7 +1,3 @@
-// serde's derive on `RepositoryWarning` emits a field-identifier enum with no variants for each
-// empty struct variant, outside the item an attribute on the enum could reach.
-#![allow(clippy::empty_enums)]
-
 pub(crate) mod credentials;
 pub(crate) mod status;
 
@@ -13,14 +9,17 @@ use std::{
     sync::Arc,
 };
 
-use log::{debug, warn};
+use log::debug;
 
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
     backend::{
         FileType, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
-        decrypt::{DecryptBackend, DecryptWriteBackend, decrypt_file},
+        decrypt::{
+            DecryptBackend, DecryptReadBackend, DecryptWriteBackend, decode_decrypted_file,
+            decrypt_file,
+        },
         node::Node,
     },
     blob::tree::TreeId,
@@ -51,27 +50,36 @@ pub enum RepositoryWarning {
         /// Identifies the cache path and the cause.
         message: String,
     },
-    /// A best-effort cache write failed. Details are already in the log.
-    ///
-    /// An empty struct variant, not a unit one: serde lets an internally tagged unit
-    /// variant carry unknown keys despite `deny_unknown_fields`.
-    CacheWriteFailed {},
-    /// A REST retry was scheduled. Details are already in the log. Empty struct variant for
-    /// the same reason as [`Self::CacheWriteFailed`].
-    RestRetry {},
+    /// A best-effort cache write failed.
+    CacheWriteFailed {
+        /// Identifies the file and the cause.
+        message: String,
+    },
+    /// A best-effort cache listing or cleanup failed.
+    CacheMaintenanceFailed {
+        /// Identifies the operation and the cause.
+        message: String,
+    },
+    /// A REST retry was scheduled.
+    RestRetry {
+        /// Identifies the cause and retry delay.
+        message: String,
+    },
 }
 
 /// Receives repository warnings, possibly concurrently on repository threads.
 pub type ReadWarningSink = Arc<dyn Fn(RepositoryWarning) + Send + Sync>;
 
-/// Logs warnings with details. Producers log the details of countable events directly.
-#[allow(clippy::needless_pass_by_value)] // must match `ReadWarningSink`'s callback
+/// Logs repository warnings for callers without a status sink.
 pub fn log_read_warning(warning: RepositoryWarning) {
-    if let RepositoryWarning::RecoveredRead { message }
-    | RepositoryWarning::CacheInitFailed { message } = warning
-    {
-        log::warn!("{message}");
-    }
+    let message = match warning {
+        RepositoryWarning::RecoveredRead { message }
+        | RepositoryWarning::CacheInitFailed { message }
+        | RepositoryWarning::CacheWriteFailed { message }
+        | RepositoryWarning::CacheMaintenanceFailed { message }
+        | RepositoryWarning::RestRetry { message } => message,
+    };
+    log::warn!("{message}");
 }
 
 #[derive(Clone, Debug, Default)]
@@ -200,28 +208,32 @@ impl<S> Repository<S> {
             .attach_context("name", self.name.clone())
             .attach_error_code(ErrorCode::RepositoryConfigMissing)
         })?;
-        // Read once: every key is tried against these same bytes.
+        // Read once: every key is tried against these same bytes. The password
+        // search checks framing before it tries any key.
         let stored = self.be.read_full_at_most(
             FileType::Config,
             &config_id,
             FileType::Config.max_stored(),
         )?;
-        check_config_framing(&stored)?;
-        let (key, passed_over) = match credentials {
+        let (key, passed_over, plain) = match credentials {
             Credentials::Password(password) => {
                 let found = find_key(&self.be, password.as_ref(), &stored)?;
                 debug!("repository {}: password is correct.", self.name);
-                (found.key, found.passed_over)
+                // Key selection already authenticated the config: decode its plaintext.
+                let plain = decode_decrypted_file(found.config);
+                (found.key, found.passed_over, plain)
             }
             Credentials::Masterkey(key) => {
+                check_config_framing(&stored)?;
                 key.validate().map_err(|problem| {
                     RusticError::new(ErrorKind::Credentials, "The master key {problem}.")
                         .attach_context("problem", problem)
                 })?;
-                (key.clone(), Vec::new())
+                let plain = decrypt_file(key, &stored);
+                (key.clone(), Vec::new(), plain)
             }
         };
-        let config = decrypt_file(&key, &stored)
+        let config = plain
             .and_then(|plain| {
                 serde_json::from_slice::<ConfigFile>(&plain).map_err(|err| {
                     RusticError::with_source(
@@ -283,7 +295,7 @@ impl<S> Repository<S> {
     ) -> Repository<OpenStatus> {
         let cache = match &self.opts.cache {
             CacheChoice::Off => None,
-            CacheChoice::At(path) => Cache::new(config.id, path.clone())
+            CacheChoice::At(path) => Cache::new(config.id, path.clone(), &read_warnings)
                 .inspect_err(|err| {
                     read_warnings(RepositoryWarning::CacheInitFailed {
                         message: format!(
@@ -401,16 +413,19 @@ impl<S: Open> Repository<S> {
     /// and can cost a cache hit if another process refills a candidate before removal.
     pub fn to_indexed_ids(self) -> RusticResult<Repository<IndexedIdsStatus>> {
         let cache = self.status.open_status().cache.clone();
+        let read_warnings = self.dbe().read_warnings();
         let mut unreferenced: HashSet<Id> = cache
             .as_ref()
             .and_then(|cache| {
                 cache
                     .list_with_size(FileType::Pack)
                     .inspect_err(|err| {
-                        warn!(
-                            "cache: cannot list cached packs, none evicted: {}",
-                            err.display_log()
-                        );
+                        read_warnings(RepositoryWarning::CacheMaintenanceFailed {
+                            message: format!(
+                                "cache: cannot list cached packs, none evicted: {}",
+                                err.display_log()
+                            ),
+                        });
                     })
                     .ok()
             })
@@ -419,14 +434,19 @@ impl<S: Open> Repository<S> {
         if let Some(cache) = &cache {
             for id in &unreferenced {
                 if let Err(err) = cache.remove(FileType::Pack, id) {
-                    warn!(
-                        "cache: cannot evict unindexed pack {id}: {}",
-                        err.display_log()
-                    );
+                    read_warnings(RepositoryWarning::CacheMaintenanceFailed {
+                        message: format!(
+                            "cache: cannot evict unindexed pack {id}: {}",
+                            err.display_log()
+                        ),
+                    });
                 }
             }
             if !unreferenced.is_empty() {
-                debug!("cache: evicted {} packs no index names", unreferenced.len());
+                debug!(
+                    "cache: attempted to evict {} unindexed packs",
+                    unreferenced.len()
+                );
             }
         }
         Ok(self.into_indexed_ids_with_index(index))

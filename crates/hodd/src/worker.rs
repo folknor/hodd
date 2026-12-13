@@ -176,7 +176,7 @@ fn send_checked(m: &Msg) -> std::io::Result<()> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "worker stdout carries the version greeting and newline-delimited protocol messages"
+    reason = "worker stdout carries the greeting and newline-delimited protocol messages"
 )]
 fn write_stdout(line: &[u8]) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
@@ -187,6 +187,15 @@ fn write_stdout(line: &[u8]) -> std::io::Result<()> {
 
 pub(crate) const fn package_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+pub(crate) fn greeting() -> &'static str {
+    let identity = env!("HODD_GREETING_IDENTITY");
+    if identity.is_empty() {
+        package_version()
+    } else {
+        identity
+    }
 }
 
 fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
@@ -216,7 +225,7 @@ fn report_fatal(message: String) -> Exit {
 }
 
 fn greet() -> bool {
-    if let Err(e) = write_stdout(package_version().as_bytes()) {
+    if let Err(e) = write_stdout(greeting().as_bytes()) {
         log_send_failure(&e);
         return false;
     }

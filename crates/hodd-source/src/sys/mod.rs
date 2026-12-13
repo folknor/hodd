@@ -214,9 +214,6 @@ pub struct Entry {
     pub recall_on_open: bool,
 }
 
-/// Entries in a directory, without `.` and `..`, unsorted.
-pub type Names = Vec<Entry>;
-
 #[cfg(test)]
 mod tests {
     use super::{FileId, IdScheme};

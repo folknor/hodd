@@ -100,6 +100,8 @@ struct SnapshotRepository {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawConfig {
+    // The version gate has checked the value. Keep the key for derived test configs.
+    #[serde(deserialize_with = "read_gated_version")]
     version: i64,
     repository: RepositoryConfig<toml::Table>,
     backup: BackupConfig,
@@ -109,6 +111,11 @@ struct RawConfig {
     hooks: Vec<HookConfig>,
     #[serde(default)]
     status: StatusConfig,
+}
+
+fn read_gated_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(SUPPORTED_VERSIONS[0])
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -279,12 +286,13 @@ pub struct ExcludeConfig {
     pub larger_than: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HookWhen {
-    BeforeSnapshot,
-    AfterSuccess,
-    AlwaysAfter,
+crate::status::display_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+    pub enum HookWhen {
+        BeforeSnapshot => "before-snapshot",
+        AfterSuccess => "after-success",
+        AlwaysAfter => "always-after",
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -377,6 +385,7 @@ impl ValidatedRoots {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
+    // The check-config JSON report exposes the validated version.
     pub version: i64,
     /// `url` is rewritten to name a resolved local directory.
     pub repository: RepositoryConfig,

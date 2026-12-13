@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    num::{NonZeroU32, TryFromIntError},
+    num::{NonZeroU32, NonZeroUsize, TryFromIntError},
     panic::resume_unwind,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
@@ -229,7 +229,8 @@ impl Cancel {
         };
         drop(cause);
         if let Some(err) = secondary {
-            debug!("error after the backup was stopped: {}", err.display_log());
+            // The recorded cause carries the detail. A later error is usually its echo.
+            debug!("error after the backup was stopped: {:?}", err.kind());
         }
         // the instant is the recording's, whenever this callback runs
         if let (Some(at), Some(observer)) = (recorded, self.observer()) {
@@ -336,7 +337,7 @@ impl Packer {
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
         cancel: Cancel,
-        compressors: usize,
+        compressors: NonZeroUsize,
     ) -> RusticResult<Self> {
         let aborted = Arc::new(AtomicBool::new(false));
         let mut raw_packer = RawPacker::new(

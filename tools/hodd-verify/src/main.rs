@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use hodd_repo::verify::{CASES, run_case};
+use hodd_repo::verify::{ACTIVE_GATE_PREFIX, CASES, run_case};
 use hodd_test_fixture::TestDir;
 
 fn supervise(case: &str) -> Result<()> {
@@ -35,13 +35,44 @@ fn supervise(case: &str) -> Result<()> {
             let descendants = kill_descendants(child.id());
             let _ = child.kill();
             let _ = child.wait();
+            let timeout = match active_gates(work.path()) {
+                Ok(gates) => match gates.as_slice() {
+                    [] => "watchdog timed out".to_owned(),
+                    [gate] => format!("watchdog timed out at gate {gate}"),
+                    _ => format!("watchdog timed out at gates {}", gates.join(", ")),
+                },
+                Err(err) => {
+                    format!("watchdog timed out; could not read active gate markers: {err:#}")
+                }
+            };
             match descendants {
-                Ok(()) => bail!("watchdog timed out"),
-                Err(err) => bail!("watchdog timed out; descendants may survive: {err:#}"),
+                Ok(()) => bail!("{timeout}"),
+                Err(err) => bail!("{timeout}; descendants may survive: {err:#}"),
             }
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn active_gates(work: &Path) -> Result<Vec<String>> {
+    let mut gates = Vec::new();
+    for entry in std::fs::read_dir(work)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(ACTIVE_GATE_PREFIX)
+        {
+            continue;
+        }
+        let gate = std::fs::read_to_string(entry.path())?;
+        if !gate.is_empty() {
+            gates.push(gate);
+        }
+    }
+    gates.sort();
+    gates.dedup();
+    Ok(gates)
 }
 
 /// Every process below `pid`, from Linux procfs `children` lists. A task or process that

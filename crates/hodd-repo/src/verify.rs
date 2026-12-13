@@ -17,7 +17,10 @@ use std::{
     io::{self, Cursor, Read},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -63,6 +66,9 @@ pub const CASES: &[&str] = &[
     "dropped-packer",
     "incremental",
 ];
+
+/// Prefix for files that identify gates active when the case watchdog fires.
+pub const ACTIVE_GATE_PREFIX: &str = ".hodd-verify-active-gate-";
 
 const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SCAN_FAILURE: &str = "verifier source scan failure";
@@ -114,13 +120,52 @@ struct State {
     stop_seen: HashMap<ThreadId, Instant>,
 }
 
+#[derive(Debug)]
+pub(super) struct GateStatus {
+    work: PathBuf,
+    next_id: AtomicU64,
+}
+
+impl GateStatus {
+    pub(super) fn new(work: &Path) -> Self {
+        Self {
+            work: work.to_path_buf(),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(&self, gate: &'static str) -> ActiveGate {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let path = self.work.join(format!("{ACTIVE_GATE_PREFIX}{id}"));
+        // Gate reporting must not change the pipeline behavior being verified.
+        let _ = std::fs::write(&path, gate);
+        ActiveGate(path)
+    }
+}
+
+struct ActiveGate(PathBuf);
+
+impl Drop for ActiveGate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Probe {
     state: Mutex<State>,
     changed: Condvar,
+    gate_status: Option<Arc<GateStatus>>,
 }
 
 impl Probe {
+    fn with_gate_status(gate_status: Arc<GateStatus>) -> Self {
+        Self {
+            gate_status: Some(gate_status),
+            ..Self::default()
+        }
+    }
+
     fn update<T>(&self, update: impl FnOnce(&mut State) -> T) -> T {
         let result = update(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         self.changed.notify_all();
@@ -137,7 +182,8 @@ impl Probe {
 
     // The case subprocess watchdog bounds gate waits. A separate short deadline here
     // would turn scheduler delays into source or backend errors.
-    fn wait(&self, ready: impl Fn(&State) -> bool) {
+    fn wait(&self, gate: &'static str, ready: impl Fn(&State) -> bool) {
+        let _active_gate = self.gate_status.as_ref().map(|status| status.enter(gate));
         drop(
             self.changed
                 .wait_while(
@@ -286,13 +332,17 @@ impl Read for Reader {
                 }
                 (Fault::SlowHead, 0) => {
                     self.probe
-                        .wait(|state| state.events.contains(&Event::SecondRead));
+                        .wait("slow-head: waiting for the second reader", |state| {
+                            state.events.contains(&Event::SecondRead)
+                        });
                     self.probe.mark(Event::HeadReleased);
                 }
                 // Keep the walk incomplete until the first full pack has reached the writer.
                 (Fault::PackWrite, 16) => {
-                    self.probe
-                        .wait(|state| !state.data_writes_after_walk.is_empty());
+                    self.probe.wait(
+                        "pack-write-failure: waiting for the first in-walk pack write",
+                        |state| !state.data_writes_after_walk.is_empty(),
+                    );
                 }
                 _ => {}
             }
@@ -550,7 +600,7 @@ impl Harness {
             .collect())
     }
 
-    fn drop_packer(&self, files: &[Bytes], fail: bool) -> Result<()> {
+    fn drop_packer(&self, files: &[Bytes], fail: bool, gate_status: Arc<GateStatus>) -> Result<()> {
         let before = self.pack_inventory()?;
         let cancel = Cancel::default();
         let indexer = Indexer::new(self.backend.clone()).into_shared();
@@ -564,7 +614,7 @@ impl Harness {
             cancel.clone(),
             widths().compressors(BlobType::Data),
         )?;
-        let probe = Arc::<Probe>::default();
+        let probe = Arc::new(Probe::with_gate_status(gate_status));
         let fault = if fail { Fault::PackWrite } else { Fault::None };
         self.store.arm(fault, Arc::clone(&probe));
         for bytes in files {
@@ -575,7 +625,10 @@ impl Harness {
             }
         }
         if fail {
-            probe.wait(|state| !state.data_writes_after_walk.is_empty());
+            probe.wait(
+                "dropped-packer: waiting for the injected pack write",
+                |state| !state.data_writes_after_walk.is_empty(),
+            );
         }
         drop(packer);
         self.store.disarm();
@@ -619,6 +672,7 @@ fn widths() -> Parallelism {
 ///
 /// Observations collected while the case ran.
 pub fn run_case(case: &str, work: &Path) -> Result<CaseResult> {
+    let gate_status = Arc::new(GateStatus::new(work));
     let baseline = threads()?;
     let fault = match case {
         "same-input" | "chunked-content" | "incremental" | "dropped-packer" => Fault::None,
@@ -658,12 +712,12 @@ pub fn run_case(case: &str, work: &Path) -> Result<CaseResult> {
     let harness = Harness::new(&work.join("repo"), pack_kib, compression)?;
     if case == "dropped-packer" {
         let files = fixture.first_payloads(16)?;
-        harness.drop_packer(&files[..1], false)?;
+        harness.drop_packer(&files[..1], false, Arc::clone(&gate_status))?;
         check_threads(&baseline)?;
-        harness.drop_packer(&files, true)?;
+        harness.drop_packer(&files, true, Arc::clone(&gate_status))?;
         check_threads(&baseline)?;
     }
-    let source = fixture.source(fault);
+    let source = fixture.source(fault, Some(Arc::clone(&gate_status)));
     let before = harness.pack_inventory()?;
     let (outcome, observations) = harness.archive(&source, None)?;
     check_threads(&baseline)?;
@@ -830,7 +884,7 @@ fn back_up_clean(
     harness: &Harness,
     previous: &storage::Blobs,
 ) -> Result<SnapshotFile> {
-    let (outcome, _) = harness.archive(&fixture.source(Fault::None), None)?;
+    let (outcome, _) = harness.archive(&fixture.source(Fault::None, None), None)?;
     let snapshot = outcome?;
     fixture.verify(harness, &snapshot, false, previous)?;
     Ok(snapshot)

@@ -486,9 +486,9 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         "source": source_work,
         "workers_and_map_windows": {
             "available_cores": workers.cores,
-            "file_readers": workers.file_readers,
-            "data_compressors": workers.data_compressors,
-            "tree_compressors": workers.tree_compressors,
+            "file_readers": workers.file_readers.get(),
+            "data_compressors": workers.data_compressors.get(),
+            "tree_compressors": workers.tree_compressors.get(),
             "pack_queue_per_writer": PACK_WRITER_QUEUE,
         },
         "writes": {

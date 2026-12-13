@@ -10,8 +10,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use log::warn;
-
 #[cfg(any(target_os = "linux", windows))]
 use {log::debug, std::ffi::OsString};
 
@@ -19,6 +17,7 @@ use {log::debug, std::ffi::OsString};
 use crate::backend::TEMP_INFIX;
 
 use crate::{
+    RepositoryWarning,
     backend::{FileType, io_err},
     error::{ErrorKind, RusticError, RusticResult},
     id::{Id, constants::HEX_LEN},
@@ -316,8 +315,9 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-struct CleanupDir {
+struct CleanupDir<'a> {
     path: PathBuf,
+    report: &'a dyn Fn(RepositoryWarning),
     #[cfg(target_os = "linux")]
     handle: fs::File,
     #[cfg(windows)]
@@ -325,11 +325,15 @@ struct CleanupDir {
 }
 
 #[cfg(target_os = "linux")]
-impl CleanupDir {
-    fn root(path: &Path) -> io::Result<Self> {
+impl<'a> CleanupDir<'a> {
+    fn root(path: &Path, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let handle = Self::open(libc::AT_FDCWD, path.as_os_str(), 0)?;
-        Ok(Self { path, handle })
+        Ok(Self {
+            path,
+            report,
+            handle,
+        })
     }
 
     fn child(&self, name: &OsStr) -> io::Result<Self> {
@@ -338,6 +342,7 @@ impl CleanupDir {
         let handle = Self::open(self.handle.as_raw_fd(), name, libc::RESOLVE_NO_XDEV)?;
         Ok(Self {
             path: self.path.join(name),
+            report: self.report,
             handle,
         })
     }
@@ -474,8 +479,8 @@ impl CleanupDir {
 }
 
 #[cfg(windows)]
-impl CleanupDir {
-    fn root(path: &Path) -> io::Result<Vec<Self>> {
+impl<'a> CleanupDir<'a> {
+    fn root(path: &Path, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Vec<Self>> {
         let path = std::path::absolute(path)?;
         #[expect(
             clippy::needless_collect,
@@ -486,15 +491,15 @@ impl CleanupDir {
             .into_iter()
             .rev()
             .filter(|p| p.has_root())
-            .map(|p| Self::open(p.to_path_buf()))
+            .map(|p| Self::open(p.to_path_buf(), report))
             .collect()
     }
 
     fn child(&self, name: &OsStr) -> io::Result<Self> {
-        Self::open(self.path.join(name))
+        Self::open(self.path.join(name), self.report)
     }
 
-    fn open(path: PathBuf) -> io::Result<Self> {
+    fn open(path: PathBuf, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
@@ -513,6 +518,7 @@ impl CleanupDir {
         }
         Ok(Self {
             path,
+            report,
             _handle: handle,
         })
     }
@@ -522,7 +528,7 @@ impl CleanupDir {
             .filter_map(|entry| match entry {
                 Ok(entry) => Some(entry.file_name()),
                 Err(err) => {
-                    Self::warn_error("list", &self.path, &err);
+                    self.report_error("list", &self.path, &err);
                     None
                 }
             })
@@ -539,13 +545,13 @@ impl CleanupDir {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-impl CleanupDir {
+impl CleanupDir<'_> {
     fn is_not_repository(&self) -> bool {
         let name = OsStr::new(FileType::CONFIG_NAME);
         match self.metadata(name) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => true,
             Err(err) => {
-                Self::warn_error("query", &self.path.join(name), &err);
+                self.report_error("query", &self.path.join(name), &err);
                 false
             }
             Ok(_) => false,
@@ -554,14 +560,18 @@ impl CleanupDir {
 
     fn listed_names(&self) -> Vec<OsString> {
         self.names().unwrap_or_else(|err| {
-            warn!("cache: cannot list {}: {err}", self.path.display());
+            (self.report)(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!("cache: cannot list {}: {err}", self.path.display()),
+            });
             Vec::new()
         })
     }
 
-    fn warn_error(what: &str, path: &Path, err: &io::Error) {
+    fn report_error(&self, what: &str, path: &Path, err: &io::Error) {
         if err.kind() != io::ErrorKind::NotFound {
-            warn!("cache: cannot {what} {}: {err}", path.display());
+            (self.report)(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!("cache: cannot {what} {}: {err}", path.display()),
+            });
         }
     }
 
@@ -584,7 +594,7 @@ impl CleanupDir {
             let mtime = match mtime {
                 Ok(mtime) => mtime,
                 Err(err) => {
-                    Self::warn_error("query", &path, &err);
+                    self.report_error("query", &path, &err);
                     continue;
                 }
             };
@@ -593,7 +603,7 @@ impl CleanupDir {
             }
             match self.remove_file(&name) {
                 Ok(()) => debug!("cache: removed stale {}", path.display()),
-                Err(err) => Self::warn_error("remove", &path, &err),
+                Err(err) => self.report_error("remove", &path, &err),
             }
         }
     }
@@ -604,23 +614,31 @@ impl CleanupDir {
 /// the cutoff can lose its temporary. The store copy is unaffected. Linux
 /// requires openat2 and Windows requires the ancestor handles to deny write
 /// and delete sharing. Other platforms skip eviction.
-pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
+pub(crate) fn remove_stale_cache_temps(
+    root: &Path,
+    max_age: Duration,
+    report: &dyn Fn(RepositoryWarning),
+) {
     #[cfg(any(target_os = "linux", windows))]
     {
         let Some(base) = root.parent() else {
-            warn!(
-                "cache: skipping stale temporary cleanup for {}: missing cache base",
-                root.display()
-            );
+            report(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!(
+                    "cache: skipping stale temporary cleanup for {}: missing cache base",
+                    root.display()
+                ),
+            });
             return;
         };
-        let pinned = match CleanupDir::root(base) {
+        let pinned = match CleanupDir::root(base, report) {
             Ok(pinned) => pinned,
             Err(err) => {
-                warn!(
-                    "cache: skipping stale temporary cleanup at {}: {err}",
-                    base.display()
-                );
+                report(RepositoryWarning::CacheMaintenanceFailed {
+                    message: format!(
+                        "cache: skipping stale temporary cleanup at {}: {err}",
+                        base.display()
+                    ),
+                });
                 return;
             }
         };
@@ -628,10 +646,12 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
         let base = &pinned;
         #[cfg(windows)]
         let Some(base) = pinned.last() else {
-            warn!(
-                "cache: skipping stale temporary cleanup for {}: missing rooted ancestor",
-                root.display()
-            );
+            report(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!(
+                    "cache: skipping stale temporary cleanup for {}: missing rooted ancestor",
+                    root.display()
+                ),
+            });
             return;
         };
         if let Some(name) = root.file_name() {
@@ -641,15 +661,17 @@ pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = max_age;
-        warn!(
-            "cache: skipping stale temporary cleanup for {}: unsupported platform",
-            root.display()
-        );
+        report(RepositoryWarning::CacheMaintenanceFailed {
+            message: format!(
+                "cache: skipping stale temporary cleanup for {}: unsupported platform",
+                root.display()
+            ),
+        });
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn remove_stale_in_root(base: &CleanupDir, name: &OsStr, max_age: Duration) {
+fn remove_stale_in_root(base: &CleanupDir<'_>, name: &OsStr, max_age: Duration) {
     // A local repository has a flat config file. Refuse to sweep such a
     // directory whether it is configured as the base or as a repository cache.
     if !base.is_not_repository() {
@@ -663,10 +685,12 @@ fn remove_stale_in_root(base: &CleanupDir, name: &OsStr, max_age: Duration) {
     let root = match base.child(name) {
         Ok(root) => root,
         Err(err) => {
-            warn!(
-                "cache: skipping stale shard cleanup at {}: {err}",
-                base.path.join(name).display()
-            );
+            (base.report)(RepositoryWarning::CacheMaintenanceFailed {
+                message: format!(
+                    "cache: skipping stale shard cleanup at {}: {err}",
+                    base.path.join(name).display()
+                ),
+            });
             return;
         }
     };
@@ -681,7 +705,7 @@ fn remove_stale_in_root(base: &CleanupDir, name: &OsStr, max_age: Duration) {
         let tdir = match root.child(dirname.as_ref()) {
             Ok(tdir) => tdir,
             Err(err) => {
-                CleanupDir::warn_error("open", &root.path.join(dirname), &err);
+                root.report_error("open", &root.path.join(dirname), &err);
                 continue;
             }
         };
@@ -691,7 +715,7 @@ fn remove_stale_in_root(base: &CleanupDir, name: &OsStr, max_age: Duration) {
             }
             match tdir.child(&shard) {
                 Ok(shard) => shard.remove_stale_files(now, max_age, is_cache_temp_name),
-                Err(err) => CleanupDir::warn_error("open", &tdir.path.join(&shard), &err),
+                Err(err) => tdir.report_error("open", &tdir.path.join(&shard), &err),
             }
         }
     }
@@ -808,10 +832,10 @@ mod tests {
         for p in kept.iter().chain([&leftover, &tag_leftover]) {
             fs::write(p, b"1")?;
         }
-        remove_stale_cache_temps(&root, STALE_TEMP_AGE);
+        remove_stale_cache_temps(&root, STALE_TEMP_AGE, &crate::repository::log_read_warning);
         assert!(leftover.exists());
         assert!(tag_leftover.exists());
-        remove_stale_cache_temps(&root, Duration::ZERO);
+        remove_stale_cache_temps(&root, Duration::ZERO, &crate::repository::log_read_warning);
         assert!(!leftover.exists());
         assert!(!tag_leftover.exists());
         assert!(tag_dir.is_dir());
@@ -821,7 +845,7 @@ mod tests {
 
         fs::write(tmp.path().join(FileType::CONFIG_NAME), b"repository")?;
         fs::write(&tag_leftover, b"1")?;
-        remove_stale_cache_temps(&root, Duration::ZERO);
+        remove_stale_cache_temps(&root, Duration::ZERO, &crate::repository::log_read_warning);
         assert!(tag_leftover.exists());
         Ok(())
     }
@@ -841,7 +865,7 @@ mod tests {
         fs::create_dir_all(base.join(&shard))?;
         fs::write(base.join(&tag_temp), b"killed writer")?;
         fs::write(base.join(&file_temp), b"killed writer")?;
-        let pinned = CleanupDir::root(&base)?;
+        let pinned = CleanupDir::root(&base, &crate::repository::log_read_warning)?;
         fs::rename(&base, &moved)?;
         fs::create_dir_all(base.join(&shard))?;
         fs::write(base.join(&tag_temp), b"replacement")?;
@@ -871,7 +895,7 @@ mod tests {
 
         let alias = dir.path().join("alias");
         symlink(&store, &alias)?;
-        remove_stale_cache_temps(&alias, Duration::ZERO);
+        remove_stale_cache_temps(&alias, Duration::ZERO, &crate::repository::log_read_warning);
         assert!(temp.exists());
 
         let base = dir.path().join("cache");
@@ -889,13 +913,13 @@ mod tests {
         fs::create_dir_all(&snapshots)?;
         let file_link = snapshots.join(format!("{}-tmp-link", hex('a')));
         symlink(&temp, &file_link)?;
-        remove_stale_cache_temps(&cache, Duration::ZERO);
+        remove_stale_cache_temps(&cache, Duration::ZERO, &crate::repository::log_read_warning);
         assert_eq!(fs::read(&temp)?, b"writer");
         assert!(fs::symlink_metadata(&file_link)?.file_type().is_symlink());
         assert!(fs::symlink_metadata(&tag_link)?.file_type().is_symlink());
 
         fs::write(store.join(FileType::CONFIG_NAME), b"repository")?;
-        remove_stale_cache_temps(&store, Duration::ZERO);
+        remove_stale_cache_temps(&store, Duration::ZERO, &crate::repository::log_read_warning);
         assert!(temp.exists());
         Ok(())
     }

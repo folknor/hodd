@@ -103,20 +103,6 @@ Proposed: make `Display` the full hex with an explicit `.short()`. (storage, rep
 
 **Rec:** fix; an operator resolving damage with stock restic needs the full id.
 
-## HYG-029 - Cache and recovery events use two channels inconsistently
-
-`report_cache_write_failure` logs and sends `CacheWriteFailed`; eviction failures in
-`list_with_size`, `remove`, `to_indexed_ids`, the "not caching, id mismatch" event and
-`remove_stale_in_root` only `warn!`; `CacheInitFailed` goes through the sink with a message,
-`CacheWriteFailed` and `RestRetry` without one ("details are in the log").
-`remove_not_in_list` aggregates `CacheRemovalErrors` only for the caller to flatten into one
-line. The `backup-write-warnings` textlint covers `archiver/`, `blob/`, `indexer.rs`
-and `diagnostics.rs` but not `backend/` or `repository.rs`, and the pipeline's significant parent
-failures (could not load parent tree, marked copy, no subtree, unrepaired tree ids) took
-`debug!` as the escape from it. Proposed: one rule (every sink variant carries its message
-and producers never `warn!`, or the sink only counts); extend the rule's paths; a rule that
-`debug!` in those files does not take `display_log()`. (storage, repocore, pipeline)
-
 ## HYG-035 - Upstream surface in hodd-repo that nothing uses
 
 The mechanical answer an earlier hunt gave still applies: hodd-repo and hodd-source export
@@ -342,43 +328,6 @@ Reach: `worker.rs`, `requester.rs`. On `security()`'s process-wide `OnceLock` ca
 supervisor-level retry), the cached failure is replayed; moving the call into hodd's `main` (hodd
 is the COM host) makes the invariant structural and removes `ComSecurity`. (vss)
 
-## HYG-059 - Small one-offs
-
-- `ByteSize::kib`/`mib` are `const fn` with unchecked multiplication; `ByteSize`'s `Display`
-  indexes a hand-maintained array (repocore).
-- `pipeline::ordered_map` asserts `workers > 0`, held by arithmetic in `for_cores`;
-  `NonZeroUsize` would hold it by type (pipeline).
-- `Parent` uses `InvalidInput` for an entry with no parent directory, only reachable for a
-  non-directory root hodd-source cannot emit (pipeline).
-- `Repository::open_with_read_warnings` decrypts the config twice (repocore).
-- `KeyFile::generate` writes no `created`, so restic's `key list` shows none (repocore).
-- `SnapshotFile`'s `PartialEq` and `Ord` compare only `time` (upstream, documented) (repocore).
-- `config_framing` runs twice per open (repocore).
-- Duplicate `POLY` test constant (repocore).
-- The archiver and tree archiver tests hand-build pack paths, each needing a textlint
-  exception (pipeline).
-- `Wake::notify` treats any non-`EINTR` write error as "already pending" (supervisor).
-- `files_not_to_backup` reallocates its 16 MiB-capable buffers per value (supervisor).
-- `HookCommand::new` re-checks an empty program with different wording (operator).
-- `RawConfig.version` decodes the version a second time; `Config.version` can only be 1
-  (operator).
-- `rest::write_bytes` copies the whole `BytesList` into one `Vec` per POST (operator).
-- `Dir(Arc<DirInner { handle }>)`, `sys::Names`, `pub mod` used as test visibility,
-  `Kind::MetadataOnly("unknown file type")` on Unix, textlint `except` entries keyed to exact
-  source lines (source).
-- `ScriptedBackend::with_call_count` asserts at most, never exactly (storage).
-- `tools/notes_drop.py` uses locale encoding and its section regex would cut at a `## ` inside
-  a fenced block (tooling).
-- The workflow pins actions by tag and takes the image's Rust toolchain (no
-  `rust-toolchain.toml`) (tooling).
-- `bench/pipeline.rs` hard-codes the bench source root twice; `bench/edges.rs`'s ticket
-  subtractions are unchecked (tooling).
-
-The 2026-12-13 design hunt adds: `KeyFile::generate` writes `username: None` as well as `created:
-None`, where restic fills both in; harmless, but a choice worth making deliberately
-(repo-storage). `Config.version` is stored and never needed after the version gate
-(binary-control).
-
 ## HYG-049 - VSS HRESULT names and checkpoint lint rules
 
 Requester calls now go through one `Budget::call` helper, access denied is classified at the
@@ -402,21 +351,6 @@ errors still log at warn while status counts them as errors, and a worker whose 
 the supervisor failed keeps archiving with every later report dropped; stopping it needs an
 archive-aware cancel from the worker side. (supervisor, operator)
 
-## HYG-025 - A malformed last_success time still fails status
-
-`status`, `snapshots` and `password set` now load only the config fields they use. `LastSuccess.time`
-is still a string, so a malformed value makes `status --max-age` exit 1 rather than being refused
-when the status is written; typing it removes that path. (operator, binary-reporting)
-
-## HYG-009 - The VSS close poll remains
-
-The platform and REST 100 ms poll fallbacks are gone (one named `CHILD_EXIT_POLL` for Linux
-without pidfd, a broadcast `RETRY_WAKE` for REST backoff). `vss.rs` keeps `CLOSE_POLL` for the
-create and release waits, because both library waits use `recv_timeout` and the platform wake
-cannot interrupt them. Removing it needs VSS completion readiness waited on together with console
-close, or close-aware cancellation in the library wait APIs, keeping the deadline tie behaviour.
-(supervisor)
-
 ## HYG-042 - Two stacks still share the walk's nesting markers
 
 Parent now looks nodes up by name, so parent matching no longer depends on source sibling order.
@@ -426,14 +360,6 @@ processing passing both markers through, with separate underflow messages; and h
 queued directory handles are bounded by a hodd-repo read-ahead it does not name. One shared frame
 identity, or tree assembly before the readers, would make it one owner; both change the pipeline
 handoff. (pipeline, source)
-
-## HYG-020 - Two spellings still shared across types
-
-Status enums now declare serde and `Display` spellings together in one macro. Two pairs remain:
-status `Commit` and journal `State` each declare `committed`, `not` and `unknown` (a test checks
-they agree; one settled-state type that also models `Started` would make it one owner), and the
-hook phase is spelled both on `HookWhen` in `config.rs` and in the `config_json.rs` static-string
-contract. (operator, vss, source)
 
 ## HYG-006 - The pipeline memory budget is unmeasured
 
@@ -445,25 +371,12 @@ assembly, queue and write, retained skipped-tree bytes, pending index entries an
 validate it. The packer and index five-minute age checks are admission-driven, so idle time and
 slow I/O can push index publication past ten minutes. (pipeline, tooling)
 
-## HYG-012 - The worker gate cannot tell a same-version rebuild
+## HYG-012 - CI's Windows build has no source identity
 
-The worker now greets with the package version before reading stdin, and the supervisor checks it
-before sending any job bytes, so a mismatched child never receives the master key. What it cannot
-catch is the skew the entry was about: a binary replaced at `current_exe()`'s path between the
-supervisor's start and the worker spawn, usually a rebuild of the same version. Ruled out: any
-rustc wrapping in hodd.
-
-The mechanism to use is brokkr's `[cargo_env]` (`brokkr man config cargo_env`): a project script
-computes a content-exact source identity per cargo invocation, brokkr sets it on cargo, and a
-`crates/hodd` build script embeds it with `cargo::rerun-if-env-changed`, so hodd recompiles only
-when the identity changes. Equal identities mean the same source, so a same-source rebuild passes
-harmlessly and any source change is refused. A plain `cargo` (rust-analyzer, or CI's Windows
-`cargo build` unless it goes through brokkr) never sets the variable, so the build script must
-treat it as absent and the gate falls back to the package version there; whether CI's Windows
-build should go through brokkr to get the identity is part of the work. Lessons from mogwai, which
-did the same (bz mogwai#18): read the identity only at the executable entry point, with a
-textlint guard keeping it out of the libraries, so a changed identity recompiles the binary and
-not every consumer; and give the `[cargo_env]` entry an `if_exists` on its script, so `--commit`
-builds of older commits see it absent instead of failing. A `[cargo_env]` name may
-not start with `CARGO`, `RUST`, `BROKKR_`, `LD_`, and a cargo config `[env]` entry for the same
-name is refused. (supervisor)
+Builds through brokkr now embed a content-exact source identity (`scripts/source-identity.sh`
+through `[cargo_env]` and a `crates/hodd` build script), and the worker gate compares it, so a
+same-version source change is refused. CI's Windows job builds with plain `cargo`, so the
+`hodd.exe` that real hosts run greets with the package version only and a same-version rebuild
+still passes there. Either move that build through brokkr (and check the script runs on the
+runner) or accept it. The identity deliberately covers source, not compiler or features.
+(supervisor)

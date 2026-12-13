@@ -12,15 +12,26 @@ pub struct ByteSize(pub u64);
 
 impl ByteSize {
     /// Construct a byte count from kibibytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the byte count exceeds `u64::MAX`.
     #[must_use]
     pub const fn kib(size: u64) -> Self {
-        Self(size * 1024)
+        Self(size.checked_mul(1024).expect("kibibyte count exceeds u64"))
     }
 
     /// Construct a byte count from mebibytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the byte count exceeds `u64::MAX`.
     #[must_use]
     pub const fn mib(size: u64) -> Self {
-        Self(size * MIB_U64)
+        Self(
+            size.checked_mul(MIB_U64)
+                .expect("mebibyte count exceeds u64"),
+        )
     }
 
     /// Return the byte count.
@@ -36,10 +47,18 @@ impl std::fmt::Display for ByteSize {
         if self.0 < 1024 {
             return write!(f, "{} B", self.0);
         }
-        let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
         let exponent = self.0.ilog2() / 10;
+        let unit = match exponent {
+            1 => "KiB",
+            2 => "MiB",
+            3 => "GiB",
+            4 => "TiB",
+            5 => "PiB",
+            6 => "EiB",
+            _ => unreachable!("u64 counts above 1023 use exponents 1 through 6"),
+        };
         let value = self.0 as f64 / (1_u64 << (10 * exponent)) as f64;
         let precision = f.precision().unwrap_or(1);
-        write!(f, "{value:.precision$} {}", units[exponent as usize - 1])
+        write!(f, "{value:.precision$} {unit}")
     }
 }

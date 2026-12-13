@@ -1,15 +1,15 @@
 //! The worker thread: COM setup, command loop, cleanup state and the abort path.
 
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use windows_core::GUID;
 
-use super::Ready;
 use super::com::{Budget, ComGuard, WaitOutcome, hres, run_async, security};
 use super::requester;
 use super::status::{check_status, guid};
 use super::sys::*;
+use super::{Ready, Reply};
 use crate::error::{CleanupIssue, Error, ErrorKind};
 use crate::path::ParsedPath;
 use crate::types::{Completion, DeletionOutcome, Phase, SnapshotOptions, StatusReport};
@@ -192,13 +192,13 @@ fn complete(mut session: Session, budget: Budget) -> Completion {
 }
 
 /// A command from the handle, with the channel its outcome goes back on.
-pub(crate) enum Command {
+pub(super) enum Command {
     Complete {
         deadline: Instant,
-        reply: Sender<Completion>,
+        reply: Reply<Completion>,
     },
     Abort {
-        reply: Sender<Result<(), Error>>,
+        reply: Reply<Result<(), Error>>,
     },
 }
 
@@ -257,7 +257,7 @@ pub(super) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
-    ready: &SyncSender<Ready>,
+    ready: Reply<Ready>,
     commands: &Receiver<Command>,
 ) {
     let mut warnings = Vec::new();

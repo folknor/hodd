@@ -79,8 +79,8 @@ use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
 
 use super::{
-    Entry, FileId, IdScheme, IdentityChanged, Kind, Names, SdPolicy, Stat,
-    append_resolved_ancestors, verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
+    verify,
 };
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
@@ -133,12 +133,7 @@ const _: () = {
 
 /// An opened directory: children are stat'ed and opened relative to its handle.
 #[derive(Debug, Clone)]
-pub struct Dir(Arc<DirInner>);
-
-#[derive(Debug)]
-struct DirInner {
-    handle: File,
-}
+pub struct Dir(Arc<File>);
 
 fn path_open(path: &Path, access: u32, flags: u32) -> io::Result<File> {
     OpenOptions::new()
@@ -162,7 +157,7 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
     };
     let attrs = OBJECT_ATTRIBUTES {
         Length: OBJECT_ATTRIBUTES_LENGTH,
-        RootDirectory: parent.0.handle.as_raw_handle(),
+        RootDirectory: parent.0.as_raw_handle(),
         ObjectName: &raw const uname,
         // Case-sensitive: the name is the exact one enumerated.
         Attributes: 0,
@@ -214,7 +209,7 @@ fn listable(f: File, expect: Option<FileId>) -> io::Result<Dir> {
         }
         None => {}
     }
-    Ok(Dir(Arc::new(DirInner { handle: f })))
+    Ok(Dir(Arc::new(f)))
 }
 
 /// Opens a directory by path (a root, a crossed mount's target). `expect` is the id its
@@ -242,13 +237,13 @@ pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir
     )
 }
 
-pub fn read_dir(dir: &Dir) -> io::Result<Names> {
+pub fn read_dir(dir: &Dir) -> io::Result<Vec<Entry>> {
     // u64 elements: FILE_FULL_DIR_INFO needs 8-byte alignment.
     let mut buf = vec![0u64; DIRECTORY_BUFFER_WORDS];
     read_dir_with_buffer(dir, &mut buf)
 }
 
-fn read_dir_with_buffer(dir: &Dir, buf: &mut [u64]) -> io::Result<Names> {
+fn read_dir_with_buffer(dir: &Dir, buf: &mut [u64]) -> io::Result<Vec<Entry>> {
     let bytes_len = size_of_val(buf);
     let size = u32::try_from(bytes_len).map_err(io::Error::other)?;
     let mut names = Vec::new();
@@ -257,7 +252,7 @@ fn read_dir_with_buffer(dir: &Dir, buf: &mut [u64]) -> io::Result<Names> {
         // SAFETY: `buf` is writable for `size` bytes and suitably aligned.
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                dir.0.handle.as_raw_handle(),
+                dir.0.as_raw_handle(),
                 class,
                 buf.as_mut_ptr().cast::<c_void>(),
                 size,

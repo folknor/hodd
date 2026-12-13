@@ -35,6 +35,9 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 
 - Repositories must stay restorable by stock restic. On Linux x86_64, the interop test proves it against the binaries in `interop-bin/`.
 - There are no live hosts and no deployments. We keep no other backwards compatibility: not in config keys, the worker protocol, `status.json`, the journal, cache layout or snapshot lineage. Rip and tear, move fast, break things.
+- The supervisor sends the worker job only after their greetings match exactly. Brokkr
+  stamps tracked source content into the executable. Builds that do not go through brokkr
+  greet with the package version.
 - The `windows-msvc` lint sweeps clippy-check Windows code from Linux; they do not run it. Anything under `#[cfg(windows)]` is unproven until run on a Windows box.
 - `windows-core` and `windows-bindgen` are pinned to the same release. Never bump one without the other.
 

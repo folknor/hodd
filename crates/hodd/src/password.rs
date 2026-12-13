@@ -392,10 +392,16 @@ mod tests {
         };
     }
 
-    restic_password_case!(restic_password_utf8_bom, b"\xef\xbb\xbf \tsecret\r\n", b"secret");
+    restic_password_case!(
+        restic_password_utf8_bom,
+        b"\xef\xbb\xbf \tsecret\r\n",
+        b"secret"
+    );
     restic_password_case!(
         restic_password_utf16le,
-        &[0xff, 0xfe, b's', 0, b'e', 0, b'c', 0, b'r', 0, b'e', 0, b't', 0],
+        &[
+            0xff, 0xfe, b's', 0, b'e', 0, b'c', 0, b'r', 0, b'e', 0, b't', 0
+        ],
         b"secret"
     );
     restic_password_case!(

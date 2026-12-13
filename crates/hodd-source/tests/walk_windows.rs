@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
 use hodd_repo::{ReadSource, ReadSourceEntry, ReadSourceOpen};
-use hodd_source::winattrs::{CREATION_TIME, FILE_ATTRIBUTES, SECURITY_DESCRIPTOR};
 use hodd_source::{
-    BackupFile, ExcludeRules, ExcludeSet, LiveResolver, NoteSink, Resolved, Resolver, RootError,
-    Roots, ShadowSource, WalkNoteKind, canonical_roots, check_aliases,
+    BackupFile, CREATION_TIME, ExcludeRules, ExcludeSet, FILE_ATTRIBUTES, LiveResolver, NoteSink,
+    Resolved, Resolver, RootError, Roots, SECURITY_DESCRIPTOR, ShadowSource, WalkNoteKind,
+    canonical_roots, check_aliases,
 };
 use hodd_test_fixture::TestDir;
 use hodd_vss::{OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};

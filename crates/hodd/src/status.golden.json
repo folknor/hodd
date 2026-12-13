@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "host": "db",
   "run_id": "r",
   "log": "runs/r/hodd.log",
@@ -68,7 +68,7 @@
     "u"
   ],
   "last_success": {
-    "time": "t",
+    "time": "2026-01-01T00:00:00Z",
     "snapshot_id": "last"
   },
   "repository_id": "id"

@@ -128,9 +128,12 @@ fn read_metadata_prefix(mut reader: impl Read, share: usize) -> io::Result<Vec<u
 /// file decodes to at most [`MAX_DECODED_FILE`] bytes; an uncompressed one is as large
 /// as what was read.
 pub(crate) fn decrypt_file(key: &impl CryptoKey, data: &[u8]) -> RusticResult<Vec<u8>> {
-    decode_file(key.decrypt_data(data)?, |frame| {
-        decode_at_most(frame, MAX_DECODED_FILE)
-    })
+    decode_decrypted_file(key.decrypt_data(data)?)
+}
+
+/// The decoding half of [`decrypt_file`], for plaintext a caller already authenticated.
+pub(crate) fn decode_decrypted_file(decrypted: Vec<u8>) -> RusticResult<Vec<u8>> {
+    decode_file(decrypted, |frame| decode_at_most(frame, MAX_DECODED_FILE))
 }
 
 fn decode_file<T: From<Vec<u8>>>(

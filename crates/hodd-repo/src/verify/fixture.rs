@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::{
-    Fault, Handoff, Harness, Source,
+    Fault, GateStatus, Handoff, Harness, Probe, Source,
     storage::{Blobs, Locations},
 };
 
@@ -235,12 +235,12 @@ impl Fixture {
         Ok(files)
     }
 
-    pub(super) fn source(&self, fault: Fault) -> Source {
+    pub(super) fn source(&self, fault: Fault, gate_status: Option<Arc<GateStatus>>) -> Source {
         Source {
             entries: self.entries.clone(),
             fault,
             opens: Arc::default(),
-            probe: Arc::default(),
+            probe: Arc::new(gate_status.map_or_else(Probe::default, Probe::with_gate_status)),
         }
     }
 
@@ -378,7 +378,7 @@ impl Fixture {
         )?;
         generate(work, &["mutate", "."])?;
         let edited = Self::load(work)?;
-        let source = edited.source(Fault::None);
+        let source = edited.source(Fault::None, None);
         let (outcome, _) = harness.archive(&source, Some(parent))?;
         let snapshot = outcome?;
         ensure!(

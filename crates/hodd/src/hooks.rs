@@ -213,7 +213,7 @@ pub struct HookCommand {
 }
 
 impl HookCommand {
-    /// Refuses an empty program.
+    /// Refuses an empty program, including for callers outside config loading.
     pub fn new(program: String, args: Vec<String>) -> Result<Self> {
         if program.is_empty() {
             bail!("empty hook command");
@@ -269,14 +269,6 @@ struct Manifest {
 struct ManifestFile {
     path: String,
     size: u64,
-}
-
-pub fn phase(when: HookWhen) -> &'static str {
-    match when {
-        HookWhen::BeforeSnapshot => "before-snapshot",
-        HookWhen::AfterSuccess => "after-success",
-        HookWhen::AlwaysAfter => "always-after",
-    }
 }
 
 /// What an interrupt does to a hook of phase `when`. `always-after` is the cleanup phase:
@@ -471,7 +463,7 @@ pub fn run(
         cmd.args(args)
             .current_dir(run_dir)
             .env(ENV_HODD_RUN_ID, run_id)
-            .env(ENV_HODD_PHASE, phase(hook.when))
+            .env(ENV_HODD_PHASE, hook.when.as_str())
             .env(ENV_HODD_RESULT, result);
         if let Some(m) = &manifest_path {
             cmd.env(ENV_HODD_MANIFEST, m);
@@ -584,18 +576,6 @@ mod tests {
     use super::*;
     use crate::config::OnFailure;
     use std::collections::BTreeSet;
-
-    #[test]
-    fn hook_phase_matches_serde() -> Result<()> {
-        for when in [
-            HookWhen::BeforeSnapshot,
-            HookWhen::AfterSuccess,
-            HookWhen::AlwaysAfter,
-        ] {
-            assert_eq!(serde_json::to_value(when)?, phase(when));
-        }
-        Ok(())
-    }
 
     /// Roots for test manifests: artifacts must lie under `/s`.
     #[cfg(unix)]
