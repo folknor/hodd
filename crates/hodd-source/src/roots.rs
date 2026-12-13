@@ -196,8 +196,9 @@ pub enum ArtifactError {
     Lookup { path: String, cause: std::io::Error },
     #[error("its on-disk spelling is not valid Unicode")]
     NotUnicode,
-    /// A root passed in is not in the root grammar. Callers pass `Roots` labels, so this is
-    /// a caller bug rather than a manifest fault.
+    /// A `Roots` label failed to parse again. `Roots` admits only labels the root grammar
+    /// emitted, so this is a broken invariant, never a manifest fault; it is reported rather
+    /// than skipped so a root can never silently drop out of the match.
     #[error("configured root `{root}` is not a valid root: {source}")]
     InvalidRoot { root: String, source: PathError },
 }
@@ -216,16 +217,25 @@ pub enum ArtifactError {
 /// spelling at manifest read: a later rename before the shadow is taken, or a link below
 /// the root that the walker records instead of crossing, makes the snapshot check fail
 /// loudly rather than pass. Off Windows (the test seam), components compare exactly.
-pub fn artifact_key(path: &str, roots: &[PathBuf]) -> Result<String, ArtifactError> {
+pub fn artifact_key(path: &str, roots: &Roots) -> Result<String, ArtifactError> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
 
         let wide: Vec<u16> = path.encode_utf16().collect();
-        let roots: Vec<Vec<u16>> = roots
+        // Every root is parsed before any matching (a `Roots` label parses by
+        // construction), so no root is ever silently skipped.
+        let roots = roots
+            .as_paths()
             .iter()
-            .map(|root| root.as_os_str().encode_wide().collect())
-            .collect();
+            .map(|root| {
+                let label: Vec<u16> = root.as_os_str().encode_wide().collect();
+                parse(&label).map_err(|source| ArtifactError::InvalidRoot {
+                    root: root.display().to_string(),
+                    source,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let key = windows_artifact_key(&wide, &roots, sys::path_identity, sys::entry_name)?;
         String::from_utf16(&key).map_err(|_| ArtifactError::NotUnicode)
     }
@@ -242,7 +252,7 @@ pub fn artifact_key(path: &str, roots: &[PathBuf]) -> Result<String, ArtifactErr
             return Err(ArtifactError::Dots);
         }
         let comps: Vec<_> = path.components().collect();
-        if roots.iter().any(|root| {
+        if roots.as_paths().iter().any(|root| {
             let root: Vec<_> = root.components().collect();
             comps.starts_with(&root)
         }) {
@@ -259,7 +269,7 @@ pub fn artifact_key(path: &str, roots: &[PathBuf]) -> Result<String, ArtifactErr
 #[cfg(any(windows, test))]
 fn windows_artifact_key(
     path: &[u16],
-    roots: &[Vec<u16>],
+    roots: &[hodd_vss::path::ParsedPath],
     mut identity: impl FnMut(&[u16]) -> std::io::Result<FileId>,
     mut lookup: impl FnMut(&[u16]) -> Option<Vec<u16>>,
 ) -> Result<Vec<u16>, ArtifactError> {
@@ -267,17 +277,6 @@ fn windows_artifact_key(
         PathError::DotComponent => ArtifactError::Dots,
         e => ArtifactError::Invalid(e),
     })?;
-    // Every root is parsed before any matching, so a root outside the grammar is an error
-    // whatever the artifact, never silently skipped.
-    let roots = roots
-        .iter()
-        .map(|r| {
-            parse(r).map_err(|source| ArtifactError::InvalidRoot {
-                root: String::from_utf16_lossy(r),
-                source,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let within =
         |root: &hodd_vss::path::ParsedPath| path.components().len() >= root.components().len();
     let exact = roots.iter().find(|root| {
@@ -665,21 +664,16 @@ mod tests {
         }
     }
 
+    /// Roots come in as `Roots` labels, which the Windows grammar parses by construction
+    /// (a root outside it is refused by `Roots`, see `invalid_rejected`).
     fn key(path: &str, roots: &[&str]) -> Result<String, ArtifactError> {
-        let roots: Vec<_> = roots.iter().map(|r| wide(r)).collect();
+        let roots = roots
+            .iter()
+            .map(|r| parse(&wide(r)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ArtifactError::Invalid)?;
         windows_artifact_key(&wide(path), &roots, fake_identity, fake_lookup)
             .map(|k| String::from_utf16_lossy(&k))
-    }
-
-    #[test]
-    fn artifact_key_refuses_a_root_outside_the_grammar() {
-        assert!(matches!(
-            key(r"D:\Data\x.bak", &[r"D:\Data", r"\\server\share"]),
-            Err(ArtifactError::InvalidRoot {
-                source: PathError::Unc,
-                ..
-            })
-        ));
     }
 
     #[test]

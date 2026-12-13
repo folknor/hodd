@@ -543,14 +543,6 @@ qualification. Linux could use the fd directly instead of `/proc` paths. Propose
 skip; use `openat`/`unlinkat`/`fdopendir`. The CI run showed the refusal of junctions and
 symlinks works on Windows. (storage)
 
-## HYG-046 - Windows path grammar spelled in several places
-
-`hodd_source::artifact_key` takes `&[PathBuf]`, so the hook manifest path (`hooks.rs`
-`read_manifest` and `run_hooks`, fed by the supervisor's `Option<ValidatedRoots>`) can hand
-it roots outside the grammar; `windows_artifact_key` now refuses one with
-`ArtifactError::InvalidRoot` instead of dropping it. Proposed: take `&Roots`, deciding what a
-manifest with artifacts means when the supervisor has no roots. (source, binary-control)
-
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
 `ps/smoke-compare.ps1` is the only shared code. Each script has its own case runner, PASS and
@@ -793,8 +785,7 @@ file and password") on the writer path; `key_file` reports JSON serialization as
 `FileArchiver::finalize` and `TreeArchiver::finalize`, `backup_tree`'s error docs and
 `// TODO: Add more errors!`, the `Archiver::index` field doc copied from `be`, `TODO: add
 documentation` markers, `Cache::remove`'s trace copied from `write_bytes`. The Unix
-`password_os` error tells an operator to use `plain` "for tests". The supervisor's `Run.roots`
-comment says "filled in by `main`" meaning `Run::main`. `register-task.ps1` and
+`password_os` error tells an operator to use `plain` "for tests". `register-task.ps1` and
 `sql-backup.ps1` headers still say "unproven until run on Windows / a SQL host", which the
 Windows workflow now runs. AGENTS.md says `brokkr test` always passes `--release`,
 while `brokkr.toml` sets `[test] debug = true`. (repocore, pipeline, storage, supervisor,

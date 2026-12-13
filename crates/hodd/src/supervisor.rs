@@ -162,9 +162,6 @@ pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
 /// Mutable state of one run, turned into `status.json` at the end.
 struct Run<'a> {
     cfg: &'a Config,
-    /// Set once root validation succeeded; `None` before that and for a refused run, so
-    /// the hooks of its ending get no roots. The active path borrows its own copy.
-    roots: Option<ValidatedRoots>,
     /// The host variables every hook of this run inherits, read once at its start.
     hook_env: hooks::HookEnv,
     args: Args,
@@ -575,7 +572,6 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
-        roots: None,
         hook_env: hooks::HookEnv::capture(),
         state,
         journal,
@@ -701,7 +697,6 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        self.roots = Some(roots.clone());
         let roots = &roots;
         let password = match crate::password::load(
             &cfg.repository.password_file,
@@ -847,7 +842,7 @@ impl Run<'_> {
 
         // Before-snapshot hooks must publish their artifacts before creating VSS.
         // Keep HODD_RESULT set to an empty string for before-snapshot hook scripts.
-        let hooks = self.run_hooks(HookWhen::BeforeSnapshot, "");
+        let hooks = self.run_hooks(HookWhen::BeforeSnapshot, "", Some(roots));
         if interrupt::requested() {
             return self.interrupted();
         }
@@ -1248,7 +1243,9 @@ impl Run<'_> {
     /// deadline and reaped by `max-runtime`; after hooks are stopped at `max-runtime` and
     /// reaped within the hook reap bound alone (outer slack, see
     /// [`task_time_limit_minutes`]).
-    fn run_hooks(&mut self, when: HookWhen, result: &str) -> Hooks {
+    /// `roots` bound manifest artifacts: the run's validated roots for before-snapshot,
+    /// `None` for the after phases (see [`hooks::run`]).
+    fn run_hooks(&mut self, when: HookWhen, result: &str, roots: Option<&ValidatedRoots>) -> Hooks {
         let cfg = self.cfg;
         let run_dir = self.state.run(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
@@ -1286,7 +1283,7 @@ impl Run<'_> {
                 &run_dir,
                 result,
                 limits,
-                self.roots.as_ref().map_or(&[], ValidatedRoots::as_paths),
+                roots.map(ValidatedRoots::roots),
                 &self.hook_env,
             ) else {
                 skipped(self);
@@ -1623,9 +1620,11 @@ impl Run<'_> {
     fn finish(mut self, exit: Exit) -> Exit {
         let result = exit.outcome().hook_result();
         if exit == Exit::Ok && self.commit == Commit::Committed {
-            _ = self.run_hooks(HookWhen::AfterSuccess, result);
+            _ = self.run_hooks(HookWhen::AfterSuccess, result, None);
         }
-        _ = self.run_hooks(HookWhen::AlwaysAfter, result);
+        // No roots: the ending may come before they were validated, and config allows a
+        // manifest only on before-snapshot hooks.
+        _ = self.run_hooks(HookWhen::AlwaysAfter, result, None);
         self.publish(exit)
     }
 

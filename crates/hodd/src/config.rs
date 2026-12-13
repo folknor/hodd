@@ -285,7 +285,8 @@ pub struct Hook {
 /// The configured roots after [`Config::validated_roots`], its only constructor: in
 /// on-disk spelling where it could be read, in `Roots` form, and with no overlap among
 /// the identities the alias check could inspect (incomplete checks were warned about).
-/// VSS, parent selection and the worker job take this, never the configured `Roots`.
+/// VSS, parent selection, the worker job and before-snapshot hook manifests take this,
+/// never the configured `Roots`.
 /// The job carries only the inner `Roots`: a receiver cannot re-establish the alias check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedRoots(Roots);

@@ -32,6 +32,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use hodd_source::Roots;
 use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
@@ -229,7 +230,7 @@ pub fn runs_on_interrupt(when: HookWhen) -> OnInterrupt {
 /// not a guessed case rule, decides which root holds it and how it is spelled, so the
 /// worker's exact lookup in the committed snapshot uses the spelling the walker records.
 /// The worker checks file type and size against the committed snapshot.
-fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Artifact>> {
+fn read_manifest(path: &Path, run_id: &str, roots: &Roots) -> Result<Vec<Artifact>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("manifest {} not written", path.display()))?;
     let m: Manifest = serde_json::from_str(&text).context("manifest is not valid JSON")?;
@@ -319,16 +320,20 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
 }
 
 /// Runs one hook within its timeout and the run bound in `limits`, plus a bounded wait
-/// for its exit after a kill. `roots` are the configured backup roots, which bound the
-/// manifest's artifact paths; `env` the host variables it inherits. `None` when an
-/// interrupt came before the hook's process started: the hook was skipped, not failed.
+/// for its exit after a kill. `manifest_roots` are the run's validated backup roots, which
+/// bound the manifest's artifact paths: present for the before-snapshot phase, the only one
+/// config lets declare a manifest, and absent for the after phases, which can run on an
+/// ending reached before the roots were validated. A manifest hook given none fails before
+/// it starts, so it can do no work and no empty manifest can pass. `env` the host
+/// variables it inherits. `None` when an interrupt came before the hook's process started:
+/// the hook was skipped, not failed.
 pub fn run(
     hook: &Hook,
     run_id: &str,
     run_dir: &RunDir,
     result: &str,
     limits: Limits,
-    roots: &[PathBuf],
+    manifest_roots: Option<&Roots>,
     env: &HookEnv,
 ) -> Option<Outcome> {
     let start = Instant::now();
@@ -349,7 +354,14 @@ pub fn run(
     };
     let on_interrupt = runs_on_interrupt(hook.when);
     let r = (|| -> Result<Vec<Artifact>> {
-        // Live: a console close already recorded leaves a hook no time to start.
+        let manifest_roots = match (hook.manifest, manifest_roots) {
+            (true, None) => {
+                bail!("declares a manifest outside before-snapshot, where no validated roots exist")
+            }
+            (true, Some(roots)) => Some(roots),
+            (false, _) => None,
+        };
+        // Live:a console close already recorded leaves a hook no time to start.
         if let Err(cutoff) = stop.live().remaining(start) {
             return Err(no_time(cutoff, &mut cut_by_run));
         }
@@ -358,8 +370,9 @@ pub fn run(
             .absolute()
             .with_context(|| format!("resolving hook directory {}", run_dir.path().display()))?;
         let log_path = run_dir.hook_log(&hook.name);
-        let manifest_path: Option<PathBuf> =
-            hook.manifest.then(|| run_dir.hook_manifest(&hook.name));
+        let manifest: Option<(PathBuf, &Roots)> =
+            manifest_roots.map(|roots| (run_dir.hook_manifest(&hook.name), roots));
+        let manifest_path = manifest.as_ref().map(|(m, _)| m);
         let run_dir = run_dir.path();
         std::fs::create_dir_all(run_dir)
             .with_context(|| format!("creating hook directory {}", run_dir.display()))?;
@@ -442,8 +455,8 @@ pub fn run(
         if !status.success() {
             bail!("exited with {status}");
         }
-        match &manifest_path {
-            Some(m) => read_manifest(m, run_id, roots)
+        match &manifest {
+            Some((m, roots)) => read_manifest(m, run_id, roots)
                 .with_context(|| format!("checking manifest {}", m.display())),
             None => Ok(Vec::new()),
         }
@@ -504,8 +517,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Roots for test manifests: artifacts must lie under `/s`.
-    fn roots() -> Vec<PathBuf> {
-        vec![PathBuf::from("/s")]
+    fn roots() -> Result<Roots> {
+        Ok(Roots::parse(&["/s"])?)
     }
 
     /// A run bound `left` from now, as before-snapshot hooks get it, reaped within the hook
@@ -585,7 +598,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             // Before-snapshot hooks get an empty result, as the supervisor passes.
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -614,7 +627,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -638,7 +651,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
                 &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
-                &roots(),
+                Some(&roots()?),
                 &HookEnv::capture()
             )
             .context("hook was interrupted")?
@@ -653,7 +666,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
                 &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
-                &roots(),
+                Some(&roots()?),
                 &HookEnv::capture()
             )
             .context("hook was interrupted")?
@@ -672,7 +685,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -687,8 +700,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     }
 
     #[test]
-    fn artifact_paths_must_lie_under_a_root() {
-        let roots = [PathBuf::from("/s"), PathBuf::from("/data/db")];
+    fn artifact_paths_must_lie_under_a_root() -> Result<()> {
+        let roots = Roots::parse(&["/s", "/data/db"])?;
         let within = |p: &str| hodd_source::artifact_key(p, &roots).is_ok();
         assert!(within("/s/x.bak"));
         assert!(within("/data/db/a/b.bak"));
@@ -696,6 +709,32 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         assert!(!within("/s/../etc/passwd"));
         assert!(!within("/s/./x.bak"));
         assert!(!within("/t/x.bak"));
+        Ok(())
+    }
+
+    /// Only before-snapshot hooks get roots. A manifest hook without them (a config rule
+    /// broken) fails before it starts, so even an empty manifest cannot pass.
+    #[test]
+    fn a_manifest_hook_without_roots_fails_before_it_starts() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let ran = d.path().join("ran");
+        let script = format!(
+            r#"touch '{}'; printf '{{"run_id":"r1","files":[]}}' > "$HODD_MANIFEST""#,
+            ran.display()
+        );
+        let o = run(
+            &hook("m", &script, true, 10),
+            "r1",
+            &RunDir::new(d.path().into()),
+            "",
+            limits(Duration::from_secs(10)),
+            None,
+            &HookEnv::capture(),
+        )
+        .context("hook was interrupted")?;
+        assert!(!o.status.ok);
+        assert!(!ran.exists());
+        Ok(())
     }
 
     /// Waits for `pid` to disappear. A killed orphan is reaped by init, briefly a zombie.
@@ -729,7 +768,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_millis(500)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -748,7 +787,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -767,7 +806,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
                 &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
-                &roots(),
+                Some(&roots()?),
                 &HookEnv::capture(),
             )
             .context("hook was interrupted")?
@@ -780,7 +819,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_millis(300)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -799,7 +838,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::ZERO),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -818,7 +857,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
@@ -851,7 +890,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
-            &roots(),
+            Some(&roots()?),
             &host,
         )
         .context("hook was interrupted")?;
