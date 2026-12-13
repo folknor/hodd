@@ -111,6 +111,27 @@ region = "string"
 require_live_paths = true
 message = "use the tag constants or helpers in crate::protocol::tags"
 
+# The PowerShell test and operator scripts take state paths from `check-config --json`
+# (`state.status_file`, `state.runs`, `state.cache` and the rest), never by spelling a name
+# in the state directory. A tripwire on quoted or separator-bounded names.
+[[textlint]]
+name = "script-state-layout"
+paths = ["scripts/**/*.ps1", "ps/**/*.ps1"]
+pattern = '''(?i)['"\\/](?:status\.json|runs|cache|runs\.jsonl|\.hodd-run\.lock|run\.lock)['"\\/]'''
+require_live_paths = true
+message = "read state paths from hodd check-config --json, not by spelling them"
+
+# A script renders each config it needs from its inputs (or derives one with hodd
+# derive-test-config); it never patches another config's text, which silently does nothing
+# when that text's spelling moves.
+[[textlint]]
+name = "script-config-text-patch"
+paths = ["scripts/**/*.ps1", "ps/**/*.ps1"]
+pattern = '''(?i)-Raw\s*\)\s*\.\s*Replace\s*\('''
+multiline = true
+require_live_paths = true
+message = "render the config from its inputs instead of editing another config's text"
+
 # Only the seams module names a seam variable, so only it can read one. The integration
 # tests spell the names independently, as wire assertions.
 [[textlint]]

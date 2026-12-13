@@ -39,7 +39,7 @@ jobs:
       - name: Elevated VSS integration tests
         if: ${{ !cancelled() }}
         run: ./scripts/windows-vss.ps1 -LogDirectory windows-logs
-      - name: Build the hodd-test driver for the lifecycle cases
+      - name: Build the hodd-test driver for the worker-hang lifecycle cases
         if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p hodd --bin hodd-test --features test-seams 2>&1 |
@@ -48,7 +48,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           ./scripts/windows-e2e.ps1 -Exe target/x86_64-pc-windows-msvc/release/hodd.exe `
-            -LifecycleExe target/debug/hodd-test.exe -LogDirectory windows-logs
+            -DriverExe target/debug/hodd-test.exe -LogDirectory windows-logs
       - uses: actions/upload-artifact@v7
         if: always()
         with:

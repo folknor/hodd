@@ -1,7 +1,8 @@
 # Dot-sourced by windows-e2e.ps1 after a snapshot has been committed and listed.
 Test-Case 'cache path for the committed snapshot' {
-    $cacheBase = Join-Path $state 'cache'
-    $roots = @(Get-ChildItem -LiteralPath $cacheBase -Directory)
+    # The cache base is hodd's state layout; the per-repository directory below it and
+    # its snapshots shard shape are hodd-repo's cache layout, asserted here.
+    $roots = @(Get-ChildItem -LiteralPath $facts.state.cache -Directory)
     if ($roots.Count -ne 1) { throw 'Expected one repository cache directory' }
     $script:cacheRoot = $roots[0].FullName
     if (-not $backup.snapshot_id) { throw 'No backup snapshot to look up in the cache' }
@@ -68,7 +69,13 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
             if (-not $cacheRoot) { throw 'No cache fixture' }
             $dir = (New-Item -ItemType Directory (Join-Path $root "cache-$kind-$level")).FullName
             $aliasState = Join-Path $dir 'state'
-            $left = Join-Path $aliasState ('cache\' + (Split-Path $cacheRoot -Leaf))
+            # Rendered from its inputs like every e2e config, same repository and password
+            # file, its own state directory; hodd names where that directory's cache is.
+            $cfg = Join-Path $dir 'config.toml'
+            Write-E2eConfig $cfg @($source) $aliasState
+            $aliasFacts = Get-E2eFacts $cfg @($source) $aliasState
+            $repoCache = Join-Path $aliasFacts.state.cache (Split-Path $cacheRoot -Leaf)
+            $left = $repoCache
             $right = Join-Path $dir 'external'
             switch ($level) {
                 'root' { $suffix = 'index\aa' }
@@ -82,14 +89,24 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
             [IO.File]::SetLastWriteTimeUtc($sentinel, [datetime]::UtcNow.AddDays(-2))
             $null = New-Item -ItemType Directory -Force (Split-Path $left)
             $null = New-Item -ItemType $kind -Path $left -Target $right
-            $cfg = Join-Path $dir 'config.toml'
-            (Get-Content -LiteralPath $config -Raw).Replace("'repo-password.dpapi'", "'$(Join-Path $root 'repo-password.dpapi')'").
-                Replace("state-dir = '$state'", "state-dir = '$aliasState'") | Set-Content -LiteralPath $cfg
+            # Below the root, a stale temp in an ordinary shard of the same cache must go on
+            # the same call, or a cleanup that never ran would pass as one that skipped the link.
+            $control = $null
+            if ($level -ne 'root') {
+                $controlDir = (New-Item -ItemType Directory -Force (Join-Path $repoCache 'snapshots\aa')).FullName
+                $control = Join-Path $controlDir $name
+                Set-Content -LiteralPath $control -Value 'must be removed by cache cleanup'
+                [IO.File]::SetLastWriteTimeUtc($control, [datetime]::UtcNow.AddDays(-2))
+            }
             Invoke-LoggedHodd "cache-$kind-$level" @('snapshots', '--config', $cfg)
             if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) { throw "Cleanup followed the $kind" }
+            if ($control -and (Test-Path -LiteralPath $control)) { throw 'Cleanup did not run in the ordinary shard' }
             if ($level -eq 'root') {
                 $stderr = Join-Path $logs ('hodd-{0:D2}-cache-{1}-{2}.stderr.txt' -f $script:hoddInvocation, $kind, $level)
-                if ((Get-Content -LiteralPath $stderr -Raw) -notmatch 'using no cache') {
+                # The fallback alone could be any cache failure; the cause names the alias.
+                $text = Get-Content -LiteralPath $stderr -Raw
+                if ($text -notmatch 'using no cache' -or
+                    $text -notmatch 'cache root must be a directory without a symlink or reparse point') {
                     throw 'Cache root alias was not reported as refused'
                 }
             }

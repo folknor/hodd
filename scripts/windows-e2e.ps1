@@ -2,7 +2,8 @@
 #Requires -RunAsAdministrator
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [string]$LifecycleExe,
+    # The hodd-test driver (test-seams build), for the worker-hang lifecycle cases only.
+    [string]$DriverExe,
     [Parameter(Mandatory)][string]$LogDirectory,
     [switch]$Sql
 )
@@ -14,6 +15,8 @@ $root = (New-Item -ItemType Directory (Join-Path $env:SystemDrive "\hodd-e2e-$([
 $source = Join-Path $root 'source tree'
 $config = Join-Path $root 'hodd.toml'
 $state = Join-Path $root 'state'
+$passwordFile = Join-Path $root 'repo-password.dpapi'
+$facts = $null
 $restore = Join-Path $root 'restore'
 $password = [guid]::NewGuid().ToString()
 $started = [datetime]::UtcNow
@@ -26,6 +29,7 @@ $script:failures = 0
 $script:hoddInvocation = 0
 $repoRoot = Split-Path $PSScriptRoot
 Start-Transcript -Path (Join-Path $logs 'e2e.txt') | Out-Null
+. (Join-Path $PSScriptRoot 'hodd-facts.ps1')
 
 function Test-Case([string]$Name, [scriptblock]$Body) {
     try {
@@ -75,8 +79,40 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
     $bins[0].FullName
 }
 
+# Every e2e config, the base one and its variants, is rendered here from its inputs. A
+# variant is never a text edit of another config, which would silently do nothing if
+# the other's spelling moved.
+function Write-E2eConfig([string]$Path, [string[]]$Roots, [string]$StateDir) {
+    $paths = ($Roots | ForEach-Object { "'$_'" }) -join ', '
+    @"
+version = 1
+[repository]
+url = '$url'
+password-file = '$passwordFile'
+password-format = "dpapi"
+[backup]
+paths = [$paths]
+state-dir = '$StateDir'
+vss = "required"
+vss-writers = "lenient"
+max-runtime = "5m"
+cleanup-budget = "30s"
+[status]
+event-log = true
+"@ | Set-Content -LiteralPath $Path
+}
+
+# Facts of a rendered config, checked against what was asked of it.
+function Get-E2eFacts([string]$Path, [string[]]$Roots, [string]$StateDir) {
+    $result = Get-HoddConfigFacts $hodd $Path
+    Assert-HoddStateDir $result $StateDir
+    Assert-HoddRoots $result $Roots
+    $result
+}
+
 function Read-Status {
-    Get-Content -LiteralPath (Join-Path $state 'status.json') -Raw | ConvertFrom-Json
+    if (-not $facts) { throw 'No config facts' }
+    Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
 }
 
 function Assert-Backup($status = (Read-Status)) {
@@ -164,23 +200,10 @@ try {
 
     Test-Case 'write VSS-required config and DPAPI password from stdin' {
         if (-not $url) { throw 'No test repository URL' }
-        @"
-version = 1
-[repository]
-url = '$url'
-password-file = 'repo-password.dpapi'
-password-format = "dpapi"
-[backup]
-paths = ['$source']
-state-dir = '$state'
-vss = "required"
-vss-writers = "lenient"
-max-runtime = "5m"
-cleanup-budget = "30s"
-[status]
-event-log = true
-"@ | Set-Content -LiteralPath $config
+        Write-E2eConfig $config @($source) $state
         $password | Invoke-LoggedHodd 'password-set' @('password', 'set', '--config', $config)
+        # check-config reads the password file, so the facts come after it exists.
+        $script:facts = Get-E2eFacts $config @($source) $state
     }
 
     Test-Case 'hodd init' { Invoke-Hodd 'init' }
@@ -202,9 +225,8 @@ event-log = true
                     throw 'Expected a clean dry run with an aborted VSS set'
                 }
             } finally {
-                $statusPath = Join-Path $state 'status.json'
-                if (Test-Path -LiteralPath $statusPath) {
-                    Copy-Item -LiteralPath $statusPath -Destination (Join-Path $logs 'dry-run-status.json')
+                if ($facts -and (Test-Path -LiteralPath $facts.state.status_file)) {
+                    Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'dry-run-status.json')
                 }
             }
         }
@@ -215,11 +237,11 @@ event-log = true
             $script:backup = Assert-Backup
             # The worker's debug line proves its stderr reaches the run log through the
             # supervisor's relay, tagged with the run.
-            $runLog = Get-Content -Raw -LiteralPath (Join-Path $state "runs\$($backup.run_id)\hodd.log")
+            $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($backup.run_id)\hodd.log")
             if ($runLog -notmatch "run $($backup.run_id) hodd\[\d+\] debug: worker: running job for run") {
                 throw 'Run log has no relayed worker line'
             }
-            Copy-Item -LiteralPath (Join-Path $state 'status.json') -Destination (Join-Path $logs 'backup-status.json')
+            Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'backup-status.json')
         }
         if ($held) { $held.Dispose(); $held = $null }
         Test-Case 'hodd status' { Invoke-Hodd 'status' @('--json') }
@@ -275,7 +297,7 @@ event-log = true
         }
 
         Test-Case 'register and run scheduled backup as SYSTEM' {
-            $script:provider = (Invoke-Hodd 'check-config' @('--event-source')).Trim()
+            $script:provider = $facts.event_log.source
             $previous = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
                 -Exe $hodd -Config $config -TaskName $taskName
@@ -294,7 +316,7 @@ event-log = true
                     if ($status.run_id -and $status.run_id -ne $previous) {
                         $script:scheduled = Assert-Backup $status
                         # The production action has no stderr; its record is the run log.
-                        $runLog = Get-Content -Raw -LiteralPath (Join-Path $state "runs\$($status.run_id)\hodd.log")
+                        $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
                         if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {
                             throw 'Scheduled run log has no finish record for its run'
                         }
@@ -328,9 +350,8 @@ event-log = true
             $null = New-Item -ItemType Junction -Path (Join-Path $dir 'junction') -Target $target
             $cfg = Join-Path $root 'junction.toml'
             $junctionState = Join-Path $root 'junction-state'
-            (Get-Content -LiteralPath $config -Raw).Replace("paths = ['$source']", "paths = ['$dir']").
-                Replace("state-dir = '$state'", "state-dir = '$junctionState'") | Set-Content -LiteralPath $cfg
-            $statusPath = Join-Path $junctionState 'status.json'
+            Write-E2eConfig $cfg @($dir) $junctionState
+            $statusPath = (Get-E2eFacts $cfg @($dir) $junctionState).state.status_file
             try {
                 Invoke-LoggedHodd 'junction-backup' @('backup', '--config', $cfg)
             } finally {
@@ -356,10 +377,12 @@ event-log = true
         }
 
         Test-Case 'worker and hook process lifecycle' {
-            $testExe = (Resolve-Path -LiteralPath $LifecycleExe).Path
+            # The hook cases run the release exe; only the worker-hang cases need the driver.
+            if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
+            $driver = (Resolve-Path -LiteralPath $DriverExe).Path
             $ps = Join-Path $PSHOME 'pwsh.exe'
             $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
-            $arguments = "-NoProfile -NonInteractive -File `"$scriptFile`" -Exe `"$testExe`" " +
+            $arguments = "-NoProfile -NonInteractive -File `"$scriptFile`" -Exe `"$hodd`" -DriverExe `"$driver`" " +
                 "-Root `"$root`" -Logs `"$logs`""
             $harness = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru `
                 -RedirectStandardOutput (Join-Path $logs 'lifecycle.txt') `
@@ -385,7 +408,8 @@ event-log = true
 } finally {
     if ($held) { $held.Dispose() }
     Test-Case 'collect run status and logs' {
-        foreach ($path in @((Join-Path $state 'status.json'), (Join-Path $state 'runs'))) {
+        if (-not $facts) { throw 'No config facts; the state directory was not collected' }
+        foreach ($path in @($facts.state.status_file, $facts.state.runs)) {
             if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $logs -Recurse -Force }
         }
     }

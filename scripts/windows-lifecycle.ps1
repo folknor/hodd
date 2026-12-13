@@ -1,6 +1,9 @@
 #Requires -Version 7.1
 param(
+    # The release hodd.exe: repository init and the hook cases, which use no test seam.
     [Parameter(Mandatory)][string]$Exe,
+    # The hodd-test driver (test-seams build): only the worker-hang cases need it.
+    [Parameter(Mandatory)][string]$DriverExe,
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Logs
 )
@@ -8,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $script:failed = $false
+. (Join-Path $PSScriptRoot 'hodd-facts.ps1')
 $fixture = Join-Path $Root 'lifecycle'
 $repo = Join-Path $fixture 'repo'
 $data = Join-Path $fixture 'data'
@@ -95,6 +99,7 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
     $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
     $supervisor = $null
     $observed = @()
+    $facts = $null
     try {
         . $Body
         Write-Host "PASS $Name"
@@ -107,13 +112,16 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         if ($supervisor) { $supervisor.Dispose() }
         $null = [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
         Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
-        foreach ($name in 'status.json', 'runs') {
-            $item = Join-Path $dir $name
-            if (Test-Path -LiteralPath $item) { Copy-Item -LiteralPath $item -Destination $caseLogs -Recurse }
+        if ($facts) {
+            foreach ($item in $facts.state.status_file, $facts.state.runs) {
+                if (Test-Path -LiteralPath $item) { Copy-Item -LiteralPath $item -Destination $caseLogs -Recurse }
+            }
         }
     }
 }
 
+# Writes a case config and returns hodd's facts for it: the case's state paths come from
+# there, never from a file name spelled here.
 function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '') {
     @"
 version = 1
@@ -128,10 +136,13 @@ max-runtime = "$Runtime"
 cleanup-budget = "2s"
 $Extra
 "@ | Set-Content -LiteralPath $File
+    $result = Get-HoddConfigFacts $Exe $File
+    Assert-HoddRoots $result @($data)
+    $result
 }
 
-function Start-Supervisor {
-    Start-Process -FilePath $Exe -ArgumentList "-vv backup --dry-run --config `"$cfg`"" -NoNewWindow -PassThru `
+function Start-Supervisor([string]$Program) {
+    Start-Process -FilePath $Program -ArgumentList "-vv backup --dry-run --config `"$cfg`"" -NoNewWindow -PassThru `
         -RedirectStandardOutput (Join-Path $caseLogs 'stdout.txt') `
         -RedirectStandardError (Join-Path $caseLogs 'stderr.txt')
 }
@@ -139,14 +150,14 @@ function Start-Supervisor {
 function Assert-Exit([int]$Expected) {
     if (-not $supervisor.WaitForExit(25000)) { throw 'Supervisor did not exit within 25 seconds' }
     if ($supervisor.ExitCode -ne $Expected) { throw "Expected exit $Expected, got $($supervisor.ExitCode)" }
-    $st = Get-Content -LiteralPath (Join-Path $dir 'status.json') -Raw | ConvertFrom-Json
+    $st = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
     if ($st.exit_code -ne $Expected -or $st.commit -ne 'not' -or $st.cleanup -ne 'ok') {
         throw "Unexpected status - $($st | ConvertTo-Json -Depth 10 -Compress)"
     }
 }
 
 $init = Join-Path $fixture 'init.toml'
-Write-FixtureConfig $init '30s'
+$null = Write-FixtureConfig $init '30s'
 & $Exe init --config $init
 if ($LASTEXITCODE -ne 0) { throw "Could not initialize lifecycle repository ($LASTEXITCODE)" }
 
@@ -154,10 +165,10 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
     Invoke-LifecycleCase "worker-$mode" {
         if ($mode -eq 'interrupt') { Assert-PrivateConsole }
         $globs = @(0..2047 | ForEach-Object { '"**/' + ('x' * 500) + "-$_.skip`"" })
-        Write-FixtureConfig $cfg '14s' ("[exclude]`nglobs = [" + ($globs -join ',') + ']')
+        $facts = Write-FixtureConfig $cfg '14s' ("[exclude]`nglobs = [" + ($globs -join ',') + ']')
         $env:HODD_FAKE_WORKER_HANG = 'before-read'
         $env:HODD_FAKE_WORKER_MARKER = Join-Path $dir 'before-read'
-        $supervisor = Start-Supervisor
+        $supervisor = Start-Supervisor $DriverExe
         $observed = @(Wait-Ready $supervisor {
             if (Test-Path -LiteralPath $env:HODD_FAKE_WORKER_MARKER) {
                 $text = Get-Content -LiteralPath $env:HODD_FAKE_WORKER_MARKER -Raw
@@ -188,7 +199,7 @@ foreach ($mode in 'argv', 'normal', 'hard-kill', 'timeout', 'interrupt') {
         }
         $argv = ConvertTo-Json -InputObject $command -Compress
         $timeout = if ($mode -eq 'timeout') { '10s' } else { '35s' }
-        Write-FixtureConfig $cfg '45s' @"
+        $facts = Write-FixtureConfig $cfg '45s' @"
 [[hook]]
 name = "probe"
 when = "before-snapshot"
@@ -196,12 +207,12 @@ command = $argv
 on-failure = "abort"
 timeout = "$timeout"
 "@
-        $supervisor = Start-Supervisor
+        $supervisor = Start-Supervisor $Exe
         if ($mode -eq 'argv') {
             Assert-Exit 0
             $stderr = Get-Content -LiteralPath (Join-Path $caseLogs 'stderr.txt') -Raw
             if ($stderr -notmatch 'worker: running job for run') { throw 'Worker stderr did not reach the supervisor log' }
-            $json = Get-ChildItem -LiteralPath (Join-Path $dir 'runs') -Recurse -Filter probe.json |
+            $json = Get-ChildItem -LiteralPath $facts.state.runs -Recurse -Filter probe.json |
                 Select-Object -First 1
             $probe = Get-Content -LiteralPath $json.FullName -Raw | ConvertFrom-Json
             $probe | ConvertTo-Json -Depth 4 | Out-Host
@@ -241,7 +252,7 @@ timeout = "$timeout"
             return
         }
         $ready = Wait-Ready $supervisor {
-            $runs = Join-Path $dir 'runs'
+            $runs = $facts.state.runs
             if (Test-Path -LiteralPath $runs) {
                 Get-ChildItem -LiteralPath $runs -Recurse -Filter ready | Select-Object -First 1
             }

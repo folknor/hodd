@@ -34,7 +34,7 @@ Test-Case 'measure msdb history across a hook-free VSS COPY backup' {
     $before = Invoke-Sql $count
     Invoke-Hodd 'backup'
     $copyBackup = Assert-Backup
-    Copy-Item -LiteralPath (Join-Path $state 'status.json') -Destination (Join-Path $logs 'sql-vss-status.json')
+    Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'sql-vss-status.json')
     $after = Invoke-Sql $count
     "msdb backupset for $db before=$before after=$after delta=$($after - $before)" |
         Tee-Object -FilePath (Join-Path $logs 'sql-vss-history.txt')
@@ -61,6 +61,10 @@ timeout = "2m"
 on-failure = "abort"
 manifest = true
 "@ | Add-Content -LiteralPath $config
+    $hooks = @((Get-HoddConfigFacts $hodd $config).hooks | Where-Object name -eq 'sql-copy-only')
+    if ($hooks.Count -ne 1 -or $hooks[0].phase -ne 'before-snapshot' -or -not $hooks[0].manifest) {
+        throw 'hodd does not report the appended SQL hook as configured'
+    }
 }
 
 Test-Case 'backup with SQL hook and find its verified artifact in stock restic' {
