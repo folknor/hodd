@@ -42,19 +42,22 @@ message = "use hodd_vss::path::has_drive_prefix or is_drive_absolute"
 name = "verbatim-prefix-owner"
 paths = ["crates/**/*.rs", "tools/**/*.rs"]
 exclude = ["crates/hodd-vss/src/path.rs"]
-# API documentation, an explanation of canonicalize, and synthetic volume names.
+# API documentation, an explanation of canonicalize, and path fixtures.
 except = [
     '^    /// .*\x5c{2}\?\x5c(?:Volume\{(?:\.\.\.|g)\}|\x5c?GLOBALROOT\x5cDevice\x5cHarddiskVolumeShadowCopyN)',
     '^/// Live reads .*the original path itself, \x60\x5c{2}\?\x5c\x60$',
     '^        // Not canonicalize: on Windows that yields a .* verbatim path, under which$',
     '^    const V[1-3]: &str = r"\x5c{2}\?\x5cVolume\{[1-3]\}\x5c";$',
     '^/// \(`\x5c{2}\?\x5c`\), device namespace ',
-    '^                r"\x5c{2}\?\x5c(?:GLOBALROOT\x5cDevice\x5cHarddiskVolumeShadowCopy1\x5cdir|C:\x5cdir)",$',
     '^    let shadow = fix\.path\(\)\.join\(r"\x5c{2}\?\x5cGLOBALROOT"\);$',
+    '^/// \x60\x5c\?\?\x5c\x60 removed\.$',
+    '^            r"\x5c\?\?\x5cC:\x5ctarget",$',
+    '^        let b = buf\(IO_REPARSE_TAG_MOUNT_POINT, r"\x5c\?\?\x5cD:\x5cdata", "", None\);$',
+    '^        let root = r"\x5c\?\?\x5cvOlUmE\{01234567-89ab-CDEF-0123-456789abcdef\}";$',
 ]
-pattern = '\x5c{2,4}\?\x5c'
+pattern = '\x5c{2,4}\?\x5c|\x5c{1,2}\?\?\x5c'
 require_live_paths = true
-message = "use the verbatim path helpers in hodd_vss::path"
+message = "use the verbatim and NT path helpers in hodd_vss::path"
 
 [[textlint]]
 name = "repository-layout-name-owner"

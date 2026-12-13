@@ -22,6 +22,8 @@ $password = [guid]::NewGuid().ToString()
 $started = [datetime]::UtcNow
 $taskName = "hodd E2E $([guid]::NewGuid())"
 $taskPath = '\hodd\'
+$taskRunning = 0x41301
+$taskHasNotRun = 0x41303
 $provider = $null
 $server = $null
 $held = $null
@@ -310,7 +312,7 @@ try {
                 $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
                 # Ready can be visible while LastTaskResult still says running or not yet run.
                 if ($info.LastRunTime -ne $before -and $task.State -eq 'Ready' -and
-                    $info.LastTaskResult -notin 0x41301, 0x41303) {
+                    $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
                     if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
                     $status = Read-Status
                     if ($status.run_id -and $status.run_id -ne $previous) {

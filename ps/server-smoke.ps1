@@ -41,6 +41,8 @@ foreach ($id in 'S-1-5-18', 'S-1-5-32-544') {
 $logs = (New-Item -ItemType Directory (Join-Path $work 'logs')).FullName
 $zip = Join-Path $work 'hodd-smoke.zip'
 $taskName = "hodd smoke $([guid]::NewGuid())"
+$taskRunning = 0x41301
+$taskHasNotRun = 0x41303
 $script:failed = $false
 $script:facts = $null
 $script:smallSnapshot = $null
@@ -97,7 +99,7 @@ exit $LASTEXITCODE
             $info = Get-ScheduledTaskInfo -TaskName $taskName
             # Ready can be visible while LastTaskResult still says running or not yet run.
             if ($info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready' -and
-                $info.LastTaskResult -notin 0x41301, 0x41303) {
+                $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
                 $outputPath = Join-Path $logs 'check-system.txt'
                 if (-not (Test-Path -LiteralPath $outputPath)) {
                     throw "SYSTEM check produced no output, task result $($info.LastTaskResult)"

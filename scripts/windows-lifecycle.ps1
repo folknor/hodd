@@ -147,19 +147,27 @@ function Start-Supervisor([string]$Program) {
         -RedirectStandardError (Join-Path $caseLogs 'stderr.txt')
 }
 
-function Assert-Exit([int]$Expected) {
+function Get-ExitCode($Facts, [string]$Name) {
+    $code = $Facts.exit_codes.$Name
+    if ($null -eq $code) { throw "hodd check-config did not report exit code '$Name'" }
+    $code
+}
+
+function Assert-Exit([string]$Name) {
+    $expected = Get-ExitCode $facts $Name
     if (-not $supervisor.WaitForExit(25000)) { throw 'Supervisor did not exit within 25 seconds' }
-    if ($supervisor.ExitCode -ne $Expected) { throw "Expected exit $Expected, got $($supervisor.ExitCode)" }
+    if ($supervisor.ExitCode -ne $expected) { throw "Expected exit $Name ($expected), got $($supervisor.ExitCode)" }
     $st = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
-    if ($st.exit_code -ne $Expected -or $st.commit -ne 'not' -or $st.cleanup -ne 'ok') {
+    if ($st.exit_code -ne $expected -or $st.commit -ne 'not' -or $st.cleanup -ne 'ok') {
         throw "Unexpected status - $($st | ConvertTo-Json -Depth 10 -Compress)"
     }
 }
 
 $init = Join-Path $fixture 'init.toml'
-$null = Write-FixtureConfig $init '30s'
+$initFacts = Write-FixtureConfig $init '30s'
+$initOk = Get-ExitCode $initFacts 'ok'
 & $Exe init --config $init
-if ($LASTEXITCODE -ne 0) { throw "Could not initialize lifecycle repository ($LASTEXITCODE)" }
+if ($LASTEXITCODE -ne $initOk) { throw "Could not initialize lifecycle repository ($LASTEXITCODE)" }
 
 foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
     Invoke-LifecycleCase "worker-$mode" {
@@ -179,8 +187,8 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
         Write-Host "Observed worker PID $observed before stdin read"
         switch ($mode) {
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
-            'deadline' { Assert-Exit 20 }
-            'interrupt' { Send-Interrupt; Assert-Exit 130 }
+            'deadline' { Assert-Exit 'timeout' }
+            'interrupt' { Send-Interrupt; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
     }
@@ -209,7 +217,7 @@ timeout = "$timeout"
 "@
         $supervisor = Start-Supervisor $Exe
         if ($mode -eq 'argv') {
-            Assert-Exit 0
+            Assert-Exit 'ok'
             $stderr = Get-Content -LiteralPath (Join-Path $caseLogs 'stderr.txt') -Raw
             if ($stderr -notmatch 'worker: running job for run') { throw 'Worker stderr did not reach the supervisor log' }
             $json = Get-ChildItem -LiteralPath $facts.state.runs -Recurse -Filter probe.json |
@@ -260,10 +268,10 @@ timeout = "$timeout"
         $observed = [int[]]((Get-Content -LiteralPath $ready.FullName -Raw).Trim().Split(','))
         Write-Host "Observed hook and descendant PIDs $observed"
         switch ($mode) {
-            'normal' { Assert-Exit 0 }
+            'normal' { Assert-Exit 'ok' }
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
-            'timeout' { Assert-Exit 21 }
-            'interrupt' { Send-Interrupt; Assert-Exit 130 }
+            'timeout' { Assert-Exit 'hook_abort' }
+            'interrupt' { Send-Interrupt; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
     }
