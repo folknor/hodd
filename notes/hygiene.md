@@ -1010,7 +1010,7 @@ unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
 - `KeyFile::generate` writes no `created`, so restic's `key list` shows none (repocore).
 - `SnapshotFile`'s `PartialEq` and `Ord` compare only `time` (upstream, documented) (repocore).
 - `config_framing` runs twice per open (repocore).
-- Duplicate `POLY` test constant; scrypt test parameters spelled twice (repocore).
+- Duplicate `POLY` test constant (repocore).
 - The archiver and tree archiver tests hand-build pack paths, each needing a textlint
   exception (pipeline).
 - `Wake::notify` treats any non-`EINTR` write error as "already pending" (supervisor).

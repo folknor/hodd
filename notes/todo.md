@@ -109,9 +109,8 @@ Open laterals:
   only to keep hodd out of that window; with M4 it can go.
 - Compatibility once deployed. Today hodd promises none (config keys, worker protocol,
   `status.json`, journal, cache layout); once servers run it, an upgrade must not break
-  them. The config has a format version (`version = 1`, refused when unsupported);
-  `status.json`, the journal and the worker protocol have none yet, and should get one
-  before rollout so a new hodd can refuse or migrate an old file instead of misreading it.
+  them. The config, `status.json` and the worker protocol have versions. The journal
+  still needs a format version before rollout so a new hodd can refuse or migrate an old file.
 - SQL through VSS component mode, as the built-in alternative to `hooks/sql-backup.ps1`:
   a component-mode backup of SQL Server's writer, the way Windows Server Backup does it.
   Large, Windows-only, and restoring it needs VSS restore support. Not chosen: the hook

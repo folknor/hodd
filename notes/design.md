@@ -1327,10 +1327,8 @@ Reach: small. (binary-reporting)
   `Default`, or a struct literal with `version` stamped by `write` at serialization time (a
   `#[serde(serialize_with)]` constant), would be cleaner, and the field would no longer exist on
   the in-memory value.
-- The status module acts as the shared domain-type module: `hooks.rs` imports
-  `status::HookStatus`, `vss.rs` imports `status::WriterStatus`, and `Summary` and
-  `ArtifactCheck` come from `protocol`. Either name it as such (`model.rs`) or let each domain own
-  its type and let `status` compose them.
+- `hooks.rs` imports `status::HookStatus` and `vss.rs` imports `status::WriterStatus`.
+  Consider naming the module that owns these shared types `model.rs`.
 - `units.rs` holds config value parsers. `parse_duration` is also used by the CLI, where `cli.rs`
   wraps it into `SignedDuration`. `TimeWindow::contains(hour, minute)` takes loose integers; it
   could take a `jiff::civil::Time` and let the type carry the range checks. Minor; the module is
@@ -1342,10 +1340,10 @@ Reach: small. (binary-reporting)
   respects the console-close deadline, though the only writer is the supervisor, which already
   holds the run lock. The status lock exists only for status files shared between state
   directories (separate configs pointing at one status directory), a legitimate case documented
-  nowhere outside the module comment, with the config-side `is_reserved_name` check its only
+  nowhere outside the module comment, with the reserved-prefix check in `state::check_layout` its only
   other trace. If one status file per state directory were enforced (status lives under the state
   directory, or two configs may not share a status directory), the lock, the temp sweep's
-  lock-based safety argument and the reserved-prefix check in config could all go.
+  lock-based safety argument and the corresponding layout restriction could all go.
 
 (The hunter's `WriterStatus` and logging notes are recorded with the VSS-strings and log entries
 in `hygiene.md`.) (binary-reporting)
@@ -1507,11 +1505,9 @@ that is, just VssTest. Coherent, but the default run's behaviour is computed rat
 
 ## DES-065 - sql-backup.ps1 does not enforce its own phase
 
-`sql-backup.ps1` ignores `HODD_PHASE`. Configured as `after-success` by mistake it would run a
-full SQL backup after the snapshot, produce a manifest only if `manifest = true`, and hodd would
-accept it. A one-line `if ($env:HODD_PHASE -ne 'before-snapshot') { throw }` makes the hook
-enforce its contract; or hodd could reject `manifest = true` on after-phase hooks at config load,
-if it does not already. (windows-scripts)
+`sql-backup.ps1` requires `HODD_MANIFEST`, and hodd permits `manifest = true` only on
+before-snapshot hooks. The script itself ignores `HODD_PHASE`. An explicit phase check in
+the script would enforce its before-snapshot contract directly. (windows-scripts)
 
 ## DES-066 - register-task.ps1 does not check the start time against no-start-after
 
