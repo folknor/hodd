@@ -80,28 +80,6 @@ by design because restic shares the prefix, and nothing reports them; its propos
 report-not-delete check for repository temporaries. (pipeline, operator, repocore, source,
 vss, storage, tooling)
 
-## DEF-005 - Metadata-only files report a false size change every run and never match their parent
-
-In `hodd-source/src/source.rs`, `Kind::MetadataOnly` emits a `NodeType::File` node whose
-`meta.size` is the stat size but whose opener is `BackupFile::empty`, which reads 0 bytes.
-`FileArchiver::process` then sees `filesize` (0) differ from `stat_size` and calls
-`p.file_size_changed(path, stat, 0)`, which the worker files under changed files as "stat size
-N bytes, read 0 bytes". `backup_reader` stores the node with `meta.size = 0`. On the next run
-the stat size is N again and the parent says 0, so `Parent::is_parent` returns `NotMatched`:
-the file counts in `files_changed` on every backup forever and is re-read (cheaply, but
-counted).
-
-Claims broken: `Progress::file_size_changed` and the worker's "changed files" group mean the
-file changed between stat and read (the `file_archiver.rs` comment: live files and filters can
-supply a different length from stat); and `Parent::is_parent` promises that an unchanged file
-matches its parent and counts as `files_unmodified`. Consequence: every metadata-only file
-(offline or recall files and similar) yields two diagnostics per run (the source's own
-"metadata only" note plus the false size change) and inflates `files_changed`. The code is the
-wrong side, not the docs: the archiver cannot tell a deliberately empty reader from a truncated
-one. Proposed fix: let the source mark the entry as metadata-only (a node or entry flag, or an
-`open` variant) so the archiver skips the size-change report and records size consistently, or
-have the source set `meta.size = 0` on the node so stat, read and parent agree. (repo-pipeline)
-
 ## DEF-006 - A cancelled or failed backup drops the index entries of packs it already wrote
 
 The packer `Actor` writes a pack and calls `SharedIndexer::add`, which only appends to the
@@ -132,20 +110,6 @@ unaffected, but throughput can collapse for readers that return partial reads. P
 track a separate `filled` length, or `buf.resize(BUF_SIZE, 0)` before each read. Inherited from
 upstream rustic. The hunter adds that the 4 KiB size is itself small for a byte-at-a-time loop
 fed by VSS reads and worth a measurement. (repo-pipeline)
-
-## DEF-008 - A file entry without a reader is swallowed as a per-file source error
-
-`FileArchiver::process` builds an internal "Backup traversal did not provide a reader" error
-for a `NodeType::File` entry with `open == None`, with `ErrorKind::Internal` and
-`ask_report()`, but returns it through `?` as `FileError::Source`. `walk` counts that in
-`error_count` and drops the file, so a walk-contract violation is handled like an unreadable
-file: the backup succeeds with the file missing and only an error count.
-
-Claim broken: the archiver's stance in the README (a walk that closes a directory it never
-opened stops the backup with an internal error instead of dropping the entry) and the error's
-own kind. Proposed fix: send it to `cancel.fail` like the directory-close case, or let the
-source contract allow `None` and store an empty file. Latent: hodd-source never emits a file
-with `open: None` today. (repo-pipeline)
 
 ## DEF-009 - A missing ctime (or mtime) on either side counts as a match
 
@@ -185,11 +149,6 @@ send after releasing; give the filter its own copy of admitted ids; document `Ke
 held across network I/O. That entry's recommendation was to fix the indexer and packer locks
 and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc comment only.
 (repo-pipeline; earlier hygiene: pipeline, storage)
-
-## DEF-012 - Progress is finished only on success
-
-`p.finish()` is called only on the success path of `Archiver::run`; a failed backup leaves the
-progress open. Cosmetic, and dependent on the progress implementation. (repo-pipeline)
 
 ## DEF-016 - Nothing asserts what a failed backup leaves in data/
 

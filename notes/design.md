@@ -364,9 +364,9 @@ summary. `snap.summary` is taken out in `new` and put back at the end.
 
 Right shape. A `BackupStats` value owned by the final (consumer) stage, fed by typed events
 (`FileDone { parent: Matched|Changed|New, bytes }`, `DirDone {..}`, `SourceError`,
-`PackWritten {..}`), converted to `SnapshotSummary` once in one function. This also gives the
-per-entry error path (the progress-as-diagnostics entry in `hygiene.md`) a single home.
-(repo-pipeline)
+`PackWritten {..}`), converted to `SnapshotSummary` once in one function. The per-entry
+error path already counts and reports in one place (`report_source_error`, feeding the
+`BackupDiagnostics` sink); its `error_count` would move into `BackupStats`. (repo-pipeline)
 
 ## DES-015 - The parent baseline is re-derived in four places, and the worker re-derives it again
 

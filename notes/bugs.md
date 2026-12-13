@@ -124,34 +124,6 @@ accepts `get_snapshot` also reads. (storage, repocore)
 **Rec:** fix. On a large file server a 64 MiB snapshot file is reachable, and a silent full
 re-read every night is exactly the failure benchmarking would not show.
 
-## BUG-201 - A status or password file can clobber the journal or run lock
-
-`Config::parse` refuses status and password names under `.hodd-` (hodd's locks and
-temporaries beside those files) but not
-`[status] file = "runs.jsonl"` (every status write replaces the journal, losing unresolved
-runs and the repository binding), `"run.lock"` (replaces the lock inode under a held lock), a
-path under `runs/<id>` (deleted by `prune_run_dirs`) or under `cache/`, nor a
-`password-file` equal to the status file (the first status write destroys the password). With
-the default `state-dir` these are reachable from a config-relative path. Root cause: nobody
-owns the full state layout (hygiene, state directory layout). (operator)
-
-**Rec:** fix with the layout owner's `reserved()` list.
-
-## BUG-202 - Per-file errors name the directory, not the file
-
-In `Archiver::walk` a non-directory entry travels as `(directory, node, open)`.
-`FileArchiver::process` knows this at one site (`p.file_size_changed(&path.join(..))`), but
-every error site in the same function attaches `path` as is: "did not provide a reader",
-"Failed to open source file", "Error while backing up" (wrapping every chunker read error).
-`report_source_error` hands that to `Progress::error`, so status and the log name the
-containing directory for an unreadable or locked file. `parent.rs`'s "unusable content
-references" log line has the same defect. Fix: an `Other` payload struct with `dir` and
-`fn file_path()`, and error helpers that take only the file path; a test on an open failure's
-context. (pipeline)
-
-**Rec:** fix first. On a Windows server the usual failure is one locked file among thousands,
-and status must name it.
-
 ## BUG-203 - README shows a check-config form that does not exist
 
 `README.md` shows `& $h check-config --config $c 'C:\some\path'   # is this path excluded?`.

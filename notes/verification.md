@@ -964,7 +964,7 @@ asserted only for its exit code and its stdout is never parsed, and the text for
   that hodd exited before the 30 s `sleep` would have; nothing checks the `sh`/`sleep` process is
   gone. `hooks::descendants_die_with_the_hook` does check this, but only for the hook-timeout and
   hook-exit paths, never on interrupt.
-- Exit 11: the test takes `run.lock` with its own `File::try_lock`, re-implementing the lock path
+- Exit 11: the test takes `.hodd-run.lock` with its own `File::try_lock`, re-implementing the lock path
   and mechanism. It does not prove two real `hodd` processes exclude each other, and there is no
   Windows check at all. Starting a hook-blocked `hodd backup` and then a second one would test the
   real thing for free.

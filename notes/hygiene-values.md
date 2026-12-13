@@ -37,21 +37,11 @@ no msdb history for hodd's non-component snapshot and is recorded in `todo.md`),
 coverage now lives in `scripts/windows-sql.ps1`. Reword the header to point there and close
 this entry.
 
-## VAL-106 - A stat size that differs from the bytes read is silent
+## VAL-106 - A filter-backed file whose read length differs from its stat is only a warning
 
-`FileArchiver::backup_reader` (`hodd-repo/src/archiver/file_archiver.rs`) stores the
-bytes read as the node's size, but says nothing when they differ from the walker's stat
-size. On a live read that is a file changed mid-backup, worth a status warning;
-`FileArchiver` has no per-file warning channel, so it needs one through the archive
-outcome into the worker's status. Through a shadow copy, a filter-backed file (Dedup,
-WOF) whose read length differs from its stat'ed logical size points at the filter
-reopen, and should become a counted file error once a Windows run shows the metadata
-handle's logical EOF is trustworthy there. (VAL-050 implementer)
-
-**Rec:** resolved for the live case by d91db84 (a counted, sampled status warning with path,
-stat size and bytes read). The filter-backed shadow case still waits on a Windows run; narrow
-the entry to that and keep it, or close it if the owner treats the warning as enough.
-
-The 2026-12-13 verification hunt adds: per-file stat size against read size is tested
-(`a_file_node_records_the_bytes_read_as_its_size`), but the `p.file_size_changed` reporting is not
-asserted by any test. (repo-pipeline)
+A stat size that differs from the bytes read reaches status as the sampled "files changed
+while being read" warning (`BackupDiagnostics::file_size_changed`, asserted by the archiver
+and worker tests). Through a shadow copy nothing changes mid-backup, so a filter-backed file
+(Dedup, WOF) whose read length differs from its stat'ed logical size points at the filter
+reopen instead, and should become a counted file error once a Windows run shows the metadata
+handle's logical EOF is trustworthy there. Waits on a Windows run. (VAL-050 implementer)

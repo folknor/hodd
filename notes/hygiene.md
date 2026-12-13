@@ -25,37 +25,6 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-001 - The state directory layout has no owner
-
-The names inside `[backup] state-dir` are spelled by whichever module first needed each:
-`config.rs` (`status.json`, `runs`, `cache`), `lock.rs` (`run.lock`), `journal.rs`
-(`runs.jsonl`, and it derives the root from `lock.state_dir()` while
-everything else uses `cfg.state_dir`), `hooks.rs` (`<name>.log`,
-`<name>.manifest.json` under `runs/<run_id>`). hodd's locks and temporaries beside the status,
-journal and password files are settled: they all sit in the one `.hodd-` namespace
-(`status::RESERVED_PREFIX`) that config refuses for a status or password file, and
-`run.lock` is the only lock outside it. The rest of the layout has no list, so config
-validation cannot check against it (the clobbering defect in `bugs.md` follows from this).
-Tooling restates it too: `backup-v1.py` reads `state/status.json`, `verify/fixture.rs`
-forges a `state/status.json` to satisfy that script, `windows-e2e.ps1`, `windows-cache.ps1`
-(`$state\cache\<id>\snapshots\xx\<id>`), `windows-lifecycle.ps1` and `server-smoke.ps1`
-restate `status.json`, `runs` and the cache shape. Proposed: one `StateLayout` built from
-`Config` that owns every name and offers `reserved()`; a machine-readable
-`check-config` output the scripts read; `mutate` takes the parent id as an argument.
-Enforce: a textlint rule for the literals outside the layout module (same shape as the
-`repository-layout-name-owner` rule); an e2e test comparing script reads with hodd's report.
-(operator, tooling)
-
-**Rec:** fix. The state directory is shared by hodd, the scheduled task and the scripts on
-every server, so this is the root of several defects.
-
-The 2026-12-13 design hunt adds: `lock::RunLock` carries the canonical state directory and
-`Journal::new(&mut lock)` uses it, while `cfg.state_dir`, `cfg.run_dir()`, `cfg.cache_dir()` and
-`cfg.status_file` (defaulted from the uncanonicalized state directory) use the configured
-spelling, so two spellings of the state directory are live in one run. Proposed: make the lock's
-resolved path the only source for every state path, a `StateDir` type returned by `acquire`.
-(binary-control)
-
 ## HYG-003 - Three ancestor-sync loops with disagreeing cfg predicates
 
 `local.rs` `write_file` (to the repository root on every write), `local.rs` `create` (every
@@ -318,8 +287,8 @@ Enforce: textlint against `"run \{` in log format strings once the logger owns i
 is the difference between a diagnosable failure and none.
 
 The 2026-12-13 design hunt adds: `logging.rs` hard-codes a target filter holding `hodd_repo` at
-warn unless debug is on, a fork-era remedy for rustic's chatty `info!`; since the fork is now
-hodd's own code, demoting those log calls in hodd-repo would remove the special case. `logging.rs`
+warn unless debug is on, a fork-era remedy for rustic's chatty `info!`. hodd-repo now writes no
+`info!` (a textlint rule holds it), so the special case is dead and can go. `logging.rs`
 also uses the log level as process-global state to talk to the worker: `verbosity()` maps
 `log::max_level()` back to a count, presumably to forward it; passing the parsed verbosity
 explicitly would be clearer. (binary-reporting)
@@ -455,6 +424,15 @@ round-tripping through the real parser and serializer; the smoke script never re
 endpoint guard compares normalized URLs in Rust for every backend type. Reach: `config.rs`,
 `cli.rs`, `server-smoke.ps1`, `windows-cache.ps1`, `windows-e2e.ps1`. (windows-scripts)
 
+The state layout work adds: `state.rs` (`StateDir`) now owns every name in the state directory,
+but the scripts still restate them. `windows-e2e.ps1` and `windows-lifecycle.ps1` copy
+`status.json` and `runs`, `windows-sql.ps1` copies `status.json`, `windows-cache.ps1` asserts
+`$state\cache\<id>\snapshots\xx\<id>`, `server-smoke.ps1` joins `status.json` and scrapes the
+`status` label. The JSON report should carry the paths `StateDir` produces (state dir, status
+file, journal, runs, cache, run lock) for the configured spelling, and the scripts read them by
+field. The cache's inner shape is hodd-repo's and stays a script assertion. Textlint covers only
+`*.rs`, so nothing enforces the scripts' side.
+
 ## HYG-025 - Every subcommand needs a fully valid config
 
 `status`, `snapshots` and `password set` call `Config::load`, which validates roots, compiles
@@ -510,40 +488,25 @@ the chain; a typed `OpenError`. Enforce: the existing `guidance_placeholders` te
 `remove_stale_in_root` only `warn!`; `CacheInitFailed` goes through the sink with a message,
 `CacheWriteFailed` and `RestRetry` without one ("details are in the log").
 `remove_not_in_list` aggregates `CacheRemovalErrors` only for the caller to flatten into one
-line. The `backup-write-warnings` textlint covers `archiver/`, `blob/` and `indexer.rs` but
-not `backend/`, `repository.rs` or `progress.rs`, and the pipeline's significant parent
+line. The `backup-write-warnings` textlint covers `archiver/`, `blob/`, `indexer.rs`,
+`diagnostics.rs` and `progress.rs` but not `backend/` or `repository.rs`, and the pipeline's significant parent
 failures (could not load parent tree, marked copy, no subtree, unrepaired tree ids) took
 `debug!` as the escape from it. Proposed: one rule (every sink variant carries its message
 and producers never `warn!`, or the sink only counts); extend the rule's paths; a rule that
 `debug!` in those files does not take `display_log()`. (storage, repocore, pipeline)
 
-## HYG-030 - "Progress" is really a diagnostics channel with silent defaults
+## HYG-030 - Progress furniture with no consumer
 
-The only production `ProgressBars`/`RusticProgress` implementor is hodd's
-`BackupDiagnostics`, which no-ops `set_length`, `set_title`, `inc`, `finish` and returns
-`is_hidden() = true`; it consumes only `error` and `file_size_changed`, whose trait defaults
-`warn!` directly, the escape past the `backup-write-warnings` rule. `ProgressType`,
-`progress_counter`/`progress_bytes`, every prefix string, `HiddenProgress`, `is_hidden` and
-`set_title` exist only for `NoProgressBars`, which logs prefixes at `info!` (an empty line for
-`""`) and an unattributed "finished.". The default error format (`"error: {during} {item}:
-{message}"`) and the worker's (`"{during} {i}: {message}"`) already differ. Proposed: replace
-the pair with a `BackupDiagnostics` sink trait without default bodies and a `NullDiagnostics`
-for tests; delete the counter and bytes machinery. Library `info!` lines ("password is
-correct", "using cache at", init's two lines) need a decision on whether hodd-repo may write
-operator-level output at all. (repocore)
-
-**Rec:** fix; rip and tear applies, and nothing outside tests uses the rest.
-
-The 2026-12-13 design hunt adds: per-entry source errors (`Progress::error`) and size-changed
-warnings (`Progress::file_size_changed`) are reported through the progress-bar trait, and hodd's
-worker implementation (`worker.rs`) is where they become status warnings, so the one consumer uses
-the progress type for its diagnostics and ignores the progress; the trait still carries
-`set_length`, `set_title`, `is_hidden`, `ProgressBars`, `ProgressType`, `NoProgress` and
-`HiddenProgress`, mostly rustic CLI furniture, and hodd has no progress bar. Proposed: a
-`BackupEvents` sink trait (source error, file changed while read, maybe bytes processed) that the
-worker implements, dropping the progress-bar abstraction from the pipeline (index loading's
-`set_title` is the other user and can log). Reach: `progress.rs`, `archiver.rs`,
-`file_archiver.rs`, `index.rs`, `repository.rs`, the hodd worker. (repo-pipeline)
+Backup diagnostics have their own required sink (`hodd_repo::BackupDiagnostics`) and the
+archiver takes no progress, but the rest of rustic's progress layer is still there with nothing
+reading it: `Progress`, `RusticProgress`, `ProgressBars`, `NoProgress`, `NoProgressBars`,
+`Repository::new_with_progress` and its `pb` field, `Repository::progress`, the `&Progress`
+parameters of `index.rs` (`set_title`, `only_full_trees*`), `decrypt.rs` (`stream_all`,
+`stream_sized`) and `SnapshotFile::list_all`, and the `pb` parameter of the binary's
+`repo::open`. The only implementation logs titles at `debug!`. Delete it all; index loading and
+the listings can log their own `debug!` lines. Blocked only on ownership: `supervisor.rs` and
+`commands.rs` pass `hodd_repo::NoProgressBars` to `repo::open` and each drops one argument.
+(repocore, repo-pipeline)
 
 ## HYG-031 - Hex encoding four times, and RunId parsing defines "ours"
 
