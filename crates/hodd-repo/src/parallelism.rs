@@ -10,14 +10,8 @@
 //! * `data_compressors`: chunks compressed and encrypted at once. zstd at the default
 //!   level on a few cores outruns the link to the NAS.
 //! * `tree_compressors`: tree blobs are serialized one at a time upstream, so one worker.
-//! * `metadata_reads`: repository files (index, snapshot) read at once by one
-//!   enumeration. Each read may hold up to the stored-metadata ceiling plus its decoded
-//!   form. The limit is per enumeration, not for the whole NAS: two enumerations running
-//!   at once read twice as many, and pack uploads and single-file reads are not counted.
-//!   Hodd bounds in-flight requests within each process through its callers. The REST
-//!   client has no request cap. The server's admission control is where a NAS-wide
-//!   limit belongs, since it can account for work from other processes and hosts and
-//!   work that continues after a client times out.
+//!
+//! [`METADATA_READS`] is not host-derived and is not part of [`Parallelism`].
 //!
 //! Each ordered map has one slot per worker. The slot is reserved before
 //! pulling input and released at ordered yield, including the time an
@@ -31,6 +25,16 @@ use std::{num::NonZeroUsize, sync::OnceLock, thread::available_parallelism};
 
 use crate::blob::BlobType;
 
+/// Repository files (index, snapshot) read at once by one enumeration, whatever the
+/// host. Each read may hold up to the stored-metadata ceiling plus its decoded form. The
+/// limit is per enumeration, not for the whole NAS: two enumerations running at once
+/// read twice as many, and pack uploads and single-file reads are not counted. Hodd
+/// bounds in-flight requests within each process through its callers. The REST client
+/// has no request cap. The server's admission control is where a NAS-wide limit
+/// belongs, since it can account for work from other processes and hosts and work that
+/// continues after a client times out.
+pub(crate) const METADATA_READS: usize = 4;
+
 /// The thread count of every parallel stage. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Parallelism {
@@ -42,8 +46,6 @@ pub(crate) struct Parallelism {
     pub(crate) data_compressors: usize,
     /// Tree blobs compressed and encrypted at once.
     pub(crate) tree_compressors: usize,
-    /// Repository files read at once by one enumeration.
-    pub(crate) metadata_reads: usize,
 }
 
 impl Parallelism {
@@ -53,13 +55,11 @@ impl Parallelism {
         HOST.get_or_init(|| {
             let host = Self::for_cores(available_parallelism().map_or(1, NonZeroUsize::get));
             log::info!(
-                "parallelism: {} cores; {} file readers, {} data and {} tree compressors, \
-                 {} metadata reads per enumeration",
+                "parallelism: {} cores; {} file readers, {} data and {} tree compressors",
                 host.cores,
                 host.file_readers,
                 host.data_compressors,
                 host.tree_compressors,
-                host.metadata_reads,
             );
             host
         })
@@ -76,7 +76,6 @@ impl Parallelism {
             file_readers,
             data_compressors: cores.min(3),
             tree_compressors: 1,
-            metadata_reads: 4,
         }
     }
 
@@ -102,7 +101,6 @@ mod tests {
                 file_readers: 3,
                 data_compressors: 3,
                 tree_compressors: 1,
-                metadata_reads: 4,
             }
         );
     }

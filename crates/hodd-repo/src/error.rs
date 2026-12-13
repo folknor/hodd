@@ -228,17 +228,14 @@ impl Display for RusticError {
             writeln!(f)?;
         }
 
-        if let Some(backtrace) = &self.backtrace {
+        // Only a captured backtrace is shown: no developer hint about enabling one goes
+        // into operator text.
+        if let Some(backtrace) = &self.backtrace
+            && backtrace.status() == BacktraceStatus::Captured
+        {
             writeln!(f)?;
             writeln!(f, "Backtrace:")?;
             write!(f, "{backtrace}")?;
-
-            if backtrace.status() == BacktraceStatus::Disabled {
-                writeln!(
-                    f,
-                    " (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"
-                )?;
-            }
         }
 
         Ok(())

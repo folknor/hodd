@@ -51,6 +51,61 @@ pub(super) mod constants {
     pub(super) const MAX_KEY_FILE_SIZE: u32 = 64 << 10;
 }
 
+/// Whether scrypt with `N = n` and `r`, `p` would exceed hodd's reader limits: memory
+/// `128 * r * (N + p)` and work `128 * r * N * p`. The one check for both the key files
+/// hodd reads and the cost it writes with.
+const fn exceeds_reader_limits(n: u128, r: u128, p: u128) -> bool {
+    128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY || 128 * r * n * p > constants::MAX_SCRYPT_WORK
+}
+
+/// The scrypt cost a new key file is written with.
+///
+/// Crate-private on purpose: the reader limits are a ceiling, not a floor, so a public
+/// cost would be a supported way to write a key file that is cheap to brute-force
+/// offline. Every public write path uses [`ScryptCost::WRITER`]; only this crate's unit
+/// tests write with [`ScryptCost::TEST`], to skip the 128 MiB derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScryptCost {
+    log_n: u8,
+    r: u32,
+    p: u32,
+}
+
+impl ScryptCost {
+    /// N = 2^17, r = 8, p = 1 (128 MiB). Kept fixed even if scrypt raises its
+    /// recommended cost.
+    pub(crate) const WRITER: Self = Self {
+        log_n: 17,
+        r: 8,
+        p: 1,
+    };
+
+    /// N = 16, r = 8, p = 1: a cheap cost for unit tests only.
+    #[cfg(test)]
+    pub(crate) const TEST: Self = Self {
+        log_n: 4,
+        r: 8,
+        p: 1,
+    };
+
+    fn params(self) -> RusticResult<Params> {
+        Params::new(self.log_n, self.r, self.p).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Invalid scrypt writer parameters.",
+                err,
+            )
+        })
+    }
+}
+
+// A key file hodd writes must be one hodd can read back.
+const _: () = assert!(!exceeds_reader_limits(
+    1 << ScryptCost::WRITER.log_n,
+    ScryptCost::WRITER.r as u128,
+    ScryptCost::WRITER.p as u128,
+));
+
 impl_repoid!(KeyId, FileType::Key);
 
 /// Key files describe information about repository access keys.
@@ -136,9 +191,7 @@ impl KeyFile {
         }
         // scrypt allocates `128 * r * (N + p)` bytes and its runtime grows with `128 * r * N * p`
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
-        if 128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY
-            || 128 * r * n * p > constants::MAX_SCRYPT_WORK
-        {
+        if exceeds_reader_limits(n, r, p) {
             return Some(format!(
                 "its scrypt parameters N = {}, r = {}, p = {} exceed hodd's resource limits \
                  (stock restic may still open it)",
@@ -201,28 +254,22 @@ impl KeyFile {
     /// * `key` - The key to use for encryption
     /// * `passwd` - The password to use for the key derivation function
     /// * `hostname` - The hostname to use for the [`KeyFile`]
+    /// * `cost` - The scrypt cost; [`ScryptCost::WRITER`] outside unit tests
     ///
     /// # Errors
     ///
     /// * If the scrypt parameters or output length are invalid
-    /// * If the [`KeyFile`] could not be serialized
     ///
     /// # Returns
     ///
     /// The generated [`KeyFile`]
-    pub fn generate(
+    pub(crate) fn generate(
         key: &Key,
         passwd: &impl AsRef<[u8]>,
         hostname: Option<String>,
+        cost: ScryptCost,
     ) -> RusticResult<Self> {
-        // Keep the writer at 128 MiB even if scrypt raises its recommended cost.
-        let params = Params::new(17, 8, 1).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Invalid scrypt writer parameters.",
-                err,
-            )
-        })?;
+        let params = cost.params()?;
         let mut salt = vec![0; constants::SALT_LEN];
         crate::randomness::fill(&mut salt)?;
 
@@ -616,31 +663,40 @@ mod tests {
         assert!(serde_json::from_str::<Mac>(r#"{"k":"-_8=","r":""}"#).is_err());
     }
 
-    /// A key file for `master` under `passwd`, with cheap scrypt parameters.
+    /// A key file for `master` under `passwd`, written by the real generator at the
+    /// test cost.
     fn keyfile(master: &Key, passwd: impl AsRef<[u8]>) -> anyhow::Result<KeyFile> {
-        let mut salt = vec![0; constants::SALT_LEN];
-        crate::randomness::fill(&mut salt)?;
-        let params = Params::new(4, 8, 1)?;
-        let user_key = Key::derive(passwd.as_ref(), &salt, &params)?;
-        let (encrypt, k, r) = master.to_keys();
-        let data = seal_master_key(
-            &user_key,
-            &MasterKey {
-                encrypt,
-                mac: Mac { k, r },
-            },
-        )?;
-        Ok(KeyFile {
-            hostname: None,
-            username: None,
-            created: None,
-            kdf: "scrypt".to_string(),
-            n: 16,
-            r: 8,
-            p: 1,
-            data,
-            salt,
-        })
+        Ok(KeyFile::generate(master, &passwd, None, ScryptCost::TEST)?)
+    }
+
+    /// The writer cost is exactly restic-compatible N = 2^17, r = 8, p = 1; the const
+    /// assertion beside it only proves it fits the reader limits.
+    #[test]
+    fn the_writer_cost_is_pinned() {
+        assert_eq!(
+            ScryptCost::WRITER,
+            ScryptCost {
+                log_n: 17,
+                r: 8,
+                p: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_generated_key_file_has_its_cost_and_opens() -> anyhow::Result<()> {
+        let master = Key::new()?;
+        let file = keyfile(&master, "pw")?;
+        assert_eq!(
+            (file.kdf.as_str(), file.n, file.r, file.p),
+            ("scrypt", 16, 8, 1)
+        );
+        assert_eq!(file.salt.len(), constants::SALT_LEN);
+        let Unwrapped::Opened(opened) = file.unwrap_master_key(&"pw")? else {
+            anyhow::bail!("the password must open the generated key file");
+        };
+        assert_eq!(opened.to_keys(), master.to_keys());
+        Ok(())
     }
 
     #[test]
@@ -824,7 +880,7 @@ mod tests {
     #[test]
     fn malformed_master_key_diagnostic_omits_plaintext() -> anyhow::Result<()> {
         let mut file = keyfile(&Key::new()?, "pw")?;
-        let params = Params::new(4, 8, 1)?;
+        let params = ScryptCost::TEST.params()?;
         let wrapping_key = Key::derive(b"pw", &file.salt, &params)?;
         file.data = wrapping_key.encrypt_data(br#"{"mac":"secret-value"}"#)?;
         let Unwrapped::Unusable(problem) = file.unwrap_master_key(&"pw")? else {
@@ -838,7 +894,7 @@ mod tests {
     #[test]
     fn an_invalid_master_key_payload_is_unusable_not_a_panic() -> anyhow::Result<()> {
         let mut keyfile = keyfile(&Key::new()?, "pw")?;
-        let params = Params::new(4, 8, 1).expect("valid test parameters");
+        let params = ScryptCost::TEST.params()?;
         let params_key = Key::derive(b"pw", &keyfile.salt, &params)?;
         let master = Key::new()?;
         let (encrypt, k, r) = master.to_keys();

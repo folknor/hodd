@@ -28,7 +28,7 @@ use crate::{
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
-    parallelism::Parallelism,
+    parallelism::METADATA_READS,
     repofile::{RepoConfig, RepoFile},
 };
 
@@ -438,7 +438,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         let (tx, rx) = sync_channel(0);
         let be = self.clone();
         let p = p.clone();
-        let workers = Parallelism::get().metadata_reads.min(list.len()).max(1);
+        let workers = METADATA_READS.min(list.len()).max(1);
         let work = Mutex::new(list.into_iter());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -1123,10 +1123,7 @@ mod tests {
         })?;
         assert_eq!(rx.count(), 24);
         let most = most.load(Ordering::SeqCst);
-        assert!(
-            most <= Parallelism::get().metadata_reads,
-            "{most} reads at once"
-        );
+        assert!(most <= METADATA_READS, "{most} reads at once");
         Ok(())
     }
 
@@ -1166,7 +1163,7 @@ mod tests {
         let paused = stream_of(100, move |_| {
             assert!(reader.try_send(()).is_ok());
         })?;
-        for _ in 0..Parallelism::get().metadata_reads {
+        for _ in 0..METADATA_READS {
             reads.recv_timeout(std::time::Duration::from_secs(5))?;
         }
         assert_eq!(stream_of(8, |_| {})?.count(), 8);

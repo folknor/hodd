@@ -220,8 +220,8 @@ pub fn is_reserved_name(path: &Path) -> bool {
 }
 
 /// Takes the status lock of `dir` (a persistent `.hodd-status.lock`, never removed),
-/// retrying for [`LOCK_WAIT`] or until a console close's deadline, whichever is first.
-fn lock_status_dir(dir: &Path) -> Result<File> {
+/// retrying for `wait` or until a console close's deadline, whichever is first.
+fn lock_status_dir(dir: &Path, wait: Duration) -> Result<File> {
     let path = dir.join(LOCK_NAME);
     let file = OpenOptions::new()
         .create(true)
@@ -229,7 +229,7 @@ fn lock_status_dir(dir: &Path) -> Result<File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("opening status lock {}", path.display()))?;
-    let give_up = Deadline::after(Instant::now(), LOCK_WAIT);
+    let give_up = Deadline::after(Instant::now(), wait);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -260,6 +260,11 @@ fn lock_status_dir(dir: &Path) -> Result<File> {
 /// in place and is what the run reports, so the exit and the event log stay in agreement
 /// with it; only its survival across a crash is uncertain.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
+    write_waiting(path, status, LOCK_WAIT)
+}
+
+/// [`write`], waiting at most `wait` for another writer's status lock.
+fn write_waiting(path: &Path, status: &Status, wait: Duration) -> Result<String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -272,7 +277,7 @@ pub fn write(path: &Path, status: &Status) -> Result<String> {
     let text = serde_json::to_string_pretty(status)
         .with_context(|| format!("serializing status for {}", path.display()))?;
     // Held until this function returns, past the temp's cleanup.
-    let _lock = lock_status_dir(dir)?;
+    let _lock = lock_status_dir(dir, wait)?;
     remove_leftovers(dir, TEMP_PREFIX);
     let mut tmp = TempFile::create(dir, TEMP_PREFIX)?;
     if let Err(e) = tmp
@@ -407,9 +412,16 @@ mod tests {
     fn write_waits_for_the_status_lock_and_then_fails() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("status.json");
-        let held = lock_status_dir(d.path())?;
+        let held = lock_status_dir(d.path(), LOCK_WAIT)?;
         let s = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
-        let err = write(&p, &s).err().context("write must fail")?;
+        // A short wait in place of the production one; the loop gives up once less than
+        // one retry interval is left, so it waits at least `wait - LOCK_RETRY`.
+        let wait = Duration::from_millis(200);
+        let started = Instant::now();
+        let err = write_waiting(&p, &s, wait)
+            .err()
+            .context("write must fail")?;
+        assert!(started.elapsed() >= wait.saturating_sub(LOCK_RETRY));
         assert!(
             err.to_string().contains("held by another writer"),
             "{err:#}"

@@ -600,7 +600,7 @@ mod tests {
         };
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
             .unwrap()
-            .init("test", &KeyOptions::default(), &config)
+            .init("test", &KeyOptions::cheap_kdf(), &config)
             .unwrap()
             .to_indexed_ids()
             .unwrap();
@@ -677,7 +677,7 @@ mod tests {
             RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
             .unwrap()
-            .init("test", &KeyOptions::default(), &ConfigOptions::default())
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
             .unwrap();
@@ -726,7 +726,7 @@ mod tests {
         };
         let repo = Repository::new(&options, &backends)
             .unwrap()
-            .init("test", &KeyOptions::default(), &ConfigOptions::default())
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
             .unwrap()
             .to_indexed_ids()
             .unwrap();

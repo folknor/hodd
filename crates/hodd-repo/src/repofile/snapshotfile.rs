@@ -19,7 +19,7 @@ use crate::{
     blob::tree::TreeId,
     error::{ErrorKind, RusticError, RusticResult},
     impl_repofile,
-    parallelism::Parallelism,
+    parallelism::METADATA_READS,
     progress::Progress,
     repofile::RepoFile,
 };
@@ -88,9 +88,6 @@ pub struct SnapshotOptions {
 
     /// Add description to snapshot
     pub description: Option<String>,
-
-    /// Add description to snapshot from file
-    pub description_from: Option<PathBuf>,
 
     /// Set the backup time manually (e.g. "2021-01-21 14:15:23+0000")
     #[serde(default, with = "crate::repofile::optional_zoned_time")]
@@ -504,7 +501,6 @@ impl SnapshotFile {
     /// # Errors
     ///
     /// * If the delete time is not in the range of `Local::now()`
-    /// * If the description file could not be read
     ///
     /// # Note
     ///
@@ -524,6 +520,7 @@ impl SnapshotFile {
 
         let command = opts.command.clone().unwrap_or_default();
 
+        // The description is taken as given: the library reads no file for it.
         let mut snap = Self {
             time,
             hostname,
@@ -536,18 +533,6 @@ impl SnapshotFile {
             description: opts.description.clone(),
             ..Default::default()
         };
-
-        // use description from description file if it is given
-        if let Some(ref path) = opts.description_from {
-            snap.description = Some(std::fs::read_to_string(path).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InvalidInput,
-                    "Failed to read description file `{path}`. Please make sure the file exists and is readable.",
-                    err,
-                )
-                .attach_context("path", path.to_string_lossy().to_string())
-            })?);
-        }
 
         _ = snap.set_tags(opts.tags.clone());
 
@@ -596,8 +581,8 @@ impl SnapshotFile {
         p.set_length(ids.len() as u64);
         // Synchronous, so every listed id has an outcome (a panic in a read propagates).
         // Its own workers rather than a shared pool, so a paused stream elsewhere cannot
-        // hold the threads this needs (see `Parallelism`).
-        let workers = Parallelism::get().metadata_reads.min(ids.len()).max(1);
+        // hold the threads this needs (see `METADATA_READS`).
+        let workers = METADATA_READS.min(ids.len()).max(1);
         let mut slots: Vec<Option<ListedFile<SnapshotId, Self>>> = Vec::new();
         slots.resize_with(ids.len(), || None);
         // The queue and the first read failure share a lock: no read is claimed after

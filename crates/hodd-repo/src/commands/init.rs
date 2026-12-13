@@ -162,7 +162,7 @@ mod tests {
             &RepositoryOptions::default(),
             &RepositoryBackends::new(Arc::new(failing)),
         )?;
-        let opts = KeyOptions::default();
+        let opts = KeyOptions::cheap_kdf();
         let config = ConfigOptions::default();
         let err = init(&failing, b"pw", &opts, &config).unwrap_err();
         assert!(err.display_log().contains("injected key write failure"));
@@ -181,7 +181,7 @@ mod tests {
         let dir = hodd_test_fixture::TestDir::new()?;
         let r = repo(dir.path());
         r.be.create()?;
-        let opts = KeyOptions::default();
+        let opts = KeyOptions::cheap_kdf();
         let config_opts = ConfigOptions::default();
         let (id, bytes) = key_file(&opts, b"pw", &Key::new()?)?;
         r.be.write_new(FileType::Key, &id, bytes)?;
@@ -201,7 +201,13 @@ mod tests {
         r.be.create().unwrap();
         r.be.write_new(FileType::Key, &Id::random()?, b"{}".to_vec().into())
             .unwrap();
-        let err = init(&r, b"pw", &KeyOptions::default(), &ConfigOptions::default()).unwrap_err();
+        let err = init(
+            &r,
+            b"pw",
+            &KeyOptions::cheap_kdf(),
+            &ConfigOptions::default(),
+        )
+        .unwrap_err();
         assert!(err.display_log().contains("holds `keys` files"), "{err}");
         assert_eq!(r.be.list(FileType::Config).unwrap(), Vec::<Id>::new());
         Ok(())
@@ -213,7 +219,7 @@ mod tests {
         let (_, config) = init(
             &repo(dir.path()),
             b"pw",
-            &KeyOptions::default(),
+            &KeyOptions::cheap_kdf(),
             &ConfigOptions::default(),
         )
         .unwrap();

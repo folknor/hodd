@@ -518,7 +518,7 @@ mod tests {
             .unwrap()
             .init(
                 "test",
-                &crate::KeyOptions::default(),
+                &crate::KeyOptions::cheap_kdf(),
                 &crate::ConfigOptions::default(),
             )
             .unwrap()
