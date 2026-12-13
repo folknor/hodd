@@ -51,3 +51,7 @@ handle's logical EOF is trustworthy there. (VAL-050 implementer)
 **Rec:** resolved for the live case by d91db84 (a counted, sampled status warning with path,
 stat size and bytes read). The filter-backed shadow case still waits on a Windows run; narrow
 the entry to that and keep it, or close it if the owner treats the warning as enough.
+
+The 2026-12-13 verification hunt adds: per-file stat size against read size is tested
+(`a_file_node_records_the_bytes_read_as_its_size`), but the `p.file_size_changed` reporting is not
+asserted by any test. (repo-pipeline)

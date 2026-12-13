@@ -47,6 +47,13 @@ Enforce: a textlint rule for the literals outside the layout module (same shape 
 **Rec:** fix. The state directory is shared by hodd, the scheduled task and the scripts on
 every server, so this is the root of several defects.
 
+The 2026-12-13 design hunt adds: `lock::RunLock` carries the canonical state directory and
+`Journal::new(&mut lock)` uses it, while `cfg.state_dir`, `cfg.run_dir()`, `cfg.cache_dir()` and
+`cfg.status_file` (defaulted from the uncanonicalized state directory) use the configured
+spelling, so two spellings of the state directory are live in one run. Proposed: make the lock's
+resolved path the only source for every state path, a `StateDir` type returned by `acquire`.
+(binary-control)
+
 ## HYG-002 - "Write temp, sweep leftovers, rename durably" is implemented four times
 
 `backend.rs` `AtomicFile`/`write_atomically` (`<stem>-tmp-<hex>`, 128 retries, handle-based
@@ -67,6 +74,34 @@ password store's unswept secret leftovers are the crashed-password-store entry i
 
 **Rec:** fix, together with that entry and HYG-001.
 
+The 2026-12-13 design hunt adds, from two scopes. Storage: `hodd_repo::durable` (`replace_file`,
+`sync_dir`, `ReplaceError`) is used by the binary for `status.json`, the journal, the password file
+and the run lock, each hand-rolling the temp file (`File::create_new`, write, sync,
+`replace_file(&tmp, path)`, remove on error), while hodd-repo's `AtomicFile` in `backend.rs` does
+the same better (random name, drop removes, by-handle Windows publish through `ReOpenFile`, so the
+file published is the one written); so `durable.rs` has two Windows publish paths,
+`win::replace_by_path` (reopens by name) and `win::publish` (by handle), and the binary's files get
+the weaker one. `RunId` (UUID v4 run identifiers, a binary-protocol concept) lives in hodd-repo's
+`randomness.rs` and is re-exported only for the binary, so hodd-repo is acting as the binary's
+filesystem utility library. Proposed shape: a small workspace crate (for example `hodd-fs`)
+owning `AtomicFile` (create, write, commit with replace or no-replace, drop removes), the
+directory sync chain and the Windows write-through publish, used by hodd-repo's local backend and
+cache and by the binary's status, journal and password writers; `RunId` moves to the binary or to
+that crate. Reach: small to medium (`durable.rs`, `backend.rs` `AtomicFile`, `layout.rs`
+`sync_dir`, four binary modules). Reporting: `status::write` and `Journal::replace` each sweep
+leftovers by prefix plus a `RunId` parse, create with `create_new`, write and `sync_all`, call
+`replace_file`, handle `NotPublished` versus `NotDurable`, and remove the temp on failure, and
+differ in ways that look accidental (status logs listing errors, the journal swallows them with
+`let Ok(..) else return` and `.flatten()`; status reports a failed temp removal, the journal
+ignores it with `_ =`; status treats `NotDurable` as an error, the journal makes it configurable
+via `need_durable`; status creates the directory, the journal assumes it exists). The test
+`write_sweeps_only_its_own_leftover_temporaries` exists only because there are two prefixes. Each
+crash-safety fix has to be made twice, and the journal already lags in diagnostics. Proposed
+there: one `durable::publish(dir, target, bytes, Durability::{Required, BestEffort},
+temp_prefix)` doing sweep, temp, sync and replace, with status adding its directory lock around
+the call and the journal relying on the run lock, living in `hodd_repo::durable` beside
+`replace_file` (or in the binary). (repo-storage, binary-reporting)
+
 ## HYG-003 - Three ancestor-sync loops with disagreeing cfg predicates
 
 `local.rs` `write_file` (to the repository root on every write), `local.rs` `create` (every
@@ -78,28 +113,6 @@ on `Path` equality, so a root spelled with `..` would fsync to `/` on every pack
 with `parent().unwrap_or_else(|| Path::new("."))`. Proposed: one `durable::sync_up_to(dir,
 root)` with one cfg. `lock.rs` refusing a run when any ancestor up to `/` cannot be opened is
 a host assumption (some CI sandboxes). (storage, supervisor)
-
-## HYG-004 - The run's fixed bounds have no home and are not derived from each other
-
-`REAP_TIMEOUT` 120 s, `HOOK_REAP_TIMEOUT` 5 s, `BACKSTOP_MARGIN_MINUTES` 30 (function-local),
-`CLOSE_GRACE` 4 s and `CLOSE_RESERVE` 1 s (nested module in `platform.rs`), `CLOSE_POLL`,
-`status::LOCK_WAIT` 5 s, `LOCK_RETRY`, `FRAME_MAX`, `QUEUE`, `ECHO` (function-local),
-`MAX_STORED_PARENT_SNAPSHOT`, the 64 KiB and 16 MiB registry buffers, `KEPT_RUN_DIRS`,
-`COMPACT_SLACK`, `eventlog::MAX_MESSAGE`, the REST backoff (1 s doubling to 60 s), across
-five or more files. The margin's doc says it absorbs the reap bounds, but nothing derives it:
-the hook reap is paid per timed-out hook, the hook count is configured, and `max-runtime` is
-measured from after the lock and journal append while Task Scheduler counts from process
-start. The reserve has already diverged from what it covers (the console-close defect in
-`bugs.md`). Proposed: a `RunBounds` built once from config plus the fixed values, held by
-`Run`, with a `validate()` carrying the cross-checks; compute the task margin from it.
-Enforce: a test on `validate()`; textlint against `const .*: Duration` outside the module.
-The README and `docs/` list none of the configurable defaults either (`cleanup-budget`,
-`vss-cleanup-timeout`, REST options, hook timeout and `on-failure` defaults,
-`password-format`, `event-log`), and `check-config` prints neither budgets nor REST options.
-(supervisor, operator)
-
-**Rec:** fix the derivation and the reserve; the documentation half goes with the
-`check-config --json` item already in `todo.md`.
 
 ## HYG-005 - Repository size ceilings and buffer sizes scattered, with no single table
 
@@ -124,14 +137,23 @@ call site passes a number. Enforce: textlint on `<< (10|20|30)` and `64 \* 1024`
 
 **Rec:** fix, starting with the snapshot ceiling defect.
 
+The 2026-12-13 design hunt adds: the read ceilings are one policy with five homes
+(`MAX_STORED_CONFIG` and `MAX_BUFFERED_STREAM_FALLBACK` in `backend.rs`; `MAX_STORED_METADATA`,
+`MAX_DECODED_FILE` and `stored_file_limit()` in `decrypt.rs`; `MAX_KEY_FILE_SIZE` in `keyfile.rs`;
+the per-call `limit` passed to `get_snapshot`). `read_listed` and `MetadataBudget::read` both
+apply `limit.min(stored_file_limit(..))`, and writes check the same table in `hash_write_full` and
+`save_file`. A per-kind ceiling belongs on the file-kind type (`FileKind::max_stored()`), applied
+once inside the vault's read and write (the storage-stack entry in `design.md`), with callers
+passing only the tighter listing size. (repo-storage)
+
 ## HYG-006 - The pipeline's memory budget is spread over nine places
 
 `parallelism.rs` claims to be the memory and NAS-load story, then defers ("Trees and pack
 assembly have their own sizing"). The knobs: the stage widths (`parallelism.rs`),
 `MAX_BACKUP_CHUNK` 64 MiB (`chunker.rs`), pack `MAX_COUNT` 10 000 and `MAX_AGE` 5 min and
 `PackSizeLimit::MAX` 4076 MiB (`packer.rs`, read again by `configfile.rs` and restated in its
-prose), the writer queue length `1` as a bare argument (restated as a literal in the bench
-report, and the bench's cancel gate `>= 2` depends on it), the `sync_channel(0)` handoffs,
+prose), the writer queue length `1` as a bare argument (its restatement in the bench report is
+in `bugs-defect.md`), the `sync_channel(0)` handoffs,
 `MAX_SKIPPED_TREE_BYTES` 64 MiB, index `MAX_COUNT` 50 000 and `MAX_AGE` 5 min (`indexer.rs`),
 config pack and chunk defaults. The two `MAX_AGE`s are one decision split in two (their sum
 is the work a crash can lose before an index lands); the two `MAX_COUNT`s share a name.
@@ -140,10 +162,16 @@ size growing with the repository) is not stated next to the budget. `chunk_len_z
 derives the zero-chunk length from the raw config while the chunker uses the validated
 `ChunkerParams`. Proposed: one `pipeline::budget` module owning all of it, the memory
 equation written once, a test computing worst-case in-flight bytes against a stated ceiling;
-`PACK_WRITER_QUEUE` named and read by the bench; `chunk_len_zeroes` a `ChunkerParams` method.
+`chunk_len_zeroes` a `ChunkerParams` method.
 (pipeline, tooling)
 
 **Rec:** fix; the benches from this session can check the equation against measured peaks.
+
+The 2026-12-13 design hunt adds: `Indexer` flushes by count or 5-minute age, checked only on
+`add`; with `MAX_AGE` on both packer and indexer, a slow backup can leave written packs unindexed
+for up to the pack age plus the index age, and those packs are invisible to restic if the process
+dies (orphan packs, not corruption). The hunter calls it fine for the contract but worth knowing.
+(repo-pipeline)
 
 ## HYG-007 - Source walker buffers and limits are function-local literals
 
@@ -202,6 +230,36 @@ deadline themselves via `recv_timeout`, deleting hodd's helper thread. Enforce: 
 
 **Rec:** fix; it is what makes `max-runtime` true.
 
+The 2026-12-13 design hunt adds, from the VSS scope. Release: `SnapshotSet` owns a worker thread
+(needed for COM MTA confinement), and its `complete`/`abort` send a command and then `join()` the
+worker, unbounded, although the library's own `Drop` says "Do not join: a join can hang in COM".
+hodd's `vss::release` therefore spawns a second thread (`vss-release`) only to call the blocking
+`complete`/`abort` so the supervisor can `recv_timeout` on it; that thread is why
+`Release::SpawnFailed` exists, why the deadline is threaded into two places, and why
+`Release::Unfinished` leaves a helper thread behind. Separately, `SnapshotSet::drop` means abort,
+the wrong operation after a repository commit, so the supervisor `std::mem::forget`s the `Box<dyn
+ShadowSet>` to keep the worker blocked on `recv` and the set alive until process exit; that works
+only because leaking the `Sender` happens to keep the worker parked, nothing in either type says
+so, and a refactor that wraps the set in an `Arc` or adds a `Drop` to `Real` would silently turn
+"leave it alive" into "AbortBackup after commit". Proposed: `complete(deadline) ->
+Result<Completion, Unfinished>` and `abort(deadline)`, sending the command plus a reply channel
+and `recv_timeout`-ing on the reply, with the worker detached and never joined on the hot path,
+and an explicit, documented `SnapshotSet::leave(self)` (keep the set until process exit, never
+abort) instead of `mem::forget`; hodd's `release_until` then loses its helper thread,
+`SpawnFailed` disappears, and the close-deadline poll loop becomes a loop over the reply channel.
+Reach: `win/mod.rs`, `worker.rs`, hodd `vss.rs`, supervisor `release_vss`, the `ShadowSet` trait.
+Time currencies: the supervisor computes `timeout = soft_deadline - now` and passes a `Duration`
+into create; `vss-test` passes `Duration::MAX` as a sentinel (`with_default_timeout`) the library
+`min`s against its 600 s default; the library rebuilds an `Instant`-based `Budget` inside the
+worker after COM setup, so thread spawn and COM init are outside the budget; `complete` takes an
+`Instant` and `Budget::until` converts back; hodd's release clamps a `Duration::MAX`-like timeout
+to "a year from now". Two conventions for one concept, a sentinel, and a budget start that
+silently excludes setup time; each conversion is where a "close deadline versus cap" bug hides.
+Proposed: deadlines are `Instant` everywhere (`for_paths(roots, deadline, policy)`,
+`complete(deadline)`), the library's default becomes `min(deadline, now + 600s)` computed at the
+call before spawning, and per-phase limits are a constant fraction or the remaining time. Reach:
+`types.rs`, `com.rs` `Budget`, hodd `vss.rs` `Options`. (vss)
+
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
 `Exit::classification` owns the table, but the Unix second-signal path hard-codes
@@ -222,6 +280,13 @@ name; distinct codes for stale and for policy refusals. (supervisor, operator, t
 
 **Rec:** fix. Distinct status exit codes are already on `todo.md`; this widens it.
 
+The 2026-12-13 design hunt adds: `Exit::Fatal` covers both "error" and "monitoring check failed",
+since `status --max-age` returns it for a stale backup, so monitoring cannot tell "status
+unreadable" from "too old". On the interrupt mapping the two hunts read differently: this entry
+says `always-after` hooks see `HODD_RESULT=failed` for an interrupt; the design hunt's control
+hunter says `Exit::Interrupted -> Outcome::Failed` is never observed, because after hooks are
+skipped on interrupt, so it is dead mapping that still reads like a contract. (binary-control)
+
 ## HYG-012 - Version strings, and a release check that guards nothing
 
 `protocol::RELEASE = env!("CARGO_PKG_VERSION")`, the worker's `format!("hodd {}", ...)`
@@ -236,6 +301,16 @@ nonce) or delete it; one `const fn` for the snapshot stamp. Enforce: textlint ag
 
 **Rec:** replace with a build id before rollout; once servers are upgraded in place
 (`todo.md`, compatibility once deployed) a binary swapped under a running task is real.
+
+The 2026-12-13 design hunt adds: `VERSION` and `RELEASE` must both match, but the worker is always
+`current_exe()` of the same build, so `RELEASE` equality makes `VERSION` redundant, and neither
+catches a same-version rebuild. Keep one gate, ideally a build id embedded at compile time.
+(binary-control)
+
+The 2026-12-13 verification hunt adds: `job_roundtrip_and_required_fields` and the `msg_*` tests
+prove `deny_unknown_fields` and required fields, but nothing tests what the supervisor and worker
+do when `protocol_version` or `release` mismatch, the scenario the fields exist for (an exe
+replaced mid-run, per the README's "Upgrade" section). (binary-control)
 
 ## HYG-013 - Diagnostic caps and samplers are chosen per site, and some are uncapped
 
@@ -271,6 +346,39 @@ the same way. Enforce: textlint `env::var(_os)?\("HODD_` outside the module; `ho
 
 **Rec:** fix with a feature, the same way `windows-test-worker` already gates the hang seam
 on Windows; a production binary should not take a path remap or fake VSS from its environment.
+
+The 2026-12-13 design hunt adds, from three scopes. VSS: on non-Windows `vss::system()` returns
+`fake::FakeSpec::from_env()` (`HODD_FAKE_VSS`, `HODD_FAKE_VSS_SHADOW`, `HODD_FAKE_VSS_LOG`), so a
+real Linux deployment can be told to read the first root from an arbitrary directory and append to
+an arbitrary file while the run is labelled `vss: "used"`; on Linux the honest answer to `vss =
+"required"` is "VSS unavailable", which the unset case already gives. Proposed: gate the fake
+behind a cargo feature the e2e tests enable (or a hidden CLI flag only the harness passes), so the
+default Linux provider is a constant "unavailable"; reach hodd `vss.rs` and the e2e build
+configuration. Binary-control: `worker::fake_hang` (`HODD_FAKE_WORKER_HANG`/`_MARKER`) is active in
+every non-Windows build, release included, and gated on Windows only by `windows-test-worker`.
+These exist because the supervisor reads its collaborators from ambient state; with an injected
+`Env` (the supervisor-phases entry in `design.md`) the e2e tests could build a supervisor with fake
+providers and the production binary would carry no environment-triggered behaviour; if the e2e
+tests must keep driving a real binary, put every fake behind one cargo feature on every platform.
+Source: `ResolverSpec::Prefix` and `AnyResolver::Prefix` put a test fake into the production worker
+protocol, and the "first non-Outside wins" composition for multiple prefixes lives in `worker.rs`
+rather than with `PrefixResolver`; a `PrefixResolver` that takes the list itself (or a cfg-gated
+test-only spec) keeps fake behaviour out of the production dispatch. hodd-source's `lib.rs` also
+re-exports `PrefixResolver` as public API beside the production resolvers. (vss, binary-control,
+source)
+
+The 2026-12-13 verification hunt adds: Linux is a supported runtime per the README, and on a Linux
+host `HODD_FAKE_VSS=ok hodd backup` with `vss = "required"` reports `vss: used`, a `"Fake Writer"`
+and `vss_release: completed` in status.json and the journal, so a stray environment variable makes
+a production run claim snapshot consistency it never had, and `HODD_FAKE_VSS_SHADOW` can redirect
+the first root to another directory while the snapshot records the original path. The asymmetry
+(seams gated on Windows, always on elsewhere) is why Windows needed a feature flag and a second
+build for the lifecycle cases, so the two OSes test different binary shapes (the lifecycle-binary
+entry in `verification.md`). Proposed: one mechanism on every OS, either a cargo feature only tests
+enable (build the e2e binary with it, as the Windows lifecycle step already does) or a test-only
+hidden flag the supervisor refuses unless built with it. The vss hunter separately proposes
+replacing the fake's `Prefix` resolver with a real `ShadowMap` over stand-in directories, which
+deletes the test-only protocol variant (filed in `verification.md`). (binary-control, vss)
 
 ## HYG-015 - Host path and privilege reads swallow their errors
 
@@ -309,6 +417,13 @@ Enforce: textlint against `"run \{` in log format strings once the logger owns i
 **Rec:** fix; this is the "per-run log file" item in `todo.md`, and on a production server it
 is the difference between a diagnosable failure and none.
 
+The 2026-12-13 design hunt adds: `logging.rs` hard-codes a target filter holding `hodd_repo` at
+warn unless debug is on, a fork-era remedy for rustic's chatty `info!`; since the fork is now
+hodd's own code, demoting those log calls in hodd-repo would remove the special case. `logging.rs`
+also uses the log level as process-global state to talk to the worker: `verbosity()` maps
+`log::max_level()` back to a count, presumably to forward it; passing the parsed verbosity
+explicitly would be clearer. (binary-reporting)
+
 ## HYG-017 - One channel, three conventions for worker output
 
 The worker's `fatal()` logs and sends `Msg::Fatal`, and the supervisor logs it again, so every
@@ -332,19 +447,6 @@ progress lines inside hodd-repo, the crate the worker links (in the hodd binary 
 features unify, see HYG-047). `hodd-verify` writes RUN/PASS to stdout and FAIL to stderr.
 Proposed: `std::io::stdout` in `disallowed-methods` with `#[expect]` at the sanctioned sites;
 verify returns observations in the case result. (supervisor, operator, tooling)
-
-## HYG-019 - Refusals before status are invisible to monitoring
-
-A held run lock (exit 11), a `no-start-after` refusal, a config parse failure, a run id
-generation failure, and IO errors creating or syncing the state directory all return before
-any status write or event. For a broken state directory that means a server silently stops
-backing up while status keeps saying the last success, and with `event-log = true` the
-Application log is silent on exactly those nights. Proposed: a pre-run failure path that
-writes the event (it needs no state directory) and a minimal status when the status directory
-is writable. Enforce: an e2e test with an unwritable state directory. (supervisor, operator)
-
-**Rec:** fix; already in `todo.md` ("emit an event for refusals"), this hunt adds the broken
-state directory case.
 
 ## HYG-020 - Enum and value spellings owned twice
 
@@ -395,6 +497,28 @@ restates `RepositoryOptions::default().cache_dir(...)`. Proposed: keep only `Rep
 with `Display` and parse in one place; `repo::open(&RepoLocation)`; `LocalBackend::new(impl
 Into<PathBuf>)`. Enforce: the type plus a round-trip test. (operator, storage, repocore)
 
+The 2026-12-13 design hunt adds, from two scopes. `repo::RepoLocation { Rest(Url), Local(PathBuf)
+}` and `repo::BackendOptions { Rest(RestOptions), Local(LocalOptions) }` are separate types, so
+every use (`backends_with_read_warnings`, `probe`) matches the pair and carries a "repository
+options do not match the repository backend" arm reachable only through a bug or a hand-crafted
+worker job. Callers in `commands::snapshots` and `supervisor::main` pass `cfg.repository.url`
+while `probe` and `init` use `cfg.repository_location`. The worker job sends `repository-url` (a
+string) and `repository_options` separately, and the worker re-parses. REST URL validation is
+split over three parses (`RepoLocation::parse` checks the scheme; `rest::normalise` checks it
+again and adds the host check and trailing slash; `Endpoint::new` strips query and fragment and
+moves userinfo into Basic Auth), so a URL can pass config load and fail at the first open.
+Userinfo credentials live in a plain `String` logged nowhere today, guarded only by
+`RepoLocation`'s custom `Debug`. `RepositoryConfig<O>` is generic only so the raw and validated
+forms can share a struct, and the validated `Config.repository` then has `url` and `options` that
+disagree with `repository_location` in type. Proposed: `enum Repo { Rest(RestTarget),
+Local(PathBuf) }`, where `RestTarget` holds the normalised base URL, the extracted
+`Authorization` (secret, zeroised, redacted `Debug`) and `RestOptions`, built once in config with
+the whole REST validation and serialized as such into the worker job; `repo::open`, `probe` and
+`backends` take `&Repo`; `redact` disappears because the target has no userinfo; separate raw and
+validated config types. Reach: `repo.rs`, `rest.rs` (`normalise`/`Endpoint` move into the
+constructor), `config.rs`, `protocol.rs`, the worker and supervisor call sites.
+(binary-reporting, binary-control)
+
 ## HYG-024 - check-config validates less than the first backup will
 
 Not checked by `check-config`: VSS writer names (a typo surfaces at the first scheduled run
@@ -413,6 +537,24 @@ refuse a non-canonical host. (operator, tooling)
 **Rec:** fix; `check-config --json` is already in `todo.md`, and the smoke script should
 consume it.
 
+The 2026-12-13 design hunt adds: `server-smoke.ps1`'s `Get-TestProfile` splits the production TOML
+by regex on table headers, refuses multiline strings and any table outside a hard-coded list, and
+extracts `url` by regex; `New-BackupConfig` copies the `[backup]` body with `state-dir` and
+`no-start-after` lines removed by regex, splices exclusion globs into the first `globs = [` in
+`[exclude]`, and writes its own `[repository]`. `[repository]` keys other than `url` are dropped,
+including `host`, so with the README's `host = "db"` the smoke DryRun and FullBackup snapshot under
+a different host than production and do not exercise the production host resolution or parent
+lineage they claim to mirror. A `globs` array spanning lines, or with a comment or formatting the
+regex does not expect, gets the private paths spliced in wrongly or produces a second `globs` key.
+Any config key renamed in Rust silently breaks the projection. The production-endpoint guard
+compares hosts and paths only for `rest:http(s)` URLs. Proposed: hodd owns config derivation,
+either per-run overrides on `backup` (`--repository-url`, `--password-file`, `--state-dir`,
+`--status-file`, `--no-hooks`, `--extra-exclude`, `--ignore-window`) applied to the typed `Config`
+after load, or `hodd config derive --repository-url ... --state-dir ... > smoke.toml`
+round-tripping through the real parser and serializer; the smoke script never reads TOML, and the
+endpoint guard compares normalized URLs in Rust for every backend type. Reach: `config.rs`,
+`cli.rs`, `server-smoke.ps1`, `windows-cache.ps1`, `windows-e2e.ps1`. (windows-scripts)
+
 ## HYG-025 - Every subcommand needs a fully valid config
 
 `status`, `snapshots` and `password set` call `Config::load`, which validates roots, compiles
@@ -420,6 +562,22 @@ excludes and resolves hooks. A config edit that breaks an exclude makes the moni
 `hodd status --max-age 24h` fail with exit 1, indistinguishable from stale. Proposed: a
 lighter `Config::locate` for commands that need only the status path or repository and
 password. Enforce: a test that `status` succeeds with an invalid `[exclude]`. (operator)
+
+The 2026-12-13 design hunt adds: `commands::status` validates the whole configuration (URL
+parse, backend options, hooks, excludes, reserved names) only to learn `status_file`. The
+freshness policy (missing `last_success`, a future timestamp, the age comparison) is a block
+inline in `commands.rs`; the missing-`last_success` branch returns exit 1 with no message while
+the future-time branch logs one, and a `last_success.time` that fails to parse is an `anyhow`
+error, exit 1 after the report has already printed. The freshness rule cannot be unit-tested
+without a config file and the wall clock. Proposed: a pure `status::freshness(&Status, now, max)
+-> Freshness { Fresh, Stale(age), Never, Future }` in `status.rs`, rendered by `report`, with each
+non-fresh case logged; locate the status file with a minimal config read (only `[status]`) or a
+`--status-file` path; typed timestamps remove the parse failure. The README says only "Details of
+each run are in `status.json` and the Application event log" and does not state the `--max-age`
+semantics, which the doc comment on `commands::status` defines precisely ("exit 1 if the status
+file is unreadable or if `--max-age` is set and the last complete backup is missing, too old, or
+dated in the future"); the code is right, and the README should carry that contract, since
+monitoring integrators rely on it. (binary-reporting)
 
 ## HYG-026 - Ambient dependencies with no injection point
 
@@ -447,6 +605,41 @@ operator)
 
 **Rec:** `Parallelism` injection and the scrypt cost first: both also cut test time and the
 first gives an operator override.
+
+The 2026-12-13 design hunt adds: `Parallelism::get()` is a global `OnceLock` read deep inside
+`Packer::new` and `Archiver::walk`, so tests cannot vary worker counts per backup; passing it in
+would make stage-count tests possible without a process per configuration. The `parallelism.rs`
+doc also documents `metadata_reads`, an index-loading concern, in the pipeline's parallelism
+module. (repo-pipeline)
+
+The 2026-12-13 verification hunt adds, from four scopes. Repo-pipeline: every archiver-level test
+goes through `Parallelism::get()`, so window sizes in `assert_backup_stops`'s bound and which
+stage ordering occurs depend on the machine, and the 1-core and 2-core configurations (the small
+Windows servers hodd targets) are exercised only on such hosts; `Parallelism::for_cores` is unit
+tested, but no archive test can pin it. Thread a `Parallelism` into `archive` (or a test override)
+and run the pipeline tests at 1, 2 and 4 cores. Repo-storage: the `keyfile()` test helper
+re-implements `KeyFile::generate` (salt, `Key::derive`, `seal_master_key`, the struct fields,
+`kdf: "scrypt"`) only for cheap scrypt parameters, so every key-file test except the init tests
+exercises the helper's output, not the writer's; a bug in `generate` (n computed wrong, a field
+omitted, the `created` format) is seen by no keyfile.rs test, the init tests round-trip only
+through hodd's own reader, and the restic cross-check is the interop test alone. `generate`
+hard-codes `Params::new(17, 8, 1)`, so `init_key_write_failure_leaves_no_config_and_can_be_retried`,
+`interrupted_init_resumes_with_the_published_key` (which also calls `key_file` directly) and
+`init_then_open_with_the_password` each run one or two 128 MiB derivations, plus one for the
+wrong-password attempt, markedly slow in a debug profile, and the same cost recurs in every hodd
+e2e test that inits a repository (and, per the binary-control hunter, on every hodd invocation's
+open). Proposed: a params argument or `cfg(test)` cost knob on `generate`, deleting the helper so
+tests and production build key files with one function; one test keeps production parameters,
+ideally by asserting n, r and p of the written file rather than paying for them.
+Binary-reporting: `status.rs::write_waits_for_the_status_lock_and_then_fails` sleeps the full
+`LOCK_WAIT` (5 s) on every run to prove a loop gives up; make the wait a parameter of an inner
+function (or a `cfg(test)` constant) and test with 100 ms. VSS: the `release_*` tests in
+`hodd/src/vss.rs` use real threads and 200 to 500 ms deadlines, every hang helper sleeps 30 s on a
+leaked thread, and the assertions are loose (`< 5 s`); the "already expired run deadline" case
+accepts `Completed` or `Unfinished`, proving only "does not hang and dispatches", weaker than the
+comment's "still dispatches the release" (which the following deadline poll does check).
+`release_until` already injects `close`; injecting the clock too would make them deterministic and
+instant. Low priority. (repo-pipeline, repo-storage, binary-reporting, vss)
 
 ## HYG-027 - Repository ids in operator messages are the eight-character short form
 
@@ -503,6 +696,17 @@ operator-level output at all. (repocore)
 
 **Rec:** fix; rip and tear applies, and nothing outside tests uses the rest.
 
+The 2026-12-13 design hunt adds: per-entry source errors (`Progress::error`) and size-changed
+warnings (`Progress::file_size_changed`) are reported through the progress-bar trait, and hodd's
+worker implementation (`worker.rs`) is where they become status warnings, so the one consumer uses
+the progress type for its diagnostics and ignores the progress; the trait still carries
+`set_length`, `set_title`, `is_hidden`, `ProgressBars`, `ProgressType`, `NoProgress` and
+`HiddenProgress`, mostly rustic CLI furniture, and hodd has no progress bar. Proposed: a
+`BackupEvents` sink trait (source error, file changed while read, maybe bytes processed) that the
+worker implements, dropping the progress-bar abstraction from the pipeline (index loading's
+`set_title` is the other user and can log). Reach: `progress.rs`, `archiver.rs`,
+`file_archiver.rs`, `index.rs`, `repository.rs`, the hodd worker. (repo-pipeline)
+
 ## HYG-031 - Hex encoding four times, and RunId parsing defines "ours"
 
 `hex::encode`/`decode_into`, `Id::to_hex` and `Id::shard_from_byte` (each re-implementing
@@ -529,6 +733,10 @@ returns plaintext out of `Zeroizing` into a plain `Vec`; nothing says when to us
 constructors, one validity function, rename the repofile type (`KeyFilePayload`), protocol
 type wraps `Secret`; name the decrypt contract. (repocore)
 
+The 2026-12-13 design hunt adds: the public `MasterKey`/`Mac` in `keyfile.rs` (with
+`MasterKey::new`) shares a name with the binary's `protocol::MasterKey`; the repofile one only
+needs to be a private wire struct. (repo-storage)
+
 ## HYG-033 - Repository config versions and values validated at use, not at open
 
 Supported config versions are spelled three times (`apply_unchecked`'s `1..=2`,
@@ -540,6 +748,24 @@ the backup, so a config written by another tool fails or silently clamps hours i
 `SUPPORTED_VERSIONS` and `INIT_VERSION` constants; `validate` builds every derived parameter
 object, as it already does with `ChunkerParams`. Enforce: a test that any config `validate`
 accepts constructs every derived object. (repocore)
+
+The 2026-12-13 design hunt adds: `ConfigFile` is validated, not parsed. It is the raw serde
+struct with every tunable an `Option`, and the getters (`zstd()`, `chunker()`, `chunk_size()`,
+`packsize()`, `extra_verify()`) re-derive the defaults on every call. `validate` builds
+`ChunkerParams::from_config` and throws it away, and archive setup builds it again ("validated
+once at archive setup"). `DecryptBackend::new` is fallible only because it calls `config.zstd()?`
+again after `validate` passed. `ConfigOptions` mirrors every field with a `set_` prefix and
+handles downgrades ("Downgrading config version is unsupported"), the shape of rustic's `config`
+rewrite command, while hodd uses it once, at init, on a fresh config. `has_same_chunker` looks like
+a remnant of rustic's `copy` command with no caller the hunter found. Proposed shape: keep
+`ConfigFile` as the byte-faithful wire struct (including the unknown and compatibility fields such
+as `append_only`, `is_hot` and the tolerate percents) and parse it once into a validated
+`RepoConfig { version, id, compression: Option<Level>, chunker: ChunkerParams, pack sizing,
+extra_verify }`; `open` and `init` produce `RepoConfig`, and the codec, chunker and packer take its
+typed fields; `ConfigOptions` becomes an init builder producing a `ConfigFile` that must pass the
+same parse, so "the one rule" is enforced by construction and `validate` cannot drift from
+`ConfigOptions`. Reach: medium (`configfile.rs`, `config.rs`, `decrypt.rs`, the chunker and packer
+construction sites, `repository.rs`). The compression-level defect is in `bugs.md`. (repo-storage)
 
 ## HYG-034 - Wire and status types are the same types, and carry compatibility shims
 
@@ -560,6 +786,19 @@ tooling)
 
 **Rec:** fix before rollout. Today AGENTS.md allows breaking all of it; once servers run hodd,
 these become the versioned contracts `todo.md` calls for, and they should start clean.
+
+The 2026-12-13 design hunt adds, from two scopes. Binary-control lists the same leftovers (the
+`repository-url` rename "so legacy workers reject the job", `#[serde(default)]` on
+`ArtifactCheck.problem` and `Summary.unrepaired_trees` "where older reports can omit the field",
+and `hooks.rs`'s "Keep the log path in the existing diagnostic string for status v1") as
+contradicting the no-compatibility invariant; they should go, together with the status reading
+that needs them. Windows-scripts: `HookStatus.error` embeds the log path in a free string, and a
+`log` field would be cleaner since nothing needs the v1 shape; the hook manifest's `kind` and
+`db` are part of what the hook promises but hodd discards them, so they never reach `status.json`,
+a missing artifact is reported by path only, and the per-database outcome the hook knows is lost.
+Either the fields mean something (carry `kind`/`db`, or a free-form `label`, through to
+`ArtifactCheck` and `status.json`) or the hook should not emit them; set `deny_unknown_fields` on
+the manifest so the contract is explicit. (binary-control, windows-scripts)
 
 ## HYG-035 - Upstream surface in hodd-repo that nothing uses
 
@@ -588,6 +827,29 @@ an `eprintln!`. `ConfigFile` derives `Default` (version 0, zero id). Proposed: d
 **Rec:** delete. No deployments, no compatibility; `Repository::get_tree` waits on the restore
 decision in `todo.md`, everything else can go now.
 
+The 2026-12-13 design hunt adds, from two scopes. Storage: `RusticTime::parse`, the
+snapshot-option setters and similar parsing helpers in `repofile.rs` serve the removed
+snapshot-selection syntax and are worth an unused-code sweep. Pipeline: `ParentOptions` says
+itself that `skip_if_unchanged`, `ignore_ctime` and `ignore_inode` are "deliberately retained
+because tests exercise distinct behaviors"; the worker never sets them, yet they thread through
+`BackupOptions`, `backup.rs`, `Parent::new` and `is_parent`, and `skip_if_unchanged` produces the
+snapshot-with-null-id case callers must know about. If hodd's policy is fixed, the options should
+be fixed and the tests should test that policy; an option no product path sets is an untested
+product path waiting to happen (the null-id snapshot returned as success is exactly that).
+`BackupOptions` then collapses to `dry_run`, which is itself a backend wrapper (`DryRunBackend`)
+threaded as the `BE` type through every packer and could be a flag on the final write stage.
+(repo-storage, repo-pipeline)
+
+The 2026-12-13 verification hunt adds: nothing in `crates/hodd` sets `skip_if_unchanged`,
+`ignore_ctime` or `ignore_inode` (`worker.rs` uses `BackupOptions::default().dry_run(..)`), yet
+`parent.rs::is_parent_compares_inodes_unless_ignored` and `is_parent_compares_ctime_unless_ignored`
+spend half their cases on the `true` branch, and
+`archiver.rs::a_parent_whose_root_cannot_be_read_is_not_the_parent` sets `skip_if_unchanged =
+true`, so its central assertion ("saved, not skipped") is about a mode production never runs; the
+part that matters to hodd (the unreadable parent root is not recorded as `parent`, the root is
+rewritten) would hold without the flag. Proposed: delete the three options and the skip branch in
+the archiver, and reduce the tests to the production configuration. (repo-pipeline)
+
 ## HYG-036 - VSS options no deployment can reach
 
 hodd calls only `SnapshotOptions::new(LocalRequester, writers).with_timeout_cap(..)`.
@@ -605,6 +867,22 @@ knob, expose it in `config.rs` validated at load or delete it with its branches;
 
 **Rec:** delete the unreachable knobs; expose `vss-retries` only if a real server shows
 `VSS_E_SNAPSHOT_SET_IN_PROGRESS` contention.
+
+The 2026-12-13 design hunt adds: the knobs reach all the way through, into
+`BlockReason::{MountPolicy, VolumeSkipped, VolumeUnsupported}` in the serialized map,
+`PlannedVolume::skip_reason`, `Plan::skipped`, `SnapshotSet::skipped`, the `NothingToSnapshot`
+error (reachable only under `Skip`), the `skip_reason` field on every `VolumeEntry`, and the
+`device.is_none()` branches in `resolve`; roughly a third of the planner and resolver branches
+serve configurations that cannot occur in production, and being tested on Linux makes them look
+load-bearing while they widen the serialized contract, the error enum and the status vocabulary. A
+skipped volume, in a tool whose contract is everything under the roots, is a policy decision to
+make deliberately in config if ever. If deleted: `VolumeEntry.device` becomes non-optional for
+every volume in the map except blocked-edge children (which need not be in the map at all),
+`BlockReason` shrinks to `MountChanged`, `Plan::skipped`, `SnapshotSet::skipped` and
+`NothingToSnapshot` go, `ComSecurity` collapses to the one-time call (hodd is the host), and
+`retries` and `phase_timeout` become constants; otherwise expose `vss-mounts` /
+`vss-unsupported-volumes` in config and document them. Reach: `types.rs`, `plan.rs`, `path.rs`,
+`requester.rs`, hodd `vss.rs`, and a simpler wire form for the map. (vss)
 
 ## HYG-037 - Platform code for targets hodd never builds, and naming shims
 
@@ -624,6 +902,25 @@ supervise functions; `DirBuilder::mode(0o700)` or rename; move `hodd-bench` to `
 
 **Rec:** delete the third-target code; hodd targets Windows and Linux only.
 
+The 2026-12-13 design hunt adds: `crates/hodd/src/bin/hodd-bench.rs` is 23 lines calling only
+`hodd_repo::bench::run_pipeline`; it sits in hodd because brokkr's bench definition needs a binary
+target and hodd already forwards a `bench-harness` feature. Building it compiles and links the
+whole hodd dependency graph (CLI, Windows bindings on Windows, REST client), and it forces
+`run_pipeline` and its JSON report to be public library API. Proposed: a `[[bin]]`/`[[example]]` of
+hodd-repo (requiring the bench feature until the instrumentation seam removes it) or a
+`tools/hodd-bench` crate; with an observer seam, the binary owns the synthetic source, sink and
+JSON report and the library exposes only the observer trait. The CLI-bench half
+(`HODD_BENCH_WORKER_REPORT` in `worker.rs`, global source counters enabled by env var) is in the
+right crate but has the same global-state shape, and its counters (`file_opens`, `chunks`,
+`chunk_bytes`) are close to what `SnapshotSummary` already counts (`total_files_processed`,
+`total_bytes_processed`), while the Python `summarize` recomputes expected opens itself; the
+hunter asks whether file opens belong in the summary or diagnostics permanently, which would
+remove that feature path. (repo-verify)
+
+The 2026-12-13 verification hunt adds: building the pipeline bench builds the `hodd` binary crate
+with `bench-harness`, and the `hodd` crate carries a `required-features` bin entry for it; moving
+it next to `hodd-verify` under `tools/` would make the dependency direction honest. (repo-verify)
+
 ## HYG-038 - Interrupt state is safe by call order
 
 `on_console` writes `CLOSE_AT` before `request(CLOSING)`; when the request comes back
@@ -636,21 +933,6 @@ read-then-reset that callers (`hooks::run`, `vss_test`) must order by comment. P
 and close offset in one `AtomicU64`; `WAKE` private to `platform` and documented
 single-consumer; `interrupt::take()`. (supervisor, operator)
 
-## HYG-039 - Windows child handle inheritance is not limited to the three stdio handles
-
-`win::spawn_in_job` duplicates the stdio handles as inheritable and calls
-`CreateProcessW(bInheritHandles = TRUE)` without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-`lock_spawn` serialises hodd's own spawns, but std's `Command::spawn` (any dependency) has its
-own lock, so any other inheritable handle at that moment leaks into the worker and hooks. A
-hook that starts a long-lived service holding the worker's stdout write end would make the
-supervisor's reader join wait on it. Latent while the supervisor serialises worker and hooks.
-Proposed: add `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with exactly the three handles (the
-attribute list is already built for the job list); the lock then becomes unnecessary.
-(supervisor)
-
-**Rec:** fix; it is one more attribute on the list this session added, and hooks are operator
-code.
-
 ## HYG-040 - The worker inherits the whole environment while hooks get an allowlist
 
 Unix `Command` inherits by default, and Windows `spawn_worker` passes a null environment
@@ -658,21 +940,6 @@ block. Nothing puts a secret in the environment today (the password comes from a
 future secret variable would reach the worker and anything it starts, which the hook
 allowlist was built to prevent. Proposed: an allowlisted worker environment using the
 machinery in `hooks.rs`. (supervisor)
-
-## HYG-041 - Locks held across I/O and blocking sends
-
-`SharedIndexer::add` takes the write lock and `Indexer::add` calls `save()` (a full index
-upload) inside it, so the other pack writer blocks for the upload and a slow NAS stalls both;
-`finalize` likewise. The compression consumer holds `raw_packer.write()` across `save()`,
-which blocks on the `sync_channel(1)` to the writer while the early-skip filter waits on
-`raw_packer.read()`; the pack is also hashed under the lock. `CachedBackend` holds the
-per-id `KeyedLock` across the whole store read including REST retries and backoff, so a
-stalled fill blocks a remove of the same pack. Proposed: take the full `IndexFile` or pack out
-under the lock and upload or send after releasing; give the filter its own admitted-ids copy;
-document `KeyedLock` as held across network I/O. (pipeline, storage)
-
-**Rec:** fix the indexer and packer locks and measure with the pipeline bench; the
-`KeyedLock` one is a doc comment (no action otherwise).
 
 ## HYG-042 - The walk's nesting invariant has two writers
 
@@ -688,6 +955,20 @@ queued `Dir` handles are bounded by hodd-repo's read-ahead window, a constant th
 not name. Proposed: split tree markers out before the map; derive both stacks' depth once; a
 debug assertion that names arrive in non-decreasing order. (pipeline, source)
 
+The 2026-12-13 design hunt adds: the two stacks (Parent's frame stack and TreeArchiver's tree
+stack) advance in lockstep on the same events and could be one frame type holding the parent cursor
+and the tree under construction, at the cost of moving tree assembly before the file readers or
+carrying a frame id. The order contract has three parties: hodd-source sorts siblings by
+`OsString` (`names.sort()`), `Parent::p_node`'s forward cursor requires that order and
+`load_parent_tree` re-sorts parent trees into it, `TreeIterator` needs path-prefix nesting order,
+and `sort_tree_nodes` re-sorts into restic's decoded-name-byte order before serializing. A source
+emitting out of order does not fail; parent matching silently degrades to "new file" (full
+re-read) for everything after the first inversion. The hunter offers asserting the order at the
+stage boundary (compare with the previous sibling) or having `Parent` look up by name in a map or
+binary search so it stops depending on source order, which also removes the re-sort in
+`load_parent_tree`, and prefers the latter: the cursor is an optimization that turned into a
+contract. (repo-pipeline)
+
 ## HYG-043 - Growth bounded only by the input
 
 `BasicPacker::ids` (one id per new blob for the whole backup), `TreeArchiver::skipped`,
@@ -698,17 +979,21 @@ truncated before the event log and eventually tips it into the overflow notice.
 operator-controlled files with no cap. `SnapshotFile::list_all` holds every snapshot (each up
 to 256 MiB) read by several threads, and `SnapshotListing.unreadable` holds an error with a
 backtrace per bad file. `find_key` tries every key file, each costing up to a second of
-scrypt, so thousands of well-formed foreign keys turn an open into hours. hodd-source frames
-hold each active ancestor's whole sorted listing, and exclude patterns multiply by profile
-count on a terminal server, deduplicated with O(n^2) `contains`. VSS-supplied counts size
-`Vec::with_capacity` directly. Temp files in a local repository are never removed (by design,
-restic shares the prefix) and nothing reports them; cache directories per repository id grow
+scrypt, so thousands of well-formed foreign keys turn an open into hours. Exclude patterns
+multiply by profile count on a terminal server, deduplicated with O(n^2) `contains`.
+VSS-supplied counts size `Vec::with_capacity` directly. Cache directories per repository id grow
 forever; `TestDir` leaves directories when a process is killed; `server-smoke.ps1` leaves a
 `ProgramData\hodd-smoke-<guid>` per run with DPAPI copies of the test password;
 `fetch-interop-bins.sh` keeps every old asset. Proposed per item: caps with a counted
 overflow, `take(limit)` reads, a key-file or scrypt-work cap per open, `count.min(..)`
-capacities, a report-not-delete check for repository temps, smoke cleanup on success.
+capacities, smoke cleanup on success. The walker's frame listings and the local repository's
+leftover temporaries, once listed here, are in `bugs-defect.md`.
 (pipeline, operator, repocore, source, vss, storage, tooling)
+
+The 2026-12-13 verification hunt adds: the verifier's `supervise` creates the `TestDir` in the
+parent and kills the child on watchdog timeout, and cleanup still happens because the parent owns
+the drop; but a panicking parent, or a `brokkr` kill of the parent, leaves
+`target/<profile>/fixtures/<pid>-N` behind with no sweep of stale entries. Minor. (repo-verify)
 
 ## HYG-044 - Stale-temp cleanup degrades silently
 
@@ -720,20 +1005,6 @@ Windows it is a no-op, while `write_atomically`'s doc says the cache evicts left
 qualification. Linux could use the fd directly instead of `/proc` paths. Proposed: report a
 skip; use `openat`/`unlinkat`/`fdopendir`. The CI run showed the refusal of junctions and
 symlinks works on Windows. (storage)
-
-## HYG-045 - Three case-folding rules for one filesystem
-
-Excludes fold ASCII only (`match_key`, `Matcher`, `excluded_by_marker`), root casing uses
-Unicode `to_uppercase`/`to_lowercase` per character, hodd-vss path matching folds ASCII, and
-`hooks::component_key` lower-cases with Unicode; none is NTFS's upcase table. So `D:\Økt\*`
-does not exclude `D:\økt\x` on Windows (under-exclusion), excludes fold case on
-case-sensitive Linux (over-exclusion), the manifest-within-roots check can disagree with the
-filesystem for non-ASCII roots, and hook names are deduplicated case-sensitively (the log
-collision is in `bugs.md`). Proposed: one `fold` owner in hodd-vss and textlint routing.
-(source, operator)
-
-**Rec:** owner decision on Unicode folding; the cheap step is one owner, with the rule chosen
-once.
 
 ## HYG-046 - Windows path grammar spelled in several places
 
@@ -757,6 +1028,29 @@ validating `Deserialize`) consumed by `ShadowSource::new`; `nt_error`/`win32_err
 keeping the NTSTATUS in hex. Enforce: widen the textlint rules to `\??\` and the offsets.
 (source)
 
+The 2026-12-13 design hunt adds, from two scopes. Source: roots are validated by convention at
+four hops. `config.rs` calls `parse_roots` (lexical, sorted, non-overlapping) at load;
+`validated_roots` calls `canonical_roots` (on-disk casing, re-sort) and `check_aliases` (lexical
+overlap again, then id chains) at run time; the result goes over the protocol in `Job.roots`; the
+worker passes it both to `ShadowSource::new` and separately to `archive_with_parent_outcome(...,
+&job.roots)`; `ShadowWalk::root` re-validates the drive-absolute shape on Windows.
+`canonical_roots` on Windows silently returns the input unchanged when `parse` fails, relying on
+the earlier hop; it sorts after re-casing, and `check_aliases` is the only overlap check after it,
+correct but dependent on call order in `config.rs`. The sorted, non-overlapping invariant
+hodd-repo's tree builder needs is held by a comment; two lists that must be identical (source
+roots and snapshot paths) are passed separately; the Windows-only check in `root()` is dead on
+every valid path and is the only defence against a skipped hop. Proposed: the `Roots` newtype
+constructed only by `parse_roots`, consumed and re-emitted by `canonical`/`check_aliases`, with
+serde for the protocol (deserialisation revalidates, like `ValidatedExcludes`); `ShadowSource::new`
+takes `Roots`; hodd-repo takes the snapshot paths from the source (`ReadSource::roots()`), so they
+cannot diverge; the check in `root()` becomes a debug assertion. Reach: `roots.rs`, `source.rs`,
+`config.rs`, `protocol.rs`, `worker.rs`, hodd-repo `ReadSource`/`archive_with_parent_outcome`.
+Binary-control: `Config.roots` holds the lexical form and each consumer (supervisor `main`,
+`check_config`, `vss_test`) must remember to call `validated_roots`; that step touches the
+filesystem and cannot happen at parse time, which argues for a separate `ValidatedRoots` type that
+VSS, the job and the hooks' `within_roots` accept, not for passing `Vec<PathBuf>` and trusting
+callers. (source, binary-control)
+
 ## HYG-047 - Tests run only with every feature on, and test scratch lives in Cargo's directory
 
 `brokkr test` and the workflow run `--all-features`; with feature unification `hodd-repo` is
@@ -777,6 +1071,53 @@ present in both builds (one code path, a no-op `Work`); a project-owned scratch 
 
 **Rec:** add the no-feature sweep now. The scratch root is an owner decision; the project rule
 is that data lives in the project, so a gitignored directory hodd-test-fixture owns fits it.
+
+The 2026-12-13 design hunt adds: production code carries two unrelated observation channels.
+`verify-pipelines` is a `thread_local!` `ACTIVE: Option<Arc<Probe>>` read by `verify::tree_item`
+(from `tree_archiver.rs`), `walk_finished` and `archive_returning` (from `archiver.rs`).
+`bench-harness` is a process-global `OnceLock<Mutex<Measurements>>` in `bench/edges.rs` plus
+`OnceLock<SourceCounters>` in `bench.rs`, fed by `track`, `Work::yielded`, `Work::consume`,
+`joined`, `cancel_recorded`, `cancel_observed`, `file_opened` and `chunk_read` from `archiver.rs`,
+`file_archiver.rs`, `blob/packer.rs` and `pipeline.rs`. The bench channel changes production types
+and signatures: `Pipeline::ordered_map` gains a cfg'd `yielded: fn(T) -> T` parameter, so every
+caller and every unit test in `pipeline.rs` writes a cfg'd `identity` at the call site; `packer.rs`
+defines `type WriterLoad` twice under opposite cfgs and has a cfg'd struct field; paired
+`cfg(not(feature))`/`cfg(feature)` blocks surround the same expression in several places. Two
+compile configurations of the pipeline with different signatures mean the Windows lint sweeps and
+clippy must cover both or one rots, and each new stage must thread both kinds of hook. The
+verify thread-local works only because the tree assembler and archive return run on the thread
+that called `archive`; move tree assembly onto a pipeline thread and the probe goes silent (most
+cases would fail loudly, but `check_order` and the walk-finished bookkeeping would fail for the
+wrong reason). The bench globals can be enabled once per process (`edges::enable` errors on the
+second call), the only reason `hodd-bench` must be a single-run binary. Proposed: one observer
+seam owned by the pipeline and passed in, not ambient: an `Arc<dyn ArchiveObserver>` (or a
+generic parameter defaulting to a no-op type) on `Archiver`/`Pipeline`, with methods for the
+events both harnesses need (item submitted, started, completed, yielded and dropped per stage,
+walk finished, tree item handed to the assembler, cancel recorded and observed, stage joined, file
+opened, chunk read). The no-op impl inlines away, so hooks are unconditional: no features, no cfg
+on signatures, `ordered_map` always takes its yield callback (identity by default). Verify's
+`Probe` and bench's `Measurements` become two implementations, and because the observer is passed
+per archive both harnesses can run many archives per process and the thread-affinity trap
+disappears. Reach: `pipeline.rs`, `packer.rs`, `archiver.rs`, `tree_archiver.rs`,
+`file_archiver.rs`; large but mechanical, deleting more cfg than it adds code. (repo-verify)
+
+The 2026-12-13 verification hunt adds, from two scopes. Repo-verify: `bench-harness` changes
+types and control flow in the production pipeline (`WriterLoad = Work<PackLoad>`, the
+`item.run(..)` wrappers, the `yielded` hooks in `ordered_map`), and `verify-pipelines` adds
+`archive_returning`, which injects a secondary `cancel.fail` into the real Cancel. Since the
+Windows workflow runs `cargo test --workspace --all-features` and `brokkr test` defaults to
+`--all-features`, the Windows test run exercises the instrumented archiver and packer, not the
+shipped build; the `windows-msvc-shipped` lint sweep lints the shipped feature set but never runs
+it. The backup bench (`target = "hodd"`, `features = ["bench-harness"]`) times a binary whose
+pipeline types differ from the shipped one; the cost is small (`sink()` returns `None` unless
+`edges::enable()` ran) but not zero. Its structural suggestion matches the observer seam above:
+one always-compiled observer type parameter or trait object with a no-op default, so tests, lints
+and benches exercise one pipeline and the verifier can live as an ordinary integration test.
+Repo-pipeline: the hooks are thread-local no-ops when inactive, so behaviour should match, but the
+configuration under test is not the shipped one, and at least one test run without those features
+would remove the doubt; `verify::tree_item` relies on the tree archiver running on the thread that
+called `archive` (thread-local `ACTIVE`), and if that moves to a pipeline worker the handoffs go
+silently empty and only the length check in `check_order` notices. (repo-verify, repo-pipeline)
 
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
@@ -808,6 +1149,43 @@ fixture JSON; the fixture password in its JSON. (tooling)
 **Rec:** the parse and lint step first (a pinned `actionlint` is already in `interop-bin/`, and
 `pwsh` is available here); the shared module next.
 
+The 2026-12-13 design hunt adds, from two scopes. Windows-scripts: `windows-e2e.ps1` dot-sources
+`windows-sql.ps1` and `windows-cache.ps1`, which read and write `$url`, `$password`, `$source`,
+`$state`, `$root`, `$config`, `$backup`, `$restic`, `$repoRoot`, `$script:hoddInvocation` and the
+`Test-Case`/`Invoke-Hodd` helpers implicitly; `windows-cache.ps1` reconstructs a stderr filename
+from `$script:hoddInvocation` and the `Invoke-LoggedHodd` naming format; `windows-sql.ps1` sets
+`RESTIC_PASSWORD` in the process environment; test order is load-bearing (cache cases need
+`$backup` from an earlier case, restore cases need `$restoredSource`). No file states its inputs,
+a rename in one breaks another silently (a `$null` under non-strict mode, since these scripts do
+not `Set-StrictMode`), and a failed case cascades into "No X" failures later. Proposed: a module
+(`scripts/HoddTest.psm1`) holding `Test-Case`, `Invoke-LoggedHodd` (returning the log paths
+instead of making callers recompute them), `Get-ReleaseTool`, `ConvertTo-ResticPath` and config
+writing, with the SQL and cache suites as functions taking an explicit context object (`url`,
+`exe`, `root`, `state`, `config`, `snapshot`), `Set-StrictMode -Version 3` as the shipped scripts
+already do, and `smoke-compare.ps1` folded in. `windows-cache.ps1` and the junction case in
+`windows-e2e.ps1` derive configs by `String.Replace` on exact literals such as `"paths =
+['$source']"` and `"'repo-password.dpapi'"`, so a formatting change makes the replace a no-op and
+the test runs against the wrong state directory. The interop pins: the two fetchers (Linux
+`fetch-interop-bins.sh` with `gh release download` and an awk checksum match, Windows
+`Get-ReleaseTool` with `Invoke-WebRequest` and a regex match, the `.env` read by
+`ConvertFrom-StringData`) are the same function written twice, and the env file format is
+constrained by being both POSIX-sourced and `ConvertFrom-StringData`-parsed (no quotes, no
+comments after values), which nothing states; the hunter would leave it but state the constraint
+in the file's header, or have the Windows job use `gh`. Repo-verify: verify's `run_case` decides
+sizes by matching case-name strings in three separate `if`/`matches!` blocks (file count, pack
+size, compression) after already mapping the name to `Fault`, so a case added to `CASES` but not
+to the `match` fails only at run time; a `Case` struct table (name, fault, count, pack KiB,
+compression, extra checks) would make `CASES` and the dispatch one thing. The bench scenario names
+are written three times (`benches.toml` `choices`, `Scenario::parse`, `bench-contracts.lua`), and
+the fixture `recipe` is dispatched in Rust (`"pipeline-v1" => false, "nested-v1" => true`), so a
+new fixture JSON needs a code change; the layout should be a field of the fixture.
+(windows-scripts, repo-verify)
+
+The 2026-12-13 verification hunt adds: `windows-e2e.ps1` and `server-smoke.ps1` each carry their
+own copy of the SYSTEM scheduled-task polling loop, with the same `0x41301`/`0x41303` workaround
+and slightly different timeouts; a shared helper next to `smoke-compare.ps1` would keep them from
+drifting. (windows-scripts)
+
 ## HYG-049 - VSS checkpoints pair an operation name with a separate check
 
 `budget.check("SetContext")?; check("SetContext", unsafe { .. })?` repeats for every requester
@@ -827,6 +1205,20 @@ files. (vss)
 
 **Rec:** fix; add `VSS_E_NESTED_VOLUME_LIMIT` to `FILTERS` now, since the CI run reports it.
 
+The 2026-12-13 design hunt adds: vss-bindgen derives the portable HRESULT table by text-scraping
+its own Rust output. `names_table` splits the generated `bindings.rs` on `;`, looks for `pub const
+NAME:` and `HRESULT(`, and hard-codes which three names (`S_OK`,
+`VSS_E_SNAPSHOT_SET_IN_PROGRESS`, `VSS_E_WRITERERROR_RETRYABLE`) are also exported as named
+constants; the `VSS_WS_*` values are scraped the same way; `FILTERS` mixes bindings hodd calls with
+constants it only wants names for. A `windows-bindgen` formatting change (a different cast
+spelling than `as _`, a const emitted as a typed newtype) breaks the scraper silently or noisily,
+caught by the drift test only after the fact; adding a constant the portable code needs means
+editing a `matches!` inside the generator, far from the code that needs it. Proposed: drive both
+outputs from one declared list (`EXPORTED: &[&str]` next to `FILTERS`) and read values from the
+Win32 metadata (the `windows-metadata` crate bindgen already depends on) instead of formatted
+Rust. The hunter ranks it lower than its other findings: it works today and the drift test guards
+it. (vss)
+
 ## HYG-050 - VSS diagnostics are strings, unlogged or without their subject
 
 `Created.warnings` is `Vec<String>` assembled at the site (COM security, mount-edge text),
@@ -842,6 +1234,37 @@ though it leaves requester state. Proposed: a typed `CreateWarning`; `set_id` in
 `CleanupIssue`; failed frees as cleanup issues; a short `Display` and structured rendering by
 the caller. (vss)
 
+The 2026-12-13 design hunt adds, from two scopes. VSS: hodd's `vss.rs` flattens the structured
+results into strings at the boundary: `vss::Created` carries `findings: Vec<String>` and
+`warnings: Vec<String>`, `Failure` carries `message: String` and `findings: Vec<String>`,
+`Finished` carries `ok: bool, messages: Vec<String>`, and `writer_status` stringifies `state`,
+`phase` and `failure`. The `Snapshot` list (volume, shadow id, device, creation time) is logged at
+info in the Windows provider and dropped, so `vss-test` can show the shadow map only as a JSON dump
+of `u16` arrays (`report::vss_created`), and `Finished::ok` is a hand-computed conjunction
+(`notify.is_ok() && deleted && cleanup.is_empty()`) the supervisor turns into
+`Cleanup::Warnings`. Anything wanting to act on VSS outcomes (exit codes, status.json fields, an
+event log category per cause, a supervisor retry decision) has to parse English, the shadow device
+per volume (what an operator debugging a VSS run wants from `vss-test`) is not in the result type,
+and the fake provider mirrors the strings, so tests assert on text. Proposed: keep the structure to
+the rendering edge (`Created` carries `Vec<Snapshot>` and typed findings; `Finished` carries
+`Completion`-shaped data, notify result, deletion outcome and cleanup issues, with `ok()` a
+method); since the provider trait exists only so the supervisor's mode logic runs on Linux, its
+types can be hodd-vss's portable types directly; render to strings only in `status`/`report`; give
+`ShadowMap` a human `Display` (root to volume to device, edges with state) for `vss-test`. Reach:
+hodd `vss.rs`, `report.rs`, the supervisor. Binary-reporting: `WriterStatus.state` and `phase`
+are `String` with documented closed sets (`prepare | snapshot | complete`), produced by `vss.rs`
+(which imports `status::WriterStatus`, so status types flow into the VSS layer) and rendered by
+`report::vss_created`; an enum owned by `vss` (or hodd-vss), with `status` embedding it, would put
+the dependency the right way round. (vss, binary-reporting)
+
+The 2026-12-13 verification hunt adds: `FakeSpec` `Mode::Fail` returns the finding
+"writer `Fake Writer` failed-at-freeze at snapshot", a hand copy of `WriterFinding::Failed`'s
+`Display` output. The e2e test only counts findings (`len() == 1`), so drift costs nothing today,
+but the fake mirrors a format instead of producing it. Proposed: build a real
+`hodd_vss::WriterFinding::Failed(...)` and render it with `Failure::from_error`, so the fake
+exercises the real `from_error` mapping, which today only `writer_error_names_the_missing_writer`
+covers. (vss)
+
 ## HYG-051 - VSS session state and COM security rest on call order
 
 `Session`'s `prepare_attempted` and `creation` are written inside `run_async` closures, after
@@ -855,6 +1278,25 @@ result that never ran. Proposed: `Creation::Deleted` or an explicit teardown pla
 `ManuallyDrop` or an inner type; `components()` returning `Option`; a security proof token
 from an init call in `main`. Enforce: `clippy::expect_used` in the workspace deny set (also
 catches the supervisor's). (vss, supervisor)
+
+The 2026-12-13 design hunt adds: `Session` tracks obligations with `components: Option<_>`,
+`prepare_attempted: bool` and `creation: Creation { NotAttempted, Unresolved, Succeeded, Failed
+}`; `teardown` derives "should I AbortBackup" from the bool and "should I DeleteSnapshots" from
+`creation`, and `delete_set` reads `creation == Succeeded` to decide whether
+`VSS_E_OBJECT_NOT_FOUND` is acceptable, so overloading `creation` is exactly how a later change
+makes `delete_set`'s not-found leniency or teardown's skip wrong. Two independent flags plus an
+Option allow combinations no sequence produces (for example `creation = Succeeded` with
+`prepare_attempted = false`), in the code deciding whether shadow copies leak on the server, which
+is only clippy-checked. Proposed: model obligations, not history, `Obligations { abort: bool,
+delete: Delete { None, Owed { verify_absence: bool } } }`, or a typestate (`Started`, `Prepared`,
+`Created`, `Finished`) where each transition consumes the previous state and each state's `Drop`
+does the right cleanup; `complete` transitions to `Finished` rather than lying about creation; the
+pure state machine can be portable and unit-tested on Linux against a fake `IVssBackupComponents`
+trait (the requester-sequence entry in `design.md`), as `plan` is tested against `FakeTopology`.
+Reach: `worker.rs`, `requester.rs`. On `security()`'s process-wide `OnceLock` caching the first
+`CoInitializeSecurity` result including a failure: if a second set per process ever appears (say a
+supervisor-level retry), the cached failure is replayed; moving the call into hodd's `main` (hodd
+is the COM host) makes the invariant structural and removes `ComSecurity`. (vss)
 
 ## HYG-052 - vss-bindgen and the Windows tests assume their host
 
@@ -870,6 +1312,20 @@ variable fails) while the same test skips on the nested-volume limit, and `windo
 runs the tests even after VHDX setup failed. Its header still mentions a SQL fixture the file
 does not have (the design-docs entry in `hygiene-values.md` covers the same line). Proposed: read the edition from the manifest; per-test
 subdirectories and `--test-threads=1`; skip consistently. (vss, tooling)
+
+The 2026-12-13 verification hunt adds, two items. Shared state: `temp_root()` is one shared
+directory in `CARGO_TARGET_TMPDIR` for every test; the tests need `--test-threads=1`, which only
+`windows-vss.ps1` passes and the test file does not enforce. Run without it, parallel sets collide
+on `VSS_E_SNAPSHOT_SET_IN_PROGRESS`, which is retryable, so the tests slow down by 5 to 15 s
+backoffs instead of failing, hiding the coupling. `exclusive_file_reads_frozen_content` leaves
+`locked.txt` rewritten (harmless, the next run rewrites it, but shared mutable state). Proposed: a
+per-test directory and a process-wide mutex inside the test file. Drift test:
+`bindings_are_current` regenerates from Win32 metadata and shells out to `rustfmt` twice on every
+`brokkr check`, on Linux and again in the Windows native step, though its inputs change only with
+`FILTERS`, the windows-bindgen pin or rustfmt; it could be a dedicated CI step or gated on those
+inputs (minor). It also depends on `rustfmt` from PATH matching the toolchain that formatted the
+checked-in file, so a rustfmt upgrade fails it as "stale" with semantically identical bindings.
+`hresult_names.rs` has no tests of its own but is fully covered by the drift test. (vss)
 
 ## HYG-053 - Secrets and personal data on diagnostic paths
 
@@ -907,31 +1363,31 @@ documentation` markers, `Cache::remove`'s trace copied from `write_bytes`. The U
 `password_os` error tells an operator to use `plain` "for tests". The supervisor's `Run.roots`
 comment says "filled in by `main`" meaning `Run::main`. `register-task.ps1` and
 `sql-backup.ps1` headers still say "unproven until run on Windows / a SQL host", which the
-Windows workflow now runs. The `hodd-verify` README says scratch lives under `target/verify`
-(it is `target/<profile>/fixtures`) and asks for Python 3.11 without the verifier ever
-running the generator's `preflight`. AGENTS.md says `brokkr test` always passes `--release`,
+Windows workflow now runs. AGENTS.md says `brokkr test` always passes `--release`,
 while `brokkr.toml` sets `[test] debug = true`. (repocore, pipeline, storage, supervisor,
 tooling)
 
 **Rec:** fix all; they are read as contract. AGENTS.md is the stale side of the last one
 (the owner set `debug = true` this session). For the script headers, the CI runs used the
-`-LogDirectory` wrapper (HYG-055), so reword to what was proven rather than dropping the
+`-LogDirectory` wrapper (the CI task action entry in `bugs-defect.md`), so reword to what was proven rather than dropping the
 caveat.
 
-## HYG-055 - CI registers a different task action from production
+The 2026-12-13 design hunt adds: the storage hunter also finds the `error.rs` module doc stale (it
+prescribes local error types for `pub(crate)` functions and nothing in the crate follows it) and
+asks to rewrite or delete it; its design account of error codes used as control flow is in
+`design.md`. (repo-storage)
 
-`register-task.ps1 -LogDirectory` replaces the action with a pwsh wrapper that runs
-`Start-Process hodd.exe -Wait` with redirection. CI uses it, so the shipped action
-(`hodd.exe` directly) is the one never registered and run. Whether Task Scheduler's
-`ExecutionTimeLimit` termination reaches `hodd.exe` through the wrapper's separate process
-tree is unproven; if it does not, the next run finds the lock held (exit 11) until the orphan
-finishes. The wrapper's log files are fixed names truncated each run. `register-task.ps1`
-registers the task before the event source, so a refusal at source creation leaves a
-half-configured host. Proposed: a CI case registering the production action; register the
-event source first. (supervisor, tooling)
-
-**Rec:** add the production-action case to the workflow; once the per-run log file exists
-(HYG-016) the wrapper can go entirely.
+The 2026-12-13 verification hunt adds, on the two script headers. `ps/register-task.ps1` ends
+with "Unproven until run on Windows."; CI now runs it, but only the `-LogDirectory` wrapper branch,
+so the comment is wrong for that branch and still right for the shipped one; "the direct-exe action
+is not exercised by CI" is accurate and won't drift. `hooks/sql-backup.ps1` says "Unproven until
+run on a SQL host."; the SQL job proves the happy path on Express (an explicit `-Databases`, no
+compression, a successful VERIFYONLY) and never exercises default database selection, the
+`COMPRESSION` branch (non-Express), `Test-StatementEnded`, `Remove-OwnPartial`, the sysadmin
+refusal, or the manifest's negative path (the worker's size and type check in its header comment),
+which is where the most intricate logic in the file sits. Reword the comment, and if the failure
+path matters add a SQL-job case, for example a backup to a stage the service account cannot write,
+asserting no partial is left, or `-Databases` pointing at an offline database. (windows-scripts)
 
 ## HYG-056 - Storage read, range and directory policies written per backend
 
@@ -980,6 +1436,21 @@ per-directory refusal for duplicate names. (source, pipeline, supervisor)
 **Rec:** fix the exclusion-effect counts first; silently excluded data is the failure an
 operator would least expect from a backup tool.
 
+The 2026-12-13 design hunt adds: `Notes` is `Arc<Mutex<BTreeMap<..>>>`, cloned out of
+`ShadowSource` before the walk and read after; the walk is a single-threaded iterator, and the
+mutex exists only because the handle is taken before the iterator moves into hodd-repo. Detail
+strings are written in `source.rs` and headlines in `worker.rs` `render_notes`, and `worker.rs`
+reimplements the same count-plus-five-samples logic for `changed_files` on its own
+`Arc<Mutex<WalkNoteGroup>>` (the sampler duplication is also HYG-013's subject). The SACL-dropped
+warning travels sys (`SdPolicy` atomics) to source (`take_sacl_dropped`) to winattrs
+(`WindowsMetadataNote::SaclDropped`) to Notes, three hops for one boolean with an atomic swap
+protocol to avoid losing it. Proposed: a small `Samples<K>` accumulator (count plus capped
+samples) used by the walk and the worker; `WalkNoteKind` owns its headline text next to its
+detail text; `SdPolicy` becomes plain walk state that emits the note itself when it flips, given
+the notes sink. Whether the sink is a mutex or is handed back at the end depends on hodd-repo's
+API: if `archive_with_parent_outcome` returned the source (or its iterator), the lock would be
+unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
+
 ## HYG-059 - Small one-offs
 
 - `ByteSize::kib`/`mib` are `const fn` with unchecked multiplication; `ByteSize`'s `Display`
@@ -1014,3 +1485,8 @@ operator would least expect from a backup tool.
   `rust-toolchain.toml`) (tooling).
 - `bench/pipeline.rs` hard-codes the bench source root twice; `bench/edges.rs`'s global state
   makes `run_pipeline` single-use and its `Ticket` subtractions are unchecked (tooling).
+
+The 2026-12-13 design hunt adds: `KeyFile::generate` writes `username: None` as well as `created:
+None`, where restic fills both in; harmless, but a choice worth making deliberately
+(repo-storage). `Config.version` is stored and never needed after the version gate
+(binary-control).

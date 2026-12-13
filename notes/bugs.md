@@ -47,7 +47,7 @@ job with `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there is no suspended window, and 
 workflow's lifecycle cases (hard kill right after creation, deadline, interrupt, for worker
 and hooks) pass. What the runs did not prove is the Task Scheduler side: they used the
 `-LogDirectory` wrapper, not the production action (see the CI task action entry in
-`hygiene.md`). Verify and close.
+`bugs-defect.md`). Verify and close.
 
 ## BUG-058 - Local repository writes are not made durable on Windows
 
@@ -68,6 +68,11 @@ The 2026-12-12 hunt adds: the `\\?\` helpers in `hodd_vss::path` are unreachable
 hodd-repo because of the dependency direction, so fixing the long-path half here means a
 small shared path crate both depend on. The Windows workflow's NTFS atomic-write tests pass,
 but power-loss durability is still untested. (storage)
+
+The 2026-12-13 design hunt adds: both the VSS and the source hunter propose a portable
+`hodd-winpath` crate holding the path grammar, verbatim prefixing, reparse decoding and FILETIME
+conversion, which hodd-vss, hodd-source and hodd-repo would all depend on; `durable.rs` would get
+its long-path prefix from it for free (filed in `design.md`). (vss, source)
 
 ## BUG-057 - A rename between planning and the snapshot misses a planned mount
 
@@ -155,6 +160,18 @@ Enforce: a doc test running each `& $h ...` README line through clap's `try_pars
 
 **Rec:** fix the README now; the orchestrator wrote that line this session from memory.
 
+The 2026-12-13 defect hunt adds: the README is the wrong side unless the argument was meant to be
+positional, in which case the `--test-path` option should become one; the README form fails with a
+clap usage error. (binary-reporting)
+
+The 2026-12-13 design hunt adds: the binary-control and windows-scripts hunters both report the
+same line and both judge the README wrong and the code right; clap rejects the positional with
+exit 2. (binary-control, windows-scripts)
+
+The 2026-12-13 verification hunt adds: `check_config_lists_matches` uses `--test-path` and so
+cannot notice the README form; the README is never parsed by any test. A cheap guard would parse
+every `& $h ...` line in the README with `Cli::try_parse_from`. (binary-control)
+
 ## BUG-204 - The console-close reserve does not cover the status lock wait
 
 `platform.rs` keeps `CLOSE_RESERVE = 1 s` of `CLOSE_GRACE = 4 s` "for the journal and status
@@ -193,6 +210,11 @@ comment at the supervisor's filter saying validation owns it.
 stored config with `"compression": 99` opens, and fails when the first blob is compressed,
 hours into a backup, although the docs call `validate` the rule shared with init. Fix: move
 the checks into `validate` and delete them from `apply`. (repocore)
+
+The 2026-12-13 design hunt adds: the storage hunter calls it a concrete bug and says the doc's
+claim is the right side; the first compressed write fails inside `zstd_encode_into`
+(`Level::try_from`). Its shape proposal (parse the config once into a validated `RepoConfig`) is
+recorded with the config-validation entry in `hygiene.md`. (repo-storage)
 
 ## BUG-208 - A hung VSS create can hold the supervisor past max-runtime
 
@@ -240,6 +262,11 @@ status file is configurable, so on a host that sets `[status] file` the notice n
 that does not exist, and it drops `run_id`, `exit_code` and `host`. Fix: pass the status path
 and keep the identifying fields. (operator)
 
+The 2026-12-13 defect hunt adds: the notice is wrong in a second way when the status write
+itself failed, because status.json is then the very thing that failed and the event is the only
+surviving record. The same hunt filed the trimming order that drops the status-write failure line
+first as its own defect. (binary-reporting)
+
 ## BUG-213 - FilesNotToBackup variables expand from SYSTEM's environment
 
 `add_files_not_to_backup` expands `%VAR%` in FilesNotToBackup entries from the supervisor's
@@ -270,6 +297,17 @@ with "wrong password". Fix: trim in `read_new` and refuse surrounding whitespace
 
 **Rec:** fix by refusing; a restore that fails on the password is the worst time to find out.
 
+The 2026-12-13 defect hunt adds: restic's `--password-file` and `RESTIC_PASSWORD_FILE` apply
+`strings.TrimSpace`, which `trim_plain` mirrors, so a DPAPI repository is then openable only by
+typing the password or through `RESTIC_PASSWORD`, neither of which the README describes. The
+plain format has the mirror inconsistency: `password set` writes `" secret \n"` and `load` trims
+it, so the key in use differs from the password the operator typed and keeps off the server. A
+whitespace-only password passes `read_new`, is stored, and then fails every load as empty. DPAPI
+also drops everything after the first line while plain keeps interior newlines (the
+`PasswordFormat::Plain` doc in `config.rs`), so the formats disagree on what a password is.
+Proposed: `read_new` refuses or trims surrounding whitespace, and both formats share one
+normalisation matching restic's password-file reading. (binary-control)
+
 ## BUG-216 - hodd snapshots writes into the task's cache without the run lock
 
 `snapshots` opens the repository with `cache_dir = <state-dir>/cache`. Run by an interactive
@@ -278,6 +316,14 @@ racing a running backup's cache writes (no run lock is taken) and surviving the 
 cleanup; `init` uses no cache at all. With a config-relative default, `hodd snapshots
 --config .\hodd.toml` from a checkout creates `./cache/`. Fix: no cache for `snapshots`, or a
 per-user cache, never the task's directory without the lock. (operator)
+
+The 2026-12-13 defect hunt adds: `server-smoke.ps1`'s CheckSystem step runs `hodd snapshots` as
+SYSTEM against the production config, and the generated check-system.ps1 comment ("it only
+reads") and the README ("lists snapshots to prove SYSTEM ...") describe it as read-only. It opens
+the repository with `Some(cfg.cache_dir())`, so it writes or repairs the production cache under
+the production state directory (`backend::cache` replaces damaged files, as `windows-cache.ps1`
+shows). The repository is untouched and scheduled runs are SYSTEM anyway, so impact is low; the
+wording should say it reads the repository, not that it only reads. (windows-scripts)
 
 ## BUG-217 - A dropped Unix ContainedChild leaves its process group running
 
@@ -322,10 +368,18 @@ message; `resolve_mount` passes `Outside` through. (source)
 `ShadowWalk::next`'s single-component name check returns the error at `frame.original`, the
 parent, so the archiver records an error against a directory that was itself fine. (source)
 
+The 2026-12-13 defect hunt adds: the directory has already been emitted successfully, so status
+and the journal attribute the error to the wrong path; tree building is unaffected because the
+archiver only reports errors. (source)
+
 ## BUG-223 - A VSS set that was created but could not be handed over reports a clean abort
 
 In hodd-vss `worker::run`, `ready.send(Ok(created)).is_err()` returns `Exit::Aborted(Ok(()))`
 even when teardown logged issues. (vss)
+
+The 2026-12-13 design hunt adds: `worker::run` returns the same `Exit::Aborted(Ok(()))` when the
+command channel disconnects. The value is never observed (nobody joins in those paths), so `Exit`
+could shrink to the two variants that are read. (vss)
 
 ## BUG-224 - fetch-interop-bins.sh cannot recover from a bad cached asset
 
@@ -333,6 +387,9 @@ The asset is downloaded only when absent, then verified; a truncated or tampered
 fails every later run with "SHA-256 mismatch" until deleted by hand, and the message does not
 say so. Fix: download into scratch and move after verifying, or delete and retry once.
 (tooling)
+
+The 2026-12-13 defect hunt adds: the `[ ! -f ... ]` test is what skips the fetch; it fails closed,
+so this is not a correctness issue. (windows-scripts)
 
 ## BUG-225 - Windows CI scripts swallow or double-report setup failures
 
