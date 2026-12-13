@@ -1,4 +1,9 @@
 //! Owned scratch directories for tests and developer tools.
+//!
+//! Scratch lives in the project, not in Cargo's build output: under the gitignored
+//! `data/test-scratch` of the checkout that built this crate, or under the directory
+//! named by `HODD_TEST_SCRATCH` at run time (for a binary run away from that checkout).
+//! `cargo clean` and Cargo's build-directory layout do not touch it.
 
 use std::{
     fs::{self, DirBuilder},
@@ -8,7 +13,27 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// A scratch directory under Cargo's build directory.
+/// The variable that overrides the scratch root at run time.
+pub const SCRATCH_VAR: &str = "HODD_TEST_SCRATCH";
+
+/// The scratch root: `HODD_TEST_SCRATCH` if set, else the checkout's `data/test-scratch`.
+/// A relative override is resolved against the current directory once, here, so the
+/// directories handed out stay put if the process changes directory later.
+fn root() -> io::Result<PathBuf> {
+    match std::env::var_os(SCRATCH_VAR) {
+        Some(value) if value.is_empty() => {
+            Err(io::Error::other(format!("{SCRATCH_VAR} is set but empty")))
+        }
+        Some(value) => std::path::absolute(value),
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .map(|workspace| workspace.join("data/test-scratch"))
+            .ok_or_else(|| io::Error::other("the fixture crate is not inside a workspace")),
+    }
+}
+
+/// An owned scratch directory under the project's scratch root, removed on drop.
 #[derive(Debug)]
 pub struct TestDir(PathBuf);
 
@@ -21,12 +46,7 @@ impl TestDir {
     pub fn new() -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
-        // Keep fixture paths short on Windows by rooting them above the build script output.
-        let base = Path::new(env!("OUT_DIR"))
-            .ancestors()
-            .nth(3)
-            .ok_or_else(|| io::Error::other("unexpected Cargo OUT_DIR"))?;
-        let root = base.join("fixtures");
+        let root = root()?;
         fs::create_dir_all(&root)?;
 
         #[cfg(unix)]

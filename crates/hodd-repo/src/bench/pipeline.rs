@@ -16,7 +16,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{count_source_work, edges, source_work};
+use super::edges::Edges;
 use crate::{
     BackendFile, BlobType, BytesList, ErrorKind, FileType, Id, NoProgress, Progress, ReadBackend,
     ReadSource, ReadSourceEntry, ReadSourceError, RusticError, RusticResult, SnapshotOptions,
@@ -28,6 +28,7 @@ use crate::{
     },
     crypto::aespoly1305::Key,
     index::{GlobalIndex, binarysorted::IndexCollector},
+    observe::{Observer, SourceWork, Stage, Ticket},
     parallelism::Parallelism,
     repofile::{ConfigFile, RepoConfig},
     units::MIB_U32,
@@ -166,6 +167,7 @@ impl Writes {
 
 #[derive(Debug)]
 struct Sink {
+    edges: Edges,
     scenario: Scenario,
     delay: Duration,
     first_data_write: AtomicBool,
@@ -177,8 +179,9 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(scenario: Scenario, delay: Duration) -> Self {
+    fn new(edges: Edges, scenario: Scenario, delay: Duration) -> Self {
         Self {
+            edges,
             scenario,
             delay,
             first_data_write: AtomicBool::new(true),
@@ -198,14 +201,14 @@ impl Sink {
                 }
                 if self.scenario == Scenario::Cancel && self.first_data_write.swap(false, Relaxed) {
                     // Wait until a pack is queued and another sender is blocked or about to block.
-                    if !edges::writer_backlogged(GATE_TIMEOUT) {
+                    if !self.edges.writer_backlogged(GATE_TIMEOUT) {
                         return Err(RusticError::new(
                             ErrorKind::Backend,
                             "benchmark gate timed out",
                         ));
                     }
                     self.cancel_gate_reached.store(true, Relaxed);
-                    edges::request_stop();
+                    self.edges.request_stop();
                     return Err(RusticError::new(ErrorKind::Backend, INJECTED_FAILURE));
                 }
                 self.data_packs.add(bytes);
@@ -216,6 +219,47 @@ impl Sink {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// The benchmark's observer: the stage measurements and the source counters of one run.
+struct Observed {
+    edges: Edges,
+    source: SourceWork,
+}
+
+impl Observed {
+    fn new(edges: Edges) -> Self {
+        Self {
+            edges,
+            source: SourceWork::default(),
+        }
+    }
+}
+
+impl Observer for Observed {
+    fn track(&self, stage: Stage, bytes: usize) -> Option<Box<dyn Ticket>> {
+        self.edges.track(stage, bytes)
+    }
+
+    fn cancel_recorded(&self, at: Instant) {
+        self.edges.cancel_recorded(at);
+    }
+
+    fn cancel_observed(&self, at: Instant) {
+        self.edges.cancel_observed(at);
+    }
+
+    fn joined(&self, stage: Stage) {
+        self.edges.joined(stage);
+    }
+
+    fn file_opened(&self) {
+        self.source.file_opened();
+    }
+
+    fn chunk_read(&self, bytes: u64) {
+        self.source.chunk_read(bytes);
     }
 }
 
@@ -351,7 +395,9 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
             Duration::ZERO
         },
     };
-    let sink = Arc::new(Sink::new(mode, delay));
+    let edges = Edges::default();
+    let observer = Arc::new(Observed::new(edges.clone()));
+    let sink = Arc::new(Sink::new(edges.clone(), mode, delay));
     let config = repository_config(nested)?;
     let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}));
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
@@ -364,11 +410,17 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     })])?;
     let progress = Progress::new(NoProgress);
     let workers = Parallelism::get();
-    edges::enable()?;
-    count_source_work();
 
     let start = Instant::now();
-    let archive = Archiver::new(backend, &index, &config, parent, snapshot, start)?;
+    let archive = Archiver::new(
+        backend,
+        &index,
+        &config,
+        parent,
+        snapshot,
+        start,
+        Some(observer.clone()),
+    )?;
     let outcome = archive.archive(&source, false, &progress);
     let end = Instant::now();
 
@@ -388,7 +440,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         "planned_files": source.files,
         "planned_bytes": cycles * source.sizes.iter().sum::<usize>(),
         "archive_seconds": (end - start).as_secs_f64(),
-        "source": source_work(),
+        "source": observer.source.report(),
         "workers_and_map_windows": {
             "available_cores": workers.cores,
             "file_readers": workers.file_readers,
@@ -402,6 +454,6 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
             "indexes": sink.indexes.report(),
             "snapshot_writes": sink.snapshots.report(),
         },
-        "edges": edges::report(start, end),
+        "edges": edges.report(start, end),
     }))
 }

@@ -1,10 +1,10 @@
-//! Feature-gated backup pipeline verification.
+//! Feature-gated backup pipeline verification. Each archive is watched by its own
+//! [`Probe`] (see `crate::observe`).
 
 mod fixture;
 mod storage;
 
 use std::{
-    cell::RefCell,
     collections::BTreeSet,
     io::{self, Cursor, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -23,8 +23,10 @@ use crate::{
     archiver::{tree::TreeType, tree_archiver::TreeItem},
     backend::decrypt::DecryptBackend,
     blob::packer::{Cancel, PackSizer, Packer},
+    commands::backup::archive_with_parent_outcome,
     crypto::{aespoly1305::Key, hasher::hash},
     index::indexer::Indexer,
+    observe::Observer,
     parallelism::Parallelism,
     repofile::{RepoConfig, snapshotfile::SnapshotFile},
 };
@@ -124,41 +126,25 @@ impl Probe {
     }
 }
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Arc<Probe>>> = const { RefCell::new(None) };
-}
+impl Observer for Probe {
+    fn tree_item(&self, item: &TreeItem) {
+        let event = match item {
+            TreeType::NewTree((path, ..)) => Handoff::Enter(path.clone()),
+            TreeType::Other((dir, node, _)) => Handoff::File(dir.join(node.name())),
+            TreeType::EndTree => Handoff::Leave,
+        };
+        self.update(|state| state.handoffs.push(event));
+    }
 
-pub(crate) fn tree_item(item: &TreeItem) {
-    ACTIVE.with_borrow(|active| {
-        if let Some(probe) = active {
-            let event = match item {
-                TreeType::NewTree((path, ..)) => Handoff::Enter(path.clone()),
-                TreeType::Other((dir, node, _)) => Handoff::File(dir.join(node.name())),
-                TreeType::EndTree => Handoff::Leave,
-            };
-            probe.update(|state| state.handoffs.push(event));
-        }
-    });
-}
+    fn walk_finished(&self) {
+        self.mark(Event::WalkFinished);
+    }
 
-pub(crate) fn walk_finished() {
-    ACTIVE.with_borrow(|active| {
-        if let Some(probe) = active {
-            probe.mark(Event::WalkFinished);
+    fn archive_returning(&self, stopped: bool) {
+        if stopped {
+            self.mark(Event::Cancelled);
         }
-    });
-}
-
-// Challenge the actual archive's recorded cause after all producers are joined.
-pub(crate) fn archive_returning(cancel: &Cancel) {
-    ACTIVE.with_borrow(|active| {
-        if let Some(probe) = active
-            && cancel.is_set()
-        {
-            probe.mark(Event::Cancelled);
-            record_secondary_failure(cancel);
-        }
-    });
+    }
 }
 
 fn record_secondary_failure(cancel: &Cancel) {
@@ -340,20 +326,24 @@ impl Harness {
         let repo = self.reopen()?.to_indexed_ids()?;
         let snapshot = SnapshotOptions::default().to_snapshot()?;
         self.store.arm(source.fault, Arc::clone(&source.probe));
-        let _ = ACTIVE.replace(Some(Arc::clone(&source.probe)));
+        let observer: Arc<dyn Observer> = source.probe.clone();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            repo.archive(
+            archive_with_parent_outcome(
+                &repo,
                 &BackupOptions::default(),
                 parent,
                 source,
                 snapshot,
                 &[PathBuf::from("source")],
+                Some(observer),
             )
         }));
-        let _ = ACTIVE.replace(None);
+        // Disarm before inspecting the outcome, so no path leaves the store armed.
         self.store.disarm();
         match outcome {
-            Ok(result) => Ok(result.map_err(ArchiveFailure::Returned)),
+            Ok(result) => Ok(result
+                .map(|(snapshot, _)| snapshot)
+                .map_err(ArchiveFailure::Returned)),
             Err(payload) if source.fault == Fault::WriterPanic => {
                 ensure!(
                     payload.downcast_ref::<&str>() == Some(&WRITER_PANIC),

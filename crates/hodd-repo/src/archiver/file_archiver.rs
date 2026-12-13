@@ -169,8 +169,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                             .attach_context("path", path.display().to_string())
                         })?;
 
-                    #[cfg(feature = "bench-harness")]
-                    crate::bench::file_opened();
+                    if let Some(observer) = self.cancel.observer() {
+                        observer.file_opened();
+                    }
                     let stat_size = node.meta.size;
                     let (node, filesize) = self.backup_reader(r, node, p).map_err(|err| {
                         err.map_source(|err| {
@@ -214,8 +215,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                 DataId::from(hash(&chunk))
             };
             let size = chunk.len() as u64;
-            #[cfg(feature = "bench-harness")]
-            crate::bench::chunk_read(size);
+            if let Some(observer) = self.cancel.observer() {
+                observer.chunk_read(size);
+            }
 
             if !self.index.has_data(&id) {
                 self.data_packer.add(chunk.into(), BlobId::from(id))?;

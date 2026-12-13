@@ -63,6 +63,7 @@ pub(crate) mod error;
 pub(crate) mod hex;
 pub(crate) mod id;
 pub(crate) mod index;
+pub(crate) mod observe;
 pub(crate) mod parallelism;
 mod pipeline;
 pub(crate) mod progress;
@@ -93,6 +94,7 @@ pub use crate::{
     },
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
+    observe::SourceWork,
     progress::{
         HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,
         RusticProgress,

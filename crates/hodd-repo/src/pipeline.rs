@@ -102,13 +102,14 @@ impl<'s> Pipeline<'s, '_> {
     /// Each worker owns one slot from before pulling input through ordered
     /// yield. Announce the slot under the input lock, then transform outside
     /// it. Only the consumer can release the slot. Thus the order queue can
-    /// never fill beyond the worker count, even with a stalled head.
+    /// never fill beyond the worker count, even with a stalled head. `yielded` sees each
+    /// result as the consumer takes it, before its slot is released.
     pub(crate) fn ordered_map<I, F, T>(
         &mut self,
         input: I,
         workers: usize,
         transform: F,
-        #[cfg(feature = "bench-harness")] yielded: fn(T) -> T,
+        yielded: fn(T) -> T,
     ) -> impl Iterator<Item = T> + Send + 's + use<'s, I, F, T>
     where
         I: Iterator + Send + 's,
@@ -154,7 +155,6 @@ impl<'s> Pipeline<'s, '_> {
             let id = order.recv().ok()?;
             let (result, release) = &slots[id];
             let item = result.recv().ok()?;
-            #[cfg(feature = "bench-harness")]
             let item = yielded(item);
             _ = release.send(());
             Some(item)
@@ -203,7 +203,6 @@ mod tests {
                     }
                     i
                 },
-                #[cfg(feature = "bench-harness")]
                 identity,
             );
             let output = pipeline.readahead(map);
@@ -225,13 +224,7 @@ mod tests {
             2
         }));
         run(&Cancel::default(), None, |pipeline| -> Result<()> {
-            let mut map = pipeline.ordered_map(
-                input,
-                2,
-                identity,
-                #[cfg(feature = "bench-harness")]
-                identity,
-            );
+            let mut map = pipeline.ordered_map(input, 2, identity, identity);
             assert_eq!(map.next(), Some(1));
             ack.send(())?;
             assert!(map.eq([2]));
@@ -247,13 +240,7 @@ mod tests {
         });
         run(&Cancel::default(), None, |pipeline| {
             let input = pipeline.readahead(input);
-            let map = pipeline.ordered_map(
-                input,
-                2,
-                identity,
-                #[cfg(feature = "bench-harness")]
-                identity,
-            );
+            let map = pipeline.ordered_map(input, 2, identity, identity);
             assert_eq!(pipeline.readahead(map).next(), Some(0));
         });
         // One consumed, one at each readahead and two in the map. A
@@ -279,7 +266,6 @@ mod tests {
                     }
                     i
                 },
-                #[cfg(feature = "bench-harness")]
                 identity,
             );
             // Even a consumer that keeps asking must not admit more work.
@@ -306,7 +292,6 @@ mod tests {
                         }
                         i
                     },
-                    #[cfg(feature = "bench-harness")]
                     identity,
                 );
                 wait.recv_timeout(TIMEOUT)?;

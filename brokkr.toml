@@ -110,7 +110,7 @@ message = "report backup warnings through the backup diagnostics instead of call
 
 [[textlint]]
 name = "owned-temporary-paths"
-paths = ["crates/**/*.rs"]
+paths = ["crates/**/*.rs", "tools/**/*.rs"]
 pattern = '\btemp_dir\s*(?:\(|as\b|[,;}])'
 region = "code"
 multiline = true

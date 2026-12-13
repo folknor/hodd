@@ -12,9 +12,9 @@ data, and compares the sets of indexed data and tree IDs. The same-input case
 uses two repositories with different pack targets and compression settings. The ordering cases delay the
 first reader or writer and observe the assembler's input because the saved trees are sorted.
 
-Fatal-error cases check the returned first cause after presenting `Cancel` with
-a second error. Panic cases check unwind propagation and recovery. A skippable
+Fatal-error cases check the returned first cause. Panic cases check unwind propagation and recovery. A skippable
 read error must produce one reported error and a snapshot of the remaining
 files. The tool also checks for thread leaks, guards each case with a subprocess
 watchdog, and verifies a subsequent backup in the affected repository. Scratch
-repositories live under `target/verify` and are removed after each case.
+repositories live under the shared test scratch root (`data/test-scratch` in the
+checkout, or `HODD_TEST_SCRATCH`) and are removed after each case.

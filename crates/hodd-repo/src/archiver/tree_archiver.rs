@@ -60,6 +60,8 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     /// mean spilling membership and repair bytes to disk, not forgetting them.
     skipped: HashMap<TreeId, Option<Bytes>>,
     skipped_bytes: usize,
+    /// The backup's stop signal, for its observer.
+    cancel: Cancel,
 }
 
 impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
@@ -92,7 +94,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             config.packs(BlobType::Tree),
             index.total_size(BlobType::Tree),
         );
-        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel);
+        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel.clone());
 
         Self {
             tree: Tree::new(),
@@ -104,6 +106,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             rewritten: HashSet::new(),
             skipped: HashMap::new(),
             skipped_bytes: 0,
+            cancel,
         }
     }
 
@@ -118,8 +121,9 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * If the tree stack is empty.
     // TODO: Add more errors!
     pub(crate) fn add(&mut self, item: TreeItem) -> RusticResult<()> {
-        #[cfg(feature = "verify-pipelines")]
-        crate::verify::tree_item(&item);
+        if let Some(observer) = self.cancel.observer() {
+            observer.tree_item(&item);
+        }
         match item {
             TreeType::NewTree((path, node, parent)) => {
                 trace!("entering {}", path.display());

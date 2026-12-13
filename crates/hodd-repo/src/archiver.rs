@@ -3,13 +3,17 @@ pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
 
-#[cfg(feature = "bench-harness")]
-use crate::DataId;
-
-use crate::parallelism::Parallelism;
+use crate::{
+    DataId,
+    observe::{Observer, Stage, Work},
+    parallelism::Parallelism,
+};
 
 use crate::{
     Progress,
@@ -139,6 +143,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `parent` - The parent snapshot to use.
     /// * `snap` - The `SnapshotFile` to write to.
     /// * `started` - When the archive operation began, the origin of `total_duration`.
+    /// * `observer` - Watches this archive's pipeline; `None` for an unobserved backup.
     ///
     /// # Errors
     ///
@@ -150,6 +155,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         parent: Parent,
         mut snap: SnapshotFile,
         started: Instant,
+        observer: Option<Arc<dyn Observer>>,
     ) -> RusticResult<Self> {
         let chunker = config.chunker().for_backup()?;
         let indexer = Indexer::new(be.clone()).into_shared();
@@ -157,7 +163,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         summary.backup_start = crate::repofile::snapshotfile::now_utc();
         let backup_started = Instant::now();
 
-        let cancel = Cancel::default();
+        let cancel = Cancel::observed(observer);
         let file_archiver = FileArchiver::new(
             be.clone(),
             index,
@@ -226,8 +232,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     {
         let cancel = self.cancel.clone();
         let result = self.run(src, skip_identical_parent, p);
-        #[cfg(feature = "verify-pipelines")]
-        crate::verify::archive_returning(&cancel);
+        if let Some(observer) = cancel.observer() {
+            observer.archive_returning(cancel.is_set());
+        }
         // `self` is gone with every packer joined, so nothing records a cause any more.
         result.map_err(|err| cancel.take_cause().unwrap_or(err))
     }
@@ -289,28 +296,21 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                     None
                 })
             });
-            #[cfg(feature = "bench-harness")]
-            let iter = iter.map(|item| crate::bench::track(crate::bench::Stage::Files, item, 0));
+            let observer = cancel.observer();
+            let iter = iter.map(move |item| Work::track(observer, Stage::Files, item, 0));
             // archive files in parallel
             let iter = pipeline.ordered_map(
                 iter,
                 readers,
                 |item| {
-                    #[cfg(not(feature = "bench-harness"))]
-                    let result = self.file_archiver.process(item, p);
-                    #[cfg(feature = "bench-harness")]
-                    let result = item.run(
+                    item.run(
                         |item| self.file_archiver.process(item, p),
                         file_output_bytes,
-                    );
-                    result
+                    )
                 },
-                #[cfg(feature = "bench-harness")]
-                crate::bench::Work::yielded,
+                Work::yielded,
             );
-            let iter = pipeline.readahead(iter);
-            #[cfg(feature = "bench-harness")]
-            let iter = iter.map(crate::bench::Work::consume);
+            let iter = pipeline.readahead(iter).map(Work::consume);
             iter.filter_map(|item| match item {
                 Ok(item) => Some(item),
                 // not a property of the file: the cause is recorded in `cancel`
@@ -336,8 +336,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 })
             })
         });
-        #[cfg(feature = "bench-harness")]
-        crate::bench::joined(crate::bench::Stage::Files);
+        if let Some(observer) = cancel.observer() {
+            observer.joined(Stage::Files);
+        }
         result
     }
 
@@ -357,8 +358,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let cancel = self.cancel.clone();
 
         let walked = self.walk(src, p, &error_count);
-        #[cfg(feature = "verify-pipelines")]
-        crate::verify::walk_finished();
+        if let Some(observer) = cancel.observer() {
+            observer.walk_finished();
+        }
         // A stopped walk may end like a complete one (the source returned no more
         // entries), so the flag decides, here and before each later step.
         let stopped = || -> RusticResult<()> {
@@ -435,7 +437,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     }
 }
 
-#[cfg(feature = "bench-harness")]
+/// The bytes a file stage result holds for the observer: its content list.
 fn file_output_bytes(item: &Result<tree_archiver::TreeItem, FileError>) -> usize {
     match item {
         Ok(tree::TreeType::Other((_, node, _))) => node

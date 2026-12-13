@@ -16,12 +16,20 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Changes from upstream
 
-- The optional `verify-pipelines` feature exposes observation points at the tree
-  assembler and archive cancellation boundary for the `hodd-verify` tool.
+- The backup pipeline has one observation seam (`src/observe.rs`), always compiled: an
+  observer attached to one archive, carried in the archive's `Cancel`, sees items enter
+  and leave the ordered file map, the compression maps and the pack writers, the stop
+  being recorded and seen, stage joins, source file opens and chunk reads, the tree
+  assembler's input, the end of the walk and the archive's return. An unobserved backup
+  pays an `Option` check per hook; the code path is the same whatever features are on.
+  `BackupOptions::source_work` attaches a `SourceWork` counter (files opened, chunks
+  read) through the public API.
 
-- The optional `bench-harness` feature adds source work counters and measurements at
-  the ordered file map, compression maps and pack writer boundaries. A synthetic source
-  and a counting backend drive the production archive path.
+- The optional `verify-pipelines` feature adds the parity cases the `hodd-verify` tool
+  runs; each archive is watched by its own observer.
+
+- The optional `bench-harness` feature adds the pipeline benchmark driver: a synthetic
+  source and a counting backend drive the production archive path, observed per run.
 
 - `Node::generic_attributes` (`src/backend/node.rs`): restic's `generic_attributes` node
   field (Windows security descriptors, file attributes), placed between `meta` and
@@ -439,8 +447,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   keep the Unix directory-chain sync and Windows write-through publication. Cache startup
   removes `<id>-tmp-*` leftovers in cache shards after 24 hours. Leftovers in a local
   repository are left alone, since the same prefix can belong to a live restic writer.
-  Tests use owned build-directory fixtures from the workspace's `hodd-test-fixture`
-  crate, and the former property tests are explicit edge cases plus deterministic byte
+  Tests use owned scratch directories from the workspace's `hodd-test-fixture` crate
+  (under the checkout's gitignored `data/test-scratch`), and the former property tests are explicit edge cases plus deterministic byte
   vectors that report their seed and length on failure.
 - A successful read whose byte count differs from the stat size (the file changed while
   being read) is reported through the backup diagnostics; the node records the bytes

@@ -195,10 +195,6 @@ pub fn run() -> Exit {
     }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
-    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
-    if std::env::var_os("HODD_BENCH_WORKER_REPORT").is_some() {
-        hodd_repo::bench::count_source_work();
-    }
     execute(job)
 }
 
@@ -321,6 +317,15 @@ fn execute(job: Job) -> Exit {
         }
     };
     let opts = BackupOptions::default().dry_run(job.dry_run);
+    // The backup bench's report counts this archive's source work.
+    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
+    let source_work = std::sync::Arc::new(hodd_repo::SourceWork::default());
+    #[cfg(all(feature = "bench-harness", target_os = "linux"))]
+    let opts = if std::env::var_os("HODD_BENCH_WORKER_REPORT").is_some() {
+        opts.source_work(std::sync::Arc::clone(&source_work))
+    } else {
+        opts
+    };
 
     fake_hang("before-started");
     // `started` is the publication boundary: the supervisor records `commit = not` only
@@ -405,7 +410,7 @@ fn execute(job: Job) -> Exit {
     let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
     #[cfg(all(feature = "bench-harness", target_os = "linux"))]
     if let Some(path) = std::env::var_os("HODD_BENCH_WORKER_REPORT")
-        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s)
+        && let Err(err) = write_bench_report(std::path::Path::new(&path), &s, &source_work)
     {
         return fatal(format!("writing worker benchmark report: {err:#}"));
     }
@@ -453,6 +458,7 @@ fn build_result(
 fn write_bench_report(
     path: &std::path::Path,
     summary: &hodd_repo::repofile::SnapshotSummary,
+    source_work: &hodd_repo::SourceWork,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let status = std::fs::read_to_string("/proc/self/status")?;
@@ -464,7 +470,7 @@ fn write_bench_report(
         .parse()?;
     let report = serde_json::json!({
         "worker_peak_rss_bytes": rss_kib * 1024,
-        "source": hodd_repo::bench::source_work(),
+        "source": source_work.report(),
         "summary": summary,
     });
     std::fs::write(path, serde_json::to_vec(&report)?)?;

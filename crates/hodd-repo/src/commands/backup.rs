@@ -1,7 +1,7 @@
 //! `backup` subcommand
 use log::info;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,7 @@ use crate::{
     archiver::{Archiver, parent::Parent},
     backend::dry_run::DryRunBackend,
     error::{ErrorKind, RusticError, RusticResult},
+    observe::{Observer, SourceWork},
     repofile::{SnapshotFile, SnapshotId},
     repository::{IndexedIds, Repository},
 };
@@ -45,6 +46,10 @@ pub struct BackupOptions {
     #[serde(flatten)]
     /// Options how to use a parent snapshot
     pub parent_opts: ParentOptions,
+
+    /// Counts the backup's source work (files opened, chunks read) into this handle.
+    #[serde(skip)]
+    pub source_work: Option<Arc<SourceWork>>,
 }
 
 impl BackupOptions {
@@ -52,6 +57,13 @@ impl BackupOptions {
     #[must_use]
     pub const fn dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    /// Counts the backup's source work into `counters`.
+    #[must_use]
+    pub fn source_work(mut self, counters: Arc<SourceWork>) -> Self {
+        self.source_work = Some(counters);
         self
     }
 }
@@ -105,7 +117,11 @@ impl<R: IndexedIds> Repository<R> {
         S::Open: Send,
         S::Iter: Send,
     {
-        archive_with_parent_outcome(self, opts, parent, src, snap, backup_paths)
+        let observer = opts.source_work.as_ref().map(|counters| {
+            let observer: Arc<dyn Observer> = counters.clone();
+            observer
+        });
+        archive_with_parent_outcome(self, opts, parent, src, snap, backup_paths, observer)
     }
 }
 
@@ -149,13 +165,15 @@ where
         .map(|(snapshot, _)| snapshot)
 }
 
-fn archive_with_parent_outcome<S, R>(
+/// [`Repository::archive_with_parent_outcome`], with this archive watched by `observer`.
+pub(crate) fn archive_with_parent_outcome<S, R>(
     repo: &Repository<R>,
     opts: &BackupOptions,
     parent: Option<&SnapshotFile>,
     src: &S,
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    observer: Option<Arc<dyn Observer>>,
 ) -> RusticResult<(SnapshotFile, ParentOutcome)>
 where
     R: IndexedIds,
@@ -229,7 +247,7 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap, started)?;
+    let archiver = Archiver::new(be, index, repo.config(), parent, snap, started, observer)?;
     let p = repo.progress_bytes("backing up...");
 
     let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;
