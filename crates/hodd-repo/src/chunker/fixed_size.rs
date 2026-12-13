@@ -75,48 +75,21 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
 mod tests {
     use super::*;
     use crate::randomness::fill_seeded;
-    use crate::{
-        crypto::hasher::hash,
-        units::{KIB_USIZE, MIB_USIZE},
-    };
-    use anyhow::Context as _;
-    use std::fmt::Write as _;
     use std::io::Cursor;
 
     #[test]
-    fn chunk_random() -> anyhow::Result<()> {
-        let cases = [
-            (MIB_USIZE, include_str!("snapshots/chunk-size1048576.txt")),
-            (
-                1021 * KIB_USIZE,
-                include_str!("snapshots/chunk-size1045504.txt"),
-            ),
-        ];
-        for (chunk_size, expected) in cases {
-            check_random_chunks(chunk_size, expected)
-                .with_context(|| format!("fixed chunk size {chunk_size}"))?;
+    fn chunks_match_exact_input_slices() -> RusticResult<()> {
+        let mut data = vec![0; 8192];
+        fill_seeded(23, &mut data);
+        for size in [1024, 1021] {
+            let chunks = ChunkIter::new(NonZeroUsize::new(size).unwrap(), Cursor::new(&data), 0)
+                .collect::<RusticResult<Vec<_>>>()?;
+            assert_eq!(
+                chunks.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                data.chunks(size).collect::<Vec<_>>(),
+                "size {size}",
+            );
         }
-        Ok(())
-    }
-
-    fn check_random_chunks(chunk_size: usize, expected: &str) -> anyhow::Result<()> {
-        const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
-        const SEED: u64 = 23;
-        let mut data = vec![0u8; RANDOM_DATA_SIZE];
-        fill_seeded(SEED, &mut data);
-        let mut reader = Cursor::new(data);
-
-        let chunker = ChunkIter::new(
-            NonZeroUsize::new(chunk_size).ok_or_else(|| anyhow::anyhow!("zero chunk size"))?,
-            &mut reader,
-            0,
-        );
-        let mut actual = String::new();
-        for chunk in chunker {
-            let chunk = chunk?;
-            writeln!(actual, "{} {}", chunk.len(), hash(&chunk).to_hex().as_str())?;
-        }
-        assert_eq!(actual, expected, "fixed chunk size {chunk_size}");
         Ok(())
     }
 }

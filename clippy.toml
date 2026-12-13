@@ -13,6 +13,10 @@ disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "ambient wall clock; take the time as a parameter or mark the deliberate read" },
     { path = "std::env::args_os", reason = "process argv; callers name what they record" },
     { path = "std::env::args", reason = "process argv; clap parses it once in main" },
+    # `thread::spawn` panics when the OS refuses a thread; `thread::Builder::spawn` returns
+    # the error so the caller can stop what it started. Each remaining call says why a
+    # panic is acceptable there in its `#[expect]`.
+    { path = "std::thread::spawn", reason = "panics if the thread cannot start; use thread::Builder::spawn and handle the error" },
 ]
 
 disallowed-macros = [

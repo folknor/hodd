@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -19,10 +20,14 @@ use crate::{
         node::{Metadata, Node, NodeType},
     },
     blob::tree::Tree,
+    chunker::ChunkIter,
     crypto::hasher::hash,
     index::{GlobalIndex, read_first},
     jiff::Timestamp,
-    repofile::snapshotfile::SnapshotFile,
+    repofile::{
+        configfile::constants::{DEFAULT_CHUNK_MAX_SIZE, DEFAULT_CHUNK_MIN_SIZE},
+        snapshotfile::SnapshotFile,
+    },
 };
 
 use super::{
@@ -88,8 +93,34 @@ fn generate(work: &Path, args: &[&str]) -> Result<()> {
 
 impl Fixture {
     pub(super) fn prepare(work: &Path, count: usize) -> Result<Self> {
+        Self::prepare_recipe(work, "small-v1.json", count, "0")?;
+        Self::load(work)
+    }
+
+    pub(super) fn prepare_chunked(work: &Path) -> Result<Self> {
+        // The mixed file exceeds the default maximum chunk size. The zero file
+        // cuts twice at the minimum and ends with a short partial chunk.
+        Self::prepare_recipe(work, "large-mixed-v1.json", 1, "9")?;
+        // The escaped name sorts before ASCII in serialized form and after it
+        // when decoded. Exercise the latter through tree comparison and restore.
+        #[cfg(unix)]
+        let zero_name = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(b"\xffzeros")
+        };
+        #[cfg(not(unix))]
+        let zero_name = OsStr::new("zeros");
+        fs::write(
+            work.join("source").join(zero_name),
+            vec![0; 2 * DEFAULT_CHUNK_MIN_SIZE + 17],
+        )?;
+        fs::write(work.join("source/empty"), b"")?;
+        Self::load(work)
+    }
+
+    fn prepare_recipe(work: &Path, recipe: &str, count: usize, mib: &str) -> Result<()> {
         let recipes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures");
-        let recipe = recipes.join("small-v1.json");
+        let recipe = recipes.join(recipe);
         generate(
             work,
             &[
@@ -98,10 +129,9 @@ impl Fixture {
                 ".",
                 "fixture.toml",
                 &count.to_string(),
-                "0",
+                mib,
             ],
-        )?;
-        Self::load(work)
+        )
     }
 
     fn load(work: &Path) -> Result<Self> {
@@ -482,25 +512,9 @@ fn check_tree(
     for entry in children.get(path).into_iter().flatten() {
         let mut node = entry.node.clone();
         if let Some(content) = &entry.content {
-            ensure!(
-                content.len() < harness.config.chunker().zero_chunk_len(),
-                "fixture file is larger than one chunk"
-            );
-            let hash = hash(content);
-            let id = BlobId::from(hash);
-            if blobs.insert((BlobType::Data, id)) {
-                let copies = locations
-                    .get(&(BlobType::Data, id))
-                    .map_or(&[][..], Vec::as_slice);
-                let stored = read_first(&harness.backend, copies, &id)
-                    .with_context(|| format!("missing file blob at {}", entry.path.display()))??;
-                ensure!(
-                    stored == *content,
-                    "wrong bytes at {}",
-                    entry.path.display()
-                );
-            }
-            node.content = Some(vec![DataId::from(hash)]);
+            node.content = Some(check_file_chunks(
+                harness, locations, entry, content, blobs,
+            )?);
         } else {
             node.subtree = Some(check_tree(
                 harness,
@@ -513,7 +527,7 @@ fn check_tree(
         }
         nodes.push(node);
     }
-    nodes.sort_by_key(|node| node.name().into_owned());
+    nodes.sort_by_cached_key(|node| node.name_bytes().into_owned());
     let expected = Tree { nodes };
     let (_, id) = expected.serialize()?;
     let actual = Tree::from_backend(&harness.backend, index, id)
@@ -525,4 +539,70 @@ fn check_tree(
     );
     _ = blobs.insert((BlobType::Tree, BlobId::from(*id)));
     Ok(id)
+}
+
+fn check_file_chunks(
+    harness: &Harness,
+    locations: &Locations,
+    entry: &Entry,
+    content: &[u8],
+    blobs: &mut Blobs,
+) -> Result<Vec<DataId>> {
+    let params = harness.config.chunker();
+    let min = params.zero_chunk_len();
+    let mut ids = Vec::new();
+    let mut check_chunk = |chunk: &[u8]| -> Result<()> {
+        // Hash the plaintext even for zero chunks, independently of the archive's shortcut.
+        let hash = hash(chunk);
+        let id = BlobId::from(hash);
+        if blobs.insert((BlobType::Data, id)) {
+            let copies = locations
+                .get(&(BlobType::Data, id))
+                .map_or(&[][..], Vec::as_slice);
+            let stored = read_first(&harness.backend, copies, &id)
+                .with_context(|| format!("missing file blob at {}", entry.path.display()))??;
+            ensure!(
+                stored.as_ref() == chunk,
+                "wrong chunk bytes at {}",
+                entry.path.display()
+            );
+        }
+        ids.push(DataId::from(hash));
+        Ok(())
+    };
+    if content.len() < min || content.iter().all(|&byte| byte == 0) {
+        // Below the minimum there is only a partial chunk. A zero run always cuts
+        // at the minimum, so the reference can derive these IDs without the chunker.
+        for chunk in content.chunks(min) {
+            check_chunk(chunk)?;
+        }
+    } else {
+        let mut remaining = content;
+        for chunk in ChunkIter::new(params, Cursor::new(content), content.len()) {
+            let chunk = chunk?;
+            let (expected, rest) = remaining
+                .split_at_checked(chunk.len())
+                .context("chunker consumed more bytes than the fixture contains")?;
+            ensure!(
+                !expected.is_empty(),
+                "empty chunk at {}",
+                entry.path.display()
+            );
+            check_chunk(expected)?;
+            remaining = rest;
+        }
+        ensure!(
+            remaining.is_empty(),
+            "chunker left unread fixture bytes at {}",
+            entry.path.display()
+        );
+    }
+    // The harness always uses the default maximum. A shared chunker regression
+    // must not turn the oversized mixed fixture into a single-blob test.
+    ensure!(
+        content.len() <= DEFAULT_CHUNK_MAX_SIZE || ids.len() > 1,
+        "oversized fixture file did not split at {}",
+        entry.path.display()
+    );
+    Ok(ids)
 }

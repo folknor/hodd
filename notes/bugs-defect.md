@@ -65,19 +65,6 @@ held across network I/O. That entry's recommendation was to fix the indexer and 
 and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc comment only.
 (repo-pipeline; earlier hygiene: pipeline, storage)
 
-## DEF-020 - The guidance placeholder test does not reach tools or test directories
-
-`guidance_placeholders_have_context` scans only `crates/*/src`; `tools/hodd-verify`,
-`tools/vss-bindgen` and every `crates/*/tests` directory are out of its reach. Its module doc
-names no scope, so the hunter does not call it a defect, but errors built in `tools/` go
-unchecked. (repo-verify)
-
-## DEF-021 - quoted_len mis-tokenizes raw byte strings
-
-`quoted_len` treats `br"..."` as the identifier `br` followed by a cooked string, so a raw byte
-string containing `\"` would mis-tokenize and could shift call boundaries. An edge case today.
-(repo-verify)
-
 ## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
 
 `Fixture::walk` takes all directory and file metadata from `fixture.json` instead of `stat`.
@@ -163,13 +150,6 @@ no event, and only `status --max-age` notices, and only once the window lapses. 
 module doc ("Runs that return before publishing status send no event") is true but hides this
 case, which deserves a line in the README's monitoring section. (binary-reporting)
 
-## DEF-050 - The settle comment on a Ctrl-C reaching the worker is Windows-only
-
-In `interrupt.rs` and `settle`, the comment "A worker killed by the same Ctrl-C (it shares the
-console)" holds only on Windows. On Unix `prepare` puts the worker in its own process group, so a
-terminal Ctrl-C never reaches it; the supervisor's own kill path stops it. Harmless, but the
-reasoning in `settle` is platform-specific without saying so. (binary-control)
-
 ## DEF-052 - Parent selection and reconciliation disagree about the host
 
 `select_parent` filters on `Some(&s.hostname) == self.host.as_ref()` (`self.host` is `None` only
@@ -243,77 +223,6 @@ between the two records disagree. (binary-reporting)
 always loses, so the first check only saves a parse for small statuses; the trimming arithmetic is
 done on the compact form, which is what is sent. Noted as fine by the hunter. (binary-reporting)
 
-## DEF-068 - The config.rs EXAMPLE omits the mandatory -Stage
-
-The `EXAMPLE` config in the `crates/hodd/src/config.rs` tests omits `-Stage` entirely. `-Stage`
-is `Mandatory`, so under `-NonInteractive` that hook would fail at parameter binding. Harmless as
-a parse fixture, but drifted from the README. (windows-scripts)
-
-The 2026-12-13 verification hunt adds: `config::tests::design_example_parses` parses this inline
-`EXAMPLE`, which has drifted from the README's example both ways (the README hook passes
-`-Instance . -Stage D:\HoddStage\sql`; `EXAMPLE` adds `cleanup-budget`, `vss-cleanup-timeout` and
-`tags`, which the README lacks), so the README block users copy is never parsed. Proposed: extract
-the fenced `toml` block from `README.md` in the test, as `hook_context_names_match_power_shell_hooks`
-already does with `hooks/*.ps1`. (binary-control)
-
-## DEF-069 - Artifact path resolution is unproven on Windows
-
-`hodd_source::artifact_key` now gives each manifest path the archive key the walker records: the
-root is chosen by exact prefix or by volume and file id, and the components below it are respelled
-from the directory entries, so a `-Stage` typed in another case no longer yields "not in snapshot".
-The Windows branch is lint-checked only. No Windows run types `-Stage` (or a manifest path) in a
-case, short name or link spelling that differs from the configured root: `windows-sql.ps1` builds
-`-Stage` with the same `Join-Path` as the root. `server-smoke.ps1` restores with `--iinclude`
-while `windows-e2e.ps1` and `windows-sql.ps1` use `--include`; the case-insensitive include would
-hide a key that differs from the on-disk spelling. (windows-scripts)
-
-## DEF-077 - The msdb history measurement in windows-sql.ps1 asserts nothing
-
-`windows-sql.ps1`'s "measure msdb history across a hook-free VSS COPY backup" prints the backupset
-delta but never asserts it. The name suggests a check of the `VSS_BT_COPY` promise (the delta
-should be one copy-only row, not a full backup that breaks the differential chain), but nothing
-fails if the writer records a non-copy-only backup. Also, the hook and the backups run as the
-runner's admin account, not SYSTEM, so the hook's "NT AUTHORITY\SYSTEM must be sysadmin" path
-stays unproven, as the hook header admits. (windows-scripts)
-
-The 2026-12-13 verification hunt adds, from two scopes: the case logs `before/after/delta` to a
-file and passes whatever the value, asserting only SqlServerWriter participation, so if hodd ever
-wrote a non-COPY or component-mode backup that SQL records, it would stay green. The
-`notes/todo.md` conclusion that SQL Server writes no msdb history for hodd's non-component
-`VSS_BT_COPY` snapshot was read off a log, not asserted, and the todo's "does not disturb the
-backup history or log chain" goes further. Proposed: assert `delta -eq 0`, and if history does
-appear, assert `is_copy_only = 1` on it. (vss, windows-scripts)
-
-## DEF-094 - A password directory that `password set` creates is not made durable
-
-On Unix `password set` now syncs the password directory's ancestors before publishing. What
-remains: on Windows, parent directories `password set` creates can still be lost in a crash
-(the write-through rename covers only the file), and `status.rs` creates the status file's parent
-path relying only on the immediate-directory sync, so a status directory outside the state
-directory has the Unix gap too. Either sync created ancestors there, or document the directories
-as provisioning prerequisites. (found with the shared temporary-file writer)
-
-## DEF-095 - A killed CACHEDIR.TAG repair leaves a temporary in the cache root
-
-`ensure_cachedir_tag` repairs a missing or torn tag through a `.CACHEDIR.TAG.tmp-<hex>`
-temporary. A process killed between create and rename leaves it, and the cache's stale-temp
-eviction recognises only `<64 hex>-tmp-` names, so it stays. Harmless and bounded by one per
-kill during cache open. The fix belongs in the pinned walker in `backend/layout.rs`, not a
-path-based sweep in `cache.rs` (concurrent path replacement could redirect one): extend the walk
-to remove exact `.CACHEDIR.TAG.tmp-<hex>` names at the cache base under the existing age cutoff.
-(found with the shared temporary-file writer)
-
-## DEF-162 - A damaged worker report can still settle as a complete backup
-
-`read_worker_output` now sends a status warning for every worker stdout line it discards (over
-`FRAME_MAX`, or not a protocol message) and returns `clean = false`, so `report_complete` is
-false. But `settle` accepts a received `Result` whatever `report_complete` says, and quality is
-then derived from the result's fields, so a run whose report lost a line (a `RepositoryWarning`,
-say) can publish `quality = complete` beside the warning that its report is incomplete. Decide
-whether a valid result stays authoritative for quality when the stream around it was damaged;
-if it does, say so at `settle` and keep report integrity as a separate status fact, otherwise
-make an incomplete report partial. (found while routing the reader's discards into status)
-
 ## DEF-214 - A second interrupt on Windows exits outside the exit code table
 
 The README exit table promises 130 (`interrupted`) for Ctrl-C, console close, SIGINT or SIGTERM,
@@ -325,22 +234,6 @@ any monitoring keyed on `check-config --json`'s `exit_codes` then see a code hod
 in `exit.rs`. Either make the Windows hard stop exit with the table's interrupted code, as the
 Unix path does with `_exit(130)` in `platform.rs`, or state in the README table what a Windows
 hard stop reports. Windows behaviour here is unproven (lint-checked only). (operator)
-
-## DEF-215 - SQL hook backups of case-colliding databases still collide across runs
-
-`sql-backup.ps1` now refuses a selection whose database names collide as Windows filenames, but
-only within one run. `Sales` selected in one run and `sales` in another, with the same `-Stage`,
-still write the same `.bak`, and the second replaces the first's verified backup. Within one run
-the check compares raw names case-insensitively, so names Windows maps to one file by stripping
-trailing dots or spaces (`db` and `db.`) also slip through, while the README now says collisions
-are refused. (found while fixing the in-run collision)
-
-## DEF-218 - The --task-max-runtime override is not validated like max-runtime
-
-Config parsing now rejects a `max-runtime` whose scheduler allowance overflows the registration
-script's signed 32-bit minute limit, but the separate `--task-max-runtime` CLI override can still
-produce a value the registration script rejects. Validate the override in the CLI, or leave the
-rejection to `register-task.ps1` and say so. (found while bounding max-runtime)
 
 ## DEF-071 - The task time limit backstop and its registration are unrun on Windows
 
@@ -370,32 +263,33 @@ serialised hodd's two paths is gone. Another spawn in the process that asks for 
 inheritance (std's `Command::spawn` in any dependency) at that moment could still pick up the
 temporary inheritable stdio duplicates. (found while adding the handle list)
 
-## DEF-221 - VSS diagnostics lost or unattributed on three paths
+## DEF-094 - Directories hodd creates on Windows are not made durable
 
-In hodd-vss: an abandoned create can lose earlier attempts' cleanup details, because the caller
-never renders the ready payload; a lenient phase warning carries no instance id, so per-writer
-`consistency_unverified` flags stay unset; and `CreateVssBackupComponents` wraps a successful
-HRESULT in a COM error when its out pointer is null, rather than an `E_POINTER`. (found while
-fixing the inventory null pointer)
+Status, password, lock and repository writes now share one ancestor sync on Unix. On Windows,
+directories `password set` or the status write create can still be lost in a crash, since the
+write-through rename covers only the file and Windows documents no directory flush; the README
+now says to provision those directories beforehand. (found with the shared temporary-file writer)
 
-## DEF-222 - server-smoke's event-source query merges stderr into its output
+## DEF-069 - Artifact path resolution is unproven on Windows
 
-`ps/server-smoke.ps1` merges stderr into the event-source query's output, so a hodd warning on
-stderr (a root-validation warning, say) can stop event collection even when the query succeeded.
-(found while raising the PowerShell floor)
+`windows-sql.ps1` now passes a differently cased `-Stage` for the root and a directory below it
+and checks the exact recorded path, and `server-smoke.ps1` restores with `--include`. None of it
+has run on Windows yet, and short-name and link spellings of `-Stage` are still not exercised.
+(windows-scripts)
 
-## DEF-223 - A skipped manifest hook may leave a run complete without a manifest
+## DEF-077 - The SQL history assertion has not run, and SYSTEM stays unproven
 
-`supervisor.rs` marks a run's manifest as failed only when a manifest hook ran and failed under
-`on-failure = "warn"`. A manifest hook that `hooks::run` skips (its `skipped` branch) sets
-nothing, so if a skip can happen while the run still commits, the run ends `ok` with no manifest,
-contradicting the README's "requires a valid manifest for the run". Check whether that branch is
-reachable on a committing run. (found reviewing the failed-manifest change)
+`windows-sql.ps1` now asserts the snapshot adds no msdb backup history row, or exactly one with
+`is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
+checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
+unproven. (vss, windows-scripts)
 
-## DEF-224 - An Outside mount resolution is now flattened to a directory
+## DEF-225 - The worker's cleared environment drops TLS trust and diagnostic overrides
 
-`hodd-source` `ShadowWalk::mount` now sends `Resolved::Outside` through `blocked_mount()` like a
-blocked mount, so it becomes a plain directory with no identity check, where it used to keep the
-mount-link stat. The comment there says an unplanned mount under a mapped root "stays a link",
-which describes the `resolve_mount` returning `None` path, not this branch. Confirm which behaviour
-is intended and make the comment match. (found reviewing the mount-metadata change)
+On Unix the worker now starts from `env_clear()` with only `PATH`, `TMPDIR`, the proxy variables
+and (under hodd-test) the worker seams. `SSL_CERT_FILE` and `SSL_CERT_DIR` no longer reach it, so
+a REST repository behind a private CA that the supervisor reaches through those overrides may
+fail in the worker; `RUST_LOG`, `RUST_BACKTRACE` and coverage variables such as
+`LLVM_PROFILE_FILE` are dropped too. Check which of these the TLS stack hodd builds actually
+reads, and allow those into `hooks::worker_environment()` if any. (found reviewing the worker
+environment allowlist)

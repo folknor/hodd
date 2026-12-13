@@ -36,6 +36,9 @@ use crate::blob::BlobType;
 pub(crate) const METADATA_READS: usize = 4;
 
 /// The thread count of every parallel stage. See the module documentation.
+///
+/// The caps are deliberately fixed, not operator settings: only typed config keys are
+/// settings, and every other limit is a fixed value kept beside the code it bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Parallelism {
     /// Logical cores the host offers this process.

@@ -58,29 +58,6 @@ grows (see the interop entries below). Proposed: a Linux workflow that fetches t
 binaries and runs `rest_server.rs`, or reword the invariant as a local check.
 (binary-reporting)
 
-## VER-003 - The Windows native test step exercises almost no Windows-only code
-
-The workflow's "Native workspace tests" step (`cargo test --workspace --all-features`) on
-`windows-2022`:
-
-- hodd-vss: there is not one `#[test]` under `src/win/` or in `path::win_path`, and every test in
-  `tests/windows.rs` is `#[ignore]`. The step reruns the portable tests (plan, writer, retry,
-  path, types, error, hodd's `vss.rs` tests, `bindings_are_current`) and so adds only "the
-  portable tests also pass on MSVC" plus the drift test under CRLF. On Linux, `src/win/`,
-  `path::win_path`, `hodd::vss::win` and all of `tests/windows.rs` are only clippy-checked. The
-  only real VSS runs are the four or five ignored tests driven by `windows-vss.ps1` plus the
-  single-volume, no-mount, `lenient` hodd backups in `windows-e2e.ps1`.
-- hodd: every hook unit test is `#[cfg(all(test, unix))]`, including
-  `windows_hook_environment_keeps_runtime_requirements_only`; the commands tests are
-  `#[cfg(all(test, unix))]`; `e2e.rs` is `#![cfg(unix)]`. What runs on Windows for the hodd
-  crate is config parsing, protocol serde, the pure `settle` and `release_action` rules,
-  `lock.rs`, and the plain-format password tests. `platform.rs` (about 2100 lines, mostly
-  `cfg(windows)` process, job, console and registry code) has no unit tests at all.
-
-Proposed: move the pure `windows_hook_environment_*` assertion out from under `cfg(unix)` so it
-runs where it matters; pull pure logic out of `cfg(windows)` modules so Linux covers it (see the
-`hodd::vss::win` entry below). (vss, binary-control)
-
 ## VER-004 - Windows native tests exclude every hodd end-to-end Rust test
 
 `crates/hodd/tests/e2e.rs` is `#![cfg(unix)]` and `rest_server.rs` is Linux x86_64 only, so on
@@ -96,82 +73,6 @@ few Unix-only helpers (chmod for unreadable files, signals). Proposed: split tho
 and let the rest run on the Windows runner, which is cheaper and stronger than porting them to
 PowerShell. (windows-scripts)
 
-## VER-005 - The interop test's input barely exercises the pipeline or the pack format
-
-Narrowed: `brokkr run verify` now ends every case with stock `restic check --read-data` and an
-exact-id restore, so stock restic reads many-blob, multi-pack, compressed and uncompressed,
-deduplicated, deeper-tree and incremental repositories written through the local backend. That
-fixture is still one chunk per file with plain files and directories only, and it is not in
-`brokkr check`. What follows is what remains for `restic_reads_what_hodd_wrote`
-(`crates/hodd/tests/rest_server.rs`), the only check under `brokkr check`. Its input is
-`a.txt` (5 bytes, later 6) and `sub/b.bin`, 3 MiB of
-the constant byte `0x07`. A constant non-zero byte gives a constant Rabin hash, so the chunker
-finds no boundary before the 8 MiB maximum and `b.bin` is one chunk (or identical chunks that
-dedup to one blob); it compresses to a few hundred bytes. Each run writes roughly two data
-blobs, a couple of tree blobs, one small data pack, one tree pack and one index file, all
-compressed.
-
-Stock restic therefore never reads: a file split into several chunks (content-list ordering,
-the Rabin boundaries hodd emits); a data pack filled to its target and cut (`PackSizer`, a
-many-blob pack header with varied sizes); more than one data pack; an uncompressed blob (header
-types 0 and 1; `pack_header_entries_match_restic_layout` covers the encoding of one entry, not
-a whole header with its length trailer, encryption and position); a blob crossing the
-compression-not-worth-it threshold; blobs deduplicated across files; the zero-chunk shortcut in
-`file_archiver.rs`; more than one index file (the `Indexer` `MAX_COUNT`/`MAX_AGE` split); index
-files listing duplicate copies of a tree (the repair path in `tree_archiver.rs`); a tree large
-enough to split or matter. Node shapes are equally thin: no empty file, empty directory,
-symlink (`Kind::Symlink` to `NodeType::from_link`), fifo, socket or device (`Kind::Special`),
-non-UTF-8 or odd-character name, hard link, deep tree, sparse or zero-length data, excluded
-entry, or file root (`OpenFrom::Path`). Everything `sys/unix.rs::lstat` produces except plain
-file and directory is never read by stock restic. These are the shapes where restic's decoder
-is strict (node `type` values, link targets, `content: null` against `[]` for empty files).
-
-`check --read-data` is the right oracle and the strongest part of the test; it is fed nothing
-interesting. Proposed: back up tens of MiB of deterministic pseudo-random data across many
-files, some duplicated, one with a long zero run, one incompressible, at least one over 8 MiB,
-plus the edge entries above (the `walk.rs` fixture already has symlink, odd name and empty
-dir; the `backup-v1.py` small and large-mixed recipes are another source), with a small
-`set_datapack_size` so several packs and index files appear; compare the restored tree byte for
-byte. The cost is seconds. The storage hunter's structural summary: one cheap,
-platform-independent, binary-free layer of restic-produced fixtures that hodd must read, and one
-restic-run layer that reads what hodd wrote with realistic data, over both rest-server and a
-local directory; today the middle is thick with self-round-trips and the only restic oracle is
-fed two blobs. The shared runner (`hodd_test_fixture::interop::Restic`) is what a format corpus
-would use: a deterministic file over the chunk maximum, a zero run, incompressible data and the
-edge nodes above, with stock restic's decoded tree asserting that several content ids really
-appeared. (repo-storage, repo-pipeline, repo-verify, source,
-binary-reporting)
-
-## VER-006 - The interop restore compares file bytes only, not metadata
-
-README: on Linux hodd "records mode, owner and times". The interop test checks the contents of
-`a.txt` and `sub/b.bin` only; nodes are checked only for the absence of `generic_attributes`.
-Nothing compares restored mode, mtime, uid/gid or symlink target, or the node's
-uid/gid/mode/mtime against the source or against what stock `restic backup` records for the
-same tree. A regression that wrote mode 0 or mtime epoch would pass `check --read-data` and
-this test. The Windows e2e has a stock-restic comparison for junction nodes; Linux needs the
-same for plain files and directories. Proposed: compare `restic ls --json` metadata after
-restore, and back up the fixture with both hodd and stock restic and diff the `cat tree` nodes
-field by field, allowing only the documented differences. (repo-pipeline, repo-verify, source,
-binary-reporting)
-
-## VER-007 - The interop restore skips the snapshot root on Linux
-
-The test restores `"{id}:{data}"`, the backed-up directory, with the comment that synthetic
-path ancestors have no ownership metadata and restic's lchown can fail in a user namespace. So
-on Linux the synthetic ancestor trees hodd invents are only parsed (`restic ls`,
-`check --read-data`), never restored, and `restic restore <id>`, which is how an operator
-restores (README "With stock restic"), is never run on Linux. `windows-e2e.ps1` does restore the
-whole snapshot id, so the path is covered on Windows CI. The storage hunter reads it as the
-Linux test's invariant wording overstating what it runs: either restore the whole snapshot
-with tolerance for ownership failures (or assert only content and accept lchown warnings), or
-narrow the AGENTS.md sentence. The reporting hunter reads the comment as a real restorability
-hazard the test walks around rather than records: an operator restoring a Linux snapshot as
-non-root may hit exactly that lchown failure, which contradicts the README's "with stock
-restic, from any machine"; it leans towards the code being wrong, with synthetic ancestors
-carrying metadata a non-root restore tolerates, as stock restic's do. (repo-storage,
-binary-reporting)
-
 ## VER-008 - Local-backend repositories meet stock restic only outside brokkr check
 
 `LocalBackend` is a production path (`repo.rs` accepts local paths and `local:`;
@@ -186,15 +87,6 @@ repository (tags, parent selection, reconciliation, partial runs) and none runs 
 or `restore` on it, so the suite proves self-consistency, not interop. Proposed: a `restic check
 --read-data` step in the e2e `Env` teardown through `hodd_test_fixture::interop::Restic`.
 (repo-storage, binary-reporting)
-
-## VER-009 - Interop coverage silently disappears off Linux x86_64
-
-`rest_server.rs` is `#![cfg(all(target_os = "linux", target_arch = "x86_64"))]`, and
-`scripts/fetch-interop-bins.sh` downloads only `linux_amd64` assets. On an aarch64 Linux host or
-macOS, `brokkr check` goes green with zero interop tests compiled and nothing says the invariant
-went unproven. AGENTS.md is honest ("On Linux x86_64"), but a compile-time `cfg` turns "not
-proven" into "pass". Proposed: a test that compiles everywhere and fails or prints a loud skip
-off x86_64, or fetch the matching arch asset. (repo-verify)
 
 ## VER-011 - Windows trees are restored by stock restic only for a tiny tree, or not at all
 
@@ -233,42 +125,6 @@ The Windows e2e starts rest-server with `--no-auth` and without `--append-only`,
 hodd-repo README implies that is the protection model), the Windows run never proves that the
 Windows build's write pattern is accepted by an append-only server. (windows-scripts)
 
-## VER-014 - The verifier models every file as one chunk
-
-`check_tree` `ensure!`s every fixture file is smaller than `chunk_min_size()` and models each
-file as exactly one blob (`node.content = Some(vec![hash])`); the `small-v1` fixture has 16 KiB
-files. The chunker, the multi-chunk content list, partial-chunk handling and the zero shortcut
-are outside its reach, though they carry the most risk to restorability. The `large-mixed-v1`
-recipe exists, but only the backup bench uses it, and the bench checks nothing about content.
-(repo-pipeline, repo-verify)
-
-## VER-015 - The verifier sorts expected nodes differently from production
-
-`check_tree` sorts by `node.name().into_owned()`; production sorts by decoded name bytes
-(`sort_tree_nodes`, tested by `tree_order_uses_decoded_name_bytes`). With the ASCII fixture they
-agree; any fixture with escaped or non-UTF-8 names would make the verifier wrong, not the code.
-(repo-pipeline)
-
-## VER-016 - Weak or host-coupled verifier cases
-
-- slow-writer: `check_gates` only asserts the first data write happened before the walk
-  finished, which with 128 files of 16 KiB and 32 KiB packs is true whatever the 100 ms sleep in
-  `Store::data_write` does. The only real assertion is `check_order`, and the tree assembler
-  consumes an ordered map, so that order holds by construction. The case proves little beyond
-  same-input.
-- fatal-source-error: the fault is a source entry with an empty path, which the real hodd-source
-  never produces. It proves the archiver's "no parent directory" branch and Cancel's first-cause
-  rule, not a realistic fatal source error.
-- same-input: tree ids are content hashes of serialized trees, equal across pack sizes and
-  compression settings by construction, so the case catches only non-deterministic serialization
-  or ordering; its two repositories are also each restored by stock restic.
-- Gate timeouts: `GATE_TIMEOUT` (5 s) inside the gates and the watchdog in `supervise` are
-  timing-coupled; under a loaded host, slow-head or pack-write-failure can report "second reader
-  did not finish" or "full pack did not reach the writer". These are false failures, not false
-  passes.
-
-(repo-verify, repo-pipeline)
-
 ## VER-018 - Bench contract tests echo their stubs
 
 `benches/tests/bench-contracts.lua` are honest contract tests of argv and ordering with stubbed
@@ -277,83 +133,6 @@ only echo the stub. The real correctness gates live in `backup-v1.py summarize` 
 `run_pipeline`, which the contracts never exercise. The positional checks
 (`origins[7] == "input"`, `argv[3] == "8"`) are tied to argument order, so a reordering breaks
 them with no behaviour change. (repo-verify)
-
-## VER-019 - Snapshot fixtures pin implementation output, not correctness
-
-- `chunker/rabin.rs::chunk_random` compares against `snapshots/rabin-chunks.txt`. The hodd-repo
-  README says the chunker tests moved to a deterministic in-tree generator and that the snapshot
-  tests pin the boundaries. Changing the generator means the fixture was regenerated by the code
-  under test, so it proves "unchanged since regeneration", not "the same boundaries as
-  `rustic_cdc` or restic"; the README's "the arithmetic is unchanged" is asserted, not
-  demonstrated. restic's own chunker vectors (the `chunks1`/`chunks2` tables in restic's chunker
-  package, polynomial `0x3DA3358B4DC173`, with its seeded input) could be ported once and would
-  pin real compatibility. Boundary equality is not needed for restorability, but it is what the
-  README implies and it decides dedup against restic-written data.
-- `chunker/fixed_size.rs::chunk_random` and its two `chunk-size*.txt` fixtures: fixed-size
-  chunking is checkable by construction (every chunk is `size` except the last, concatenation
-  equals input) without any fixture.
-- `archiver/tree.rs` fixtures (`tree-*.txt`) compare `format!("{:#?}")` of
-  `Vec<TreeType<..Node..>>`. Every `Node`/`Metadata` field change rewrites all seven files and
-  the diff is dominated by `None`s. The test is about NewTree/EndTree sequencing and synthesised
-  ancestor names; asserting a compact `(kind, path, name)` list in code proves the same and fails
-  only when sequencing changes.
-
-(repo-pipeline)
-
-## VER-020 - Pipeline tests: loose bounds, needless cost and sleeps
-
-- `assert_backup_stops`'s `pulled < files / 2` bound is loose: with 1 MiB packs of 16 KiB files
-  the first pack fills after about 64 files, and the test allows up to 2047 reads, so a
-  regression letting the walk run 30 times further after a failure passes. Tighten to a bound
-  derived from the window sizes; the test now runs at the pinned widths of a 1-, 2- and 4-core
-  host, so those sizes are known per run.
-- `a_failed_pack_write_stops_the_backup` generates 4096 x 16 KiB = 64 MiB byte by byte with
-  xorshift in the debug profile (`brokkr.toml` `[test] debug = true`), then zstd-compresses what
-  gets through. The property needs only enough distinct data to fill one pack; a 64 KiB pack
-  limit and 64 files prove the same. `chunker/rabin.rs::chunk_random` hashes and chunks 32 MiB in
-  debug for a fixture comparison; a small `RabinParams` (as
-  `min_size_below_the_read_buffer_keeps_chunks_within_max_size` already uses) gives several
-  chunks in KiB.
-- Sleeps in `packer.rs`: `a_blob_sent_again_while_its_pack_is_being_written_is_not_stored_again`
-  (1 s write delay), `dropping_a_packer_finishes_the_write_in_progress_and_skips_queued_ones`
-  (1 s delay plus a 1.5 s sleep to show nothing else started), and
-  `a_dropped_packer_records_the_failure_of_its_last_write` (200 ms). The first relies on the
-  second `add` arriving inside the 1 s window, true in practice but a timing assumption; a gated
-  store (block the write on a channel the test releases) makes both deterministic and instant.
-  The 1.5 s negative sleep proves only that nothing started within 1.5 s; joining the writer
-  thread, or a store that counts after drop returns, proves it outright.
-- `archiver.rs::CountingSource` busy-polls with 1 ms sleeps and panics after 10 s inside a
-  pipeline worker if no pack write fails. Its doc says copies are gated until the failure, but in
-  `a_failed_pack_write_stops_the_backup` (`distinct == files`) the gate is never reached, so that
-  test has no gate and depends purely on timing and backpressure.
-- `pipeline.rs` tests use 5 s `recv_timeout`s as failure detectors, which is fine, but
-  `dropping_output_does_not_drain_readahead` and `a_cancelled_map_never_refills_its_window`
-  assert only upper bounds (`<= 6`, `<= 2`) that a broken implementation pulling nothing also
-  satisfies. The first checks `Some(0)`; the second checks nothing about output.
-
-Archiver tests other than `assert_backup_stops` still go through the public entry and run at
-the host's widths. (repo-pipeline)
-
-## VER-021 - Pipeline unit tests weaker than their names
-
-- `tree_archiver.rs::skipped_tree_without_retained_bytes_is_written_from_marked_bytes` and
-  `..._from_rebuilt_bytes` both use the empty tree, whose bytes are identical whichever source
-  supplies them, and both assert only that the index lists two copies, so the distinction in the
-  names is unproven. The `use_marked` arm reaches into `archiver.skipped` and decrements
-  `archiver.skipped_bytes` by hand to model budget exhaustion, re-implementing the production
-  bookkeeping it should exercise. Drive it with a real retention budget small enough to be
-  exhausted, and a non-empty tree whose rebuilt and marked bytes would differ if wrong.
-- `packer.rs` tests use `PackStore`, which discards content. They prove write counts and indexer
-  bookkeeping (`pending_has`, a test-only view of the unsaved index file only), never that a
-  pack's header, offsets or encryption are right. Pack format is covered only by the interop
-  test, which writes one tiny pack.
-- `index/indexer.rs` has no tests; the `MAX_COUNT`/`MAX_AGE` flush and `reset` are exercised
-  nowhere, interop included.
-- `index/binarysorted.rs::full_trees` is named after rustic's removed `IndexType::FullTrees`
-  mode, and its body re-asserts what `lookups` already checks (data blobs present, no data
-  locations kept). Rename or delete.
-
-(repo-pipeline)
 
 ## VER-026 - Timing-based concurrency tests in storage
 
@@ -410,25 +189,6 @@ hunter rates it low risk, noted for completeness. (repo-storage)
 behaviour (a reparse point as cache root, ACL inheritance of cache files under SYSTEM's profile)
 has no test, and since the cache runs as SYSTEM on the target platform, that is the case that
 matters. (repo-storage)
-
-## VER-030 - hodd-source's Windows code has no tests and Windows CI runs almost none of the crate
-
-`sys/windows.rs` (about 900 lines) has no tests. On Windows, `cargo test --workspace` builds
-nothing of the walker tests: `tests/walk.rs` is `#![cfg(unix)]`, every walker test in
-`source.rs` is `#[cfg(unix)]`, `alias_through_symlink_is_rejected_at_run_time` is unix-only, and
-`live_resolver_is_identity_off_windows` has an empty body there. What runs natively is the pure
-parsers, `rejects_nonlogical_windows_roots_before_resolution` and the compile-time offset
-asserts. So `ShadowSource` never walks a real NTFS tree in any Rust test, and untested on
-Windows are: handle-relative `open_dir_at`/`stat_at`/`open_at`, identity verification against
-`FILE_ID_INFO`, `enumerated_recall`, `check_shadow_ancestors`, `entry_name` (root casing),
-`identity_chain`/`final_path` (alias detection through junction, 8.3 name or mount folder),
-`LiveResolver`'s verbatim prefixing, and the legacy (FAT) id scheme. The only coverage is
-indirect, through `hodd.exe backup` in `windows-e2e.ps1`. Proposed (cheap): a `#[cfg(windows)]`
-Windows twin of `walk.rs` that builds junctions, symlinks (the runner is elevated), a hard link,
-a read-only file, a WOF-compressed file (`compact /c /exe:xpress4k file`, a real
-`IO_REPARSE_TAG_WOF` giving `FilterFile`), an 8.3 alias root (`check_aliases`) and a file with an
-EA, walks with `LiveResolver`, and asserts on `Kind`s, notes and node attributes. None of it
-needs VSS. (source)
 
 ## VER-031 - The mount-crossing walk never runs against a real shadow, though the fixture exists
 
@@ -512,31 +272,6 @@ regenerate the fixture from stock restic on the Windows runner (`restic cat tree
 of a known tree, commit the bytes, record the restic version), or better do the whole-tree live
 diff and drop the hand-built fixture; move the `Node` round trip to hodd-repo. (source)
 
-## VER-036 - Parser tests share their buffer builders with the code's reading of the layout
-
-- `reparse.rs::tests::buf` and the link builder in `le_cursor.rs` lay names back to back: print
-  name right after substitute name, no NUL terminators, offsets equal to the running length. Real
-  `FSCTL_GET_REPARSE_POINT` output from `mklink /J` and `CreateSymbolicLink` has NUL-terminated
-  names and often puts the print name before the substitute name. A
-  `hodd_vss::path::parse_reparse_link` that ignored the offset fields and assumed back-to-back
-  layout would pass every test. The `reparse.rs` module doc ("Pure code, tested on Linux") is
-  true, but the link parser lives in hodd-vss and its tests here use idealised buffers. Proposed:
-  at least one captured real buffer each for a junction, an absolute symlink, a relative symlink
-  and a volume mount point, as bytes; the Windows job could dump them once.
-- `dirinfo.rs::tests::entry` and `winattrs.rs::tests::ea_record` have the same issue to a lesser
-  degree. The dirinfo offsets are pinned by the compile-time `offset_of!` asserts in
-  `sys/windows.rs`, which is good. The EA chain's only real-world check is the single-EA
-  `windows-ea.cs` probe, which never produces a multi-record padded chain or a buffer over
-  1024 bytes, so `extended_attributes`' growth loop and multi-record parsing never see real
-  kernel output. `windows-ea.cs::Set` could write two EAs, one with a value over 1 KiB.
-- `le_cursor.rs::record_bounds_hold_across_payload_lengths` sits in `le_cursor` but tests
-  `dirinfo`, `reparse` (that is, `hodd_vss::path::parse_reparse_link` in another crate) and
-  `winattrs`, reaching into `dirinfo::tests::parse_names` through a `pub(crate) mod tests`. That
-  couples test modules, and a failure points at the wrong module. Move each part to the module it
-  tests, or make it a property test per parser.
-
-(source)
-
 ## VER-042 - source.rs and walk.rs define the same ok() helper
 
 The `source.rs` tests and `walk.rs` each define an identical `ok()` helper, minor duplication
@@ -571,20 +306,6 @@ Proposed: Windows cases in the lifecycle harness with a `ShadowMap` whose device
 stand-in directory (distinct live and stand-in contents, assert the restored bytes), a fixture
 reparse point the Windows walker classifies as a mount for the blocked edge, and a deadline stop
 with `vss = required` and the worker-hang seam. (vss, binary-control, source)
-
-## VER-048 - hodd::vss::win's status mapping is untested anywhere
-
-`finished()` decides `Finished.ok`, which drives `vss_release` and `cleanup` in status.json:
-`Deleted` against `Partial` against `NotAttempted`, the `cleanup` issues, and the `StatusReport`
-rendering. The `Created` assembly (warnings from prior failures and skipped volumes, the
-`phase_is_creation` writer filter) is the same. All of it is pure logic over portable `hodd_vss`
-types, but it sits under `#[cfg(windows)]`, so Linux only lints it, and on Windows it runs only
-on the happy path (`Assert-Backup` checks `vss_release == 'completed'`). A `Partial` deletion, or
-`NotAttempted` treated as ok, would never be seen. Proposed: move `finished` and the `Created`
-builder out of `mod win`, taking `Completion`, `&[WriterStatus]` and so on, and unit-test them on
-Linux (`Completion`, `DeletionOutcome` and `CleanupIssue` are constructible there); more
-generally pull every pure function out of `cfg(windows)` modules (including `LiveTopology`'s
-normalisation behind a trait) so what stays is thin FFI. (vss)
 
 ## VER-049 - The SQL job never exercises a writer selector policy
 
@@ -649,13 +370,6 @@ attempt has fully torn down its requester before returning), and `Error.attempts
 `prior_failures` surfacing as hodd warnings. The second could be checked with an injected
 retryable fault (`VSS_E_SNAPSHOT_SET_IN_PROGRESS`) and a status assertion. (vss)
 
-## VER-056 - Two hook environment checks have limited coverage
-
-- `failure_and_timeout` checks `test -z "$HODD_PASSWORD"` without setting `HODD_PASSWORD`
-  in the input environment, so it does not exercise filtering that variable.
-- `windows_hook_environment_keeps_runtime_requirements_only` runs only on Unix and checks
-  membership in `WINDOWS_HOOK_ENV` without spawning a hook. (binary-control)
-
 ## VER-057 - The interrupt paths the docs and exit enum claim are mostly untested
 
 `exit.rs` says exit 130 covers "Ctrl-C, console close, SIGINT/SIGTERM", and `platform.rs`
@@ -681,30 +395,6 @@ the console including the hook's own `pwsh`, and hooks are not spawned in a new 
 nothing about hodd killing it; only the `Start-Process` descendant, which gets its own console,
 proves job-object reaping. (binary-control)
 
-## VER-060 - Weak or misdescribed assertions in e2e.rs
-
-- `interrupt_exits_130_with_status`: `t.elapsed() < 25s`, labelled "hook was killed", proves only
-  that hodd exited before the 30 s `sleep` would have; nothing checks the `sh`/`sleep` process is
-  gone. `hooks::descendants_die_with_the_hook` does check this, but only for the hook-timeout and
-  hook-exit paths, never on interrupt.
-- Exit 11: the test takes `.hodd-run.lock` with its own `File::try_lock`, re-implementing the lock path
-  and mechanism. It does not prove two real `hodd` processes exclude each other, and there is no
-  Windows check at all. Starting a hook-blocked `hodd backup` and then a second one would test the
-  real thing for free.
-- `HODD_RESULT` vocabulary: the e2e tests check `partial` and `interrupted` as a real
-  `always-after` hook sees them; `failed`, `timeout` and `ok` on a plain run are checked by no
-  test, and no Windows case runs an after hook.
-- Coupling to log text: `worker_can_finish_without_pidfd` and `stalled_worker_stdin_is_supervised`
-  assert `"polling for exit"` appears exactly once in stderr, and `worker_inherits_verbosity`
-  matches `"debug: worker: running job for run"`. Acceptable as an observable, but rewording a log
-  line breaks three tests; a structured signal (a status field or exit) would be sturdier.
-- `logging.rs` keeps verbosity in a process-wide static (`set_verbosity`); the level table
-  (`floor`) and the relay are unit-tested as pure functions, but propagation to the worker is
-  covered only end to end through that exactly matched debug line, and any in-process test
-  calling `set_verbosity` would leak into others in the same binary (none does today).
-
-(binary-control, binary-reporting)
-
 ## VER-061 - "Matches restic" password semantics are hand-asserted, not checked against restic
 
 `plain_password_matches_restic_text_file_semantics` and its invalid-UTF-8 sibling claim restic
@@ -716,28 +406,6 @@ repository whose password is the expected value would prove the claim. The Windo
 `password-format = "dpapi"` and `RESTIC_PASSWORD` for restic, so plain-file parity is not
 exercised there either. Separately, `plain_roundtrip` carries a regression check for "the old
 pid-based" temp name, guarding a scheme the code no longer has: harmless noise. (binary-control)
-
-## VER-062 - End-to-end tests wait out real deadlines
-
-| Test | Deadline cost |
-|---|---|
-| `expired_hook_budget_skips_vss_and_worker` | 6 s max-runtime |
-| `worker_deadline_stop` | 2 x 6 s |
-| `stalled_worker_stdin_is_supervised` | 8 s for the non-interrupt pass, then the interrupt pass, plus a 15 s stall guard |
-| `vss_release_is_bounded` | at least 1 s |
-
-The interrupt tests poll at 50 ms. Together that is well over 30 s of sleeping per `brokkr check`,
-each spawning the release binary. The lifecycle harness waits out 14 s worker deadlines and 10 s
-hook timeouts plus `Assert-Exit` waits of up to 25 s, in about eight sequential cases. Every hodd
-invocation also reruns the repository KDF on open, and `full_cycle` makes about 13 invocations.
-The deadline arithmetic is already unit-tested in pure form (`settle`, `release_action`, the
-`Deadline` tests in `deadline.rs`); the e2e
-only needs to see a deadline fire, and their reporting assertions (`commit`, `cleanup`,
-`vss_release`, journal state) are what matters at this level. Durations parse with sub-second
-units, so `max-runtime` around 1500 ms with `cleanup-budget` around 500 ms would remove most of
-the cost, unless worker start-up on a loaded CI box needs the margin; then a test-only clock scale,
-or a deadline clock injected through an env var like the existing `HODD_FAKE_*` seams, is the
-structural answer. Keep one real-time e2e as a smoke check. (binary-control, binary-reporting)
 
 ## VER-063 - Windows workflow steps are coupled through shared state and a missing guard
 
@@ -778,17 +446,6 @@ it drop the wrong reply. Today `dropped` plus the exit code catches a misfire; n
 The hunter's question why snapshots skip the readback `write_new` gives every other file is
 recorded with the write-contract entry in `design.md`. (binary-reporting)
 
-## VER-070 - Privilege-dependent tests report PASS having proved nothing
-
-`e2e.rs::unreadable_file_is_partial` and `missing_artifact_survives_file_error_cap` `return Ok(())`
-when running as root (mode 000 is readable), and
-`journal.rs::confirming_a_binding_syncs_the_state_directory` skips its only failure assertion under
-the same condition. In a root container or a CI runner as root they go green while the partial-run
-exit 3, the error cap and the `sync_dir` failure path go dark. Proposed: fail loudly or mark them
-ignored with a reason when privileged; better, drive the unreadable-file path through a seam the
-test controls (a resolver or source returning a read error), independent of the uid.
-(binary-reporting)
-
 ## VER-071 - The event log ids and levels are unproven on Windows
 
 The unit test pins `event_for`, the pure mapping. The Windows e2e case "Application event renders
@@ -801,26 +458,6 @@ proven by writing a message near that size to the real log. The `eventlog.rs` mo
 event per run with ids 1000 to 1003; only 1000 has been seen on a real Windows log, and its id was
 not checked. The hunter reads the doc as plausible but unproven, the gap being in the tests, the
 shape AGENTS.md warns about. (binary-reporting)
-
-## VER-072 - reconciled_success_uses_snapshot_time erases the journal binding
-
-The test simulates "a worker that published but left its run unresolved" by overwriting
-`runs.jsonl` with one `started` line, which also deletes the `{"repository":...}` binding line a
-real journal starts with. The next run then goes through the unbound-journal bind path and then
-reconciles, while a real crash leaves a bound journal. The bound-journal reconcile path, the
-production path, is covered only by `full_cycle`'s ghost (resolved as not committed) and the
-interop lost-reply test (REST only). Proposed: append to the journal instead of overwriting, as
-`full_cycle` and `state_directory_refuses_a_second_repository` already do. (binary-reporting)
-
-## VER-073 - Hand-written journal and manifest JSON in e2e share no schema with the code
-
-The e2e tests write journal lines and hook manifests as literal JSON strings. As an on-disk
-contract test that is fine, but nothing ties them to `journal::Entry`: if a field is renamed
-(allowed, with no backwards compatibility), the literal silently becomes an unreadable line, the
-test exercises the "unreadable journal line" path instead of reconciliation, and it can still pass
-where it only asserts the absence of something. `full_cycle`'s ghost check asserts
-`reconciled == true`, so it would catch this. Proposed: make sure each injected line is asserted
-on positively. (binary-reporting)
 
 ## VER-074 - Smaller test cost items in rest.rs and rest_server.rs
 
@@ -889,13 +526,6 @@ parent reuse (the values hodd-source fills into inode, device id and ctime there
 anywhere automated; and the hodd-source walk fixture no longer round-trips through a repository,
 so its exact tree equality and zero-changed-files assertions are gone with it. (repo-pipeline)
 
-## VER-024 - hodd's writer output is checked by stock restic only in the interop suite
-
-Stock-restic fixtures now cover decoding compressed metadata and compressed and raw packed blobs.
-What remains: hodd's own encrypt and compress output is verified independently only by the
-interop suite and `brokkr run verify`, not at unit-test scope. Either accept that, or add a
-stock-restic check that reads hodd-written raw and compressed files explicitly. (repo-storage)
-
 ## VER-039 - Multi-root walk order on Windows is unproven
 
 A Windows-only unit test now sorts roots whose native component order differs from raw string
@@ -923,16 +553,86 @@ The message now says it compares with the damaged bytes. The `finally` block sti
 that later cases inherit; the first repair is checked before it, so it cannot hide that failure,
 but later cases always start on a repaired cache. (binary-reporting)
 
-## VER-075 - write_new's append-only behaviour is unproven against a real rest-server
-
-The scripted server now answers per method, path and attempt, and the lost-reply and 403 paths are
-tested against it. What remains: no test against the pinned real rest-server re-uploads an
-existing index file (expected 403, original bytes kept), and the claim that a real sync failure
-can return 500 while the bytes stay readable is unverified. (binary-reporting)
-
 ## VER-203 - A truncated-key test depends on listing order
 
 `a_truncated_key_beside_the_right_one_does_not_stop_the_search` (`repofile/keyfile.rs`) can find
 the valid key before it ever tries the truncated one, the same listing-order gap the stray-key
 test had; give it a scripted listing with the truncated key first. (found fixing the stray-key
 test)
+
+## VER-003 - Most hodd and hodd-source tests still do not run on Windows
+
+The pure hook tests now compile on Windows. The run-directory pruning test still uses Unix
+directory handles and the artifact-path test Unix root syntax, and the wider gap stands: the
+commands tests are unix-only and `platform.rs`'s Windows process, job and console code has no
+unit tests. (vss, binary-control)
+
+## VER-005 - Interop shapes still missing
+
+`restic_reads_what_hodd_wrote` now backs up about 24 MiB of varied data with small packs and
+several index files, and restores empty entries, a FIFO, symlink, hard link, non-UTF-8 name,
+sparse file and file root. Still not covered: index rollover by count or age, duplicate-tree
+repair, a tree large enough to matter, and socket or device nodes (restic recognises sockets but
+does not recreate them on restore, so they need a decode assertion). (repo-storage,
+repo-pipeline)
+
+## VER-006 - Node metadata parity with stock restic is partial
+
+The interop test now compares restored mode, uid, gid, mtime and link target with the source, and
+selected `cat tree` fields of a file, directory and symlink with a stock-restic backup. Full
+node-field parity and atime and ctime are not compared. (repo-pipeline, source)
+
+## VER-016 - Verifier gate stalls get only the watchdog diagnostic
+
+The weak verifier cases are strengthened and the short gate deadlines are gone; a stalled gate
+now reports only the case-wide watchdog failure, not which gate stalled. Reporting the active
+gate from the child would make it specific. (repo-verify)
+
+## VER-020 - Two pipeline.rs assertions still accept doing nothing
+
+The archiver and packer tests now use derived bounds and channel gates. In `pipeline.rs`,
+`dropping_output_does_not_drain_readahead` and `a_cancelled_map_never_refills_its_window` still
+assert only upper bounds that an implementation pulling nothing also satisfies. (repo-pipeline)
+
+## VER-021 - Marked-pack discovery in tree repair is untested
+
+The tree repair tests now distinguish their sources and check bytes, packs are checked end to end
+and indexer flushes are tested. The marked-bytes repair case supplies its bytes through
+`LiveReadFailures` directly, so how the archiver discovers marked packs is left untested.
+(repo-pipeline)
+
+## VER-030 - The Windows walker tests have not run
+
+`crates/hodd-source/tests/walk_windows.rs` now walks real NTFS trees (links, junctions, hard
+links, WOF, EAs, 8.3 alias, a replaced entry, mapped and blocked junctions). None of it has run
+on Windows. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
+volume mount traversal and alias detection, and legacy FAT ids. (source)
+
+## VER-036 - Reparse parsing has no captured kernel buffers
+
+The parser tests now use buffers hand-built from the documented layout. Bytes captured from
+`FSCTL_GET_REPARSE_POINT` for a junction, absolute and relative symlink and a volume mount, tested
+against hodd-vss `parse_reparse_link` directly, would prove the reading against real output.
+(source)
+
+## VER-060 - Remaining weak e2e observables
+
+Hook kill on interrupt, two-process lock exclusion and the remaining `HODD_RESULT` values are now
+tested on Linux. Still open: Windows lock contention and after-hook cases, `worker_inherits_verbosity`
+matching a debug log prefix, and `interrupt_does_not_stop_a_running_cleanup_hook` relying on a
+300 ms pause that can expire under load before the supervisor sees the signal.
+(binary-control, binary-reporting)
+
+## VER-062 - Worker deadline tests still wait real time
+
+Hook budget and release timeouts are shortened. `worker_deadline_stop` (two 6 s passes) and
+`stalled_worker_stdin_is_supervised` (8 s plus a 15 s guard) still wait real deadlines, as do the
+PowerShell lifecycle cases; a test clock across supervisor and worker would remove most of it.
+(binary-control, binary-reporting)
+
+## VER-075 - rest-server's 500-after-store is proven only where the runner is unprivileged
+
+Re-uploading an existing index to the real append-only server is now tested (403, original
+bytes kept), and a sync failure test expects 500 with the bytes still readable. That case skips
+when the process can read a mode 0300 directory, so on a privileged runner it proves nothing.
+(binary-reporting)

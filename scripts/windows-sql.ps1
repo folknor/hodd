@@ -29,27 +29,38 @@ EXEC (N'USE [$db]; CREATE TABLE dbo.probe (id int PRIMARY KEY); INSERT dbo.probe
     }
 }
 
-Test-Case 'measure msdb history across a hook-free VSS COPY backup' {
-    $count = "SELECT COUNT_BIG(*) FROM msdb.dbo.backupset WHERE database_name = N'$db';"
-    $before = Invoke-Sql $count
+Test-Case 'hook-free VSS COPY adds no msdb history or one copy-only row' {
+    $before = Invoke-Sql "SELECT COALESCE(MAX(backup_set_id), 0) FROM msdb.dbo.backupset;"
     Invoke-Hodd 'backup'
     $copyBackup = Assert-Backup
     Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'sql-vss-status.json')
-    $after = Invoke-Sql $count
-    "msdb backupset for $db before=$before after=$after delta=$($after - $before)" |
+    # SQL Express previously recorded zero rows for this non-component snapshot.
+    # If it records a row, only a copy-only backup is acceptable.
+    $history = Invoke-Sql @"
+SELECT CONCAT(COUNT_BIG(*), '|', COUNT_BIG(CASE WHEN is_copy_only = 1 THEN 1 END))
+FROM msdb.dbo.backupset
+WHERE database_name = N'$db' AND backup_set_id > $before;
+"@
+    $added, $copyOnly = $history -split '\|' | ForEach-Object { [long]$_ }
+    "msdb backupset for $db after backup_set_id=$before added=$added copy-only=$copyOnly" |
         Tee-Object -FilePath (Join-Path $logs 'sql-vss-history.txt')
     $writer = @($copyBackup.writers | Where-Object name -eq 'SqlServerWriter')
     if (-not $writer -or -not ($writer | Where-Object phase -eq 'complete') -or
         ($writer | Where-Object { $_.failure -or $_.consistency_unverified })) {
         throw 'SqlServerWriter participation could not be verified, so the history result is inconclusive'
     }
+    if ($added -gt 1 -or $added -ne $copyOnly) {
+        throw "Expected zero new msdb backup rows or one copy-only row, got $added rows ($copyOnly copy-only)"
+    }
 }
 
 Test-Case 'configure the native COPY_ONLY SQL hook' {
     $hookPath = Join-Path $repoRoot 'hooks/sql-backup.ps1'
+    # Exercise both the configured root's identity and the spelling of entries below it.
+    $hookStage = Join-Path ($source.ToUpperInvariant()) 'SQL-STAGE'
     $argv = ConvertTo-Json -Compress -InputObject @(
         (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hookPath,
-        '-Instance', '.\SQLEXPRESS', '-Stage', $stage, '-Databases', $db
+        '-Instance', '.\SQLEXPRESS', '-Stage', $hookStage, '-Databases', $db
     )
     @"
 
@@ -70,6 +81,8 @@ manifest = true
 Test-Case 'backup with SQL hook and find its verified artifact in stock restic' {
     Invoke-Hodd 'backup'
     $script:sqlStatus = Assert-Backup
+    $artifacts = @($sqlStatus.artifacts | Where-Object { $_.in_snapshot -and $_.path -ceq $sqlBackup })
+    if ($artifacts.Count -ne 1) { throw "Expected one verified manifest artifact at $sqlBackup" }
     $path = '/' + $sqlBackup.Substring(0, 1) + $sqlBackup.Substring(2).Replace('\', '/')
     $listing = @(Invoke-Native $restic @('ls', $sqlStatus.snapshot_id, $path))
     $listing | Out-Host

@@ -267,7 +267,6 @@ impl TempFile {
             return Err(ReplaceError::NotPublished(self.fail(err)));
         }
         self.path.clear();
-        #[cfg(not(windows))]
         sync_dir(&self.dir).map_err(|err| {
             ReplaceError::NotDurable(io::Error::new(
                 err.kind(),
@@ -418,20 +417,82 @@ pub fn remove_leftovers(dir: &Path, prefix: &str) {
 /// A rename [`TempFile::replace_durably`] reported as [`ReplaceError::NotDurable`] stays
 /// visible, so a later reader that is about to rely on it calls this first to confirm it.
 ///
-/// Not on Windows, which documents no flush for a directory (see the module
-/// documentation): there the renames this module publishes are write-through instead.
+/// On Windows this is a no-op because directory handles have no documented flush.
 ///
 /// # Errors
 ///
 /// * If the directory could not be opened or synced.
-#[cfg(not(windows))]
+#[cfg_attr(windows, allow(clippy::unnecessary_wraps))]
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    File::open(dir).and_then(|directory| directory.sync_all())
+    #[cfg(not(windows))]
+    {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        File::open(dir).and_then(|directory| directory.sync_all())
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Syncs directories from the bottom up.
+///
+/// With a lexical `root`, syncs both `dir` and `root` and all directories between them.
+/// Without a bound, resolves `dir` and syncs its proper ancestors through the filesystem
+/// root. Entries traversed only before resolution, such as symlinks, must already be
+/// durable.
+///
+/// On Windows this is a no-op. Write-through file publication does not make newly
+/// created directories durable.
+///
+/// # Errors
+///
+/// * If the bound is not a lexical prefix, the unbounded path cannot be resolved,
+///   or a directory could not be opened or synced.
+#[cfg_attr(windows, allow(clippy::unnecessary_wraps))]
+pub fn sync_up_to(dir: &Path, root: Option<&Path>) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let resolved;
+        let (dir, skip, count) = if let Some(root) = root {
+            let suffix = dir.strip_prefix(root).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is outside sync root {}", dir.display(), root.display()),
+                )
+            })?;
+            (dir, 0, suffix.components().count() + 1)
+        } else {
+            let path = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            resolved = path.canonicalize().map_err(|err| {
+                io::Error::new(err.kind(), format!("resolving {}: {err}", path.display()))
+            })?;
+            (resolved.as_path(), 1, usize::MAX)
+        };
+        for ancestor in dir.ancestors().skip(skip).take(count) {
+            sync_dir(ancestor).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("syncing directory {}: {err}", ancestor.display()),
+                )
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = (dir, root);
+        Ok(())
+    }
 }
 
 /// Publishes `tmp` under a new name without replacing an existing target.
@@ -686,6 +747,22 @@ mod tests {
             .collect::<anyhow::Result<Vec<_>>>()?;
         names.sort();
         Ok(names)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn bounded_sync_accepts_a_shared_dot_dot_prefix() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let sibling = fixture.path().join("sibling");
+        std::fs::create_dir(&sibling)?;
+        let root = sibling.join("..").join("repo");
+        let dir = root.join("data").join("shard");
+        std::fs::create_dir_all(&dir)?;
+
+        sync_up_to(&dir, Some(&root))?;
+        let err = sync_up_to(&dir, Some(&sibling.join("other"))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
     }
 
     #[test]

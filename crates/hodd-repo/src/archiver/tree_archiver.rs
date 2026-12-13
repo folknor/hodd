@@ -60,6 +60,8 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     /// mean spilling membership and repair bytes to disk, not forgetting them.
     skipped: HashMap<TreeId, Option<Bytes>>,
     skipped_bytes: usize,
+    #[cfg(test)]
+    skipped_tree_budget: usize,
     /// The backup's stop signal, for its observer.
     cancel: Cancel,
 }
@@ -116,6 +118,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             rewritten: HashSet::new(),
             skipped: HashMap::new(),
             skipped_bytes: 0,
+            #[cfg(test)]
+            skipped_tree_budget: MAX_SKIPPED_TREE_BYTES,
             cancel,
         }
     }
@@ -254,7 +258,11 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             }
         } else if self.index.has_tree(&id) {
             let retained = self.skipped.entry(id).or_insert(None);
-            if retained.is_none() && chunk.len() <= MAX_SKIPPED_TREE_BYTES - self.skipped_bytes {
+            #[cfg(test)]
+            let budget = self.skipped_tree_budget;
+            #[cfg(not(test))]
+            let budget = MAX_SKIPPED_TREE_BYTES;
+            if retained.is_none() && chunk.len() <= budget - self.skipped_bytes {
                 self.skipped_bytes += chunk.len();
                 *retained = Some(chunk.into_boxed_slice().into());
             }
@@ -521,18 +529,59 @@ mod tests {
         assert_late_tree_repair(true)
     }
 
-    fn assert_late_tree_repair(use_marked: bool) -> anyhow::Result<()> {
-        let dir = hodd_test_fixture::TestDir::new()?;
-        let (backends, repo) = test_repo(dir.path())?;
-        let root = archive_root(&repo, None, &LiveReadFailures::default())?;
-
-        let repo = reopen(&backends)?;
-        let empty = root;
+    fn write_single_file_tree(repo: &TestRepo, file: &Node, tree_id: TreeId) -> anyhow::Result<()> {
         let be = repo.dbe().clone();
         let indexer = Indexer::new(be.clone()).into_shared();
-        let failures = LiveReadFailures::default();
-        let mut archiver = TreeArchiver::new(
+        let mut original = TreeArchiver::new(
             be,
+            repo.index(),
+            indexer.clone(),
+            repo.config(),
+            SnapshotSummary::default(),
+            LiveReadFailures::default(),
+            Cancel::default(),
+            1,
+        );
+        original.add(TreeType::Other((
+            PathBuf::new(),
+            file.clone(),
+            (ParentResult::NotFound, 0),
+        )))?;
+        assert_eq!(original.finalize(None)?.0, tree_id);
+        indexer.finalize()?;
+        Ok(())
+    }
+
+    fn assert_late_tree_repair(use_marked: bool) -> anyhow::Result<()> {
+        use std::ffi::OsStr;
+
+        use crate::{
+            BackendFile, FileType, WriteBackend,
+            backend::{
+                decrypt::DecryptReadBackend,
+                node::{Metadata, NodeType},
+            },
+            blob::BlobId,
+        };
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let (backends, repo) = test_repo(dir.path())?;
+        let empty = archive_root(&repo, None, &LiveReadFailures::default())?;
+        let file = Node::new_node(OsStr::new("child"), NodeType::File, Metadata::default());
+        let mut tree = Tree::new();
+        tree.add(file.clone());
+        let (expected, tree_id) = tree.serialize()?;
+        let blob_id = BlobId::from(*tree_id);
+        write_single_file_tree(&repo, &file, tree_id)?;
+
+        let repo = reopen(&backends)?;
+        let copies = repo.index().get_ids(BlobType::Tree, &blob_id);
+        assert_eq!(copies.len(), 1);
+        let old = &copies[0];
+        let failures = LiveReadFailures::default();
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+        let mut archiver = TreeArchiver::new(
+            repo.dbe().clone(),
             repo.index(),
             indexer.clone(),
             repo.config(),
@@ -541,34 +590,68 @@ mod tests {
             Cancel::default(),
             1,
         );
-        // An empty subdirectory hashes to the listed empty tree and is skipped.
-        let dir_node = Node::new_node(
-            std::ffi::OsStr::new("sub"),
-            crate::backend::node::NodeType::Dir,
-            crate::backend::node::Metadata::default(),
-        );
+        if use_marked {
+            archiver.skipped_tree_budget = expected.len();
+            archiver.add(TreeType::NewTree((
+                PathBuf::from("budget"),
+                Node::new_node(OsStr::new("budget"), NodeType::Dir, Metadata::default()),
+                ParentResult::NotFound,
+            )))?;
+            archiver.add(TreeType::EndTree)?;
+            assert!(archiver.skipped.get(&empty).unwrap().is_some());
+        }
+        let sub = PathBuf::from("sub");
         archiver.add(TreeType::NewTree((
-            PathBuf::from("sub"),
-            dir_node,
+            sub.clone(),
+            Node::new_node(OsStr::new("sub"), NodeType::Dir, Metadata::default()),
             ParentResult::NotFound,
         )))?;
+        archiver.add(TreeType::Other((sub, file, (ParentResult::NotFound, 0))))?;
         archiver.add(TreeType::EndTree)?;
-        // Only now does the parent find every live copy unreadable.
-        if use_marked {
-            // Model a tree skipped after the retention budget was exhausted.
-            let retained = archiver.skipped.get_mut(&empty).unwrap().take().unwrap();
-            archiver.skipped_bytes -= retained.len();
-            failures.record(empty, Some(retained));
-        }
-        // A later lookup that reads nothing keeps any marked bytes.
-        failures.record(empty, None);
+
+        // Each case leaves exactly one repair source available. Both sources
+        // must contain the same bytes because the tree id hashes its content.
+        let retained = archiver.skipped.get(&tree_id).unwrap();
+        assert_eq!(
+            retained.as_deref(),
+            (!use_marked).then_some(expected.as_slice())
+        );
+        let marked = if use_marked {
+            Some(repo.dbe().read_encrypted_partial(
+                BackendFile::Pack(BlobType::Tree),
+                &old.pack,
+                old.location,
+                &blob_id,
+            )?)
+        } else {
+            None
+        };
+        repo.dbe().remove(FileType::Pack, &old.pack)?;
+        failures.record(tree_id, marked);
+        // Another unsuccessful lookup must preserve any repair bytes already found.
+        failures.record(tree_id, None);
         let (new_root, _, unrepaired) = archiver.finalize(None)?;
         assert_eq!(unrepaired, []);
         indexer.finalize()?;
-        assert_ne!(new_root, empty);
 
         let repo = reopen(&backends)?;
-        assert_eq!(tree_ids_packs(&repo, &empty).len(), 2);
+        let copies = repo.index().get_ids(BlobType::Tree, &blob_id);
+        assert_eq!(copies.len(), 2);
+        let fresh = copies.iter().find(|entry| entry.pack != old.pack).unwrap();
+        let repaired = repo.dbe().read_encrypted_partial(
+            BackendFile::Pack(BlobType::Tree),
+            &fresh.pack,
+            fresh.location,
+            &blob_id,
+        )?;
+        assert_eq!(repaired.as_ref(), expected.as_slice());
+        let root = repo.get_tree(&new_root)?;
+        let sub = root
+            .nodes
+            .iter()
+            .find(|node| &*node.name() == OsStr::new("sub"))
+            .unwrap();
+        assert_eq!(sub.subtree, Some(tree_id));
         Ok(())
     }
 }

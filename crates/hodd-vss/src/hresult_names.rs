@@ -17,61 +17,83 @@ pub(crate) const VSS_WS_WAITING_FOR_FREEZE: i32 = 2;
 pub(crate) const VSS_WS_WAITING_FOR_POST_SNAPSHOT: i32 = 4;
 pub(crate) const VSS_WS_WAITING_FOR_THAW: i32 = 3;
 
-pub(crate) const S_OK: i32 = 0x0_u32 as i32;
-pub(crate) const VSS_E_SNAPSHOT_SET_IN_PROGRESS: i32 = 0x80042316_u32 as i32;
-pub(crate) const VSS_E_WRITERERROR_RETRYABLE: i32 = 0x800423F3_u32 as i32;
+pub(crate) const S_OK: i32 = 0x0_u32.cast_signed();
+pub(crate) const VSS_E_SNAPSHOT_SET_IN_PROGRESS: i32 = 0x80042316_u32.cast_signed();
+pub(crate) const VSS_E_WRITERERROR_RETRYABLE: i32 = 0x800423F3_u32.cast_signed();
 
 pub(crate) const NAMES: &[(i32, &str)] = &[
-    (0x80070005_u32 as i32, "E_ACCESSDENIED"),
-    (0x80004005_u32 as i32, "E_FAIL"),
-    (0x80004003_u32 as i32, "E_POINTER"),
-    (0x80010106_u32 as i32, "RPC_E_CHANGED_MODE"),
-    (0x80010119_u32 as i32, "RPC_E_TOO_LATE"),
-    (0x1_u32 as i32, "S_FALSE"),
+    (0x80070005_u32.cast_signed(), "E_ACCESSDENIED"),
+    (0x80004005_u32.cast_signed(), "E_FAIL"),
+    (0x80004003_u32.cast_signed(), "E_POINTER"),
+    (0x80010106_u32.cast_signed(), "RPC_E_CHANGED_MODE"),
+    (0x80010119_u32.cast_signed(), "RPC_E_TOO_LATE"),
+    (0x1_u32.cast_signed(), "S_FALSE"),
     (S_OK, "S_OK"),
-    (0x80042301_u32 as i32, "VSS_E_BAD_STATE"),
-    (0x80042313_u32 as i32, "VSS_E_FLUSH_WRITES_TIMEOUT"),
-    (0x80042314_u32 as i32, "VSS_E_HOLD_WRITES_TIMEOUT"),
-    (0x8004231F_u32 as i32, "VSS_E_INSUFFICIENT_STORAGE"),
+    (0x80042301_u32.cast_signed(), "VSS_E_BAD_STATE"),
+    (0x80042313_u32.cast_signed(), "VSS_E_FLUSH_WRITES_TIMEOUT"),
+    (0x80042314_u32.cast_signed(), "VSS_E_HOLD_WRITES_TIMEOUT"),
+    (0x8004231F_u32.cast_signed(), "VSS_E_INSUFFICIENT_STORAGE"),
     (
-        0x80042317_u32 as i32,
+        0x80042317_u32.cast_signed(),
         "VSS_E_MAXIMUM_NUMBER_OF_SNAPSHOTS_REACHED",
     ),
     (
-        0x80042312_u32 as i32,
+        0x80042312_u32.cast_signed(),
         "VSS_E_MAXIMUM_NUMBER_OF_VOLUMES_REACHED",
     ),
-    (0x8004232F_u32 as i32, "VSS_E_NOT_SUPPORTED"),
-    (0x80042308_u32 as i32, "VSS_E_OBJECT_NOT_FOUND"),
-    (0x80042306_u32 as i32, "VSS_E_PROVIDER_VETO"),
+    (0x8004232C_u32.cast_signed(), "VSS_E_NESTED_VOLUME_LIMIT"),
+    (0x8004232F_u32.cast_signed(), "VSS_E_NOT_SUPPORTED"),
+    (0x80042308_u32.cast_signed(), "VSS_E_OBJECT_NOT_FOUND"),
+    (0x80042306_u32.cast_signed(), "VSS_E_PROVIDER_VETO"),
     (
         VSS_E_SNAPSHOT_SET_IN_PROGRESS,
         "VSS_E_SNAPSHOT_SET_IN_PROGRESS",
     ),
-    (0x80042302_u32 as i32, "VSS_E_UNEXPECTED"),
-    (0x8004230F_u32 as i32, "VSS_E_UNEXPECTED_PROVIDER_ERROR"),
-    (0x80042315_u32 as i32, "VSS_E_UNEXPECTED_WRITER_ERROR"),
-    (0x8004232A_u32 as i32, "VSS_E_UNSELECTED_VOLUME"),
-    (0x8004232D_u32 as i32, "VSS_E_VOLUME_NOT_LOCAL"),
-    (0x8004230C_u32 as i32, "VSS_E_VOLUME_NOT_SUPPORTED"),
+    (0x80042302_u32.cast_signed(), "VSS_E_UNEXPECTED"),
     (
-        0x8004230E_u32 as i32,
+        0x8004230F_u32.cast_signed(),
+        "VSS_E_UNEXPECTED_PROVIDER_ERROR",
+    ),
+    (
+        0x80042315_u32.cast_signed(),
+        "VSS_E_UNEXPECTED_WRITER_ERROR",
+    ),
+    (0x8004232A_u32.cast_signed(), "VSS_E_UNSELECTED_VOLUME"),
+    (0x8004232D_u32.cast_signed(), "VSS_E_VOLUME_NOT_LOCAL"),
+    (0x8004230C_u32.cast_signed(), "VSS_E_VOLUME_NOT_SUPPORTED"),
+    (
+        0x8004230E_u32.cast_signed(),
         "VSS_E_VOLUME_NOT_SUPPORTED_BY_PROVIDER",
     ),
     (
-        0x800423F0_u32 as i32,
+        0x800423F0_u32.cast_signed(),
         "VSS_E_WRITERERROR_INCONSISTENTSNAPSHOT",
     ),
-    (0x800423F4_u32 as i32, "VSS_E_WRITERERROR_NONRETRYABLE"),
-    (0x800423F1_u32 as i32, "VSS_E_WRITERERROR_OUTOFRESOURCES"),
-    (0x80042336_u32 as i32, "VSS_E_WRITERERROR_PARTIAL_FAILURE"),
-    (0x800423F5_u32 as i32, "VSS_E_WRITERERROR_RECOVERY_FAILED"),
+    (
+        0x800423F4_u32.cast_signed(),
+        "VSS_E_WRITERERROR_NONRETRYABLE",
+    ),
+    (
+        0x800423F1_u32.cast_signed(),
+        "VSS_E_WRITERERROR_OUTOFRESOURCES",
+    ),
+    (
+        0x80042336_u32.cast_signed(),
+        "VSS_E_WRITERERROR_PARTIAL_FAILURE",
+    ),
+    (
+        0x800423F5_u32.cast_signed(),
+        "VSS_E_WRITERERROR_RECOVERY_FAILED",
+    ),
     (VSS_E_WRITERERROR_RETRYABLE, "VSS_E_WRITERERROR_RETRYABLE"),
-    (0x800423F2_u32 as i32, "VSS_E_WRITERERROR_TIMEOUT"),
-    (0x80042318_u32 as i32, "VSS_E_WRITER_INFRASTRUCTURE"),
-    (0x80042319_u32 as i32, "VSS_E_WRITER_NOT_RESPONDING"),
-    (0x80042409_u32 as i32, "VSS_E_WRITER_STATUS_NOT_AVAILABLE"),
-    (0x4230B_u32 as i32, "VSS_S_ASYNC_CANCELLED"),
-    (0x4230A_u32 as i32, "VSS_S_ASYNC_FINISHED"),
-    (0x42309_u32 as i32, "VSS_S_ASYNC_PENDING"),
+    (0x800423F2_u32.cast_signed(), "VSS_E_WRITERERROR_TIMEOUT"),
+    (0x80042318_u32.cast_signed(), "VSS_E_WRITER_INFRASTRUCTURE"),
+    (0x80042319_u32.cast_signed(), "VSS_E_WRITER_NOT_RESPONDING"),
+    (
+        0x80042409_u32.cast_signed(),
+        "VSS_E_WRITER_STATUS_NOT_AVAILABLE",
+    ),
+    (0x4230B_u32.cast_signed(), "VSS_S_ASYNC_CANCELLED"),
+    (0x4230A_u32.cast_signed(), "VSS_S_ASYNC_FINISHED"),
+    (0x42309_u32.cast_signed(), "VSS_S_ASYNC_PENDING"),
 ];

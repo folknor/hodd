@@ -216,10 +216,20 @@ function Restore-TestFolder {
     $resticPath = '/' + $folder.Substring(0, 1) + $folder.Substring(2).Replace('\', '/')
     $target = (New-Item -ItemType Directory (Join-Path $work 'restore')).FullName
     & $ResticExe --repo $TestRepositoryUrl --password-file $ResticPasswordFile restore $id `
-        --target $target --iinclude $resticPath 2>&1 | Out-Host
+        --target $target --include $resticPath 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "restic restore exited $LASTEXITCODE" }
     $restored = Join-Path $target ($folder.Substring(0, 1) + $folder.Substring(2))
     Compare-SmokeTree -Source $folder -Restored $restored -Contents -Acl
+}
+
+function Get-SmokeEvents([hashtable]$Filter) {
+    try {
+        Get-WinEvent @Filter -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -ne 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand') {
+            throw
+        }
+    }
 }
 
 try {
@@ -263,23 +273,28 @@ try {
             $name = if ($LASTEXITCODE -eq 0) { 'production-status.json' } else { 'production-status.txt' }
             $lastStatus | Set-Content -LiteralPath (Join-Path $logs $name)
         }
-        $sourceOutput = & $Exe check-config --config $Config --event-source 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $provider = ([string]$sourceOutput).Trim()
-            if ($provider -match '^[a-zA-Z0-9_. -]+$') {
+        if ($exeItem -is [IO.FileInfo] -and $configItem -is [IO.FileInfo]) {
+            $sourceErrors = Join-Path $logs 'event-source.stderr.txt'
+            $sourceOutput = @(& $Exe check-config --config $Config --event-source 2> $sourceErrors)
+            $sourceExit = $LASTEXITCODE
+            if ($sourceExit -ne 0) {
+                $script:failed = $true
+                Write-Host "FAIL read event source - hodd exited $sourceExit (see event-source.stderr.txt)"
+            } elseif ($sourceOutput.Count -ne 1 -or $sourceOutput[0].Trim() -notmatch '^[a-zA-Z0-9_. -]+$') {
+                $script:failed = $true
+                Write-Host 'FAIL read event source - expected one provider name safe for the event query'
+            } else {
+                $provider = $sourceOutput[0].Trim()
                 $elapsed = [long]((Get-Date) - $begin.AddHours(-24)).TotalMilliseconds
                 $query = "*[System[Provider[@Name='$provider'] and TimeCreated[timediff(@SystemTime) <= $elapsed]]]"
-                $events = Get-WinEvent -LogName Application -FilterXPath $query -ErrorAction SilentlyContinue
+                $events = Get-SmokeEvents @{ LogName = 'Application'; FilterXPath = $query }
                 $events | Select-Object TimeCreated, Id, RecordId, ProviderName, Message |
                     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $logs 'hodd-events.json')
                 $events | ForEach-Object { $_.ToXml() } |
                     Set-Content -LiteralPath (Join-Path $logs 'hodd-events.xml.txt')
             }
-        } else {
-            $sourceOutput | Set-Content -LiteralPath (Join-Path $logs 'event-source-error.txt')
         }
-        Get-WinEvent -FilterHashtable @{ LogName = @('Application', 'System'); StartTime = $begin } `
-            -ErrorAction SilentlyContinue |
+        Get-SmokeEvents @{ FilterHashtable = @{ LogName = @('Application', 'System'); StartTime = $begin } } |
             Where-Object { $_.ProviderName -match '^(VSS|Volsnap|SQLWRITER|Microsoft-Windows-Volsnap)$' } |
             ForEach-Object { $_.ToXml() } |
             Set-Content -LiteralPath (Join-Path $logs 'vss-events.xml.txt')

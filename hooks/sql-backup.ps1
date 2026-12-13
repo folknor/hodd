@@ -89,17 +89,50 @@ if ($Databases.Count -eq 0) {
 
 # Validate the whole selection before any BACKUP can overwrite an artifact. Windows device
 # names are reserved even with extensions, including the run suffix on the partial path.
+function Get-WindowsNameKey([string]$name) {
+    return $name.TrimEnd([char[]]@(' ', '.'))
+}
+
 $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($db in $Databases) {
     if (-not $db -or $db -match '[\x00-\x1f\\/:*?"<>|]') {
+        throw "database name '$db' is not usable as a file name"
+    }
+    $nameKey = Get-WindowsNameKey $db
+    if (-not $nameKey) {
         throw "database name '$db' is not usable as a file name"
     }
     $stem = ($db -split '\.', 2)[0].TrimEnd(' ')
     if ($stem -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00B9\u00B2\u00B3])$') {
         throw "database name '$db' maps to a reserved Windows device name"
     }
-    if (-not $names.Add($db)) {
+    if (-not $names.Add($nameKey)) {
         throw "database name '$db' collides with another selected database's backup path"
+    }
+}
+
+# A matching stage stem belongs to the same Windows name when case is ignored and trailing
+# dots and spaces are removed. Only the exact database name may refresh its own stage file;
+# an alias selected on a later run must not replace the earlier database's artifact.
+$existingBackups = @(
+    foreach ($path in [System.IO.Directory]::EnumerateFiles($Stage)) {
+        $leaf = [System.IO.Path]::GetFileName($path).TrimEnd([char[]]@(' ', '.'))
+        if ($leaf.EndsWith('.bak', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $existingName = $leaf.Substring(0, $leaf.Length - 4)
+            [pscustomobject]@{
+                Name = $existingName
+                Key = (Get-WindowsNameKey $existingName)
+            }
+        }
+    }
+)
+foreach ($db in $Databases) {
+    $nameKey = Get-WindowsNameKey $db
+    foreach ($existing in $existingBackups) {
+        if ([System.StringComparer]::OrdinalIgnoreCase.Equals($nameKey, $existing.Key) -and
+            -not [System.StringComparer]::Ordinal.Equals($db, $existing.Name)) {
+            throw "database name '$db' collides with existing backup '$($existing.Name).bak'"
+        }
     }
 }
 

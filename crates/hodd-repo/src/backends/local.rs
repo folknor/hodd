@@ -9,13 +9,14 @@ use log::trace;
 
 use crate::backend::{
     FILE_EXISTS, FileSink, check_at_most, check_range, existing_file_conflict, io_err,
-    layout::{RepoLayout, ensure_shard_dir, has_entry_named, sync_dir},
+    layout::{RepoLayout, ensure_shard_dir, has_entry_named},
     write_atomically,
 };
 
 use crate::{
     ALL_FILE_TYPES, BackendFile, BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError,
     RusticResult, WriteBackend,
+    durable::{sync_dir, sync_up_to},
 };
 
 /// A local backend.
@@ -318,23 +319,14 @@ impl LocalBackend {
         // this does nothing: our own publish was a write-through rename, but a file another
         // writer published (the not-`published` path) and the directories above are not
         // made durable here, since Windows documents no directory flush.
-        let mut dir = parent.as_path();
-        loop {
-            sync_dir(dir).map_err(|err| {
-                err.prepend_guidance_line(
+        sync_up_to(&parent, Some(&self.path)).map_err(|err| {
+            io_err("Failed to sync the directory chain from `{path}` to disk.", &parent, err)
+                .prepend_guidance_line(
                     "{written_type}:{written_id} was written, but whether it survives a crash is uncertain.",
                 )
                 .attach_context("written_type", tpe.to_string())
                 .attach_context("written_id", id.to_string())
-            })?;
-            if dir == self.path {
-                break;
-            }
-            match dir.parent() {
-                Some(up) => dir = up,
-                None => break,
-            }
-        }
+        })?;
 
         Ok(())
     }
@@ -377,21 +369,19 @@ impl WriteBackend for LocalBackend {
         // Make the layout durable: `data/` holds the shard entries, the root the type
         // directories, and every ancestor the entry of the next (any may have just been
         // created, here or by an earlier failed attempt).
-        sync_dir(&pack_dir)?;
-        let root = fs::canonicalize(&self.path).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to resolve the repository path `{path}`.",
+        for dir in [&pack_dir, &self.path] {
+            sync_dir(dir).map_err(|err| {
+                io_err("Failed to sync the directory `{path}` to disk.", dir, err)
+            })?;
+        }
+        sync_up_to(&self.path, None).map_err(|err| {
+            io_err(
+                "Failed to sync ancestors of `{path}` to disk.",
+                &self.path,
                 err,
             )
-            .attach_context("path", self.path.display().to_string())
         })?;
-        // `sync_dir` does nothing on Windows, so the prefixed drive-root ancestors that
-        // canonicalize gives there are never opened; a Windows directory flush would have
-        // to handle them.
-        for dir in root.ancestors() {
-            sync_dir(dir)?;
-        }
+
         Ok(())
     }
 

@@ -25,19 +25,6 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-003 - Three ancestor-sync loops with disagreeing cfg predicates
-
-`local.rs` `write_file` (to the repository root on every write), `local.rs` `create` (every
-ancestor to `/`), `lock.rs` `sync_ancestors` (every ancestor of the state directory).
-`layout::sync_dir` is `cfg(unix)`, `durable::sync_dir` `cfg(not(windows))`, and `lock.rs` and
-`journal.rs` wrap their calls in their own `#[cfg(not(windows))]`. The `write_file` loop stops
-on `Path` equality, so a root spelled with `..` would fsync to `/` on every pack write.
-`durable::sync_dir` maps an empty path to `.`. The two parent lookups in `journal.rs` fall
-back to `.` when there is no parent. `status.rs` and `password.rs` also fall back to `.`
-for an empty parent path. Proposed: one `durable::sync_up_to(dir, root)` with one cfg.
-`lock.rs` refusing a run when any ancestor up to `/` cannot be opened is a host assumption
-(some CI sandboxes). (storage, supervisor)
-
 ## HYG-006 - The pipeline's memory budget is spread over nine places
 
 `parallelism.rs` claims to be the memory and NAS-load story, then defers ("Trees and pack
@@ -61,16 +48,6 @@ The 2026-12-13 design hunt adds: `Indexer` flushes by count or 5-minute age, che
 for up to the pack age plus the index age, and those packs are invisible to restic if the process
 dies (orphan packs, not corruption). The hunter calls it fine for the contract but worth knowing.
 (repo-pipeline)
-
-## HYG-007 - Source walker buffers and limits are function-local literals
-
-`MAX_NOTE_SAMPLES` 5, the `read_dir` buffer `vec![0u64; 8192]`, the EA query start 1024 and
-cap `1 << 20` as locals, `final_path` 512 units, `legacy_id_volume`'s `[0u16; 64]` and the
-`["FAT", "FAT32", "exFAT"]` allowlist, the glob nesting limit `100` as a bare literal, and
-`OBJECT_ATTRIBUTES.Length` falling back to `unwrap_or(48)` (the x64 size, wrong elsewhere;
-a const size assertion would replace it). None can be injected, so the multi-batch `read_dir`
-path and the EA doubling path only run on Windows with real large directories or EA sets.
-(source)
 
 ## HYG-008 - Tooling timeouts and sizes are bare literals with implicit relations
 
@@ -138,21 +115,6 @@ with artifact count and `FRAME_MAX` (32 MiB) discards a larger line, so the run 
 "no report" with nothing saying why. `render_warning` joins up to five full paths on one line.
 Proposed: one `status::limits`; cap message lengths; derive the manifest cap from `FRAME_MAX`. (supervisor, operator, source)
 
-## HYG-015 - Host path and privilege reads swallow their errors
-
-`exclude_host_paths`, `profile_list_value` and `system_windows_directory` turn every registry
-failure into `None`; `profile_image_paths` stops at the first enumeration error, silently
-truncating the profile roots exclusions hang off; the warning names neither directory nor
-error. `enable_privileges` returns only the failed names, so "the account lacks
-SeBackupPrivilege" and "the API failed" read the same. In hodd-source, `ExcludeHostPaths`
-entries failing `local_directory` or `parse` are dropped inside `profile_glob_roots`, and the
-supervisor's `lost_host_patterns` rebuilds part of that knowledge from outside with stand-in
-paths, never for profile image paths, so a relocated profile silently loses its user-caches
-and onedrive patterns. These reads happen mid-run, after the repository open, and
-`check-config` does not exercise them. Proposed: `Result`-returning reads carrying the OS
-error; `ExcludeSet::compile` returns the dropped host paths as `fntb::to_globs` returns its
-`skipped`. (supervisor, source)
-
 ## HYG-017 - Log levels and status severity disagree per site
 
 The worker logs no diagnostic text it also sends (a fatal is logged by the supervisor on
@@ -215,15 +177,6 @@ defaults `$TaskPath = '\hodd\'` and `windows-e2e.ps1` relies on that by not pass
 reword prose to name the owner; the script asks hodd for the default config path; pass
 `-TaskPath` explicitly; move the log constant into `eventlog.rs` and have the scripts read
 `event_log` from the JSON. (operator, tooling, pipeline, vss)
-
-## HYG-022 - REST option names restated
-
-`DEFAULT_RETRY`/`DEFAULT_TIMEOUT` are owned by `rest.rs`, but the `retry` grammar lives in
-`config::resolve_backend_options`, and the option names are restated in `RawRestOptions`,
-`RestOptions` (serialized to the worker) and the `RepositoryConfig::options` doc comment.
-Error context for `timeout` and `http-connect-timeout` omits the value while the retry branch
-includes it. Enforce: a test that a table with every `RestOptions` field round-trips.
-(operator)
 
 ## HYG-023 - The repository location is held twice and its scheme spelled by several owners
 
@@ -455,14 +408,6 @@ read-then-reset that callers (`hooks::run`, `vss_test`) must order by comment. P
 and close offset in one `AtomicU64`; `WAKE` private to `platform` and documented
 single-consumer; `interrupt::take()`. (supervisor, operator)
 
-## HYG-040 - The worker inherits the whole environment while hooks get an allowlist
-
-Unix `Command` inherits by default, and Windows `spawn_worker` passes a null environment
-block. Nothing puts a secret in the environment today (the password comes from a file), but a
-future secret variable would reach the worker and anything it starts, which the hook
-allowlist was built to prevent. Proposed: an allowlisted worker environment using the
-machinery in `hooks.rs`. (supervisor)
-
 ## HYG-042 - The walk's nesting invariant has two writers
 
 `Parent::stack` and `TreeArchiver::stack` both push on `NewTree` and pop on `EndTree`,
@@ -519,17 +464,6 @@ The 2026-12-13 verification hunt adds: the verifier's `supervise` creates the `T
 parent and kills the child on watchdog timeout, and cleanup still happens because the parent owns
 the drop; but a panicking parent, or a `brokkr` kill of the parent, leaves
 `data/test-scratch/<pid>-N` behind with no sweep of stale entries. Minor. (repo-verify)
-
-## HYG-044 - Stale-temp cleanup degrades silently
-
-`remove_stale_cache_temps` returns silently when `CleanupDir::root` fails: on Linux it needs
-`openat2` (5.6+), `/proc` and no symlink anywhere in the absolute cache path (`/home` as a
-symlink is common), and on Windows every ancestor must open exclusively. On Windows it pins
-every ancestor with read-only sharing, which can fail or block other services. Off Linux and
-Windows it is a no-op, while `write_atomically`'s doc says the cache evicts leftovers without
-qualification. Linux could use the fd directly instead of `/proc` paths. Proposed: report a
-skip; use `openat`/`unlinkat`/`fdopendir`. The CI run showed the refusal of junctions and
-symlinks works on Windows. (storage)
 
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
@@ -600,39 +534,6 @@ The 2026-12-13 verification hunt adds: `windows-e2e.ps1` and `server-smoke.ps1` 
 own copy of the SYSTEM scheduled-task polling loop, with the same `0x41301`/`0x41303` workaround
 and slightly different timeouts; a shared helper next to `smoke-compare.ps1` would keep them from
 drifting. (windows-scripts)
-
-## HYG-049 - VSS checkpoints pair an operation name with a separate check
-
-`budget.check("SetContext")?; check("SetContext", unsafe { .. })?` repeats for every requester
-call, and some pairs differ (`GetSnapshotProperties`, `DiscoverSourceRoot` and `FinishCreate`
-name no real call, `CreateFileW` is spelled twice). The portable HRESULT list is hard-coded in
-`vss-bindgen`'s `names_table` and again as imports in `error.rs`; `FILTERS` is a hand list,
-and `VSS_E_NESTED_VOLUME_LIMIT` is missing from it, so the two-hop test hand-spells
-`0x8004_232C` and `HResult` prints bare hex. The fault-injection op string is matched as a
-literal by the tests. `E_ACCESSDENIED` is classified as `AccessDenied` only from
-`CreateVssBackupComponentsInternal`, not from `InitializeForBackup` or
-`GatherWriterMetadata` where a non-Backup-Operator usually fails. Buffer growth is written
-two ways (`query_final_path` grows, `mount_folders` and `mount_target` use fixed buffers).
-Proposed: a `call(budget, op, || ..)` helper; one `PORTABLE` list in `vss_bindgen`; add the
-nested-volume code to `FILTERS`; `ErrorKind::Injected`; classify access denied in `check`.
-Enforce: textlint `budget.check(` outside `com.rs` and VSS hex literals outside generated
-files. (vss)
-
-**Rec:** fix; add `VSS_E_NESTED_VOLUME_LIMIT` to `FILTERS` now, since the CI run reports it.
-
-The 2026-12-13 design hunt adds: vss-bindgen derives the portable HRESULT table by text-scraping
-its own Rust output. `names_table` splits the generated `bindings.rs` on `;`, looks for `pub const
-NAME:` and `HRESULT(`, and hard-codes which three names (`S_OK`,
-`VSS_E_SNAPSHOT_SET_IN_PROGRESS`, `VSS_E_WRITERERROR_RETRYABLE`) are also exported as named
-constants; the `VSS_WS_*` values are scraped the same way; `FILTERS` mixes bindings hodd calls with
-constants it only wants names for. A `windows-bindgen` formatting change (a different cast
-spelling than `as _`, a const emitted as a typed newtype) breaks the scraper silently or noisily,
-caught by the drift test only after the fact; adding a constant the portable code needs means
-editing a `matches!` inside the generator, far from the code that needs it. Proposed: drive both
-outputs from one declared list (`EXPORTED: &[&str]` next to `FILTERS`) and read values from the
-Win32 metadata (the `windows-metadata` crate bindgen already depends on) instead of formatted
-Rust. The hunter ranks it lower than its other findings: it works today and the drift test guards
-it. (vss)
 
 ## HYG-050 - VSS diagnostics are strings, unlogged or without their subject
 
@@ -711,35 +612,6 @@ Reach: `worker.rs`, `requester.rs`. On `security()`'s process-wide `OnceLock` ca
 `CoInitializeSecurity` result including a failure: if a second set per process ever appears (say a
 supervisor-level retry), the cached failure is replayed; moving the call into hodd's `main` (hodd
 is the COM host) makes the invariant structural and removes `ComSecurity`. (vss)
-
-## HYG-052 - vss-bindgen and the Windows tests assume their host
-
-The generator needs `rustfmt` on `PATH` (panics otherwise), hard-codes `--edition 2024` (a
-second copy of the workspace edition), finds the root by `.nth(2)` ancestors of
-`CARGO_MANIFEST_DIR`, and emits `as i32` casts that need a `cast_possible_wrap` allow
-(`.cast_signed()` would retire it). The `DeleteSnapshots` and `IsVolumeSupported` out pointers
-are cast `*mut` to `*const` because the binding declares them `*const`; a bindgen bump that
-fixes the signature would leave stale casts. The Windows integration tests share one fixture
-directory, never clean it, and run in parallel on the same volume, so they contend for
-`VSS_E_SNAPSHOT_SET_IN_PROGRESS`; `HODD_VSS_MOUNT_FIXTURE` is required with `?` (a missing
-variable fails) while the same test skips on the nested-volume limit, and `windows-vss.ps1`
-runs the tests even after VHDX setup failed. Its header still mentions a SQL fixture the file
-does not have (the design-docs entry in `hygiene-values.md` covers the same line). Proposed: read the edition from the manifest; per-test
-subdirectories and `--test-threads=1`; skip consistently. (vss, tooling)
-
-The 2026-12-13 verification hunt adds, two items. Shared state: `temp_root()` is one shared
-directory in `CARGO_TARGET_TMPDIR` for every test; the tests need `--test-threads=1`, which only
-`windows-vss.ps1` passes and the test file does not enforce. Run without it, parallel sets collide
-on `VSS_E_SNAPSHOT_SET_IN_PROGRESS`, which is retryable, so the tests slow down by 5 to 15 s
-backoffs instead of failing, hiding the coupling. `exclusive_file_reads_frozen_content` leaves
-`locked.txt` rewritten (harmless, the next run rewrites it, but shared mutable state). Proposed: a
-per-test directory and a process-wide mutex inside the test file. Drift test:
-`bindings_are_current` regenerates from Win32 metadata and shells out to `rustfmt` twice on every
-`brokkr check`, on Linux and again in the Windows native step, though its inputs change only with
-`FILTERS`, the windows-bindgen pin or rustfmt; it could be a dedicated CI step or gated on those
-inputs (minor). It also depends on `rustfmt` from PATH matching the toolchain that formatted the
-checked-in file, so a rustfmt upgrade fails it as "stale" with semantically identical bindings.
-`hresult_names.rs` has no tests of its own but is fully covered by the drift test. (vss)
 
 ## HYG-053 - Secrets and personal data on diagnostic paths
 
@@ -894,18 +766,6 @@ None`, where restic fills both in; harmless, but a choice worth making deliberat
 (repo-storage). `Config.version` is stored and never needed after the version gate
 (binary-control).
 
-## HYG-092 - Exclude matching replaces ill-formed names lossily
-
-`excludes::match_key` (`crates/hodd-source/src/excludes.rs`) builds the matching key with
-`Path::to_string_lossy`, so every unpaired UTF-16 surrogate in a Windows name becomes U+FFFD
-(three UTF-8 bytes) before matching. Two distinct ill-formed names then present the same key to
-every exclude glob, and byte-counting wildcards (`?`, byte classes) see a width the real name
-does not have. hodd-vss's path grammar round-trips such names deliberately, and the walker backs
-them up, so the exclude decision is the one place they are normalised, silently. The marker
-check (`excluded_by_marker`) takes the other route and skips non-UTF-8 entry names. Proposed:
-state the rule (ill-formed names never match a literal, or match by their WTF-8 bytes) and test
-it with a name holding a lone surrogate. (source)
-
 ## HYG-160 - Status does not name the run log its omission lines point at
 
 Every backup past admission writes `<state>/runs/<run-id>/hodd.log` (`state::RunDir::log`), and
@@ -914,3 +774,30 @@ counters) say "See the run log for details.", but `status.json` does not carry t
 `HookStatus.log` carries a hook's. `rest.rs`'s two retry failures still say "see the log for
 details"; they also reach commands with no run log. Proposed: a `log` field on `Status` (the run
 log path, `null` when the run made none). (supervisor, operator)
+
+## HYG-015 - Rejected host-path exclude anchors are still dropped silently
+
+The Windows registry and known-folder reads now return and report their errors. What remains is
+in hodd-source: `profile_glob_roots` drops host-path anchors that fail `local_directory` or
+parsing without saying so, and the supervisor's `lost_host_patterns` rebuilds part of that
+knowledge with stand-in paths. Proposed: `ExcludeSet::compile` returns rejected anchors beside
+the matcher (as `fntb::to_globs` returns `skipped`), reported once per run and by
+`check-config`, and `lost_host_patterns` goes. It reaches every `compile` caller (hodd-source
+tests, `config.rs`, `commands.rs`, `supervisor.rs`), and `add_files_not_to_backup` compiles
+repeatedly, so reporting once needs a separate anchor step. (supervisor, source)
+
+## HYG-049 - VSS HRESULT names and checkpoint lint rules
+
+Requester calls now go through one `Budget::call` helper, access denied is classified at the
+call, and the generator selects `VSS_E_NESTED_VOLUME_LIMIT` from one export list. What remains:
+the proposed textlint rules (`budget.check(` outside `com.rs`, VSS hex literals outside generated
+files) are not in `brokkr.toml`, and the generator still scrapes its own formatted Rust output
+instead of reading Win32 metadata (that needs `windows-metadata` as a direct dependency).
+(vss)
+
+## HYG-044 - Stale-temp cleanup still depends on openat2 and exclusive Windows ancestors
+
+Cleanup now warns when it cannot pin its directories and works through directory descriptors on
+Linux, without `/proc`. It still needs `openat2` and a symlink-free cache path on Linux, and on
+Windows every ancestor opened denying write and delete sharing; other platforms warn and skip.
+The Windows sharing, reparse refusal and deletion paths have not run. (storage)

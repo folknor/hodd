@@ -8,10 +8,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Named HRESULTs used by portable code. Other HRESULTs only need display names.
+const PORTABLE: &[&str] = &[
+    "S_OK",
+    "VSS_E_SNAPSHOT_SET_IN_PROGRESS",
+    "VSS_E_WRITERERROR_RETRYABLE",
+];
+
 /// Generate the requester interfaces from Win32 metadata with `windows-core` as
 /// their runtime. Plain file, volume and process APIs share `windows-sys` declarations
 /// and handle types with the rest of the workspace. The `generated-imports` text
-/// rule holds the generated imports to `vssapi.dll` and `ole32.dll`.
+/// rule holds the generated imports to `vssapi.dll` and `ole32.dll`. The generator
+/// also selects the named portable HRESULTs.
 pub const FILTERS: &[&str] = &[
     // VSS requester
     "CreateVssBackupComponentsInternal",
@@ -41,7 +49,6 @@ pub const FILTERS: &[&str] = &[
     "VSS_E_FLUSH_WRITES_TIMEOUT",
     "VSS_E_HOLD_WRITES_TIMEOUT",
     "VSS_E_UNEXPECTED_WRITER_ERROR",
-    "VSS_E_SNAPSHOT_SET_IN_PROGRESS",
     "VSS_E_MAXIMUM_NUMBER_OF_SNAPSHOTS_REACHED",
     "VSS_E_WRITER_INFRASTRUCTURE",
     "VSS_E_WRITER_NOT_RESPONDING",
@@ -50,13 +57,13 @@ pub const FILTERS: &[&str] = &[
     "VSS_E_WRITERERROR_INCONSISTENTSNAPSHOT",
     "VSS_E_WRITERERROR_OUTOFRESOURCES",
     "VSS_E_WRITERERROR_TIMEOUT",
-    "VSS_E_WRITERERROR_RETRYABLE",
     "VSS_E_WRITERERROR_NONRETRYABLE",
     "VSS_E_WRITERERROR_RECOVERY_FAILED",
     "VSS_E_WRITERERROR_PARTIAL_FAILURE",
     "VSS_E_WRITER_STATUS_NOT_AVAILABLE",
     "VSS_E_UNSELECTED_VOLUME",
     "VSS_E_NOT_SUPPORTED",
+    "VSS_E_NESTED_VOLUME_LIMIT",
     // COM
     "CoInitializeEx",
     "CoUninitialize",
@@ -70,20 +77,38 @@ pub const FILTERS: &[&str] = &[
     "E_ACCESSDENIED",
     "E_FAIL",
     "E_POINTER",
-    "S_OK",
     "S_FALSE",
 ];
 
-/// Workspace root (two levels above this crate's manifest).
-///
-/// Targets the checkout Cargo is compiling. Output formatting follows that toolchain's
-/// `rustfmt` and the workspace settings.
+/// Finds the workspace manifest above this tool regardless of the current directory.
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(2)
-        .expect("workspace root")
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("Cargo.toml"))
+                .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
+        })
+        .expect("find workspace Cargo.toml above vss-bindgen")
         .to_path_buf()
+}
+
+// Read the quoted edition key from the workspace's [workspace.package] table.
+// Keep the accepted manifest shape explicit so a layout change fails at generation.
+fn workspace_edition(root: &Path) -> String {
+    let manifest =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+    manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[workspace.package]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "edition")
+        .and_then(|(_, value)| value.trim().strip_prefix('"'))
+        .and_then(|value| value.split_once('"'))
+        .map(|(edition, _)| edition.to_owned())
+        .expect("find quoted edition in [workspace.package]")
 }
 
 pub fn bindings_path() -> PathBuf {
@@ -97,22 +122,22 @@ pub fn names_path() -> PathBuf {
 /// Generates and formats the bindings and the derived portable HRESULT table.
 pub fn generate(bindings: &Path, names: &Path) {
     let root = workspace_root();
+    let edition = workspace_edition(&root);
     windows_bindgen::builder()
         .output(bindings)
-        .filters(FILTERS)
+        .filters(FILTERS.iter().chain(PORTABLE))
         .write();
-    format_generated(&root, bindings);
+    format_generated(&root, &edition, bindings);
     let text = std::fs::read_to_string(bindings).expect("read generated bindings");
     std::fs::write(names, names_table(&text)).expect("write hresult names");
-    format_generated(&root, names);
+    format_generated(&root, &edition, names);
 }
 
 // Bindgen's own rustfmt pass is best effort. Apply the workspace settings explicitly
 // and report failures even when generating into the drift test's temporary directory.
-fn format_generated(root: &Path, path: &Path) {
+fn format_generated(root: &Path, edition: &str, path: &Path) {
     let mut cmd = Command::new("rustfmt");
-    // Match the edition used by the pinned windows-bindgen's formatter.
-    cmd.args(["--edition", "2024"]);
+    cmd.args(["--edition", edition]);
     let config = [".rustfmt.toml", "rustfmt.toml"]
         .into_iter()
         .map(|name| root.join(name))
@@ -120,7 +145,12 @@ fn format_generated(root: &Path, path: &Path) {
     if let Some(config) = config {
         cmd.arg("--config-path").arg(config);
     }
-    let status = cmd.arg(path).status().expect("run rustfmt");
+    let status = cmd.arg(path).status().unwrap_or_else(|e| {
+        panic!(
+            "could not run rustfmt on {}: {e}; install rustfmt for the active toolchain",
+            path.display()
+        )
+    });
     assert!(
         status.success(),
         "rustfmt failed on {} using the configuration from {}",
@@ -131,11 +161,15 @@ fn format_generated(root: &Path, path: &Path) {
 
 const NAME_PREFIXES: &[&str] = &["VSS_E_", "VSS_S_", "E_", "RPC_E_"];
 
+// The pinned bindgen exposes Rust output, while direct metadata access requires
+// separate windows-default and windows-metadata dependencies. Verify every selected
+// HRESULT is present so a bindgen output change cannot silently drop a diagnostic.
 /// Extracts `pub const NAME: windows_core::HRESULT = windows_core::HRESULT(0x...u32 as _);`
 /// declarations for the name table, plus the constants used by portable code.
 pub fn names_table(bindings: &str) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut writer_states = Vec::new();
+    let mut writer_state_count = None;
     // rustfmt may wrap a declaration over several lines; split on statements instead.
     for item in bindings.split(';') {
         let item = item.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -145,13 +179,17 @@ pub fn names_table(bindings: &str) -> String {
         let Some((name, rest)) = rest.split_once(':') else {
             continue;
         };
-        if name.starts_with("VSS_WS_") && name != "VSS_WS_COUNT" {
+        if name.starts_with("VSS_WS_") {
             let (_, value) = rest.split_once('=').expect("writer state value");
-            writer_states.push((name.to_owned(), value.trim().to_owned()));
+            let value = value.trim();
+            if name == "VSS_WS_COUNT" {
+                writer_state_count = Some(value.parse::<usize>().expect("numeric VSS_WS_COUNT"));
+            } else {
+                writer_states.push((name.to_owned(), value.to_owned()));
+            }
             continue;
         }
-        if !NAME_PREFIXES.iter().any(|p| name.starts_with(p)) && name != "S_OK" && name != "S_FALSE"
-        {
+        if !is_named_hresult(name) {
             continue;
         }
         if !rest.contains("HRESULT(") {
@@ -167,6 +205,21 @@ pub fn names_table(bindings: &str) -> String {
         let value = value.trim().trim_end_matches(" as _").trim();
         entries.push((name.to_owned(), value.to_owned()));
     }
+    let selected_names = FILTERS
+        .iter()
+        .chain(PORTABLE)
+        .filter(|name| is_named_hresult(name));
+    for &name in selected_names {
+        assert!(
+            entries.iter().any(|(found, _)| found == name),
+            "missing HRESULT {name} in bindgen output"
+        );
+    }
+    assert_eq!(
+        Some(writer_states.len()),
+        writer_state_count,
+        "incomplete writer states in bindgen output"
+    );
     entries.sort();
     writer_states.sort();
     let mut out = String::from(
@@ -179,14 +232,11 @@ pub fn names_table(bindings: &str) -> String {
     let mut table = String::from("pub(crate) const NAMES: &[(i32, &str)] = &[\n");
     for (name, value) in entries {
         let value = if value.ends_with("u32") {
-            format!("{value} as i32")
+            format!("{value}.cast_signed()")
         } else {
             value
         };
-        if matches!(
-            name.as_str(),
-            "S_OK" | "VSS_E_SNAPSHOT_SET_IN_PROGRESS" | "VSS_E_WRITERERROR_RETRYABLE"
-        ) {
+        if PORTABLE.contains(&name.as_str()) {
             out.push_str(&format!("pub(crate) const {name}: i32 = {value};\n"));
             table.push_str(&format!("    ({name}, \"{name}\"),\n"));
         } else {
@@ -197,4 +247,9 @@ pub fn names_table(bindings: &str) -> String {
     out.push_str(&table);
     out.push_str("];\n");
     out
+}
+
+fn is_named_hresult(name: &str) -> bool {
+    NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || matches!(name, "S_OK" | "S_FALSE")
 }

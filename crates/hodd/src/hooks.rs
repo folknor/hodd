@@ -42,6 +42,7 @@ use crate::protocol::Artifact;
 use crate::run_id::RunId;
 use crate::state::RunDir;
 use crate::status::HookStatus;
+use crate::worker::seams;
 
 /// How long a killed hook is waited for. Already a parameter of the wait: `run` hands it
 /// to the reap as `Reap::bound`, beside the caller's `reap_ceiling`.
@@ -51,7 +52,7 @@ const ENV_HODD_RUN_ID: &str = "HODD_RUN_ID";
 const ENV_HODD_PHASE: &str = "HODD_PHASE";
 const ENV_HODD_RESULT: &str = "HODD_RESULT";
 const ENV_HODD_MANIFEST: &str = "HODD_MANIFEST";
-#[cfg(all(test, unix))]
+#[cfg(test)]
 const HOOK_CONTEXT_ENV: [&str; 4] = [
     ENV_HODD_RUN_ID,
     ENV_HODD_PHASE,
@@ -63,7 +64,7 @@ const HOOK_CONTEXT_ENV: [&str; 4] = [
 // executable discovery, temporary files, PowerShell modules, and the SYSTEM profile;
 // clear everything else so supervisor credentials and unrelated settings do not flow
 // into hook processes. Unix hooks retain PATH for executable discovery.
-#[cfg(any(windows, all(test, unix)))]
+#[cfg(any(windows, test))]
 const WINDOWS_HOOK_ENV: &[&str] = &[
     "ALLUSERSPROFILE",
     "APPDATA",
@@ -101,15 +102,20 @@ const WINDOWS_HOOK_ENV: &[&str] = &[
     "windir",
 ];
 
+#[cfg(any(windows, test))]
+fn inherited_windows_env_name(name: &str) -> bool {
+    WINDOWS_HOOK_ENV
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
 fn inherited_hook_env_name(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     #[cfg(windows)]
     {
-        WINDOWS_HOOK_ENV
-            .iter()
-            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        inherited_windows_env_name(name)
     }
     #[cfg(not(windows))]
     {
@@ -137,6 +143,55 @@ impl HookEnv {
                 .collect(),
         )
     }
+}
+
+/// Captures the environment for a worker spawn: the hook runtime allowlist, the
+/// proxy variables, Unix `TMPDIR`, and in hodd-test builds the worker seam controls.
+pub(crate) fn worker_environment() -> Vec<(OsString, OsString)> {
+    std::env::vars_os()
+        .filter(|(name, _)| inherited_worker_env_name(name, seams::DRIVER))
+        .collect()
+}
+
+/// The proxy variables the HTTP client reads. The supervisor and the worker both talk
+/// to the REST repository, so the worker inherits them to take the same route. They can
+/// carry proxy credentials; the worker is hodd itself under the same account, and hooks
+/// never receive them.
+const WORKER_PROXY_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+fn inherited_worker_env_name(name: &OsStr, driver: bool) -> bool {
+    if inherited_hook_env_name(name) || (cfg!(unix) && name == "TMPDIR") {
+        return true;
+    }
+    let listed = |list: &[&str]| {
+        list.iter().any(|allowed| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(allowed)
+            } else {
+                name == *allowed
+            }
+        })
+    };
+    if listed(WORKER_PROXY_ENV) {
+        return true;
+    }
+    // The child runs the same binary. Only hodd-test reads these worker controls.
+    // Fake VSS is configured in the supervisor.
+    driver
+        && listed(&[
+            seams::FAKE_WORKER_HANG,
+            seams::FAKE_WORKER_MARKER,
+            seams::BENCH_WORKER_REPORT,
+        ])
 }
 
 /// A hook's argv: a non-empty program and its arguments, never a shell string.
@@ -510,13 +565,14 @@ fn stop_error(error: anyhow::Error, gone: Result<ChildGone, Unconfirmed>) -> any
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::OnFailure;
     use std::collections::BTreeSet;
 
     /// Roots for test manifests: artifacts must lie under `/s`.
+    #[cfg(unix)]
     fn roots() -> Result<Roots> {
         Ok(Roots::parse(&["/s"])?)
     }
@@ -530,6 +586,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn hook(name: &str, script: &str, manifest: bool, timeout: u64) -> Hook {
         Hook {
             name: name.into(),
@@ -546,6 +603,7 @@ mod tests {
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test fixture mtimes")]
+    #[cfg(unix)]
     fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let runs = crate::state::StateDir::new(d.path().into()).runs();
@@ -581,6 +639,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn manifest_checked() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let script = r#"
@@ -700,6 +759,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     }
 
     #[test]
+    #[cfg(unix)]
     fn artifact_paths_must_lie_under_a_root() -> Result<()> {
         let roots = Roots::parse(&["/s", "/data/db"])?;
         let within = |p: &str| hodd_source::artifact_key(p, &roots).is_ok();
@@ -717,13 +777,16 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     #[test]
     fn a_manifest_hook_without_roots_fails_before_it_starts() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let ran = d.path().join("ran");
-        let script = format!(
-            r#"touch '{}'; printf '{{"run_id":"r1","files":[]}}' > "$HODD_MANIFEST""#,
-            ran.display()
-        );
+        let hook = Hook {
+            name: "m".into(),
+            when: HookWhen::BeforeSnapshot,
+            command: HookCommand::new("unused".into(), Vec::new())?,
+            timeout: Duration::from_secs(10),
+            on_failure: OnFailure::Abort,
+            manifest: true,
+        };
         let o = run(
-            &hook("m", &script, true, 10),
+            &hook,
             "r1",
             &RunDir::new(d.path().into()),
             "",
@@ -733,11 +796,19 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         )
         .context("hook was interrupted")?;
         assert!(!o.status.ok);
-        assert!(!ran.exists());
+        assert!(
+            o.status
+                .error
+                .context("hook has an error")?
+                .contains("no validated roots exist")
+        );
+        assert_eq!(o.status.log, None);
+        assert!(!d.path().join("m.log").exists());
         Ok(())
     }
 
     /// Waits for `pid` to disappear. A killed orphan is reaped by init, briefly a zombie.
+    #[cfg(unix)]
     fn gone(pid: u32) -> std::io::Result<bool> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
@@ -753,12 +824,14 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         Ok(false)
     }
 
+    #[cfg(unix)]
     fn background_pid(dir: &Path) -> Result<u32> {
         let text = std::fs::read_to_string(dir.join("bg.pid"))?;
         Ok(text.trim().parse()?)
     }
 
     #[test]
+    #[cfg(unix)]
     fn descendants_die_with_the_hook() -> Result<()> {
         // Stopped at the deadline: the background sleep is in the hook's group.
         let d = hodd_test_fixture::TestDir::new()?;
@@ -797,6 +870,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     }
 
     #[test]
+    #[cfg(unix)]
     fn failure_and_timeout() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         assert!(
@@ -846,26 +920,11 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         assert_eq!(n.cut_by_run, Some(Cutoff::Soft));
         // Never started, so no output file was made and none is named.
         assert_eq!(n.status.log, None);
-        let env = run(
-            &hook(
-                "e",
-                r#"test "$HODD_PHASE" = before-snapshot && test -z "$HODD_PASSWORD""#,
-                false,
-                10,
-            ),
-            "r",
-            &RunDir::new(d.path().into()),
-            "",
-            limits(Duration::from_secs(10)),
-            Some(&roots()?),
-            &HookEnv::capture(),
-        )
-        .context("hook was interrupted")?;
-        assert!(env.status.ok);
         Ok(())
     }
 
     #[test]
+    #[cfg(unix)]
     fn hook_environment_is_allowlisted() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let mut env_hook = hook("env", "", false, 10);
@@ -879,6 +938,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             [
                 ("PATH", "/hook/bin"),
                 ("RESTIC_PASSWORD", "secret"),
+                ("HODD_PASSWORD", "secret"),
                 ("HODD_RUN_ID", "forged"),
                 ("HOME", "/root"),
             ]
@@ -953,16 +1013,102 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             "ProgramData",
             "ProgramFiles",
         ] {
+            assert!(inherited_windows_env_name(required));
+        }
+        for excluded in ["RESTIC_PASSWORD", "Hodd_Password", "HODD_RUN_ID"] {
+            assert!(!inherited_windows_env_name(excluded));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_hook_child_receives_allowlisted_environment() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let system_root = std::env::var_os("SystemRoot").context("missing SystemRoot")?;
+        let program = PathBuf::from(&system_root).join(r"System32\cmd.exe");
+        let hook = Hook {
+            name: "env".into(),
+            when: HookWhen::BeforeSnapshot,
+            command: HookCommand::new(
+                program
+                    .to_str()
+                    .context("cmd.exe path is not Unicode")?
+                    .into(),
+                ["/d", "/c", "set"].map(str::to_owned).into(),
+            )?,
+            timeout: Duration::from_secs(10),
+            on_failure: OnFailure::Abort,
+            manifest: false,
+        };
+        let host = HookEnv::allowlisted(
+            [
+                ("pAtH", r"C:\hook-test"),
+                ("RESTIC_PASSWORD", "secret"),
+                ("Hodd_Password", "secret"),
+                ("HODD_RUN_ID", "forged"),
+            ]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .into_iter()
+            .chain([(OsString::from("SystemRoot"), system_root)]),
+        );
+        let outcome = run(
+            &hook,
+            "r1",
+            &RunDir::new(d.path().into()),
+            "",
+            limits(Duration::from_secs(10)),
+            None,
+            &host,
+        )
+        .context("hook was interrupted")?;
+        assert!(outcome.status.ok, "{:?}", outcome.status);
+
+        let bytes = std::fs::read(d.path().join("env.log"))?;
+        let output = String::from_utf8_lossy(&bytes);
+        let lines: BTreeSet<_> = output.lines().map(str::to_ascii_uppercase).collect();
+        for expected in [
+            r"PATH=C:\HOOK-TEST",
+            "HODD_RUN_ID=R1",
+            "HODD_PHASE=BEFORE-SNAPSHOT",
+        ] {
+            assert!(lines.contains(expected), "{output}");
+        }
+        for excluded in ["RESTIC_PASSWORD=", "HODD_PASSWORD=", "HODD_RUN_ID=FORGED"] {
             assert!(
-                WINDOWS_HOOK_ENV
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(required))
+                !lines.iter().any(|line| line.starts_with(excluded)),
+                "{output}"
             );
         }
-        assert!(
-            !WINDOWS_HOOK_ENV
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("RESTIC_PASSWORD"))
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_environment_keeps_runtime_and_driver_inputs_only() {
+        let inherits = |name, driver| inherited_worker_env_name(OsStr::new(name), driver);
+        assert!(inherits("PATH", false));
+        assert_eq!(inherits("path", false), cfg!(windows));
+        assert_eq!(inherits("SystemRoot", false), cfg!(windows));
+        assert_eq!(inherits("TMPDIR", false), cfg!(unix));
+        assert!(inherits("HTTPS_PROXY", false));
+        assert!(inherits("no_proxy", false));
+        assert_eq!(inherits("Https_Proxy", false), cfg!(windows));
+        assert!(!inherited_hook_env_name(OsStr::new("HTTPS_PROXY")));
+        for name in [
+            seams::FAKE_WORKER_HANG,
+            seams::FAKE_WORKER_MARKER,
+            seams::BENCH_WORKER_REPORT,
+        ] {
+            assert!(inherits(name, true));
+            assert!(!inherits(name, false));
+        }
+        for name in [
+            seams::FAKE_VSS,
+            seams::FAKE_VSS_LOG,
+            "HODD_PASSWORD",
+            "RESTIC_PASSWORD",
+            ENV_HODD_RUN_ID,
+        ] {
+            assert!(!inherits(name, true));
+        }
     }
 }

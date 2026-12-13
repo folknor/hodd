@@ -6,6 +6,9 @@ fn read_normalised(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
+// Keep this in the default suite so a change to the generator and a stale
+// checked-in file fail together. Exact source comparison also checks formatting
+// and requires rustfmt from the active toolchain.
 #[test]
 fn bindings_are_current() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));

@@ -56,7 +56,12 @@ pub enum WriterFinding {
     /// Failed/unknown state or a failure HRESULT.
     Failed(WriterStatus),
     /// `GatherWriterStatus` (or reading its records) failed: health unknown.
-    StatusUnavailable { phase: Phase, error: String },
+    StatusUnavailable {
+        phase: Phase,
+        error: String,
+        /// Inventory instances whose status could not be verified in this phase.
+        instances: Box<[Guid]>,
+    },
 }
 
 impl fmt::Display for WriterFinding {
@@ -75,7 +80,7 @@ impl fmt::Display for WriterFinding {
                 "writer `{}` {} at {} (failure {})",
                 status.identity.name, status.state, status.phase, status.failure
             ),
-            Self::StatusUnavailable { phase, error } => {
+            Self::StatusUnavailable { phase, error, .. } => {
                 write!(f, "writer status unavailable at {phase}: {error}")
             }
         }
@@ -96,14 +101,21 @@ impl Verdict {
 }
 
 pub(crate) fn warned_instances(warnings: &[WriterFinding]) -> Vec<Guid> {
-    warnings
-        .iter()
-        .filter_map(|f| match f {
-            WriterFinding::MissingInstance { identity, .. } => Some(identity.instance_id),
-            WriterFinding::Failed(s) => Some(s.identity.instance_id),
-            _ => None,
-        })
-        .collect()
+    let mut instances = Vec::new();
+    for finding in warnings {
+        match finding {
+            WriterFinding::MissingInstance { identity, .. } => instances.push(identity.instance_id),
+            WriterFinding::Failed(status) => instances.push(status.identity.instance_id),
+            WriterFinding::StatusUnavailable {
+                instances: affected,
+                ..
+            } => {
+                instances.extend_from_slice(affected);
+            }
+            WriterFinding::MissingSelector(_) => {}
+        }
+    }
+    instances
 }
 
 fn healthy(phase: Phase, s: &WriterStatus) -> bool {
@@ -158,18 +170,15 @@ pub fn decide(
     };
     let list = match statuses {
         StatusReport::Collected(list) => list,
-        StatusReport::NotCollected => {
-            let f = WriterFinding::StatusUnavailable {
-                phase,
-                error: "not collected".into(),
+        StatusReport::NotCollected | StatusReport::Unavailable(_) => {
+            let error = match statuses {
+                StatusReport::Unavailable(e) => e.to_string(),
+                _ => "not collected".into(),
             };
-            push(&mut v, !required_ids.is_empty(), f);
-            return v;
-        }
-        StatusReport::Unavailable(e) => {
             let f = WriterFinding::StatusUnavailable {
                 phase,
-                error: e.to_string(),
+                error,
+                instances: inventory.iter().map(|id| id.instance_id).collect(),
             };
             push(&mut v, !required_ids.is_empty(), f);
             return v;
@@ -398,6 +407,7 @@ mod tests {
         );
         assert!(v.fatal.is_empty());
         assert_eq!(v.warnings.len(), 1);
+        assert_eq!(v.warned_instances(), vec![a.instance_id]);
         let none_fail = policy(vec![], OtherWriters::Fail);
         for phase in [Phase::Prepare, Phase::Snapshot] {
             for inventory in [&[][..], std::slice::from_ref(&a)] {

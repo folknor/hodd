@@ -1,15 +1,19 @@
 //! Directory-layout helpers shared by the local backend and the cache: strict listing,
-//! directory syncs and removal of stale temporary files.
+//! shard directory creation and removal of stale temporary files. Directory syncs live
+//! in `durable`.
 
 use std::{
+    ffi::OsStr,
     fs::{self, DirEntry},
     io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
+use log::warn;
+
 #[cfg(any(target_os = "linux", windows))]
-use log::{debug, warn};
+use {log::debug, std::ffi::OsString};
 
 #[cfg(any(target_os = "linux", windows, test))]
 use crate::backend::TEMP_INFIX;
@@ -205,7 +209,7 @@ pub(crate) fn ensure_shard_dir(dir: &Path) -> RusticResult<()> {
 /// # Errors
 ///
 /// * If `dir` could not be listed.
-pub(crate) fn has_entry_named(dir: &Path, name: &std::ffi::OsStr) -> RusticResult<bool> {
+pub(crate) fn has_entry_named(dir: &Path, name: &OsStr) -> RusticResult<bool> {
     let rd = fs::read_dir(dir)
         .map_err(|err| io_err("Failed to list the directory `{path}`.", dir, err))?;
     Ok(entries(dir, rd)?.iter().any(|e| e.file_name() == name))
@@ -281,29 +285,7 @@ fn list_flat(
     Ok(())
 }
 
-/// Syncs `dir` itself, so the directory entries created or renamed in it survive a crash.
-///
-/// On Windows this does nothing. A file's rename is made durable by the write-through
-/// rename that publishes it (`durable`), but Windows documents no flush for a directory
-/// handle, so a newly created directory's own entry is not made durable by anything
-/// (an open limitation).
-///
-/// # Errors
-///
-/// * If the directory could not be opened or synced.
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
-pub(crate) fn sync_dir(dir: &Path) -> RusticResult<()> {
-    #[cfg(unix)]
-    {
-        crate::durable::sync_dir(dir)
-            .map_err(|err| io_err("Failed to sync the directory `{path}` to disk.", dir, err))?;
-    }
-    #[cfg(not(unix))]
-    {
-        _ = dir;
-    }
-    Ok(())
-}
+pub(crate) const CACHEDIR_TAG_TEMP_PREFIX: &str = ".CACHEDIR.TAG.tmp-";
 
 /// Age after which a temporary file in the cache is taken to be left by a killed writer.
 pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_hours(24);
@@ -345,24 +327,27 @@ struct CleanupDir {
 #[cfg(target_os = "linux")]
 impl CleanupDir {
     fn root(path: &Path) -> io::Result<Self> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = std::path::absolute(parent)?;
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = Self::open(libc::AT_FDCWD, parent.as_os_str(), 0)?;
-        parent.child(name)
+        let path = std::path::absolute(path)?;
+        let handle = Self::open(libc::AT_FDCWD, path.as_os_str(), 0)?;
+        Ok(Self { path, handle })
     }
 
-    fn child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+    fn child(&self, name: &OsStr) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
-        Self::open(self.handle.as_raw_fd(), name, libc::RESOLVE_NO_XDEV)
+        let handle = Self::open(self.handle.as_raw_fd(), name, libc::RESOLVE_NO_XDEV)?;
+        Ok(Self {
+            path: self.path.join(name),
+            handle,
+        })
     }
 
     // Linux resolves the entire path without links. Below the cache base it also
-    // refuses mount crossings, including bind mounts on the same device. Listing
-    // and unlinking use the opened directory even if its original name changes.
+    // refuses mount crossings, including bind mounts on the same device. Plain
+    // openat with O_NOFOLLOW cannot enforce the mount boundary. Listing and
+    // unlinking use the opened directory even if its original name changes.
     #[allow(unsafe_code)]
-    fn open(dir: std::os::fd::RawFd, name: &std::ffi::OsStr, resolve: u64) -> io::Result<Self> {
+    fn open(dir: std::os::fd::RawFd, name: &OsStr, resolve: u64) -> io::Result<fs::File> {
         use std::{ffi::CString, os::fd::FromRawFd};
 
         let name = CString::new(name.as_encoded_bytes())?;
@@ -386,17 +371,126 @@ impl CleanupDir {
         }
         let raw = i32::try_from(fd).map_err(io::Error::other)?;
         // SAFETY: A successful openat2 returns a new owned file descriptor.
-        let handle = unsafe { fs::File::from_raw_fd(raw) };
-        Ok(Self {
-            path: PathBuf::from(format!("/proc/self/fd/{raw}")),
-            handle,
-        })
+        Ok(unsafe { fs::File::from_raw_fd(raw) })
+    }
+
+    #[allow(unsafe_code)]
+    fn names(&self) -> io::Result<Vec<OsString>> {
+        use std::{
+            ffi::CStr,
+            os::{fd::AsRawFd, unix::ffi::OsStringExt},
+        };
+
+        // SAFETY: The directory descriptor is live and "." is a valid C string.
+        let fd = unsafe {
+            libc::openat(
+                self.handle.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly opened directory descriptor. On success the
+        // stream takes ownership. On failure we still own the descriptor.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: fdopendir failed, leaving fd open and owned here.
+            _ = unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        let mut names = Vec::new();
+        let result = loop {
+            // SAFETY: The stream is live and local. Clear this thread's errno
+            // so a null result can distinguish end of stream from a read error.
+            let entry = unsafe {
+                *libc::__errno_location() = 0;
+                #[cfg(target_env = "gnu")]
+                let entry = libc::readdir64(stream);
+                #[cfg(not(target_env = "gnu"))]
+                let entry = libc::readdir(stream);
+                entry
+            };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                break if err.raw_os_error() == Some(0) {
+                    Ok(names)
+                } else {
+                    Err(err)
+                };
+            }
+            // SAFETY: A successful readdir returns a NUL-terminated name valid
+            // until the next call on this stream. Copy it before advancing.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsString::from_vec(name.to_vec()));
+            }
+        };
+        // SAFETY: The stream is still owned here. closedir also closes its fd.
+        let closed = unsafe { libc::closedir(stream) };
+        if closed < 0 && result.is_ok() {
+            return Err(io::Error::last_os_error());
+        }
+        result
+    }
+
+    #[allow(unsafe_code)]
+    fn metadata(&self, name: &OsStr) -> io::Result<fs::Metadata> {
+        use std::{
+            ffi::CString,
+            os::fd::{AsRawFd, FromRawFd},
+        };
+
+        let name = CString::new(name.as_encoded_bytes())?;
+        // SAFETY: The descriptor is live and name is a single C string component.
+        let fd = unsafe {
+            libc::openat(
+                self.handle.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: A successful openat returns a new owned descriptor.
+        unsafe { fs::File::from_raw_fd(fd) }.metadata()
+    }
+
+    #[allow(unsafe_code)]
+    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        use std::{ffi::CString, os::fd::AsRawFd};
+
+        let name = CString::new(name.as_encoded_bytes())?;
+        // SAFETY: The descriptor is live and name is a single C string component.
+        // A replaced entry can only be unlinked inside this same directory.
+        if unsafe { libc::unlinkat(self.handle.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
 #[cfg(windows)]
 impl CleanupDir {
-    fn child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+    fn root(path: &Path) -> io::Result<Vec<Self>> {
+        let path = std::path::absolute(path)?;
+        #[expect(
+            clippy::needless_collect,
+            reason = "ancestor traversal must start at the drive root"
+        )]
+        let ancestors: Vec<_> = path.ancestors().collect();
+        ancestors
+            .into_iter()
+            .rev()
+            .filter(|p| p.has_root())
+            .map(|p| Self::open(p.to_path_buf()))
+            .collect()
+    }
+
+    fn child(&self, name: &OsStr) -> io::Result<Self> {
         Self::open(self.path.join(name))
     }
 
@@ -422,114 +516,182 @@ impl CleanupDir {
             _handle: handle,
         })
     }
-}
 
-/// Best-effort eviction of stale regular temporary files in cache shards.
-/// A cache writer stalled beyond the cutoff can lose its temporary file. The
-/// store copy is unaffected. Skip eviction when safe traversal is unavailable.
-pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
-    #[cfg(target_os = "linux")]
-    if let Ok(root) = CleanupDir::root(root) {
-        remove_stale_in_root(&root, max_age);
+    fn names(&self) -> io::Result<Vec<OsString>> {
+        Ok(fs::read_dir(&self.path)?
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry.file_name()),
+                Err(err) => {
+                    Self::warn_error("list", &self.path, &err);
+                    None
+                }
+            })
+            .collect())
     }
-    #[cfg(windows)]
-    {
-        let Ok(root) = std::path::absolute(root) else {
-            return;
-        };
-        #[expect(
-            clippy::needless_collect,
-            reason = "ancestor traversal must start at the drive root"
-        )]
-        let ancestors: Vec<_> = root.ancestors().collect();
-        let Ok(dirs) = ancestors
-            .into_iter()
-            .rev()
-            .filter(|p| p.has_root())
-            .map(|p| CleanupDir::open(p.to_path_buf()))
-            .collect::<io::Result<Vec<_>>>()
-        else {
-            return;
-        };
-        if let Some(root) = dirs.last() {
-            remove_stale_in_root(root, max_age);
-        }
+
+    fn metadata(&self, name: &OsStr) -> io::Result<fs::Metadata> {
+        fs::symlink_metadata(self.path.join(name))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = (root, max_age);
+
+    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        fs::remove_file(self.path.join(name))
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn remove_stale_in_root(root: &CleanupDir, max_age: Duration) {
-    // A local repository has a flat config file. This also covers an alias
-    // established above the cache base or a cache path that names the store directly.
-    if !matches!(
-        fs::symlink_metadata(root.path.join(FileType::CONFIG_NAME)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound
-    ) {
-        return;
+impl CleanupDir {
+    fn is_not_repository(&self) -> bool {
+        let name = OsStr::new(FileType::CONFIG_NAME);
+        match self.metadata(name) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => {
+                Self::warn_error("query", &self.path.join(name), &err);
+                false
+            }
+            Ok(_) => false,
+        }
     }
-    let warn_err = |what: &str, path: &Path, err: &io::Error| {
+
+    fn listed_names(&self) -> Vec<OsString> {
+        self.names().unwrap_or_else(|err| {
+            warn!("cache: cannot list {}: {err}", self.path.display());
+            Vec::new()
+        })
+    }
+
+    fn warn_error(what: &str, path: &Path, err: &io::Error) {
         if err.kind() != io::ErrorKind::NotFound {
             warn!("cache: cannot {what} {}: {err}", path.display());
         }
-    };
-    let read = |path: &Path| match fs::read_dir(path) {
-        Ok(rd) => rd
-            .filter_map(|e| e.inspect_err(|err| warn_err("list", path, err)).ok())
-            .collect(),
-        Err(err) => {
-            warn_err("list", path, &err);
-            Vec::new()
+    }
+
+    fn remove_stale_files(
+        &self,
+        now: SystemTime,
+        max_age: Duration,
+        matches_name: impl Fn(&str) -> bool,
+    ) {
+        for name in self.listed_names() {
+            if !name.to_str().is_some_and(&matches_name) {
+                continue;
+            }
+            let path = self.path.join(&name);
+            let mtime = match self.metadata(&name) {
+                Ok(meta) if meta.is_file() && !is_link(&meta) => meta.modified(),
+                Ok(_) => continue,
+                Err(err) => Err(err),
+            };
+            let mtime = match mtime {
+                Ok(mtime) => mtime,
+                Err(err) => {
+                    Self::warn_error("query", &path, &err);
+                    continue;
+                }
+            };
+            if now.duration_since(mtime).unwrap_or_default() < max_age {
+                continue;
+            }
+            match self.remove_file(&name) {
+                Ok(()) => debug!("cache: removed stale {}", path.display()),
+                Err(err) => Self::warn_error("remove", &path, &err),
+            }
         }
-    };
+    }
+}
+
+/// Best-effort eviction of stale tag temporaries at the cache base and stale
+/// file temporaries in this repository's cache shards. A writer stalled beyond
+/// the cutoff can lose its temporary. The store copy is unaffected. Linux
+/// requires openat2 and Windows requires the ancestor handles to deny write
+/// and delete sharing. Other platforms skip eviction.
+pub(crate) fn remove_stale_cache_temps(root: &Path, max_age: Duration) {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let Some(base) = root.parent() else {
+            warn!(
+                "cache: skipping stale temporary cleanup for {}: missing cache base",
+                root.display()
+            );
+            return;
+        };
+        let pinned = match CleanupDir::root(base) {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                warn!(
+                    "cache: skipping stale temporary cleanup at {}: {err}",
+                    base.display()
+                );
+                return;
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let base = &pinned;
+        #[cfg(windows)]
+        let Some(base) = pinned.last() else {
+            warn!(
+                "cache: skipping stale temporary cleanup for {}: missing rooted ancestor",
+                root.display()
+            );
+            return;
+        };
+        if let Some(name) = root.file_name() {
+            remove_stale_in_root(base, name, max_age);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = max_age;
+        warn!(
+            "cache: skipping stale temporary cleanup for {}: unsupported platform",
+            root.display()
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn remove_stale_in_root(base: &CleanupDir, name: &OsStr, max_age: Duration) {
+    // A local repository has a flat config file. Refuse to sweep such a
+    // directory whether it is configured as the base or as a repository cache.
+    if !base.is_not_repository() {
+        return;
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "temp age is file mtime against the wall clock, the only clock mtimes share"
     )]
     let now = SystemTime::now();
+    let root = match base.child(name) {
+        Ok(root) => root,
+        Err(err) => {
+            warn!(
+                "cache: skipping stale shard cleanup at {}: {err}",
+                base.path.join(name).display()
+            );
+            return;
+        }
+    };
+    if !root.is_not_repository() {
+        return;
+    }
+    base.remove_stale_files(now, max_age, |name| {
+        crate::durable::is_temp_name(name, CACHEDIR_TAG_TEMP_PREFIX)
+    });
     for tpe in crate::ALL_FILE_TYPES {
-        let Ok(tdir) = root.child(tpe.dirname().as_ref()) else {
-            continue;
-        };
-        for shard in read(&tdir.path) {
-            let name = shard.file_name();
-            if !name.to_str().is_some_and(is_shard_name) {
+        let dirname = tpe.dirname();
+        let tdir = match root.child(dirname.as_ref()) {
+            Ok(tdir) => tdir,
+            Err(err) => {
+                CleanupDir::warn_error("open", &root.path.join(dirname), &err);
                 continue;
             }
-            let Ok(shard) = tdir.child(&name) else {
+        };
+        for shard in tdir.listed_names() {
+            if !shard.to_str().is_some_and(is_shard_name) {
                 continue;
-            };
-            for entry in read(&shard.path) {
-                if !entry.file_name().to_str().is_some_and(is_cache_temp_name) {
-                    continue;
-                }
-                let path = entry.path();
-                // Does not follow a link: a link is not a file here.
-                let meta = match entry.metadata() {
-                    Ok(meta) => meta,
-                    Err(err) => {
-                        warn_err("query", &path, &err);
-                        continue;
-                    }
-                };
-                if !meta.is_file() || is_link(&meta) {
-                    continue;
-                }
-                let age = match meta.modified() {
-                    Ok(mtime) => now.duration_since(mtime).unwrap_or_default(),
-                    Err(err) => {
-                        warn_err("query", &path, &err);
-                        continue;
-                    }
-                };
-                if age < max_age {
-                    continue;
-                }
-                match fs::remove_file(&path) {
-                    Ok(()) => debug!("cache: removed stale {}", path.display()),
-                    Err(err) => warn_err("remove", &path, &err),
-                }
+            }
+            match tdir.child(&shard) {
+                Ok(shard) => shard.remove_stale_files(now, max_age, is_cache_temp_name),
+                Err(err) => CleanupDir::warn_error("open", &tdir.path.join(&shard), &err),
             }
         }
     }
@@ -617,23 +779,80 @@ mod tests {
     #[test]
     fn only_stale_cache_temps_are_removed() -> anyhow::Result<()> {
         let tmp = hodd_test_fixture::TestDir::new()?;
-        let shard = tmp.path().join("index").join("aa");
-        fs::create_dir_all(&shard).unwrap();
+        let root = tmp.path().join("repo");
+        let shard = root.join("index").join("aa");
+        fs::create_dir_all(&shard)?;
         let file = shard.join(hex('a'));
         let leftover = shard.join(format!("{}-tmp-xyz", hex('a')));
         let other = shard.join("other-tmp-xyz");
-        for p in [&file, &leftover, &other] {
-            fs::write(p, b"1").unwrap();
+        let tag_name = format!("{CACHEDIR_TAG_TEMP_PREFIX}{}", "a".repeat(32));
+        let tag_leftover = tmp.path().join(&tag_name);
+        let misplaced_tag_temp = shard.join(&tag_name);
+        let tag = tmp.path().join("CACHEDIR.TAG");
+        let wrong_case = tmp
+            .path()
+            .join(format!("{CACHEDIR_TAG_TEMP_PREFIX}{}", "C".repeat(32)));
+        let wrong_suffix = tmp.path().join(format!("{tag_name}0"));
+        let tag_dir = tmp
+            .path()
+            .join(format!("{CACHEDIR_TAG_TEMP_PREFIX}{}", "b".repeat(32)));
+        fs::create_dir(&tag_dir)?;
+        let kept = [
+            file,
+            other,
+            misplaced_tag_temp,
+            tag,
+            wrong_case,
+            wrong_suffix,
+        ];
+        for p in kept.iter().chain([&leftover, &tag_leftover]) {
+            fs::write(p, b"1")?;
         }
-        remove_stale_cache_temps(tmp.path(), STALE_TEMP_AGE);
-        assert!(
-            leftover.exists(),
-            "a fresh temporary file may belong to a live writer"
-        );
-        remove_stale_cache_temps(tmp.path(), Duration::ZERO);
+        remove_stale_cache_temps(&root, STALE_TEMP_AGE);
+        assert!(leftover.exists());
+        assert!(tag_leftover.exists());
+        remove_stale_cache_temps(&root, Duration::ZERO);
         assert!(!leftover.exists());
-        assert!(file.exists());
-        assert!(other.exists());
+        assert!(!tag_leftover.exists());
+        assert!(tag_dir.is_dir());
+        for p in kept {
+            assert!(p.exists(), "removed {}", p.display());
+        }
+
+        fs::write(tmp.path().join(FileType::CONFIG_NAME), b"repository")?;
+        fs::write(&tag_leftover, b"1")?;
+        remove_stale_cache_temps(&root, Duration::ZERO);
+        assert!(tag_leftover.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_cache_cleanup_uses_the_pinned_base_after_rename() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let base = dir.path().join("cache");
+        let moved = dir.path().join("moved");
+        let repo = Path::new("repo");
+        let name = repo.as_os_str();
+        let tag_temp = format!("{CACHEDIR_TAG_TEMP_PREFIX}{}", "a".repeat(32));
+        let shard = repo.join("index").join("aa");
+        let file_temp = shard.join(format!("{}-tmp-xyz", hex('a')));
+
+        fs::create_dir_all(base.join(&shard))?;
+        fs::write(base.join(&tag_temp), b"killed writer")?;
+        fs::write(base.join(&file_temp), b"killed writer")?;
+        let pinned = CleanupDir::root(&base)?;
+        fs::rename(&base, &moved)?;
+        fs::create_dir_all(base.join(&shard))?;
+        fs::write(base.join(&tag_temp), b"replacement")?;
+        fs::write(base.join(&file_temp), b"replacement")?;
+
+        remove_stale_in_root(&pinned, name, Duration::ZERO);
+
+        assert!(!moved.join(&tag_temp).exists());
+        assert!(!moved.join(&file_temp).exists());
+        assert_eq!(fs::read(base.join(&tag_temp))?, b"replacement");
+        assert_eq!(fs::read(base.join(&file_temp))?, b"replacement");
         Ok(())
     }
 
@@ -655,8 +874,11 @@ mod tests {
         remove_stale_cache_temps(&alias, Duration::ZERO);
         assert!(temp.exists());
 
-        let cache = dir.path().join("cache");
-        fs::create_dir(&cache)?;
+        let base = dir.path().join("cache");
+        let cache = base.join("repo");
+        fs::create_dir_all(&cache)?;
+        let tag_link = base.join(format!("{CACHEDIR_TAG_TEMP_PREFIX}{}", "a".repeat(32)));
+        symlink(&temp, &tag_link)?;
         symlink(&data, RepoLayout::Cache.type_dir(&cache, FileType::Pack))?;
         let index = RepoLayout::Cache.type_dir(&cache, FileType::Index);
         fs::create_dir(&index)?;
@@ -670,6 +892,7 @@ mod tests {
         remove_stale_cache_temps(&cache, Duration::ZERO);
         assert_eq!(fs::read(&temp)?, b"writer");
         assert!(fs::symlink_metadata(&file_link)?.file_type().is_symlink());
+        assert!(fs::symlink_metadata(&tag_link)?.file_type().is_symlink());
 
         fs::write(store.join(FileType::CONFIG_NAME), b"repository")?;
         remove_stale_cache_temps(&store, Duration::ZERO);

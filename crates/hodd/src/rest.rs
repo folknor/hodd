@@ -1604,6 +1604,10 @@ mod tests {
     }
 
     /// Chooses a reply from the request line. A missing reply closes the connection.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server thread: a thread that cannot start fails the test"
+    )]
     fn serve_with(
         mut reply_to: impl FnMut(&str) -> Option<String> + Send + 'static,
     ) -> (String, mpsc::Receiver<Vec<String>>) {

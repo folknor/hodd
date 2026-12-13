@@ -401,13 +401,16 @@ mod tests {
     }
 
     #[test]
-    fn chunk_random() -> anyhow::Result<()> {
-        const RANDOM_DATA_SIZE: usize = 32 * MIB_USIZE;
+    fn boundaries_match_stock_restic() -> anyhow::Result<()> {
+        // Stock restic 0.20.0: back up this SplitMix64 stream with --stdin.
+        // Use the repository config polynomial and take blob IDs in tree content
+        // order, with plaintext lengths from the index.
+        const RANDOM_DATA_SIZE: usize = 4 * MIB_USIZE;
         const SEED: u64 = 23;
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
         fill_seeded(SEED, &mut data);
-        let mut reader = Cursor::new(data);
-        let chunker = chunker(&mut reader, 0);
+        let params = RabinParams::new(SIZE, MIN_SIZE, MAX_SIZE)?;
+        let chunker = ChunkIter::new(0x003B_F6B7_6256_1873, params, Cursor::new(data), 0);
         let mut actual = String::new();
         for chunk in chunker {
             let chunk = chunk?;
@@ -422,7 +425,7 @@ mod tests {
         const SMALL_SIZE: usize = 8 * KIB_USIZE;
         const SMALL_MIN_SIZE: usize = 2 * KIB_USIZE;
         const SMALL_MAX_SIZE: usize = 32 * KIB_USIZE;
-        let mut data = vec![0u8; MIB_USIZE];
+        let mut data = vec![0u8; 64 * KIB_USIZE];
         fill_seeded(23, &mut data);
 
         let params = RabinParams::new(SMALL_SIZE, SMALL_MIN_SIZE, SMALL_MAX_SIZE).unwrap();

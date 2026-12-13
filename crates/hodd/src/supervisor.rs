@@ -71,7 +71,9 @@ fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) ->
                     // Reaches status as a worker warning; the run outcome still depends
                     // on what the worker reported before this.
                     _ = send(Msg::Warning {
-                        message: format!("reading worker output failed: {e}"),
+                        message: format!(
+                            "reading worker output failed: {e}; its report is incomplete"
+                        ),
                     });
                     return false;
                 }
@@ -226,7 +228,7 @@ impl From<Result<ChildGone, Unconfirmed>> for Worker {
 
 /// What the supervisor knows once the worker is gone or given up on.
 #[derive(Debug, Clone, Copy, Default)]
-struct WorkerOutcome {
+struct WorkerOutcome<'a> {
     /// The supervisor stopped it (deadline, Ctrl-C).
     stop: Option<Stop>,
     /// Ctrl-C was seen by the end of supervision.
@@ -240,23 +242,23 @@ struct WorkerOutcome {
     report_complete: bool,
     /// A `fatal` message was received.
     fatal: bool,
-    has_result: bool,
+    result: Option<&'a WorkerResult>,
 }
 
 /// How a run ends after the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
+enum Ending<'a> {
     Stopped(Stop),
     Failed(Exit),
     NoReport(Exit),
     /// The final result decides quality and exit.
-    Reported,
+    Reported(&'a WorkerResult),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Settled {
+struct Settled<'a> {
     commit: Commit,
-    ending: Ending,
+    ending: Ending<'a>,
     /// A committed snapshot whose report is missing or failed: quality is partial.
     partial: bool,
 }
@@ -265,7 +267,7 @@ struct Settled {
 /// `committed`; `not` needs proof that no snapshot can exist, which is a dry run, or a
 /// whole, decoded report without `started` (the worker sends it before the archive and
 /// stops if it cannot); everything else is `unknown`.
-fn settle(o: &WorkerOutcome) -> Settled {
+fn settle<'a>(o: &WorkerOutcome<'a>) -> Settled<'a> {
     let commit = if o.committed {
         Commit::Committed
     } else if o.dry_run || (!o.started && o.report_complete) {
@@ -278,7 +280,7 @@ fn settle(o: &WorkerOutcome) -> Settled {
     // sees the flag; without a final report that is an interrupt too.
     let stop = o
         .stop
-        .or((o.interrupted && !o.has_result).then_some(Stop::Interrupt));
+        .or((o.interrupted && o.result.is_none()).then_some(Stop::Interrupt));
     let (ending, partial) = if let Some(stop) = stop {
         (Ending::Stopped(stop), false)
     } else if o.fatal {
@@ -287,14 +289,15 @@ fn settle(o: &WorkerOutcome) -> Settled {
         } else {
             (Ending::Failed(Exit::Fatal), false)
         }
-    } else if !o.has_result {
-        if committed {
-            (Ending::NoReport(Exit::Partial), true)
-        } else {
-            (Ending::NoReport(Exit::Fatal), false)
-        }
+    } else if let Some(result) = o.result {
+        // The final result carries the summary and artifact checks that determine
+        // quality. A damaged stream can lose diagnostics or commit evidence, so
+        // report integrity is diagnosed separately and still limits proof of no commit.
+        (Ending::Reported(result), false)
+    } else if committed {
+        (Ending::NoReport(Exit::Partial), true)
     } else {
-        (Ending::Reported, false)
+        (Ending::NoReport(Exit::Fatal), false)
     };
     Settled {
         commit,
@@ -871,6 +874,8 @@ impl Run<'_> {
         if self.manifest_failed {
             tags.push(MANIFEST_FAILURE_TAG.to_string());
         }
+        // Config validation refuses reserved tags through `protocol::tags::is_reserved`;
+        // this filter only keeps `hodd` from being listed twice.
         tags.extend(cfg.tags.iter().filter(|t| *t != HODD_TAG).cloned());
         // `backup_inner` finishes the run before `main` when the host lookup failed.
         let Some(host) = self.host.clone() else {
@@ -920,7 +925,8 @@ impl Run<'_> {
     /// failure stops the run.
     fn excludes(&mut self) -> Result<ValidatedExcludes, Exit> {
         let mut rules = self.cfg.excludes.rules().clone();
-        rules.host_paths = crate::platform::exclude_host_paths();
+        rules.host_paths =
+            crate::platform::exclude_host_paths(|warning| self.diagnostics.warn(warning));
         // Off Windows there are no host directories and nothing to warn about.
         if cfg!(windows) {
             for warning in lost_host_patterns(&rules) {
@@ -941,7 +947,9 @@ impl Run<'_> {
     }
 
     fn add_files_not_to_backup(&mut self, rules: &mut hodd_source::ExcludeRules) {
-        let values = match crate::platform::files_not_to_backup() {
+        let values = match crate::platform::files_not_to_backup(|warning| {
+            self.diagnostics.warn(warning);
+        }) {
             Ok(v) => v,
             Err(e) => {
                 self.diagnostics
@@ -1257,6 +1265,9 @@ impl Run<'_> {
             // or after-success hook. One that arrives after the backup's ending is settled
             // skips those still to come but leaves the exit as it is. Always-after hooks
             // run regardless, within the bounds below cut by any console close.
+            // Both skip paths require a latched interrupt. For before-snapshot hooks,
+            // main checks that flag again before starting VSS or the worker, so a
+            // skipped manifest cannot reach commit.
             let skipped = |me: &mut Self| {
                 let why = if interrupt::close_deadline().is_some() {
                     "the console is closing"
@@ -1346,21 +1357,62 @@ impl Run<'_> {
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
             let mut child = crate::platform::spawn_worker(
                 &exe,
+                &crate::hooks::worker_environment(),
                 #[cfg(not(windows))]
                 &reap,
             )
             .map_err(|e| (e.error, Worker::from(e.gone)))?;
-            // The relay runs before the job is sent, so nothing the worker writes to
-            // stderr waits on a reader that is not there yet.
-            let relay = start_relay(child.take_stderr());
             let Some(stdin) = child.take_stdin() else {
-                drop(encoded);
                 return Err((
                     io::Error::other("worker stdin was not piped"),
                     Worker::from(child.stop(&reap)),
                 ));
             };
-            let (tx, rx) = mpsc::channel();
+            let Some(stdout) = child.take_stdout() else {
+                return Err((
+                    io::Error::other("worker stdout was not piped"),
+                    Worker::from(child.stop(&reap)),
+                ));
+            };
+            Ok((child, stdin, stdout, encoded))
+        };
+        // Fail closed: only evidence moves this on.
+        self.worker = Worker::Unconfirmed;
+        let start_io = || {
+            let (mut child, stdin, stdout, encoded) = spawn()?;
+            // Start the stderr relay and stdout reader before sending the job. The
+            // worker needs the job to commit, so reader startup can still fail safely.
+            let relay = start_relay(child.take_stderr());
+            // Bounded: a full queue stops the reader, which stops the worker at its next write.
+            let (tx, rx) = mpsc::sync_channel(QUEUE);
+            let (finished_tx, finished_rx) = mpsc::channel();
+            let reader_output = Arc::clone(&output);
+            let reader = match thread::Builder::new().spawn(move || {
+                struct NotifyOnDrop(Arc<Wake>);
+                impl Drop for NotifyOnDrop {
+                    fn drop(&mut self) {
+                        self.0.notify();
+                    }
+                }
+
+                // The completion sender also drops before the wakeup if the reader panics.
+                let wake = NotifyOnDrop(reader_output);
+                let finished_tx = finished_tx;
+                let clean = read_worker_output(BufReader::new(stdout), |msg| {
+                    let sent = tx.send(msg).is_ok();
+                    wake.0.notify();
+                    sent
+                });
+                _ = finished_tx.send(clean);
+            }) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    let error = io::Error::new(e.kind(), format!("starting output reader: {e}"));
+                    return Err((error, Worker::from(child.stop(&reap))));
+                }
+            };
+
+            let (tx, handoff) = mpsc::channel();
             let wake = Arc::clone(&output);
             // Killing the worker closes its read end and releases a blocked write.
             // The supervisor must keep its deadline and reap bounds even if exit
@@ -1370,13 +1422,13 @@ impl Run<'_> {
                 _ = tx.send(result);
                 wake.notify();
             }) {
-                return Err((e, Worker::from(child.stop(&reap))));
+                drop(rx);
+                let error = io::Error::new(e.kind(), format!("starting job writer: {e}"));
+                return Err((error, Worker::from(child.stop(&reap))));
             }
-            Ok((child, rx, relay))
+            Ok((child, handoff, relay, rx, finished_rx, reader))
         };
-        // Fail closed: only evidence moves this on.
-        self.worker = Worker::Unconfirmed;
-        let (mut child, handoff, relay) = match spawn() {
+        let (child, handoff, relay, rx, finished_rx, reader) = match start_io() {
             Ok(started) => started,
             Err((e, worker)) => {
                 self.diagnostics.error(format!("starting worker: {e}"));
@@ -1388,29 +1440,6 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        let stdout = child.take_stdout().expect("piped");
-        // Bounded: a full queue stops the reader, which stops the worker at its next write.
-        let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let reader_output = Arc::clone(&output);
-        let reader = thread::spawn(move || {
-            struct NotifyOnDrop(Arc<Wake>);
-            impl Drop for NotifyOnDrop {
-                fn drop(&mut self) {
-                    self.0.notify();
-                }
-            }
-
-            // The completion sender also drops before the wakeup if the reader panics.
-            let wake = NotifyOnDrop(reader_output);
-            let finished_tx = finished_tx;
-            let clean = read_worker_output(BufReader::new(stdout), |msg| {
-                let sent = tx.send(msg).is_ok();
-                wake.0.notify();
-                sent
-            });
-            _ = finished_tx.send(clean);
-        });
 
         let mut started = false;
         let mut fatal = false;
@@ -1463,7 +1492,12 @@ impl Run<'_> {
                         report_complete = reader.join().is_ok() && clean;
                         break;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.diagnostics.warn(
+                            "the worker output reader ended early; its report is incomplete".into(),
+                        );
+                        break;
+                    }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
                 let Ok(remaining) = join_by.live().remaining(Instant::now()) else {
@@ -1474,11 +1508,15 @@ impl Run<'_> {
                     break;
                 };
                 if let Err(err) = crate::platform::wait_for_output(&output, remaining) {
-                    self.diagnostics
-                        .error(format!("waiting for worker output: {err}"));
+                    self.diagnostics.error(format!(
+                        "waiting for worker output: {err}; its report is incomplete"
+                    ));
                     break;
                 }
             }
+        } else {
+            self.diagnostics
+                .warn("worker exit was unconfirmed; its report is incomplete".into());
         }
         // After a join the queue has no producer and holds at most `QUEUE` messages, so
         // this empties it. Otherwise the reader may still be running: what it has not
@@ -1508,13 +1546,13 @@ impl Run<'_> {
             committed: self.commit == Commit::Committed,
             report_complete,
             fatal,
-            has_result: self.result.is_some(),
+            result: self.result.as_ref(),
         });
         self.commit = settled.commit;
         if settled.partial {
             self.quality = Some(Quality::Partial);
         }
-        match settled.ending {
+        let r = match settled.ending {
             Ending::Stopped(Stop::Deadline) => {
                 self.diagnostics.stopped(format!(
                     "worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
@@ -1541,9 +1579,8 @@ impl Run<'_> {
                     .error(format!("worker ended{after} without a report ({outcome})"));
                 return exit;
             }
-            Ending::Reported => {}
-        }
-        let r = self.result.as_ref().expect("settled as reported");
+            Ending::Reported(result) => result,
+        };
         self.parent_id.clone_from(&r.parent_id);
         // The worker does not log the warnings it returns; recording them logs them.
         for warning in &r.warnings {
@@ -2129,7 +2166,7 @@ mod tests {
     }
 
     /// A worker that exited on its own and was read to the end.
-    fn exited() -> WorkerOutcome {
+    fn exited<'a>() -> WorkerOutcome<'a> {
         WorkerOutcome {
             report_complete: true,
             ..WorkerOutcome::default()
@@ -2231,6 +2268,22 @@ mod tests {
     }
 
     #[test]
+    fn damaged_report_keeps_the_result_and_commit_evidence() {
+        let result = WorkerResult {
+            snapshot_id: Some("snapshot".into()),
+            ..WorkerResult::default()
+        };
+        let s = settle(&WorkerOutcome {
+            committed: true,
+            result: Some(&result),
+            ..WorkerOutcome::default()
+        });
+        assert_eq!(s.commit, Commit::Committed);
+        assert_eq!(s.ending, Ending::Reported(&result));
+        assert!(!s.partial);
+    }
+
+    #[test]
     fn stops_and_interrupts() {
         assert_eq!(
             settle(&WorkerOutcome {
@@ -2241,7 +2294,9 @@ mod tests {
             .ending,
             Ending::Stopped(Stop::Interrupt)
         );
-        // Ctrl-C reached the worker too: interrupt unless it finished its report.
+        // The supervisor saw Ctrl-C and the worker exited on its own (on Windows it
+        // shares the console and gets the event; on Unix it leads its own process
+        // group and does not): interrupt unless it finished its report.
         let interrupted = WorkerOutcome {
             interrupted: true,
             ..exited()
@@ -2250,13 +2305,14 @@ mod tests {
             settle(&interrupted).ending,
             Ending::Stopped(Stop::Interrupt)
         );
+        let result = WorkerResult::default();
         assert_eq!(
             settle(&WorkerOutcome {
-                has_result: true,
+                result: Some(&result),
                 ..interrupted
             })
             .ending,
-            Ending::Reported
+            Ending::Reported(&result)
         );
         assert_eq!(settle(&exited()).ending, Ending::NoReport(Exit::Fatal));
     }

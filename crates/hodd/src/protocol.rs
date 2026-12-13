@@ -88,6 +88,12 @@ pub(crate) mod tags {
     pub fn run_id_of(tag: &str) -> Option<&str> {
         tag.strip_prefix(RUN_TAG_PREFIX)
     }
+
+    /// Tags that config must reject because they carry run metadata. The plain
+    /// `hodd` marker is harmless in config and the supervisor drops the duplicate.
+    pub fn is_reserved(tag: &str) -> bool {
+        tag == MANIFEST_FAILURE_TAG || run_id_of(tag).is_some()
+    }
 }
 
 /// The repository master key the supervisor's open recovered, wiped when dropped and

@@ -107,8 +107,8 @@ pub struct Seams {
 /// Reads every seam once, at process start, before any command does work. A bad value
 /// in any of them refuses the whole invocation, whichever command it would have reached,
 /// so a seam a run never consults (fake VSS under `vss = "off"`, say) is still reported.
-/// The worker child is the same driver binary with the same environment, so it reads
-/// them again for itself.
+/// The worker child is the same driver binary but inherits only the worker seams
+/// (`hooks::worker_environment`), so it reads those again for itself and sees no VSS seams.
 pub fn read() -> Result<Seams, String> {
     if !DRIVER {
         return Ok(Seams::default());

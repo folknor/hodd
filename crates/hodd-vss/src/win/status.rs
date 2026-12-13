@@ -2,7 +2,7 @@
 
 use windows_core::{BSTR, GUID, HRESULT};
 
-use super::com::{Budget, check, hres, run_async};
+use super::com::{Budget, hres, run_async};
 use super::sys::*;
 use crate::error::{Error, ErrorKind};
 use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
@@ -58,18 +58,16 @@ pub(crate) fn inventory(
         IVssBackupComponents::FreeWriterMetadata,
         || {
             let mut count = 0u32;
-            budget.check("GetWriterMetadataCount")?;
             // SAFETY: valid out pointer.
-            check("GetWriterMetadataCount", unsafe {
+            budget.call("GetWriterMetadataCount", || unsafe {
                 c.GetWriterMetadataCount(&mut count)
             })?;
             let mut out = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let mut instance = GUID::zeroed();
                 let mut examine: Option<IVssExamineWriterMetadata> = None;
-                budget.check("GetWriterMetadata")?;
                 // SAFETY: valid out pointers.
-                check("GetWriterMetadata", unsafe {
+                budget.call("GetWriterMetadata", || unsafe {
                     c.GetWriterMetadata(i, &mut instance, &mut examine)
                 })?;
                 // Skipping this slot would also hide the writer from phase checks.
@@ -80,9 +78,8 @@ pub(crate) fn inventory(
                 })?;
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let (mut usage, mut source) = (0, 0);
-                budget.check("GetIdentity")?;
                 // SAFETY: valid out pointers; `examine` released at end of scope.
-                check("GetIdentity", unsafe {
+                budget.call("GetIdentity", || unsafe {
                     examine.GetIdentity(&mut inst, &mut class, &mut name, &mut usage, &mut source)
                 })?;
                 out.push(WriterIdentity {
@@ -124,9 +121,8 @@ fn gather(
         IVssBackupComponents::FreeWriterStatus,
         || {
             let mut count = 0u32;
-            budget.check("GetWriterStatusCount")?;
             // SAFETY: valid out pointer.
-            check("GetWriterStatusCount", unsafe {
+            budget.call("GetWriterStatusCount", || unsafe {
                 c.GetWriterStatusCount(&mut count)
             })?;
             let mut out = Vec::with_capacity(count as usize);
@@ -134,9 +130,8 @@ fn gather(
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let mut state: VSS_WRITER_STATE = 0;
                 let mut failure = HRESULT(0);
-                budget.check("GetWriterStatus")?;
                 // SAFETY: valid out pointers.
-                check("GetWriterStatus", unsafe {
+                budget.call("GetWriterStatus", || unsafe {
                     c.GetWriterStatus(
                         i,
                         &mut inst,

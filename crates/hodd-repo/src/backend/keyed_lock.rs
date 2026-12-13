@@ -78,6 +78,10 @@ impl<K: Eq + Hash> Drop for KeyedGuard<'_, K> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test threads: a thread that cannot start fails the test, which is what a panic does"
+)]
 mod tests {
     use std::{
         sync::{

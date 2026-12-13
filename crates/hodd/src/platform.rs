@@ -141,13 +141,15 @@ pub fn spawn_contained(cmd: &mut Command, reap: &Reap) -> Result<ContainedChild,
 }
 
 // Only the Command-based path can fail adoption after a child has started.
+/// Starts `exe worker` with exactly `env` as its environment (the caller's allowlist).
 pub fn spawn_worker(
     exe: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
     #[cfg(not(windows))] reap: &Reap,
 ) -> Result<ContainedChild, SpawnError> {
     #[cfg(windows)]
     {
-        win::spawn_worker(exe).map_err(|error| SpawnError {
+        win::spawn_worker(exe, env).map_err(|error| SpawnError {
             error,
             gone: Ok(ChildGone(())),
         })
@@ -157,6 +159,8 @@ pub fn spawn_worker(
         use std::process::Stdio;
         let mut cmd = Command::new(exe);
         cmd.arg("worker")
+            .env_clear()
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -706,8 +710,7 @@ impl Group {
     fn disarm(&mut self) {}
 }
 
-/// Privileges are a Windows concept. Off Windows there is nothing to enable, so no name
-/// is reported as failed.
+/// Privileges are a Windows concept. Off Windows there are no failures to report.
 #[cfg(not(windows))]
 pub fn enable_privileges(names: &[String]) -> Vec<String> {
     let _ = names;
@@ -716,13 +719,13 @@ pub fn enable_privileges(names: &[String]) -> Vec<String> {
 
 /// The raw `REG_MULTI_SZ` values of `FilesNotToBackup`. None off Windows.
 #[cfg(not(windows))]
-pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
+pub fn files_not_to_backup(_warn: impl FnMut(String)) -> std::io::Result<Vec<Vec<u16>>> {
     Ok(Vec::new())
 }
 
 /// The host directories host-rooted exclusions hang off. None off Windows.
 #[cfg(not(windows))]
-pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
+pub fn exclude_host_paths(_warn: impl FnMut(String)) -> hodd_source::ExcludeHostPaths {
     hodd_source::ExcludeHostPaths::default()
 }
 
@@ -731,6 +734,60 @@ pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
 pub fn machine_folders(windows_directory: Option<&str>) -> hodd_source::fntb::MachineFolders {
     let _ = windows_directory;
     hodd_source::fntb::MachineFolders::default()
+}
+
+/// Expands only Windows directory variables in a ProfileImagePath template.
+#[cfg(any(windows, test))]
+fn expand_profile_path(template: &str, windows_directory: Option<&str>) -> anyhow::Result<String> {
+    use hodd_source::fntb::{MachineFolders, expand_env};
+
+    expand_env(template, |name| {
+        let value = if name.eq_ignore_ascii_case("SystemDrive") {
+            windows_directory.and_then(MachineFolders::system_drive_of)
+        } else if name.eq_ignore_ascii_case("SystemRoot") || name.eq_ignore_ascii_case("windir") {
+            windows_directory.map(str::to_owned)
+        } else {
+            anyhow::bail!("unsupported profile path variable %{name}%");
+        };
+        value.ok_or_else(|| anyhow::anyhow!("profile path variable %{name}% is unavailable"))
+    })
+}
+
+#[cfg(test)]
+mod profile_path_tests {
+    use super::expand_profile_path;
+
+    #[test]
+    fn expands_windows_variables_from_the_supplied_directory() -> anyhow::Result<()> {
+        let windows = Some(r"D:\Windows");
+        assert_eq!(
+            expand_profile_path(r"%sYsTeMdRiVe%\Users\Alice", windows)?,
+            r"D:\Users\Alice"
+        );
+        for name in ["SystemRoot", "windir"] {
+            assert_eq!(
+                expand_profile_path(&format!(r"%{name}%\Profiles\Alice"), windows)?,
+                r"D:\Windows\Profiles\Alice"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_or_unavailable_variables() {
+        assert!(expand_profile_path(r"%USERPROFILE%\Alice", Some(r"D:\Windows")).is_err());
+        assert!(expand_profile_path(r"%SystemDrive%\Users\Alice", None).is_err());
+        assert!(expand_profile_path(r"%SystemDrive%\Users\Alice", Some("Windows")).is_err());
+    }
+
+    #[test]
+    fn preserves_literal_percent_signs_without_a_windows_directory() -> anyhow::Result<()> {
+        assert_eq!(
+            expand_profile_path(r"E:\Profiles\Alice%%100%", None)?,
+            r"E:\Profiles\Alice%100%"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -900,9 +957,16 @@ mod win {
         Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
     }
 
-    pub(super) fn spawn_worker(exe: &Path) -> io::Result<super::ContainedChild> {
+    pub(super) fn spawn_worker(
+        exe: &Path,
+        env: &[(OsString, OsString)],
+    ) -> io::Result<super::ContainedChild> {
         let application = wide_string(exe.as_os_str())?;
         let command = command_line(exe.as_os_str(), [OsStr::new("worker")])?;
+        let environment = environment_block(
+            env.iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
+        )?;
         // The supervisor uses separate threads for the job and output, so neither
         // stream needs overlapped I/O.
         let (stdin_read, stdin) = io::pipe()?;
@@ -911,7 +975,7 @@ mod win {
         let mut child = spawn_in_job(
             &application,
             command,
-            None,
+            Some(&environment),
             None,
             [
                 stdin_read.as_raw_handle(),
@@ -936,24 +1000,10 @@ mod win {
         stderr: &File,
     ) -> io::Result<super::ContainedChild> {
         let (application, command) = hook_command_line(cmd)?;
-        let mut vars: Vec<_> = cmd
-            .get_envs()
-            .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .collect();
-        // The hook allowlist and context variable names are all ASCII.
-        vars.sort_unstable_by_key(|(key, _)| key.to_ascii_uppercase());
-        let mut environment = Vec::new();
-        for (key, value) in vars {
-            let mut entry = wide_string(key)?;
-            entry.pop();
-            environment.extend(entry);
-            environment.push(u16::from(b'='));
-            environment.extend(wide_string(value)?);
-        }
-        if environment.is_empty() {
-            environment.push(0);
-        }
-        environment.push(0);
+        let environment = environment_block(
+            cmd.get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )?;
         let cwd = cmd.get_current_dir().map(user_path).transpose()?;
         let stdin = File::open(r"\\.\NUL")?;
         // A console hook starts without hodd's console, so a Ctrl-C or close event on it
@@ -972,6 +1022,30 @@ mod win {
             ],
             CREATE_NO_WINDOW,
         )
+    }
+
+    /// A `CREATE_UNICODE_ENVIRONMENT` block: entries sorted case-insensitively as
+    /// Windows expects, each NUL-terminated, the block ended by one more NUL. An empty
+    /// block is two NULs. The hook and worker allowlists and the hook context variable
+    /// names are all ASCII, so ASCII case folding sorts them correctly.
+    fn environment_block<'a>(
+        vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+    ) -> io::Result<Vec<u16>> {
+        let mut vars: Vec<_> = vars.into_iter().collect();
+        vars.sort_unstable_by_key(|(key, _)| key.to_ascii_uppercase());
+        let mut environment = Vec::new();
+        for (key, value) in vars {
+            let mut entry = wide_string(key)?;
+            entry.pop();
+            environment.extend(entry);
+            environment.push(u16::from(b'='));
+            environment.extend(wide_string(value)?);
+        }
+        if environment.is_empty() {
+            environment.push(0);
+        }
+        environment.push(0);
+        Ok(environment)
     }
 
     fn wide_string(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -1371,8 +1445,13 @@ mod win {
     }
 
     /// Enables the named privileges (`SeBackupPrivilege`, ...) in the process token.
-    /// Returns the names that could not be enabled.
+    /// Returns descriptions of failures for the worker's warning.
+    // Windows runtime behavior, including successful calls with unassigned privileges,
+    // is unproven here.
     pub fn enable_privileges(names: &[String]) -> Vec<String> {
+        if names.is_empty() {
+            return Vec::new();
+        }
         let mut token: HANDLE = std::ptr::null_mut();
         // SAFETY: pseudo handle of the current process; `token` receives a handle.
         if unsafe {
@@ -1383,7 +1462,8 @@ mod win {
             )
         } == 0
         {
-            return names.to_vec();
+            let error = io::Error::last_os_error();
+            return vec![format!("{} (OpenProcessToken: {error})", names.join(", "))];
         }
         let mut failed = Vec::new();
         for name in names {
@@ -1395,7 +1475,8 @@ mod win {
             // SAFETY: NUL-terminated name, valid out-pointer.
             if unsafe { LookupPrivilegeValueW(std::ptr::null(), wide.as_ptr(), &raw mut luid) } == 0
             {
-                failed.push(name.clone());
+                let error = io::Error::last_os_error();
+                failed.push(format!("{name} (LookupPrivilegeValueW: {error})"));
                 continue;
             }
             let tp = TOKEN_PRIVILEGES {
@@ -1417,8 +1498,15 @@ mod win {
                 )
             };
             // SAFETY: reads the thread's last error right after the call.
-            if ok == 0 || unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
-                failed.push(name.clone());
+            let status = unsafe { GetLastError() };
+            if ok == 0 {
+                let error = io::Error::from_raw_os_error(status.cast_signed());
+                failed.push(format!("{name} (AdjustTokenPrivileges: {error})"));
+            } else if status == ERROR_NOT_ALL_ASSIGNED {
+                let error = io::Error::from_raw_os_error(status.cast_signed());
+                failed.push(format!(
+                    "{name} (privilege absent from process token: {error})"
+                ));
             }
         }
         // SAFETY: owned token handle.
@@ -1429,10 +1517,10 @@ mod win {
     /// Every value under
     /// `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToBackup` whose type is
     /// `REG_MULTI_SZ` (or `REG_SZ` / `REG_EXPAND_SZ`, read the same way), as raw UTF-16.
-    /// A missing key is no entries.
-    pub fn files_not_to_backup() -> std::io::Result<Vec<Vec<u16>>> {
+    /// A missing key is no entries. Values above the read limit are skipped with a warning.
+    pub fn files_not_to_backup(mut warn: impl FnMut(String)) -> std::io::Result<Vec<Vec<u16>>> {
         use windows_sys::Win32::Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+            ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
         };
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey,
@@ -1453,6 +1541,7 @@ mod win {
         if r != ERROR_SUCCESS {
             return Err(std::io::Error::from_raw_os_error(r.cast_signed()));
         }
+        const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
         let mut out = Vec::new();
         let mut result = Ok(());
         for index in 0u32.. {
@@ -1477,8 +1566,8 @@ mod win {
                         &raw mut data_len,
                     )
                 };
-                if r == windows_sys::Win32::Foundation::ERROR_MORE_DATA && data.len() < (16 << 20) {
-                    data.resize(data.len() * 4, 0);
+                if r == ERROR_MORE_DATA && data.len() < MAX_VALUE_BYTES {
+                    data.resize((data.len() * 4).min(MAX_VALUE_BYTES), 0);
                     continue;
                 }
                 if r == ERROR_SUCCESS && matches!(kind, REG_MULTI_SZ | REG_SZ | REG_EXPAND_SZ) {
@@ -1491,6 +1580,15 @@ mod win {
             if r == ERROR_NO_MORE_ITEMS {
                 break;
             }
+            // The name buffer is sized for the registry limit. At the data cap,
+            // skip this index. Windows enumeration after an oversized value is
+            // unproven here.
+            if r == ERROR_MORE_DATA {
+                warn(format!(
+                    "skipping FilesNotToBackup value at index {index}: exceeds 16 MiB"
+                ));
+                continue;
+            }
             if r != ERROR_SUCCESS {
                 result = Err(std::io::Error::from_raw_os_error(r.cast_signed()));
                 break;
@@ -1501,15 +1599,24 @@ mod win {
         result.map(|()| out)
     }
 
-    /// The machine Windows directory, the default profiles directory (the expanded
-    /// `ProfileList\ProfilesDirectory` value) and the expanded `ProfileImagePath` of every
-    /// registered SID entry under `ProfileList`. A value that cannot be read is left out;
-    /// hodd-source keeps only local drive-absolute directories.
-    pub fn exclude_host_paths() -> hodd_source::ExcludeHostPaths {
+    /// Discovers each host directory independently so a failed read leaves the other
+    /// exclusion anchors available.
+    pub fn exclude_host_paths(mut warn: impl FnMut(String)) -> hodd_source::ExcludeHostPaths {
+        use windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles;
+
+        let system_root = system_windows_directory()
+            .map_err(|error| warn(format!("reading the system Windows directory: {error}")))
+            .ok();
+        // UserProfiles is the fixed, machine-wide profiles folder. The shell's result
+        // for a relocated folder and an overridden SystemDrive is unproven on Windows here.
+        let profiles_directory = known_folder(&FOLDERID_UserProfiles)
+            .map_err(|error| warn(format!("reading FOLDERID_UserProfiles: {error}")))
+            .ok();
+        let profile_image_paths = profile_image_paths(system_root.as_deref(), warn);
         hodd_source::ExcludeHostPaths {
-            system_root: system_windows_directory(),
-            profiles_directory: profile_list_value(PROFILE_LIST, "ProfilesDirectory"),
-            profile_image_paths: profile_image_paths(),
+            system_root,
+            profiles_directory,
+            profile_image_paths,
         }
     }
 
@@ -1522,18 +1629,23 @@ mod win {
         use windows_sys::Win32::UI::Shell::{
             FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
         };
+        let read_folder = |id: &windows_sys::core::GUID, name: &str| {
+            known_folder(id)
+                .map_err(|error| log::warn!("reading {name}: {error}"))
+                .ok()
+        };
         hodd_source::fntb::MachineFolders {
             system_drive: windows_directory
                 .and_then(hodd_source::fntb::MachineFolders::system_drive_of),
-            program_data: known_folder(&FOLDERID_ProgramData),
-            program_files: known_folder(&FOLDERID_ProgramFiles),
-            program_files_x86: known_folder(&FOLDERID_ProgramFilesX86),
+            program_data: read_folder(&FOLDERID_ProgramData, "FOLDERID_ProgramData"),
+            program_files: read_folder(&FOLDERID_ProgramFiles, "FOLDERID_ProgramFiles"),
+            program_files_x86: read_folder(&FOLDERID_ProgramFilesX86, "FOLDERID_ProgramFilesX86"),
         }
     }
 
     /// The configured path of a known folder, without checking that it exists: an
     /// exclusion must still apply to a snapshot holding a folder the live volume lost.
-    fn known_folder(id: &windows_sys::core::GUID) -> Option<String> {
+    fn known_folder(id: &windows_sys::core::GUID) -> anyhow::Result<String> {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
 
@@ -1547,22 +1659,34 @@ mod win {
                 &raw mut path,
             )
         };
-        let out = (hr >= 0 && !path.is_null()).then(|| {
+        let out = if hr < 0 {
+            Err(anyhow::anyhow!(
+                "SHGetKnownFolderPath returned HRESULT 0x{:08x}",
+                hr.cast_unsigned()
+            ))
+        } else if path.is_null() {
+            Err(anyhow::anyhow!("SHGetKnownFolderPath returned a null path"))
+        } else {
             // SAFETY: on success `path` is a NUL-terminated string the call allocated.
             let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
             // SAFETY: `len` characters precede the NUL.
-            String::from_utf16(unsafe { std::slice::from_raw_parts(path, len) }).ok()
-        });
+            String::from_utf16(unsafe { std::slice::from_raw_parts(path, len) })
+                .map_err(anyhow::Error::from)
+        };
         // SAFETY: the call's allocation (or null) is freed once, on every outcome.
         unsafe { CoTaskMemFree(path.cast()) };
-        out.flatten()
+        out
     }
 
     const PROFILE_LIST: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
 
-    /// `ProfileImagePath` of each subkey of `ProfileList`. An unreadable key is no entries.
-    fn profile_image_paths() -> Vec<String> {
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    /// Reads each discovered ProfileImagePath, preserving successful reads when a
+    /// subkey disappears or a value is malformed. Registry behavior is unproven here.
+    fn profile_image_paths(
+        windows_directory: Option<&str>,
+        mut warn: impl FnMut(String),
+    ) -> Vec<String> {
+        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
             HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
         };
@@ -1573,6 +1697,8 @@ mod win {
         let r =
             unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &raw mut key) };
         if r != ERROR_SUCCESS {
+            let error = io::Error::from_raw_os_error(r.cast_signed());
+            warn(format!("opening HKLM\\{PROFILE_LIST}: {error}"));
             return Vec::new();
         }
         let mut sids = Vec::new();
@@ -1593,12 +1719,23 @@ mod win {
                     std::ptr::null_mut(),
                 )
             };
-            // ERROR_NO_MORE_ITEMS ends the list; another error ends it early.
-            if r != ERROR_SUCCESS {
+            if r == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if let Ok(sid) = String::from_utf16(&name[..(len as usize).min(name.len())]) {
-                sids.push(sid);
+            if r != ERROR_SUCCESS {
+                // An enumeration failure can apply to the whole key. Keep the subkeys
+                // already found and report where enumeration stopped.
+                let error = io::Error::from_raw_os_error(r.cast_signed());
+                warn(format!(
+                    "enumerating HKLM\\{PROFILE_LIST} at index {index}: {error}"
+                ));
+                break;
+            }
+            match String::from_utf16(&name[..len as usize]) {
+                Ok(sid) => sids.push(sid),
+                Err(error) => warn(format!(
+                    "decoding subkey of HKLM\\{PROFILE_LIST} at index {index}: {error}"
+                )),
             }
         }
         // SAFETY: key opened above, closed once.
@@ -1606,69 +1743,78 @@ mod win {
         let mut out = Vec::new();
         for sid in sids {
             let subkey = format!("{PROFILE_LIST}\\{sid}");
-            if let Some(path) = profile_list_value(&subkey, "ProfileImagePath")
-                && !out.contains(&path)
-            {
-                out.push(path);
+            match profile_list_value(&subkey, windows_directory) {
+                Ok(path) if !out.contains(&path) => out.push(path),
+                Ok(_) => {}
+                Err(error) => warn(format!("reading HKLM\\{subkey}\\ProfileImagePath: {error}")),
             }
         }
         out
     }
 
-    fn system_windows_directory() -> Option<String> {
+    fn system_windows_directory() -> anyhow::Result<String> {
         use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
         let mut buf = vec![0u16; 260];
         loop {
-            let size = u32::try_from(buf.len()).ok()?;
+            let size = u32::try_from(buf.len())?;
             // SAFETY: the buffer holds `size` characters.
             let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), size) } as usize;
             if n == 0 {
-                return None;
+                return Err(io::Error::last_os_error().into());
             }
             if n < buf.len() {
-                return String::from_utf16(&buf[..n]).ok();
+                return Ok(String::from_utf16(&buf[..n])?);
             }
             // Too small: `n` is the required size including the NUL.
             buf.resize(n, 0);
         }
     }
 
-    /// A string value under `HKLM\<subkey>`, with `REG_EXPAND_SZ` expanded.
-    fn profile_list_value(subkey: &str, value: &str) -> Option<String> {
+    /// Reads the stored type and text so only REG_EXPAND_SZ is treated as a template.
+    fn profile_list_value(subkey: &str, windows_directory: Option<&str>) -> anyhow::Result<String> {
         use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
         use windows_sys::Win32::System::Registry::{
-            HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+            HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+            RegGetValueW,
         };
 
         let key: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
-        let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = "ProfileImagePath".encode_utf16().chain([0]).collect();
         let mut buf = vec![0u16; 512];
         loop {
-            let mut bytes = u32::try_from(buf.len() * 2).ok()?;
-            // SAFETY: NUL-terminated names, a buffer of `bytes` bytes. Without RRF_NOEXPAND
-            // a REG_EXPAND_SZ value is expanded and accepted as REG_SZ.
+            let mut bytes = u32::try_from(buf.len() * 2)?;
+            let mut kind = 0;
+            // SAFETY: NUL-terminated names and valid output pointers. RRF_NOEXPAND
+            // suppresses Win32's automatic expansion of REG_EXPAND_SZ, which is
+            // explicitly accepted alongside REG_SZ. This registry call is unproven here.
             let r = unsafe {
                 RegGetValueW(
                     HKEY_LOCAL_MACHINE,
                     key.as_ptr(),
                     value.as_ptr(),
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
+                    RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ,
+                    &raw mut kind,
                     buf.as_mut_ptr().cast(),
                     &raw mut bytes,
                 )
             };
             if r == ERROR_MORE_DATA && buf.len() < 32_768 {
-                buf.resize((bytes as usize).div_ceil(2).max(buf.len() * 2), 0);
+                let required = (bytes as usize).div_ceil(2).max(buf.len() * 2);
+                buf.resize(required.min(32_768), 0);
                 continue;
             }
             if r != ERROR_SUCCESS {
-                return None;
+                return Err(io::Error::from_raw_os_error(r.cast_signed()).into());
             }
-            let chars = &buf[..(bytes as usize / 2).min(buf.len())];
+            let chars = &buf[..bytes as usize / 2];
             let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-            return String::from_utf16(&chars[..end]).ok();
+            let path = String::from_utf16(&chars[..end])?;
+            return if kind == REG_EXPAND_SZ {
+                super::expand_profile_path(&path, windows_directory)
+            } else {
+                Ok(path)
+            };
         }
     }
 }

@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use windows_core::GUID;
 
+use super::Ready;
 use super::com::{Budget, ComGuard, WaitOutcome, hres, run_async, security};
-use super::requester::{self, Created};
+use super::requester;
 use super::status::{check_status, guid};
 use super::sys::*;
 use crate::error::{CleanupIssue, Error, ErrorKind};
@@ -97,14 +98,14 @@ fn delete_set(
 ) -> (DeletionOutcome, Option<CleanupIssue>) {
     let mut deleted = 0i32;
     let mut nondeleted = GUID::zeroed();
-    // SAFETY: out pointers derived from &mut (the binding declares them `*const`).
+    // SAFETY: writable out pointers. The binding currently coerces them to `*const`.
     let hr = unsafe {
         c.DeleteSnapshots(
             session.set_id,
             VSS_OBJECT_SNAPSHOT_SET,
             true,
-            (&raw mut deleted).cast_const(),
-            (&raw mut nondeleted).cast_const(),
+            &raw mut deleted,
+            &raw mut nondeleted,
         )
     };
     if hr.is_ok() {
@@ -118,7 +119,7 @@ fn delete_set(
         && !session.snapshot_ids.is_empty()
         && session.snapshot_ids.iter().all(|&id| {
             matches!(
-                requester::snapshot_properties(c, id),
+                requester::snapshot_properties(c, id, None),
                 Err(Error {
                     kind: ErrorKind::Com { hr, .. },
                     ..
@@ -252,11 +253,11 @@ fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
 /// handle goes away before handoff or before sending a command, the worker logs
 /// teardown issues directly. Actual COM teardown on these abandonment paths
 /// remains unverified on Windows.
-pub(crate) fn run(
+pub(super) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
-    ready: &SyncSender<Result<Created, Error>>,
+    ready: &SyncSender<Ready>,
     commands: &Receiver<Command>,
 ) {
     let mut warnings = Vec::new();
@@ -272,18 +273,18 @@ pub(crate) fn run(
     let _com = match setup {
         Ok(com) => com,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Ready(Some(Err(e))));
             return;
         }
     };
     let (mut session, created) = match requester::create(roots, opts, budget, warnings) {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Ready(Some(Err(e))));
             return;
         }
     };
-    if ready.send(Ok(created)).is_err() {
+    if ready.send(Ready(Some(Ok(created)))).is_err() {
         for issue in session.teardown() {
             log::warn!("VSS cleanup: {issue}");
         }

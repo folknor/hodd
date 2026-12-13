@@ -355,7 +355,11 @@ fn check_config(
     // Resolve host-rooted preset patterns as a backup on this host would, so the
     // exclude report matches the real run.
     let mut rules = cfg.excludes.rules().clone();
-    rules.host_paths = crate::platform::exclude_host_paths();
+    rules.host_paths = crate::platform::exclude_host_paths(|warning| {
+        if !machine_output {
+            log::warn!("{warning}");
+        }
+    });
     if cfg!(windows) && !machine_output {
         for warning in crate::supervisor::lost_host_patterns(&rules) {
             log::warn!("{warning}");

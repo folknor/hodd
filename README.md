@@ -61,8 +61,10 @@ event-log = true
 
 A backup path that is itself a symlink, junction or volume mount is not followed: the run
 records it as an error, so configure the target path instead. A user glob may not end in a
-path separator; write `D:\Timpex\Temp`, not `D:\Timpex\Temp\`, to exclude a directory and
-everything under it.
+path separator: to exclude a directory and everything under it, write the TOML string
+`'D:\Timpex\Temp'`, without the final backslash of `'D:\Timpex\Temp\'`. Glob wildcards
+count encoded bytes, not characters. A Windows filename holding a lone surrogate keeps
+its WTF-8 bytes during matching.
 
 The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. By default it
 selects the online user databases, excluding database snapshots and the four system
@@ -108,8 +110,9 @@ Keep a copy of the repository password off the server. Without it the backups ca
 read. `password set` refuses an empty password, surrounding whitespace and a leading UTF-8
 BOM, so the password you typed is the one the repository uses. To restore with restic, put
 that exact password in a UTF-8 file and pass it with `--password-file`. On Windows, create
-the password file's directory beforehand if the file must survive a crash right after
-`password set`: hodd creates a missing directory but cannot make that creation durable.
+the password file's directory and the status file's directory beforehand if a file hodd
+writes there must survive a crash right after it is written: hodd creates a missing
+directory but cannot make that creation durable.
 
 ## Schedule
 

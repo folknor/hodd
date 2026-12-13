@@ -83,7 +83,7 @@ pub enum Command {
         #[arg(long, conflicts_with = "test_paths")]
         task_time_limit: bool,
         /// Override the runtime used to calculate the task limit (at least the configured max-runtime).
-        #[arg(long, requires = "task_time_limit", value_parser = crate::units::parse_duration)]
+        #[arg(long, requires = "task_time_limit", value_parser = parse_task_max_runtime)]
         task_max_runtime: Option<Duration>,
         /// Print the Application event log source name on a single line.
         #[arg(long, conflicts_with_all = ["test_paths", "task_time_limit"])]
@@ -140,6 +140,14 @@ fn parse_max_age(value: &str) -> anyhow::Result<SignedDuration> {
     )?)?)
 }
 
+fn parse_task_max_runtime(value: &str) -> anyhow::Result<Duration> {
+    let runtime = crate::units::parse_duration(value)?;
+    if i32::try_from(crate::supervisor::task_time_limit_minutes(runtime)).is_err() {
+        anyhow::bail!("--task-max-runtime exceeds the supported task time limit");
+    }
+    Ok(runtime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +157,35 @@ mod tests {
         let value = "18446744073709551615s";
         assert!(crate::units::parse_duration(value).is_ok());
         assert!(parse_max_age(value).is_err());
+    }
+
+    #[test]
+    fn task_max_runtime_uses_the_registered_task_limit_bound() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "hodd",
+            "check-config",
+            "--task-time-limit",
+            "--task-max-runtime",
+            "6h",
+        ])?;
+        assert!(matches!(
+            cli.command,
+            Command::CheckConfig {
+                task_max_runtime: Some(runtime),
+                ..
+            } if runtime == Duration::from_secs(6 * 3600)
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "hodd",
+                "check-config",
+                "--task-time-limit",
+                "--task-max-runtime",
+                "18446744073709551615s",
+            ])
+            .is_err()
+        );
+        Ok(())
     }
 }

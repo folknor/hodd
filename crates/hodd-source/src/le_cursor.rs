@@ -54,81 +54,17 @@ impl<'a> LeCursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{dirinfo, reparse, winattrs};
+    use super::LeCursor;
 
     #[test]
-    fn record_bounds_hold_across_payload_lengths() -> anyhow::Result<()> {
-        for len in 1usize..=128 {
-            let wide_bytes = u16::try_from(len * 2)?;
-            let name = vec![u16::from(b'x'); len];
-
-            let mut dir = vec![0; dirinfo::FILE_NAME];
-            dir[dirinfo::FILE_NAME_LENGTH..][..4]
-                .copy_from_slice(&u32::from(wide_bytes).to_le_bytes());
-            dir.extend(name.iter().flat_map(|c| c.to_le_bytes()));
-            assert_eq!(dirinfo::tests::parse_names(&dir), Some(vec![name.clone()]));
-            for end in 0..dir.len() {
-                assert!(dirinfo::tests::parse_names(&dir[..end]).is_none());
-            }
-
-            let mut link = Vec::new();
-            link.extend_from_slice(&0xA000_0003u32.to_le_bytes());
-            link.extend_from_slice(&(8 + wide_bytes).to_le_bytes());
-            link.extend_from_slice(&0u16.to_le_bytes()); // Reserved.
-            link.extend_from_slice(&0u16.to_le_bytes()); // Substitute name offset.
-            link.extend_from_slice(&wide_bytes.to_le_bytes());
-            link.extend_from_slice(&wide_bytes.to_le_bytes()); // Empty print name at end.
-            link.extend_from_slice(&0u16.to_le_bytes());
-            link.extend(name.iter().flat_map(|c| c.to_le_bytes()));
-            let parsed =
-                reparse::parse_link(&link).ok_or_else(|| anyhow::anyhow!("link must parse"))?;
-            assert_eq!(parsed.target, name);
-            assert!(!parsed.is_volume_mount);
-            for end in 0..link.len() {
-                assert!(reparse::parse_link(&link[..end]).is_none());
-            }
-
-            let mut ea = vec![0; 5]; // Last record, flags unset.
-            ea.push(1); // One-byte name.
-            ea.extend_from_slice(&u16::try_from(len)?.to_le_bytes());
-            ea.extend_from_slice(b"X\0");
-            ea.resize(ea.len() + len, 0x55);
-            assert_eq!(
-                winattrs::parse_full_ea(&ea),
-                Some(vec![("X".into(), vec![0x55; len])])
-            );
-            for end in 1..ea.len() {
-                assert!(winattrs::parse_full_ea(&ea[..end]).is_none());
-            }
-
-            let dir_last = dir.clone();
-            let ea_last = ea.clone();
-            let dir_end = dir.len();
-            let ea_end = ea.len();
-            dir.extend_from_slice(&dir_last);
-            ea.extend_from_slice(&ea_last);
-
-            dir[..4].copy_from_slice(&u32::try_from(dir_end)?.to_le_bytes());
-            ea[..4].copy_from_slice(&u32::try_from(ea_end)?.to_le_bytes());
-            assert_eq!(
-                dirinfo::tests::parse_names(&dir),
-                Some(vec![name.clone(), name])
-            );
-            assert_eq!(
-                winattrs::parse_full_ea(&ea)
-                    .ok_or_else(|| anyhow::anyhow!("ea must parse"))?
-                    .len(),
-                2
-            );
-
-            // The next record can be valid in isolation and still overlap its predecessor.
-            dir.remove(dir_end - 1);
-            ea.remove(ea_end - 1);
-            dir[..4].copy_from_slice(&u32::try_from(dir_end - 1)?.to_le_bytes());
-            ea[..4].copy_from_slice(&u32::try_from(ea_end - 1)?.to_le_bytes());
-            assert!(dirinfo::tests::parse_names(&dir).is_none());
-            assert!(winattrs::parse_full_ea(&ea).is_none());
-        }
-        Ok(())
+    fn record_offset_must_skip_consumed_bytes_and_leave_input() {
+        let bytes = [0x34, 0x12, 0xcc, 0x78, 0x56];
+        let mut cursor = LeCursor::new(&bytes);
+        assert_eq!(cursor.u16(), Some(0x1234));
+        assert_eq!(cursor.take(usize::MAX), None);
+        assert_eq!(cursor.next_record(1), None);
+        assert_eq!(cursor.next_record(2), Some(&bytes[2..]));
+        assert_eq!(cursor.next_record(3), Some(&bytes[3..]));
+        assert_eq!(cursor.next_record(bytes.len()), None);
     }
 }

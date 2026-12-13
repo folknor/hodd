@@ -2,183 +2,202 @@
 //! runs against the release binaries in `interop-bin/` (located by
 //! `hodd_test_fixture::interop`); a missing binary fails the test. Fetch them with
 //! `scripts/fetch-interop-bins.sh`.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::fs;
-use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, sleep};
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result};
-use hodd_test_fixture::interop::{self, Restic};
-use serde_json::Value;
-
-struct Server {
-    child: Child,
-    _log_dir: hodd_test_fixture::TestDir,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        _ = self.child.kill();
-        _ = self.child.wait();
-    }
-}
-
-fn start_server(data: &Path) -> Result<(Server, String)> {
-    let log_dir = hodd_test_fixture::TestDir::new()?;
-    let log = log_dir.path().join("rest-server.log");
-    let child = Command::new(interop::rest_server()?)
-        .env_clear()
-        .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
-        .arg("--path")
-        .arg(data)
-        .stderr(Stdio::from(fs::File::create_new(&log)?))
-        .spawn()?;
-    let mut server = Server {
-        child,
-        _log_dir: log_dir,
-    };
-    let t = Instant::now();
-    loop {
-        let output = fs::read_to_string(&log)?;
-        if let Some(status) = server.child.try_wait()? {
-            panic!("rest-server exited with {status}: {output}");
-        }
-        // The pinned release logs the bound address after creating the listener.
-        if let Some(addr) = output
-            .lines()
-            .find_map(|line| line.strip_prefix("start server on "))
-            .and_then(|addr| addr.parse::<SocketAddrV4>().ok())
-        {
-            return Ok((server, format!("rest:http://{addr}/repo/")));
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "rest-server did not report its listener: {output}"
-        );
-        sleep(Duration::from_millis(50));
-    }
-}
-
-fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
-    Restic::new(repo, pw)
-        .and_then(|restic| restic.run(args))
-        .unwrap_or_else(|err| panic!("{err}"))
-}
-
-/// A TCP proxy in front of `upstream` that forwards everything, except that the reply to
-/// the first `POST /repo/snapshots/...` is swallowed and that connection closed: the server
-/// has stored the snapshot, the client never hears so.
-/// Returns the proxy port and a flag that is set once a reply was dropped.
-fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-    let port = listener.local_addr().expect("proxy address").port();
-    let dropped = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&dropped);
-    thread::spawn(move || {
-        for client in listener.incoming() {
-            let Ok(client) = client else { break };
-            let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
-                continue;
-            };
-            let armed = Arc::new(AtomicBool::new(false));
-            // client -> server, watching for the snapshot POST. HTTP/1.1 without
-            // pipelining: once a request is seen, the next server bytes answer it.
-            {
-                let (mut from, mut to) = (
-                    client.try_clone().expect("clone client"),
-                    server.try_clone().expect("clone server"),
-                );
-                let (armed, flag) = (Arc::clone(&armed), Arc::clone(&flag));
-                thread::spawn(move || {
-                    let mut window: Vec<u8> = Vec::new();
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = match from.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
-                        };
-                        window.extend_from_slice(&buf[..n]);
-                        if !flag.load(Ordering::SeqCst)
-                            && window
-                                .windows(SNAPSHOT_POST.len())
-                                .any(|w| w == SNAPSHOT_POST)
-                        {
-                            armed.store(true, Ordering::SeqCst);
-                        }
-                        let keep = window.len().saturating_sub(SNAPSHOT_POST.len());
-                        window.drain(..keep);
-                        if to.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    _ = to.shutdown(Shutdown::Write);
-                });
-            }
-            // server -> client, dropping the armed reply.
-            {
-                let (mut from, mut to) = (server, client);
-                let flag = Arc::clone(&flag);
-                thread::spawn(move || {
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = match from.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
-                        };
-                        if armed.load(Ordering::SeqCst) && !flag.swap(true, Ordering::SeqCst) {
-                            _ = to.shutdown(Shutdown::Both);
-                            _ = from.shutdown(Shutdown::Both);
-                            return;
-                        }
-                        if to.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    _ = to.shutdown(Shutdown::Write);
-                });
-            }
-        }
-    });
-    (port, dropped)
-}
-
-const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
-
-/// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
-/// append-only server (snapshots go through `write_bytes`, which has no readback, unlike
-/// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
-/// finds the run tag and reconciles it as committed.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
-fn lost_snapshot_reply_is_reconciled() -> Result<()> {
-    let dir = hodd_test_fixture::TestDir::new()?;
-    let d = dir.path();
-    fs::create_dir_all(d.join("server"))?;
-    fs::create_dir_all(d.join("data"))?;
-    fs::create_dir_all(d.join("state"))?;
-    fs::write(d.join("data/a.txt"), b"alpha")?;
-    fs::write(d.join("pw"), b"secret\n")?;
-    let (_server, url) = start_server(&d.join("server"))?;
-    restic(&url, &d.join("pw"), &["init"]);
-    let upstream: u16 = url
-        .trim_start_matches("rest:http://127.0.0.1:")
-        .split('/')
-        .next()
-        .context("no port in url")?
-        .parse()?;
-    let (proxy, dropped) = lossy_proxy(upstream);
+#[ignore = "stock restic interop assets are pinned for Linux x86_64 only"]
+fn stock_restic_interop_requires_linux_x86_64() {
+    panic!("stock restic interop assets are pinned for Linux x86_64 only");
+}
 
-    let config = d.join("state/hodd.toml");
-    fs::write(
-        &config,
-        format!(
-            r#"
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux {
+    use std::ffi::{CString, OsString};
+    use std::fs::{self, File, FileTimes, Permissions};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+    use std::process::{Child, Command, Output, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, sleep};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    use anyhow::{Context, Result};
+    use hodd_repo::{
+        ByteSize, ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        backends::LocalBackend,
+    };
+    use hodd_test_fixture::interop::{self, Restic};
+    use serde_json::Value;
+
+    struct Server {
+        child: Child,
+        _log_dir: hodd_test_fixture::TestDir,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            _ = self.child.kill();
+            _ = self.child.wait();
+        }
+    }
+
+    fn start_server(data: &Path) -> Result<(Server, String)> {
+        let log_dir = hodd_test_fixture::TestDir::new()?;
+        let log = log_dir.path().join("rest-server.log");
+        let child = Command::new(interop::rest_server()?)
+            .env_clear()
+            .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
+            .arg("--path")
+            .arg(data)
+            .stderr(Stdio::from(fs::File::create_new(&log)?))
+            .spawn()?;
+        let mut server = Server {
+            child,
+            _log_dir: log_dir,
+        };
+        let t = Instant::now();
+        loop {
+            let output = fs::read_to_string(&log)?;
+            if let Some(status) = server.child.try_wait()? {
+                panic!("rest-server exited with {status}: {output}");
+            }
+            // The pinned release logs the bound address after creating the listener.
+            if let Some(addr) = output
+                .lines()
+                .find_map(|line| line.strip_prefix("start server on "))
+                .and_then(|addr| addr.parse::<SocketAddrV4>().ok())
+            {
+                return Ok((server, format!("rest:http://{addr}/repo/")));
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "rest-server did not report its listener: {output}"
+            );
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
+        Restic::new(repo, pw)
+            .and_then(|restic| restic.run(args))
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// A TCP proxy in front of `upstream` that forwards everything, except that the reply to
+    /// the first `POST /repo/snapshots/...` is swallowed and that connection closed: the server
+    /// has stored the snapshot, the client never hears so.
+    /// Returns the proxy port and a flag that is set once a reply was dropped.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test proxy threads: a thread that cannot start fails the test"
+    )]
+    fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let port = listener.local_addr().expect("proxy address").port();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { break };
+                let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    continue;
+                };
+                let armed = Arc::new(AtomicBool::new(false));
+                // client -> server, watching for the snapshot POST. HTTP/1.1 without
+                // pipelining: once a request is seen, the next server bytes answer it.
+                {
+                    let (mut from, mut to) = (
+                        client.try_clone().expect("clone client"),
+                        server.try_clone().expect("clone server"),
+                    );
+                    let (armed, flag) = (Arc::clone(&armed), Arc::clone(&flag));
+                    thread::spawn(move || {
+                        let mut window: Vec<u8> = Vec::new();
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = match from.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            window.extend_from_slice(&buf[..n]);
+                            if !flag.load(Ordering::SeqCst)
+                                && window
+                                    .windows(SNAPSHOT_POST.len())
+                                    .any(|w| w == SNAPSHOT_POST)
+                            {
+                                armed.store(true, Ordering::SeqCst);
+                            }
+                            let keep = window.len().saturating_sub(SNAPSHOT_POST.len());
+                            window.drain(..keep);
+                            if to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+                // server -> client, dropping the armed reply.
+                {
+                    let (mut from, mut to) = (server, client);
+                    let flag = Arc::clone(&flag);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = match from.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            if armed.load(Ordering::SeqCst) && !flag.swap(true, Ordering::SeqCst) {
+                                _ = to.shutdown(Shutdown::Both);
+                                _ = from.shutdown(Shutdown::Both);
+                                return;
+                            }
+                            if to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+        (port, dropped)
+    }
+
+    const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
+
+    /// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
+    /// append-only server (snapshots go through `write_bytes`, which has no readback, unlike
+    /// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
+    /// finds the run tag and reconciles it as committed.
+    #[test]
+    fn lost_snapshot_reply_is_reconciled() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("server"))?;
+        fs::create_dir_all(d.join("data"))?;
+        fs::create_dir_all(d.join("state"))?;
+        fs::write(d.join("data/a.txt"), b"alpha")?;
+        fs::write(d.join("pw"), b"secret\n")?;
+        let (_server, url) = start_server(&d.join("server"))?;
+        restic(&url, &d.join("pw"), &["init"]);
+        let upstream: u16 = url
+            .trim_start_matches("rest:http://127.0.0.1:")
+            .split('/')
+            .next()
+            .context("no port in url")?
+            .parse()?;
+        let (proxy, dropped) = lossy_proxy(upstream);
+
+        let config = d.join("state/hodd.toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
 version = 1
 
 [repository]
@@ -191,99 +210,102 @@ host = "interop"
 paths = ["{data}"]
 vss = "off"
 "#,
-            pw = d.join("pw").display(),
-            data = d.join("data").display()
-        ),
-    )?;
-    let hodd = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
-            .env_clear()
-            .args(["backup", "--config"])
-            .arg(&config)
-            .output()
-            .expect("run hodd");
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-    let status = || -> Value {
-        serde_json::from_str(
-            &fs::read_to_string(d.join("state/status.json")).expect("read status.json"),
-        )
-        .expect("parse status.json")
-    };
+                pw = d.join("pw").display(),
+                data = d.join("data").display()
+            ),
+        )?;
+        let hodd = || {
+            let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+                .env_clear()
+                .args(["backup", "--config"])
+                .arg(&config)
+                .output()
+                .expect("run hodd");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let status = || -> Value {
+            serde_json::from_str(
+                &fs::read_to_string(d.join("state/status.json")).expect("read status.json"),
+            )
+            .expect("parse status.json")
+        };
 
-    let (code, err) = hodd();
-    assert!(dropped.load(Ordering::SeqCst), "the proxy dropped a reply");
-    assert_eq!(code, Some(1), "{err}");
-    let s1 = status();
-    assert_eq!(s1["commit"], "unknown", "{s1}");
-    assert!(s1["snapshot_id"].is_null());
-    let run1 = s1["run_id"].as_str().context("run_id")?.to_string();
-    assert_eq!(
-        s1["unresolved_runs"]
-            .as_array()
-            .context("unresolved_runs")?
-            .len(),
-        0
-    );
+        let (code, err) = hodd();
+        assert!(dropped.load(Ordering::SeqCst), "the proxy dropped a reply");
+        assert_eq!(code, Some(1), "{err}");
+        let s1 = status();
+        assert_eq!(s1["commit"], "unknown", "{s1}");
+        assert!(s1["snapshot_id"].is_null());
+        let run1 = s1["run_id"].as_str().context("run_id")?.to_string();
+        assert_eq!(
+            s1["unresolved_runs"]
+                .as_array()
+                .context("unresolved_runs")?
+                .len(),
+            0
+        );
 
-    // The server has it anyway.
-    let snaps = restic(&url, &d.join("pw"), &["snapshots", "--json"]);
-    let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
-    assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
-    let stored = snaps[0]["id"].as_str().context("snapshot id")?.to_string();
+        // The server has it anyway.
+        let snaps = restic(&url, &d.join("pw"), &["snapshots", "--json"]);
+        let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
+        assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
+        let stored = snaps[0]["id"].as_str().context("snapshot id")?.to_string();
 
-    let (code, err) = hodd();
-    assert_eq!(code, Some(0), "{err}");
-    let s2 = status();
-    let journal = fs::read_to_string(d.join("state/runs.jsonl"))?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let rec = journal
-        .iter()
-        .rev()
-        .find(|j| j["run_id"] == run1.as_str())
-        .context("run1 in journal")?;
-    assert_eq!(rec["state"], "committed", "{rec}");
-    assert_eq!(rec["reconciled"], true);
-    assert_eq!(rec["snapshot_id"], stored.as_str());
-    assert_eq!(
-        s2["parent_id"],
-        stored.as_str(),
-        "the reconciled run is the parent"
-    );
-    assert_eq!(
-        s2["unresolved_runs"]
-            .as_array()
-            .context("unresolved_runs")?
-            .len(),
-        0
-    );
-    restic(&url, &d.join("pw"), &["check"]);
-    Ok(())
-}
+        let (code, err) = hodd();
+        assert_eq!(code, Some(0), "{err}");
+        let s2 = status();
+        let journal = fs::read_to_string(d.join("state/runs.jsonl"))?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let rec = journal
+            .iter()
+            .rev()
+            .find(|j| j["run_id"] == run1.as_str())
+            .context("run1 in journal")?;
+        assert_eq!(rec["state"], "committed", "{rec}");
+        assert_eq!(rec["reconciled"], true);
+        assert_eq!(rec["snapshot_id"], stored.as_str());
+        assert_eq!(
+            s2["parent_id"],
+            stored.as_str(),
+            "the reconciled run is the parent"
+        );
+        assert_eq!(
+            s2["unresolved_runs"]
+                .as_array()
+                .context("unresolved_runs")?
+                .len(),
+            0
+        );
+        restic(&url, &d.join("pw"), &["check"]);
+        Ok(())
+    }
 
-#[test]
-fn restic_reads_what_hodd_wrote() -> Result<()> {
-    let dir = hodd_test_fixture::TestDir::new()?;
-    let d = dir.path();
-    fs::create_dir_all(d.join("server"))?;
-    fs::create_dir_all(d.join("data/sub"))?;
-    fs::create_dir_all(d.join("state"))?;
-    fs::write(d.join("data/a.txt"), b"alpha")?;
-    fs::write(d.join("data/sub/b.bin"), vec![7u8; 3 << 20])?;
-    fs::write(d.join("pw"), b"secret\n")?;
-    let (_server, url) = start_server(&d.join("server"))?;
-    let restic_url = url.clone();
+    #[test]
+    fn restic_reads_what_hodd_wrote() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("server"))?;
+        let data = d.join("data");
+        make_restore_fixture(&data)?;
+        fs::create_dir_all(d.join("state"))?;
+        fs::write(d.join("pw"), b"secret\n")?;
+        let (_server, url) = start_server(&d.join("server"))?;
+        let password = d.join("pw");
+        let restic = Restic::new(url.as_str(), &password)?;
+        // The CLI uses the repository's pack targets. Set them when creating the fixture
+        // repository on disk before the CLI publishes any backup objects over REST.
+        init_pack_repository(&d.join("server/repo"), None)?;
 
-    let config = d.join("state/hodd.toml");
-    fs::write(
-        &config,
-        format!(
-            r#"
+        let config = d.join("state/hodd.toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
 version = 1
 
 [repository]
@@ -293,101 +315,453 @@ password-format = "plain"
 host = "interop"
 
 [backup]
-paths = ["{data}"]
+paths = ["{data}", "{root_file}"]
+vss = "off"
+
+[exclude]
+globs = ["**/excluded.txt"]
+"#,
+                pw = d.join("pw").display(),
+                data = data.display(),
+                root_file = d.join("file-root.txt").display()
+            ),
+        )?;
+        fs::write(d.join("file-root.txt"), b"a file selected as a root")?;
+        back_up_with_hodd(&config)?;
+        let first: Value = serde_json::from_slice(&fs::read(d.join("state/status.json"))?)?;
+        let first_id = first["snapshot_id"].as_str().context("first snapshot_id")?;
+        fs::write(data.join("a.txt"), b"alpha2")?;
+        File::open(data.join("a.txt"))?.set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789)),
+        )?;
+        back_up_with_hodd(&config)?;
+        let status: Value =
+            serde_json::from_str(&fs::read_to_string(d.join("state/status.json"))?)?;
+        let id = status["snapshot_id"].as_str().context("snapshot_id")?;
+        assert_eq!(status["parent_id"], first_id, "{status}");
+        assert_eq!(status["summary"]["files_new"], 0, "{status}");
+        assert_eq!(status["summary"]["files_changed"], 1, "{status}");
+        let initial_files = first["summary"]["files_new"]
+            .as_u64()
+            .filter(|&count| count > 1)
+            .context("expected multiple files in the first snapshot")?;
+        assert_eq!(
+            status["summary"]["files_unmodified"],
+            initial_files - 1,
+            "{status}"
+        );
+
+        restic.run(&["check", "--read-data"])?;
+
+        // The raw snapshot file keeps the run tag. hodd-repo omits
+        // summary.error_count when it is zero, so a clean run has no such field.
+        let raw = restic.run(&["cat", "snapshot", id])?;
+        let snap: Value = serde_json::from_slice(&raw.stdout)?;
+        assert_eq!(
+            snap["program_version"],
+            concat!("hodd ", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(snap["summary"].is_object(), "snapshot has a summary");
+        assert!(snap["summary"].get("error_count").is_none());
+        let tags: Vec<&str> = snap["tags"]
+            .as_array()
+            .context("tags")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            tags.len(),
+            snap["tags"].as_array().context("tags")?.len(),
+            "all tags are strings"
+        );
+        let run_id = status["run_id"].as_str().context("run_id")?;
+        let run_tag = format!("hodd-run={run_id}");
+        assert!(tags.contains(&run_tag.as_str()));
+
+        let tree_ref = format!("{id}:{}", data.display());
+        let tree = json_output(&restic, &["cat", "tree", &tree_ref])?;
+        let nodes = tree["nodes"].as_array().context("nodes")?;
+        assert!(nodes.iter().all(|n| n.get("generic_attributes").is_none()));
+        let chunks = tree_node(&tree, "random.bin")?["content"]
+            .as_array()
+            .context("random.bin content IDs")?;
+        assert!(chunks.len() > 1, "random.bin must span several chunks");
+        assert_eq!(
+            tree_node(&tree, "copy.bin")?["content"].as_array(),
+            Some(chunks)
+        );
+        let sub_ref = format!("{tree_ref}/sub");
+        let sub_tree = json_output(&restic, &["cat", "tree", &sub_ref])?;
+        let sparse = tree_node(&sub_tree, "sparse.bin")?["content"]
+            .as_array()
+            .context("sparse.bin content IDs")?;
+        assert!(
+            sparse.windows(2).any(|pair| pair[0] == pair[1]),
+            "the long hole must contain repeated zero chunks"
+        );
+        assert_index_layout(&restic, chunks)?;
+
+        // The exact ID exercises the synthetic ancestors used by an operator's full restore.
+        let target = d.join("restore");
+        restic.run(&["restore", id, "--sparse", "--target", utf8_path(&target)?])?;
+        let restored_parent = target.join(d.strip_prefix("/")?);
+        let restored_data = restored_parent.join("data");
+        assert_restored_entry(&data, &restored_data)?;
+        assert_restored_entry(
+            &d.join("file-root.txt"),
+            &restored_parent.join("file-root.txt"),
+        )?;
+        assert_eq!(
+            fs::metadata(restored_data.join("sub/stable.txt"))?.ino(),
+            fs::metadata(restored_data.join("hard-link"))?.ino(),
+            "the restored names share an inode"
+        );
+
+        let stock = Restic::new(d.join("stock").into_os_string(), &password)?;
+        stock.run(&["init"])?;
+        let backup = stock.run(&["backup", "--json", utf8_path(&data)?])?;
+        let stock_summary = String::from_utf8(backup.stdout)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .find(|line| line["message_type"] == "summary")
+            .context("stock backup summary")?;
+        let stock_id = stock_summary["snapshot_id"]
+            .as_str()
+            .context("stock snapshot ID")?;
+        let stock_ref = format!("{stock_id}:{}", data.display());
+        let stock_tree = json_output(&stock, &["cat", "tree", &stock_ref])?;
+        for name in ["a.txt", "sub", "symlink"] {
+            let actual = tree_node(&tree, name)?;
+            let expected = tree_node(&stock_tree, name)?;
+            for key in ["type", "mode", "uid", "gid", "size", "linktarget"] {
+                assert_eq!(actual[key], expected[key], "{name}: {key}");
+            }
+            let mtime = |node: &Value| -> Result<hodd_repo::jiff::Timestamp> {
+                Ok(node["mtime"].as_str().context("node mtime")?.parse()?)
+            };
+            assert_eq!(mtime(actual)?, mtime(expected)?, "{name}: mtime");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restic_reads_uncompressed_hodd_packs() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let repo = d.join("repo");
+        let password = d.join("pw");
+        let source = d.join("data.bin");
+        let config = d.join("hodd.toml");
+        fs::write(&password, b"secret\n")?;
+        let input = splitmix_bytes(2 << 20);
+        fs::write(&source, &input)?;
+        init_pack_repository(&repo, Some(0))?;
+        fs::write(
+            &config,
+            format!(
+                r#"
+version = 1
+
+[repository]
+url = "local:{repo}"
+password-file = "{password}"
+password-format = "plain"
+host = "interop"
+
+[backup]
+paths = ["{source}"]
 vss = "off"
 "#,
-            pw = d.join("pw").display(),
-            data = d.join("data").display()
-        ),
-    )?;
-    let hodd = |args: &[&str]| {
+                repo = repo.display(),
+                password = password.display(),
+                source = source.display(),
+            ),
+        )?;
+        back_up_with_hodd(&config)?;
+        let status: Value = serde_json::from_slice(&fs::read(d.join("status.json"))?)?;
+        let id = status["snapshot_id"].as_str().context("snapshot ID")?;
+        let stock = Restic::new(repo.into_os_string(), &password)?;
+        stock.run(&["check", "--read-data"])?;
+        let mut data_blobs = 0;
+        for index in stock_indexes(&stock)? {
+            for pack in index["packs"].as_array().context("index packs")? {
+                for blob in pack["blobs"].as_array().context("pack blobs")? {
+                    if blob["type"] == "data" {
+                        data_blobs += 1;
+                        assert!(
+                            blob["uncompressed_length"].is_null()
+                                || blob["uncompressed_length"] == 0,
+                            "{blob}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(data_blobs > 0, "expected uncompressed data blobs");
+        let target = d.join("restore");
+        stock.run(&["restore", id, "--target", utf8_path(&target)?])?;
+        assert!(fs::read(target.join(source.strip_prefix("/")?))? == input);
+        Ok(())
+    }
+
+    fn back_up_with_hodd(config: &Path) -> Result<()> {
         let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
             .env_clear()
-            .args(args)
-            .arg("--config")
-            .arg(&config)
-            .output()
-            .expect("run hodd");
+            .args(["backup", "--config"])
+            .arg(config)
+            .output()?;
         assert!(
             out.status.success(),
-            "hodd {args:?}: {}",
+            "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-    };
-    hodd(&["init"]);
-    hodd(&["backup"]);
-    let first: Value = serde_json::from_slice(&fs::read(d.join("state/status.json"))?)?;
-    let first_id = first["snapshot_id"].as_str().context("first snapshot_id")?;
-    fs::write(d.join("data/a.txt"), b"alpha2")?;
-    hodd(&["backup"]);
-    let status: Value = serde_json::from_str(&fs::read_to_string(d.join("state/status.json"))?)?;
-    let id = status["snapshot_id"].as_str().context("snapshot_id")?;
-    assert_eq!(status["parent_id"], first_id, "{status}");
-    assert_eq!(status["summary"]["files_new"], 0, "{status}");
-    assert_eq!(status["summary"]["files_changed"], 1, "{status}");
-    assert_eq!(status["summary"]["files_unmodified"], 1, "{status}");
+        Ok(())
+    }
 
-    restic(&restic_url, &d.join("pw"), &["check", "--read-data"]);
+    fn init_pack_repository(path: &Path, compression: Option<i32>) -> Result<()> {
+        let backend = Arc::new(LocalBackend::new(utf8_path(path)?));
+        let backends = RepositoryBackends::new(backend);
+        let mut options = ConfigOptions::default();
+        options.set_datapack_size = Some(ByteSize::mib(1));
+        options.set_datapack_size_limit = Some(ByteSize::mib(1));
+        options.set_datapack_growfactor = Some(0);
+        options.set_compression = compression;
+        Repository::new(&RepositoryOptions::default(), &backends).init(
+            "secret",
+            &KeyOptions::default(),
+            &options,
+        )?;
+        // hodd does not publish restic locks. Stock restic uses this directory.
+        fs::create_dir_all(path.join("locks"))?;
+        Ok(())
+    }
 
-    // The raw snapshot file keeps the run tag. hodd-repo omits
-    // summary.error_count when it is zero, so a clean run has no such field.
-    let raw = restic(&restic_url, &d.join("pw"), &["cat", "snapshot", id]);
-    let snap: Value = serde_json::from_slice(&raw.stdout)?;
-    assert_eq!(
-        snap["program_version"],
-        concat!("hodd ", env!("CARGO_PKG_VERSION"))
-    );
-    assert!(snap["summary"].is_object(), "snapshot has a summary");
-    assert!(snap["summary"].get("error_count").is_none());
-    let tags: Vec<&str> = snap["tags"]
-        .as_array()
-        .context("tags")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert_eq!(
-        tags.len(),
-        snap["tags"].as_array().context("tags")?.len(),
-        "all tags are strings"
-    );
-    let run_id = status["run_id"].as_str().context("run_id")?;
-    let run_tag = format!("hodd-run={run_id}");
-    assert!(tags.contains(&run_tag.as_str()));
+    fn utf8_path(path: &Path) -> Result<&str> {
+        path.to_str().context("interop path must be UTF-8")
+    }
 
-    // restic parses every tree hodd wrote (hodd-repo's Node carries generic_attributes);
-    // on Linux nodes carry no generic attributes.
-    let ls = restic(&restic_url, &d.join("pw"), &["ls", "--json", id]);
-    let lines = String::from_utf8(ls.stdout)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(
-        lines
+    fn json_output(restic: &Restic, args: &[&str]) -> Result<Value> {
+        Ok(serde_json::from_slice(&restic.run(args)?.stdout)?)
+    }
+
+    fn tree_node<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
+        tree["nodes"]
+            .as_array()
+            .context("tree nodes")?
             .iter()
-            .any(|n| n["name"] == "b.bin" && n["type"] == "file"),
-        "{lines:?}"
-    );
-    let tree_ref = format!("{id}:{}", d.join("data").display());
-    let tree = restic(&restic_url, &d.join("pw"), &["cat", "tree", &tree_ref]);
-    let tree: Value = serde_json::from_slice(&tree.stdout)?;
-    let nodes = tree["nodes"].as_array().context("nodes")?;
-    assert_eq!(nodes.len(), 2, "{tree}");
-    assert!(nodes.iter().all(|n| n.get("generic_attributes").is_none()));
+            .find(|node| node["name"] == name)
+            .with_context(|| format!("tree node {name}"))
+    }
 
-    // Restore the backed-up root directly. Synthetic path ancestors have no
-    // ownership metadata, and restic's lchown can fail in a user namespace.
-    let target = d.join("restore");
-    restic(
-        &restic_url,
-        &d.join("pw"),
-        &[
-            "restore",
-            &tree_ref,
-            "--target",
-            target.to_str().context("target path is utf-8")?,
-        ],
-    );
-    assert_eq!(fs::read(target.join("a.txt"))?, b"alpha2");
-    assert_eq!(fs::read(target.join("sub/b.bin"))?, vec![7u8; 3 << 20]);
-    Ok(())
+    fn stock_indexes(restic: &Restic) -> Result<Vec<Value>> {
+        let ids = String::from_utf8(restic.run(&["list", "index"])?.stdout)?;
+        ids.lines()
+            .map(|id| json_output(restic, &["cat", "index", id]))
+            .collect()
+    }
+
+    fn assert_index_layout(restic: &Restic, chunks: &[Value]) -> Result<()> {
+        let indexes = stock_indexes(restic)?;
+        assert!(indexes.len() > 1, "expected multiple index files");
+        let mut data_packs = 0;
+        let mut multi_blob_pack = false;
+        let mut compressed = false;
+        let mut copies = vec![0; chunks.len()];
+        for index in indexes {
+            for pack in index["packs"].as_array().context("index packs")? {
+                let blobs = pack["blobs"].as_array().context("pack blobs")?;
+                if blobs.iter().any(|blob| blob["type"] == "data") {
+                    data_packs += 1;
+                    multi_blob_pack |= blobs.len() > 1;
+                }
+                for blob in blobs.iter().filter(|blob| blob["type"] == "data") {
+                    if blob["uncompressed_length"].as_u64().is_some_and(|n| n > 0) {
+                        compressed = true;
+                    }
+                    for (chunk, count) in chunks.iter().zip(&mut copies) {
+                        *count += usize::from(blob["id"] == *chunk);
+                    }
+                }
+            }
+        }
+        assert!(data_packs > 1, "expected multiple data packs");
+        assert!(
+            multi_blob_pack,
+            "expected a data pack containing several blobs"
+        );
+        assert!(compressed, "expected compressed data blobs");
+        assert_eq!(
+            copies,
+            vec![1; chunks.len()],
+            "duplicate files share stored blobs"
+        );
+        Ok(())
+    }
+
+    fn make_restore_fixture(data: &Path) -> Result<()> {
+        fs::create_dir_all(data.join("sub/deep/empty-dir"))?;
+        fs::set_permissions(data.join("sub"), Permissions::from_mode(0o750))?;
+        fs::write(data.join("a.txt"), b"alpha")?;
+        fs::set_permissions(data.join("a.txt"), Permissions::from_mode(0o640))?;
+        fs::write(data.join("sub/stable.txt"), b"linked data")?;
+        fs::hard_link(data.join("sub/stable.txt"), data.join("hard-link"))?;
+        symlink("sub/deep/empty-dir", data.join("symlink"))?;
+        let fifo = CString::new(data.join("fifo").as_os_str().as_bytes())?;
+        // SAFETY: fifo points to a NUL-terminated path for the duration of mkfifo.
+        if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        fs::write(data.join("excluded.txt"), b"must not be backed up")?;
+        fs::write(data.join("sub/deep/empty-file"), b"")?;
+        let odd_name = OsString::from_vec(b"odd-\\\"-\xff".to_vec());
+        fs::write(data.join(odd_name), b"odd name")?;
+
+        let random = splitmix_bytes(10 << 20);
+        fs::write(data.join("random.bin"), &random)?;
+        fs::write(data.join("copy.bin"), &random)?;
+        let mut sparse = File::create(data.join("sub/sparse.bin"))?;
+        sparse.write_all(b"before the hole")?;
+        sparse.set_len(3 << 20)?;
+        sparse.seek(SeekFrom::End(0))?;
+        sparse.write_all(b"after the hole")?;
+        // Vary the sizes of small, compressible blobs so they share a pack.
+        for size in 1..=16 {
+            fs::write(data.join(format!("sub/blob-{size}")), vec![7; size << 12])?;
+        }
+        Ok(())
+    }
+
+    fn splitmix_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0u64;
+        let mut bytes = Vec::with_capacity(len);
+        for _ in 0..len.div_ceil(8) {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut word = state;
+            word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            bytes.extend_from_slice(&(word ^ (word >> 31)).to_le_bytes());
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    fn assert_restored_entry(source: &Path, restored: &Path) -> Result<()> {
+        let src = fs::symlink_metadata(source)?;
+        let dst = fs::symlink_metadata(restored)
+            .with_context(|| format!("restored entry {}", restored.display()))?;
+        assert_eq!(src.file_type(), dst.file_type(), "{}", source.display());
+        assert_eq!(
+            (src.mode(), src.uid(), src.gid(), src.modified()?),
+            (dst.mode(), dst.uid(), dst.gid(), dst.modified()?),
+            "{}",
+            source.display()
+        );
+        if src.is_dir() {
+            let names = |path: &Path| -> io::Result<_> {
+                fs::read_dir(path)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<std::collections::BTreeSet<_>>>()
+            };
+            let mut expected = names(source)?;
+            let _ = expected.remove(std::ffi::OsStr::new("excluded.txt"));
+            assert_eq!(names(restored)?, expected, "{}", source.display());
+            for name in expected {
+                assert_restored_entry(&source.join(&name), &restored.join(&name))?;
+            }
+        } else if src.is_file() {
+            assert!(
+                fs::read(source)? == fs::read(restored)?,
+                "{}",
+                source.display()
+            );
+        } else if src.is_symlink() {
+            assert_eq!(fs::read_link(source)?, fs::read_link(restored)?);
+        } else {
+            assert!(src.file_type().is_fifo(), "{}", source.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn append_only_index_reupload_preserves_original_bytes() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let (_server, url) = start_server(dir.path())?;
+        fs::create_dir_all(dir.path().join("repo/index"))?;
+        let object = index_upload_url(&url)?;
+        let client = upload_client()?;
+        let response = client
+            .post(&object)
+            .body(INDEX_UPLOAD)
+            .send()?
+            .error_for_status()?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        for payload in [INDEX_UPLOAD, "attempted replacement"] {
+            let response = client.post(&object).body(payload).send()?;
+            assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+            let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
+            assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_is_readable_after_directory_sync_failure() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let indexes = dir.path().join("repo/index");
+        fs::create_dir_all(&indexes)?;
+        let (_server, url) = start_server(dir.path())?;
+        let object = index_upload_url(&url)?;
+        let client = upload_client()?;
+
+        // Write and search permissions allow the temporary file and rename. The server's
+        // subsequent open of the directory for syncing requires read permission.
+        let permissions = fs::metadata(&indexes)?.permissions();
+        fs::set_permissions(&indexes, Permissions::from_mode(0o300))?;
+        let result = (|| -> Result<_> {
+            match File::open(&indexes) {
+                Ok(_) => Ok(None),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    let status = client.post(&object).body(INDEX_UPLOAD).send()?.status();
+                    let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
+                    Ok(Some((status, stored)))
+                }
+                Err(err) => Err(err.into()),
+            }
+        })();
+        fs::set_permissions(&indexes, permissions)?;
+        let Some((status, stored)) = result? else {
+            eprintln!(
+                "directory sync failure fixture skipped: process can read mode 0300 directories"
+            );
+            return Ok(());
+        };
+        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+        assert_eq!(
+            client.post(&object).body(INDEX_UPLOAD).send()?.status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
+        assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+        Ok(())
+    }
+
+    const INDEX_UPLOAD: &str = "index upload fixture";
+
+    fn index_upload_url(url: &str) -> Result<String> {
+        // SHA-256 of INDEX_UPLOAD. The server checks the upload against its name.
+        const ID: &str = "e8521622be9f401d46e05a8bf88efc6ee2f53880e88c5958d22d878a8dca7052";
+        let url = url.strip_prefix("rest:").context("REST URL prefix")?;
+        Ok(format!("{url}index/{ID}"))
+    }
+
+    fn upload_client() -> Result<reqwest::blocking::Client> {
+        let _ = rustls_graviola::default_provider().install_default();
+        Ok(reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?)
+    }
 }

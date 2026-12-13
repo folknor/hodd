@@ -44,11 +44,11 @@ pub fn parse_entries(buf: &[u8]) -> Option<Vec<(Vec<u16>, u32)>> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     /// The names alone, for the tests about the chain.
-    pub(crate) fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
+    fn parse_names(buf: &[u8]) -> Option<Vec<Vec<u16>>> {
         parse_entries(buf).map(|v| v.into_iter().map(|(n, _)| n).collect())
     }
 
@@ -94,6 +94,42 @@ pub(crate) mod tests {
             parse_entries(&buf),
             Some(vec![(w("a"), 0x0004_0010), (w("b"), 0)])
         );
+    }
+
+    #[test]
+    fn documented_directory_layout() {
+        // FILE_FULL_DIR_INFO uses a 68-byte header, a counted UTF-16 name,
+        // and 8-byte alignment between records.
+        let mut bytes = [0; 146];
+        bytes[0] = 0x48;
+        bytes[56..62].copy_from_slice(&[0x10, 0, 4, 0, 2, 0]);
+        bytes[68..72].copy_from_slice(&[b'A', 0, 0xcc, 0xcc]);
+        bytes[128..134].copy_from_slice(&[0x20, 0, 0, 0, 6, 0]);
+        bytes[140..].copy_from_slice(&[b'B', 0, 0x3d, 0xd8, 0x00, 0xde]);
+        assert_eq!(
+            parse_entries(&bytes),
+            Some(vec![(w("A"), 0x0004_0010), (w("B\u{1f600}"), 0x20)])
+        );
+    }
+
+    #[test]
+    fn directory_bounds_hold_across_name_lengths() {
+        for len in 1..=128 {
+            let name = "x".repeat(len);
+            let end = FILE_NAME + len * 2;
+            let last = entry(&name, true);
+            assert_eq!(parse_names(&last), Some(vec![w(&name)]));
+            for prefix in 0..end {
+                assert!(parse_names(&last[..prefix]).is_none());
+            }
+
+            let mut chain = entry(&name, false);
+            chain.extend(last);
+            assert_eq!(parse_names(&chain), Some(vec![w(&name), w(&name)]));
+            let overlap = u32::try_from(end - 1).expect("test record fits u32");
+            chain[..4].copy_from_slice(&overlap.to_le_bytes());
+            assert!(parse_names(&chain).is_none());
+        }
     }
 
     #[test]

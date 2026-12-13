@@ -37,20 +37,3 @@ The 2026-12-12 hunt adds: the hook documents its bounded growth (one `.bak` per 
 seen, partials only from killed runs) as deliberate. The SQL job in the Windows workflow now
 exercises the hook, so the partial-cleanup path is no longer unproven, though a killed hook was
 not among its cases. (tooling)
-
-## POL-140 - The rule that only typed config keys are operator settings has no durable home
-
-Commit ab70138 refused a per-crate tunables struct with a ruling that landed in `docs/design.md`
-section 4: operator-adjustable runtime settings are typed hodd config keys, checked at load, and
-nothing else is a setting; every other limit (reap and close bounds, poll intervals, retry
-backoff, buffer sizes, flush thresholds, the parallelism caps) is a fixed value beside the code
-that enforces it; injecting clocks or sleeps for tests is a separate concern from where a limit
-lives. e8712ac dissolved `docs/design.md`, and no crate README, module doc or code comment now
-states the rule. Fixes still lean on it: the refusal of an operator override for the archive
-widths cites it only by commit, while `crates/hodd-repo/src/parallelism.rs` says the caps are
-internal without saying they are deliberately not settable, and `hooks.rs` restates the
-fixed-value half for one constant only. A finding that proposes an operator knob (the archive
-widths, the REST backoff, the status lock wait) has nothing in the tree to be checked against,
-so it gets hunted again. Fix: state the rule once where the config keys are defined
-(`crates/hodd/src/config.rs` module doc) and at `Parallelism`, so both a change that conforms
-and one that reverses it have a site to cite or update.

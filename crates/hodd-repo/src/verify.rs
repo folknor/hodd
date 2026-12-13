@@ -32,12 +32,12 @@ use crate::{
     SnapshotOptions,
     archiver::{tree::TreeType, tree_archiver::TreeItem},
     backend::decrypt::DecryptBackend,
-    blob::packer::{Cancel, PackSizer, Packer},
+    blob::packer::{Cancel, PACK_WRITER_QUEUE, PackSizer, Packer},
     commands::backup::archive_with_parent_outcome,
     crypto::{aespoly1305::Key, hasher::hash},
     diagnostics::{Recorded, SourceStage},
     index::indexer::Indexer,
-    observe::Observer,
+    observe::{Observer, Stage, Ticket},
     parallelism::Parallelism,
     repofile::{RepoConfig, snapshotfile::SnapshotFile},
 };
@@ -50,19 +50,23 @@ use self::{
 /// Cases accepted by the verifier.
 pub const CASES: &[&str] = &[
     "same-input",
+    "chunked-content",
     "slow-head",
     "slow-writer",
     "pack-write-failure",
     "final-pack-write-failure",
     "skippable-source-error",
-    "fatal-source-error",
+    "skippable-scan-error",
+    "source-contract-error",
     "worker-panic",
     "pack-writer-panic",
     "dropped-packer",
     "incremental",
 ];
 
-const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SCAN_FAILURE: &str = "verifier source scan failure";
+const READ_FAILURE: &str = "verifier source read failure";
 const PACK_FAILURE: &str = "verifier injected pack write failure";
 const FILE_PANIC: &str = "verifier injected file worker panic";
 const WRITER_PANIC: &str = "verifier injected pack writer panic";
@@ -76,7 +80,8 @@ enum Fault {
     PackWrite,
     FinalWrite,
     SkipSource,
-    FatalSource,
+    SkipScan,
+    SourceContract,
     FilePanic,
     WriterPanic,
 }
@@ -95,7 +100,7 @@ enum Event {
     FilePanicInjected,
     SecondRead,
     HeadReleased,
-    PackWriteGateTimedOut,
+    SlowWriterReleased,
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +109,7 @@ struct State {
     events: BTreeSet<Event>,
     data_writes_after_walk: Vec<bool>,
     pack_writes: Vec<PackWrite>,
+    data_writer_submissions: usize,
     source_pulls: Vec<(ThreadId, Instant)>,
     stop_seen: HashMap<ThreadId, Instant>,
 }
@@ -129,22 +135,28 @@ impl Probe {
         self.update(|state| state.events.contains(&event))
     }
 
-    fn wait(&self, ready: impl Fn(&State) -> bool) -> bool {
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(
-                self.state.lock().unwrap_or_else(PoisonError::into_inner),
-                GATE_TIMEOUT,
-                |state| !ready(state),
-            )
-            .unwrap_or_else(PoisonError::into_inner);
-        let satisfied = ready(&state);
-        drop(state);
-        satisfied
+    // The case subprocess watchdog bounds gate waits. A separate short deadline here
+    // would turn scheduler delays into source or backend errors.
+    fn wait(&self, ready: impl Fn(&State) -> bool) {
+        drop(
+            self.changed
+                .wait_while(
+                    self.state.lock().unwrap_or_else(PoisonError::into_inner),
+                    |state| !ready(state),
+                )
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
 impl Observer for Probe {
+    fn track(&self, stage: Stage, _: usize) -> Option<Box<dyn Ticket>> {
+        if stage == Stage::DataWriter {
+            self.update(|state| state.data_writer_submissions += 1);
+        }
+        None
+    }
+
     fn cancel_observed(&self, at: Instant) {
         self.update(|state| {
             _ = state.stop_seen.entry(thread::current().id()).or_insert(at);
@@ -171,9 +183,9 @@ impl Observer for Probe {
     }
 }
 
-/// A successful archive reported every entry it counted, under the file's own path: the
-/// skippable fault fails the first file with content, at archival. Fixture files never
-/// change length while read.
+/// A successful archive reported every entry it counted, under the file's own path.
+/// Each skippable fault fails the first file with content. Fixture files never change
+/// length while read.
 fn check_diagnostics(
     source: &Source,
     snapshot: &SnapshotFile,
@@ -190,15 +202,24 @@ fn check_diagnostics(
         "{} source errors reported, {counted} counted",
         errors.len()
     );
-    if source.fault == Fault::SkipSource {
+    let injected = match source.fault {
+        Fault::SkipSource => Some((SourceStage::Archival, READ_FAILURE)),
+        Fault::SkipScan => Some((SourceStage::Scan, SCAN_FAILURE)),
+        _ => None,
+    };
+    if let Some((stage, text)) = injected {
         let first = source
             .entries
             .iter()
             .find(|entry| entry.content.is_some())
             .context("fixture has no file with content")?;
         ensure!(
-            matches!(errors.as_slice(), [(path, SourceStage::Archival, _)] if *path == first.path),
-            "skipped file reported as {errors:?}, expected {} at archival",
+            matches!(
+                errors.as_slice(),
+                [(path, actual, message)]
+                    if *path == first.path && *actual == stage && message.contains(text)
+            ),
+            "skipped file reported as {errors:?}, expected {} at {stage}",
             first.path.display()
         );
     }
@@ -257,31 +278,21 @@ impl Read for Reader {
             self.started = true;
             match (self.fault, self.file) {
                 (Fault::SkipSource, 0) => {
-                    return Err(io::Error::other("verifier source read failure"));
+                    return Err(io::Error::other(READ_FAILURE));
                 }
                 (Fault::FilePanic, 0) => {
                     self.probe.mark(Event::FilePanicInjected);
                     std::panic::panic_any(FILE_PANIC);
                 }
                 (Fault::SlowHead, 0) => {
-                    if !self
-                        .probe
-                        .wait(|state| state.events.contains(&Event::SecondRead))
-                    {
-                        return Err(io::Error::other(
-                            "second reader did not finish while head was gated",
-                        ));
-                    }
+                    self.probe
+                        .wait(|state| state.events.contains(&Event::SecondRead));
                     self.probe.mark(Event::HeadReleased);
                 }
                 // Keep the walk incomplete until the first full pack has reached the writer.
-                (Fault::PackWrite, 16)
-                    if !self
-                        .probe
-                        .wait(|state| !state.data_writes_after_walk.is_empty()) =>
-                {
-                    self.probe.mark(Event::PackWriteGateTimedOut);
-                    return Err(io::Error::other("full pack did not reach the writer"));
+                (Fault::PackWrite, 16) => {
+                    self.probe
+                        .wait(|state| !state.data_writes_after_walk.is_empty());
                 }
                 _ => {}
             }
@@ -321,24 +332,33 @@ impl ReadSource for Source {
                 let pull = (thread::current().id(), Instant::now());
                 probe.update(|state| state.source_pulls.push(pull));
             }
-            let mut path = entry.path;
-            let open = entry.content.map(|bytes| {
-                if fault == Fault::FatalSource && file == 0 {
-                    path.clear();
+            if fault == Fault::SkipScan && file == 0 && entry.content.is_some() {
+                file += 1;
+                return Err(ReadSourceError {
+                    path: entry.path,
+                    error: RusticError::new(ErrorKind::InputOutput, SCAN_FAILURE),
+                });
+            }
+            let path = entry.path;
+            let open = entry.content.and_then(|bytes| {
+                let number = file;
+                file += 1;
+                // A regular-file entry without an opener violates the walk contract.
+                // Source I/O errors travel separately as skippable diagnostics.
+                if fault == Fault::SourceContract && number == 0 {
+                    return None;
                 }
-                let reader = OpenReader {
+                Some(OpenReader {
                     path: path.clone(),
                     opens: Arc::clone(&opens),
                     reader: Reader {
                         cursor: Cursor::new(bytes),
-                        file,
+                        file: number,
                         fault,
                         probe: Arc::clone(&probe),
                         started: false,
                     },
-                };
-                file += 1;
-                reader
+                })
             });
             Ok(ReadSourceEntry {
                 path,
@@ -426,11 +446,6 @@ impl Harness {
         }));
         // Disarm before inspecting the outcome, so no path leaves the store armed.
         self.store.disarm();
-        // A read error can be skipped by the archiver. Report the gate failure first.
-        ensure!(
-            !source.probe.saw(Event::PackWriteGateTimedOut),
-            "timed out waiting for the first full pack to reach the writer"
-        );
         match outcome {
             Ok(Ok((snapshot, _))) => {
                 check_diagnostics(source, &snapshot, &diagnostics)?;
@@ -489,6 +504,9 @@ impl Harness {
                     writes.is_empty()
                         || matches!(writes.as_slice(), [write] if write.kind == BlobType::Data && write.published)
                 }
+                Fault::SlowWriter => {
+                    !writes.is_empty() && writes.iter().all(|write| write.published)
+                }
                 _ => writes.is_empty(),
             };
             ensure!(
@@ -543,10 +561,11 @@ impl Harness {
                 break;
             }
         }
-        let reached_writer = !fail || probe.wait(|state| !state.data_writes_after_walk.is_empty());
+        if fail {
+            probe.wait(|state| !state.data_writes_after_walk.is_empty());
+        }
         drop(packer);
         self.store.disarm();
-        ensure!(reached_writer, "drop case never reached the pack writer");
         self.check_packs(&probe, before, fault)?;
         if fail {
             ensure!(cancel.is_set(), "dropped packer lost the write failure");
@@ -576,20 +595,24 @@ fn widths() -> Parallelism {
 
 /// Run one named verification case with scratch files under `work`.
 ///
+/// Call in a subprocess under a watchdog. Gates wait for pipeline progress and
+/// can stay blocked if the behaviour they exercise regresses.
+///
 /// # Errors
 ///
 /// Returns an error if setup fails or the observed result violates the case.
 pub fn run_case(case: &str, work: &Path) -> Result<()> {
     let baseline = threads()?;
     let fault = match case {
-        "same-input" | "incremental" | "dropped-packer" => Fault::None,
+        "same-input" | "chunked-content" | "incremental" | "dropped-packer" => Fault::None,
         // `widths()` gives three file readers, so a slow head always has a neighbour.
         "slow-head" => Fault::SlowHead,
         "slow-writer" => Fault::SlowWriter,
         "pack-write-failure" => Fault::PackWrite,
         "final-pack-write-failure" => Fault::FinalWrite,
         "skippable-source-error" => Fault::SkipSource,
-        "fatal-source-error" => Fault::FatalSource,
+        "skippable-scan-error" => Fault::SkipScan,
+        "source-contract-error" => Fault::SourceContract,
         "worker-panic" => Fault::FilePanic,
         "pack-writer-panic" => Fault::WriterPanic,
         _ => anyhow::bail!("unknown case {case}"),
@@ -601,11 +624,20 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
     } else {
         128
     };
-    let fixture = Fixture::prepare(work, count)?;
-    let pack_kib = if case == "incremental" { 4096 } else { 32 };
+    let fixture = if case == "chunked-content" {
+        Fixture::prepare_chunked(work)?
+    } else {
+        Fixture::prepare(work, count)?
+    };
+    let pack_kib = if matches!(case, "chunked-content" | "incremental") {
+        4096
+    } else {
+        32
+    };
     // The fault cases use uncompressed data so the small pack sizes reliably
     // separate an in-walk write from the final flush.
-    let compression = (!matches!(case, "same-input" | "incremental")).then_some(0);
+    let compression =
+        (!matches!(case, "same-input" | "chunked-content" | "incremental")).then_some(0);
     let harness = Harness::new(&work.join("repo"), pack_kib, compression)?;
     if case == "dropped-packer" {
         let files = fixture.first_payloads(16)?;
@@ -627,6 +659,9 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
             _ = back_up_clean(&fixture, &harness, &BTreeSet::new())?;
         }
         Ok(snapshot) => {
+            if fault == Fault::SlowWriter {
+                harness.check_packs(&source.probe, before, fault)?;
+            }
             check_success(case, fault, &source, &fixture, &harness, &snapshot, work)?;
         }
     }
@@ -651,8 +686,10 @@ fn check_gates(probe: &Probe, fault: Fault) -> Result<()> {
                 "slow-head gate was not reached"
             ),
             Fault::SlowWriter => ensure!(
-                state.data_writes_after_walk.first() == Some(&false),
-                "slow writer did not write a pack during the walk"
+                state.events.contains(&Event::SlowWriterReleased)
+                    && state.data_writes_after_walk.first() == Some(&false)
+                    && state.data_writer_submissions == state.data_writes_after_walk.len(),
+                "slow writer did not reach its queue gate or drain every submitted pack"
             ),
             _ => {}
         }
@@ -663,7 +700,7 @@ fn check_gates(probe: &Probe, fault: Fault) -> Result<()> {
 fn check_failure(fault: Fault, source: &Source, failure: &ArchiveFailure) -> Result<()> {
     let expected_error = match fault {
         Fault::PackWrite | Fault::FinalWrite => Some((ErrorKind::Backend, PACK_FAILURE)),
-        Fault::FatalSource => Some((ErrorKind::InvalidInput, "has no parent directory")),
+        Fault::SourceContract => Some((ErrorKind::Internal, "did not provide a reader")),
         _ => None,
     };
     if let Some((kind, text)) = expected_error {
@@ -724,7 +761,7 @@ fn check_success(
     ensure!(
         matches!(
             fault,
-            Fault::None | Fault::SlowHead | Fault::SlowWriter | Fault::SkipSource
+            Fault::None | Fault::SlowHead | Fault::SlowWriter | Fault::SkipSource | Fault::SkipScan
         ),
         "archive unexpectedly succeeded after {fault:?}"
     );
@@ -732,7 +769,7 @@ fn check_success(
         !source.probe.saw(Event::Cancelled),
         "successful backup set Cancel"
     );
-    let skipped = fault == Fault::SkipSource;
+    let skipped = matches!(fault, Fault::SkipSource | Fault::SkipScan);
     let summary = snapshot
         .summary
         .as_ref()
@@ -750,6 +787,11 @@ fn check_success(
     if case == "same-input" {
         let second = Harness::new(&work.join("second-repo"), 128, Some(0))?;
         let repeat = back_up_clean(fixture, &second, &BTreeSet::new())?;
+        let repeat_summary = repeat.summary.as_ref().context("repeat summary missing")?;
+        ensure!(
+            summary.data_added_files_packed < repeat_summary.data_added_files_packed,
+            "compressed run did not store fewer packed file bytes"
+        );
         ensure!(
             repeat.tree == snapshot.tree,
             "same fixture produced a different root"
@@ -787,7 +829,7 @@ fn threads() -> Result<BTreeSet<std::ffi::OsString>> {
 }
 
 fn check_threads(baseline: &BTreeSet<std::ffi::OsString>) -> Result<()> {
-    let deadline = Instant::now() + GATE_TIMEOUT;
+    let deadline = Instant::now() + THREAD_EXIT_TIMEOUT;
     loop {
         let current = threads()?;
         if current.is_subset(baseline) {

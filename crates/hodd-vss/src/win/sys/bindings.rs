@@ -1194,6 +1194,8 @@ pub const VSS_E_MAXIMUM_NUMBER_OF_SNAPSHOTS_REACHED: windows_core::HRESULT =
     windows_core::HRESULT(0x80042317_u32 as _);
 pub const VSS_E_MAXIMUM_NUMBER_OF_VOLUMES_REACHED: windows_core::HRESULT =
     windows_core::HRESULT(0x80042312_u32 as _);
+pub const VSS_E_NESTED_VOLUME_LIMIT: windows_core::HRESULT =
+    windows_core::HRESULT(0x8004232C_u32 as _);
 pub const VSS_E_NOT_SUPPORTED: windows_core::HRESULT = windows_core::HRESULT(0x8004232F_u32 as _);
 pub const VSS_E_OBJECT_NOT_FOUND: windows_core::HRESULT =
     windows_core::HRESULT(0x80042308_u32 as _);

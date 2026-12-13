@@ -51,10 +51,7 @@ pub(crate) fn create(
 ) -> Result<(Session, Created), Error> {
     let sources = roots
         .iter()
-        .map(|root| {
-            budget.check("DiscoverSourceRoot")?;
-            volume::discover(root, &budget)
-        })
+        .map(|root| volume::discover(root, &budget))
         .collect::<Result<Vec<_>, _>>()?;
     let retried = retry::run(
         opts.retries(),
@@ -82,16 +79,14 @@ fn attempt(
     opts: &SnapshotOptions,
     budget: &Budget,
 ) -> Result<(Session, Created), Error> {
-    budget.check("CreateVssBackupComponents")?;
+    const OP: &str = "CreateVssBackupComponentsInternal";
     let mut raw = std::ptr::null_mut();
     // SAFETY: valid out pointer.
-    let hr = unsafe { CreateVssBackupComponentsInternal(&mut raw) };
-    if hr == E_ACCESSDENIED {
-        return Err(Error::new(ErrorKind::AccessDenied));
-    }
-    check("CreateVssBackupComponents", hr)?;
+    budget.call(OP, || unsafe {
+        CreateVssBackupComponentsInternal(&mut raw)
+    })?;
     if raw.is_null() {
-        return Err(com_err("CreateVssBackupComponents", hr));
+        return Err(com_err(OP, E_POINTER));
     }
     // SAFETY: an owned, non-null IVssBackupComponents pointer from the constructor.
     let components = unsafe { IVssBackupComponents::from_raw(raw) };
@@ -135,16 +130,13 @@ fn steps(
 ) -> Result<Created, Error> {
     let c = session.components();
     // Use the auto-release backup context and declare a non-component copy backup.
-    budget.check("InitializeForBackup")?;
     // SAFETY (all calls below): `c` is a live requester on its owning thread; out pointers are
     // valid for the duration of each call.
-    check("InitializeForBackup", unsafe {
+    budget.call("InitializeForBackup", || unsafe {
         c.InitializeForBackup(&BSTR::new())
     })?;
-    budget.check("SetContext")?;
-    check("SetContext", unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
-    budget.check("SetBackupState")?;
-    check("SetBackupState", unsafe {
+    budget.call("SetContext", || unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
+    budget.call("SetBackupState", || unsafe {
         c.SetBackupState(false, false, VSS_BT_COPY, false)
     })?;
 
@@ -199,9 +191,8 @@ fn steps(
         return Err(Error::new(ErrorKind::NothingToSnapshot));
     }
 
-    budget.check("StartSnapshotSet")?;
     let mut set_id = GUID::zeroed();
-    check("StartSnapshotSet", unsafe {
+    budget.call("StartSnapshotSet", || unsafe {
         c.StartSnapshotSet(&mut set_id)
     })?;
     session.set_id = set_id;
@@ -212,10 +203,9 @@ fn steps(
 
     let mut snap_ids = Vec::with_capacity(volumes.len());
     for &v in &volumes {
-        budget.check("AddToSnapshotSet")?;
         let mut name = nul_terminated(&plan.volumes[v].name);
         let mut id = GUID::zeroed();
-        check("AddToSnapshotSet", unsafe {
+        budget.call("AddToSnapshotSet", || unsafe {
             c.AddToSnapshotSet(name.as_mut_ptr(), GUID::zeroed(), &mut id)
         })?;
         session.snapshot_ids.push(id);
@@ -228,7 +218,7 @@ fn steps(
     .into_result("PrepareForBackup")?;
     #[cfg(feature = "fault-injection")]
     if opts.fault_injection().fail_after_prepare {
-        return Err(com_err("fault-injection: after PrepareForBackup", E_FAIL));
+        return Err(ErrorKind::Injected.into());
     }
     let mut writers = Vec::new();
     let report = status::check_status(&c, budget, Phase::Prepare);
@@ -273,8 +263,7 @@ fn steps(
     let mut snapshots = Vec::with_capacity(snap_ids.len());
     let mut devices: Vec<Option<Vec<u16>>> = vec![None; plan.volumes.len()];
     for (v, id) in snap_ids {
-        budget.check("GetSnapshotProperties")?;
-        let (device, ticks) = snapshot_properties(&c, id)?;
+        let (device, ticks) = snapshot_properties(&c, id, Some(budget))?;
         let created = filetime_to_system_time(ticks).ok_or(ErrorKind::BadTimestamp { ticks })?;
         snapshots.push(Snapshot {
             volume: lossy(&plan.volumes[v].name),
@@ -289,9 +278,14 @@ fn steps(
     volume::verify_edges(&mut map, &mut warnings, budget)?;
 
     let unverified = crate::writer::warned_instances(&writer_warnings);
+    // A failed phase leaves even writers first seen in the other phase unverified.
+    let unavailable = writer_warnings
+        .iter()
+        .any(|finding| matches!(finding, WriterFinding::StatusUnavailable { .. }));
     for w in &mut writers {
-        w.consistency_unverified = unverified.contains(&w.identity.instance_id);
+        w.consistency_unverified = unavailable || unverified.contains(&w.identity.instance_id);
     }
+    // Keep the final deadline checkpoint even when there were no mount edges to verify.
     budget.check("FinishCreate")?;
     Ok(Created {
         set_id: guid(&session.set_id),
@@ -315,7 +309,13 @@ fn steps(
 pub(crate) fn snapshot_properties(
     c: &IVssBackupComponents,
     id: GUID,
+    budget: Option<&Budget>,
 ) -> Result<(Vec<u16>, i64), Error> {
+    const OP: &str = "GetSnapshotProperties";
+    // Creation is budgeted. The teardown absence probe must run even after expiry.
+    if let Some(budget) = budget {
+        budget.check(OP)?;
+    }
     struct Free(*mut VSS_SNAPSHOT_PROP);
     impl Drop for Free {
         fn drop(&mut self) {
@@ -325,9 +325,7 @@ pub(crate) fn snapshot_properties(
     }
     let mut prop = VSS_SNAPSHOT_PROP::default();
     // SAFETY: valid out pointer.
-    check("GetSnapshotProperties", unsafe {
-        c.GetSnapshotProperties(id, &mut prop)
-    })?;
+    check(OP, unsafe { c.GetSnapshotProperties(id, &mut prop) })?;
     let free = Free(&raw mut prop);
     // SAFETY: `free.0` points at the filled struct; fields are read by value (packed).
     let (dev_ptr, ticks) = unsafe {

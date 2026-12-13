@@ -54,10 +54,28 @@ pub struct SnapshotSet {
     commands: Sender<Command>,
 }
 
+// A buffered send can succeed just before the receiver is dropped. Keep the
+// fallback with the payload so it also runs when an unread result is discarded.
+struct Ready(Option<Result<Created, Error>>);
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(Ok(created)) => {
+                for prior in &created.prior_failures {
+                    log::warn!("abandoned VSS create, earlier attempt: {prior}");
+                }
+            }
+            Some(Err(e)) => log::warn!("abandoned VSS create failed: {e}"),
+            None => {}
+        }
+    }
+}
+
 /// A create in progress ([`SnapshotSet::start`]). Dropping it abandons the create: the
 /// worker sees both channels gone and tears down whatever it built.
 pub struct Creating {
-    ready: Receiver<Result<Created, Error>>,
+    ready: Receiver<Ready>,
     commands: Sender<Command>,
     deadline: Instant,
 }
@@ -75,11 +93,14 @@ impl Creating {
             })));
         }
         match self.ready.recv_timeout(timeout.min(self.deadline - now)) {
-            Ok(Ok(data)) => Ok(Ok(SnapshotSet {
-                data,
-                commands: self.commands,
-            })),
-            Ok(Err(e)) => Ok(Err(e)),
+            Ok(mut ready) => Ok(ready
+                .0
+                .take()
+                .unwrap_or_else(|| Err(ErrorKind::WorkerLost.into()))
+                .map(|data| SnapshotSet {
+                    data,
+                    commands: self.commands,
+                })),
             Err(RecvTimeoutError::Timeout) => Err(self),
             Err(RecvTimeoutError::Disconnected) => Ok(Err(Error::new(ErrorKind::WorkerLost))),
         }

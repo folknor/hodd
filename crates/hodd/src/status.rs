@@ -279,6 +279,11 @@ fn write_waiting(path: &Path, status: &Status, wait: Duration) -> Result<String>
         .with_context(|| format!("serializing status for {}", path.display()))?;
     // Held until this function returns, past the temp's cleanup.
     let _lock = lock_status_dir(dir, wait)?;
+    // A prior writer could have created the path and crashed before syncing it.
+    // On Windows the file rename is write-through and newly created directories
+    // can still be lost. Crash durability there requires an already durable path.
+    hodd_repo::durable::sync_up_to(dir, None)
+        .with_context(|| format!("syncing the status directory path {}", dir.display()))?;
     remove_leftovers(dir, TEMP_PREFIX);
     let mut tmp = TempFile::create(dir, TEMP_PREFIX)?;
     if let Err(e) = tmp
@@ -391,7 +396,7 @@ mod tests {
     #[test]
     fn write_read_roundtrip() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path().join("status.json");
+        let p = d.path().join("external").join("nested").join("status.json");
         let mut s = Status::new(
             Some("db".into()),
             "r".into(),

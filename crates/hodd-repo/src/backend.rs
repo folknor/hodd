@@ -114,15 +114,16 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// The unique name keeps concurrent writers of the same file, in this or another process,
 /// from writing into one temporary file and publishing it half written. A writer that is
 /// killed leaves its temporary file behind; it never has the name of a repository file.
-/// The cache evicts such leftovers when it is opened (`layout::remove_stale_cache_temps`).
+/// When the cache is opened it attempts to evict such leftovers where traversal can be
+/// pinned safely, and skips eviction elsewhere (`layout::remove_stale_cache_temps`).
 /// In a local repository hodd leaves them alone on purpose: restic writes temporary files
 /// there under the same `<name>-tmp-` prefix, and an age cutoff cannot prove a writer of
 /// either tool dead, so a backup client deleting them could break a live writer.
 ///
 /// On Unix this does not sync the directory; a caller that needs the rename to survive a
-/// crash syncs it afterwards (`layout::sync_dir`), as the local backend does. On Windows
-/// the rename is itself write-through (`durable`), durable once it returns provided the
-/// directory's own entry is, and `sync_dir` does nothing.
+/// crash syncs it afterwards (`durable::sync_up_to`), as the local backend does. On
+/// Windows the rename is itself write-through (`durable`), durable once it returns
+/// provided the directory's own entry is, and `sync_up_to` does nothing.
 ///
 /// On Unix the file gets mode 0666 less the umask, so it stays readable for other accounts the
 /// umask allows, e.g. a group sharing a local repository.

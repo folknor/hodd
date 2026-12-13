@@ -145,10 +145,11 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
     // seen under it has no live writer: a crashed store's copy of the secret is removed
     // by the next one.
     let _lock = platform::lock_private(&dir.join(LOCK_NAME))?;
-    #[cfg(not(windows))]
-    sync_password_dir_ancestors(dir)?;
-    // On Windows the write-through rename covers publication of the file. A directory
-    // flush is undocumented there, so crash durability requires a provisioned directory path.
+    // Retry the chain even for existing directories, which a previous store could
+    // have left unsynced. The final rename covers the password entry itself. On
+    // Windows crash durability requires an already durable directory path.
+    hodd_repo::durable::sync_up_to(dir, None)
+        .with_context(|| format!("syncing the password directory path {}", dir.display()))?;
     remove_leftovers(dir, TEMP_PREFIX);
     let mut tmp = TempFile::create_with(dir, TEMP_PREFIX, &platform::create_private)?;
     if let Err(e) = tmp.write_all(&data) {
@@ -170,21 +171,6 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
             )
         }),
     }
-}
-
-#[cfg(not(windows))]
-fn sync_password_dir_ancestors(dir: &Path) -> Result<()> {
-    let resolved = dir
-        .canonicalize()
-        .with_context(|| format!("resolving password directory {}", dir.display()))?;
-    // Sync on every store. An earlier attempt may have created directories and
-    // stopped before syncing them. Path components traversed only before resolution
-    // (such as symlinks) must already be durable. The final rename syncs the directory itself.
-    for parent in resolved.ancestors().skip(1) {
-        hodd_repo::durable::sync_dir(parent)
-            .with_context(|| format!("syncing {} (password directory path)", parent.display()))?;
-    }
-    Ok(())
 }
 
 /// The password directory's store lock, in the namespace `state::RESERVED_PREFIX`

@@ -209,13 +209,9 @@ impl<'a> Journal<'a> {
     /// write-through rename. The state directory's own entry is made durable by
     /// `lock::acquire` on Unix, and is a provisioning prerequisite on Windows.
     pub fn confirm_binding(&mut self) -> Result<()> {
-        #[cfg(not(windows))]
-        {
-            let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-            hodd_repo::durable::sync_dir(dir)
-                .with_context(|| format!("syncing the directory of {}", self.path.display()))?;
-        }
-        Ok(())
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        hodd_repo::durable::sync_dir(dir)
+            .with_context(|| format!("syncing the directory of {}", self.path.display()))
     }
 
     /// Appends one line and syncs the file's data, never the state directory.
@@ -647,19 +643,29 @@ mod tests {
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
         j.confirm_binding()?;
-        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m));
-        mode(0o300)?;
-        // Privileged users open the directory regardless; nothing to observe then.
-        let unreadable = std::fs::File::open(d.path()).is_err();
-        let confirmed = j.confirm_binding();
-        mode(0o700)?;
-        if unreadable {
-            let err = format!(
-                "{:#}",
-                confirmed.err().context("confirm_binding must fail")?
-            );
-            assert!(err.contains("syncing the directory"), "{err}");
+        /// Restores the directory's permissions on every exit, a panic included, so the
+        /// fixture can clean up.
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
         }
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o300))?;
+        let restore = Restore(d.path());
+        // A privileged user (root) opens the directory regardless, which leaves the
+        // sync failure unprovoked: fail rather than pass without testing anything.
+        anyhow::ensure!(
+            std::fs::File::open(d.path()).is_err(),
+            "removing read permission did not stop the directory opening (running as root?)"
+        );
+        let confirmed = j.confirm_binding();
+        drop(restore);
+        let err = format!(
+            "{:#}",
+            confirmed.err().context("confirm_binding must fail")?
+        );
+        assert!(err.contains("syncing the directory"), "{err}");
         Ok(())
     }
 }

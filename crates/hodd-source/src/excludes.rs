@@ -1,8 +1,10 @@
 //! Exclude rules for presets, globs, `if-present`, and `larger-than`.
 //!
 //! Globs match the **original** path after converting backslashes to slashes and folding
-//! ASCII case. Glob literals fold ASCII letters and otherwise compare UTF-8 bytes after that
-//! normalization; `?` and character classes operate on bytes. This is hodd's own portable
+//! ASCII case. Glob literals compare their UTF-8 bytes against the path's encoded bytes
+//! after normalization. Windows paths use WTF-8, preserving lone surrogates as distinct
+//! three-byte sequences. A literal U+FFFD only matches an actual replacement character.
+//! On Unix, matching uses the original filename bytes. This is hodd's own portable
 //! rule, not NTFS lookup: NTFS folds through a per-volume upcase table and can be made
 //! case-sensitive per directory, so a pattern written `\u{e9}` does not match `\u{c9}`, and an
 //! ASCII case variant in a case-sensitive directory is excluded too. ASCII is the boundary
@@ -12,7 +14,7 @@
 //! A pattern without a drive prefix or leading separator matches at any depth.
 //! For example, `pagefile.sys` becomes `**/pagefile.sys`. The drive wildcard `?:/` is anchored.
 //! A whole `**` component is recursive. `*`, `?`, and character classes stay within a
-//! component. Wildcards operate on UTF-8 bytes. Braces provide alternation.
+//! component. Wildcards operate on encoded bytes. Braces provide alternation.
 //! The walker prunes excluded directories.
 //! User globs that require a literal separator at the end are rejected. To exclude a
 //! directory and prune its contents, write its path without the trailing separator.
@@ -21,6 +23,8 @@ use std::{borrow::Cow, path::Path};
 
 use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
 use serde::{Deserialize, Serialize};
+
+const MAX_ALTERNATION_DEPTH: usize = 100;
 
 /// Quotes wildcard punctuation using singleton classes. Backslashes still separate paths.
 fn escape_glob(path: &str) -> String {
@@ -114,7 +118,7 @@ impl Parser<'_> {
                 '[' => tokens.push(Token::Class(self.class()?)),
                 '}' => return Err(GlobError("unopened alternation")),
                 '{' => {
-                    if depth == 100 {
+                    if depth == MAX_ALTERNATION_DEPTH {
                         return Err(GlobError("too many nested alternations"));
                     }
                     let mut alternatives = Vec::new();
@@ -526,10 +530,7 @@ impl<'a> MatchPath<'a> {
 }
 
 fn match_key(path: &Path) -> Cow<'_, [u8]> {
-    let mut path = match path.to_string_lossy() {
-        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
-        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
-    };
+    let mut path = Cow::Borrowed(path.as_os_str().as_encoded_bytes());
     if path
         .iter()
         .any(|byte| *byte == b'\\' || byte.is_ascii_uppercase())
@@ -1438,6 +1439,47 @@ mod glob_regression {
                 expected,
                 "{pattern:?} against {path:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn globs_preserve_lone_surrogates() -> anyhow::Result<()> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let path = OsString::from_wide(&[0xd800, u16::from(b'A')]);
+        let other = OsString::from_wide(&[0xd801, u16::from(b'A')]);
+        let replacement = Path::new("\u{fffd}A");
+        assert_ne!(match_key(Path::new(&path)), match_key(Path::new(&other)));
+
+        for (glob, matches_surrogate, matches_replacement) in [
+            ("\u{fffd}a", false, true),
+            ("??a", false, false),
+            ("???a", true, true),
+            ("[\u{fffd}][\u{fffd}][\u{fffd}]a", false, true),
+        ] {
+            let rules = ExcludeSet::compile(&ExcludeRules {
+                globs: vec![glob.into()],
+                ..ExcludeRules::default()
+            })?;
+            for (path, expected) in [
+                (Path::new(&path), matches_surrogate),
+                (Path::new(&other), matches_surrogate),
+                (replacement, matches_replacement),
+            ] {
+                assert_eq!(
+                    rules.is_excluded(path),
+                    expected,
+                    "{glob:?} against {path:?}"
+                );
+                assert_eq!(
+                    !rules.matching(path).is_empty(),
+                    expected,
+                    "{glob:?} against {path:?}"
+                );
+            }
         }
         Ok(())
     }

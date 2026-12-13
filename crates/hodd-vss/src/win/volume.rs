@@ -87,7 +87,9 @@ impl Drop for Handle {
 }
 
 /// Opens `path` without following a final reparse point, with no data access.
-fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
+fn open_no_follow(path: &[u16], budget: &Budget) -> Result<Handle, Error> {
+    const OP: &str = "CreateFileW";
+    budget.check(OP)?;
     let z = nul_terminated(path);
     // SAFETY: NUL-terminated path; null security attributes and template.
     let h = unsafe {
@@ -102,7 +104,7 @@ fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        return Err(win32_err("CreateFileW", path));
+        return Err(win32_err(OP, path));
     }
     Ok(Handle(h))
 }
@@ -114,6 +116,7 @@ fn open_no_follow(path: &[u16]) -> Result<Handle, Error> {
 pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot, Error> {
     let original = root.original();
     let drive = nul_terminated(&root.drive_root());
+    budget.check("GetDriveTypeW")?;
     // SAFETY: NUL-terminated.
     let kind = unsafe { GetDriveTypeW(drive.as_ptr()) };
     if kind == DRIVE_REMOTE {
@@ -121,8 +124,7 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
             root: to_path(&original),
         }));
     }
-    budget.check("CreateFileW")?;
-    let h = open_no_follow(&root.verbatim())?;
+    let h = open_no_follow(&root.verbatim(), budget)?;
     budget.check("GetFileInformationByHandleEx")?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: buffer of the declared size for this information class.
@@ -212,8 +214,7 @@ fn normalized_mount_folder(
 ) -> Result<Vec<Vec<u16>>, Error> {
     let mut path = volume.to_vec();
     path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
-    budget.check("CreateFileW")?;
-    let handle = open_no_follow(&path)?;
+    let handle = open_no_follow(&path, budget)?;
     let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
     mount_folder_components(volume, &final_path).ok_or_else(|| {
         Error::new(ErrorKind::Win32 {
@@ -227,8 +228,11 @@ fn normalized_mount_folder(
     })
 }
 
+// Size for a maximum-length extended path including the terminator. The mount
+// enumeration API does not return a required size as GetFinalPathNameByHandleW does.
 const MOUNT_BUF: u32 = 32_768;
-/// Characters for a volume GUID path (49 with the NUL).
+/// The result is a volume GUID path (49 characters with the NUL), independent of
+/// the input mount path length.
 const VOLUME_NAME_BUF: u32 = 64;
 
 impl Topology for LiveTopology<'_> {
@@ -302,18 +306,13 @@ impl Topology for LiveTopology<'_> {
     }
 
     fn is_supported(&mut self, volume: &[u16]) -> Result<bool, Error> {
-        self.budget.check("IsVolumeSupported")?;
         let mut z = nul_terminated(volume);
         let mut supported = BOOL(0);
-        // SAFETY: NUL-terminated volume name; out pointer derived from a &mut.
-        let hr = unsafe {
-            self.components.IsVolumeSupported(
-                GUID::zeroed(),
-                z.as_mut_ptr(),
-                (&raw mut supported).cast_const(),
-            )
-        };
-        super::com::check("IsVolumeSupported", hr)?;
+        // SAFETY: NUL-terminated volume name and writable out pointer.
+        self.budget.call("IsVolumeSupported", || unsafe {
+            self.components
+                .IsVolumeSupported(GUID::zeroed(), z.as_mut_ptr(), &raw mut supported)
+        })?;
         Ok(supported.as_bool())
     }
 }
@@ -328,9 +327,9 @@ pub(crate) fn verify_edges(
     budget: &Budget,
 ) -> Result<(), Error> {
     for edge in map.crossable_edges() {
-        budget.check("VerifyShadowMount")?;
-        match read_mount_target(&edge.shadow_folder) {
+        match read_mount_target(&edge.shadow_folder, budget) {
             Ok(Some(sub)) if wide_eq_ascii_ci(&sub, &nt_volume_name(&edge.child)) => {}
+            Err(e) if matches!(&e.kind, ErrorKind::Timeout { .. }) => return Err(e),
             outcome => {
                 let why = match outcome {
                     Ok(Some(sub)) => format!("points to {}", lossy(&sub)),
@@ -358,10 +357,11 @@ pub(crate) fn verify_edges(
 const REPARSE_WORDS: u32 = MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 4;
 
 /// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
-fn read_mount_target(path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
-    let h = open_no_follow(path)?;
+fn read_mount_target(path: &[u16], budget: &Budget) -> Result<Option<Vec<u16>>, Error> {
+    let h = open_no_follow(path, budget)?;
     let mut buf = vec![0u32; REPARSE_WORDS as usize];
     let mut returned = 0u32;
+    budget.check("DeviceIoControl")?;
     // SAFETY: output buffer of the given byte size; synchronous handle, no OVERLAPPED.
     let ok = unsafe {
         DeviceIoControl(

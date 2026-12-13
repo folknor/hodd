@@ -521,8 +521,12 @@ mod tests {
         ffi::OsString,
         io::Cursor,
         path::PathBuf,
-        sync::{Arc, atomic::AtomicUsize},
-        time::{Duration, Instant},
+        sync::{
+            Arc, Mutex,
+            atomic::AtomicUsize,
+            mpsc::{self, Receiver, Sender},
+        },
+        time::Duration,
     };
 
     use crate::ByteSize;
@@ -543,8 +547,10 @@ mod tests {
             node::{Metadata, Node, NodeType},
         },
         backends::LocalBackend,
+        blob::packer::PACK_WRITER_QUEUE,
+        crypto::OVERHEAD,
         error::ErrorKind,
-        repofile::indexfile::IndexFile,
+        repofile::{configfile::Chunker, indexfile::IndexFile},
     };
 
     /// A local repository that fails pack writes after a configurable number of writes.
@@ -552,7 +558,6 @@ mod tests {
     struct FailingPacks {
         inner: LocalBackend,
         packs_before_failure: AtomicUsize,
-        failed: Arc<AtomicUsize>,
     }
 
     impl ReadBackend for FailingPacks {
@@ -593,7 +598,6 @@ mod tests {
                     })
                     .is_err()
             {
-                _ = self.failed.fetch_add(1, Ordering::SeqCst);
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
             }
             self.inner.write_bytes(file, id, content)
@@ -608,15 +612,28 @@ mod tests {
         }
     }
 
-    /// `files` files of `len` bytes each, the first `distinct` of them distinct and the
-    /// rest copies of the first; counts the entries pulled. A copy is only handed out once
-    /// `failed` is nonzero, so the copies cannot all be read before the failure.
+    /// Records the source position when the writer records its error.
+    struct SignalCancellation {
+        signal: Sender<()>,
+        pulled: Arc<AtomicUsize>,
+        at_failure: Arc<AtomicUsize>,
+    }
+
+    impl Observer for SignalCancellation {
+        fn cancel_recorded(&self, _at: Instant) {
+            self.at_failure
+                .store(self.pulled.load(Ordering::SeqCst), Ordering::SeqCst);
+            _ = self.signal.send(());
+        }
+    }
+
+    /// Counts source pulls and optionally parks the first duplicate until cancellation.
     struct CountingSource {
         files: usize,
         distinct: usize,
         len: usize,
         pulled: Arc<AtomicUsize>,
-        failed: Arc<AtomicUsize>,
+        wait_for_cancel: Option<Arc<Mutex<Receiver<()>>>>,
     }
 
     impl ReadSource for CountingSource {
@@ -630,34 +647,35 @@ mod tests {
 
         fn entries(&self) -> Self::Iter {
             let (len, distinct, pulled) = (self.len, self.distinct, self.pulled.clone());
-            let failed = self.failed.clone();
+            let wait_for_cancel = self.wait_for_cancel.clone();
             Box::new((0..self.files).map(move |i| {
                 _ = pulled.fetch_add(1, Ordering::SeqCst);
-                if i >= distinct {
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while failed.load(Ordering::SeqCst) == 0 {
-                        assert!(Instant::now() < deadline, "no pack write failed");
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                let name = OsString::from(format!("f{i:05}"));
+                let path = PathBuf::from("/src").join(&name);
+                if i == distinct
+                    && let Some(wait) = &wait_for_cancel
+                    && wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .is_err()
+                {
+                    return Err(ReadSourceError {
+                        path,
+                        error: RusticError::new(ErrorKind::Internal, "no cancellation recorded"),
+                    });
                 }
-                // a cheap generator, seeded per distinct file
+                // Stored without compression in the failure tests. A distinct prefix
+                // gives each file its own chunk id.
                 let seed = if i < distinct { i } else { 0 };
-                let mut x = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                let data: Vec<u8> = (0..len)
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        x.to_le_bytes()[0]
-                    })
-                    .collect();
+                let mut data = vec![0; len];
+                data[..size_of::<usize>()].copy_from_slice(&seed.to_le_bytes());
                 let meta = Metadata {
                     size: len as u64,
                     ..Metadata::default()
                 };
-                let name = OsString::from(format!("f{i:05}"));
                 Ok(ReadSourceEntry {
-                    path: PathBuf::from("/src").join(&name),
+                    path,
                     node: Node::new_node(&name, NodeType::File, meta),
                     open: Some(Cursor::new(data)),
                 })
@@ -665,31 +683,22 @@ mod tests {
         }
     }
 
-    /// [`assert_backup_stops_at`] at the widths of a 1-, 2- and 4-core host, each on a
-    /// fresh repository and source (the source's copy gate opens on the backend's first
-    /// failure, so nothing may carry over between widths).
-    fn assert_backup_stops(
-        files: usize,
-        distinct: usize,
-        completed_packs: usize,
-    ) -> anyhow::Result<()> {
+    const FAILURE_TEST_FILES: usize = 64;
+    const FAILURE_TEST_FILE_BYTES: usize = 16 * 1024;
+    const FAILURE_TEST_PACK_BYTES: usize = 64 * 1024;
+    const FILES_PER_PACK: usize =
+        FAILURE_TEST_PACK_BYTES.div_ceil(FAILURE_TEST_FILE_BYTES + OVERHEAD as usize);
+
+    /// Exercise each failure at the widths of a 1-, 2- and 4-core host.
+    fn assert_backup_stops(distinct: usize, completed_packs: usize) -> anyhow::Result<()> {
         for cores in [1, 2, 4] {
-            assert_backup_stops_at(
-                files,
-                distinct,
-                Parallelism::for_cores(cores),
-                completed_packs,
-            )
-            .map_err(|e| e.context(format!("at {cores} cores")))?;
+            assert_backup_stops_at(distinct, Parallelism::for_cores(cores), completed_packs)
+                .map_err(|e| e.context(format!("at {cores} cores")))?;
         }
         Ok(())
     }
 
-    /// Runs a backup of `files` 16 KiB files, `distinct` of them distinct, into a
-    /// repository with 1 MiB data packs. Fails writes after `completed_packs` and
-    /// checks the original error, the source read bound, and what was persisted.
     fn assert_backup_stops_at(
-        files: usize,
         distinct: usize,
         widths: Parallelism,
         completed_packs: usize,
@@ -698,13 +707,15 @@ mod tests {
         let backend = Arc::new(FailingPacks {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             packs_before_failure: AtomicUsize::new(usize::MAX),
-            failed: Arc::new(AtomicUsize::new(0)),
         });
         let backends = RepositoryBackends::new(backend.clone());
         let config = ConfigOptions {
-            set_datapack_size: Some(ByteSize::mib(1)),
+            set_chunker: Some(Chunker::FixedSize),
+            set_chunk_size: Some(ByteSize::kib(16)),
+            set_compression: Some(0),
+            set_datapack_size: Some(ByteSize::kib(64)),
             set_datapack_growfactor: Some(0),
-            set_datapack_size_limit: Some(ByteSize::mib(1)),
+            set_datapack_size_limit: Some(ByteSize::kib(64)),
             ..ConfigOptions::default()
         };
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
@@ -717,30 +728,60 @@ mod tests {
             .store(completed_packs, Ordering::SeqCst);
 
         let pulled = Arc::new(AtomicUsize::new(0));
+        let (signal, wait) = mpsc::channel();
+        let at_failure = Arc::new(AtomicUsize::new(0));
         let src = CountingSource {
-            files,
+            files: FAILURE_TEST_FILES,
             distinct,
-            len: 16 * 1024,
+            len: FAILURE_TEST_FILE_BYTES,
             pulled: pulled.clone(),
-            failed: backend.failed.clone(),
+            wait_for_cancel: (distinct < FAILURE_TEST_FILES).then(|| Arc::new(Mutex::new(wait))),
         };
         let snap = SnapshotOptions::default().to_snapshot().unwrap();
         let opts = BackupOptions::default();
+        let diagnostics = crate::diagnostics::Recorded::default();
         let err = crate::commands::backup::archive_with_parent_outcome(
             &repo,
             &opts,
             None,
             &src,
             snap,
-            &crate::diagnostics::Recorded::default(),
-            None,
+            &diagnostics,
+            Some(Arc::new(SignalCancellation {
+                signal,
+                pulled: pulled.clone(),
+                at_failure: at_failure.clone(),
+            })),
             widths,
         )
         .unwrap_err();
 
         assert!(err.to_string().contains("pack write failed"), "{err}");
         let pulled = pulled.load(Ordering::SeqCst);
-        assert!(pulled < files / 2, "{pulled} of {files} entries were read");
+        assert!(
+            diagnostics.source_errors().is_empty(),
+            "source gate timed out"
+        );
+        // Count completed packs, the failed write, the writer queue and the pack
+        // being assembled. Each input is one blob. Beyond the pack assembly there
+        // are two ordered windows, three handoffs in the data packer, and one
+        // entry looked ahead by the tree iterator.
+        assert!(pulled >= (completed_packs + 1) * FILES_PER_PACK);
+        if distinct < FAILURE_TEST_FILES {
+            // The callback runs before the stop flag is set. Snapshot the
+            // pull count before the gate lets any duplicate proceed.
+            let at_failure = at_failure.load(Ordering::SeqCst);
+            assert!((distinct..=distinct + 1).contains(&at_failure));
+        } else {
+            let max_pulled = (completed_packs + 1 + PACK_WRITER_QUEUE + 1) * FILES_PER_PACK
+                + widths.file_readers
+                + widths.data_compressors
+                + 4;
+            assert!(
+                pulled <= max_pulled,
+                "{pulled} entries pulled, limit {max_pulled}"
+            );
+        }
         let snapshots = backend.inner.list_with_size(FileType::Snapshot).unwrap();
         assert_eq!(snapshots.len(), 0, "a snapshot was saved");
 
@@ -766,23 +807,24 @@ mod tests {
         Ok(())
     }
 
-    /// A failed pack write stops the backup: 64 MiB of distinct data, the first pack fails.
+    /// A failed pack write stops the backup: the first full pack fails.
     #[test]
     fn a_failed_pack_write_stops_the_backup() -> anyhow::Result<()> {
-        assert_backup_stops(4096, 4096, 0)
+        assert_backup_stops(FAILURE_TEST_FILES, 0)
     }
 
     /// The writer's failure stops the backup by itself: after the first full pack, the
     /// source only repeats data, so no later pack is submitted that could notice it.
     #[test]
     fn a_failed_last_pack_write_stops_the_backup() -> anyhow::Result<()> {
-        // 400 distinct files fill a 1 MiB pack even though the generated data compresses
-        assert_backup_stops(4096, 400, 0)
+        // TreeIterator looks one entry ahead before yielding the last file in
+        // the first pack, so keep that additional entry ahead of the gate.
+        assert_backup_stops(FILES_PER_PACK + 1, 0)
     }
 
     #[test]
     fn a_failed_backup_indexes_its_completed_packs() -> anyhow::Result<()> {
-        assert_backup_stops(4096, 4096, 1)
+        assert_backup_stops(FAILURE_TEST_FILES, 1)
     }
 
     /// Files whose stat size is not the length their reader returns: each pair is
@@ -1043,7 +1085,7 @@ mod tests {
             distinct: 2,
             len: 1024,
             pulled: Arc::new(AtomicUsize::new(0)),
-            failed: Arc::new(AtomicUsize::new(1)),
+            wait_for_cancel: None,
         };
         let opts = BackupOptions::default();
         let first = repo

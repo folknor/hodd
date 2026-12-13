@@ -129,75 +129,86 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn test_tree_iter(case: &str, paths: &[&str], expected: &str) -> anyhow::Result<()> {
-        let paths = paths
+    fn test_tree_iter(paths: &[&str], expected: &[Option<(&str, &str)>]) {
+        let paths = paths.iter().map(|path| {
+            let path = Path::new(path);
+            let node = Node::new_node(
+                path.file_name().unwrap(),
+                NodeType::Dir,
+                Metadata::default(),
+            );
+            (path.to_path_buf(), node, ())
+        });
+        let result: Vec<_> = TreeIterator::new(paths).collect();
+        let events: Vec<_> = result
             .iter()
-            .map(|p| {
-                let path = Path::new(p);
-                let name = path
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("{case}: missing file name for {p}"))?;
-                Ok((
-                    path.to_path_buf(),
-                    Node::new_node(name, NodeType::Dir, Metadata::default()),
-                    (),
-                ))
+            .map(|item| match item {
+                TreeType::NewTree((path, node, name)) => {
+                    assert_eq!(&*node.name(), name.as_os_str());
+                    Some((path.to_str().unwrap(), name.to_str().unwrap()))
+                }
+                TreeType::EndTree => None,
+                TreeType::Other(item) => panic!("unexpected file event: {item:?}"),
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        let result: Vec<_> = TreeIterator::new(paths.into_iter()).collect();
-        assert_eq!(format!("{result:#?}"), expected.trim_end(), "{case}");
-        Ok(())
+            .collect();
+        assert_eq!(events, expected);
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn test_tree_iter_nix() -> anyhow::Result<()> {
-        let cases: [(&str, &[&str], &str); 6] = [
-            (
-                "simple",
-                &["a", "a/b", "a/b/c"],
-                include_str!("snapshots/tree-simple.txt"),
-            ),
-            (
-                "simple_root",
-                &["/a", "/a/b", "/a/b/c"],
-                include_str!("snapshots/tree-simple_root.txt"),
-            ),
-            (
-                "simple_relative",
-                &["./a", "./a/b", "./a/b/c"],
-                include_str!("snapshots/tree-simple_relative.txt"),
-            ),
-            (
-                "complex",
-                &["a/b", "a/b/c", "a/b/d", "f"],
-                include_str!("snapshots/tree-complex.txt"),
-            ),
-            (
-                "complex_root",
-                &["/a/b", "/a/b/c", "/a/b/d", "/f"],
-                include_str!("snapshots/tree-complex_root.txt"),
-            ),
-            (
-                "complex_relative",
-                &["./a/b", "./a/b/c", "./a/b/d", "./f"],
-                include_str!("snapshots/tree-complex_relative.txt"),
-            ),
-        ];
-        for (case, paths, expected) in cases {
-            test_tree_iter(case, paths, expected)?;
+    fn tree_iter_enters_and_leaves_ancestors() {
+        for prefix in ["", "/", "./"] {
+            let pa = format!("{prefix}a");
+            let pb = format!("{prefix}a/b");
+            let pc = format!("{prefix}a/b/c");
+            let pd = format!("{prefix}a/b/d");
+            let pf = format!("{prefix}f");
+            test_tree_iter(
+                &[&pa, &pb, &pc],
+                &[
+                    Some((&pa, "a")),
+                    Some((&pb, "b")),
+                    Some((&pc, "c")),
+                    None,
+                    None,
+                    None,
+                ],
+            );
+            test_tree_iter(
+                &[&pb, &pc, &pd, &pf],
+                &[
+                    Some((&pa, "a")),
+                    Some((&pb, "b")),
+                    Some((&pc, "c")),
+                    None,
+                    Some((&pd, "d")),
+                    None,
+                    None,
+                    None,
+                    Some((&pf, "f")),
+                    None,
+                ],
+            );
         }
-        Ok(())
     }
 
     #[cfg(windows)]
     #[test]
-    fn test_tree_iter_windows() -> anyhow::Result<()> {
+    fn tree_iter_enters_and_leaves_windows_drive_roots() {
         test_tree_iter(
-            "windows",
             &[r"C:\a", r"C:\a\b", r"D:\a"],
-            include_str!("snapshots/tree-windows.txt"),
-        )
+            &[
+                Some(("C:", "C")),
+                Some((r"C:\a", "a")),
+                Some((r"C:\a\b", "b")),
+                None,
+                None,
+                None,
+                Some(("D:", "D")),
+                Some((r"D:\a", "a")),
+                None,
+                None,
+            ],
+        );
     }
 }

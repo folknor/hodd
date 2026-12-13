@@ -158,7 +158,7 @@ mod tests {
         let sub: Vec<u16> = sub.encode_utf16().collect();
         let print: Vec<u16> = print.encode_utf16().collect();
         let mut path = Vec::new();
-        for c in sub.iter().chain(print.iter()) {
+        for c in print.iter().chain(&[0]).chain(sub.iter()).chain(&[0]) {
             path.extend_from_slice(&c.to_le_bytes());
         }
         let mut b = Vec::new();
@@ -169,9 +169,9 @@ mod tests {
         b.extend_from_slice(&0u16.to_le_bytes());
         let sl = u16::try_from(sub.len() * 2).expect("test name fits u16");
         let pl = u16::try_from(print.len() * 2).expect("test name fits u16");
+        b.extend_from_slice(&(pl + 2).to_le_bytes());
+        b.extend_from_slice(&sl.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
-        b.extend_from_slice(&sl.to_le_bytes());
-        b.extend_from_slice(&sl.to_le_bytes());
         b.extend_from_slice(&pl.to_le_bytes());
         if let Some(f) = flags {
             b.extend_from_slice(&f.to_le_bytes());
@@ -182,6 +182,80 @@ mod tests {
 
     fn s(w: &[u16]) -> String {
         String::from_utf16(w).expect("valid UTF-16")
+    }
+
+    #[test]
+    fn documented_link_layouts() {
+        // Hand-built REPARSE_DATA_BUFFER bytes using the documented Windows layout.
+        // Names are NUL-terminated, with the print name first when it is nonempty.
+        type Case = (
+            &'static [u8],
+            &'static str,
+            &'static str,
+            Option<u32>,
+            &'static str,
+            bool,
+        );
+        let cases: [Case; 4] = [
+            (
+                include_bytes!("../tests/fixtures/reparse_junction.bin"),
+                r"\??\C:\Target",
+                r"C:\Target",
+                None,
+                r"C:\Target",
+                false,
+            ),
+            (
+                include_bytes!("../tests/fixtures/reparse_absolute_symlink.bin"),
+                r"\??\C:\Target\file",
+                r"C:\Target\file",
+                Some(0),
+                r"C:\Target\file",
+                false,
+            ),
+            (
+                include_bytes!("../tests/fixtures/reparse_relative_symlink.bin"),
+                r"..\file",
+                r"..\file",
+                Some(1),
+                r"..\file",
+                false,
+            ),
+            (
+                include_bytes!("../tests/fixtures/reparse_volume_mount.bin"),
+                r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                "",
+                None,
+                r"Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                true,
+            ),
+        ];
+        for (bytes, substitute, print, flags, target, is_volume_mount) in cases {
+            let raw = parse_reparse_link(bytes).expect("link payload parses");
+            assert_eq!(s(&raw.substitute_name), substitute);
+            assert_eq!(s(&raw.print_name), print);
+            assert_eq!(raw.symlink_flags, flags);
+            let link = parse_link(bytes).expect("walker link parses");
+            assert_eq!(s(&link.target), target);
+            assert_eq!(link.is_volume_mount, is_volume_mount);
+            for end in 0..bytes.len() {
+                assert!(parse_link(&bytes[..end]).is_none(), "{substitute}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_bounds_hold_across_name_lengths() {
+        for len in 1..=128 {
+            let name = "x".repeat(len);
+            let bytes = buf(IO_REPARSE_TAG_MOUNT_POINT, &name, "", None);
+            let link = parse_link(&bytes).expect("link parses");
+            assert_eq!(s(&link.target), name);
+            assert!(!link.is_volume_mount);
+            for end in 0..bytes.len() {
+                assert!(parse_link(&bytes[..end]).is_none());
+            }
+        }
     }
 
     #[test]

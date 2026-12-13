@@ -16,7 +16,10 @@ use crate::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
         check_at_most, check_id, check_range, io_err,
         keyed_lock::KeyedLock,
-        layout::{RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link, remove_stale_cache_temps},
+        layout::{
+            CACHEDIR_TAG_TEMP_PREFIX, RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link,
+            remove_stale_cache_temps,
+        },
         verify_file_id, verify_file_id_list, write_atomically,
     },
     crypto::hasher::Hasher,
@@ -51,11 +54,7 @@ fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
     if head == signature {
         return Ok(());
     }
-    // A killed repair can leave this temporary in the shared cache base. The
-    // shard sweep only pins per-repository directories and their descendants, so
-    // such leftovers are not removed: cleaning them here would first need the base
-    // itself pinned, so a concurrent path replacement could not redirect removal.
-    let mut tmp = crate::durable::TempFile::create(dir, ".CACHEDIR.TAG.tmp-")?;
+    let mut tmp = crate::durable::TempFile::create(dir, CACHEDIR_TAG_TEMP_PREFIX)?;
     tmp.write_all(CACHEDIR_TAG.as_bytes())?;
     _ = tmp.commit(&path, true)?;
     Ok(())
@@ -581,8 +580,7 @@ impl Cache {
             })?;
         }
 
-        // Best-effort eviction of temporary files of killed writers: nothing else ever
-        // removes them.
+        // Sweep the shared base and this repository only where traversal can be pinned.
         remove_stale_cache_temps(&path, STALE_TEMP_AGE);
 
         Ok(Self { path })

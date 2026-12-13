@@ -102,9 +102,14 @@ fn parse_multi_sz(
 }
 
 /// Expands `%NAME%` references with `lookup`. The first reference that fails ends the
-/// expansion with its error (the entry is then skipped by the caller); `%%` and an unpaired
-/// `%` stay literal.
-fn expand_env<E>(s: &str, lookup: impl Fn(&str) -> Result<String, E>) -> Result<String, E> {
+/// expansion with its error (a `FilesNotToBackup` entry is then skipped by the caller);
+/// `%%` becomes one literal `%` and an unpaired `%` stays literal. hodd also expands
+/// `REG_EXPAND_SZ` profile paths with it, so both registry sources share one syntax.
+///
+/// # Errors
+///
+/// * The first error `lookup` returns.
+pub fn expand_env<E>(s: &str, lookup: impl Fn(&str) -> Result<String, E>) -> Result<String, E> {
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {

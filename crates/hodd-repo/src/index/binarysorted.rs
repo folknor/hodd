@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn full_trees() -> RusticResult<()> {
+    fn live_data_blobs_have_ids_without_locations() -> RusticResult<()> {
         let index = index();
 
         let id = "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;

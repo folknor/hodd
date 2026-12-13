@@ -356,6 +356,10 @@ impl Packer {
         let (tx, rx) = sync_channel(0);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the constructor is infallible; making it fallible reaches every packer caller"
+        )]
         let thread = std::thread::spawn(move || {
             let aborted = thread_aborted;
             let cancel = thread_cancel;
@@ -972,6 +976,10 @@ impl Actor {
         // One pack at a time: write it, index it, then take the next. The loop owns `rx`,
         // so stopping at the first error (or at an abort) drops it and the packer's next
         // send fails at once instead of queueing packs that would never be written.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the constructor is infallible; making it fallible reaches every packer caller"
+        )]
         let thread = std::thread::spawn(move || -> RusticResult<()> {
             let cancel = thread_cancel;
             let _guard = crate::pipeline::StopOnPanic(&cancel);
@@ -1059,13 +1067,18 @@ impl Drop for Actor {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::AtomicUsize,
-        thread::sleep,
+        sync::{
+            Mutex,
+            atomic::AtomicUsize,
+            mpsc::{Receiver, Sender, channel},
+        },
         time::{Duration, Instant},
     };
 
     use super::*;
-    use crate::parallelism::Parallelism;
+    use crate::{observe::Observer, parallelism::Parallelism};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
     fn isqrt_floors_as_pack_sizer_expects() {
@@ -1096,16 +1109,58 @@ mod tests {
         index::indexer::Indexer,
     };
 
-    /// A store that counts pack writes, each taking `delay`, and fails them if `fail`.
+    /// Counts writes and can hold the first pack in the backend until released.
     #[derive(Default)]
     struct PackStore {
-        delay: Duration,
+        gate: Option<WriteGate>,
+        observer: Option<Arc<PackEvents>>,
         fail: bool,
         started: AtomicUsize,
         done: AtomicUsize,
     }
 
+    struct WriteGate {
+        started: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    enum PackEvent {
+        Offered,
+        Cancelled,
+    }
+
+    struct PackEvents(Sender<PackEvent>);
+
+    impl Observer for PackEvents {
+        fn track(&self, stage: Stage, _bytes: usize) -> Option<Box<dyn crate::observe::Ticket>> {
+            if matches!(stage, Stage::DataWriter) {
+                _ = self.0.send(PackEvent::Offered);
+            }
+            None
+        }
+
+        fn cancel_recorded(&self, _at: Instant) {
+            _ = self.0.send(PackEvent::Cancelled);
+        }
+    }
+
     impl PackStore {
+        fn gated(fail: bool) -> (Arc<Self>, Receiver<()>, Sender<()>, Receiver<PackEvent>) {
+            let (started, wait_for_start) = channel();
+            let (release, wait_for_release) = channel();
+            let (events, wait_for_event) = channel();
+            let store = Arc::new(Self {
+                fail,
+                gate: Some(WriteGate {
+                    started,
+                    release: Mutex::new(wait_for_release),
+                }),
+                observer: Some(Arc::new(PackEvents(events))),
+                ..Self::default()
+            });
+            (store, wait_for_start, release, wait_for_event)
+        }
+
         fn started(&self) -> usize {
             self.started.load(Ordering::SeqCst)
         }
@@ -1153,8 +1208,17 @@ mod tests {
             if file.file_type() != FileType::Pack {
                 return Ok(());
             }
-            _ = self.started.fetch_add(1, Ordering::SeqCst);
-            sleep(self.delay);
+            let attempt = self.started.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0
+                && let Some(gate) = &self.gate
+            {
+                gate.started.send(()).unwrap();
+                gate.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TEST_TIMEOUT)
+                    .unwrap();
+            }
             _ = self.done.fetch_add(1, Ordering::SeqCst);
             if self.fail {
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
@@ -1196,7 +1260,12 @@ mod tests {
             false,
         );
         let indexer = Indexer::new(be.clone()).into_shared();
-        let cancel = Cancel::default();
+        let observer = store
+            .observer
+            .as_ref()
+            .map(Arc::clone)
+            .map(|observer| -> Arc<dyn Observer> { observer });
+        let cancel = Cancel::observed(observer);
         let packer = packer_on(&be, BlobType::Data, &indexer, &cancel);
         (packer, indexer, cancel)
     }
@@ -1282,20 +1351,119 @@ mod tests {
     }
 
     #[test]
+    fn written_pack_header_and_saved_index_locate_each_encrypted_blob() -> anyhow::Result<()> {
+        for compression in [None, Some(mzstd::Level::DEFAULT)] {
+            assert_written_pack(compression)?;
+        }
+        Ok(())
+    }
+
+    fn assert_written_pack(compression: Option<mzstd::Level>) -> anyhow::Result<()> {
+        use crate::{
+            backend::decrypt::{DecryptReadBackend, ListedFile},
+            backends::LocalBackend,
+            repofile::indexfile::IndexFile,
+        };
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let store = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        store.create()?;
+        let be = DecryptBackend::with_write_settings(
+            store,
+            Key::from_keys(&[1; 32], &[2; 16], &[3; 16]),
+            compression,
+            false,
+        );
+        let indexer = Indexer::new(be.clone()).into_shared();
+        let packer = packer_on(&be, BlobType::Data, &indexer, &Cancel::default());
+        let inputs = [blob(0, 100), blob(1, 233)];
+        for (data, id) in &inputs {
+            packer.add(data.clone(), *id).unwrap();
+        }
+        _ = packer.finalize()?;
+        indexer.finalize()?;
+
+        let listed = be
+            .stream_all::<IndexFile>()?
+            .collect::<RusticResult<Vec<_>>>()?;
+        let [ListedFile::Read(_, index)] = listed.as_slice() else {
+            anyhow::bail!("expected a single readable index");
+        };
+        let [pack] = index.packs.as_slice() else {
+            anyhow::bail!("expected both blobs in one pack");
+        };
+        let listed = be.list_with_size(FileType::Pack)?;
+        let [(pack_id, size)] = listed.as_slice() else {
+            anyhow::bail!("expected a single pack file");
+        };
+        assert_eq!(pack_id, &*pack.id);
+        let bytes = be.read_stored(FileType::Pack, pack_id, *size)?;
+        let (body, trailer) = bytes.split_at(bytes.len() - 4);
+        let header_len = u32::from_le_bytes(trailer.try_into()?) as usize;
+        let (payload, header) = body.split_at(body.len() - header_len);
+
+        let mut expected_header = Vec::new();
+        let mut offset = 0;
+        assert_eq!(pack.blobs.len(), inputs.len());
+        for ((data, id), entry) in inputs.iter().zip(&pack.blobs) {
+            let plaintext_len = u32::try_from(data.len())?;
+            let length = entry.location.length;
+            assert_eq!(entry.id, *id);
+            assert_eq!(entry.tpe, BlobType::Data);
+            assert_eq!(entry.location.offset, offset);
+            if compression.is_some() {
+                assert_eq!(
+                    entry.location.uncompressed_length,
+                    NonZeroU32::new(plaintext_len)
+                );
+                expected_header.push(2); // restic's compressed data tag
+                expected_header.extend_from_slice(&length.to_le_bytes());
+                expected_header.extend_from_slice(&plaintext_len.to_le_bytes());
+            } else {
+                assert_eq!(length, plaintext_len + crate::crypto::OVERHEAD);
+                assert_eq!(entry.location.uncompressed_length, None);
+                expected_header.push(0); // restic's uncompressed data tag
+                expected_header.extend_from_slice(&length.to_le_bytes());
+            }
+            expected_header.extend_from_slice(id.as_bytes());
+            let actual = be.read_encrypted_partial(
+                BackendFile::Pack(BlobType::Data),
+                pack_id,
+                entry.location,
+                id,
+            )?;
+            assert_eq!(&actual, data);
+            offset += length;
+        }
+
+        assert_eq!(offset as usize, payload.len());
+        assert_eq!(be.decrypt(header)?, expected_header);
+        Ok(())
+    }
+
+    #[test]
     fn a_blob_sent_again_while_its_pack_is_being_written_is_not_stored_again() {
-        // The first pack's write takes a second, so the second copy of `x` reaches the
-        // packer while the pack holding the first is queued or being written: no longer
-        // the pack being assembled and not yet indexed.
-        let store = Arc::new(PackStore {
-            delay: Duration::from_secs(1),
-            ..PackStore::default()
-        });
+        let (store, started, release, events) = PackStore::gated(false);
         let (packer, indexer, _) = packer(&store);
         let (data, x) = blob(0, 2000);
         packer.add(data.clone(), x).unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            events.recv_timeout(TEST_TIMEOUT),
+            Ok(PackEvent::Offered)
+        ));
+        assert!(!indexer.pending_has(BlobType::Data, &x));
+
         packer.add(data, x).unwrap();
         let (data, y) = blob(1, 2000);
         packer.add(data, y).unwrap();
+        // The next offer proves the ordered pipeline reached the duplicate while
+        // the original was still being written. A duplicate offer would add a pack.
+        assert!(matches!(
+            events.recv_timeout(TEST_TIMEOUT),
+            Ok(PackEvent::Offered)
+        ));
+        release.send(()).unwrap();
         _ = packer.finalize().unwrap();
         assert_eq!(store.done(), 2, "x was stored in a second pack");
         assert!(indexer.pending_has(BlobType::Data, &x));
@@ -1339,23 +1507,31 @@ mod tests {
 
     #[test]
     fn a_failed_pack_write_stops_the_packer() {
-        let store = Arc::new(PackStore {
-            fail: true,
-            ..PackStore::default()
-        });
+        let (store, started, release, events) = PackStore::gated(true);
         let (packer, _, cancel) = packer(&store);
-        // `add` refuses once the failure is recorded, which follows the first full pack
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut i = 0;
-        loop {
-            assert!(Instant::now() < deadline, "add kept accepting blobs");
-            let (data, id) = blob(i, 2000);
-            if packer.add(data, id).is_err() {
-                break;
-            }
-            i += 1;
-            sleep(Duration::from_millis(5));
+        let (data, id) = blob(0, 2000);
+        packer.add(data, id).unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            events.recv_timeout(TEST_TIMEOUT),
+            Ok(PackEvent::Offered)
+        ));
+        release.send(()).unwrap();
+        assert!(matches!(
+            events.recv_timeout(TEST_TIMEOUT),
+            Ok(PackEvent::Cancelled)
+        ));
+        // The callback precedes publication of the stop flag.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !cancel.is_set() {
+            assert!(
+                Instant::now() < deadline,
+                "packer did not publish cancellation"
+            );
+            std::thread::yield_now();
         }
+        let (data, id) = blob(1, 2000);
+        assert!(packer.add(data, id).is_err());
         _ = packer.finalize().unwrap_err();
         assert_eq!(store.started(), 1);
         assert_write_failure(&cancel);
@@ -1378,22 +1554,12 @@ mod tests {
 
     #[test]
     fn a_dropped_packer_records_the_failure_of_its_last_write() {
-        let store = Arc::new(PackStore {
-            fail: true,
-            delay: Duration::from_millis(200),
-            ..PackStore::default()
-        });
+        let (store, started, release, _events) = PackStore::gated(true);
         let (packer, _, cancel) = packer(&store);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut i = 0;
-        while store.started() == 0 {
-            assert!(Instant::now() < deadline, "no pack write started");
-            let (data, id) = blob(i, 2000);
-            packer.add(data, id).unwrap();
-            i += 1;
-            sleep(Duration::from_millis(5));
-        }
-        drop(packer);
+        let (data, id) = blob(0, 2000);
+        packer.add(data, id).unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
+        drop_while_writing(packer, &release);
         assert_write_failure(&cancel);
     }
 
@@ -1418,42 +1584,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropping_a_packer_finishes_the_write_in_progress_and_skips_queued_ones() -> anyhow::Result<()>
-    {
-        let store = Arc::new(PackStore {
-            delay: Duration::from_secs(1),
-            ..PackStore::default()
+    /// Keep the write blocked until Drop has set its abort flag. The flag is
+    /// private to the packer, so observe it here without adding a production hook.
+    fn drop_while_writing(packer: Packer, release: &Sender<()>) {
+        let aborted = packer.aborted.clone();
+        std::thread::scope(|scope| {
+            let dropping = scope.spawn(move || drop(packer));
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while !aborted.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "packer drop did not signal abort"
+                );
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            dropping.join().unwrap();
         });
+    }
+
+    #[test]
+    fn dropping_a_packer_finishes_the_write_in_progress_and_skips_queued_ones() {
+        let (store, started, release, events) = PackStore::gated(false);
         let (packer, indexer, _) = packer(&store);
-        // A single full pack must reach the writer without waiting for a
-        // second input. Queue more work during that one-second write.
-        let deadline = Instant::now() + Duration::from_secs(30);
         let (data, first) = blob(0, 2000);
-        packer
-            .add(data, first)
-            .map_err(|_| anyhow::anyhow!("first pack rejected"))?;
-        while store.started() == 0 {
-            assert!(Instant::now() < deadline, "no pack write started");
-            sleep(Duration::from_millis(5));
-        }
-        for i in 1..=4 {
+        packer.add(data, first).unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            events.recv_timeout(TEST_TIMEOUT),
+            Ok(PackEvent::Offered)
+        ));
+
+        // One more offer than the writer queue can hold proves the queue has
+        // filled. The last offer is blocked behind it until the writer moves.
+        for i in 1..=PACK_WRITER_QUEUE + 1 {
             let (data, id) = blob(i, 2000);
-            packer
-                .add(data, id)
-                .map_err(|_| anyhow::anyhow!("pack {i} rejected"))?;
+            packer.add(data, id).unwrap();
+            assert!(matches!(
+                events.recv_timeout(TEST_TIMEOUT),
+                Ok(PackEvent::Offered)
+            ));
         }
         assert_eq!(store.done(), 0);
-        drop(packer);
-        assert_eq!(
-            store.done(),
-            1,
-            "the drop returned before the write finished"
-        );
-        // nothing was left running to start another write
-        sleep(Duration::from_millis(1500));
+        drop_while_writing(packer, &release);
+        assert_eq!(store.done(), 1, "drop must finish the admitted write");
         assert_eq!(store.started(), 1);
         assert!(indexer.pending_has(BlobType::Data, &first));
-        Ok(())
     }
 }

@@ -24,7 +24,6 @@ $taskName = "hodd E2E $([guid]::NewGuid())"
 $taskPath = '\hodd\'
 $taskRunning = 0x41301
 $taskHasNotRun = 0x41303
-$provider = $null
 $server = $null
 $held = $null
 $script:failures = 0
@@ -499,7 +498,6 @@ try {
         }
 
         Test-Case 'register and run scheduled backup as SYSTEM' {
-            $script:provider = $facts.event_log.source
             $previous = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
                 -Exe $hodd -Config $config -TaskName $taskName
@@ -519,10 +517,10 @@ try {
 
         Test-Case 'Application event renders scheduled status JSON' {
             if (-not $scheduled) { throw 'No successful scheduled run status' }
-            $elapsed = [long]([datetime]::UtcNow - $started).TotalMilliseconds + 1000
-            $query = "*[System[Provider[@Name='$provider'] and TimeCreated[timediff(@SystemTime) <= $elapsed]]]"
-            $events = Get-WinEvent -LogName Application -FilterXPath $query
-            $record = $events | Where-Object { $_.Properties.Value -like "*$($scheduled.run_id)*" } |
+            $provider = $facts.event_log.source
+            if (-not $provider) { throw 'No event source in config facts' }
+            $record = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $started } -ErrorAction Stop |
+                Where-Object { $_.ProviderName -eq $provider -and $_.Properties.Value -like "*$($scheduled.run_id)*" } |
                 Select-Object -First 1
             if (-not $record) { throw "No event for run $($scheduled.run_id)" }
             $message = $record.Message

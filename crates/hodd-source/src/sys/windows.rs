@@ -91,6 +91,19 @@ use crate::reparse::{
 use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const DIRECTORY_BUFFER_WORDS: usize = 8192;
+const INITIAL_EA_BUFFER_BYTES: usize = 1024;
+const MAX_EA_BUFFER_BYTES: usize = 1 << 20;
+const INITIAL_FINAL_PATH_UNITS: usize = 512;
+const FILESYSTEM_NAME_UNITS: usize = 64;
+const LEGACY_ID_FILESYSTEMS: [&str; 3] = ["FAT", "FAT32", "exFAT"];
+const OBJECT_ATTRIBUTES_LENGTH: u32 = {
+    let size = size_of::<OBJECT_ATTRIBUTES>();
+    assert!(size <= u32::MAX as usize);
+    #[allow(clippy::cast_possible_truncation)]
+    let length = size as u32;
+    length
+};
 
 /// Read the final component's directory entry, including for a junction.
 pub fn entry_name(path: &[u16]) -> Option<Vec<u16>> {
@@ -148,7 +161,7 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
         Buffer: wide.as_mut_ptr(),
     };
     let attrs = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(48),
+        Length: OBJECT_ATTRIBUTES_LENGTH,
         RootDirectory: parent.0.handle.as_raw_handle(),
         ObjectName: &raw const uname,
         // Case-sensitive: the name is the exact one enumerated.
@@ -231,8 +244,13 @@ pub fn open_dir_at(parent: &Dir, name: &OsStr, expect: FileId) -> io::Result<Dir
 
 pub fn read_dir(dir: &Dir) -> io::Result<Names> {
     // u64 elements: FILE_FULL_DIR_INFO needs 8-byte alignment.
-    let mut buf = vec![0u64; 8192];
-    let size = u32::try_from(buf.len() * 8).map_err(io::Error::other)?;
+    let mut buf = vec![0u64; DIRECTORY_BUFFER_WORDS];
+    read_dir_with_buffer(dir, &mut buf)
+}
+
+fn read_dir_with_buffer(dir: &Dir, buf: &mut [u64]) -> io::Result<Names> {
+    let bytes_len = size_of_val(buf);
+    let size = u32::try_from(bytes_len).map_err(io::Error::other)?;
     let mut names = Vec::new();
     let mut class = FileFullDirectoryRestartInfo;
     loop {
@@ -254,7 +272,7 @@ pub fn read_dir(dir: &Dir) -> io::Result<Names> {
         }
         class = FileFullDirectoryInfo;
         // SAFETY: plain bytes view of the initialised u64 buffer.
-        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_len) };
         let batch = dirinfo::parse_entries(bytes)
             .ok_or_else(|| io::Error::other("malformed directory information"))?;
         names.extend(batch.into_iter().map(|(n, attributes)| Entry {
@@ -307,7 +325,7 @@ fn file_id(f: &File, bh: &BY_HANDLE_FILE_INFORMATION) -> io::Result<FileId> {
 
 /// Whether the handle's filesystem is one that has only the legacy 64-bit file index.
 fn legacy_id_volume(f: &File) -> io::Result<bool> {
-    let mut name = [0u16; 64];
+    let mut name = [0u16; FILESYSTEM_NAME_UNITS];
     // SAFETY: only the filesystem-name buffer is requested, sized as passed.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
@@ -326,7 +344,7 @@ fn legacy_id_volume(f: &File) -> io::Result<bool> {
     }
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     let fs = OsString::from_wide(&name[..len]);
-    Ok(["FAT", "FAT32", "exFAT"]
+    Ok(LEGACY_ID_FILESYSTEMS
         .iter()
         .any(|known| fs.eq_ignore_ascii_case(known)))
 }
@@ -580,11 +598,7 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
 
 /// Extended attributes via `NtQueryEaFile` (port of restic's `fgetEA`).
 fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
-    const MAX: usize = 1 << 20;
-    let mut len = 1024usize;
-    loop {
-        // u32 elements: FILE_FULL_EA_INFORMATION needs 4-byte alignment.
-        let mut buf = vec![0u32; len / 4];
+    query_extended_attributes(|buf, len| {
         let mut iosb = IO_STATUS_BLOCK::default();
         // SAFETY: `buf` is writable for `len` bytes; no EA list, no index.
         let status = unsafe {
@@ -592,7 +606,7 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
                 f.as_raw_handle(),
                 &raw mut iosb,
                 buf.as_mut_ptr().cast::<c_void>(),
-                u32::try_from(len).map_err(io::Error::other)?,
+                len,
                 0,
                 std::ptr::null(),
                 0,
@@ -600,15 +614,32 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
                 1,
             )
         };
+        (status, iosb.Information)
+    })
+}
+
+fn query_extended_attributes(
+    mut query: impl FnMut(&mut [u32], u32) -> (NTSTATUS, usize),
+) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut len = INITIAL_EA_BUFFER_BYTES;
+    loop {
+        // u32 elements: FILE_FULL_EA_INFORMATION needs 4-byte alignment.
+        let mut buf = vec![0u32; len / size_of::<u32>()];
+        let bytes_len = size_of_val(buf.as_slice());
+        let size = u32::try_from(bytes_len).map_err(io::Error::other)?;
+        let (status, written) = query(&mut buf, size);
         match status {
             STATUS_NO_EAS_ON_FILE | STATUS_EAS_NOT_SUPPORTED => return Ok(Vec::new()),
-            STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL if len < MAX => len *= 2,
+            STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL if len < MAX_EA_BUFFER_BYTES => {
+                len *= 2;
+            }
             s if s < 0 => return Err(nt_error("NtQueryEaFile", s)),
             _ => {
                 // SAFETY: plain bytes view of the initialised u32 buffer.
-                let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_len) };
                 return bytes
-                    .get(..iosb.Information)
+                    .get(..written)
                     .and_then(winattrs::parse_full_ea)
                     .ok_or_else(|| io::Error::other("malformed extended attribute buffer"));
             }
@@ -868,7 +899,7 @@ pub fn path_identity(path: &[u16]) -> io::Result<FileId> {
 }
 
 fn final_path(file: &File, volume_format: u32) -> io::Result<PathBuf> {
-    let mut buf = vec![0u16; 512];
+    let mut buf = vec![0u16; INITIAL_FINAL_PATH_UNITS];
     loop {
         let capacity =
             u32::try_from(buf.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -909,4 +940,54 @@ pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
         .or_else(|_| final_path(&root, VOLUME_NAME_DOS))
         .and_then(|resolved| append_resolved_ancestors(chain, &resolved, identity));
     lexical.and(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_dir_collects_multiple_batches() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let expected = (0..16)
+            .map(|index| OsString::from(format!("entry-{index:02}")))
+            .collect::<Vec<_>>();
+        for name in &expected {
+            std::fs::write(fixture.path().join(name), b"")?;
+        }
+
+        let dir = open_dir(fixture.path(), None)?;
+        let mut buf = [0u64; 64];
+        let mut actual = read_dir_with_buffer(&dir, &mut buf)?
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn ea_query_doubles_buffer_on_both_size_statuses() -> anyhow::Result<()> {
+        let mut lengths = Vec::new();
+        let attrs = query_extended_attributes(|buf, len| {
+            assert_eq!(u32::try_from(size_of_val(buf)).ok(), Some(len));
+            lengths.push(size_of_val(buf));
+            match lengths.len() {
+                1 => (STATUS_BUFFER_OVERFLOW, 0),
+                2 => (STATUS_BUFFER_TOO_SMALL, 0),
+                _ => (STATUS_NO_EAS_ON_FILE, 0),
+            }
+        })?;
+        assert!(attrs.is_empty());
+        assert_eq!(
+            lengths,
+            [
+                INITIAL_EA_BUFFER_BYTES,
+                INITIAL_EA_BUFFER_BYTES * 2,
+                INITIAL_EA_BUFFER_BYTES * 4,
+            ]
+        );
+        Ok(())
+    }
 }

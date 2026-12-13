@@ -302,8 +302,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   prefix and distinguishes publication failure from a Unix directory sync failure
   after publication. These writers call `durable::remove_leftovers` under their
   respective locks to sweep regular files with the exact temporary name pattern.
-- On Unix, `durable::sync_dir` also backs the local backend's `layout::sync_dir`.
-  An empty path syncs the current directory.
+- On Unix, `durable::sync_dir` and `durable::sync_up_to` sync the local backend's
+  directories directly. An empty path syncs the current directory.
 - A cache root that is a symlink or reparse point is refused, and stale-temp cleanup
   walks pinned directories, never follows links and (on Linux) never crosses a mount,
   so it cannot reach a local repository's files through an alias.

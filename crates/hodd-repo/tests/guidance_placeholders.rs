@@ -1,18 +1,30 @@
-//! Checks literal templates and literal keys on direct error-builder chains.
-//! Helper calls, computed arguments and attachments on separate expressions
-//! require inspection at the call site.
+//! Checks literal templates and literal keys on direct error-builder chains in
+//! crate source, crate tests, and Rust tools. Helper calls, computed arguments
+//! and attachments on separate expressions require inspection at the call site.
 
 use std::{fs, path::Path};
 
 #[test]
 fn guidance_placeholders_have_context() {
     let mut failures = Vec::new();
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let crates = workspace.join("crates");
     for entry in fs::read_dir(crates).unwrap() {
-        let src = entry.unwrap().path().join("src");
-        if src.is_dir() {
-            check_sources(&src, &mut failures);
+        let crate_root = entry.unwrap().path();
+        for source_dir in ["src", "tests"] {
+            let dir = crate_root.join(source_dir);
+            if dir.is_dir() {
+                check_sources(&dir, &mut failures);
+            }
         }
+    }
+    let tools = workspace.join("tools");
+    if tools.is_dir() {
+        check_sources(&tools, &mut failures);
     }
     failures.sort();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -179,14 +191,19 @@ fn after_block_comment(mut text: &str) -> &str {
 }
 
 fn quoted_len(source: &str) -> Option<usize> {
-    if let Some(raw) = source.strip_prefix('r') {
+    let (prefix_len, raw) = source
+        .strip_prefix("br")
+        .map(|raw| (2, raw))
+        .or_else(|| source.strip_prefix('r').map(|raw| (1, raw)))
+        .unwrap_or((0, ""));
+    if prefix_len != 0 {
         let hashes = raw.bytes().take_while(|&byte| byte == b'#').count();
         let body = raw[hashes..].strip_prefix('"')?;
         let end = body
             .match_indices('"')
             .find(|(index, _)| body[index + 1..].starts_with(&raw[..hashes]))?
             .0;
-        return Some(hashes + 2 + end + 1 + hashes);
+        return Some(prefix_len + hashes + 1 + end + 1 + hashes);
     }
     let mut chars = source.char_indices();
     match chars.next()?.1 {
@@ -239,4 +256,11 @@ fn unrelated_context_does_not_satisfy_a_placeholder() {
     );
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].contains("missing guidance context for {typo}"));
+}
+
+#[test]
+fn raw_byte_strings_are_single_tokens() {
+    let literal = r##"br#"\" .attach_context("ghost", "value")"#"##;
+    let source = format!("{literal}.len()");
+    assert_eq!(tokenize(&source), vec![literal, ".", "len", "(", ")"]);
 }

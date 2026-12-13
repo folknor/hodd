@@ -92,37 +92,6 @@ and Windows ends the process about 5 s after the event, so on a slow or wedged d
 lost. Nothing measures whether 1 s covers it. Fix needs either a measured reserve or writes that
 can give up, which plain file I/O cannot. (supervisor)
 
-## BUG-206 - A configured tag with the run prefix may forge a run id
-
-Two readings. The supervisor hunter: `supervisor.rs` drops a user tag equal to `HODD_TAG` but
-does not filter tags starting with `RUN_TAG_PREFIX`, so a configured `hodd-run=<x>` attaches a
-second run id that reconciliation (`run_id_of` over every tag), parent selection and journal
-compaction would trust. The operator hunter: config validation already refuses "commas and
-the run prefix" in tags. Fix either way: one `tags::is_reserved` in `protocol::tags`, applied
-at config validation, with a test. (supervisor, operator)
-
-**Rec:** check `config.rs` first; if the operator reading holds, this entry closes with a
-comment at the supervisor's filter saying validation owns it.
-
-## BUG-254 - The profiles directory expands from the process environment
-
-`platform::win::profile_list_value` reads `ProfileList\ProfilesDirectory` (and each
-`ProfileImagePath`) with `RegGetValueW` without `RRF_NOEXPAND`, so their `REG_EXPAND_SZ`
-templates (`%SystemDrive%\Users`) expand from the supervisor's inherited environment. A task
-environment whose `SystemDrive` differs from the drive holding Windows anchors the
-`user-caches`, `onedrive` and FilesNotToBackup `$UserProfile$` globs on the wrong volume, and a
-template naming a per-user variable bypasses the FilesNotToBackup allowlist. FilesNotToBackup's
-own machine variables no longer read the environment (`fntb::MachineFolders`, filled from the
-Windows directory and the shell's known folders). Fix: `FOLDERID_UserProfiles` for the default
-directory, and expand `ProfileImagePath` templates from `MachineFolders`-style host values, or
-refuse a template naming anything else. (source)
-
-## BUG-214 - One oversized FilesNotToBackup value fails all of them
-
-`files_not_to_backup` breaks its loop on `ERROR_MORE_DATA` once the buffer reaches 16 MiB and
-returns that as an error for the whole key, so the supervisor warns and skips every entry
-rather than that one value. (supervisor)
-
 ## BUG-216 - hodd snapshots writes into the task's cache without the run lock
 
 `snapshots` opens the repository with `cache_dir = <state-dir>/cache`. Run by an interactive
@@ -140,21 +109,9 @@ the production state directory (`backend::cache` replaces damaged files, as `win
 shows). The repository is untouched and scheduled runs are SYSTEM anyway, so impact is low; the
 wording should say it reads the repository, not that it only reads. (windows-scripts)
 
-## BUG-218 - Supervisor panics after the worker started leave no status
+## BUG-218 - The packer still panics if its writer thread cannot start
 
-`run_worker` uses `child.take_stdout().expect("piped")`, `fatal.expect("settled as failed")`
-and `self.result.as_ref().expect("settled as reported")`; the last two rest on `settle` being
-called with booleans matching two options. The output reader is spawned with `thread::spawn`
-(panics if the OS refuses a thread), while the job writer beside it uses `Builder::spawn` and
-handles the error. A panic there unwinds out of `backup_inner` after the worker may have
-committed: no status, no journal end entry, and the VSS set dropped, which signals abort.
-Fix: `Ending` variants carrying the values, `spawn_worker` returning the split stdio, and
-`thread::spawn` in `disallowed-methods`. (supervisor)
-
-## BUG-225 - Windows CI scripts swallow or double-report setup failures
-
-`windows-vss.ps1` runs the VSS tests after a failed VHDX setup, which then fail on the missing
-`HODD_VSS_MOUNT_FIXTURE` with a bare `VarError`: two failures for one cause. `server-smoke.ps1`
-and `windows-e2e.ps1` call `Get-WinEvent -ErrorAction SilentlyContinue`, so a malformed XPath
-(a provider name with a quote, guarded only in smoke) yields an empty export with no message.
-(tooling)
+The supervisor's panic paths after the worker starts are gone, and `std::thread::spawn` is now
+in clippy's disallowed methods. The production packer's two writer threads in
+`blob/packer.rs` still use it under a scoped `expect`, so a refused thread there panics; making
+the packer constructors fallible reaches every packer caller. (supervisor)

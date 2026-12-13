@@ -207,6 +207,45 @@ mod tests {
     }
 
     #[test]
+    fn documented_ea_layout() {
+        // FILE_FULL_EA_INFORMATION. The first record uses 13 bytes and
+        // NextEntryOffset skips three padding bytes to the second record.
+        let buf = b"\x10\0\0\0\0\x01\x03\0A\0\x01\0\xff\xcc\xcc\xcc\
+                    \0\0\0\0\0\x02\x01\0BC\0\x42";
+        assert_eq!(
+            parse_full_ea(buf),
+            Some(vec![("A".into(), vec![1, 0, 255]), ("BC".into(), vec![66])])
+        );
+    }
+
+    #[test]
+    fn ea_bounds_hold_across_value_lengths() {
+        for len in 1..=128 {
+            let value = vec![0x55; len];
+            let last = ea_record(0, b"X", &value);
+            assert_eq!(
+                parse_full_ea(&last),
+                Some(vec![("X".into(), value.clone())])
+            );
+            for end in 1..last.len() {
+                assert!(parse_full_ea(&last[..end]).is_none());
+            }
+
+            let next = last.len().next_multiple_of(4);
+            let mut chain = ea_record(u32::try_from(next).expect("test EA fits u32"), b"X", &value);
+            chain.resize(next, 0);
+            chain.extend(&last);
+            assert_eq!(
+                parse_full_ea(&chain),
+                Some(vec![("X".into(), value.clone()), ("X".into(), value)])
+            );
+            let overlap = u32::try_from(last.len() - 1).expect("test EA fits u32");
+            chain[..4].copy_from_slice(&overlap.to_le_bytes());
+            assert!(parse_full_ea(&chain).is_none());
+        }
+    }
+
+    #[test]
     fn parses_full_ea_chain() -> anyhow::Result<()> {
         let mut first = ea_record(0, b"USER.A", b"hello");
         // Records are 4-byte aligned; NextEntryOffset skips the padding.

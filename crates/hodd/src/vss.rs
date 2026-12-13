@@ -16,7 +16,10 @@
 
 use std::time::{Duration, Instant};
 
-use hodd_vss::{Guid, OtherWriters, Phase, WriterPolicy, WriterSelector};
+use hodd_vss::{
+    BlockReason, Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport,
+    WriterFinding, WriterPolicy, WriterSelector, path::ShadowMap,
+};
 
 use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
 use crate::deadline::{Cutoff, Deadline};
@@ -306,6 +309,101 @@ fn phase_is_creation(p: Phase) -> bool {
     matches!(p, Phase::Prepare | Phase::Snapshot)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn created_from_snapshot(
+    set_id: Guid,
+    map: &ShadowMap,
+    writers: &[hodd_vss::WriterStatus],
+    writer_warnings: &[WriterFinding],
+    warnings: &[String],
+    prior_failures: &[hodd_vss::Error],
+    skipped: &[(String, BlockReason)],
+) -> Created {
+    let mut warnings = warnings.to_vec();
+    // The requester logs retries at debug level only; these warnings report their causes.
+    warnings.extend(
+        prior_failures
+            .iter()
+            .map(|e| format!("VSS attempt failed and was retried: {e}")),
+    );
+    warnings.extend(
+        skipped
+            .iter()
+            .map(|(v, r)| format!("volume {v} not snapshotted: {r}")),
+    );
+    Created {
+        set_id: Some(set_id),
+        resolver: ResolverSpec::Shadow { map: map.clone() },
+        writers: writers
+            .iter()
+            .filter(|w| phase_is_creation(w.phase))
+            .map(writer_status)
+            .collect(),
+        findings: writer_warnings.iter().map(ToString::to_string).collect(),
+        warnings,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn finish_complete(outcome: Result<Completion, hodd_vss::Error>) -> Finished {
+    match outcome {
+        Ok(c) => finished(&c),
+        Err(e) => release_failure("complete", &e),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn finish_abort(outcome: Result<Result<(), hodd_vss::Error>, hodd_vss::Error>) -> Finished {
+    match outcome {
+        Ok(Ok(())) => Finished {
+            ok: true,
+            ..Finished::default()
+        },
+        Ok(Err(e)) | Err(e) => release_failure("abort", &e),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn release_failure(op: &str, e: &hodd_vss::Error) -> Finished {
+    Finished {
+        messages: vec![format!("{op}: {e}")],
+        ..Finished::default()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn finished(c: &Completion) -> Finished {
+    let mut messages = Vec::new();
+    if let Err(e) = &c.notify {
+        messages.push(format!("BackupComplete: {e}"));
+    }
+    let writers = match &c.writers {
+        StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
+        report @ StatusReport::Unavailable(_) => {
+            messages.push(format!("after BackupComplete: {report}"));
+            Vec::new()
+        }
+        StatusReport::NotCollected => Vec::new(),
+    };
+    let deleted = match &c.deletion {
+        DeletionOutcome::Deleted { .. } => true,
+        // The DeleteSnapshots cleanup issue below carries the hr, the count and the
+        // first undeleted id; rendering them here too would say it twice.
+        DeletionOutcome::Partial { .. } => false,
+        DeletionOutcome::NotAttempted => {
+            messages.push(c.deletion.to_string());
+            false
+        }
+    };
+    messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
+    Finished {
+        ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
+        notified: c.notify.is_ok(),
+        writers,
+        messages,
+    }
+}
+
 /// The provider for this platform, or the fake one the test driver's seam selects. The
 /// seams were read and checked at process start (a fake mode on Windows is refused there).
 pub fn system(seams: &crate::worker::seams::VssSeams) -> Box<dyn Provider> {
@@ -343,17 +441,13 @@ mod win {
 
     use std::time::{Duration, Instant};
 
-    use hodd_vss::{
-        ComSecurity, Completion, DeletionOutcome, Finishing, SnapshotOptions, SnapshotSet,
-        StatusReport,
-    };
+    use hodd_vss::{ComSecurity, Finishing, SnapshotOptions, SnapshotSet};
 
     use super::{
         CLOSE_POLL, Created, Failure, Finished, Options, Pending, Provider, ShadowSet,
-        phase_is_creation, writer_status,
+        created_from_snapshot, finish_abort, finish_complete,
     };
     use crate::config::ValidatedRoots;
-    use crate::protocol::ResolverSpec;
 
     pub struct System;
 
@@ -387,37 +481,15 @@ mod win {
                     Err(still) => creating = still,
                 }
             };
-            let mut warnings: Vec<String> = set.warnings().to_vec();
-            // The requester logs retries at debug level only; these warnings are where
-            // their causes are reported.
-            warnings.extend(
-                set.prior_failures()
-                    .iter()
-                    .map(|e| format!("VSS attempt failed and was retried: {e}")),
+            let created = created_from_snapshot(
+                set.set_id(),
+                set.map(),
+                set.writers(),
+                set.writer_warnings(),
+                set.warnings(),
+                set.prior_failures(),
+                set.skipped(),
             );
-            warnings.extend(
-                set.skipped()
-                    .iter()
-                    .map(|(v, r)| format!("volume {v} not snapshotted: {r}")),
-            );
-            let created = Created {
-                set_id: Some(set.set_id()),
-                resolver: ResolverSpec::Shadow {
-                    map: set.map().clone(),
-                },
-                writers: set
-                    .writers()
-                    .iter()
-                    .filter(|w| phase_is_creation(w.phase))
-                    .map(writer_status)
-                    .collect(),
-                findings: set
-                    .writer_warnings()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                warnings,
-            };
             for s in set.snapshots() {
                 log::info!(
                     "{}: shadow copy {} of {} at {}",
@@ -444,39 +516,19 @@ mod win {
         fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending> {
             Box::new(Waiting {
                 finishing: Some(self.set.complete(deadline)),
-                done: |c: Result<Completion, hodd_vss::Error>| match c {
-                    Ok(c) => finished(&c),
-                    Err(e) => lost("complete", &e),
-                },
+                done: finish_complete,
             })
         }
 
         fn abort(self: Box<Self>) -> Box<dyn Pending> {
             Box::new(Waiting {
                 finishing: Some(self.set.abort()),
-                done: |r: Result<Result<(), hodd_vss::Error>, hodd_vss::Error>| match r {
-                    Ok(Ok(())) => Finished {
-                        ok: true,
-                        ..Finished::default()
-                    },
-                    Ok(Err(e)) => Finished {
-                        messages: vec![format!("abort: {e}")],
-                        ..Finished::default()
-                    },
-                    Err(e) => lost("abort", &e),
-                },
+                done: finish_abort,
             })
         }
 
         fn leave(self: Box<Self>) {
             self.set.leave();
-        }
-    }
-
-    fn lost(op: &str, e: &hodd_vss::Error) -> Finished {
-        Finished {
-            messages: vec![format!("{op}: {e}")],
-            ..Finished::default()
         }
     }
 
@@ -496,38 +548,6 @@ mod win {
                     None
                 }
             }
-        }
-    }
-
-    fn finished(c: &Completion) -> Finished {
-        let mut messages = Vec::new();
-        if let Err(e) = &c.notify {
-            messages.push(format!("BackupComplete: {e}"));
-        }
-        let writers = match &c.writers {
-            StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
-            report @ StatusReport::Unavailable(_) => {
-                messages.push(format!("after BackupComplete: {report}"));
-                Vec::new()
-            }
-            StatusReport::NotCollected => Vec::new(),
-        };
-        let deleted = match &c.deletion {
-            DeletionOutcome::Deleted { .. } => true,
-            // The DeleteSnapshots cleanup issue below carries the hr, the count and the
-            // first undeleted id; rendering them here too would say it twice.
-            DeletionOutcome::Partial { .. } => false,
-            DeletionOutcome::NotAttempted => {
-                messages.push(c.deletion.to_string());
-                false
-            }
-        };
-        messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
-        Finished {
-            ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
-            notified: c.notify.is_ok(),
-            writers,
-            messages,
         }
     }
 }
@@ -1046,6 +1066,183 @@ mod tests {
             assert_eq!(serde_json::to_value(status)?["state"], name);
         }
         Ok(())
+    }
+
+    fn reported_writer(phase: Phase) -> hodd_vss::WriterStatus {
+        hodd_vss::WriterStatus {
+            phase,
+            identity: hodd_vss::WriterIdentity {
+                instance_id: Guid::NIL,
+                class_id: Guid::NIL,
+                name: "Test Writer".into(),
+            },
+            state: hodd_vss::WriterState::FailedAtFreeze,
+            raw_state: 9,
+            failure: hodd_vss::HResult(-1),
+            consistency_unverified: true,
+        }
+    }
+
+    fn snapshot_error() -> hodd_vss::Error {
+        hodd_vss::Error::new(hodd_vss::ErrorKind::NothingToSnapshot)
+    }
+
+    fn successful_completion() -> Completion {
+        Completion {
+            notify: Ok(()),
+            writers: StatusReport::NotCollected,
+            deletion: DeletionOutcome::Deleted { deleted: 1 },
+            cleanup: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn created_status_filters_writers_and_orders_warnings() {
+        let map = ShadowMap::default();
+        let created = created_from_snapshot(
+            Guid::NIL,
+            &map,
+            &[
+                reported_writer(Phase::Inventory),
+                reported_writer(Phase::Prepare),
+                reported_writer(Phase::Snapshot),
+                reported_writer(Phase::Complete),
+            ],
+            &[WriterFinding::MissingSelector(WriterSelector::Name(
+                "NTDS".into(),
+            ))],
+            &["requester warning".into()],
+            &[snapshot_error()],
+            &[("volume-id".into(), BlockReason::VolumeUnsupported)],
+        );
+
+        assert_eq!(created.set_id, Some(Guid::NIL));
+        assert!(matches!(created.resolver, ResolverSpec::Shadow { map: actual } if actual == map));
+        assert_eq!(
+            created.writers,
+            [
+                writer_status(&reported_writer(Phase::Prepare)),
+                writer_status(&reported_writer(Phase::Snapshot)),
+            ]
+        );
+        assert_eq!(created.findings, ["required writer `NTDS` not present"]);
+        assert_eq!(
+            created.warnings,
+            [
+                "requester warning",
+                "VSS attempt failed and was retried: nothing to snapshot: no supported volume in the plan",
+                "volume volume-id not snapshotted: VolumeUnsupported",
+            ]
+        );
+    }
+
+    #[test]
+    fn completion_status_maps_deletion_and_cleanup() {
+        let mut completion = successful_completion();
+        let result = finished(&completion);
+        assert!(result.ok && result.notified);
+        assert!(result.writers.is_empty());
+        assert!(result.messages.is_empty());
+
+        let hr = hodd_vss::HResult(-1);
+        completion.deletion = DeletionOutcome::Partial {
+            hr,
+            deleted: 1,
+            first_undeleted: Some(Guid::NIL),
+        };
+        let result = finished(&completion);
+        assert!(!result.ok && result.notified);
+        assert!(result.messages.is_empty());
+
+        completion.cleanup.push(hodd_vss::CleanupIssue {
+            op: "DeleteSnapshots",
+            hr,
+            detail: Some(format!("deleted 1, first undeleted {}", Guid::NIL)),
+        });
+        let result = finished(&completion);
+        assert!(!result.ok && result.notified);
+        assert_eq!(
+            result.messages,
+            [format!(
+                "cleanup: DeleteSnapshots failed: 0xFFFFFFFF (deleted 1, first undeleted {})",
+                Guid::NIL
+            )]
+        );
+
+        completion.deletion = DeletionOutcome::Deleted { deleted: 1 };
+        assert!(!finished(&completion).ok);
+
+        completion.cleanup.clear();
+        completion.deletion = DeletionOutcome::NotAttempted;
+        let result = finished(&completion);
+        assert!(!result.ok && result.notified);
+        assert_eq!(result.messages, ["shadow copy deletion not attempted"]);
+    }
+
+    #[test]
+    fn completion_status_maps_notification_and_writer_reports() {
+        let mut completion = successful_completion();
+        completion.writers = StatusReport::Collected(vec![reported_writer(Phase::Complete)]);
+        let result = finished(&completion);
+        assert!(result.ok && result.notified);
+        assert_eq!(
+            result.writers,
+            [WriterStatus {
+                name: "Test Writer".into(),
+                state: "failed-at-freeze".into(),
+                phase: Some("complete".into()),
+                failure: Some("0xFFFFFFFF".into()),
+                consistency_unverified: true,
+            }]
+        );
+        assert!(result.messages.is_empty());
+
+        completion.writers = StatusReport::Unavailable(snapshot_error());
+        let result = finished(&completion);
+        assert!(result.ok && result.notified);
+        assert!(result.writers.is_empty());
+        assert_eq!(
+            result.messages,
+            [
+                "after BackupComplete: writer status unavailable: nothing to snapshot: no supported volume in the plan"
+            ]
+        );
+
+        completion.writers = StatusReport::NotCollected;
+        completion.notify = Err(snapshot_error());
+        let result = finish_complete(Ok(completion));
+        assert!(!result.ok && !result.notified);
+        assert!(result.writers.is_empty());
+        assert_eq!(
+            result.messages,
+            ["BackupComplete: nothing to snapshot: no supported volume in the plan"]
+        );
+    }
+
+    #[test]
+    fn release_status_maps_abort_and_lost_completion() {
+        let result = finish_abort(Ok(Ok(())));
+        assert!(result.ok && !result.notified);
+        assert!(result.writers.is_empty());
+        assert!(result.messages.is_empty());
+
+        for outcome in [Ok(Err(snapshot_error())), Err(snapshot_error())] {
+            let result = finish_abort(outcome);
+            assert!(!result.ok && !result.notified);
+            assert!(result.writers.is_empty());
+            assert_eq!(
+                result.messages,
+                ["abort: nothing to snapshot: no supported volume in the plan"]
+            );
+        }
+
+        let result = finish_complete(Err(snapshot_error()));
+        assert!(!result.ok && !result.notified);
+        assert!(result.writers.is_empty());
+        assert_eq!(
+            result.messages,
+            ["complete: nothing to snapshot: no supported volume in the plan"]
+        );
     }
 
     #[test]

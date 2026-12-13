@@ -65,8 +65,13 @@ impl fmt::Display for CleanupIssue {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    #[error("access denied creating the VSS requester (Administrator or Backup Operator required)")]
-    AccessDenied,
+    #[error(
+        "{op} failed: access denied (VSS requester requires Administrator or Backup Operator privileges)"
+    )]
+    AccessDenied { op: &'static str },
+    #[cfg(feature = "fault-injection")]
+    #[error("injected failure after PrepareForBackup")]
+    Injected,
     #[error("process is not native (running under WOW64 or emulation); refused by policy")]
     NotNative,
     #[error("nothing to snapshot: no supported volume in the plan")]

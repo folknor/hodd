@@ -92,7 +92,7 @@ impl StateDir {
 pub struct RunDir(PathBuf);
 
 impl RunDir {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn new(path: PathBuf) -> Self {
         Self(path)
     }

@@ -2,8 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex, PoisonError},
-    thread,
-    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -18,7 +16,7 @@ use crate::{
     repofile::indexfile::IndexFile,
 };
 
-use super::{Event, Fault, PACK_FAILURE, Probe, WRITER_PANIC};
+use super::{Event, Fault, PACK_FAILURE, PACK_WRITER_QUEUE, Probe, WRITER_PANIC};
 
 pub(super) type Locations = BTreeMap<(BlobType, BlobId), Vec<IndexEntry>>;
 pub(super) type Blobs = BTreeSet<(BlobType, BlobId)>;
@@ -53,10 +51,12 @@ impl Store {
         *self.control.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn data_write(fault: Fault, first: bool) -> RusticResult<()> {
+    fn data_write(fault: Fault, first: bool, probe: &Probe) -> RusticResult<()> {
         if fault == Fault::SlowWriter && first {
-            // Delay the write independently of the consumer's buffering policy.
-            thread::sleep(Duration::from_millis(100));
+            // One pack is in this write and the queue fills behind it. A further
+            // submission is made before send(), which can proceed once we release.
+            probe.wait(|state| state.data_writer_submissions > 1 + PACK_WRITER_QUEUE);
+            probe.mark(Event::SlowWriterReleased);
         }
         if matches!(fault, Fault::PackWrite | Fault::FinalWrite) {
             return Err(RusticError::new(ErrorKind::Backend, PACK_FAILURE));
@@ -148,7 +148,7 @@ impl WriteBackend for Store {
             (attempt, state.data_writes_after_walk.len() == 1)
         });
         if kind == BlobType::Data {
-            Self::data_write(fault, first_data_write)?;
+            Self::data_write(fault, first_data_write, &probe)?;
         }
         self.inner.write_bytes(file, id, content)?;
         probe.update(|state| state.pack_writes[attempt].published = true);

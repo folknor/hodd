@@ -60,6 +60,8 @@ except = [
     '^            r"\x5c\?\?\x5cC:\x5ctarget",$',
     '^        let b = buf\(IO_REPARSE_TAG_MOUNT_POINT, r"\x5c\?\?\x5cD:\x5cdata", "", None\);$',
     '^        let root = r"\x5c\?\?\x5cvOlUmE\{01234567-89ab-CDEF-0123-456789abcdef\}";$',
+    '^                r"\x5c\?\?\x5c(?:C:\x5cTarget(?:\x5cfile)?|Volume\{01234567-89ab-cdef-0123-456789abcdef\}\x5c)",$',
+    '^        Resolved::Read\(PathBuf::from\(format!\(r"\x5c{2}\?\x5c\{\}", label\.display\(\)\)\)\)$',
 ]
 pattern = '\x5c{2,4}\?\x5c|\x5c{1,2}\?\?\x5c'
 require_live_paths = true
@@ -80,6 +82,8 @@ except = [
     '^\s*\.join\("data"\)$', # Pack path in the archiver fixture.
     '^\s*std::fs::remove_file\(dir\.path\(\)\.join\("data"\)\.join\(&pack\[\.\.2\]\)\.join\(&\*pack\)\)\.unwrap\(\);$',
     '^\s*let (?:path|dir|shard) = tmp\.path\(\)\.join\("index"\)(?:\.join\("aa"\))?;$',
+    '^\s*let shard = (?:root|repo)\.join\("index"\)\.join\("aa"\);$',
+    '^\s*let dir = root\.join\("data"\)\.join\("shard"\);$',
 ]
 pattern = '"(?:config|data|index|keys|snapshots)"'
 region = "string"
@@ -114,6 +118,10 @@ except = [
     '^pub const SOURCE: &str = "hodd";$',
     '^\s*assert!\(tags\.contains\(&"hodd"\)\);$',
     '^\s*let (?:expected_run_tag|run_tag) = format!\("hodd-run=\{run_id\}"\);$',
+    '^\s*"hodd",$', # argv[0] in CLI parse tests.
+    '^\s*for tag in \["hodd-run=", "hodd-run=x", "hodd-manifest-failed"\] \{$', # Config tests spell the tags they refuse.
+    '^\s*let text = EXAMPLE\.replace\(r#"tags = \["site"\]"#, r#"tags = \["hodd", " hodd-run=x"\]"#\);$',
+    '^\s*assert_eq!\(Config::parse\(&text, path\)\?\.tags, \["hodd", " hodd-run=x"\]\);$',
 ]
 pattern = '"(?:hodd"|hodd-run=)'
 region = "string"

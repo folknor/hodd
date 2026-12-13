@@ -17,9 +17,11 @@ pub(crate) fn com_err(op: &'static str, hr: HRESULT) -> Error {
     Error::new(ErrorKind::Com { op, hr: hres(hr) })
 }
 
-/// Fails with `Com { op }` on a failure HRESULT.
+/// Preserves the operation name when classifying a failed HRESULT.
 pub(crate) fn check(op: &'static str, hr: HRESULT) -> Result<(), Error> {
-    if hr.is_err() {
+    if hr == E_ACCESSDENIED {
+        Err(ErrorKind::AccessDenied { op }.into())
+    } else if hr.is_err() {
         Err(com_err(op, hr))
     } else {
         Ok(())
@@ -136,6 +138,11 @@ impl Budget {
         Ok(now + limit.min(Duration::from_millis(u64::from(MAX_WAIT_MS))))
     }
 
+    pub fn call(&self, op: &'static str, invoke: impl FnOnce() -> HRESULT) -> Result<(), Error> {
+        self.check(op)?;
+        check(op, invoke())
+    }
+
     pub fn check(&self, op: &'static str) -> Result<(), Error> {
         if self.remaining().is_zero() {
             return Err(Error::new(ErrorKind::Timeout { op, cancel: None }));
@@ -163,6 +170,7 @@ impl WaitOutcome {
     pub fn into_result(self, op: &'static str) -> Result<(), Error> {
         let kind = match self {
             WaitOutcome::Finished => return Ok(()),
+            WaitOutcome::Failed(hr) if hr == hres(E_ACCESSDENIED) => ErrorKind::AccessDenied { op },
             WaitOutcome::Failed(hr) => ErrorKind::Async {
                 op,
                 call: "operation",

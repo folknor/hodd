@@ -538,6 +538,8 @@ impl<R: Resolver> ShadowWalk<R> {
                     }));
                 }
                 // A verified mount can be blocked if its shadow entry became a junction.
+                // Under a mapped root an unplanned mount keeps the same read path,
+                // so resolve_mount returns None and the entry stays a link.
                 if let Some(resolved) =
                     crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
                 {
@@ -633,9 +635,10 @@ impl<R: Resolver> ShadowWalk<R> {
                 }
                 Err(e) => return Some(failed(&original, e)),
             },
-            // ShadowMap reports Outside only when no source root matches. An unplanned
-            // mount under a mapped root resolves to the same read path and stays a link.
-            Resolved::Blocked { .. } | Resolved::Outside => None,
+            Resolved::Blocked { .. } => None,
+            // Being outside every root violates the resolver contract for a child.
+            // Use the same error path as for an ordinary directory.
+            Resolved::Outside => return self.dir(original, None, None, resolved, false, None),
         };
         // Both crossed and blocked mounts restore as ordinary directories. The target
         // stat supplies only the identity check for listing the mapped directory.
@@ -814,14 +817,14 @@ mod tests {
             (
                 true,
                 Resolved::Read(mount.clone()),
-                NodeType::from_link(&link),
+                Some(NodeType::from_link(&link)),
                 false,
                 Some("recorded as a link; target contents not read"),
             ),
             (
                 false,
                 Resolved::Read(mount.clone()),
-                NodeType::from_link(&link),
+                Some(NodeType::from_link(&link)),
                 false,
                 None,
             ),
@@ -831,7 +834,7 @@ mod tests {
                     reason: "policy".into(),
                     at_entry: true,
                 },
-                NodeType::Dir,
+                Some(NodeType::Dir),
                 false,
                 Some("not read (policy)"),
             ),
@@ -843,17 +846,18 @@ mod tests {
                     reason: "policy".into(),
                     at_entry: false,
                 },
-                NodeType::from_link(&link),
+                Some(NodeType::from_link(&link)),
                 false,
                 None,
             ),
             (
                 true,
                 Resolved::Read(shadow.clone()),
-                NodeType::Dir,
+                Some(NodeType::Dir),
                 true,
                 None,
             ),
+            (true, Resolved::Outside, None, false, None),
         ] {
             let mut st = st.clone();
             st.kind = Kind::MountPoint {
@@ -879,7 +883,23 @@ mod tests {
                     .display_log()
                     .contains("junction or volume mount")
             );
-            let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
+            let item = walk.visit_stat(original.clone(), &mount, None, false, &st);
+            let Some(expected) = expected else {
+                let Some(Err(error)) = item else {
+                    anyhow::bail!("an outside mount must be an error entry");
+                };
+                assert_eq!(error.path, original);
+                assert!(
+                    error
+                        .error
+                        .display_log()
+                        .contains("resolved outside every root")
+                );
+                assert!(walk.next().is_none());
+                assert!(notes.of(WalkNoteKind::BlockedMount).is_empty());
+                continue;
+            };
+            let entry = next_entry(item)?;
             assert_eq!(entry.path, original);
             assert_eq!(entry.node.node_type, expected);
             if expected == NodeType::Dir {

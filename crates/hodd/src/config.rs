@@ -1,5 +1,11 @@
 //! `hodd.toml`. Keys are kebab-case like rustic.
 //!
+//! Operator-adjustable runtime settings are the typed config keys validated at load.
+//! Other limits, including cleanup and polling bounds, retry backoff, buffer sizes,
+//! flush thresholds and repository parallelism caps, are fixed beside the code
+//! that enforces them. Tests can inject clocks or sleeps without making those
+//! limits operator settings.
+//!
 //! Put `version = 1` at the top level before any table. Bump the supported format
 //! version when a change to the config contract would cause an old file to be misread.
 //! The new hodd must refuse old versions, or accept a range if a future change
@@ -20,7 +26,7 @@ use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::hooks::HookCommand;
-use crate::protocol::tags::{MANIFEST_FAILURE_TAG, RUN_TAG_PREFIX, run_id_of};
+use crate::protocol::tags;
 use crate::repo::{BackendOptions, RepoLocation};
 use crate::rest::RestOptions;
 use crate::state::{self, StateDir};
@@ -66,8 +72,7 @@ pub struct RepositoryConfig<O = BackendOptions> {
     /// Snapshot hostname; default: the machine's host name, lower-case, resolved only by
     /// the commands that need it (`Config::snapshot_host`).
     pub host: Option<String>,
-    /// Backend options are quoted strings in TOML. REST accepts `timeout`,
-    /// `http-connect-timeout` and `retry`. A local repository accepts no options.
+    /// Backend options are quoted strings in TOML. A local repository accepts no options.
     #[serde(default)]
     pub options: O,
 }
@@ -99,16 +104,22 @@ fn resolve_backend_options(location: &RepoLocation, table: toml::Table) -> Resul
                 timeout: raw
                     .timeout
                     .as_deref()
-                    .map(parse_duration)
-                    .transpose()
-                    .context("timeout")?
+                    .map(|value| {
+                        parse_duration(value).with_context(|| {
+                            format!("invalid value `{value}` for option `timeout`")
+                        })
+                    })
+                    .transpose()?
                     .unwrap_or(defaults.timeout),
                 http_connect_timeout: raw
                     .http_connect_timeout
                     .as_deref()
-                    .map(parse_duration)
-                    .transpose()
-                    .context("http-connect-timeout")?,
+                    .map(|value| {
+                        parse_duration(value).with_context(|| {
+                            format!("invalid value `{value}` for option `http-connect-timeout`")
+                        })
+                    })
+                    .transpose()?,
             }))
         }
         RepoLocation::Local(_) => Ok(BackendOptions::Local(value.try_into()?)),
@@ -418,10 +429,11 @@ impl Config {
             if t.trim().is_empty() {
                 bail!("tags must not be empty or blank");
             }
-            if t.contains(',') || run_id_of(t).is_some() {
-                bail!("tag `{t}`: no commas, and `{RUN_TAG_PREFIX}` is reserved");
+            if t.contains(',') {
+                bail!("tag `{t}` must not contain commas");
             }
-            if t == MANIFEST_FAILURE_TAG {
+            // Config owns this gate before the supervisor adds run metadata.
+            if tags::is_reserved(t) {
                 bail!("tag `{t}` is reserved");
             }
         }
@@ -854,6 +866,7 @@ mod tests {
     /// `[backup] paths` with the one root `root!(a)`.
     const ONE_ROOT: &str = concat!("paths = ['", root!(a), "']");
 
+    // Includes cleanup-budget, vss-cleanup-timeout and tags absent from the README.
     const EXAMPLE: &str = concat!(
         r#"
 version = 1
@@ -889,7 +902,8 @@ larger-than = "50GiB"
 name = "sql-copy-only"
 when = "before-snapshot"
 command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
-           '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1']
+           '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1',
+           '-Instance', '.', '-Stage', 'D:\Shares\Timpex\HoddStage\sql']
 timeout = "1h"
 on-failure = "abort"
 manifest = true
@@ -946,42 +960,86 @@ event-log = true
             "{EXAMPLE}\n[repository.options]\ntimeout = '1m30s'\nhttp-connect-timeout = '2s'\nretry = 'off'\n"
         );
         let config = Config::parse(&rest, path)?;
-        let BackendOptions::Rest(options) = config.repository.options else {
+        let encoded = serde_json::to_vec(&config.repository.options)?;
+        let BackendOptions::Rest(RestOptions {
+            timeout,
+            http_connect_timeout,
+            retry,
+        }) = serde_json::from_slice(&encoded)?
+        else {
             panic!("expected REST options");
         };
-        assert_eq!(options.timeout, Duration::from_secs(90));
-        assert_eq!(options.http_connect_timeout, Some(Duration::from_secs(2)));
-        assert_eq!(options.retry, 0);
+        assert_eq!(timeout, Duration::from_secs(90));
+        assert_eq!(http_connect_timeout, Some(Duration::from_secs(2)));
+        assert_eq!(retry, 0);
 
         let local = EXAMPLE.replace(
             "rest:https://speilegg.example.ts.net:8000/db/",
             "local:repo",
         );
-        for (config, option, key) in [
-            (EXAMPLE, "timout = '10s'", "timout"),
-            (EXAMPLE, "timeout = '10'", "timeout"),
-            (
-                EXAMPLE,
-                "http-connect-timeout = 'bad'",
-                "http-connect-timeout",
-            ),
-            (EXAMPLE, "retry = 'many'", "retry"),
-            (&local, "timeout = '10s'", "timeout"),
-        ] {
-            let text = format!("{config}\n[repository.options]\n{option}\n");
+        for (config, key) in [(EXAMPLE, "timout"), (&local, "timeout")] {
+            let text = format!("{config}\n[repository.options]\n{key} = '10s'\n");
             let Err(error) = Config::parse(&text, path) else {
-                panic!("`{option}` should be rejected");
+                panic!("`{key}` should be rejected");
             };
             let message = format!("{error:#}");
             assert!(message.contains("[repository.options]"), "{message}");
             assert!(message.contains(key), "{message}");
+        }
+        for (key, value) in [
+            ("timeout", "10"),
+            ("http-connect-timeout", ""),
+            ("retry", "many"),
+        ] {
+            let text = format!("{EXAMPLE}\n[repository.options]\n{key} = '{value}'\n");
+            let Err(error) = Config::parse(&text, path) else {
+                panic!("`{key}` should reject `{value}`");
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains("[repository.options]"), "{message}");
+            assert!(
+                message.contains(&format!("invalid value `{value}` for option `{key}`")),
+                "{message}"
+            );
         }
 
         Ok(())
     }
 
     #[test]
-    fn design_example_parses() -> Result<()> {
+    fn readme_example_parses() -> Result<()> {
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        let (_, fenced) = readme
+            .split_once("\n```toml\n")
+            .context("README TOML fence")?;
+        let (example, _) = fenced
+            .split_once("\n```\n")
+            .context("closing README TOML fence")?;
+        let path = std::env::current_dir()?.join("example/hodd.toml");
+        let raw = read_raw(example, &path)?;
+        // Linux uses Unix root syntax. Read the README block through the schema,
+        // then substitute host roots before running the rest of config validation.
+        #[cfg(not(windows))]
+        let raw = RawConfig {
+            backup: BackupConfig {
+                paths: vec![root!(a).into(), root!(b).into()],
+                ..raw.backup
+            },
+            ..raw
+        };
+        let config = Config::from_raw(raw, path)?;
+        let [hook] = config.hooks.as_slice() else {
+            panic!("expected one SQL hook in the README example");
+        };
+        assert!(hook.manifest);
+        assert!(hook.command.args().windows(2).any(|pair| {
+            pair[0] == "-Stage" && !pair[1].trim().is_empty() && !pair[1].starts_with('-')
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn extended_example_parses() -> Result<()> {
         let dir = std::env::current_dir()?.join("example");
         let c = Config::parse(EXAMPLE, &dir.join("hodd.toml"))?;
         assert_eq!(c.version, 1);
@@ -1206,27 +1264,26 @@ password-file = "PASSWORD"
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "unknown key"
         );
-        let bad = EXAMPLE.replace(
-            r#"tags = ["site"]"#,
-            &format!(r#"tags = ["{RUN_TAG_PREFIX}x"]"#),
-        );
-        assert!(
-            Config::parse(&bad, Path::new("x.toml")).is_err(),
-            "reserved tag"
-        );
-        let bad = EXAMPLE.replace(
-            r#"tags = ["site"]"#,
-            &format!(r#"tags = ["{MANIFEST_FAILURE_TAG}"]"#),
-        );
-        assert!(
-            Config::parse(&bad, Path::new("x.toml")).is_err(),
-            "reserved manifest failure tag"
-        );
         let bad = EXAMPLE.replace(r#"timeout = "1h""#, r#"timeout = "0s""#);
         assert!(
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "zero timeout"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn configured_tags_cannot_set_run_metadata() -> Result<()> {
+        let path = Path::new("x.toml");
+        for tag in ["hodd-run=", "hodd-run=x", "hodd-manifest-failed"] {
+            let text = EXAMPLE.replace(r#"tags = ["site"]"#, &format!(r#"tags = ["{tag}"]"#));
+            let Err(error) = Config::parse(&text, path) else {
+                panic!("accepted reserved tag `{tag}`");
+            };
+            assert!(format!("{error:#}").contains(&format!("tag `{tag}` is reserved")));
+        }
+        let text = EXAMPLE.replace(r#"tags = ["site"]"#, r#"tags = ["hodd", " hodd-run=x"]"#);
+        assert_eq!(Config::parse(&text, path)?.tags, ["hodd", " hodd-run=x"]);
         Ok(())
     }
 

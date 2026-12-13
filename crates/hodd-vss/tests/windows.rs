@@ -2,13 +2,16 @@
 //! `scripts/windows-vss.ps1` on a disposable, elevated Windows VM. For the
 //! two-hop case, set `HODD_VSS_MOUNT_FIXTURE` to a directory containing a volume
 //! mounted at `v1`, a second volume mounted at `v1\v2`, and a readable
-//! `v1\v2\probe.txt`. The provider must support all three volumes in one set.
+//! `v1\v2\probe.txt`. The test skips without a fixture. A configured fixture
+//! must support all three volumes in one set.
 //! The script enables `fault-injection` for the abort case. Injection is scoped
 //! to that request. SQL coverage lives in `scripts/windows-sql.ps1`.
 #![cfg(windows)]
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hodd_vss::path::ResolvedPath;
@@ -37,10 +40,34 @@ fn finish<T>(mut pending: hodd_vss::Finishing<T>) -> Result<T, hodd_vss::Error> 
     }
 }
 
-fn temp_root() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vss-fixture");
-    std::fs::create_dir_all(&dir).expect("create the fixture directory");
-    dir
+// Serialize VSS requests even when this binary is run with parallel test threads.
+static VSS: Mutex<()> = Mutex::new(());
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&parent)?;
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!("vss-fixture-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("could not remove VSS fixture {}: {e}", self.0.display());
+        }
+    }
 }
 
 #[test]
@@ -48,7 +75,11 @@ fn temp_root() -> PathBuf {
 fn exclusive_file_reads_frozen_content() {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
-    let root = temp_root();
+    let _vss = VSS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new().expect("create an isolated VSS fixture");
+    let root = &fixture.0;
     let file = root.join("locked.txt");
     std::fs::write(&file, b"frozen").expect("write the fixture file");
     let mut held = std::fs::OpenOptions::new()
@@ -56,7 +87,7 @@ fn exclusive_file_reads_frozen_content() {
         .share_mode(0)
         .open(&file)
         .expect("hold the file open exclusively");
-    let set = SnapshotSet::for_paths(&[&root], &opts(), None).expect("create");
+    let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
     held.write_all(b"-changed-after")
         .expect("write through the held handle");
     let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("the file resolves")
@@ -78,11 +109,15 @@ fn exclusive_file_reads_frozen_content() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn drop_without_finish_cleans_up() {
-    let root = temp_root();
+    let _vss = VSS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new().expect("create an isolated VSS fixture");
+    let root = &fixture.0;
     let file = root.join("drop-probe.txt");
     let contents = b"drop cleanup probe";
     std::fs::write(&file, contents).expect("write the cleanup probe");
-    let set = SnapshotSet::for_paths(&[&root], &opts(), None).expect("create");
+    let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
     let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("resolve the probe")
     else {
         panic!("probe did not resolve into the shadow");
@@ -123,7 +158,11 @@ fn drop_without_finish_cleans_up() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
-    let set = SnapshotSet::for_paths(&[temp_root()], &opts(), None)?;
+    let _vss = VSS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new()?;
+    let set = SnapshotSet::for_paths(&[&fixture.0], &opts(), None)?;
     let inventory = set.inventory();
     assert!(!inventory.is_empty(), "no writer identities returned");
     let mut instances = HashSet::new();
@@ -146,7 +185,14 @@ fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
 #[test]
 #[ignore = "needs an elevated Windows VM and an explicit two-hop volume-mount fixture"]
 fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
-    let dir = PathBuf::from(std::env::var("HODD_VSS_MOUNT_FIXTURE")?);
+    let Some(dir) = std::env::var_os("HODD_VSS_MOUNT_FIXTURE").filter(|dir| !dir.is_empty()) else {
+        eprintln!("SKIP two-hop mount test: set HODD_VSS_MOUNT_FIXTURE");
+        return Ok(());
+    };
+    let _vss = VSS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = PathBuf::from(dir);
     let first = dir.join("v1");
     let second = first.join("v2");
     let probe = second.join("probe.txt");
@@ -185,15 +231,13 @@ fn failure_after_prepare_aborts() {
     let options = opts().with_fault_injection(hodd_vss::fault::FaultInjection {
         fail_after_prepare: true,
     });
-    let err = SnapshotSet::for_paths(&[temp_root()], &options, None).expect_err("injected");
+    let _vss = VSS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new().expect("create an isolated VSS fixture");
+    let err = SnapshotSet::for_paths(&[&fixture.0], &options, None).expect_err("injected");
     assert!(
-        matches!(
-            &err.kind,
-            hodd_vss::ErrorKind::Com {
-                op: "fault-injection: after PrepareForBackup",
-                ..
-            }
-        ),
+        matches!(&err.kind, hodd_vss::ErrorKind::Injected),
         "expected injected failure, got {err:?}"
     );
     assert!(err.cleanup.is_empty(), "{:?}", err.cleanup);
