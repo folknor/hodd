@@ -205,13 +205,6 @@ and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc 
 `p.finish()` is called only on the success path of `Archiver::run`; a failed backup leaves the
 progress open. Cosmetic, and dependent on the progress implementation. (repo-pipeline)
 
-## DEF-013 - The pack size ceiling is far above what restic writes
-
-`PackSizeLimit::MAX` (4076 MiB) is far above what stock restic writes (its `--pack-size` caps
-at 128 MiB). restic reads larger packs, but `restic check --read-data` and prune repacking hold
-whole packs in memory, so a config that grows packs to GiB sizes is legal for hodd and painful
-for restic. Not a format break. (repo-pipeline)
-
 ## DEF-014 - The hodd-verify README names the wrong scratch location
 
 `tools/hodd-verify/README.md` says scratch repositories live under `target/verify` and are
@@ -548,33 +541,6 @@ its size and mtime and is matched to the parent's content. That is correct becau
 bytes are the same, but it depends on the filter serving identical bytes, which `sys/windows.rs`
 calls unproven until run on Windows. (source)
 
-## DEF-036 - complete() can signal AbortBackup after a repository commit while status says completed
-
-The supervisor's `release_vss` (`crates/hodd/src/supervisor.rs`) `mem::forget`s the set instead
-of dropping it because `SnapshotSet::drop` would signal AbortBackup, "the wrong operation after a
-repository commit". But `worker::complete` (`crates/hodd-vss/src/win/worker.rs`) takes the abort
-path after the caller committed in two cases:
-
-- `run_async` returns `Err` before the initiating call, which is what happens when the deadline
-  has already passed (`Budget::phase_deadline` returns `Timeout`). hodd's `vss::release`
-  documents and tests this on purpose (a completion handed an expired deadline skips
-  BackupComplete but still releases the set). The supervisor passes `Some(self.deadline())`, the
-  max-runtime deadline, so any backup that commits close to max-runtime gets AbortBackup, not
-  BackupComplete.
-- BackupComplete's async status is a definite failure or cancellation.
-
-In both cases `release_vss` still records `VssRelease::Completed`, because it decides from
-`committed`, not from what the worker did; only a generic warning (`Finished.ok == false`)
-reaches diagnostics. Writers (SQL Writer with a COPY backup, for example) are told the backup was
-aborted while status.json says the release completed.
-
-The code and comments disagree with each other. Either AbortBackup after a commit is acceptable
-(then the supervisor comment and the `mem::forget` reasoning are wrong and should say process
-exit and abort are equivalent here), or it is not (then `complete` must never abort and should
-only delete and release on these paths). Either way, the status value should come from the
-`Completion` (the notify result) rather than `committed`, for example a distinct "aborted after
-commit" or "completion not delivered" value. (vss)
-
 ## DEF-037 - native_only does not reject x64 emulation on ARM64
 
 The comment on `native_only` (`worker.rs`) says it rejects all emulation, including x64 on
@@ -669,18 +635,6 @@ behind. `interrupt.rs` documents "stops further hooks", so code and module doc a
 name is the wrong side. Proposed fix: rename the phase (for example `after`) and document the skip
 cases, or run it on interrupt within the existing close grace. A refused run having run no
 before hooks is a defensible skip; the interrupted one is not. (binary-control)
-
-## DEF-044 - A before-snapshot hook cut off by the run deadline exits 21 instead of 20
-
-`exit.rs` defines `Timeout` as "Deadline hit" and `HookAbort` as "A hook with on-failure = abort
-failed". `run_hooks` caps a before-snapshot hook at `soft_deadline - now` (`hooks::run` uses
-`hook.timeout.min(budget)`). When the cap is the run budget rather than the hook's own `timeout`,
-the hook is killed with "timed out after ..." and recorded as a hook failure, so an `on-failure =
-"abort"` hook ends the run with `Exit::HookAbort` (21). With no budget left it fails with "no
-time left to start hook", also 21. The run's deadline was hit, so the exit should be `Timeout`
-(20) through `deadline_before("before-snapshot hooks")`. Monitoring that tells 20 from 21 (run
-too long versus hook broken) is told the wrong thing. Proposed fix: `hooks::run` reports which
-bound stopped it. (binary-control)
 
 ## DEF-045 - --dry-run runs hooks and creates VSS for real
 
@@ -806,12 +760,11 @@ commit. Only reachable with hand-edited tags. (binary-control)
 
 ## DEF-053 - The run's fixed bounds have no home and the task margin is not derived from them
 
-The control hunter notes that `release_vss` documents itself as bounded by `vss-cleanup-timeout`
-and the run deadline, and `task_time_limit_minutes`' 30-minute margin assumes every wait ends by
-`max-runtime`. After hooks in `finish` are bounded by `deadline()` too, but `HOOK_REAP_TIMEOUT`
-(5 s per hook) and `REAP_TIMEOUT` (120 s) come on top. With many after hooks the margin is still
-ample, so the hunter reports no defect, only that the margin is a hard-coded constant with no
-check. (binary-control)
+`task_time_limit_minutes`' 30-minute margin assumes every wait ends by `max-runtime`; the
+worker's reap and the reading of its last output now do. After hooks are stopped at
+`max-runtime`, but each one killed there may take `HOOK_REAP_TIMEOUT` (5 s) more. With many
+after hooks the margin is still ample, so the hunter reports no defect, only that the margin is
+a hard-coded constant with no check. (binary-control)
 
 The earlier hygiene account of the same mechanism, moved here: `REAP_TIMEOUT` 120 s,
 `HOOK_REAP_TIMEOUT` 5 s, `BACKSTOP_MARGIN_MINUTES` 30 (function-local), `CLOSE_GRACE` 4 s and
@@ -1206,3 +1159,25 @@ Filed from the design hunt of 2026-12-13. `FileArchiver::process` treats a paren
 any type as having size `node.meta.size` and counts it into `total_bytes_processed`. A matched
 directory never reaches there, but a matched symlink or device with a nonzero size would be
 counted. (repo-pipeline)
+
+## DEF-082 - VSS create arms AbortBackup only at PrepareForBackup
+
+`IVssBackupComponents::AbortBackup`'s documentation calls for it when a backup ends after
+`StartSnapshotSet` and before `DoSnapshotSet` returns; the requester's `Session` sets
+`prepare_attempted` (which arms the abort in `teardown`) only when `PrepareForBackup` is issued
+(`crates/hodd-vss/src/win/requester.rs`). A create that fails or is abandoned between
+`StartSnapshotSet` and `PrepareForBackup` (an `AddToSnapshotSet` failure, the create budget
+running out) releases the requester without `AbortBackup`. The create budget now includes thread
+and COM setup and the caller abandons the create at its deadline, which makes that window easier
+to reach. Proposed: arm the abort when `StartSnapshotSet` succeeds, and check what VSS does with an
+`AbortBackup` before any writer was prepared. Unproven until run on Windows. (vss)
+
+## DEF-083 - run_async cannot tell "never started" from "started, no interface"
+
+`com::run_async` returns `Err` both when the phase deadline had passed before the initiating
+call (the operation never started) and when the initiating call succeeded but returned no
+`IVssAsync` (`E_POINTER`; the operation may be running). Callers that decide cleanup from the
+error, such as the create path's teardown after `PrepareForBackup` or `DoSnapshotSet`, treat both
+alike. `worker::complete` no longer goes through `run_async` for this reason: it aborts only when
+`BackupComplete` provably never started or failed. Proposed: a distinct outcome for "initiated,
+outcome unknown" in `run_async`, and a review of each caller's cleanup on it. (vss)

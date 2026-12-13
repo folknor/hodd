@@ -172,24 +172,16 @@ The 2026-12-13 verification hunt adds: `check_config_lists_matches` uses `--test
 cannot notice the README form; the README is never parsed by any test. A cheap guard would parse
 every `& $h ...` line in the README with `Cli::try_parse_from`. (binary-control)
 
-## BUG-204 - The console-close reserve does not cover the status lock wait
+## BUG-204 - Status and journal publication after a console close are unbounded
 
 `platform.rs` keeps `CLOSE_RESERVE = 1 s` of `CLOSE_GRACE = 4 s` "for the journal and status
-writes". After cleanup waits stop at `close_deadline` (`at + 3 s`), `publish_status` calls
-`status::write`, which can wait up to `LOCK_WAIT = 5 s` for `.hodd-status.lock` (for example
-while `hodd status` holds it). Windows ends the process about 5 s after the event, so the
-status write is cut. The journal append (fsync of file and possibly directory) has no bound
-at all. Fix: thread a deadline into `status::write` and the journal append. (supervisor)
-
-## BUG-205 - Worker reap is not clamped to the run deadline
-
-Config validation requires only `cleanup-budget < max-runtime`. The worker is stopped at the
-soft deadline (`deadline - cleanup_budget`) and then reaped for up to `REAP_TIMEOUT` (120 s),
-clamped only to the console close; VSS release and after hooks are clamped to `deadline()`.
-With `cleanup-budget = "30s"` (valid), a stuck worker takes the run 90 s past `max-runtime`,
-VSS release then gets an expired deadline and after hooks get zero, contradicting the
-`max-runtime` doc. Fix: clamp the reap to `deadline()`, or validate `cleanup-budget >=
-REAP_TIMEOUT + vss-cleanup-timeout` at load. (supervisor)
+writes": cleanup waits end at the close deadline (`at + 3 s`). The status lock wait already ends
+there too (it tries the lock once more, then gives up), so it cannot overrun the reserve. What
+can is the synchronous work after it: the final journal append (fsync of file and possibly
+directory), the status temporary write, its rename and directory sync. None of it can be cut,
+and Windows ends the process about 5 s after the event, so on a slow or wedged disk status is
+lost. Nothing measures whether 1 s covers it. Fix needs either a measured reserve or writes that
+can give up, which plain file I/O cannot. (supervisor)
 
 ## BUG-206 - A configured tag with the run prefix may forge a run id
 
@@ -202,32 +194,6 @@ at config validation, with a test. (supervisor, operator)
 
 **Rec:** check `config.rs` first; if the operator reading holds, this entry closes with a
 comment at the supervisor's filter saying validation owns it.
-
-## BUG-207 - The compression level is validated at init but not at open
-
-`ConfigOptions::apply_unchecked` checks `compression_level_range()` and the v1 rule;
-`ConfigFile::validate`, which `open` runs, only calls `zstd()`, which accepts any `i32`. So a
-stored config with `"compression": 99` opens, and fails when the first blob is compressed,
-hours into a backup, although the docs call `validate` the rule shared with init. Fix: move
-the checks into `validate` and delete them from `apply`. (repocore)
-
-The 2026-12-13 design hunt adds: the storage hunter calls it a concrete bug and says the doc's
-claim is the right side; the first compressed write fails inside `zstd_encode_into`
-(`Level::try_from`). Its shape proposal (parse the config once into a validated `RepoConfig`) is
-recorded with the config-validation entry in `hygiene.md`. (repo-storage)
-
-## BUG-208 - A hung VSS create can hold the supervisor past max-runtime
-
-The create budget only gates entry into synchronous COM calls ("a hard cutoff requires a
-process boundary"). The supervisor calls `vss::start` and `SnapshotSet::for_paths`
-synchronously and blocks on `ready_rx.recv()` with no timeout, so a synchronous call that
-hangs against a wedged provider (`IsVolumeSupported`, `GetSnapshotProperties`) hangs the
-supervisor past `max-runtime`. The release path has a watchdog; create has none. Fix:
-`for_paths` takes a hard deadline and uses `recv_timeout`, leaving the worker detached as
-`Drop` does. (vss)
-
-**Rec:** fix before production; Task Scheduler's backstop would then be the only bound, and it
-kills without status.
 
 ## BUG-209 - The cache layer stores content under an id it does not hash to
 

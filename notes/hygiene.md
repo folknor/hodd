@@ -151,18 +151,15 @@ passing only the tighter listing size. (repo-storage)
 `parallelism.rs` claims to be the memory and NAS-load story, then defers ("Trees and pack
 assembly have their own sizing"). The knobs: the stage widths (`parallelism.rs`),
 `MAX_BACKUP_CHUNK` 64 MiB (`chunker.rs`), pack `MAX_COUNT` 10 000 and `MAX_AGE` 5 min and
-`PackSizeLimit::MAX` 4076 MiB (`packer.rs`, read again by `configfile.rs` and restated in its
-prose), the writer queue length `1` as a bare argument (its restatement in the bench report is
+`PACK_TARGET_CEILING` 128 MiB (`packer.rs`), the writer queue length `1` as a bare argument (its restatement in the bench report is
 in `bugs-defect.md`), the `sync_channel(0)` handoffs,
 `MAX_SKIPPED_TREE_BYTES` 64 MiB, index `MAX_COUNT` 50 000 and `MAX_AGE` 5 min (`indexer.rs`),
 config pack and chunk defaults. The two `MAX_AGE`s are one decision split in two (their sum
 is the work a crash can lose before an index lands); the two `MAX_COUNT`s share a name.
 In-flight pack memory (one assembling, one queued, one writing per packer, with the target
-size growing with the repository) is not stated next to the budget. `chunk_len_zeroes`
-derives the zero-chunk length from the raw config while the chunker uses the validated
-`ChunkerParams`. Proposed: one `pipeline::budget` module owning all of it, the memory
-equation written once, a test computing worst-case in-flight bytes against a stated ceiling;
-`chunk_len_zeroes` a `ChunkerParams` method.
+size growing with the repository) is not stated next to the budget. Proposed: one
+`pipeline::budget` module owning all of it, the memory equation written once, a test
+computing worst-case in-flight bytes against a stated ceiling.
 (pipeline, tooling)
 
 **Rec:** fix; the benches from this session can check the equation against measured peaks.
@@ -207,58 +204,6 @@ interrupt `Wake`; the `vss.rs` and `rest.rs` polls exist only because publishing
 deadline does not notify it. If it did (`on_console` already calls `notify()`), those two
 could go and one named constant in `platform` would remain. Enforce: textlint against
 `Duration::from_millis\(` outside a named `const` in `crates/hodd/src`. (supervisor)
-
-## HYG-010 - Deadline arithmetic is done in several currencies
-
-`supervise_with_output` takes `(start, limit)`, `terminate_and_reap` a `Duration` from its own
-`now` clamped to the close deadline, `vss::release` a `Duration` plus `Option<Instant>`
-clamped inside a poll, `hooks::run` a supervisor-computed `budget`, `rest::Budget::new(Instant)`,
-`wait_ready` a `remaining`. Each re-derives "min(own bound, run deadline, close deadline)"
-differently: the worker reap omits the run deadline (defect in `bugs.md`), the hook reap
-omits it, VSS includes it, REST uses the soft deadline. The hook reap message
-("unconfirmed after {HOOK_REAP_TIMEOUT:?}") is wrong when the close deadline cut the wait,
-while the worker path distinguishes the two, and they format durations differently. The
-VSS side splits the "COM can hang" policy: `SnapshotSet::drop` refuses to join, but
-`complete` and `abort` join unbounded, so hodd wraps them in a second helper thread
-(`vss::release_until`), while the library's `complete(deadline)` takes a deadline it does not
-apply to the join. REST backoff interruptibility depends on whether a `Budget` is present, so
-worker-side retries sleep up to 60 s uninterruptibly. Proposed: one `Deadline` value
-(`Instant` plus a cutoff reason) with `min`, `remaining`, `with_close`, passed to every wait;
-`Unconfirmed::TimedOut { waited, cut_by_close }` rendered once; `complete`/`abort` return on
-deadline themselves via `recv_timeout`, deleting hodd's helper thread. Enforce: signatures.
-(supervisor, operator, vss)
-
-**Rec:** fix; it is what makes `max-runtime` true.
-
-The 2026-12-13 design hunt adds, from the VSS scope. Release: `SnapshotSet` owns a worker thread
-(needed for COM MTA confinement), and its `complete`/`abort` send a command and then `join()` the
-worker, unbounded, although the library's own `Drop` says "Do not join: a join can hang in COM".
-hodd's `vss::release` therefore spawns a second thread (`vss-release`) only to call the blocking
-`complete`/`abort` so the supervisor can `recv_timeout` on it; that thread is why
-`Release::SpawnFailed` exists, why the deadline is threaded into two places, and why
-`Release::Unfinished` leaves a helper thread behind. Separately, `SnapshotSet::drop` means abort,
-the wrong operation after a repository commit, so the supervisor `std::mem::forget`s the `Box<dyn
-ShadowSet>` to keep the worker blocked on `recv` and the set alive until process exit; that works
-only because leaking the `Sender` happens to keep the worker parked, nothing in either type says
-so, and a refactor that wraps the set in an `Arc` or adds a `Drop` to `Real` would silently turn
-"leave it alive" into "AbortBackup after commit". Proposed: `complete(deadline) ->
-Result<Completion, Unfinished>` and `abort(deadline)`, sending the command plus a reply channel
-and `recv_timeout`-ing on the reply, with the worker detached and never joined on the hot path,
-and an explicit, documented `SnapshotSet::leave(self)` (keep the set until process exit, never
-abort) instead of `mem::forget`; hodd's `release_until` then loses its helper thread,
-`SpawnFailed` disappears, and the close-deadline poll loop becomes a loop over the reply channel.
-Reach: `win/mod.rs`, `worker.rs`, hodd `vss.rs`, supervisor `release_vss`, the `ShadowSet` trait.
-Time currencies: the supervisor computes `timeout = soft_deadline - now` and passes a `Duration`
-into create; `vss-test` passes `Duration::MAX` as a sentinel (`with_default_timeout`) the library
-`min`s against its 600 s default; the library rebuilds an `Instant`-based `Budget` inside the
-worker after COM setup, so thread spawn and COM init are outside the budget; `complete` takes an
-`Instant` and `Budget::until` converts back; hodd's release clamps a `Duration::MAX`-like timeout
-to "a year from now". Two conventions for one concept, a sentinel, and a budget start that
-silently excludes setup time; each conversion is where a "close deadline versus cap" bug hides.
-Proposed: deadlines are `Instant` everywhere (`for_paths(roots, deadline, policy)`,
-`complete(deadline)`), the library's default becomes `min(deadline, now + 600s)` computed at the
-call before spawning, and per-phase limits are a constant fraction or the remaining time. Reach:
-`types.rs`, `com.rs` `Budget`, hodd `vss.rs` `Options`. (vss)
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
@@ -468,7 +413,7 @@ per enum that `to_string()` equals the serde value; textlint `:?}` in `format!` 
 
 `config::default_path` is restated as `register-task.ps1`'s `$Config` default (and `$Exe`),
 the one value the script does not ask hodd for. `register-task.ps1`'s header says
-"max-runtime + 30 min" while hodd owns the margin; `PackSizeLimit`'s "4076 MiB" and the VSS
+"max-runtime + 30 min" while hodd owns the margin; the VSS
 "5-15 s", "Default 600 s/180 s/2" doc comments restate constants. `register-task.ps1`
 defaults `$TaskPath = '\hodd\'` and `windows-e2e.ps1` relies on that by not passing it.
 `Application` is spelled by `register-task.ps1`, `server-smoke.ps1` and `windows-e2e.ps1`
@@ -737,36 +682,6 @@ The 2026-12-13 design hunt adds: the public `MasterKey`/`Mac` in `keyfile.rs` (w
 `MasterKey::new`) shares a name with the binary's `protocol::MasterKey`; the repofile one only
 needs to be a private wire struct. (repo-storage)
 
-## HYG-033 - Repository config versions and values validated at use, not at open
-
-Supported config versions are spelled three times (`apply_unchecked`'s `1..=2`,
-`ConfigFile::zstd`'s match arms, `init`'s `ConfigFile::new(2, ...)`). `ConfigFile::validate`
-covers hot flag, version, polynomial and chunker, but not the compression level (the defect
-is in `bugs.md`), pack sizes, grow factors or size limits, first read by `PackSizer` during
-the backup, so a config written by another tool fails or silently clamps hours in.
-`ConfigOptions::checked_size` reports caller input as `ErrorKind::Internal`. Proposed:
-`SUPPORTED_VERSIONS` and `INIT_VERSION` constants; `validate` builds every derived parameter
-object, as it already does with `ChunkerParams`. Enforce: a test that any config `validate`
-accepts constructs every derived object. (repocore)
-
-The 2026-12-13 design hunt adds: `ConfigFile` is validated, not parsed. It is the raw serde
-struct with every tunable an `Option`, and the getters (`zstd()`, `chunker()`, `chunk_size()`,
-`packsize()`, `extra_verify()`) re-derive the defaults on every call. `validate` builds
-`ChunkerParams::from_config` and throws it away, and archive setup builds it again ("validated
-once at archive setup"). `DecryptBackend::new` is fallible only because it calls `config.zstd()?`
-again after `validate` passed. `ConfigOptions` mirrors every field with a `set_` prefix and
-handles downgrades ("Downgrading config version is unsupported"), the shape of rustic's `config`
-rewrite command, while hodd uses it once, at init, on a fresh config. `has_same_chunker` looks like
-a remnant of rustic's `copy` command with no caller the hunter found. Proposed shape: keep
-`ConfigFile` as the byte-faithful wire struct (including the unknown and compatibility fields such
-as `append_only`, `is_hot` and the tolerate percents) and parse it once into a validated
-`RepoConfig { version, id, compression: Option<Level>, chunker: ChunkerParams, pack sizing,
-extra_verify }`; `open` and `init` produce `RepoConfig`, and the codec, chunker and packer take its
-typed fields; `ConfigOptions` becomes an init builder producing a `ConfigFile` that must pass the
-same parse, so "the one rule" is enforced by construction and `validate` cannot drift from
-`ConfigOptions`. Reach: medium (`configfile.rs`, `config.rs`, `decrypt.rs`, the chunker and packer
-construction sites, `repository.rs`). The compression-level defect is in `bugs.md`. (repo-storage)
-
 ## HYG-034 - Wire and status types are the same types, and carry compatibility shims
 
 `Job`, `ResolverSpec`, `Artifact`, `WorkerResult` and `Msg` deny unknown fields; `Summary` and
@@ -805,15 +720,13 @@ the manifest so the contract is explicit. (binary-control, windows-scripts)
 The mechanical answer an earlier hunt gave still applies: hodd-repo and hodd-source export
 far more `pub` surface than hodd uses, so rustc's `dead_code` cannot see any of it; making
 each crate's API `pub(crate)` wherever hodd does not import it lets the lint report the
-rest. Found this time: `ConfigOptions` (13 of 14 setters have no production writer; the downgrade check cannot
-fire), `SnapshotOptions` fields `label`, `description`, `description_from`, `time`,
+rest. Found this time: `ConfigOptions` (none of its 12 setters has a production writer;
+production only passes the default), `SnapshotOptions` fields `label`, `description`, `description_from`, `time`,
 `delete_never`, `delete_after` and `SnapshotFile::must_delete`, `must_keep`, `remove_tags`,
 `get_parents`, `RusticTime::parse`/`parse_utc`, `StringList::matches` (stale doc mentions
-`merge` and `clap` features), config fields `min/max_packsize_tolerate_percent` and
-`append_only` "kept for compatibility" though hodd never rewrites a foreign config,
-`ParentOptions::ignore_ctime`/`ignore_inode` (never true in production),
+`merge` and `clap` features), `ParentOptions::ignore_ctime`/`ignore_inode` (never true in production),
 `skip_if_unchanged` (one test), four archive entry points for one operation,
-`max_compression_level`/`compression_level_range` re-exports, `repofile::MasterKey::new()`,
+`repofile::MasterKey::new()`,
 `Repository::get_tree` ("future restore"), `ErrorKind::ExternalCommand`/`Other`, the stale
 `P` type parameter in docs and `TODO` markers; `RepositoryBackends` (a one-field wrapper
 whose comment wrongly calls it test-only), `DryRunBackend`'s pass-through `dry_run: false`
@@ -821,7 +734,7 @@ arm, `Cache`'s wide `pub` surface, `ALL_FILE_TYPES` (holds four of five), `very_
 `very_data` typos; `GlobalIndex::only_full_trees` (no caller; the collector parameter is
 always `new()`), `#[allow(missing_debug_implementations)]` on a type deriving `Debug`,
 `TreeStackEmptyError` (public only to be discarded). `randomness.rs` holds test helpers with
-an `eprintln!`. `ConfigFile` derives `Default` (version 0, zero id). Proposed: delete or make
+an `eprintln!`. Proposed: delete or make
 `pub(crate)`; test-only constructors where tests need them. (repocore, storage, pipeline)
 
 **Rec:** delete. No deployments, no compatibility; `Repository::get_tree` waits on the restore
@@ -852,18 +765,16 @@ the archiver, and reduce the tests to the production configuration. (repo-pipeli
 
 ## HYG-036 - VSS options no deployment can reach
 
-hodd calls only `SnapshotOptions::new(LocalRequester, writers).with_timeout_cap(..)`.
-`with_timeout`, `with_phase_timeout`, `with_retries`, `with_unsupported`, `with_mounts` have no
+hodd calls only `SnapshotOptions::new(LocalRequester, writers)` (its deadline goes to
+`SnapshotSet::start`). `with_timeout`, `with_phase_timeout`, `with_retries`, `with_unsupported`, `with_mounts` have no
 caller outside the crate's tests, so in production `phase_timeout` is 180 s, `retries` 2,
 `UnsupportedVolume` `Fail`, `MountPolicy` `Include`; `UnsupportedVolume::Skip`,
 `MountPolicy::Block`, the `BlockReason`s they produce, `SnapshotSet::skipped()` and hodd's
 "volume not snapshotted" warning are unreachable; `ComSecurity::HostManaged` is used by one
 unit test. `CancelResult::Finished` is never constructed; `Verdict::warned_instances`,
 `writer::decide` and `Verdict` exports are unused by hodd; `ShadowMap::resolve_path` and
-`ResolvedPath` are used only by `tests/windows.rs`. hodd's `Options::with_default_timeout`
-passes `Duration::MAX` as "no cap", relying on the library taking a `min`. Proposed: per
-knob, expose it in `config.rs` validated at load or delete it with its branches; make the cap
-`Option<Duration>`. (vss, operator)
+`ResolvedPath` are used only by `tests/windows.rs`. Proposed: per knob, expose it in
+`config.rs` validated at load or delete it with its branches. (vss, operator)
 
 **Rec:** delete the unreachable knobs; expose `vss-retries` only if a real server shows
 `VSS_E_SNAPSHOT_SET_IN_PROGRESS` contention.
@@ -1270,8 +1181,7 @@ covers. (vss)
 `Session`'s `prepare_attempted` and `creation` are written inside `run_async` closures, after
 the outcome in `steps`, and by hand in `worker::complete`, which sets `creation = Failed` to
 mean "already deleted", overloading a state that elsewhere means "VSS said creation failed".
-`SnapshotSet` holds commands and worker as `Option`s only because `Drop` and `finish` share
-fields. `Session::components()` panics with `.expect("session already torn down")`. `com::SECURITY`
+`Session::components()` panics with `.expect("session already torn down")`. `com::SECURITY`
 caches the first `CoInitializeSecurity` result forever, grounded in "one VSS set per process",
 so a long-running mode would never retry and `HostManaged` then `LocalRequester` returns a
 result that never ran. Proposed: `Creation::Deleted` or an explicit teardown plan;
@@ -1473,7 +1383,6 @@ unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
 - `HookCommand::new` re-checks an empty program with different wording (operator).
 - `RawConfig.version` decodes the version a second time; `Config.version` can only be 1
   (operator).
-- `report::vss_release` maps `Cutoff::RunDeadline` to the cleanup timeout's seconds (operator).
 - `rest::write_bytes` copies the whole `BytesList` into one `Vec` per POST (operator).
 - `Dir(Arc<DirInner { handle }>)`, `sys::Names`, `pub mod` used as test visibility,
   `Kind::MetadataOnly("unknown file type")` on Unix, textlint `except` entries keyed to exact
@@ -1490,3 +1399,11 @@ The 2026-12-13 design hunt adds: `KeyFile::generate` writes `username: None` as 
 None`, where restic fills both in; harmless, but a choice worth making deliberately
 (repo-storage). `Config.version` is stored and never needed after the version gate
 (binary-control).
+
+## HYG-060 - spawn_worker takes a reap bound only Unix uses
+
+`platform::spawn_worker(exe, reap)` discards `reap` on Windows (`_ = reap;`): `win::spawn_worker`
+creates the worker in its job at process creation and has no adopt step that could fail after
+the child started, so nothing is reaped there. The parameter exists for the Unix path, where
+`spawn_contained` reaps the child if adopting it into its process group fails. A cfg-shaped
+signature; it pairs with the unified-spawn proposal for `platform.rs` in `design.md`. (supervisor)
