@@ -273,7 +273,9 @@ fn probe_config_backing_off(
                 .error_for_status()
         });
         Ok(match result {
-            Ok(r) if r.status().is_success() => Probe::Exists,
+            // Only 200 is evidence the config exists: a terminal 3xx (a 304, or a 302 with no
+            // usable Location) or an unsolicited 204 or 206 survives `error_for_status`.
+            Ok(r) if r.status() == StatusCode::OK => Probe::Exists,
             Ok(r) => Probe::Other(format!("HTTP {}", r.status())),
             Err(e) => match e.status() {
                 Some(StatusCode::NOT_FOUND) => Probe::Missing,
@@ -1123,16 +1125,23 @@ impl ReadBackend for RestBackend {
                         .request(&self.client, Method::HEAD, url.clone())
                         .send()?;
                     if r.status() == StatusCode::NOT_FOUND {
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    Ok(r.error_for_status()?.status().is_success())
+                    Ok(Some(r.error_for_status()?.status()))
                 })
                 .map_err(backoff_error)?;
-            return Ok(if exists {
-                vec![(Id::default(), 0)]
-            } else {
-                Vec::new()
-            });
+            // An empty listing means "repository config missing" (exit 10), so only a 404
+            // says so and only a 200 says the config exists. Anything else that got past
+            // `error_for_status` (a terminal 3xx, a 204) is an error, as in the probe.
+            return match exists {
+                None => Ok(Vec::new()),
+                Some(StatusCode::OK) => Ok(vec![(Id::default(), 0)]),
+                Some(status) => Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "HEAD on the repository config answered HTTP {status}.",
+                )
+                .attach_context("status", status.to_string())),
+            };
         }
         let url = self
             .endpoint
@@ -1617,6 +1626,12 @@ mod tests {
             ("401 Unauthorized", Probe::Denied(401), 1),
             ("403 Forbidden", Probe::Denied(403), 1),
             ("200 OK", Probe::Exists, 1),
+            ("302 Found", Probe::Other("HTTP 302 Found".into()), 1),
+            (
+                "204 No Content",
+                Probe::Other("HTTP 204 No Content".into()),
+                1,
+            ),
             (
                 "500 Internal Server Error",
                 Probe::Other("HTTP 500 Internal Server Error".into()),

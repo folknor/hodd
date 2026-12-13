@@ -101,10 +101,13 @@ pub fn dispatch(cli: Cli) -> Exit {
     }
 }
 
-/// Monitoring checks use exit 1 if the status file is unreadable or if `--max-age`
-/// is set and the last complete backup is missing, too old, or dated in the future.
+/// Plain `status` is a report: it exits 0 once the report is printed, whatever the last
+/// run did. `--max-age` is the monitoring check, of the last complete backup even if a
+/// later attempt failed: 0 when it is no older than the limit, 30 (stale) when the status
+/// records none or it is older, 1 when freshness cannot be judged (unreadable or missing
+/// status file, config error, unsupported status version, malformed or future time).
 /// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
-/// run reconciled later, the snapshot's own time.
+/// run reconciled later, the snapshot's own time. The report prints before the verdict.
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let st = crate::status::read(&cfg.status_file(&cfg.state))?;
@@ -112,27 +115,60 @@ fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Ex
     let Some(max) = max_age else {
         return Ok(Exit::Ok);
     };
-    let Some(last) = &st.last_success else {
-        return Ok(Exit::Fatal);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "--max-age measures against the reader's wall clock"
+    )]
+    let now = hodd_repo::jiff::Timestamp::now();
+    Ok(match freshness(st.last_success.as_ref(), now, max)? {
+        Freshness::Fresh => Exit::Ok,
+        Freshness::NoRecordedSuccess => {
+            log::error!("no complete backup recorded; --max-age fails");
+            Exit::Stale
+        }
+        Freshness::Stale(age) => {
+            log::error!("last complete backup is {age:#} old, more than --max-age {max:#}");
+            Exit::Stale
+        }
+        Freshness::Future => {
+            // A clock that went backwards, or a snapshot stamped ahead: freshness is unknown.
+            log::error!("last_success time is in the future; cannot judge --max-age");
+            Exit::Fatal
+        }
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Freshness {
+    Fresh,
+    Stale(SignedDuration),
+    /// The status attributes no complete backup to this history.
+    NoRecordedSuccess,
+    Future,
+}
+
+/// The `--max-age` decision over the recorded last success and the reader's clock. The
+/// boundary is inclusive: a backup exactly `max` old is fresh. A malformed time is an error.
+fn freshness(
+    last: Option<&crate::status::LastSuccess>,
+    now: hodd_repo::jiff::Timestamp,
+    max: SignedDuration,
+) -> Result<Freshness> {
+    let Some(last) = last else {
+        return Ok(Freshness::NoRecordedSuccess);
     };
     let t: hodd_repo::jiff::Timestamp = last
         .time
         .parse()
         .with_context(|| format!("last_success time `{}`", last.time))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "--max-age measures against the reader's wall clock"
-    )]
-    let age = hodd_repo::jiff::Timestamp::now().duration_since(t);
-    if age.is_negative() {
-        // A clock that went backwards, or a snapshot stamped ahead: freshness is unknown.
-        log::error!(
-            "last_success time {} is in the future; cannot judge --max-age",
-            last.time
-        );
-        return Ok(Exit::Fatal);
-    }
-    Ok(if age <= max { Exit::Ok } else { Exit::Fatal })
+    let age = now.duration_since(t);
+    Ok(if age.is_negative() {
+        Freshness::Future
+    } else if age <= max {
+        Freshness::Fresh
+    } else {
+        Freshness::Stale(age)
+    })
 }
 
 /// Reads a new password from stdin or an interactive console and stores it using the
@@ -149,6 +185,9 @@ fn password_set(path: &Path) -> Result<Exit> {
     Ok(Exit::Ok)
 }
 
+/// Every failure exits 1: no table code describes creating a repository. 10 and 12 are
+/// outcomes of opening one, and resuming an interrupted init checks the password only to
+/// decide whether the lone existing key is this host's.
 fn init(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let host = cfg.snapshot_host()?;
@@ -384,6 +423,36 @@ fn derive_test_config(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freshness_covers_every_branch() -> Result<()> {
+        let now: hodd_repo::jiff::Timestamp = "2026-12-13T12:00:00Z".parse()?;
+        let max = SignedDuration::from_hours(24);
+        let at = |time: &str| crate::status::LastSuccess {
+            time: time.into(),
+            snapshot_id: None,
+        };
+        assert_eq!(freshness(None, now, max)?, Freshness::NoRecordedSuccess);
+        assert_eq!(
+            freshness(Some(&at("2026-12-13T11:00:00Z")), now, max)?,
+            Freshness::Fresh
+        );
+        // Inclusive: exactly max old is fresh.
+        assert_eq!(
+            freshness(Some(&at("2026-12-12T12:00:00Z")), now, max)?,
+            Freshness::Fresh
+        );
+        assert_eq!(
+            freshness(Some(&at("2026-12-11T12:00:00Z")), now, max)?,
+            Freshness::Stale(SignedDuration::from_hours(48))
+        );
+        assert_eq!(
+            freshness(Some(&at("2026-12-13T12:00:01Z")), now, max)?,
+            Freshness::Future
+        );
+        assert!(freshness(Some(&at("yesterday")), now, max).is_err());
+        Ok(())
+    }
 
     #[test]
     fn config_reports_and_vss_test_reject_root_aliases() -> Result<()> {

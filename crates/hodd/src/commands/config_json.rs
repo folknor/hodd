@@ -33,6 +33,8 @@ struct Document<'a> {
     /// The scheduled task's execution time limit in minutes for the configured
     /// max-runtime (`--task-time-limit` takes an override; this does not).
     task_time_limit_minutes: u64,
+    /// Every process exit code by its machine name, from `crate::exit`'s table.
+    exit_codes: std::collections::BTreeMap<&'static str, u8>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +171,10 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
             log: EVENT_LOG,
         },
         task_time_limit_minutes: crate::supervisor::task_time_limit_minutes(cfg.max_runtime),
+        exit_codes: crate::exit::Exit::ALL
+            .iter()
+            .map(|e| (e.name(), e.code()))
+            .collect(),
     };
     let text = serde_json::to_string_pretty(&document)?;
     writeln!(io::stdout().lock(), "{text}")?;

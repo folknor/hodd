@@ -493,7 +493,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             log::error!(
                 "run {run_id}: refusing to start inside the maintenance window (no-start-after) at {now}"
             );
-            return Exit::Fatal;
+            return Exit::MaintenanceWindow;
         }
     }
     // Every state path of the run comes from the lock's resolved directory.

@@ -84,6 +84,8 @@ pub enum ErrorCode {
     FileUndecodable,
     /// A repository file exceeds its read ceiling.
     FileTooLarge,
+    /// The backend's config listing holds no config file.
+    RepositoryConfigMissing,
 }
 
 impl ErrorCode {
@@ -101,6 +103,7 @@ impl ErrorCode {
             Self::FileExists => "C008",
             Self::FileUndecodable => "C009",
             Self::FileTooLarge => "C010",
+            Self::RepositoryConfigMissing => "C011",
         }
     }
 }
@@ -283,6 +286,11 @@ impl RusticError {
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code(ErrorCode::IncorrectPassword)
+    }
+
+    /// Checks if the open found no repository config in the backend's listing
+    pub fn is_repository_config_missing(&self) -> bool {
+        self.is_code(ErrorCode::RepositoryConfigMissing)
     }
 
     /// Get a context value by key, if present.

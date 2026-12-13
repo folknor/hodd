@@ -204,10 +204,15 @@ pub fn options(cache_dir: Option<PathBuf>) -> RepositoryOptions {
     }
 }
 
-/// Maps an open error to an exit code.
+/// Maps an open error to an exit code: the one classification for every open, so
+/// `snapshots` and `backup` agree. A config that vanishes between the listing and its read
+/// is a read error (1), not missing. Creating a repository (`init`) has no table code: a
+/// failure to create or resume is 1, and 12 is only a password failing an open.
 fn classify(e: &RusticError) -> Exit {
     if e.is_incorrect_password() {
         Exit::WrongPassword
+    } else if e.is_repository_config_missing() {
+        Exit::RepoMissing
     } else {
         Exit::Fatal
     }

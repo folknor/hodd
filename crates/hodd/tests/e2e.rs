@@ -224,10 +224,20 @@ on-failure = "abort"
 fn full_cycle() -> Result<()> {
     let e = Env::new()?;
 
-    // Repository missing -> 10.
+    // No status file yet: freshness cannot be judged -> 1, not stale.
+    assert_eq!(e.hodd(&["status", "--max-age", "1h"])?.0, 1);
+
+    // Repository missing -> 10, for snapshots as for backup.
+    let (code, err) = e.hodd(&["snapshots"])?;
+    assert_eq!(code, 10, "{err}");
     let (code, err) = e.hodd(&["backup"])?;
     assert_eq!(code, 10, "{err}");
     assert_eq!(e.status()?["commit"], "not");
+    // A readable status with no complete backup is stale (30); plain status still reports.
+    let (code, err) = e.hodd(&["status", "--max-age", "1h"])?;
+    assert_eq!(code, 30, "{err}");
+    assert!(err.contains("no complete backup recorded"), "{err}");
+    assert_eq!(e.hodd(&["status"])?.0, 0);
 
     let (code, err) = e.hodd(&["init"])?;
     assert_eq!(code, 0, "{err}");

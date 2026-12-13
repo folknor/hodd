@@ -97,10 +97,50 @@ after raising `max-runtime`; until then, backups refuse to start.
 ## Check
 
 ```powershell
-& $h status --config $c                  # last run
-& $h status --config $c --max-age 24h    # fails unless a complete backup is under 24h old
+& $h status --config $c                  # report only: exits 0 whatever the last run did
+& $h status --config $c --max-age 24h    # the check: exit 30 unless a complete backup is no older than 24h
 & $h snapshots --config $c
 ```
+
+`--max-age` judges the last complete backup, even if a later attempt failed. It exits 30
+(stale) when the status records no complete backup or the last one is older, and 1 when it
+cannot judge: a missing or unreadable status file, a config that does not load, or a time
+in the future.
+
+### Exit codes
+
+The scheduled task's last result is hodd's exit code. Invalid command-line arguments exit
+2 before any of these. `hodd check-config --json` exports the names and codes as
+`exit_codes`.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | `ok` | Complete backup, or a successful command; `status --max-age`: fresh |
+| 1 | `fatal` | Failed, nothing committed (or `commit` is `unknown`); any command error |
+| 3 | `partial` | Committed with source errors, unrepaired trees or failed artifact checks |
+| 10 | `repository_missing` | The repository config is missing (its HEAD ended in HTTP 404, or a local repository has no `config`) |
+| 11 | `locked` | Another hodd run holds this state directory's run lock |
+| 12 | `wrong_password` | No key matches the password |
+| 20 | `timeout` | `max-runtime` cut the run; `commit` in status says whether a snapshot landed |
+| 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
+| 22 | `vss_failed` | `vss = "required"` and the snapshot set failed |
+| 23 | `maintenance_window` | Started inside `no-start-after` (checked after the run lock) |
+| 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
+| 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
+
+A run refused before it starts (11, 23, a config that does not load) writes no status and
+no event. Every other backup publishes one event and gives after hooks its result as
+`HODD_RESULT`; both are fixed by how the backup settled, before status is written, so a
+status write that fails after the hooks ran exits 1 with the event 1002 while the hooks saw
+`ok`. A second interrupt ends the process at once with 130 on Unix and publishes nothing.
+
+| `HODD_RESULT` | Event | Exits |
+|---|---|---|
+| `ok` | 1000 | 0 |
+| `partial` | 1001 | 3 |
+| `failed` | 1002 | 1, 10, 12, 21, 22 |
+| `timeout` | 1003 | 20 |
+| `interrupted` | 1002 | 130 |
 
 Details of each run are in `status.json` and the Application event log. Its full log,
 every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,

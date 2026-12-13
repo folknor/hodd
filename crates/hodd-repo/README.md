@@ -139,8 +139,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
-- `ErrorCode` registers the stable C001 through C010 codes. Attaching and comparing
-  codes uses the enum, and display and log output use the existing code strings.
+- `ErrorCode` registers the stable operator-facing codes, C001 onward. Attaching and
+  comparing codes uses the enum, and display and log output use the existing code strings.
+  An open whose config listing is empty carries `RepositoryConfigMissing` (C011), which the
+  binary maps to its "repository config missing" exit.
 - Error display and log output substitute guidance placeholders in one pass over the
   template. Inserted context values are copied verbatim and unmatched placeholders
   remain literal.

@@ -573,7 +573,7 @@ mod tests {
         let script = r#"
 test "$HODD_RUN_ID" = r1 &&
 test "$HODD_PHASE" = before-snapshot &&
-test "$HODD_RESULT" = committed &&
+test -z "$HODD_RESULT" &&
 test -n "$HODD_MANIFEST" &&
 printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" > "$HODD_MANIFEST"
 "#;
@@ -582,7 +582,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &ok,
             "r1",
             &RunDir::new(d.path().into()),
-            "committed",
+            // Before-snapshot hooks get an empty result, as the supervisor passes.
+            "",
             limits(Duration::from_secs(10)),
             &roots(),
             &HookEnv::capture(),
@@ -848,7 +849,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             &env_hook,
             "r1",
             &RunDir::new(d.path().into()),
-            "success",
+            "",
             limits(Duration::from_secs(10)),
             &roots(),
             &host,
@@ -862,7 +863,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
             "PATH=/hook/bin",
             "HODD_RUN_ID=r1",
             "HODD_PHASE=before-snapshot",
-            "HODD_RESULT=success",
+            "HODD_RESULT=",
         ]);
         assert_eq!(actual, expected);
         Ok(())

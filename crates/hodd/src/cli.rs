@@ -48,7 +48,8 @@ pub enum Command {
         /// Print the raw status JSON.
         #[arg(long)]
         json: bool,
-        /// Exit 1 unless the last complete backup is younger than this (e.g. `24h`).
+        /// Exit 30 (stale) unless the last complete backup is no older than this (e.g.
+        /// `24h`); exit 1 if freshness cannot be judged.
         #[arg(long, value_parser = parse_max_age)]
         max_age: Option<SignedDuration>,
     },

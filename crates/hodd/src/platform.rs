@@ -2131,6 +2131,9 @@ mod interrupt_handler {
     #[cfg(unix)]
     impl Registration {
         fn install() -> io::Result<Self> {
+            /// A second SIGINT/SIGTERM exits with the table's interrupted code.
+            const HARD_STOP: libc::c_int = crate::exit::Exit::Interrupted.code() as libc::c_int;
+
             extern "C" fn on_signal(_sig: libc::c_int) {
                 // A second SIGINT/SIGTERM (any mix) is a hard stop: the journal entry stays
                 // `started` for the next run to reconcile. On Linux the worker and hook
@@ -2144,8 +2147,9 @@ mod interrupt_handler {
                 let saved = unsafe { *errno };
                 match request(REQUESTED) {
                     Request::First => notify(),
-                    // SAFETY: _exit is async-signal-safe.
-                    Request::Repeat => unsafe { libc::_exit(130) },
+                    // SAFETY: _exit is async-signal-safe. The code is a constant from the
+                    // exit table, evaluated at compile time.
+                    Request::Repeat => unsafe { libc::_exit(HARD_STOP) },
                     Request::Inactive => {}
                 }
                 #[cfg(target_os = "linux")]
