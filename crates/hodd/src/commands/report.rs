@@ -127,13 +127,13 @@ pub(super) fn check_config(
         out,
         "{:<CONFIG_LABEL_WIDTH$} {}",
         "state dir",
-        cfg.state_dir.display()
+        cfg.state.path().display()
     )?;
     writeln!(
         out,
         "{:<CONFIG_LABEL_WIDTH$} {}",
         "status",
-        cfg.status_file.display()
+        cfg.status_file(&cfg.state).display()
     )?;
     // What the scheduled task needs, not what it has: check-config never reads the task.
     writeln!(

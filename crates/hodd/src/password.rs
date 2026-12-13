@@ -158,7 +158,7 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
     }
 }
 
-/// The password directory's store lock, in the namespace `status::RESERVED_PREFIX`
+/// The password directory's store lock, in the namespace `state::RESERVED_PREFIX`
 /// reserves; persistent, never removed.
 const LOCK_NAME: &str = ".hodd-password.lock";
 /// In the same namespace; swept under [`LOCK_NAME`].

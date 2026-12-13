@@ -21,6 +21,7 @@ use crate::deadline::{Cutoff, Deadline};
 use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed};
 use crate::protocol::Artifact;
 use crate::run_id::RunId;
+use crate::state::RunDir;
 use crate::status::HookStatus;
 
 /// How long a killed hook is waited for. Already a parameter of the wait: `run` hands it
@@ -285,7 +286,7 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
 pub fn run(
     hook: &Hook,
     run_id: &str,
-    run_dir: &Path,
+    run_dir: &RunDir,
     result: &str,
     limits: Limits,
     roots: &[PathBuf],
@@ -298,7 +299,7 @@ pub fn run(
         bound: HOOK_REAP_TIMEOUT,
         ceiling: limits.reap_ceiling,
     };
-    let mut log_path = run_dir.join(format!("{}.log", hook.name));
+    let mut log_path = run_dir.hook_log(&hook.name);
     let mut cut_by_run = None;
     let no_time = |cutoff: Cutoff, cut_by_run: &mut Option<Cutoff>| {
         if cutoff != Cutoff::Own {
@@ -311,13 +312,14 @@ pub fn run(
             return Err(no_time(cutoff, &mut cut_by_run));
         }
         let (program, args) = (hook.command.program(), hook.command.args());
-        let run_dir = std::path::absolute(run_dir)
-            .with_context(|| format!("resolving hook directory {}", run_dir.display()))?;
-        log_path = run_dir.join(format!("{}.log", hook.name));
-        let manifest_path: Option<PathBuf> = hook
-            .manifest
-            .then(|| run_dir.join(format!("{}.manifest.json", hook.name)));
-        std::fs::create_dir_all(&run_dir)
+        let run_dir = run_dir
+            .absolute()
+            .with_context(|| format!("resolving hook directory {}", run_dir.path().display()))?;
+        log_path = run_dir.hook_log(&hook.name);
+        let manifest_path: Option<PathBuf> =
+            hook.manifest.then(|| run_dir.hook_manifest(&hook.name));
+        let run_dir = run_dir.path();
+        std::fs::create_dir_all(run_dir)
             .with_context(|| format!("creating hook directory {}", run_dir.display()))?;
         if let Some(m) = &manifest_path {
             // Require a clean manifest path so a successful hook cannot hand us a
@@ -341,7 +343,7 @@ pub fn run(
         cmd.env_clear();
         cmd.envs(env.0.iter().map(|(name, value)| (name, value)));
         cmd.args(args)
-            .current_dir(&run_dir)
+            .current_dir(run_dir)
             .env(ENV_HODD_RUN_ID, run_id)
             .env(ENV_HODD_PHASE, phase(hook.when))
             .env(ENV_HODD_RESULT, result);
@@ -489,7 +491,7 @@ mod tests {
     #[expect(clippy::disallowed_methods, reason = "test fixture mtimes")]
     fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let runs = d.path().join("runs");
+        let runs = crate::state::StateDir::new(d.path().into()).runs();
         let current = RunId::random()?.to_string();
         std::fs::create_dir_all(runs.join(&current))?;
         let file = std::fs::File::open(runs.join(&current))?;
@@ -535,7 +537,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let o = run(
             &ok,
             "r1",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "committed",
             limits(Duration::from_secs(10)),
             &roots(),
@@ -560,7 +562,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             !run(
                 &wrong,
                 "r1",
-                d.path(),
+                &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
                 &roots(),
@@ -575,7 +577,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             !run(
                 &missing,
                 "r1",
-                d.path(),
+                &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
                 &roots(),
@@ -594,7 +596,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let o = run(
             &outside,
             "r1",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
             &roots(),
@@ -651,7 +653,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let t = run(
             &hook("t", "sleep 30 & echo $! > bg.pid; wait", false, 10),
             "r",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_millis(500)),
             &roots(),
@@ -670,7 +672,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let o = run(
             &hook("o", "sleep 30 & echo $! > bg.pid", false, 10),
             "r",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
             &roots(),
@@ -689,7 +691,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             !run(
                 &hook("f", "exit 2", false, 10),
                 "r",
-                d.path(),
+                &RunDir::new(d.path().into()),
                 "",
                 limits(Duration::from_secs(10)),
                 &roots(),
@@ -702,7 +704,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let t = run(
             &hook("t", "sleep 5", false, 10),
             "r",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_millis(300)),
             &roots(),
@@ -721,7 +723,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let n = run(
             &hook("n", "true", false, 10),
             "r",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::ZERO),
             &roots(),
@@ -738,7 +740,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 10,
             ),
             "r",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "",
             limits(Duration::from_secs(10)),
             &roots(),
@@ -771,7 +773,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
         let outcome = run(
             &env_hook,
             "r1",
-            d.path(),
+            &RunDir::new(d.path().into()),
             "success",
             limits(Duration::from_secs(10)),
             &roots(),

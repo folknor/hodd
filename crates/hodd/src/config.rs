@@ -5,9 +5,10 @@
 //! The new hodd must refuse old versions, or accept a range if a future change
 //! preserves compatibility with older files.
 //!
-//! State files (`run.lock`, `runs.jsonl`, per-run hook logs and manifests, the rustic
-//! cache) live in `[backup] state-dir`, by default the config file's directory
-//! (`C:\ProgramData\hodd`). Relative file paths and local repository paths resolve
+//! State files (the run lock, the journal, per-run hook logs and manifests, the
+//! repository cache; `state.rs` owns the layout) live in `[backup] state-dir`, by default
+//! the config file's directory (`C:\ProgramData\hodd`). Load refuses a status or password
+//! file that would collide with that layout, each other or the config file. Relative file paths and local repository paths resolve
 //! against the config directory. A hook executable with a separator resolves the same
 //! way. Bare programs use the platform search and hook arguments pass through verbatim.
 
@@ -22,6 +23,7 @@ use crate::hooks::HookCommand;
 use crate::protocol::tags::{RUN_TAG_PREFIX, run_id_of};
 use crate::repo::{BackendOptions, RepoLocation};
 use crate::rest::RestOptions;
+use crate::state::{self, StateDir};
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
 const SUPPORTED_VERSIONS: [i64; 1] = [1];
@@ -293,8 +295,10 @@ pub struct Config {
     /// The configured rules without host inputs; callers clone `rules()` to add them.
     pub excludes: ValidatedExcludes,
     pub hooks: Vec<Hook>,
-    pub state_dir: PathBuf,
-    pub status_file: PathBuf,
+    /// The configured spelling. A backup takes its paths from the run lock's resolved one.
+    pub state: StateDir,
+    /// `[status] file`; `None` puts the status file in the state directory.
+    pub status_override: Option<PathBuf>,
     pub event_log: bool,
 }
 
@@ -443,39 +447,38 @@ impl Config {
                 manifest: h.manifest,
             });
         }
-        let state_dir = raw
-            .backup
-            .state_dir
-            .as_deref()
-            .map(|dir| resolve_config_path(config_dir, dir))
-            .transpose()
-            .context("[backup] state-dir")?
-            .unwrap_or_else(|| config_dir.to_path_buf());
-        let status_file = raw
+        // These three are created by hodd, so they are used in the lexically normalized
+        // form `check_layout` validates (see `state::normalize`).
+        let state = StateDir::new(state::normalize(
+            &raw.backup
+                .state_dir
+                .as_deref()
+                .map(|dir| resolve_config_path(config_dir, dir))
+                .transpose()
+                .context("[backup] state-dir")?
+                .unwrap_or_else(|| config_dir.to_path_buf()),
+        ));
+        let status_override = raw
             .status
             .file
             .as_deref()
-            .map(|file| resolve_config_path(config_dir, file))
+            .map(|file| resolve_config_path(config_dir, file).map(|f| state::normalize(&f)))
             .transpose()
-            .context("[status] file")?
-            .unwrap_or_else(|| state_dir.join("status.json"));
+            .context("[status] file")?;
         // Password setup loads this config before creating the file. Any
         // check-config readability check belongs in that command's preflight.
-        raw.repository.password_file =
-            resolve_config_path(config_dir, &raw.repository.password_file)
-                .context("[repository] password-file")?;
-        for (key, file) in [
-            ("[status] file", &status_file),
-            ("[repository] password-file", &raw.repository.password_file),
-        ] {
-            if crate::status::is_reserved_name(file) {
-                bail!(
-                    "{key}: names beginning with `{}` are reserved for hodd's locks and temporaries: {}",
-                    crate::status::RESERVED_PREFIX,
-                    file.display()
-                );
-            }
-        }
+        raw.repository.password_file = state::normalize(
+            &resolve_config_path(config_dir, &raw.repository.password_file)
+                .context("[repository] password-file")?,
+        );
+        state::check_layout(
+            &state,
+            status_override
+                .as_deref()
+                .unwrap_or(&state.default_status()),
+            &raw.repository.password_file,
+            &path,
+        )?;
         let mut repository_location =
             RepoLocation::parse(&raw.repository.url).context("[repository] url")?;
         let relative = match &repository_location {
@@ -522,8 +525,8 @@ impl Config {
             tags: raw.backup.tags.clone(),
             excludes,
             hooks,
-            state_dir,
-            status_file,
+            state,
+            status_override,
             event_log: raw.status.event_log,
             repository: RepositoryConfig {
                 url,
@@ -536,16 +539,13 @@ impl Config {
         })
     }
 
-    pub fn runs_dir(&self) -> PathBuf {
-        self.state_dir.join("runs")
-    }
-
-    pub fn run_dir(&self, run_id: &str) -> PathBuf {
-        self.runs_dir().join(run_id)
-    }
-
-    pub fn cache_dir(&self) -> PathBuf {
-        self.state_dir.join("cache")
+    /// The status file: `[status] file`, else `status.json` in `state`, which is the
+    /// configured state directory for commands without the run lock and the lock's
+    /// resolved one for a backup.
+    pub fn status_file(&self, state: &StateDir) -> PathBuf {
+        self.status_override
+            .clone()
+            .unwrap_or_else(|| state.default_status())
     }
 
     /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
@@ -745,7 +745,7 @@ event-log = true
         assert_eq!(c.hooks.len(), 1);
         assert!(c.hooks[0].manifest);
         assert_eq!(c.vss_writers, VssWriters::Named(WriterPreset::Strict));
-        assert_eq!(c.state_dir, dir);
+        assert_eq!(c.state.path(), dir);
         Ok(())
     }
 
@@ -779,8 +779,8 @@ file = "reports/status.json"
         let path = dir.join("hodd.toml");
         let c = Config::parse(text, &path)?;
         assert_eq!(c.path, path);
-        assert_eq!(c.state_dir, dir.join("state"));
-        assert_eq!(c.status_file, dir.join("reports/status.json"));
+        assert_eq!(c.state.path(), dir.join("state"));
+        assert_eq!(c.status_file(&c.state), dir.join("reports/status.json"));
         assert_eq!(c.repository.password_file, dir.join("secrets/password"));
         assert_eq!(
             Path::new(c.hooks[0].command.program()),
@@ -857,6 +857,41 @@ paths = ['C:\']
                 panic!("a reserved name should be rejected");
             };
             assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_files_cannot_take_state_paths() -> Result<()> {
+        let dir = std::env::current_dir()?.join("example");
+        let base = r#"
+version = 1
+
+[repository]
+url = "rest:https://example.com/repo"
+password-file = "PASSWORD"
+
+[backup]
+paths = ['C:\']
+"#;
+        for (password, status) in [
+            ("password", "runs.jsonl"),
+            ("password", "runs/x/status.json"),
+            ("password", "cache"),
+            ("status.json", "status.json"),
+            ("sub/../runs.jsonl/secret", "status.json"),
+            ("password", "hodd.toml"),
+        ] {
+            let text =
+                base.replace("PASSWORD", password) + &format!("\n[status]\nfile = \"{status}\"\n");
+            let Err(err) = Config::parse(&text, &dir.join("hodd.toml")) else {
+                panic!("{password} and {status} should be rejected");
+            };
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("is inside") || err.contains("same path"),
+                "{err}"
+            );
         }
         Ok(())
     }

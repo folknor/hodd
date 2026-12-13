@@ -84,7 +84,7 @@ pub fn dispatch(cli: Cli) -> Exit {
 /// run reconciled later, the snapshot's own time.
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let cfg = Config::load(path)?;
-    let st = crate::status::read(&cfg.status_file)?;
+    let st = crate::status::read(&cfg.status_file(&cfg.state))?;
     report::status(&st, json)?;
     let Some(max) = max_age else {
         return Ok(Exit::Ok);
@@ -157,7 +157,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         &cfg.repository.url,
         &cfg.repository.options,
         &hodd_repo::Credentials::password(&*pw),
-        Some(cfg.cache_dir()),
+        Some(cfg.state.cache()),
         hodd_repo::NoProgressBars,
         std::sync::Arc::new(hodd_repo::log_read_warning),
         None,

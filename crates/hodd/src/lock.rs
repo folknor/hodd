@@ -1,36 +1,37 @@
-//! hodd's local run lock: an exclusive lock on `run.lock`,
+//! hodd's local run lock: an exclusive lock on the state directory's lock file,
 //! held for the whole run and released by the OS when the process ends.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use crate::state::StateDir;
+
 pub struct RunLock {
     _file: File,
-    state_dir: PathBuf,
+    state: StateDir,
 }
 
 impl RunLock {
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.state_dir
+    /// The state directory as resolved when the lock was taken: every path a backup run
+    /// uses in it comes from here.
+    pub(crate) fn state(&self) -> &StateDir {
+        &self.state
     }
-}
-
-pub(crate) fn lock_file(state_dir: &Path) -> PathBuf {
-    state_dir.join("run.lock")
 }
 
 /// Creates the state directory if missing, takes the lock in it and, once the lock is held,
 /// makes the directory's path durable (see [`sync_ancestors`]). `Ok(None)` if another run
 /// holds the lock (exit 11). The returned lock carries the canonical state directory, so
-/// the journal and lock name one resolved path for the whole run.
-pub fn acquire(state_dir: &Path) -> Result<Option<RunLock>> {
-    std::fs::create_dir_all(state_dir)
-        .with_context(|| format!("creating {}", state_dir.display()))?;
-    let state_dir = std::fs::canonicalize(state_dir)
-        .with_context(|| format!("resolving {}", state_dir.display()))?;
-    let path = lock_file(&state_dir);
+/// the run names one resolved path for its whole length.
+pub fn acquire(configured: &StateDir) -> Result<Option<RunLock>> {
+    let dir = configured.path();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let state = StateDir::new(
+        std::fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?,
+    );
+    let path = state.lock_file();
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -39,11 +40,8 @@ pub fn acquire(state_dir: &Path) -> Result<Option<RunLock>> {
         .with_context(|| format!("opening run lock {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => {
-            sync_ancestors(&state_dir)?;
-            Ok(Some(RunLock {
-                _file: file,
-                state_dir,
-            }))
+            sync_ancestors(state.path())?;
+            Ok(Some(RunLock { _file: file, state }))
         }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
@@ -86,22 +84,22 @@ mod tests {
     #[test]
     fn creates_missing_ancestors_and_resolves_the_path() -> anyhow::Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let nested = d.path().join("a").join("b").join("state");
+        let nested = StateDir::new(d.path().join("a").join("b").join("state"));
         let lock = acquire(&nested)?.context("lock is free")?;
-        assert!(nested.join("run.lock").is_file());
-        assert_eq!(lock.state_dir(), std::fs::canonicalize(&nested)?);
+        assert!(nested.lock_file().is_file());
+        assert_eq!(lock.state().path(), std::fs::canonicalize(nested.path())?);
         Ok(())
     }
 
     #[test]
     fn second_acquire_fails_until_released() -> anyhow::Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path();
-        let a = acquire(p)?;
+        let p = StateDir::new(d.path().to_path_buf());
+        let a = acquire(&p)?;
         assert!(a.is_some());
-        assert!(acquire(p)?.is_none());
+        assert!(acquire(&p)?.is_none());
         drop(a);
-        assert!(acquire(p)?.is_some());
+        assert!(acquire(&p)?.is_some());
         Ok(())
     }
 }

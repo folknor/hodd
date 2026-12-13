@@ -67,7 +67,7 @@ fn message(json: &str) -> serde_json::Result<String> {
     }
 
     // Other status fields can exhaust the budget on their own.
-    Ok(r#"{"message":"Event status exceeds the size limit; see status.json"}"#.to_owned())
+    Ok(r#"{"message":"Event status exceeds the size limit; see the status file"}"#.to_owned())
 }
 
 /// Writes one event. Errors are returned for the log, never fatal.
@@ -139,7 +139,7 @@ mod tests {
             notice["message"]
                 .as_str()
                 .context("message is a string")?
-                .contains("status.json")
+                .contains("status file")
         );
         Ok(())
     }

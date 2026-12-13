@@ -26,6 +26,7 @@ mod protocol;
 mod repo;
 mod rest;
 mod run_id;
+mod state;
 mod status;
 mod supervisor;
 mod units;

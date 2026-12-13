@@ -34,6 +34,7 @@ use crate::platform::{ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed, Wak
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
+use crate::state::StateDir;
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Finish, Release, ShadowSet, Start};
 
@@ -165,6 +166,8 @@ struct Run<'a> {
     host: Option<String>,
     started: Timestamp,
     start: Instant,
+    /// The state directory as the run lock resolved it.
+    state: StateDir,
     journal: Journal<'a>,
     commit: Commit,
     quality: Option<Quality>,
@@ -364,13 +367,10 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
 fn backup_inner(cfg: &Config, args: Args) -> Exit {
     // A held lock or a maintenance-window refusal leaves the journal and last status
     // untouched. Admissions beyond this point need a synced started record.
-    let mut lock = match lock::acquire(&cfg.state_dir) {
+    let mut lock = match lock::acquire(&cfg.state) {
         Ok(Some(l)) => l,
         Ok(None) => {
-            log::error!(
-                "another hodd run holds {}",
-                lock::lock_file(&cfg.state_dir).display()
-            );
+            log::error!("another hodd run holds {}", cfg.state.lock_file().display());
             return Exit::Locked;
         }
         Err(e) => {
@@ -412,6 +412,8 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
             return Exit::Fatal;
         }
     }
+    // Every state path of the run comes from the lock's resolved directory.
+    let state = lock.state().clone();
     let mut journal = Journal::new(&mut lock);
     let start_error = journal.append(&Entry::new(&run_id, State::Started)).err();
     if start_error.is_none() {
@@ -476,6 +478,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         // Filled in by `main` through `Config::validated_roots`; a refused run has none.
         roots: Vec::new(),
         hook_env: hooks::HookEnv::capture(),
+        state,
         journal,
         commit: Commit::Not,
         quality: None,
@@ -652,7 +655,7 @@ impl Run<'_> {
             &cfg.repository.url,
             &cfg.repository.options,
             &hodd_repo::Credentials::password(&*password),
-            Some(cfg.cache_dir()),
+            Some(self.state.cache()),
             hodd_repo::NoProgressBars,
             read_warnings,
             Some(budget.clone()),
@@ -795,7 +798,7 @@ impl Run<'_> {
                 drop(master_key);
                 protocol::MasterKey::new(bytes)
             },
-            cache_dir: cfg.cache_dir(),
+            cache_dir: self.state.cache(),
             roots: self.roots.clone(),
             resolver,
             excludes,
@@ -1152,7 +1155,7 @@ impl Run<'_> {
     /// [`task_time_limit_minutes`]).
     fn run_hooks(&mut self, when: HookWhen, result: &str) -> Hooks {
         let cfg = self.cfg;
-        let run_dir = cfg.run_dir(&self.run_id);
+        let run_dir = self.state.run(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
             // An interrupt (a console close is one too) starts no further hook, in either
             // phase. One that arrives after the backup's ending is settled skips the after
@@ -1609,7 +1612,7 @@ impl Run<'_> {
             [id] => Some(id.clone()),
             _ => None,
         };
-        let json = match status::write(&self.cfg.status_file, &st) {
+        let json = match status::write(&self.cfg.status_file(&self.state), &st) {
             Ok(json) => self.cfg.event_log.then_some(Ok(json)),
             Err(err) => {
                 let message = format!("run {}: writing status: {err:#}", self.run_id);
@@ -1650,7 +1653,7 @@ impl Run<'_> {
         {
             log::warn!("run {}: compacting the journal: {err:#}", self.run_id);
         }
-        hooks::prune_run_dirs(&self.cfg.runs_dir(), &self.run_id);
+        hooks::prune_run_dirs(&self.state.runs(), &self.run_id);
         log::info!(
             "run {} finished: exit {}, commit {}, quality {}",
             self.run_id,

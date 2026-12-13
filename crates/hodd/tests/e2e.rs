@@ -291,7 +291,7 @@ fn full_cycle() -> Result<()> {
     // Run lock held -> 11, and the status file is left alone.
     let lock = fs::OpenOptions::new()
         .write(true)
-        .open(e.path("state/run.lock"))?;
+        .open(e.path("state/.hodd-run.lock"))?;
     lock.try_lock()?;
     let before = e.status()?;
     assert_eq!(e.hodd(&["backup"])?.0, 11);

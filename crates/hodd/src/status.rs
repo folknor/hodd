@@ -197,27 +197,13 @@ impl Status {
     }
 }
 
-/// Names beginning with this (compared case-insensitively) are hodd's own in every
-/// directory it writes a status, journal or password file into: the status lock and
-/// temporaries (`.hodd-status.`), the journal's temporaries (`.hodd-journal.`) and the
-/// password lock and temporaries (`.hodd-password.`). Config load refuses a status or
-/// password file with such a name, since either would replace a lock or be swept as a
-/// leftover. Only the long name is checked: a Windows 8.3 alias of a reserved entry is not
-/// caught.
-pub const RESERVED_PREFIX: &str = ".hodd-";
+/// The status lock and temporaries, in the namespace `state::RESERVED_PREFIX` reserves in
+/// the status file's directory.
 const LOCK_NAME: &str = ".hodd-status.lock";
 const TEMP_PREFIX: &str = ".hodd-status.tmp-";
 /// How long a status write waits for another writer's status lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_RETRY: Duration = Duration::from_millis(50);
-
-/// Whether `path`'s file name is in the namespace [`RESERVED_PREFIX`] reserves.
-pub fn is_reserved_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.get(..RESERVED_PREFIX.len()))
-        .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX))
-}
 
 /// Takes the status lock of `dir` (a persistent `.hodd-status.lock`, never removed),
 /// retrying for `wait` or until a console close's deadline, whichever is first.
@@ -433,12 +419,9 @@ mod tests {
     }
 
     #[test]
-    fn reserved_names_are_case_insensitive() {
-        assert!(is_reserved_name(Path::new("dir/.hodd-status.lock")));
-        assert!(is_reserved_name(Path::new(".HODD-Status.json")));
-        assert!(is_reserved_name(Path::new("dir/.hodd-password.lock")));
-        assert!(!is_reserved_name(Path::new("dir/status.json")));
-        assert!(!is_reserved_name(Path::new(".hodd")));
+    fn status_names_are_reserved() {
+        assert!(crate::state::is_reserved_name(Path::new(LOCK_NAME)));
+        assert!(crate::state::is_reserved_name(Path::new(TEMP_PREFIX)));
     }
 
     #[test]

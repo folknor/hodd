@@ -150,7 +150,7 @@ impl JournalRead {
 impl<'a> Journal<'a> {
     pub fn new(lock: &'a mut RunLock) -> Self {
         Self {
-            path: lock.state_dir().join("runs.jsonl"),
+            path: lock.state().journal(),
             _lock: lock,
         }
     }
@@ -437,18 +437,20 @@ pub const COMPACT_SLACK: usize = 64;
 /// full of damage costs a read no more than its entries do.
 pub const WARNING_SAMPLE: usize = 20;
 
-/// In the namespace `status::RESERVED_PREFIX` reserves.
+/// In the namespace `state::RESERVED_PREFIX` reserves.
 const TEMP_PREFIX: &str = ".hodd-journal.tmp-";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::StateDir;
 
     #[test]
     fn last_line_wins_and_torn_lines_skipped() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let p = StateDir::new(d.path().into()).journal();
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.append(&Entry::new("a", State::Started))?;
         j.append(&Entry::new("b", State::Started))?;
@@ -473,8 +475,9 @@ mod tests {
     #[test]
     fn unreadable_lines_beyond_the_sample_are_counted() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let p = StateDir::new(d.path().into()).journal();
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.append(&Entry::new("a", State::Started))?;
         let mut f = OpenOptions::new().append(true).open(&p)?;
@@ -493,12 +496,13 @@ mod tests {
     #[test]
     fn compaction_keeps_unresolved_and_good_runs_in_order() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path().join("runs.jsonl");
+        let p = StateDir::new(d.path().into()).journal();
         let leftover = d
             .path()
             .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
         std::fs::write(&leftover, b"x")?;
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         let good = |id: &str| {
             let mut e = Entry::new(id, State::Committed);
@@ -541,7 +545,8 @@ mod tests {
     #[test]
     fn compaction_prunes_good_runs_missing_from_a_complete_listing() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
         let good = |id: &str| {
@@ -568,8 +573,9 @@ mod tests {
     #[test]
     fn binding_is_written_first_and_keeps_earlier_runs() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let p = d.path().join("runs.jsonl");
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let p = StateDir::new(d.path().into()).journal();
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.append(&Entry::new("before", State::Started))?;
         let mut f = OpenOptions::new().append(true).open(&p)?;
@@ -590,7 +596,8 @@ mod tests {
     #[test]
     fn differing_bindings_are_reported_not_merged() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
         j.bind("repo-a")?;
@@ -609,7 +616,8 @@ mod tests {
     fn confirming_a_binding_syncs_the_state_directory() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let d = hodd_test_fixture::TestDir::new()?;
-        let mut lock = crate::lock::acquire(d.path())?.context("lock is free")?;
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
         j.bind("repo-a")?;
         j.confirm_binding()?;
