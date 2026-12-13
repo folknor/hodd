@@ -11,6 +11,7 @@ use crate::{
     backend::dry_run::DryRunBackend,
     error::{ErrorKind, RusticError, RusticResult},
     observe::{Observer, SourceWork},
+    parallelism::Parallelism,
     repofile::{SnapshotFile, SnapshotId},
     repository::{IndexedIds, Repository},
 };
@@ -121,7 +122,16 @@ impl<R: IndexedIds> Repository<R> {
             let observer: Arc<dyn Observer> = counters.clone();
             observer
         });
-        archive_with_parent_outcome(self, opts, parent, src, snap, backup_paths, observer)
+        archive_with_parent_outcome(
+            self,
+            opts,
+            parent,
+            src,
+            snap,
+            backup_paths,
+            observer,
+            Parallelism::host(),
+        )
     }
 }
 
@@ -165,7 +175,9 @@ where
         .map(|(snapshot, _)| snapshot)
 }
 
-/// [`Repository::archive_with_parent_outcome`], with this archive watched by `observer`.
+/// [`Repository::archive_with_parent_outcome`], with this archive watched by `observer`
+/// and run at `widths` rather than the host's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn archive_with_parent_outcome<S, R>(
     repo: &Repository<R>,
     opts: &BackupOptions,
@@ -174,6 +186,7 @@ pub(crate) fn archive_with_parent_outcome<S, R>(
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
     observer: Option<Arc<dyn Observer>>,
+    widths: Parallelism,
 ) -> RusticResult<(SnapshotFile, ParentOutcome)>
 where
     R: IndexedIds,
@@ -247,7 +260,16 @@ where
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
     info!("starting to backup {backup_paths:?} ...");
-    let archiver = Archiver::new(be, index, repo.config(), parent, snap, started, observer)?;
+    let archiver = Archiver::new(
+        be,
+        index,
+        repo.config(),
+        parent,
+        snap,
+        started,
+        observer,
+        widths,
+    )?;
     let p = repo.progress_bytes("backing up...");
 
     let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;

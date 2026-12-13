@@ -253,9 +253,10 @@ impl RusticError {
             source: None,
             error_code: None,
             ask_report: false,
-            // `Backtrace::capture()` will check if backtrace has been enabled
-            // internally. It's zero cost if backtrace is disabled.
-            backtrace: Some(Backtrace::capture()),
+            // Captured by `ask_report` only: an expected outcome (a wrong password, a file
+            // that exists) has no use for one, and capturing for every error would make
+            // the cost of each depend on the process's RUST_BACKTRACE.
+            backtrace: None,
         })
     }
 
@@ -373,10 +374,14 @@ impl RusticError {
         })
     }
 
-    /// Ask the user to report the error.
+    /// Ask the user to report the error, capturing a backtrace here (where the error is
+    /// marked) unless it already has one. Only these errors carry a backtrace; it is
+    /// captured only when the process enabled backtraces.
     pub fn ask_report(self) -> Box<Self> {
+        let backtrace = self.backtrace.or_else(|| Some(Backtrace::capture()));
         Box::new(Self {
             ask_report: true,
+            backtrace,
             ..self
         })
     }

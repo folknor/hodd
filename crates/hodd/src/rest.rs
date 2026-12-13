@@ -246,6 +246,17 @@ pub fn probe_config(
     read_warnings: Option<&ReadWarningSink>,
     budget: Option<&Budget>,
 ) -> Probe {
+    probe_config_backing_off(url, options, read_warnings, budget, FIRST_BACKOFF)
+}
+
+/// [`probe_config`] with its first retry backoff `first`.
+fn probe_config_backing_off(
+    url: &str,
+    options: &RestOptions,
+    read_warnings: Option<&ReadWarningSink>,
+    budget: Option<&Budget>,
+    first: Duration,
+) -> Probe {
     let probe = || -> RusticResult<Probe> {
         let url = normalise(url)?;
         let client = client(options)?;
@@ -253,7 +264,7 @@ pub fn probe_config(
         let url = endpoint.url.join(FileType::CONFIG_NAME).map_err(|e| {
             RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
         })?;
-        let result = retry(options.retry, read_warnings, budget, || {
+        let result = retry(options.retry, first, read_warnings, budget, || {
             endpoint
                 .request(&client, Method::HEAD, url.clone())
                 .send()?
@@ -282,6 +293,8 @@ pub struct RestBackend {
     /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
     publish_client: Client,
     retries: usize,
+    /// [`FIRST_BACKOFF`] outside tests.
+    first_backoff: Duration,
     read_warnings: Option<ReadWarningSink>,
 }
 
@@ -919,7 +932,10 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
     }
 }
 
-/// Retries transient failures with exponential backoff from 1 s.
+/// The first REST retry backoff; each later one doubles, up to 60 s.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Retries transient failures with exponential backoff from `first`.
 /// A retried POST that the server already stored answers 403 under
 /// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
 /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
@@ -931,13 +947,17 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
 /// process that installed no handler (the worker, which the supervisor kills instead)
 /// never sees one. A request already in flight is
 /// bounded only by its (clamped) timeout.
+///
+/// `first` is the first backoff: [`FIRST_BACKOFF`] from every production caller, zero in
+/// tests that only count attempts.
 fn retry<T, E: Transient + std::fmt::Display>(
     retries: usize,
+    first: Duration,
     read_warnings: Option<&ReadWarningSink>,
     budget: Option<&Budget>,
     mut op: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
-    let mut delay = Duration::from_secs(1);
+    let mut delay = first;
     let mut attempt = 0;
     loop {
         match op() {
@@ -995,8 +1015,16 @@ impl RestBackend {
             client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
             retries: options.retry,
+            first_backoff: FIRST_BACKOFF,
             read_warnings: None,
         })
+    }
+
+    /// Retries at once instead of after [`FIRST_BACKOFF`], for tests that count attempts.
+    #[cfg(test)]
+    fn without_backoff(mut self) -> Self {
+        self.first_backoff = Duration::ZERO;
+        self
     }
 
     /// The client timeout, cut to the budget, for hodd's whole-body checks.
@@ -1015,6 +1043,7 @@ impl RestBackend {
     ) -> Result<T, E> {
         retry(
             self.retries,
+            self.first_backoff,
             self.read_warnings.as_ref(),
             self.endpoint.budget.as_ref(),
             op,
@@ -1432,7 +1461,7 @@ mod tests {
         let budget = Budget::new(Instant::now() + Duration::from_millis(500));
         let mut attempts = 0;
         let started = Instant::now();
-        let result: Result<(), Flaky> = retry(5, None, Some(&budget), || {
+        let result: Result<(), Flaky> = retry(5, FIRST_BACKOFF, None, Some(&budget), || {
             attempts += 1;
             Err(Flaky)
         });
@@ -1600,7 +1629,13 @@ mod tests {
                     .expect("the receiver outlives the sink");
             });
             assert_eq!(
-                probe_config(&url, &options, Some(&read_warnings), None),
+                probe_config_backing_off(
+                    &url,
+                    &options,
+                    Some(&read_warnings),
+                    None,
+                    Duration::ZERO
+                ),
                 expected
             );
             assert_eq!(rx.try_iter().count(), requests);
@@ -1640,7 +1675,9 @@ mod tests {
             retry: 2,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
+        let be = RestBackend::new(&url, &opts, None)
+            .expect("a backend for the test server")
+            .without_backoff();
         let read = be.read_partial(FileType::Pack, &Id::default(), 2, 4);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
@@ -1729,7 +1766,9 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
+        let be = RestBackend::new(&url, &opts, None)
+            .expect("a backend for the test server")
+            .without_backoff();
         let read = read(&be);
         let reqs: Vec<_> = rx.try_iter().collect();
         (read, reqs.len())
@@ -1853,7 +1892,9 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None).expect("a backend for the test server");
+        let be = RestBackend::new(&url, &opts, None)
+            .expect("a backend for the test server")
+            .without_backoff();
         let listed = be.list_with_size(FileType::Snapshot);
         let reqs: Vec<_> = rx.try_iter().collect();
         (listed, reqs.len())

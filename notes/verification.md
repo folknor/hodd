@@ -284,9 +284,6 @@ agree; any fixture with escaped or non-UTF-8 names would make the verifier wrong
   `Store::data_write` does. The only real assertion is `check_order`, and the tree assembler
   consumes an ordered map, so that order holds by construction. The case proves little beyond
   same-input.
-- slow-head: errors out (`ensure!(Parallelism::get().file_readers > 1)`) instead of skipping on
-  a host with fewer than two cores, so on a small VM it fails `verify all` for a reason
-  unrelated to the code; its availability depends on the host.
 - fatal-source-error: the fault is a source entry with an empty path, which the real hodd-source
   never produces. It proves the archiver's "no parent directory" branch and Cancel's first-cause
   rule, not a realistic fatal source error.
@@ -343,7 +340,8 @@ them with no behaviour change. (repo-verify)
 - `assert_backup_stops`'s `pulled < files / 2` bound is loose: with 1 MiB packs of 16 KiB files
   the first pack fills after about 64 files, and the test allows up to 2047 reads, so a
   regression letting the walk run 30 times further after a failure passes. Tighten to a bound
-  derived from the window sizes.
+  derived from the window sizes; the test now runs at the pinned widths of a 1-, 2- and 4-core
+  host, so those sizes are known per run.
 - `a_failed_pack_write_stops_the_backup` generates 4096 x 16 KiB = 64 MiB byte by byte with
   xorshift in the debug profile (`brokkr.toml` `[test] debug = true`), then zstd-compresses what
   gets through. The property needs only enough distinct data to fill one pack; a 64 KiB pack
@@ -368,8 +366,8 @@ them with no behaviour change. (repo-verify)
   assert only upper bounds (`<= 6`, `<= 2`) that a broken implementation pulling nothing also
   satisfies. The first checks `Some(0)`; the second checks nothing about output.
 
-The host core-count coupling of these tests is recorded with the ambient-dependencies entry in
-`hygiene.md`. (repo-pipeline)
+Archiver tests other than `assert_backup_stops` still go through the public entry and run at
+the host's widths. (repo-pipeline)
 
 ## VER-021 - Pipeline unit tests weaker than their names
 

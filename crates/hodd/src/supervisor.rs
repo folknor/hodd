@@ -156,6 +156,8 @@ pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
 struct Run<'a> {
     cfg: &'a Config,
     roots: Vec<PathBuf>,
+    /// The host variables every hook of this run inherits, read once at its start.
+    hook_env: hooks::HookEnv,
     args: Args,
     run_id: String,
     /// The snapshot host, resolved once after the journal records the start so a lookup
@@ -473,6 +475,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         start,
         // Filled in by `main` through `Config::validated_roots`; a refused run has none.
         roots: Vec::new(),
+        hook_env: hooks::HookEnv::capture(),
         journal,
         commit: Commit::Not,
         quality: None,
@@ -1178,7 +1181,15 @@ impl Run<'_> {
                 },
             };
             log::info!("hook {} ({})", h.name, hooks::phase(when));
-            let Some(o) = hooks::run(h, &self.run_id, &run_dir, result, limits, &self.roots) else {
+            let Some(o) = hooks::run(
+                h,
+                &self.run_id,
+                &run_dir,
+                result,
+                limits,
+                &self.roots,
+                &self.hook_env,
+            ) else {
                 skipped(self);
                 continue;
             };

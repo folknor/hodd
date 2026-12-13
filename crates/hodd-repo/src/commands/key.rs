@@ -14,7 +14,11 @@ pub struct KeyOptions {
     /// Set 'hostname' in public key information
     pub hostname: Option<String>,
     /// The scrypt cost of the key file: [`ScryptCost::WRITER`] except in this crate's
-    /// unit tests. Not settable from outside the crate (see [`ScryptCost`]).
+    /// unit tests. Not settable from outside the crate (see [`ScryptCost`]), so other
+    /// crates' tests, the doctest and the verifier pay the production derivation when
+    /// they create a key or open by password. That is the price of no public way to
+    /// write a weak key; the workspace builds the KDF crates optimised in the dev profile
+    /// to keep it small.
     pub(crate) cost: ScryptCost,
 }
 

@@ -408,9 +408,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     } else {
         "/bench"
     })])?;
-    let progress = Progress::new(NoProgress);
-    let workers = Parallelism::get();
-
+    let workers = Parallelism::host();
     let start = Instant::now();
     let archive = Archiver::new(
         backend,
@@ -420,8 +418,9 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         snapshot,
         start,
         Some(observer.clone()),
+        workers,
     )?;
-    let outcome = archive.archive(&source, false, &progress);
+    let outcome = archive.archive(&source, false, &Progress::new(NoProgress));
     let end = Instant::now();
 
     if mode == Scenario::Cancel {

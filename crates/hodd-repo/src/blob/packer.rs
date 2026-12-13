@@ -14,8 +14,6 @@ use std::{
 use bytes::Bytes;
 use log::debug;
 
-use crate::parallelism::Parallelism;
-
 use crate::{
     backend::{BackendFile, BytesList, decrypt::DecryptWriteBackend},
     blob::{BlobId, BlobType},
@@ -332,12 +330,15 @@ impl Packer {
     /// * `indexer` - The indexer to write to.
     /// * `pack_sizer` - The size policy for this pack type.
     /// * `cancel` - The backup's stop signal, where the packer records its failure.
+    /// * `compressors` - Blobs compressed and encrypted at once
+    ///   ([`crate::parallelism::Parallelism::compressors`]).
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         blob_type: BlobType,
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
         cancel: Cancel,
+        compressors: usize,
     ) -> Self {
         let aborted = Arc::new(AtomicBool::new(false));
         let raw_packer = RwLock::new(RawPacker::new(
@@ -350,7 +351,6 @@ impl Packer {
         ));
 
         let (tx, rx) = sync_channel(0);
-        let compressors = Parallelism::get().compressors(blob_type);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
         let thread = std::thread::spawn(move || {
@@ -1073,6 +1073,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::parallelism::Parallelism;
 
     #[test]
     fn isqrt_floors_as_pack_sizer_expects() {
@@ -1222,6 +1223,7 @@ mod tests {
             indexer.clone(),
             sizer,
             cancel.clone(),
+            Parallelism::for_cores(4).compressors(blob_type),
         )
     }
 

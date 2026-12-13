@@ -6,7 +6,7 @@
 //! Output goes to `<state>/runs/<run_id>/<name>.log`. The process group or job contains
 //! child processes, but work already handed to a service can continue after a hook stops.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(windows))]
@@ -23,6 +23,8 @@ use crate::protocol::Artifact;
 use crate::run_id::RunId;
 use crate::status::HookStatus;
 
+/// How long a killed hook is waited for. Already a parameter of the wait: `run` hands it
+/// to the reap as `Reap::bound`, beside the caller's `reap_ceiling`.
 const HOOK_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ENV_HODD_RUN_ID: &str = "HODD_RUN_ID";
@@ -92,6 +94,28 @@ fn inherited_hook_env_name(name: &OsStr) -> bool {
     #[cfg(not(windows))]
     {
         name == "PATH"
+    }
+}
+
+/// The host variables a hook inherits: the allowlisted part of an environment, taken
+/// once per run so every hook of the run sees the same values and tests can pass their
+/// own.
+#[derive(Debug, Clone, Default)]
+pub struct HookEnv(Vec<(OsString, OsString)>);
+
+impl HookEnv {
+    /// The allowlisted part of this process's environment.
+    pub fn capture() -> Self {
+        Self::allowlisted(std::env::vars_os())
+    }
+
+    /// The allowlisted part of `vars`.
+    fn allowlisted(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self(
+            vars.into_iter()
+                .filter(|(name, _)| inherited_hook_env_name(name))
+                .collect(),
+        )
     }
 }
 
@@ -192,12 +216,18 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
         .collect()
 }
 
-/// Hook directories kept under `<state-dir>/runs`, the current run's included.
+/// Hook directories kept under `<state-dir>/runs`, the current run's included. A count,
+/// not a wait: the prune test drives it with a few dozen empty directories, so it stays a
+/// fixed value rather than a parameter no caller varies.
 pub const KEPT_RUN_DIRS: usize = 30;
 
 /// Keeps the [`KEPT_RUN_DIRS`] hook directories with the newest modification time, always
 /// including `current`'s when it exists, and removes the rest. Logs and manifests are disposable. Only real directories named by a run id are touched; a `runs` that is
 /// itself a link or junction is left alone. Best effort: failures are logged.
+///
+/// Ordered by directory time, not by the journal: compaction drops runs resolved as
+/// `not` or partial, so the journal cannot rank the failed runs whose hook logs an
+/// operator most needs. Run ids are random and carry no order.
 pub fn prune_run_dirs(runs: &Path, current: &str) {
     match std::fs::symlink_metadata(runs) {
         Ok(m) if m.is_dir() => {}
@@ -238,7 +268,9 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
     if dirs.len() <= keep {
         return;
     }
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    // Newest first. Equal times fall back to the name, which carries no order of its own
+    // but makes the cut the same for the same set of directories.
+    dirs.sort_by(|a, b| b.cmp(a));
     for (_, path) in dirs.drain(keep..) {
         if let Err(e) = std::fs::remove_dir_all(&path) {
             log::warn!("removing old hook directory {}: {e}", path.display());
@@ -248,8 +280,8 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
 
 /// Runs one hook within its timeout and the run bound in `limits`, plus a bounded wait
 /// for its exit after a kill. `roots` are the configured backup roots, which bound the
-/// manifest's artifact paths. `None` when an interrupt came before the hook's process
-/// started: the hook was skipped, not failed.
+/// manifest's artifact paths; `env` the host variables it inherits. `None` when an
+/// interrupt came before the hook's process started: the hook was skipped, not failed.
 pub fn run(
     hook: &Hook,
     run_id: &str,
@@ -257,6 +289,7 @@ pub fn run(
     result: &str,
     limits: Limits,
     roots: &[PathBuf],
+    env: &HookEnv,
 ) -> Option<Outcome> {
     let start = Instant::now();
     // The hook's own timeout first, so it names a wait that both bounds end at once.
@@ -306,11 +339,7 @@ pub fn run(
         let stdout = log.try_clone().context("duplicating hook output file")?;
         let mut cmd = Command::new(program);
         cmd.env_clear();
-        for (name, value) in std::env::vars_os() {
-            if inherited_hook_env_name(&name) {
-                cmd.env(name, value);
-            }
-        }
+        cmd.envs(env.0.iter().map(|(name, value)| (name, value)));
         cmd.args(args)
             .current_dir(&run_dir)
             .env(ENV_HODD_RUN_ID, run_id)
@@ -510,6 +539,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "committed",
             limits(Duration::from_secs(10)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(o.status.ok, "{:?}", o.status);
@@ -533,7 +563,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 d.path(),
                 "",
                 limits(Duration::from_secs(10)),
-                &roots()
+                &roots(),
+                &HookEnv::capture()
             )
             .context("hook was interrupted")?
             .status
@@ -547,7 +578,8 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 d.path(),
                 "",
                 limits(Duration::from_secs(10)),
-                &roots()
+                &roots(),
+                &HookEnv::capture()
             )
             .context("hook was interrupted")?
             .status
@@ -566,6 +598,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::from_secs(10)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(!o.status.ok);
@@ -622,6 +655,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::from_millis(500)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(
@@ -640,6 +674,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::from_secs(10)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(o.status.ok, "{:?}", o.status);
@@ -658,6 +693,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 "",
                 limits(Duration::from_secs(10)),
                 &roots(),
+                &HookEnv::capture(),
             )
             .context("hook was interrupted")?
             .status
@@ -670,6 +706,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::from_millis(300)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(!t.status.ok);
@@ -688,6 +725,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::ZERO),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(!n.status.ok);
@@ -704,6 +742,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "",
             limits(Duration::from_secs(10)),
             &roots(),
+            &HookEnv::capture(),
         )
         .context("hook was interrupted")?;
         assert!(env.status.ok);
@@ -718,6 +757,17 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             program: "/usr/bin/env".into(),
             args: Vec::new(),
         };
+        // A host environment holding a secret and a forged run context: only PATH passes
+        // the allowlist, and the run context is hodd's own.
+        let host = HookEnv::allowlisted(
+            [
+                ("PATH", "/hook/bin"),
+                ("RESTIC_PASSWORD", "secret"),
+                ("HODD_RUN_ID", "forged"),
+                ("HOME", "/root"),
+            ]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+        );
         let outcome = run(
             &env_hook,
             "r1",
@@ -725,27 +775,20 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "success",
             limits(Duration::from_secs(10)),
             &roots(),
+            &host,
         )
         .context("hook was interrupted")?;
         assert!(outcome.status.ok, "{:?}", outcome.status);
 
         let output = std::fs::read_to_string(d.path().join("env.log"))?;
-        let actual: BTreeSet<String> = output
-            .lines()
-            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
-            .collect();
-        let expected: BTreeSet<String> = std::env::vars_os()
-            .filter(|(name, _)| inherited_hook_env_name(name))
-            .filter_map(|(name, _)| name.into_string().ok())
-            .chain(
-                [ENV_HODD_RUN_ID, ENV_HODD_PHASE, ENV_HODD_RESULT]
-                    .into_iter()
-                    .map(str::to_owned),
-            )
-            .collect();
+        let actual: BTreeSet<&str> = output.lines().collect();
+        let expected = BTreeSet::from([
+            "PATH=/hook/bin",
+            "HODD_RUN_ID=r1",
+            "HODD_PHASE=before-snapshot",
+            "HODD_RESULT=success",
+        ]);
         assert_eq!(actual, expected);
-        assert!(!actual.contains("RESTIC_PASSWORD"));
-        assert!(!actual.contains(ENV_HODD_MANIFEST));
         Ok(())
     }
 

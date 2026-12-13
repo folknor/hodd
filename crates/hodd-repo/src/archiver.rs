@@ -130,6 +130,9 @@ pub struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
     /// wall-clock step during the backup cannot distort them.
     started: Instant,
     backup_started: Instant,
+
+    /// Files read and chunked at once (`Parallelism::file_readers`).
+    file_readers: usize,
 }
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
@@ -144,11 +147,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `snap` - The `SnapshotFile` to write to.
     /// * `started` - When the archive operation began, the origin of `total_duration`.
     /// * `observer` - Watches this archive's pipeline; `None` for an unobserved backup.
+    /// * `widths` - The file readers and both packers' compressors. The public backup
+    ///   entry passes [`Parallelism::host`]; tests and the verifier pin a host size.
     ///
     /// # Errors
     ///
     /// * If the repository chunker parameters are unsupported.
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         be: BE,
         index: &'a I,
         config: &RepoConfig,
@@ -156,6 +162,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         mut snap: SnapshotFile,
         started: Instant,
         observer: Option<Arc<dyn Observer>>,
+        widths: Parallelism,
     ) -> RusticResult<Self> {
         let chunker = config.chunker().for_backup()?;
         let indexer = Indexer::new(be.clone()).into_shared();
@@ -171,6 +178,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             config,
             chunker,
             cancel.clone(),
+            widths.compressors(BlobType::Data),
         );
         let tree_archiver = TreeArchiver::new(
             be.clone(),
@@ -180,6 +188,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             summary,
             parent.live_read_failures(),
             cancel.clone(),
+            widths.compressors(BlobType::Tree),
         );
 
         Ok(Self {
@@ -193,6 +202,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             cancel,
             started,
             backup_started,
+            file_readers: widths.file_readers,
         })
     }
 
@@ -247,7 +257,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let cancel = self.cancel.clone();
-        let readers = Parallelism::get().file_readers;
+        let readers = self.file_readers;
         let result = crate::pipeline::run(&cancel, None, |pipeline| -> Result<(), Cancelled> {
             let entries = until_cancelled(&cancel, src.entries());
             let path_cancel = cancel.clone();
@@ -581,10 +591,26 @@ mod tests {
         }
     }
 
-    /// Runs a backup of `files` 16 KiB files, `distinct` of them distinct, into a
-    /// repository with 1 MiB data packs whose pack writes all fail. Asserts it fails with
-    /// the write error, read less than half the source and saved no snapshot.
+    /// [`assert_backup_stops_at`] at the widths of a 1-, 2- and 4-core host, each on a
+    /// fresh repository and source (the source's copy gate opens on the backend's first
+    /// failure, so nothing may carry over between widths).
     fn assert_backup_stops(files: usize, distinct: usize) -> anyhow::Result<()> {
+        for cores in [1, 2, 4] {
+            assert_backup_stops_at(files, distinct, Parallelism::for_cores(cores))
+                .map_err(|e| e.context(format!("at {cores} cores")))?;
+        }
+        Ok(())
+    }
+
+    /// Runs a backup of `files` 16 KiB files, `distinct` of them distinct, into a
+    /// repository with 1 MiB data packs whose pack writes all fail, at `widths`. Asserts
+    /// it fails with the write error, read less than half the source and saved no
+    /// snapshot.
+    fn assert_backup_stops_at(
+        files: usize,
+        distinct: usize,
+        widths: Parallelism,
+    ) -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = Arc::new(FailingPacks {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
@@ -616,9 +642,17 @@ mod tests {
         };
         let snap = SnapshotOptions::default().to_snapshot().unwrap();
         let opts = BackupOptions::default();
-        let err = repo
-            .archive(&opts, None, &src, snap, &[PathBuf::from("/src")])
-            .unwrap_err();
+        let err = crate::commands::backup::archive_with_parent_outcome(
+            &repo,
+            &opts,
+            None,
+            &src,
+            snap,
+            &[PathBuf::from("/src")],
+            None,
+            widths,
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("pack write failed"), "{err}");
         let pulled = pulled.load(Ordering::SeqCst);

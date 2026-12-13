@@ -38,6 +38,11 @@ pub(crate) struct Created {
 /// Discovers roots once, then runs fresh requester attempts under the same soft budget
 /// using [`retry::run`]. The budget was fixed by the caller before the worker thread
 /// started, so worker and COM setup count against it.
+///
+/// The real clock, jitter and sleep are supplied here rather than taken as parameters:
+/// the retry decisions are tested on Linux through `retry::run`'s closures, and no test
+/// deliberately drives the live retry path (the Windows fault case injects a permanent
+/// error). A test that does belongs on the `fault-injection` seam, with its own backoff.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,

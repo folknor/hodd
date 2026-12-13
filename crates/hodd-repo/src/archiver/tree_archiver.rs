@@ -81,6 +81,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * `summary` - The summary of the snapshot.
     /// * `failures` - Trees the parent could not read from any live copy.
     /// * `cancel` - The backup's stop signal.
+    /// * `compressors` - The tree packer's compression workers.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
@@ -89,12 +91,20 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         summary: SnapshotSummary,
         failures: LiveReadFailures,
         cancel: Cancel,
+        compressors: usize,
     ) -> Self {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Tree),
             index.total_size(BlobType::Tree),
         );
-        let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel.clone());
+        let tree_packer = Packer::new(
+            be,
+            BlobType::Tree,
+            indexer,
+            pack_sizer,
+            cancel.clone(),
+            compressors,
+        );
 
         Self {
             tree: Tree::new(),
@@ -405,6 +415,7 @@ mod tests {
             SnapshotSummary::default(),
             LiveReadFailures::default(),
             Cancel::default(),
+            1,
         );
         let (id, summary, _) = archiver.finalize(Some(root))?;
         indexer.finalize()?;
@@ -452,6 +463,7 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
+            1,
         );
         let (id, _, unrepaired) = archiver.finalize(parent)?;
         assert_eq!(unrepaired, []);
@@ -527,6 +539,7 @@ mod tests {
             SnapshotSummary::default(),
             failures.clone(),
             Cancel::default(),
+            1,
         );
         // An empty subdirectory hashes to the listed empty tree and is skipped.
         let dir_node = Node::new_node(

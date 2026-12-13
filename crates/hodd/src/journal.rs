@@ -428,7 +428,9 @@ impl<'a> Journal<'a> {
     }
 }
 
-/// Dropped lines a journal may carry before [`Journal::compact`] rewrites it.
+/// Dropped lines a journal may carry before [`Journal::compact`] rewrites it. A count,
+/// not a wait: the compaction tests append this many cheap lines to cross the real
+/// threshold, so it stays fixed rather than a parameter no caller varies.
 pub const COMPACT_SLACK: usize = 64;
 
 /// Unreadable lines a read describes one by one; the rest are only counted, so a journal

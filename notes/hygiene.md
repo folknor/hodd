@@ -479,45 +479,6 @@ file is unreadable or if `--max-age` is set and the last complete backup is miss
 dated in the future"); the code is right, and the README should carry that contract, since
 monitoring integrators rely on it. (binary-reporting)
 
-## HYG-026 - Ambient dependencies with no injection point
-
-What remains after the scrypt cost, the enumeration width, `description_from`, the backtrace
-hint and the status lock wait were settled:
-
-- **Archive widths.** `Parallelism::get()` (a process-global `OnceLock` over
-  `available_parallelism()`) is still read inside `Archiver::archive` (file readers) and
-  `Packer::new` (compressors), so every archiver-level test runs at the host's widths: the window
-  sizes in `assert_backup_stops`'s bound and which stage orderings occur depend on the machine,
-  and the 1-core and 2-core configurations (the small Windows servers hodd targets) run only on
-  such hosts. Fix: build one `Parallelism` and pass it through `Archiver::new` to the archiver
-  and both packers (delete `get()`), then run the pipeline tests at 1, 2 and 4 cores. Not done
-  with the rest because `Archiver::new` and `Packer::new` are also called from `verify.rs` and
-  `bench/pipeline.rs`, and `verify.rs`'s slow-head case `ensure!`s two file readers where it
-  could pin `Parallelism::for_cores(4)` instead. A second, width-taking constructor beside the
-  host-default one was rejected as duplicate API. An operator override of the widths is not
-  wanted: the caps are fixed internal values, not settings.
-- **Test waits.** `requester::create` hard-wires `Instant::now()`, `RandomState` jitter and
-  `thread::sleep` around `retry::run` (which already takes them as closures), so a Windows test
-  hitting `VSS_E_SNAPSHOT_SET_IN_PROGRESS` waits out real 5-15 s backoffs. The REST backoff,
-  `HOOK_REAP_TIMEOUT`, `KEPT_RUN_DIRS` and `COMPACT_SLACK` make tests wait or loop. The
-  `release_*` tests in `hodd/src/vss.rs` use real threads and 200 to 500 ms deadlines, every hang
-  helper sleeps 30 s on a leaked thread, the assertions are loose (`< 5 s`), and the "already
-  expired run deadline" case accepts `Completed` or `Unfinished`; `release_until` already
-  injects `close`, and injecting the clock too would make them deterministic and instant. The
-  rule to apply: a constant that bounds a wait is a parameter of the function that waits.
-- **Hooks.** `hooks::run` reads `vars_os()` at spawn (hand it an environment snapshot taken
-  once), and `hooks::prune_run_dirs` orders by directory mtime where the journal knows run
-  order.
-- **Backtraces.** `RusticError::new` still calls `Backtrace::capture()` for every error,
-  expected outcomes included; capture only for `ask_report` errors. (Operators never saw it:
-  hodd renders `display_log`, which omits the backtrace.)
-- **Production scrypt in tests outside hodd-repo.** The public `KeyOptions` always writes at
-  the production cost by design, so tests that init through it from other crates (the hodd
-  worker test, hodd-source `tests/walk.rs`, the hodd e2e tests, `verify.rs`'s fixture, the
-  crate doctest) still pay 128 MiB derivations on init and every open.
-
-(pipeline, storage, vss, operator)
-
 ## HYG-027 - Repository ids in operator messages are the eight-character short form
 
 `Id`'s `Display` writes the first 8 hex characters. Damage and read errors (`check_id`,

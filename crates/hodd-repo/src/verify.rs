@@ -353,6 +353,7 @@ impl Harness {
                 snapshot,
                 &[PathBuf::from("source")],
                 Some(observer),
+                widths(),
             )
         }));
         // Disarm before inspecting the outcome, so no path leaves the store armed.
@@ -408,6 +409,7 @@ impl Harness {
             indexer,
             PackSizer::new(self.config.packs(BlobType::Data), 0),
             cancel.clone(),
+            widths().compressors(BlobType::Data),
         );
         let probe = Arc::<Probe>::default();
         if fail {
@@ -452,6 +454,12 @@ impl Harness {
     }
 }
 
+/// The stage widths every case runs at: a four-core host's, whatever this machine has,
+/// so a case behaves the same on every host and `slow-head` has more than one reader.
+fn widths() -> Parallelism {
+    Parallelism::for_cores(4)
+}
+
 /// Run one named verification case with scratch files under `work`.
 ///
 /// # Errors
@@ -461,13 +469,8 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
     let baseline = threads()?;
     let fault = match case {
         "same-input" | "incremental" | "dropped-packer" => Fault::None,
-        "slow-head" => {
-            ensure!(
-                Parallelism::get().file_readers > 1,
-                "slow-head needs two file readers"
-            );
-            Fault::SlowHead
-        }
+        // `widths()` gives three file readers, so a slow head always has a neighbour.
+        "slow-head" => Fault::SlowHead,
         "slow-writer" => Fault::SlowWriter,
         "pack-write-failure" => Fault::PackWrite,
         "final-pack-write-failure" => Fault::FinalWrite,

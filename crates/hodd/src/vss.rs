@@ -92,7 +92,7 @@ impl Pending for Done {
     }
 }
 
-/// A release that never returns (`HODD_FAKE_VSS=hang`, tests).
+/// A release that never returns, in real time (`HODD_FAKE_VSS=hang`).
 #[cfg_attr(windows, allow(dead_code))]
 struct Hung;
 
@@ -229,15 +229,23 @@ pub fn release_bound(cutoff: Cutoff, cleanup_timeout: Duration) -> String {
 /// even when the deadline has already passed: a completion handed an expired deadline
 /// skips `BackupComplete` but still releases the set, and the wait here ends at once.
 pub fn release(set: Box<dyn ShadowSet>, finish: Finish, wait: Deadline) -> Release {
-    release_until(set, finish, wait, crate::interrupt::close_deadline)
+    release_until(
+        set,
+        finish,
+        wait,
+        crate::interrupt::close_deadline,
+        Instant::now,
+    )
 }
 
-/// [`release`] with the close deadline read through `close`, so tests can close.
+/// [`release`] with the close deadline read through `close` and the time through `now`,
+/// so tests can close and can run the wait on a fake clock.
 fn release_until(
     set: Box<dyn ShadowSet>,
     finish: Finish,
     wait: Deadline,
     close: impl Fn() -> Option<Instant>,
+    now: impl Fn() -> Instant,
 ) -> Release {
     let (mut pending, completing) = match finish {
         Finish::Complete { by } => (set.complete(by), true),
@@ -246,7 +254,7 @@ fn release_until(
     loop {
         // The configured deadline wins a tie, so a close seen at the same moment does not
         // relabel a wait the timeout already ended.
-        let slice = match wait.with_close(close()).remaining(Instant::now()) {
+        let slice = match wait.with_close(close()).remaining(now()) {
             Ok(left) => left.min(CLOSE_POLL),
             Err(cutoff) => return Release::Unfinished { completing, cutoff },
         };
@@ -674,16 +682,49 @@ mod tests {
         }
     }
 
+    /// A fake monotonic clock that only [`Stalled`] waits move, recording each wait.
+    #[derive(Clone)]
+    struct FakeClock(Arc<Mutex<(Instant, Vec<Duration>)>>);
+
+    impl FakeClock {
+        fn new(at: Instant) -> Self {
+            Self(Arc::new(Mutex::new((at, Vec::new()))))
+        }
+        fn now(&self) -> Instant {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+        }
+        fn waits(&self) -> Vec<Duration> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1
+                .clone()
+        }
+    }
+
+    /// A release that never returns, each wait advancing `FakeClock` by the slice asked.
+    struct Stalled(FakeClock);
+
+    impl Pending for Stalled {
+        fn wait(&mut self, timeout: Duration) -> Option<Finished> {
+            let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0 += timeout;
+            state.1.push(timeout);
+            None
+        }
+    }
+
     struct TestSet {
         log: Log,
-        hang: bool,
+        /// Set: the release hangs on this clock. Unset: it is over at once.
+        hang: Option<FakeClock>,
         created: Created,
     }
 
     impl TestSet {
         fn finish(&self, notified: bool) -> Box<dyn Pending> {
-            if self.hang {
-                return Box::new(Hung);
+            if let Some(clock) = &self.hang {
+                return Box::new(Stalled(clock.clone()));
             }
             Box::new(Done(Some(Finished {
                 ok: true,
@@ -738,7 +779,7 @@ mod tests {
             }
             Ok(Box::new(TestSet {
                 log: self.log.clone(),
-                hang: false,
+                hang: None,
                 created: created(),
             }))
         }
@@ -800,29 +841,36 @@ mod tests {
         let t = Instant::now();
         let by = t + Duration::from_secs(5);
         assert!(matches!(
-            release(set(false), Finish::Complete { by }, wait(t, Duration::from_secs(5))),
+            release(set(None), Finish::Complete { by }, wait(t, Duration::from_secs(5))),
             Release::Completed(f) if f.ok && f.notified
         ));
         assert_eq!(log.deadlines(), vec![by]);
         assert!(matches!(
-            release(set(false), Finish::Abort, wait(t, Duration::from_secs(5))),
+            release(set(None), Finish::Abort, wait(t, Duration::from_secs(5))),
             Release::Aborted(f) if f.ok && !f.notified
         ));
         assert_eq!(log.get(), vec!["complete", "abort"]);
 
-        let t = Instant::now();
+        // A release that never returns is waited for in close-poll slices, the last one
+        // cut to what is left of the timeout.
+        let clock = FakeClock::new(t);
         assert!(matches!(
-            release(
-                set(true),
+            release_until(
+                set(Some(clock.clone())),
                 Finish::Abort,
-                wait(t, Duration::from_millis(200))
+                wait(t, Duration::from_millis(250)),
+                || None,
+                || clock.now()
             ),
             Release::Unfinished {
                 completing: false,
                 cutoff: Cutoff::Own
             }
         ));
-        assert!(t.elapsed() < Duration::from_secs(5), "bounded");
+        assert_eq!(
+            clock.waits(),
+            [100, 100, 50].map(Duration::from_millis).to_vec()
+        );
     }
 
     #[test]
@@ -837,67 +885,95 @@ mod tests {
         };
         // A run deadline before the configured timeout ends the wait and names it.
         let t = Instant::now();
-        let run = Deadline::at(t + Duration::from_millis(200), Cutoff::Run);
+        let clock = FakeClock::new(t);
+        let run = Deadline::at(t + Duration::from_millis(150), Cutoff::Run);
         let bound = wait(t, Duration::from_secs(60)).min(run);
         assert!(matches!(
-            release(set(true), Finish::Complete { by: t }, bound),
+            release_until(
+                set(Some(clock.clone())),
+                Finish::Complete { by: t },
+                bound,
+                || None,
+                || clock.now()
+            ),
             Release::Unfinished {
                 completing: true,
                 cutoff: Cutoff::Run
             }
         ));
-        assert!(
-            t.elapsed() < Duration::from_secs(5),
-            "ended at the run deadline"
-        );
-        // An already expired deadline still dispatches the release, and the wait ends at once.
+        assert_eq!(clock.now(), t + Duration::from_millis(150));
+        // An already expired deadline still dispatches the release and waits not at all,
+        // even for a release that is already over.
         let expired = Deadline::at(t, Cutoff::Run);
-        assert!(matches!(
-            release(set(true), Finish::Complete { by: t }, expired),
-            Release::Unfinished {
-                cutoff: Cutoff::Run,
-                ..
-            }
-        ));
-        assert_eq!(log.get(), vec!["complete", "complete"]);
+        let clock = FakeClock::new(t);
+        for hang in [Some(clock.clone()), None] {
+            assert!(matches!(
+                release_until(
+                    set(hang),
+                    Finish::Complete { by: t },
+                    expired,
+                    || None,
+                    || clock.now()
+                ),
+                Release::Unfinished {
+                    cutoff: Cutoff::Run,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(clock.waits(), Vec::<Duration>::new());
+        assert_eq!(log.get(), vec!["complete", "complete", "complete"]);
         // A later run deadline leaves the configured timeout in charge.
-        let t = Instant::now();
+        let clock = FakeClock::new(t);
         let bound = wait(t, Duration::from_millis(200))
             .min(Deadline::at(t + Duration::from_secs(60), Cutoff::Run));
         assert!(matches!(
-            release(set(true), Finish::Abort, bound),
+            release_until(
+                set(Some(clock.clone())),
+                Finish::Abort,
+                bound,
+                || None,
+                || clock.now()
+            ),
             Release::Unfinished {
                 cutoff: Cutoff::Own,
                 ..
             }
         ));
+        assert_eq!(clock.now(), t + Duration::from_millis(200));
     }
 
     #[test]
     fn release_wait_ends_at_a_close_recorded_mid_wait() {
+        let t = Instant::now();
+        let clock = FakeClock::new(t);
         let set = Box::new(TestSet {
             log: Log::default(),
-            hang: true,
+            hang: Some(clock.clone()),
             created: created(),
         });
-        let t = Instant::now();
-        // The close lands 300 ms into a wait the timeout would hold for a minute.
-        let close = move || {
-            (t.elapsed() >= Duration::from_millis(300)).then(|| t + Duration::from_millis(500))
+        // The close is recorded 300 ms into a wait the timeout would hold for a minute,
+        // and ends it 50 ms later.
+        let close = || {
+            (clock.now() >= t + Duration::from_millis(300)).then(|| t + Duration::from_millis(350))
         };
         assert!(matches!(
             release_until(
                 set,
                 Finish::Complete { by: t },
                 wait(t, Duration::from_secs(60)),
-                close
+                close,
+                || clock.now()
             ),
             Release::Unfinished {
                 completing: true,
                 cutoff: Cutoff::Close
             }
         ));
-        assert!(t.elapsed() < Duration::from_secs(5), "ended at the close");
+        assert_eq!(
+            clock.waits(),
+            [100, 100, 100, 50].map(Duration::from_millis).to_vec()
+        );
     }
 
     #[test]

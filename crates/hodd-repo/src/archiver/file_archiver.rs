@@ -86,6 +86,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `config` - The config file.
     /// * `chunker` - The checked repository chunker parameters.
     /// * `cancel` - The backup's stop signal.
+    /// * `compressors` - The data packer's compression workers.
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
@@ -93,12 +94,20 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         config: &RepoConfig,
         chunker: ChunkerParams,
         cancel: Cancel,
+        compressors: usize,
     ) -> Self {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Data),
             index.total_size(BlobType::Data),
         );
-        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer, cancel.clone());
+        let data_packer = Packer::new(
+            be,
+            BlobType::Data,
+            indexer,
+            pack_sizer,
+            cancel.clone(),
+            compressors,
+        );
 
         let chunk_len_zeroes = chunker.zero_chunk_len();
         let zero_chunk = (
