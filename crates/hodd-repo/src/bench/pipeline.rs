@@ -107,9 +107,22 @@ impl Read for Reader {
     }
 }
 
+/// The bench source's one root, for its entries and the snapshot's paths.
+static ROOT: std::sync::LazyLock<[PathBuf; 1]> = std::sync::LazyLock::new(|| {
+    [PathBuf::from(if cfg!(windows) {
+        r"C:\bench"
+    } else {
+        "/bench"
+    })]
+});
+
 impl ReadSource for Source {
     type Open = Reader;
     type Iter = Box<dyn Iterator<Item = Result<ReadSourceEntry<Reader>, ReadSourceError>> + Send>;
+
+    fn roots(&self) -> &[PathBuf] {
+        &ROOT[..]
+    }
 
     fn entries(&self) -> Self::Iter {
         let backing = self.backing.clone();
@@ -119,7 +132,7 @@ impl ReadSource for Source {
         Box::new((0..self.files).map(move |i| {
             let name = OsString::from(format!("f{i:06}"));
             let length = sizes[i % sizes.len()];
-            let mut path = PathBuf::from(if cfg!(windows) { r"C:\bench" } else { "/bench" });
+            let mut path = ROOT[0].clone();
             if nested {
                 path.push(format!("g{:04}", i / LEAVES_PER_GROUP));
                 path.push(format!("d{:02}", i % LEAVES_PER_GROUP));
@@ -418,11 +431,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
     let parent = Parent::new(&backend, &index, None, false, false);
     let mut snapshot = SnapshotOptions::default().to_snapshot()?;
-    snapshot.paths.set_paths(&[PathBuf::from(if cfg!(windows) {
-        r"C:\bench"
-    } else {
-        "/bench"
-    })])?;
+    snapshot.paths.set_paths(&ROOT[..])?;
     let workers = Parallelism::host();
     let start = Instant::now();
     let archive = Archiver::new(

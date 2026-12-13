@@ -265,11 +265,11 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     let repo = ok(Repository::new(&RepositoryOptions::default(), &backends))?;
     let repo = ok(repo.init("test", &KeyOptions::default(), &ConfigOptions::default()))?;
     let repo = ok(repo.to_indexed_ids())?;
-    let roots: Vec<PathBuf> = parse_roots(&["/orig/data", "/orig/other.txt"])?;
+    // The snapshot's paths are the source's own roots.
     let snap = ok(SnapshotOptions::default().to_snapshot())?;
     let opts = BackupOptions::default();
     let diagnostics = Diagnostics::default();
-    let snap = ok(repo.archive(&opts, None, &src, snap, &roots, &diagnostics))?;
+    let snap = ok(repo.archive(&opts, None, &src, snap, &diagnostics))?;
     assert_eq!(snap.summary.as_ref().map(|s| s.error_count), Some(0));
     let paths: Vec<_> = snap.paths.iter().cloned().collect();
     assert_eq!(
@@ -307,7 +307,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     // does, as the parent reuses content.
     let parent = ok(repo.get_snapshot(&snap.id))?;
     let snap2 = ok(SnapshotOptions::default().to_snapshot())?;
-    let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &roots, &diagnostics))?;
+    let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &diagnostics))?;
     assert_eq!(diagnostics.lines(), Vec::<String>::new());
     assert_eq!(snap2.parent, Some(snap.id));
     assert_eq!(snap2.tree, snap.tree);

@@ -29,6 +29,6 @@ pub use excludes::{
 };
 pub use resolve::{LiveResolver, Resolved, Resolver};
 pub use roots::{
-    ArtifactError, RootError, artifact_key, canonical_roots, check_aliases, parse_roots,
+    ArtifactError, RootError, Roots, artifact_key, canonical_roots, check_aliases, parse_roots,
 };
 pub use source::{BackupFile, Notes, ShadowSource, ShadowWalk};

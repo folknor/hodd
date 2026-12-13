@@ -22,7 +22,7 @@ use crate::{
     blob::tree::TreeId,
     commands::{self, backup::BackupOptions, config::ConfigOptions, key::KeyOptions},
     crypto::aespoly1305::Key,
-    error::{ErrorKind, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
     progress::{NoProgressBars, Progress, ProgressBars},
     repofile::{
@@ -259,6 +259,7 @@ impl<S> Repository<S> {
                 "No repository config file found for `{name}`. Please check the repository.",
             )
             .attach_context("name", self.name.clone())
+            .attach_error_code(ErrorCode::RepositoryConfigMissing)
         })?;
         // Read once: every key is tried against these same bytes.
         let stored = self.be.read_full_at_most(
@@ -563,7 +564,7 @@ impl<S: IndexedIds> Repository<S> {
     ///
     /// # Errors
     ///
-    /// * An invalid-input error if `backup_paths` is empty.
+    /// * An invalid-input error if `src` declares no roots ([`ReadSource::roots`]).
     /// * The first fatal error of the backup.
     ///
     /// Skipped entries and changed file lengths go to `diagnostics`. Check the returned
@@ -574,7 +575,6 @@ impl<S: IndexedIds> Repository<S> {
         parent: Option<&SnapshotFile>,
         src: &R,
         snap: SnapshotFile,
-        backup_paths: &[PathBuf],
         diagnostics: &dyn crate::BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
@@ -583,7 +583,7 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(self, opts, parent, src, snap, backup_paths, diagnostics)
+        commands::backup::archive(self, opts, parent, src, snap, diagnostics)
     }
 }
 

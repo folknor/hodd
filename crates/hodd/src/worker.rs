@@ -194,6 +194,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             message: format!("could not enable {}", failed.join(", ")),
         });
     }
+    // The job's roots are labels the supervisor already parsed and handed to VSS and the
+    // hooks: accepted only unchanged, before the repository is opened.
+    let roots = match hodd_source::Roots::from_labels(&job.roots) {
+        Ok(roots) => roots,
+        Err(e) => return fatal(format!("job roots: {e}")),
+    };
     let diagnostics = EntryDiagnostics::default();
     let repo = match crate::repo::open(
         &job.repository,
@@ -233,7 +239,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         // Deserialising the job validated the map.
         ResolverSpec::Shadow { map } => AnyResolver::Shadow(map.clone()),
     };
-    let src = ShadowSource::new(job.roots.clone(), resolver, excludes);
+    let src = ShadowSource::new(roots, resolver, excludes);
     let notes = src.notes();
 
     let program_version = format!("hodd {}", env!("CARGO_PKG_VERSION"));
@@ -302,31 +308,25 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.
-    let (snap, parent_outcome) = match repo.archive_with_parent_outcome(
-        &opts,
-        parent.as_ref(),
-        &src,
-        snap,
-        &job.roots,
-        &diagnostics,
-    ) {
-        Ok(result) => result,
-        Err(e) => {
-            let notes = notes
-                .groups()
-                .iter()
-                .map(|(kind, group)| render_notes(*kind, group))
-                .collect::<Vec<_>>();
-            for message in parent_warning
-                .into_iter()
-                .chain(notes)
-                .chain(diagnostics.changed_file_warning())
-            {
-                send(&Msg::Warning { message });
+    let (snap, parent_outcome) =
+        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &diagnostics) {
+            Ok(result) => result,
+            Err(e) => {
+                let notes = notes
+                    .groups()
+                    .iter()
+                    .map(|(kind, group)| render_notes(*kind, group))
+                    .collect::<Vec<_>>();
+                for message in parent_warning
+                    .into_iter()
+                    .chain(notes)
+                    .chain(diagnostics.changed_file_warning())
+                {
+                    send(&Msg::Warning { message });
+                }
+                return fatal(e.display_log());
             }
-            return fatal(e.display_log());
-        }
-    };
+        };
     let unreadable_root = parent_outcome.unreadable_root();
     if let Some((id, error)) = unreadable_root {
         parent_warning = Some(format!(
@@ -556,6 +556,12 @@ mod tests {
         type Open = Cursor<[u8; 3]>;
         type Iter = std::vec::IntoIter<Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
 
+        fn roots(&self) -> &[PathBuf] {
+            static ROOTS: std::sync::LazyLock<[PathBuf; 1]> =
+                std::sync::LazyLock::new(|| [PathBuf::from("/src")]);
+            &ROOTS[..]
+        }
+
         fn entries(&self) -> Self::Iter {
             (0..8)
                 .map(|i| {
@@ -592,7 +598,6 @@ mod tests {
             None,
             &ChangedFiles,
             SnapshotOptions::default().to_snapshot()?,
-            &[PathBuf::from("/src")],
             &diagnostics,
         )?;
         let summary = snap.summary.as_ref().context("missing snapshot summary")?;

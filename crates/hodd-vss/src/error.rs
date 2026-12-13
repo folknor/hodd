@@ -117,6 +117,8 @@ pub enum ErrorKind {
         phase: Phase,
         findings: Vec<WriterFinding>,
     },
+    #[error("VSS returned an unsupported shadow device name `{device}`")]
+    BadDevice { device: String },
     #[error("snapshot creation timestamp {ticks} is out of range")]
     BadTimestamp { ticks: i64 },
     #[error("cleanup failed")]

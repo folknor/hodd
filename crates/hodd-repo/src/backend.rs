@@ -812,6 +812,11 @@ pub trait ReadSource: Sync + Send {
     /// The iterator we use to iterate over the source entries
     type Iter: Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
 
+    /// The logical roots [`ReadSource::entries`] walks, in its order: the snapshot's
+    /// `paths`. The archive takes them from here, so the paths a snapshot names and the
+    /// roots it walked cannot be two lists.
+    fn roots(&self) -> &[PathBuf];
+
     /// Entries must be unique logical paths, depth-first with each directory preceding
     /// its descendants and each subtree contiguous. Siblings use native path order,
     /// which the parent cursor expects. Tree serialization orders decoded names by bytes.

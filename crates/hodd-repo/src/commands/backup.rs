@@ -1,7 +1,7 @@
 //! `backup` subcommand
 use log::debug;
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     ReadSource,
@@ -108,7 +108,6 @@ impl<R: IndexedIds> Repository<R> {
         parent: Option<&SnapshotFile>,
         src: &S,
         snap: SnapshotFile,
-        backup_paths: &[PathBuf],
         diagnostics: &dyn BackupDiagnostics,
     ) -> RusticResult<(SnapshotFile, ParentOutcome)>
     where
@@ -126,7 +125,6 @@ impl<R: IndexedIds> Repository<R> {
             parent,
             src,
             snap,
-            backup_paths,
             diagnostics,
             observer,
             Parallelism::host(),
@@ -163,7 +161,6 @@ pub(crate) fn archive<S, R>(
     parent: Option<&SnapshotFile>,
     src: &S,
     snap: SnapshotFile,
-    backup_paths: &[PathBuf],
     diagnostics: &dyn BackupDiagnostics,
 ) -> RusticResult<SnapshotFile>
 where
@@ -172,7 +169,7 @@ where
     <S as ReadSource>::Open: Send,
     <S as ReadSource>::Iter: Send,
 {
-    repo.archive_with_parent_outcome(opts, parent, src, snap, backup_paths, diagnostics)
+    repo.archive_with_parent_outcome(opts, parent, src, snap, diagnostics)
         .map(|(snapshot, _)| snapshot)
 }
 
@@ -185,7 +182,6 @@ pub(crate) fn archive_with_parent_outcome<S, R>(
     parent: Option<&SnapshotFile>,
     src: &S,
     mut snap: SnapshotFile,
-    backup_paths: &[PathBuf],
     diagnostics: &dyn BackupDiagnostics,
     observer: Option<Arc<dyn Observer>>,
     widths: Parallelism,
@@ -196,6 +192,7 @@ where
     S::Open: Send,
     S::Iter: Send,
 {
+    let backup_paths = src.roots();
     // Origin of the summary's `total_duration`: the archive operation, parent setup included.
     let started = std::time::Instant::now();
     if backup_paths.is_empty() {

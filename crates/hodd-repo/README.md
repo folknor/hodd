@@ -348,6 +348,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - `Repository::archive` requires at least one backup root; the `as_path` and `no_scan`
   options and the backup size pre-scan were removed, as was `ReadSource::size`, which
   only the scan used.
+- The backup roots come from the source: `ReadSource::roots` declares the logical roots
+  its entries walk, and the archive takes the snapshot's `paths` from it rather than from
+  a separate argument, so the two cannot differ.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
 - `PackSizer` computes target sizes with saturating `u64` arithmetic, capped before

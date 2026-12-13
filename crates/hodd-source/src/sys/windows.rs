@@ -49,10 +49,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
-    STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MR_MID_NOT_FOUND,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -179,11 +179,7 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
         )
     };
     if status < 0 {
-        // SAFETY: pure conversion function.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(code).unwrap_or(i32::MAX),
-        ));
+        return Err(nt_error("NtCreateFile", status));
     }
     // SAFETY: NtCreateFile succeeded, so `handle` is an owned, open file handle.
     Ok(unsafe { File::from_raw_handle(handle) })
@@ -251,7 +247,7 @@ pub fn read_dir(dir: &Dir) -> io::Result<Names> {
         };
         if ok == 0 {
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == i32::try_from(ERROR_NO_MORE_FILES).ok() {
+            if is_os_error(&e, ERROR_NO_MORE_FILES) {
                 return Ok(names);
             }
             return Err(e);
@@ -296,7 +292,7 @@ fn file_id(f: &File, bh: &BY_HANDLE_FILE_INFORMATION) -> io::Result<FileId> {
                 ERROR_NOT_SUPPORTED,
             ]
             .iter()
-            .any(|&c| e.raw_os_error() == i32::try_from(c).ok())
+            .any(|&c| is_os_error(&e, c))
                 && legacy_id_volume(f)? =>
         {
             Ok(FileId {
@@ -482,8 +478,29 @@ enum SdAccess {
     None,
 }
 
+/// Whether `e` carries exactly the Win32 error `code`. A custom error has no raw code and
+/// never matches.
 fn is_os_error(e: &io::Error, code: u32) -> bool {
-    e.raw_os_error() == i32::try_from(code).ok()
+    e.raw_os_error()
+        .is_some_and(|raw| raw.cast_unsigned() == code)
+}
+
+/// A Win32 error code as an `io::Error`, carrying the code bit for bit.
+fn win32_error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code.cast_signed())
+}
+
+/// A failing NTSTATUS as an `io::Error`: its Win32 mapping, or, where there is none
+/// (`RtlNtStatusToDosError` answers `ERROR_MR_MID_NOT_FOUND`), the status itself in hex,
+/// so the original value is not lost. `op` names the call.
+fn nt_error(op: &str, status: NTSTATUS) -> io::Error {
+    // SAFETY: pure conversion function.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    if code == ERROR_MR_MID_NOT_FOUND {
+        io::Error::other(format!("{op}: NTSTATUS {:#010x}", status.cast_unsigned()))
+    } else {
+        win32_error(code)
+    }
 }
 
 /// Opens the metadata handle with as much access as the process gets. With
@@ -545,9 +562,7 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     if rc != 0 {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(rc).unwrap_or(i32::MAX),
-        ));
+        return Err(win32_error(rc));
     }
     if psd.is_null() {
         return Ok(None);
@@ -588,13 +603,7 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
         match status {
             STATUS_NO_EAS_ON_FILE | STATUS_EAS_NOT_SUPPORTED => return Ok(Vec::new()),
             STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL if len < MAX => len *= 2,
-            s if s < 0 => {
-                // SAFETY: pure conversion function.
-                let code = unsafe { RtlNtStatusToDosError(s) };
-                return Err(io::Error::from_raw_os_error(
-                    i32::try_from(code).unwrap_or(i32::MAX),
-                ));
-            }
+            s if s < 0 => return Err(nt_error("NtQueryEaFile", s)),
             _ => {
                 // SAFETY: plain bytes view of the initialised u32 buffer.
                 let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
@@ -689,25 +698,21 @@ fn enumerated_recall(path: &Path) -> bool {
 /// Each no-follow open checks one more component. The VSS volume is read-only, so a
 /// checked ancestor cannot be replaced between this check and the leaf open.
 fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
-    use std::path::{Component, Prefix};
+    use hodd_vss::path::{ShadowPath, classify_shadow_path};
 
-    let mut components = path.components();
-    if !matches!(
-        components.next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Verbatim(name) if name.eq_ignore_ascii_case("GLOBALROOT"))
-    ) {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let device_len = match classify_shadow_path(&wide) {
         // Live roots may intentionally be reached through junctions.
-        return Ok(());
-    }
-    if !matches!(
-        (components.next(), components.next(), components.next()),
-        (Some(Component::RootDir), Some(Component::Normal(namespace)), Some(Component::Normal(_)))
-            if namespace.eq_ignore_ascii_case("Device")
-    ) {
-        return Err(io::Error::other("missing device in shadow path"));
-    }
-    let depth = components.count().saturating_sub(1);
+        ShadowPath::Live => return Ok(()),
+        ShadowPath::Malformed => return Err(io::Error::other("malformed shadow path")),
+        ShadowPath::Shadow { device_len } => device_len,
+    };
+    // Components below the device; the last is the leaf itself, checked by its own open.
+    let below = wide[device_len..]
+        .split(|&c| c == u16::from(b'\\'))
+        .filter(|c| !c.is_empty())
+        .count();
+    let depth = below.saturating_sub(1);
     let ancestors: Vec<_> = path.ancestors().skip(1).take(depth).collect();
     for ancestor in ancestors.into_iter().rev() {
         let f = path_open(ancestor, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;

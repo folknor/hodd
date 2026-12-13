@@ -572,8 +572,14 @@ mod win {
 
     /// `target` made absolute, as UTF-16 without a NUL terminator. It is not given the
     /// long-path prefix `std::fs::rename` adds, so a target past `MAX_PATH` relies on the
-    /// system's long-path support (an open limitation; the path-prefix helpers live in
-    /// `hodd_vss::path`, which this crate does not depend on).
+    /// system's long-path support (an open limitation). The fix is a lexical conversion of
+    /// the whole destination, disk and UNC forms both, keeping the caller's namespace (the
+    /// mapped drive or the share the caller named), so the rename and the collision check
+    /// that follows it name the same place. Not `canonicalize` of the parent: that resolves
+    /// junctions and mapped drives to a second spelling, needs a normalized-name query that
+    /// can fail on SMB, and can diverge from the path the collision check reads. The
+    /// verbatim-prefix grammar lives in `hodd_vss::path`, which this crate does not depend
+    /// on, and it refuses UNC paths, so it does not serve here as it stands.
     fn wide_absolute(target: &Path) -> io::Result<Vec<u16>> {
         let wide: Vec<u16> = std::path::absolute(target)?
             .as_os_str()

@@ -340,5 +340,13 @@ pub(crate) fn snapshot_properties(
     if device.last() != Some(&(b'\\' as u16)) {
         device.push(u16::from(b'\\'));
     }
+    // Refused before `verify_edges` opens anything assembled from it: the walker and its
+    // ancestor check recognise shadow reads by exactly this shape.
+    if !crate::path::is_shadow_device(&device) {
+        return Err(ErrorKind::BadDevice {
+            device: lossy(&device),
+        }
+        .into());
+    }
     Ok((device, ticks))
 }

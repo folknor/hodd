@@ -607,9 +607,6 @@ impl ExcludeHostPaths {
             }) {
                 continue;
             }
-            if hodd_vss::path::parse(&dir.encode_utf16().collect::<Vec<_>>()).is_err() {
-                continue;
-            }
             let escaped = escape_glob(dir);
             if !roots.contains(&escaped) {
                 roots.push(escaped);
@@ -619,22 +616,19 @@ impl ExcludeHostPaths {
     }
 }
 
+/// A host directory (Windows directory, profiles directory, a profile image path) usable as
+/// an exclude anchor: unprefixed drive-absolute, below the drive root, and accepted by the
+/// root grammar (`hodd_vss::path::parse`), with trailing separators removed. Host-input
+/// policy: a directory the grammar refuses, a DOS device stem such as `CON` included (which
+/// can exist under verbatim semantics), gives no anchor, and the presets depending on it
+/// are left out.
 pub(crate) fn local_directory(path: &str) -> Option<&str> {
     if !is_drive_absolute(path.as_bytes()) {
         return None;
     }
     let path = path.trim_end_matches('\\');
-    let tail = &path[2..];
-    if tail.is_empty()
-        || tail.contains(['/', ':', '*', '?', '<', '>', '|', '"'])
-        || tail.chars().any(char::is_control)
-        || tail[1..]
-            .split('\\')
-            .any(|part| part.is_empty() || part.ends_with(['.', ' ']))
-    {
-        return None;
-    }
-    Some(path)
+    let parsed = hodd_vss::path::parse(&path.encode_utf16().collect::<Vec<_>>()).ok()?;
+    (!parsed.components().is_empty()).then_some(path)
 }
 
 #[derive(Debug, thiserror::Error)]

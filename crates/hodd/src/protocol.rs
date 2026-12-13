@@ -163,7 +163,8 @@ pub struct Job {
     pub repository_options: BackendOptions,
     pub master_key: MasterKey,
     pub cache_dir: PathBuf,
-    /// Original roots, sorted, validated.
+    /// Original roots exactly as `hodd_source::Roots` emits them (sorted, non-overlapping,
+    /// canonical spelling); the worker refuses a list that is not already in that form.
     pub roots: Vec<PathBuf>,
     pub resolver: ResolverSpec,
     /// Validated when the job is decoded; the worker keeps the compiled matcher.

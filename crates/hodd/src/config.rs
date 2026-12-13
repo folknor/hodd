@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use hodd_source::{ExcludeRules, ValidatedExcludes, parse_roots};
+use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::hooks::HookCommand;
@@ -160,7 +160,7 @@ impl Default for VssWriters {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BackupConfig {
-    /// Backup roots. See hodd_source::parse_roots for syntax and overlap checks.
+    /// Backup roots. See hodd_source::Roots for syntax and overlap checks.
     pub paths: Vec<String>,
     #[serde(default)]
     pub vss: VssMode,
@@ -291,7 +291,7 @@ pub struct Config {
     pub repository: RepositoryConfig,
     /// The validated form of `repository.url`.
     pub repository_location: RepoLocation,
-    pub roots: Vec<PathBuf>,
+    pub roots: Roots,
     pub vss: VssMode,
     pub vss_writers: VssWriters,
     pub max_runtime: Duration,
@@ -403,8 +403,7 @@ impl Config {
             // The name is a file stem in the run directory (`<name>.log`): a DOS device
             // name would open the device, and names that differ only in letter case are
             // one file on NTFS. The allowed alphabet is ASCII, so ASCII folding is exact.
-            let probe: Vec<u16> = format!(r"C:\{}", h.name).encode_utf16().collect();
-            if hodd_vss::path::parse(&probe) == Err(hodd_vss::path::PathError::ReservedName) {
+            if hodd_vss::path::is_reserved_name(&h.name.encode_utf16().collect::<Vec<_>>()) {
                 bail!("hook name `{}` is a reserved DOS device name", h.name);
             }
             if crate::state::RunDir::reserves_hook_name(&h.name) {
@@ -571,12 +570,14 @@ impl Config {
 
     /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
     /// Report incomplete identity checks as warnings, as some roots may be unavailable.
+    /// The list is in `Roots` form (the worker accepts it only unchanged); it leaves as a
+    /// `Vec` because the supervisor's run state and job still hold plain paths.
     pub fn validated_roots(&self, mut warn: impl FnMut(String)) -> Result<Vec<PathBuf>> {
-        let roots = hodd_source::canonical_roots(&self.roots);
+        let roots = hodd_source::canonical_roots(&self.roots)?;
         for skipped in hodd_source::check_aliases(&roots)? {
             warn(skipped.to_string());
         }
-        Ok(roots)
+        Ok(roots.into_paths())
     }
 
     /// The snapshot host: `[repository] host`, else the machine's host name, lower-case.
@@ -779,7 +780,44 @@ where
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = r#"
+    /// Root spellings in the grammar of the host the tests run on: a Windows-shaped root
+    /// is refused off Windows.
+    #[cfg(windows)]
+    macro_rules! root {
+        (a) => {
+            r"C:\"
+        };
+        (b) => {
+            r"D:\Shares\Timpex"
+        };
+        (under_a) => {
+            r"C:\Users"
+        };
+        (fixture) => {
+            r"C:\fixture"
+        };
+    }
+    #[cfg(not(windows))]
+    macro_rules! root {
+        (a) => {
+            "/data"
+        };
+        (b) => {
+            "/srv/timpex"
+        };
+        (under_a) => {
+            "/data/users"
+        };
+        (fixture) => {
+            "/fixture"
+        };
+    }
+
+    /// `[backup] paths` with the one root `root!(a)`.
+    const ONE_ROOT: &str = concat!("paths = ['", root!(a), "']");
+
+    const EXAMPLE: &str = concat!(
+        r#"
 version = 1
 
 [repository]
@@ -789,8 +827,13 @@ password-format = "dpapi"
 host = "db"
 
 [backup]
-paths = ['C:\', 'D:\Shares\Timpex']
-vss = "required"
+paths = ['"#,
+        root!(a),
+        "', '",
+        root!(b),
+        r#"']
+vss = "required""#,
+        r#"
 vss-writers = "strict"
 max-runtime = "6h"
 cleanup-budget = "15m"
@@ -816,7 +859,8 @@ manifest = true
 [status]
 file = 'C:\ProgramData\hodd\status.json'
 event-log = true
-"#;
+"#
+    );
 
     #[test]
     fn config_requires_a_top_level_version() -> Result<()> {
@@ -910,7 +954,7 @@ event-log = true
             panic!("a blank host should be rejected");
         };
         assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
-        assert_eq!(c.roots.len(), 2);
+        assert_eq!(c.roots.as_paths().len(), 2);
         assert_eq!(c.max_runtime, Duration::from_secs(6 * 3600));
         assert_eq!(c.excludes.rules().larger_than, Some(50 << 30));
         assert_eq!(c.hooks.len(), 1);
@@ -931,7 +975,7 @@ url = "rest:https://example.com/repo"
 password-file = "secrets/password"
 
 [backup]
-paths = ['C:\']
+{ONE_ROOT}
 state-dir = "state"
 
 [[hook]]
@@ -946,7 +990,9 @@ command = ["pwsh", "-NoProfile"]
 
 [status]
 file = "reports/status.json"
-"#;
+"#
+        .replace("{ONE_ROOT}", ONE_ROOT);
+        let text = text.as_str();
         let path = dir.join("hodd.toml");
         let c = Config::parse(text, &path)?;
         assert_eq!(c.path, path);
@@ -975,7 +1021,7 @@ url = "rest:https://example.com/repo"
 password-file = "password"
 
 [backup]
-paths = ['C:\']
+{ONE_ROOT}
 state-dir = "state"
 
 [[hook]]
@@ -1016,8 +1062,9 @@ url = "rest:https://example.com/repo"
 password-file = "PASSWORD"
 
 [backup]
-paths = ['C:\']
-"#;
+{ONE_ROOT}
+"#
+        .replace("{ONE_ROOT}", ONE_ROOT);
         for (password, status) in [
             (".hodd-status.lock", "status.json"),
             ("password", ".HODD-STATUS.tmp-x"),
@@ -1045,8 +1092,9 @@ url = "rest:https://example.com/repo"
 password-file = "PASSWORD"
 
 [backup]
-paths = ['C:\']
-"#;
+{ONE_ROOT}
+"#
+        .replace("{ONE_ROOT}", ONE_ROOT);
         for (password, status) in [
             ("password", "runs.jsonl"),
             ("password", "runs/x/status.json"),
@@ -1092,7 +1140,7 @@ paths = ['C:\']
             VssWriters::List(vec!["SqlServerWriter".into()])
         );
 
-        let bad = EXAMPLE.replace(r"'D:\Shares\Timpex'", r"'C:\Users'");
+        let bad = EXAMPLE.replace(root!(b), root!(under_a));
         assert!(Config::parse(&bad, Path::new("x.toml")).is_err(), "overlap");
         let bad = EXAMPLE.replace("pst", "nope");
         assert!(Config::parse(&bad, Path::new("x.toml")).is_err(), "preset");
@@ -1192,13 +1240,13 @@ paths = ['C:\']
             source,
             output,
             &TestProfile {
-                paths: vec![r"C:\fixture".into()],
+                paths: vec![root!(fixture).into()],
                 vss: Some(VssMode::Off),
                 ..profile("rest:https://speilegg.example.ts.net:8000/smoke/")
             },
         )?;
         let small = Config::parse(&small, output)?;
-        assert_eq!(small.roots.len(), 1);
+        assert_eq!(small.roots.as_paths().len(), 1);
         assert_eq!(small.vss, VssMode::Off);
         assert!(small.excludes.rules().presets.is_empty());
         assert!(small.excludes.rules().larger_than.is_none());

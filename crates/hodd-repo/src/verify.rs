@@ -290,6 +290,13 @@ impl ReadSource for Source {
     type Iter =
         Box<dyn Iterator<Item = Result<ReadSourceEntry<OpenReader>, ReadSourceError>> + Send>;
 
+    /// The fixture's one synthetic relative root.
+    fn roots(&self) -> &[PathBuf] {
+        static ROOTS: std::sync::LazyLock<[PathBuf; 1]> =
+            std::sync::LazyLock::new(|| [PathBuf::from("source")]);
+        &ROOTS[..]
+    }
+
     fn entries(&self) -> Self::Iter {
         let (fault, opens, probe) = (self.fault, Arc::clone(&self.opens), Arc::clone(&self.probe));
         let mut file = 0;
@@ -392,7 +399,6 @@ impl Harness {
                 parent,
                 source,
                 snapshot,
-                &[PathBuf::from("source")],
                 &diagnostics,
                 Some(observer),
                 widths(),

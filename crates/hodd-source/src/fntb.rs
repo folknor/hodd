@@ -19,7 +19,7 @@
 //! - glob metacharacters that are literal in Windows names (`[ ] { }`) are escaped as
 //!   character classes; `?` and `*` keep their wildcard meaning.
 
-use hodd_vss::path::{has_drive_prefix, is_drive_absolute};
+use hodd_vss::path::{is_drive, split_drive_absolute};
 
 use crate::excludes::{ExcludeHostPaths, local_directory};
 
@@ -47,7 +47,7 @@ impl MachineFolders {
     /// `None` unless the path is drive-absolute.
     #[must_use]
     pub fn system_drive_of(windows_directory: &str) -> Option<String> {
-        is_drive_absolute(windows_directory.as_bytes()).then(|| windows_directory[..2].to_owned())
+        split_drive_absolute(windows_directory).map(|(drive, _)| drive.to_owned())
     }
 }
 
@@ -69,7 +69,7 @@ fn machine_variable(
         machine
             .system_drive
             .clone()
-            .filter(|v| v.len() == 2 && has_drive_prefix(v.as_bytes()))
+            .filter(|v| is_drive(v.as_bytes()))
     } else {
         let folder = if is("ProgramData") {
             &machine.program_data
@@ -177,8 +177,9 @@ fn entry_to_globs(
         (roots, rest)
     } else if e.starts_with('\\') && !e.starts_with("\\\\") {
         (vec!["?:".to_string()], e.as_str())
-    } else if is_drive_absolute(e.as_bytes()) {
-        (vec![e[..2].to_string()], &e[2..])
+    } else if let Some((drive, rest)) = split_drive_absolute(&e) {
+        // `rest` keeps its trailing separator: it marks a directory entry.
+        (vec![drive.to_string()], rest)
     } else {
         return Err(format!("not an absolute path: `{entry}`"));
     };

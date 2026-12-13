@@ -2,11 +2,13 @@
 //!
 //! Windows-shaped roots (`C:\`, `D:\Shares\Timpex`) go through hodd-vss's `path::parse`
 //! (rejects relative, UNC, ADS, DOS device names; drive letter upper-cased, other
-//! components exact). Off Windows, absolute Unix paths are also accepted so the walker can
-//! be tested on Linux; on Windows they are rejected by `parse`.
+//! components exact) on Windows. Off Windows only absolute Unix paths are accepted, so the
+//! walker can be tested on Linux; a Windows-shaped root there would be a relative file
+//! name and is refused. The Windows rules are still tested on Linux through the grammar
+//! parameter.
 //!
 //! Overlapping roots are rejected, never coalesced: the iterator contract needs each
-//! subtree exactly once. [`parse_roots`] catches lexical overlaps at config time;
+//! subtree exactly once. [`Roots`] carries the lexical rule; it catches overlaps at config time;
 //! [`check_aliases`] runs at backup time and compares the volume + file id of every root
 //! with those of every other root and its ancestors, as the OS resolves them, which catches
 //! aliases (junctions, mount folders, 8.3 names, symlinks on Unix) that strings can't see.
@@ -20,28 +22,34 @@ use crate::sys::{self, FileId};
 /// Read each component's on-disk spelling before taking snapshots. Keep the configured
 /// suffix from the first failed lookup or a spelling change beyond case (such as an
 /// 8.3 alias). Sort again because case can change the walker's native path order.
-/// The supervisor rechecks overlap after this because distinct spellings can collapse.
-pub fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+/// The respelled list goes through the same rule as configured roots ([`Roots`]), so two
+/// roots that collapse into one spelling are refused here as an overlap; [`check_aliases`]
+/// then compares identities.
+pub fn canonical_roots(roots: &Roots) -> Result<Roots, RootError> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::ffi::OsStringExt;
 
-        let mut roots: Vec<_> = roots
+        let respelled: Vec<String> = roots
+            .0
             .iter()
             .map(|root| {
-                let wide: Vec<_> = root.as_os_str().encode_wide().collect();
-                let Ok(parsed) = parse(&wide) else {
-                    return root.clone();
-                };
+                // A root in `Roots` parses by construction.
+                let wide: Vec<u16> = root.to_string_lossy().encode_utf16().collect();
+                let parsed = parse(&wide).map_err(|source| RootError::Invalid {
+                    path: root.display().to_string(),
+                    source,
+                })?;
                 let canonical = canonical_spelling(&parsed, sys::entry_name);
-                PathBuf::from(std::ffi::OsString::from_wide(&canonical))
+                std::ffi::OsString::from_wide(&canonical)
+                    .into_string()
+                    .map_err(|_| RootError::NotUnicode(root.display().to_string()))
             })
-            .collect();
-        roots.sort();
-        roots
+            .collect::<Result<_, _>>()?;
+        Roots::parse(&respelled)
     }
     #[cfg(not(windows))]
-    roots.to_vec()
+    Ok(roots.clone())
 }
 
 #[cfg(any(windows, test))]
@@ -52,11 +60,8 @@ fn canonical_spelling(
     let mut path = root.drive_root();
     let mut looking_up = true;
     for component in root.components() {
-        if path.len() > 3 {
-            path.push(u16::from(b'\\'));
-        }
-        let start = path.len();
-        path.extend_from_slice(component);
+        hodd_vss::path::push_component(&mut path, component);
+        let start = path.len() - component.len();
         if looking_up {
             if let Some(name) = lookup(&path).filter(|name| same_ignoring_case(component, name)) {
                 path.truncate(start);
@@ -103,6 +108,12 @@ pub enum RootError {
          other: junction, mount folder, link or short name); overlapping roots are rejected"
     )]
     Alias(String, String),
+    #[error("backup path `{0}` is not valid Unicode")]
+    NotUnicode(String),
+    #[error("backup path `{0}` is not in the form root parsing gives it")]
+    NotCanonical(String),
+    #[error("backup paths are not in walk order")]
+    Unsorted,
 }
 
 /// Pure part of [`check_aliases`]: `chains[i]` is root `i`'s own id followed by its
@@ -144,17 +155,9 @@ impl std::fmt::Display for SkippedRoot {
 
 /// Run-time overlap check of roots after casing correction. Returns roots
 /// whose identity chains could not be resolved so the caller can report the incomplete check.
-pub fn check_aliases(roots: &[PathBuf]) -> Result<Vec<SkippedRoot>, RootError> {
-    for (i, a) in roots.iter().enumerate() {
-        for b in &roots[i + 1..] {
-            if a.starts_with(b) || b.starts_with(a) {
-                return Err(RootError::Overlap(
-                    a.display().to_string(),
-                    b.display().to_string(),
-                ));
-            }
-        }
-    }
+/// Lexical overlap is already excluded by [`Roots`].
+pub fn check_aliases(roots: &Roots) -> Result<Vec<SkippedRoot>, RootError> {
+    let roots = roots.as_paths();
     let mut skipped = Vec::new();
     let chains: Vec<Option<Vec<FileId>>> = roots
         .iter()
@@ -311,11 +314,8 @@ fn windows_artifact_key(
     let mut key = root.original();
     let mut respelling = true;
     for component in &path.components()[root.components().len()..] {
-        if key.len() > 3 {
-            key.push(u16::from(b'\\'));
-        }
-        let start = key.len();
-        key.extend_from_slice(component);
+        hodd_vss::path::push_component(&mut key, component);
+        let start = key.len() - component.len();
         if respelling {
             match lookup(&key).filter(|name| String::from_utf16(name).is_ok()) {
                 Some(name) => {
@@ -332,10 +332,7 @@ fn windows_artifact_key(
 #[cfg(any(windows, test))]
 fn join_components(out: &mut Vec<u16>, components: &[Vec<u16>]) {
     for component in components {
-        if out.len() > 3 {
-            out.push(u16::from(b'\\'));
-        }
-        out.extend_from_slice(component);
+        hodd_vss::path::push_component(out, component);
     }
 }
 
@@ -352,19 +349,19 @@ struct Key {
 enum RootGrammar {
     /// Drive-absolute Windows paths only.
     Windows,
-    /// Windows paths, and absolute Unix paths for tests and Linux runs. The Unix branch
-    /// builds native `PathBuf`s, so it is only meaningful on a Unix host.
-    WindowsOrUnix,
+    /// Absolute Unix paths, for tests and Linux runs. A Windows-shaped root is refused
+    /// here: on a Unix host `C:\data` is a relative file name, not a drive path.
+    Unix,
 }
 
 const HOST_GRAMMAR: RootGrammar = if cfg!(windows) {
     RootGrammar::Windows
 } else {
-    RootGrammar::WindowsOrUnix
+    RootGrammar::Unix
 };
 
 fn parse_one(s: &str, grammar: RootGrammar) -> Result<(PathBuf, Key), RootError> {
-    if grammar == RootGrammar::Windows || !s.starts_with('/') {
+    if grammar == RootGrammar::Windows {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let p = parse(&wide).map_err(|source| RootError::Invalid {
             path: s.to_string(),
@@ -379,6 +376,16 @@ fn parse_one(s: &str, grammar: RootGrammar) -> Result<(PathBuf, Key), RootError>
     }
     // Unix (tests and Linux runs). `Path::components` drops interior `.` segments, so
     // dot segments are rejected on the raw spelling first.
+    let invalid = |source| RootError::Invalid {
+        path: s.to_string(),
+        source,
+    };
+    if !s.starts_with('/') {
+        return Err(invalid(PathError::Relative));
+    }
+    if s.contains('\0') {
+        return Err(invalid(PathError::Nul));
+    }
     if s.split('/').any(|seg| seg == "." || seg == "..") {
         return Err(RootError::Dots(s.to_string()));
     }
@@ -397,16 +404,73 @@ fn parse_one(s: &str, grammar: RootGrammar) -> Result<(PathBuf, Key), RootError>
     Ok((out, Key { drive: 0, comps }))
 }
 
-/// Parses, validates and sorts the configured roots. The result is in `Path` order, the
-/// order the walker emits them in.
-pub fn parse_roots<S: AsRef<str>>(paths: &[S]) -> Result<Vec<PathBuf>, RootError> {
-    parse_roots_in(paths, HOST_GRAMMAR)
+/// Backup roots: non-empty, each in the host's root grammar and in the spelling parsing
+/// gives it, sorted in `Path` order (the order the walker emits them in), no root equal to
+/// or below another. The only constructors are [`Roots::parse`] (configured strings,
+/// normalised) and [`Roots::from_labels`] (labels another process already parsed, accepted
+/// only unchanged), so every holder of a `Roots` walks, snapshots and hands on the same
+/// list. Lexical only: aliases on disk are [`check_aliases`]'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots(Vec<PathBuf>);
+
+impl Roots {
+    /// Parses, validates and sorts configured roots.
+    pub fn parse<S: AsRef<str>>(paths: &[S]) -> Result<Self, RootError> {
+        parse_roots_in(paths, HOST_GRAMMAR)
+    }
+
+    /// Accepts root labels exactly as [`Roots::parse`] emitted them (the worker job's):
+    /// valid Unicode, each one unchanged by parsing, already in order, no overlap. Nothing
+    /// is repaired, so a label never silently differs from the one VSS and hooks were given.
+    pub fn from_labels(labels: &[PathBuf]) -> Result<Self, RootError> {
+        from_labels_in(labels, HOST_GRAMMAR)
+    }
+
+    /// No roots, for walker unit tests that visit entries directly.
+    #[cfg(all(test, unix))]
+    pub(crate) fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    #[must_use]
+    pub fn as_paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_paths(self) -> Vec<PathBuf> {
+        self.0
+    }
 }
 
-fn parse_roots_in<S: AsRef<str>>(
-    paths: &[S],
-    grammar: RootGrammar,
-) -> Result<Vec<PathBuf>, RootError> {
+/// [`Roots::parse`].
+pub fn parse_roots<S: AsRef<str>>(paths: &[S]) -> Result<Roots, RootError> {
+    Roots::parse(paths)
+}
+
+fn from_labels_in(labels: &[PathBuf], grammar: RootGrammar) -> Result<Roots, RootError> {
+    let strings = labels
+        .iter()
+        .map(|label| {
+            label
+                .to_str()
+                .ok_or_else(|| RootError::NotUnicode(label.display().to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let parsed = parse_roots_in(&strings, grammar)?;
+    for (label, s) in labels.iter().zip(&strings) {
+        // Raw spelling: `Path` equality would treat `/a/` and `/a` as one.
+        if !parsed.0.iter().any(|p| p.as_os_str() == label.as_os_str()) {
+            return Err(RootError::NotCanonical((*s).to_string()));
+        }
+    }
+    if parsed.0 != labels {
+        return Err(RootError::Unsorted);
+    }
+    Ok(parsed)
+}
+
+fn parse_roots_in<S: AsRef<str>>(paths: &[S], grammar: RootGrammar) -> Result<Roots, RootError> {
     if paths.is_empty() {
         return Err(RootError::Empty);
     }
@@ -425,7 +489,7 @@ fn parse_roots_in<S: AsRef<str>>(
     }
     let mut roots: Vec<PathBuf> = parsed.into_iter().map(|(_, p, _)| p).collect();
     roots.sort();
-    Ok(roots)
+    Ok(Roots(roots))
 }
 
 #[cfg(test)]
@@ -435,13 +499,43 @@ mod tests {
 
     #[test]
     fn windows_roots_parse_and_sort() -> anyhow::Result<()> {
-        let r = parse_roots(&[r"d:\Shares\Timpex", r"C:\"])?;
+        let r = win(&[r"d:\Shares\Timpex", r"C:\"])?;
         assert_eq!(
-            r.iter()
+            r.as_paths()
+                .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
             vec![r"C:\".to_string(), r"D:\Shares\Timpex".to_string()]
         );
+        Ok(())
+    }
+
+    /// The Windows root rules, on every host.
+    fn win(paths: &[&str]) -> Result<Roots, RootError> {
+        parse_roots_in(paths, RootGrammar::Windows)
+    }
+
+    #[test]
+    fn labels_are_accepted_only_as_parsing_emits_them() -> anyhow::Result<()> {
+        let labels = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let ok = from_labels_in(&labels(&[r"C:\", r"D:\Shares"]), RootGrammar::Windows)?;
+        assert_eq!(ok.into_paths(), labels(&[r"C:\", r"D:\Shares"]));
+        let verbatim = hodd_vss::path::verbatim_disk_path(&wide(r"D:\Shares"))
+            .map(|v| String::from_utf16_lossy(&v))
+            .unwrap_or_default();
+        for (bad, why) in [
+            (labels(&[r"d:\Shares"]), "drive case"),
+            (labels(&[r"D:\Shares\"]), "trailing separator"),
+            (labels(&[verbatim.as_str()]), "verbatim prefix"),
+            (labels(&[r"D:\Shares", r"C:\"]), "order"),
+            (labels(&[r"C:\", r"C:\Users"]), "overlap"),
+            (labels(&["/data"]), "Unix root under Windows rules"),
+        ] {
+            assert!(from_labels_in(&bad, RootGrammar::Windows).is_err(), "{why}");
+        }
+        assert!(from_labels_in(&labels(&["/a/"]), RootGrammar::Unix).is_err());
+        assert!(from_labels_in(&labels(&["/a"]), RootGrammar::Unix).is_ok());
+        assert!(from_labels_in(&labels(&["/a\0b"]), RootGrammar::Unix).is_err());
         Ok(())
     }
 
@@ -589,9 +683,10 @@ mod tests {
 
     #[test]
     fn identical_roots_after_casing_correction_are_rejected_before_identity_lookup() {
-        let root = PathBuf::from(r"C:\Shares\missing");
+        // `canonical_roots` re-parses its respelled list, so two roots that collapse into
+        // one spelling never reach the identity lookup.
         assert!(matches!(
-            check_aliases(&[root.clone(), root]),
+            win(&[r"C:\Shares\missing", r"C:\Shares\missing"]),
             Err(RootError::Overlap(..))
         ));
     }
@@ -599,21 +694,21 @@ mod tests {
     #[test]
     fn overlaps_rejected() {
         assert!(matches!(
-            parse_roots(&[r"C:\", r"C:\Users"]),
+            win(&[r"C:\", r"C:\Users"]),
             Err(RootError::Overlap(..))
         ));
         assert!(matches!(
-            parse_roots(&[r"D:\a\b", r"d:\a"]),
+            win(&[r"D:\a\b", r"d:\a"]),
             Err(RootError::Overlap(..))
         ));
         assert!(matches!(
-            parse_roots(&[r"D:\a", r"D:\a\"]),
+            win(&[r"D:\a", r"D:\a\"]),
             Err(RootError::Overlap(..))
         ));
         // Components compare exactly (case-sensitive dirs stay distinct).
-        assert!(parse_roots(&[r"D:\a", r"D:\A"]).is_ok());
-        assert!(parse_roots(&[r"D:\ab", r"D:\a"]).is_ok());
-        assert!(parse_roots(&[r"C:\a", r"D:\a"]).is_ok());
+        assert!(win(&[r"D:\a", r"D:\A"]).is_ok());
+        assert!(win(&[r"D:\ab", r"D:\a"]).is_ok());
+        assert!(win(&[r"C:\a", r"D:\a"]).is_ok());
     }
 
     #[test]
@@ -625,9 +720,27 @@ mod tests {
             r"C:\a:stream",
             r"C:\CON",
         ] {
-            assert!(parse_roots(&[bad]).is_err(), "{bad}");
+            assert!(win(&[bad]).is_err(), "{bad}");
         }
         assert_eq!(parse_roots::<&str>(&[]), Err(RootError::Empty));
+    }
+
+    /// A Windows-shaped root on a Unix host would be walked as a relative file name.
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_hosts_refuse_windows_shaped_roots() {
+        for windows in [r"C:\", r"C:\data", r"D:\Shares\Timpex"] {
+            assert!(
+                matches!(
+                    parse_roots(&[windows]),
+                    Err(RootError::Invalid {
+                        source: PathError::Relative,
+                        ..
+                    })
+                ),
+                "{windows}"
+            );
+        }
     }
 
     fn id(i: u128) -> FileId {
@@ -679,12 +792,12 @@ mod tests {
         let direct = d.path().join("direct");
         std::os::unix::fs::symlink(data.join("sub"), &direct)?;
         assert!(matches!(
-            check_aliases(&[data.clone(), direct.clone()]),
+            check_aliases(&parse_roots(&[utf8(&data)?, utf8(&direct)?])?),
             Err(RootError::Alias(..))
         ));
         let sibling = data.join("sibling");
         std::fs::create_dir(&sibling)?;
-        assert!(check_aliases(&[direct, sibling])?.is_empty());
+        assert!(check_aliases(&parse_roots(&[utf8(&direct)?, utf8(&sibling)?])?)?.is_empty());
         let ok = parse_roots(&[utf8(&data.join("sub"))?, utf8(&d.path().join("missing"))?])?;
         let skipped = check_aliases(&ok)?;
         assert_eq!(skipped.len(), 1);
@@ -696,7 +809,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn unix_roots() -> anyhow::Result<()> {
-        let r = parse_roots(&["/b/", "/a/x"])?;
+        let r = parse_roots(&["/b/", "/a/x"])?.into_paths();
         assert_eq!(r, vec![PathBuf::from("/a/x"), PathBuf::from("/b")]);
         assert!(matches!(
             parse_roots(&["/a", "/a/b"]),
@@ -708,7 +821,10 @@ mod tests {
             parse_roots(&["/a/./b"]),
             Err(RootError::Dots("/a/./b".into()))
         );
-        assert_eq!(parse_roots(&["/a//b/"])?, vec![PathBuf::from("/a/b")]);
+        assert_eq!(
+            parse_roots(&["/a//b/"])?.into_paths(),
+            vec![PathBuf::from("/a/b")]
+        );
         assert!(parse_roots(&["/a/.git", "/a..b"]).is_ok());
         Ok(())
     }
@@ -720,7 +836,7 @@ mod tests {
             Err(RootError::Invalid { .. })
         ));
         assert_eq!(
-            parse_roots_in(&[r"d:\x"], RootGrammar::Windows)?,
+            parse_roots_in(&[r"d:\x"], RootGrammar::Windows)?.into_paths(),
             vec![PathBuf::from(r"D:\x")]
         );
         Ok(())

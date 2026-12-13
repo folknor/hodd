@@ -31,6 +31,7 @@ use hodd_repo::{
 
 use crate::excludes::ExcludeSet;
 use crate::resolve::{Resolved, Resolver};
+use crate::roots::Roots;
 use crate::sys::{self, FileId, Kind, Stat};
 #[cfg(any(windows, test))]
 use crate::winattrs::WindowsMetadataNote;
@@ -130,16 +131,16 @@ pub struct ShadowSource<R: Resolver> {
 
 #[derive(Debug)]
 struct Shared<R> {
-    roots: Vec<PathBuf>,
+    roots: Roots,
     resolver: R,
     excludes: ExcludeSet,
     notes: Notes,
 }
 
 impl<R: Resolver> ShadowSource<R> {
-    /// `roots` must come from [`crate::roots::parse_roots`] (sorted, non-overlapping).
+    /// The roots are walked in their order and declared as the snapshot's paths.
     #[must_use]
-    pub fn new(roots: Vec<PathBuf>, resolver: R, excludes: ExcludeSet) -> Self {
+    pub fn new(roots: Roots, resolver: R, excludes: ExcludeSet) -> Self {
         Self {
             shared: Arc::new(Shared {
                 roots,
@@ -160,10 +161,14 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
     type Open = BackupFile;
     type Iter = ShadowWalk<R>;
 
+    fn roots(&self) -> &[PathBuf] {
+        self.shared.roots.as_paths()
+    }
+
     fn entries(&self) -> Self::Iter {
         ShadowWalk {
             shared: Arc::clone(&self.shared),
-            roots: self.shared.roots.clone().into(),
+            roots: self.shared.roots.as_paths().to_vec().into(),
             stack: Vec::new(),
             sd: sys::SdPolicy::default(),
         }
@@ -639,23 +644,18 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     fn root(&mut self, original: PathBuf) -> Option<Item> {
+        // `Roots` admits only unprefixed drive-absolute paths on Windows.
         #[cfg(windows)]
-        if !original.is_absolute()
-            || !matches!(
-                original.components().next(),
-                Some(Component::Prefix(prefix))
-                    if matches!(prefix.kind(), std::path::Prefix::Disk(_))
-            )
-        {
-            return Some(failed(
-                &original,
-                io_error(
-                    &original,
-                    "validate archive path",
-                    io::Error::other("expected an unprefixed local drive-absolute path"),
+        debug_assert!(
+            original.is_absolute()
+                && matches!(
+                    original.components().next(),
+                    Some(Component::Prefix(prefix))
+                        if matches!(prefix.kind(), std::path::Prefix::Disk(_))
                 ),
-            ));
-        }
+            "root outside the Roots grammar: {}",
+            original.display()
+        );
         // A root that is itself a mount folder never needs its own stat before resolving:
         // VSS discovery refuses a root that is a reparse point, and the live resolver leaves
         // the path as is, so the stat below sees the mount point and `visit_stat`'s recall
@@ -815,7 +815,7 @@ mod tests {
                 recall: false,
             };
             let source = ShadowSource::new(
-                Vec::new(),
+                Roots::none(),
                 MountResolver(resolution),
                 ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
             );
@@ -877,7 +877,7 @@ mod tests {
             recall: true,
         };
         let source = ShadowSource::new(
-            Vec::new(),
+            Roots::none(),
             Crossing(shadow.clone()),
             ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
@@ -909,7 +909,7 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let st = sys::stat(&dir, &sys::SdPolicy::default())?;
         let source = ShadowSource::new(
-            Vec::new(),
+            Roots::none(),
             crate::LiveResolver,
             ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
@@ -941,7 +941,7 @@ mod tests {
         let file = fixture.path().join("file");
         std::fs::write(&file, b"file content")?;
         let source = ShadowSource::new(
-            Vec::new(),
+            Roots::none(),
             crate::LiveResolver,
             ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
         );
@@ -1001,33 +1001,29 @@ mod tests {
         Ok(())
     }
 
+    /// A walk can only start from `Roots`, which never holds a shadow, verbatim or UNC path,
+    /// whether configured or received as a label.
     #[cfg(windows)]
     #[test]
-    fn rejects_nonlogical_windows_roots_before_resolution() -> anyhow::Result<()> {
-        #[derive(Debug)]
-        struct MustNotResolve;
-
-        impl Resolver for MustNotResolve {
-            fn resolve(&self, _: &Path) -> Resolved {
-                panic!("invalid logical root reached the resolver");
-            }
-        }
-
-        let source = ShadowSource::new(
-            [
-                r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\dir",
-                r"\\?\C:\dir",
-                r"\\server\share\dir",
-            ]
-            .map(PathBuf::from)
-            .into(),
-            MustNotResolve,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
+    fn nonlogical_windows_roots_never_reach_the_walk() {
+        let shadow = format!(
+            r"{}HarddiskVolumeShadowCopy1\dir",
+            hodd_vss::path::SHADOW_DEVICE_NAMESPACE
         );
-        let entries: Vec<_> = source.entries().collect();
-        assert_eq!(entries.len(), 3);
-        assert!(entries.iter().all(Result::is_err));
-        Ok(())
+        let unc = r"\\server\share\dir".to_owned();
+        for root in [&shadow, &unc] {
+            assert!(Roots::parse(&[root]).is_err(), "{root}");
+            assert!(
+                Roots::from_labels(&[PathBuf::from(root)]).is_err(),
+                "{root}"
+            );
+        }
+        // A verbatim spelling parses (to `C:\dir`) but is never accepted as a label.
+        let verbatim =
+            hodd_vss::path::verbatim_disk_path(&r"C:\dir".encode_utf16().collect::<Vec<_>>())
+                .map(|w| String::from_utf16_lossy(&w))
+                .unwrap_or_default();
+        assert!(Roots::from_labels(&[PathBuf::from(verbatim)]).is_err());
     }
 
     #[test]

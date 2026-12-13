@@ -513,6 +513,11 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    /// The one root every test source declares.
+    static SRC: std::sync::LazyLock<[PathBuf; 1]> =
+        std::sync::LazyLock::new(|| [PathBuf::from("/src")]);
+
     use crate::{
         BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions,
         ReadBackend, Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions,
@@ -591,6 +596,10 @@ mod tests {
         type Open = Cursor<Vec<u8>>;
         type Iter =
             Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
 
         fn entries(&self) -> Self::Iter {
             let (len, distinct, pulled) = (self.len, self.distinct, self.pulled.clone());
@@ -686,7 +695,6 @@ mod tests {
             None,
             &src,
             snap,
-            &[PathBuf::from("/src")],
             &crate::diagnostics::Recorded::default(),
             None,
             widths,
@@ -723,6 +731,10 @@ mod tests {
         type Open = Cursor<Vec<u8>>;
         type Iter =
             Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
 
         fn entries(&self) -> Self::Iter {
             let files = self.0.clone();
@@ -762,7 +774,6 @@ mod tests {
                 None,
                 &src,
                 SnapshotOptions::default().to_snapshot().unwrap(),
-                &[PathBuf::from("/src")],
                 &diagnostics,
             )
             .unwrap();
@@ -833,6 +844,10 @@ mod tests {
         type Iter =
             Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
 
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
+
         fn entries(&self) -> Self::Iter {
             let files = self.0.clone();
             Box::new(files.into_iter().enumerate().map(|(i, open)| {
@@ -880,7 +895,6 @@ mod tests {
             None,
             &src,
             SnapshotOptions::default().to_snapshot()?,
-            &[PathBuf::from("/src")],
             &diagnostics,
         )?;
         assert_eq!(snap.summary.as_ref().map(|s| s.error_count), Some(2));
@@ -903,7 +917,6 @@ mod tests {
     fn a_file_without_a_reader_stops_the_backup() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let repo = new_repo(&dir);
-        let paths = [PathBuf::from("/src")];
         let opts = BackupOptions::default();
         let diagnostics = crate::diagnostics::Recorded::default();
         let bytes = || Some(Opener::Bytes(b"abc".to_vec()));
@@ -913,7 +926,6 @@ mod tests {
                 None,
                 &ScriptedSource(vec![bytes(), None]),
                 SnapshotOptions::default().to_snapshot()?,
-                &paths,
                 &diagnostics,
             )
             .unwrap_err();
@@ -924,7 +936,6 @@ mod tests {
             None,
             &ScriptedSource(vec![bytes(), bytes()]),
             SnapshotOptions::default().to_snapshot()?,
-            &paths,
             &diagnostics,
         )?;
         let repo = Repository::new(
@@ -939,7 +950,6 @@ mod tests {
                 Some(&parent),
                 &ScriptedSource(vec![bytes(), None]),
                 SnapshotOptions::default().to_snapshot()?,
-                &paths,
                 &diagnostics,
             )
             .unwrap_err();
@@ -978,7 +988,6 @@ mod tests {
             pulled: Arc::new(AtomicUsize::new(0)),
             failed: Arc::new(AtomicUsize::new(1)),
         };
-        let paths = [PathBuf::from("/src")];
         let opts = BackupOptions::default();
         let first = repo
             .archive(
@@ -986,7 +995,6 @@ mod tests {
                 None,
                 &source(),
                 SnapshotOptions::default().to_snapshot().unwrap(),
-                &paths,
                 &crate::diagnostics::Recorded::default(),
             )
             .unwrap();
@@ -1015,7 +1023,6 @@ mod tests {
                 Some(&first),
                 &source(),
                 SnapshotOptions::default().to_snapshot().unwrap(),
-                &paths,
                 &crate::diagnostics::Recorded::default(),
             )
             .unwrap();

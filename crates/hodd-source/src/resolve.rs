@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hodd_vss::path::{Resolution, ShadowMap};
+use hodd_vss::path::{Resolution, ShadowMap, walker_depth};
 
 /// The answer of a [`Resolver`] for one original directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +89,10 @@ impl Resolver for ShadowMap {
                 reason: format!("{reason:?} at {}", from_wide(&mount).display()),
                 // `mount` is the original spelled from the registered root plus the
                 // consumed names, so it can differ from `original` in drive-letter case
-                // only; equal depth means the block sits at `original` itself.
-                at_entry: depth(&mount) == depth(&wide),
+                // only; equal depth, counted by the split `resolve` itself used, means the
+                // block sits at `original` itself.
+                at_entry: walker_depth(&mount).is_some()
+                    && walker_depth(&mount) == walker_depth(&wide),
             },
             Ok(Resolution::Outside) => Resolved::Outside,
             // A path the map cannot parse names no edge, so it is no evidence of a block at
@@ -101,15 +103,6 @@ impl Resolver for ShadowMap {
             },
         }
     }
-}
-
-/// Number of names in a drive-absolute Windows path (`C:\` is 1, `C:\a\b` is 3), on every
-/// host: hodd-vss's paths are Windows-spelled even where tests run on Unix. The `?` of a
-/// verbatim prefix, which `ShadowMap::resolve` accepts and drops, is not a name.
-fn depth(w: &[u16]) -> usize {
-    w.split(|&c| c == u16::from(b'\\'))
-        .filter(|s| !s.is_empty() && *s != [u16::from(b'?')])
-        .count()
 }
 
 /// UTF-16 of a path, as hodd-vss's portable path code wants it.
@@ -143,6 +136,7 @@ fn from_wide(w: &[u16]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hodd_vss::path::SHADOW_DEVICE_NAMESPACE;
 
     #[test]
     fn live_resolver_is_identity_off_windows() {
@@ -158,33 +152,7 @@ mod tests {
     /// because `M` is an ordinary directory in the snapshot) is not blocked at its own entry.
     #[test]
     fn shadow_map_block_is_at_the_edge_only() -> anyhow::Result<()> {
-        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        let map: ShadowMap = serde_json::from_value(serde_json::json!({
-            "roots": [{
-                "drive": u16::from(b'C'),
-                "original": [w("Data")],
-                "volume": 0,
-                "rel": [w("Data")],
-            }],
-            "volumes": [
-                {
-                    "name": w("volume1"),
-                    "device": w(r"shadow1\"),
-                    "skip_reason": "VolumeSkipped",
-                    "mounts": [{
-                        "folder": [w("Data"), w("M")],
-                        "child": 1,
-                        "state": {"Blocked": "MountChanged"},
-                    }],
-                },
-                {
-                    "name": w("volume2"),
-                    "device": w(r"shadow2\"),
-                    "skip_reason": "VolumeSkipped",
-                    "mounts": [],
-                },
-            ],
-        }))?;
+        let map = map(&serde_json::json!({"Blocked": "MountChanged"}))?;
         assert!(matches!(
             Resolver::resolve(&map, Path::new(r"c:\Data\M")),
             Resolved::Blocked { at_entry: true, .. }
@@ -196,13 +164,74 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
+        // Not under the edge: read from the parent shadow, the odd name kept.
+        assert_eq!(
             Resolver::resolve(&map, Path::new(r"C:\Data\odd.\J")),
+            Resolved::Read(from_wide(&w(&format!(r"{}Data\odd.\J", device(1)))))
+        );
+        // A refused path names no edge.
+        assert!(matches!(
+            Resolver::resolve(&map, Path::new(r"C:\Data\..\J")),
             Resolved::Blocked {
                 at_entry: false,
                 ..
             }
         ));
+        Ok(())
+    }
+
+    fn device(n: u32) -> String {
+        format!(r"{SHADOW_DEVICE_NAMESPACE}HarddiskVolumeShadowCopy{n}\")
+    }
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    /// Root `C:\Data` on volume 0, with an edge at `Data\<folder>` to volume 1 in `state`.
+    fn map_with(folder: &[&str], state: &serde_json::Value) -> anyhow::Result<ShadowMap> {
+        let mut edge = vec![w("Data")];
+        edge.extend(folder.iter().map(|c| w(c)));
+        Ok(serde_json::from_value(serde_json::json!({
+            "roots": [{
+                "drive": u16::from(b'C'),
+                "original": [w("Data")],
+                "volume": 0,
+                "rel": [w("Data")],
+            }],
+            "volumes": [
+                {
+                    "name": w("volume1"),
+                    "device": w(&device(1)),
+                    "skip_reason": "VolumeSkipped",
+                    "mounts": [{
+                        "folder": edge,
+                        "child": 1,
+                        "state": state,
+                    }],
+                },
+                {
+                    "name": w("volume2"),
+                    "device": w(&device(2)),
+                    "skip_reason": "VolumeSkipped",
+                    "mounts": [],
+                },
+            ],
+        }))?)
+    }
+
+    fn map(state: &serde_json::Value) -> anyhow::Result<ShadowMap> {
+        map_with(&["M"], state)
+    }
+
+    /// A planned mount below a name the root grammar refuses is crossed into its volume.
+    #[test]
+    fn mount_below_an_odd_name_is_crossed() -> anyhow::Result<()> {
+        let map = map_with(&["odd.", "M"], &serde_json::json!("Crossable"))?;
+        assert_eq!(
+            Resolver::resolve(&map, Path::new(r"C:\Data\odd.\M\x")),
+            Resolved::Read(from_wide(&w(&format!("{}x", device(2)))))
+        );
         Ok(())
     }
 

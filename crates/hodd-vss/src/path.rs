@@ -1,6 +1,13 @@
 //! Original-path parsing and translation into shadow device paths. Portable.
 //!
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
+//!
+//! This module is hodd's one Windows path grammar: the root grammar (`parse`), the lenient
+//! walker split, drive and verbatim helpers, NT and volume-GUID names, the shadow device
+//! shape. It stays in this crate rather than a separate path crate: hodd-source needs
+//! `ShadowMap` from here in any case, so a split would not drop that dependency, and the
+//! repository's long-path rename needs disk and UNC destinations, which this grammar
+//! (refusing UNC by design) would not serve.
 
 use std::fmt;
 
@@ -179,7 +186,193 @@ pub fn verbatim_disk_path(path: &[u16]) -> Option<Vec<u16>> {
     }
 }
 
-/// Parses a caller-supplied source root or walker path.
+/// Splits a drive-absolute path into its drive (`C:`) and the rest, which starts with the
+/// separator and keeps any trailing one. `None` unless the path is drive-absolute.
+#[must_use]
+pub fn split_drive_absolute(path: &str) -> Option<(&str, &str)> {
+    // The drive letter and colon are ASCII, so byte 2 is a character boundary.
+    is_drive_absolute(path.as_bytes()).then(|| path.split_at(2))
+}
+
+/// Whether `path` is exactly a drive (`C:`), with nothing after the colon.
+#[must_use]
+pub fn is_drive<T: Copy + Into<u16>>(path: &[T]) -> bool {
+    path.len() == 2 && has_drive_prefix(path)
+}
+
+/// Appends one component to a path, with a separator unless the path already ends in one
+/// (a drive root `C:\`).
+pub fn push_component(path: &mut Vec<u16>, component: &[u16]) {
+    if !path.is_empty() && path.last() != Some(&BACKSLASH) {
+        path.push(BACKSLASH);
+    }
+    path.extend_from_slice(component);
+}
+
+/// The NT object-manager prefix of a reparse point's substitute name.
+const NT_PREFIX: &[u16] = &[BACKSLASH, b'?' as u16, b'?' as u16, BACKSLASH];
+
+/// The substitute name without its NT object-manager prefix, if it has one.
+#[must_use]
+pub fn strip_nt_prefix(name: &[u16]) -> Option<&[u16]> {
+    name.strip_prefix(NT_PREFIX)
+}
+
+/// The length of `prefix` + `Volume{GUID}` at the start of `p` (the GUID in its 36-character
+/// hyphenated form, hex digits in either case), or `None`. Works on UTF-16 units, so an
+/// unpaired surrogate anywhere is simply not a GUID name.
+fn volume_name_len(p: &[u16], prefix: &[u16]) -> Option<usize> {
+    const GUID_LEN: usize = 36;
+    let rest = p.strip_prefix(prefix)?;
+    if !starts_with_ascii_ci(rest, "Volume{") {
+        return None;
+    }
+    let open = prefix.len() + "Volume{".len();
+    let guid = p.get(open..open + GUID_LEN)?;
+    let valid_guid = guid.iter().enumerate().all(|(i, &c)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            c == u16::from(b'-')
+        } else {
+            u8::try_from(c).is_ok_and(|c| c.is_ascii_hexdigit())
+        }
+    });
+    (valid_guid && p.get(open + GUID_LEN) == Some(&u16::from(b'}'))).then_some(open + GUID_LEN + 1)
+}
+
+/// Whether a mount point's substitute name is a volume root in the NT namespace
+/// (`\??\Volume{GUID}` with zero or one final separator), the target of a volume mount
+/// folder rather than of a directory junction.
+#[must_use]
+pub fn is_nt_volume_root(name: &[u16]) -> bool {
+    volume_name_len(name, NT_PREFIX).is_some_and(|end| match &name[end..] {
+        [] => true,
+        [c] => *c == BACKSLASH,
+        _ => false,
+    })
+}
+
+const GLOBALROOT_DEVICE: &str = r"GLOBALROOT\Device\";
+
+/// The namespace every shadow device base ([`is_shadow_device`]) starts with; the device
+/// name and one separator follow.
+pub const SHADOW_DEVICE_NAMESPACE: &str = r"\\?\GLOBALROOT\Device\";
+
+/// A component the shadow map may store or compare: non-empty, not `.` or `..`, and free
+/// of separators, colons and NUL, so the component the mapper compares is the one the OS
+/// opens.
+fn is_map_component(c: &[u16]) -> bool {
+    !c.is_empty()
+        && c != [DOT]
+        && c != [DOT, DOT]
+        && !c
+            .iter()
+            .any(|&ch| ch == 0 || ch == BACKSLASH || ch == SLASH || ch == COLON)
+}
+
+/// Whether `device` is a shadow device base as the map stores it: the verbatim
+/// `GLOBALROOT\Device\` namespace, one device name, one trailing separator. The device
+/// name is the provider's; no basename is assumed.
+#[must_use]
+pub fn is_shadow_device(device: &[u16]) -> bool {
+    device.last() == Some(&BACKSLASH)
+        && matches!(classify_shadow_path(device), ShadowPath::Shadow { device_len } if device_len == device.len())
+}
+
+/// How [`classify_shadow_path`] sees a read path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowPath {
+    /// Not in the `GLOBALROOT` namespace: a live read.
+    Live,
+    /// A shadow device path; the first `device_len` units are the device base, including
+    /// its trailing separator when the path has one.
+    Shadow { device_len: usize },
+    /// In the `GLOBALROOT` namespace but not a well-formed device path. Never a live read.
+    Malformed,
+}
+
+/// Classifies a read path the way the resolver produces them: a shadow read is
+/// [`is_shadow_device`]'s base followed by components, anything outside `GLOBALROOT` is
+/// live, and a `GLOBALROOT` path of any other shape is malformed, never live.
+#[must_use]
+pub fn classify_shadow_path(path: &[u16]) -> ShadowPath {
+    let Some(rest) = path.strip_prefix(VERBATIM_PREFIX) else {
+        return ShadowPath::Live;
+    };
+    if !starts_with_ascii_ci(rest, "GLOBALROOT") {
+        return ShadowPath::Live;
+    }
+    if !starts_with_ascii_ci(rest, GLOBALROOT_DEVICE) {
+        return ShadowPath::Malformed;
+    }
+    let name_start = VERBATIM_PREFIX.len() + GLOBALROOT_DEVICE.len();
+    let tail = &path[name_start..];
+    let name_len = tail
+        .iter()
+        .position(|&c| c == BACKSLASH)
+        .unwrap_or(tail.len());
+    if !is_map_component(&tail[..name_len]) {
+        return ShadowPath::Malformed;
+    }
+    let device_len = (name_start + name_len + 1).min(path.len());
+    let suffix = &path[device_len..];
+    if !suffix.is_empty() && !suffix.split(|&c| c == BACKSLASH).all(is_map_component) {
+        return ShadowPath::Malformed;
+    }
+    ShadowPath::Shadow { device_len }
+}
+
+/// The lenient split [`ShadowMap::resolve`] applies to walker paths: drive-absolute (or
+/// verbatim drive-absolute), separator-split, components kept literal. Names the walker
+/// enumerated may be anything NTFS stores (`aux.c`, `odd.`, a trailing space), since a
+/// shadow read goes through `GLOBALROOT` and never through Win32 name parsing; only what
+/// would change the component boundaries is refused. One trailing separator is accepted.
+fn split_walker_path(p: &[u16]) -> Result<(u16, Vec<Vec<u16>>), PathError> {
+    let rest = p.strip_prefix(VERBATIM_PREFIX).unwrap_or(p);
+    if !is_drive_absolute(rest) {
+        // The strict grammar names why.
+        return parse(p).and(Err(PathError::Relative));
+    }
+    let drive = ascii_upper(rest[0]);
+    let tail = &rest[3..];
+    let mut components = Vec::new();
+    if !tail.is_empty() {
+        let parts: Vec<&[u16]> = tail.split(|&c| c == BACKSLASH).collect();
+        let last = parts.len() - 1;
+        for (i, part) in parts.into_iter().enumerate() {
+            if part.is_empty() {
+                if i == last && i > 0 {
+                    break;
+                }
+                return Err(PathError::EmptyComponent);
+            }
+            if part == [DOT] || part == [DOT, DOT] {
+                return Err(PathError::DotComponent);
+            }
+            if part.contains(&0) {
+                return Err(PathError::Nul);
+            }
+            if part.contains(&SLASH) {
+                return Err(PathError::ForwardSlash);
+            }
+            if part.contains(&COLON) {
+                return Err(PathError::Stream);
+            }
+            components.push(part.to_vec());
+        }
+    }
+    Ok((drive, components))
+}
+
+/// The number of components below the drive root of a walker path as
+/// [`ShadowMap::resolve`] splits it (`C:\` is 0), or `None` where it refuses the path.
+#[must_use]
+pub fn walker_depth(p: &[u16]) -> Option<usize> {
+    split_walker_path(p)
+        .ok()
+        .map(|(_, components)| components.len())
+}
+
+/// Parses a caller-supplied source root.
 pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
     if p.is_empty() {
         return Err(PathError::Empty);
@@ -241,7 +434,9 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
 
 // Win32 also recognizes CONIN$/CONOUT$ and superscript COM/LPT digits as DOS devices. We do
 // not reject them: source opens use `\\?\` and shadow results use `\\?\GLOBALROOT`, which
-// bypass Win32's DOS-device path parsing.
+// bypass Win32's DOS-device path parsing. The same holds for the names in this list, which
+// is why only configured paths are refused for them: walker paths reach the shadow map
+// through `split_walker_path`, which keeps them.
 const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
 
 fn check_component(c: &[u16]) -> Result<(), PathError> {
@@ -259,8 +454,18 @@ fn check_component(c: &[u16]) -> Result<(), PathError> {
     if matches!(c.last(), Some(&DOT) | Some(&SPACE)) {
         return Err(PathError::TrailingDotOrSpace);
     }
-    // Reject common DOS device spellings. Root opens use verbatim paths and
-    // shadow paths use GLOBALROOT, so this need not emulate all DOS parsing.
+    if is_reserved_name(c) {
+        return Err(PathError::ReservedName);
+    }
+    Ok(())
+}
+
+/// Whether a name is one of the common DOS device spellings (`CON`, `aux.c`, `COM1.log`,
+/// ...), compared ignoring ASCII case on the stem before the first dot, trailing spaces
+/// trimmed. Root opens use verbatim paths and shadow paths use GLOBALROOT, so this need not
+/// emulate all DOS parsing.
+#[must_use]
+pub fn is_reserved_name(c: &[u16]) -> bool {
     let stem_end = c.iter().position(|&ch| ch == DOT).unwrap_or(c.len());
     let stem = &c[..stem_end];
     let stem_trimmed = {
@@ -277,10 +482,7 @@ fn check_component(c: &[u16]) -> Result<(), PathError> {
     let reserved_numbered = stem_trimmed.len() == 4
         && (starts_with_ascii_ci(stem_trimmed, "COM") || starts_with_ascii_ci(stem_trimmed, "LPT"))
         && (u16::from(b'0')..=u16::from(b'9')).contains(&stem_trimmed[3]);
-    if reserved_plain || reserved_numbered {
-        return Err(PathError::ReservedName);
-    }
-    Ok(())
+    reserved_plain || reserved_numbered
 }
 
 /// Why a subtree may not be read through the shadow.
@@ -573,22 +775,24 @@ impl ShadowMap {
             if !(u16::from(b'A')..=u16::from(b'Z')).contains(&r.drive) {
                 return Err(format!("root {i}: drive is not an upper-case letter"));
             }
-            if r.original.iter().chain(&r.rel).any(Vec::is_empty) {
-                return Err(format!("root {i}: empty path component"));
+            if !r.original.iter().chain(&r.rel).all(|c| is_map_component(c)) {
+                return Err(format!("root {i}: invalid path component"));
             }
         }
         for (i, v) in self.volumes.iter().enumerate() {
             if let Some(d) = &v.device
-                && (d.last() != Some(&BACKSLASH) || d.ends_with(&[BACKSLASH, BACKSLASH]))
+                && !is_shadow_device(d)
             {
-                return Err(format!("volume {i}: device must end in exactly one `\\`"));
+                return Err(format!(
+                    "volume {i}: device must be a GLOBALROOT device with one trailing `\\`"
+                ));
             }
             for (j, e) in v.mounts.iter().enumerate() {
                 if e.child >= n {
                     return Err(format!("volume {i} mount {j}: child index out of range"));
                 }
-                if e.folder.is_empty() || e.folder.iter().any(Vec::is_empty) {
-                    return Err(format!("volume {i} mount {j}: empty folder"));
+                if e.folder.is_empty() || !e.folder.iter().all(|c| is_map_component(c)) {
+                    return Err(format!("volume {i} mount {j}: empty or invalid folder"));
                 }
                 if let Some(k) = v.mounts[..j].iter().position(|o| {
                     o.folder.starts_with(&e.folder) || e.folder.starts_with(&o.folder)
@@ -623,12 +827,16 @@ impl ShadowMap {
     /// diverge only when an ancestor is renamed between planning and the snapshot. The mount
     /// then misses and the walker records it as a link with a warning. Repairing that is a
     /// re-spelling from the shadow (or rediscovery), not a looser match.
+    ///
+    /// `original` is split leniently (`split_walker_path`): enumerated names that the root
+    /// grammar refuses (`aux.c`, `odd.`) are compared as they are, so a mount below one is
+    /// still crossed.
     pub fn resolve(&self, original: &[u16]) -> Result<Resolution, PathError> {
-        let p = parse(original)?;
-        let comps = p.components();
-        // Longest matching root: drive letter ASCII-folded (parse upper-cases it), other
+        let (drive, comps) = split_walker_path(original)?;
+        let comps = &comps[..];
+        // Longest matching root: drive letter ASCII-folded (the split upper-cases it), other
         // components exact.
-        let Some(root) = self.select_root(p.drive(), comps) else {
+        let Some(root) = self.select_root(drive, comps) else {
             return Ok(Resolution::Outside);
         };
         let root = &self.roots[root];
@@ -807,12 +1015,10 @@ pub fn parse_reparse_link(buf: &[u8]) -> Option<ReparseLink> {
 /// `\\?\Volume{g}\` → `\??\Volume{g}\`, the substitute-name spelling of a mount point.
 #[cfg(any(windows, test))]
 pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
-    let mut out = win32.to_vec();
-    if out.starts_with(VERBATIM_PREFIX) {
-        out[1] = u16::from(b'?');
-        out[2] = u16::from(b'?');
+    match win32.strip_prefix(VERBATIM_PREFIX) {
+        Some(rest) => [NT_PREFIX, rest].concat(),
+        None => win32.to_vec(),
     }
-    out
 }
 
 #[cfg(any(windows, test))]
@@ -823,28 +1029,12 @@ pub(crate) fn wide_eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
 /// `\\?\Volume{g}\a\b` → (`\\?\Volume{g}\`, [a, b]).
 #[cfg(any(windows, test))]
 pub(crate) fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> {
-    const GUID_LEN: usize = 36;
-    let prefix = r"\\?\Volume{";
-    if !starts_with_ascii_ci(p, prefix) {
-        return None;
-    }
-    let close = prefix.len() + GUID_LEN;
-    let guid = p.get(prefix.len()..close)?;
-    let valid_guid = guid.iter().enumerate().all(|(i, &c)| {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            c == u16::from(b'-')
-        } else {
-            u8::try_from(c).is_ok_and(|c| c.is_ascii_hexdigit())
-        }
-    });
-    if !valid_guid || p.get(close) != Some(&u16::from(b'}')) {
-        return None;
-    }
-    let rest = &p[close + 1..];
+    let end = volume_name_len(p, VERBATIM_PREFIX)?;
+    let rest = &p[end..];
     if !rest.is_empty() && !rest.starts_with(&[BACKSLASH]) {
         return None;
     }
-    let mut volume = p[..=close].to_vec();
+    let mut volume = p[..end].to_vec();
     volume.push(BACKSLASH);
     Some((volume, split_components(rest)))
 }
@@ -1122,6 +1312,110 @@ mod tests {
         sib.folder = vec![w("Data"), w("m10")];
         ok.volumes[0].mounts.push(sib);
         assert_eq!(ok.validate(), Ok(()));
+        // Devices outside the GLOBALROOT device namespace, or with a second level.
+        for device in [
+            r"shadow1\",
+            r"\\?\GLOBALROOT\Device\",
+            r"\\?\GLOBALROOT\Device\X\Y\",
+            r"\\?\GLOBALROOT\X\",
+            r"\\?\C:\X\",
+        ] {
+            let mut bad = ok.clone();
+            bad.volumes[0].device = Some(w(device));
+            assert!(bad.validate().is_err(), "{device}");
+        }
+        // Components that would split or escape differently when opened.
+        for component in ["a:b", r"a\b", "..", "a/b"] {
+            let mut bad = ok.clone();
+            bad.roots[0].rel.push(w(component));
+            assert!(bad.validate().is_err(), "{component}");
+            let mut bad = ok.clone();
+            bad.volumes[0].mounts[0].folder.push(w(component));
+            assert!(bad.validate().is_err(), "{component}");
+        }
+    }
+
+    #[test]
+    fn shadow_paths_are_classified_by_the_device_shape() {
+        let device = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7\";
+        assert!(is_shadow_device(&w(device)));
+        assert!(is_shadow_device(&w(r"\\?\globalroot\device\AnyProvider9\")));
+        assert_eq!(
+            classify_shadow_path(&w(&format!(r"{device}Data\x"))),
+            ShadowPath::Shadow {
+                device_len: device.len()
+            }
+        );
+        // A crossed mount's target resolves to the bare device base.
+        assert_eq!(
+            classify_shadow_path(&w(device)),
+            ShadowPath::Shadow {
+                device_len: device.len()
+            }
+        );
+        for live in [r"C:\Data", r"\\?\C:\Data", r"\\?\UNC\s\x"] {
+            assert_eq!(classify_shadow_path(&w(live)), ShadowPath::Live, "{live}");
+        }
+        for malformed in [
+            r"\\?\GLOBALROOT\Other\X\a",
+            r"\\?\GLOBALROOT\Device\\a",
+            r"\\?\GLOBALROOT\Device\X\..\a",
+            r"\\?\GLOBALROOT\Device\X\a:b",
+        ] {
+            assert_eq!(
+                classify_shadow_path(&w(malformed)),
+                ShadowPath::Malformed,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn grammar_helpers() {
+        assert_eq!(split_drive_absolute(r"D:\Win\"), Some(("D:", r"\Win\")));
+        assert_eq!(split_drive_absolute("D:Win"), None);
+        assert!(is_drive(b"c:".as_slice()));
+        assert!(!is_drive(br"c:\".as_slice()));
+        let mut p = w(r"C:\");
+        push_component(&mut p, &w("a"));
+        push_component(&mut p, &w("b"));
+        assert_eq!(p, w(r"C:\a\b"));
+        assert!(is_reserved_name(&w("aux.c")));
+        assert!(!is_reserved_name(&w("auxc")));
+        let root = r"\??\Volume{11111111-0000-0000-0000-00000000000a}";
+        assert!(is_nt_volume_root(&w(root)));
+        assert!(is_nt_volume_root(&w(&format!(r"{root}\"))));
+        assert!(!is_nt_volume_root(&w(&format!(r"{root}\x"))));
+        assert!(!is_nt_volume_root(&w(&root.replace("??", "?\\"))));
+        assert_eq!(strip_nt_prefix(&w(r"\??\C:\x")), Some(&w(r"C:\x")[..]));
+    }
+
+    /// A mount below a directory name the root grammar refuses is still crossed: walker
+    /// names are compared, never handed to Win32 name parsing.
+    #[test]
+    fn resolve_crosses_mounts_below_names_the_root_grammar_refuses() {
+        for name in ["odd.", "aux.c", "trail ", "COM1.log"] {
+            let mut topo = FakeTopo::default();
+            topo.mount(V1, &format!(r"Data\{name}\m1\"), V2);
+            let m = map(
+                &mut topo,
+                &[(r"C:\Data", V1, "Data")],
+                MountPolicy::Include,
+                UnsupportedVolume::Fail,
+            );
+            let device = dev(1)
+                .map(|d| String::from_utf16_lossy(&d))
+                .unwrap_or_default();
+            assert_eq!(
+                res(&m, &format!(r"C:\Data\{name}\m1\x")),
+                shadow(&format!("{device}x")),
+                "{name}"
+            );
+        }
+        for bad in [r"C:\Data\..\x", r"C:\Data\a:b", r"C:\Data\\x", "Data"] {
+            assert!(ShadowMap::default().resolve(&w(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(walker_depth(&w(r"C:\Data\odd.\")), Some(2));
     }
 
     #[cfg(feature = "serde")]

@@ -1,6 +1,9 @@
 //! Reparse point classification and `REPARSE_DATA_BUFFER` parsing. Pure code, tested on Linux.
 
-use hodd_vss::path::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, parse_reparse_link};
+use hodd_vss::path::{
+    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, is_nt_volume_root, parse_reparse_link,
+    strip_nt_prefix,
+};
 
 /// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
 const CLOUD_MASK: u32 = 0xFFFF_0FFF;
@@ -131,16 +134,10 @@ pub struct Link {
 #[must_use]
 pub fn parse_link(buf: &[u8]) -> Option<Link> {
     let link = parse_reparse_link(buf)?;
-    let is_volume_mount = link.symlink_flags.is_none() && is_volume_root(&link.substitute_name);
+    let is_volume_mount = link.symlink_flags.is_none() && is_nt_volume_root(&link.substitute_name);
     let sub = link.substitute_name;
-    let prefix = [
-        u16::from(b'\\'),
-        u16::from(b'?'),
-        u16::from(b'?'),
-        u16::from(b'\\'),
-    ];
     let target = if link.print_name.is_empty() {
-        match sub.strip_prefix(&prefix) {
+        match strip_nt_prefix(&sub) {
             Some(target) => target.to_vec(),
             None => sub,
         }
@@ -151,28 +148,6 @@ pub fn parse_link(buf: &[u8]) -> Option<Link> {
         target,
         is_volume_mount,
     })
-}
-
-fn is_volume_root(substitute: &[u16]) -> bool {
-    const PREFIX: &str = r"\??\Volume{";
-    let Ok(name) = String::from_utf16(substitute) else {
-        return false;
-    };
-    let Some((prefix, rest)) = name.split_at_checked(PREFIX.len()) else {
-        return false;
-    };
-    let Some((guid, suffix)) = rest.as_bytes().split_at_checked(36) else {
-        return false;
-    };
-    prefix.eq_ignore_ascii_case(PREFIX)
-        && matches!(suffix, b"}" | b"}\\")
-        && guid.iter().enumerate().all(|(i, &c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
 }
 
 #[cfg(test)]
