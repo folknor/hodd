@@ -277,7 +277,14 @@ pub(super) fn run(
             return;
         }
     };
-    let (mut session, created) = match requester::create(roots, opts, budget, warnings) {
+    let (mut session, created) = match requester::create(
+        roots,
+        opts,
+        budget,
+        warnings,
+        #[cfg(all(test, feature = "fault-injection"))]
+        None,
+    ) {
         Ok(ok) => ok,
         Err(e) => {
             let _ = ready.send(Ready(Some(Err(e))));

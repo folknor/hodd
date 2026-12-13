@@ -309,6 +309,7 @@ try {
         Stop-Transcript | Out-Null
         Compress-Archive -LiteralPath $logs -DestinationPath $zip
         Write-Host "Diagnostic zip $zip"
+        Write-Warning 'Review the diagnostic zip before sharing. Status and events can contain host labels and sensitive paths.'
     }
 }
 if ($script:failed) { exit 1 }

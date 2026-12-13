@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use crate::{
     backend::{FILE_ID_MISMATCH, FILE_TOO_LARGE, FileType, ReadBackend},
     crypto::{
-        CryptoKey, MAC_LEN, NONCE_LEN,
-        aespoly1305::{Key, framing_problem, secret::Secret},
+        CryptoKey, MAC_LEN, NONCE_LEN, Secret,
+        aespoly1305::{Key, framing_problem},
     },
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -223,7 +223,7 @@ impl KeyFile {
         let Ok(plain) = plain else {
             return Ok(Unwrapped::Rejected);
         };
-        let master = serde_json::from_slice::<MasterKey>(&plain);
+        let master = serde_json::from_slice::<KeyFilePayload>(&plain);
         drop(plain);
         let master = match master {
             Ok(master) => master.key(),
@@ -278,7 +278,7 @@ impl KeyFile {
         let (encrypt, k, r) = key.to_keys();
         let data = seal_master_key(
             &wrapping_key,
-            &MasterKey {
+            &KeyFilePayload {
                 encrypt,
                 mac: Mac { k, r },
             },
@@ -346,7 +346,7 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>, T: From<Zeroizing<Vec<u8
 
 fn seal_master_key(
     wrapping_key: &Key,
-    master: &MasterKey<impl AsRef<[u8]>>,
+    master: &KeyFilePayload<impl AsRef<[u8]>>,
 ) -> RusticResult<Vec<u8>> {
     // The compact JSON has 36 structural bytes and at most 92 bytes of base64
     // for a 32-byte encryption key and two 16-byte MAC keys.
@@ -368,100 +368,55 @@ fn seal_master_key(
     Ok(mem::take(&mut *framed))
 }
 
-/// The mac of a [`Key`]
-///
-/// This is used to verify the integrity of the key
+/// Poly1305-AES fields of the encrypted key-file JSON.
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "T: AsRef<[u8]>",
     deserialize = "T: From<Zeroizing<Vec<u8>>>"
 ))]
-pub struct Mac<T = Secret<Zeroizing<Vec<u8>>>> {
-    /// The key used for the mac
+struct Mac<T = Secret<Zeroizing<Vec<u8>>>> {
     #[serde(
         serialize_with = "serialize_secret",
         deserialize_with = "deserialize_secret"
     )]
-    pub k: T,
-
-    /// The random value used for the mac
+    k: T,
     #[serde(
         serialize_with = "serialize_secret",
         deserialize_with = "deserialize_secret"
     )]
-    pub r: T,
+    r: T,
 }
 
-impl<T> fmt::Debug for Mac<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Mac([redacted])")
-    }
-}
-
-/// The master key of a [`Key`]
-///
-/// This is used to encrypt the key
+/// Decrypted key-file JSON, with borrowed fields for writing and wiped buffers for reading.
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "T: AsRef<[u8]>",
     deserialize = "T: From<Zeroizing<Vec<u8>>>"
 ))]
-pub struct MasterKey<T = Secret<Zeroizing<Vec<u8>>>> {
-    /// The mac of the key
-    pub mac: Mac<T>,
-    /// The encrypted key
+struct KeyFilePayload<T = Secret<Zeroizing<Vec<u8>>>> {
+    mac: Mac<T>,
     #[serde(
         serialize_with = "serialize_secret",
         deserialize_with = "deserialize_secret"
     )]
-    pub encrypt: T,
+    encrypt: T,
 }
 
-impl<T> fmt::Debug for MasterKey<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("MasterKey([redacted])")
-    }
-}
-
-impl MasterKey {
-    /// Create a random [`MasterKey`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operating system cannot provide entropy.
-    pub fn new() -> RusticResult<Self> {
-        let key = Key::new()?;
-        let (encrypt, k, r) = key.to_keys();
-        Ok(Self {
-            encrypt: Secret(Zeroizing::new(encrypt.to_vec())),
-            mac: Mac {
-                k: Secret(Zeroizing::new(k.to_vec())),
-                r: Secret(Zeroizing::new(r.to_vec())),
-            },
-        })
-    }
-
-    /// Get the [`Key`] from the [`MasterKey`], or why it is not a valid key: its parts
-    /// must be 32, 16 and 16 bytes, and none all zero (restic's validity rule).
-    pub(crate) fn key(&self) -> Result<Key, String> {
-        let parts = [
-            ("encryption key", self.encrypt.as_ref(), 32),
-            ("MAC k", self.mac.k.as_ref(), 16),
-            ("MAC r", self.mac.r.as_ref(), 16),
-        ];
-        for (name, part, len) in parts {
-            if part.len() != len {
-                return Err(format!("has a {}-byte {name}, not {len} bytes", part.len()));
-            }
-            if part.iter().all(|b| *b == 0) {
-                return Err(format!("has an all-zero {name}"));
-            }
+impl KeyFilePayload {
+    fn key(&self) -> Result<Key, String> {
+        fn part<'a, const N: usize>(bytes: &'a [u8], name: &str) -> Result<&'a [u8; N], String> {
+            bytes
+                .try_into()
+                .map_err(|_| format!("has a {}-byte {name}, not {N} bytes", bytes.len()))
         }
-        Ok(Key::from_keys(
-            self.encrypt.as_ref(),
-            self.mac.k.as_ref(),
-            self.mac.r.as_ref(),
-        ))
+
+        let key = Key::from_keys(
+            part(self.encrypt.as_ref(), "encryption key")?,
+            part(self.mac.k.as_ref(), "MAC k")?,
+            part(self.mac.r.as_ref(), "MAC r")?,
+        );
+        key.validate()?;
+        Ok(key)
     }
 }
 
@@ -617,9 +572,17 @@ pub(crate) fn read_key_file<B: ReadBackend>(
         }
         Err(err) => return Err(err),
     };
+    // Only the position: serde's message can quote a field value, such as a hostname or
+    // username, and this text reaches logs and status.
     Ok(serde_json::from_slice(&data)
         .map(|key| (key, data))
-        .map_err(|err| format!("is not a key file ({err})")))
+        .map_err(|err| {
+            format!(
+                "is not a key file (line {}, column {})",
+                err.line(),
+                err.column()
+            )
+        }))
 }
 
 /// Formats skipped key files as indented lines, each with a leading newline.
@@ -957,15 +920,25 @@ mod tests {
         let params_key = Key::derive(b"pw", &keyfile.salt, &params)?;
         let master = Key::new()?;
         let (encrypt, k, r) = master.to_keys();
-        let invalid = MasterKey {
-            encrypt: &encrypt[..31],
-            mac: Mac { k, r },
-        };
-        keyfile.data = seal_master_key(&params_key, &invalid).expect("valid framing");
-        let Unwrapped::Unusable(problem) = keyfile.unwrap_master_key(&"pw").unwrap() else {
-            panic!("a 31-byte encryption key must be unusable");
-        };
-        assert!(problem.contains("authenticates"), "{problem}");
+        for (encrypt, k, r, expected) in [
+            (&encrypt[..31], k, r, "has a 31-byte encryption key"),
+            (encrypt, &k[..15], r, "has a 15-byte MAC k"),
+            (encrypt, k, &r[..15], "has a 15-byte MAC r"),
+            (&[0; 32][..], k, r, "has an all-zero encryption key"),
+            (encrypt, &[0; 16][..], r, "has an all-zero MAC k"),
+            (encrypt, k, &[0; 16][..], "has an all-zero MAC r"),
+        ] {
+            let invalid = KeyFilePayload {
+                encrypt,
+                mac: Mac { k, r },
+            };
+            keyfile.data = seal_master_key(&params_key, &invalid)?;
+            let Unwrapped::Unusable(problem) = keyfile.unwrap_master_key(&"pw")? else {
+                anyhow::bail!("expected unusable key file");
+            };
+            assert!(problem.contains("authenticates"), "{problem}");
+            assert!(problem.contains(expected), "{problem}");
+        }
         Ok(())
     }
 
@@ -979,6 +952,28 @@ mod tests {
         let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
         assert!(err.to_string().contains("hash"), "{err}");
+        Ok(())
+    }
+
+    /// Serde would quote the offending value, which in a key file can be a hostname or
+    /// username; the diagnostic carries only its position.
+    #[test]
+    fn a_malformed_key_file_diagnostic_omits_field_values() -> anyhow::Result<()> {
+        let r = repo()?;
+        let mut json = serde_json::to_value(keyfile(&r.master, "pw")?)?;
+        json["N"] = serde_json::json!("private-host-name");
+        let data = serde_json::to_vec(&json)?;
+        let id = hash(&data);
+        let size = u32::try_from(data.len())?;
+        r.be.write_new(FileType::Key, &id, Bytes::from(data))?;
+        let Err(problem) = read_key_file(&r.be, &id, size)? else {
+            anyhow::bail!("a key file with a string cost must not parse");
+        };
+        assert!(
+            problem.starts_with("is not a key file (line 1, column "),
+            "{problem}"
+        );
+        assert!(!problem.contains("private-host-name"), "{problem}");
         Ok(())
     }
 

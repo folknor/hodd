@@ -64,7 +64,11 @@ records it as an error, so configure the target path instead. A user glob may no
 path separator: to exclude a directory and everything under it, write the TOML string
 `'D:\Timpex\Temp'`, without the final backslash of `'D:\Timpex\Temp\'`. Glob wildcards
 count encoded bytes, not characters. A Windows filename holding a lone surrogate keeps
-its WTF-8 bytes during matching.
+its WTF-8 bytes during matching. `larger-than` excludes files strictly larger than the
+limit, so `larger-than = 0` excludes every non-empty file below a backup path. Excludes
+apply below the configured backup paths, never to a path itself. Each excluded entry is
+a line in the run log, and the status warnings count them per kind (glob, `if-present`,
+`larger-than`) with a few sample paths.
 
 The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. By default it
 selects the online user databases, excluding database snapshots and the four system
@@ -192,7 +196,10 @@ status write that fails after the hooks ran exits 1 with the event 1002 while th
 Details of each run go to the configured status file (`status.json` by default) and, when
 `event-log` is enabled, the Windows event log named by `event_log.log` in
 `check-config --json`. An event too large for the log keeps the earliest diagnostic
-samples and says how many it omitted. Each run's full log,
+samples and says how many it omitted. Events can contain host labels, artifact paths,
+and sampled source paths, including user profile paths. Windows event log permissions
+can allow more accounts to read these details than the permissions on
+`C:\ProgramData\hodd` allow. Each run's full log,
 every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,
 the run id on every line); only the newest run directories are kept. When hodd creates a
 run log, `status.json` gives its path in `log` (`null` when the log could not be created,
@@ -245,7 +252,10 @@ job publishes `windows-sql-logs`.
 On a real server, use elevated PowerShell 7.2 or later. The default run checks
 the config as your account and as SYSTEM. The SYSTEM check decrypts the password file
 and reads snapshots from the repository with caching disabled. The script prints the
-diagnostic zip path.
+diagnostic zip path. The archive can contain production status, hodd events from the
+24 hours before the smoke run through collection, and VSS events from the run. Review
+it for sensitive details such as host labels and user profile paths before attaching
+it to a ticket.
 
 ```powershell
 .\ps\server-smoke.ps1 -Exe $h -Config $c

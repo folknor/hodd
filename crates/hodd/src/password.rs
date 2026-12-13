@@ -270,12 +270,6 @@ mod tests {
         // `store` creates the missing parent directories.
         store(&p, PasswordFormat::Plain, "s3cret")?;
         assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"s3cret");
-        // A temp file named the old pid-based way must not be clobbered by a later store.
-        let stale_tmp = p
-            .parent()
-            .context("has parent")?
-            .join(format!(".pw.tmp-{}", std::process::id()));
-        std::fs::write(&stale_tmp, b"left by earlier run")?;
         // A crashed store's copy of the secret is swept by the next store.
         let crashed = p
             .parent()
@@ -283,7 +277,6 @@ mod tests {
             .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
         std::fs::write(&crashed, b"s3cret\n")?;
         store(&p, PasswordFormat::Plain, "other")?;
-        assert_eq!(std::fs::read(&stale_tmp)?, b"left by earlier run");
         assert!(!crashed.exists());
         assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"other");
         #[cfg(unix)]
@@ -362,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_password_matches_restic_text_file_semantics() -> anyhow::Result<()> {
+    fn plain_password_trims_bom_and_whitespace_and_keeps_lines() -> anyhow::Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
         let p = d.path().join("pw");
         std::fs::write(&p, b"\xef\xbb\xbf \tsecret\r\n")?;
@@ -381,6 +374,90 @@ mod tests {
             ],
         )?;
         assert_eq!(load(&p, PasswordFormat::Plain)?.as_slice(), b"secret");
+        Ok(())
+    }
+
+    // Each fixture runs separately so its stock restic key derivations have their own
+    // test deadline.
+    macro_rules! restic_password_case {
+        ($name:ident, $contents:expr, $expected:expr) => {
+            #[test]
+            #[cfg_attr(
+                not(all(target_os = "linux", target_arch = "x86_64")),
+                ignore = "stock restic interop assets are pinned for Linux x86_64 only"
+            )]
+            fn $name() -> anyhow::Result<()> {
+                check_stock_restic_password($contents, $expected)
+            }
+        };
+    }
+
+    restic_password_case!(restic_password_utf8_bom, b"\xef\xbb\xbf \tsecret\r\n", b"secret");
+    restic_password_case!(
+        restic_password_utf16le,
+        &[0xff, 0xfe, b's', 0, b'e', 0, b'c', 0, b'r', 0, b'e', 0, b't', 0],
+        b"secret"
+    );
+    restic_password_case!(
+        restic_password_unicode_space,
+        b"\xc2\xa0\xe3\x80\x80secret\xc2\xa0\xe3\x80\x80\n",
+        b"secret"
+    );
+    restic_password_case!(
+        restic_password_multiline,
+        b" first line\nsecond line ",
+        b"first line\nsecond line"
+    );
+    restic_password_case!(
+        restic_password_invalid_utf8,
+        b"\t\xc2\xa0\xff secret \xfe\xe3\x80\x80\r\n",
+        b"\xff secret \xfe"
+    );
+    restic_password_case!(
+        restic_password_invalid_utf8_after_bom,
+        b"\xef\xbb\xbf\t\xf0\x9f ",
+        b"\xf0\x9f"
+    );
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn check_stock_restic_password(_: &[u8], _: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("stock restic interop assets are pinned for Linux x86_64 only")
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_stock_restic_password(contents: &[u8], expected: &[u8]) -> anyhow::Result<()> {
+        use std::{
+            os::unix::ffi::OsStrExt,
+            process::{Command, Stdio},
+        };
+
+        let d = hodd_test_fixture::TestDir::new()?;
+        let password_file = d.path().join("pw");
+        let repo = d.path().join("repo");
+        std::fs::write(&password_file, contents)?;
+
+        // Let stock restic parse the password file to create its own expectation,
+        // then use hodd's exact loaded bytes through RESTIC_PASSWORD.
+        hodd_test_fixture::interop::Restic::new(repo.as_os_str(), password_file.clone())?
+            .run(&["init"])?;
+        let loaded = load(&password_file, PasswordFormat::Plain)?;
+        assert_eq!(loaded.as_slice(), expected);
+
+        let output = Command::new(hodd_test_fixture::interop::restic()?)
+            .env_clear()
+            .env("RESTIC_PASSWORD", std::ffi::OsStr::from_bytes(&loaded))
+            .arg("--no-cache")
+            .arg("--repo")
+            .arg(&repo)
+            .args(["cat", "config"])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "stock restic could not open the repository with hodd's loaded password: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

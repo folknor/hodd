@@ -7,7 +7,8 @@ pub(crate) mod layout;
 pub(crate) mod node;
 
 use std::{
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom, Write},
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -43,23 +44,15 @@ const MAX_BUFFERED_STREAM_FALLBACK: u32 = 64 << 20;
 
 const TEMP_INFIX: &str = "-tmp-";
 
-/// Checks the bytes found under a name [`WriteBackend::write_new`] could not claim.
-///
-/// # Errors
-///
-/// * If `existing` is not `content` (code [`FILE_EXISTS`]).
-pub fn check_existing(tpe: FileType, id: &Id, existing: &[u8], content: &[u8]) -> RusticResult<()> {
-    if existing == content {
-        return Ok(());
-    }
-    Err(existing_file_conflict(tpe, id))
-}
-
+/// The error for a name [`WriteBackend::write_new`] could not claim because it holds other
+/// bytes (code [`FILE_EXISTS`]). Backends compare as they read and report a confirmed
+/// mismatch with this.
 #[allow(
     clippy::unnecessary_box_returns,
     reason = "RusticResult boxes its error"
 )]
-pub(crate) fn existing_file_conflict(tpe: FileType, id: &Id) -> Box<RusticError> {
+#[must_use]
+pub fn existing_file_conflict(tpe: FileType, id: &Id) -> Box<RusticError> {
     RusticError::new(
         ErrorKind::Backend,
         "{tpe}:{id} already exists with other content. Another writer got there first.",
@@ -198,6 +191,84 @@ pub(crate) fn check_range(
     .attach_context("offset", offset.to_string())
     .attach_context("length", length.to_string())
     .attach_context("file_len", file_len.to_string()))
+}
+
+/// Reads a file under a ceiling, even if it grows after the metadata check.
+pub(crate) fn read_file_at_most(
+    file: File,
+    path: &Path,
+    tpe: FileType,
+    id: &Id,
+    limit: u32,
+) -> RusticResult<Bytes> {
+    let read_error = |err| {
+        io_err("Failed to read the file `{path}`.", path, err)
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+    };
+    check_at_most(tpe, id, file.metadata().map_err(read_error)?.len(), limit)?;
+    let mut data = Vec::new();
+    _ = file
+        .take(u64::from(limit) + 1)
+        .read_to_end(&mut data)
+        .map_err(read_error)?;
+    check_at_most(tpe, id, data.len() as u64, limit)?;
+    Ok(data.into())
+}
+
+/// Validates the range against the open file before allocating or seeking.
+pub(crate) fn read_file_range(
+    mut file: File,
+    path: &Path,
+    tpe: FileType,
+    id: &Id,
+    offset: u32,
+    length: u32,
+) -> RusticResult<Bytes> {
+    let range_io_error = |message, err| {
+        io_err(message, path, err)
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .attach_context("offset", offset.to_string())
+            .attach_context("length", length.to_string())
+    };
+    let file_len = file
+        .metadata()
+        .map_err(|err| range_io_error("Failed to query the file `{path}`.", err))?
+        .len();
+    check_range(tpe, id, offset, length, file_len)
+        .map_err(|err| err.attach_context("path", path.display().to_string()))?;
+    _ = file
+        .seek(SeekFrom::Start(offset.into()))
+        .map_err(|err| range_io_error("Failed to seek to offset {offset} in `{path}`.", err))?;
+    let mut data = vec![0; length as usize];
+    file.read_exact(&mut data).map_err(|err| {
+        range_io_error(
+            "Failed to read {length} bytes at offset {offset} from `{path}`.",
+            err,
+        )
+    })?;
+    Ok(data.into())
+}
+
+/// Creates one type directory beneath an initialized root. Type directories may
+/// be links to directories, as allowed by the listing. Shards have stricter rules.
+pub(crate) fn ensure_type_dir(dir: &Path) -> RusticResult<()> {
+    let result = match fs::create_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(err),
+            Err(err) => Err(err),
+        },
+        result => result,
+    };
+    result.map_err(|err| {
+        io_err(
+            "Failed to create the directory `{path}`. Does the root exist?",
+            dir,
+            err,
+        )
+    })
 }
 
 /// Receives a file read by [`ReadBackend::read_full_into`] in pieces.
@@ -920,7 +991,7 @@ mod atomic_file_tests {
         let target = dir.path().join("store");
         fs::write(&target, b"old")?;
         // File::open shares read, write and delete on Windows.
-        let mut reader = fs::File::open(&target)?;
+        let mut reader = File::open(&target)?;
         let new = b"new".as_slice();
         assert!(!write_atomically(
             dir.path(),

@@ -62,7 +62,7 @@ fn collect<R: Resolver>(
     let source = ShadowSource::new(
         roots,
         resolver,
-        ExcludeSet::compile(rules)?,
+        ExcludeSet::compile(rules)?.0,
         Arc::clone(&notes) as Arc<dyn NoteSink>,
     );
     let entries = source
@@ -339,7 +339,7 @@ fn live_link_roots_are_error_entries_and_junction_aliases_are_rejected() -> anyh
         let source = ShadowSource::new(
             roots,
             LiveResolver,
-            ExcludeSet::compile(&ExcludeRules::default())?,
+            ExcludeSet::compile(&ExcludeRules::default())?.0,
             Arc::new(Notes::default()),
         );
         let mut walk = source.entries();

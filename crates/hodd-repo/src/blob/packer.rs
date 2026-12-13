@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
-    thread::JoinHandle,
+    thread::{Builder, JoinHandle},
     time::Instant,
 };
 
@@ -21,6 +21,7 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     index::indexer::SharedIndexer,
     observe::{Observer, Stage, Work},
+    parallelism::budget::{PERSISTENCE_STAGE_AGE, RENDEZVOUS_CAPACITY},
     repofile::{
         indexfile::IndexPack,
         packfile::{PackHeaderLength, PackHeaderRef, PackId},
@@ -29,18 +30,8 @@ use crate::{
     units::MIB_U32,
 };
 
-pub(super) mod constants {
-    use std::time::Duration;
-
-    /// The maximum number of blobs in a pack
-    pub(super) const MAX_COUNT: u32 = 10_000;
-    // Pending blobs and already-written packs wait for separate writes,
-    // so the packer sets its own age limit.
-    /// The maximum age of a pack. Checked when a blob is admitted, not by a timer: an
-    /// idle packer does not flush. No injected clock: the check is one comparison of a
-    /// monotonic age against this fixed limit, and nothing promises an idle flush.
-    pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
-}
+/// Maximum blobs in one pack. The limit is checked on admission.
+pub(crate) const PACK_BLOB_LIMIT: u32 = 10_000;
 
 /// Bounds hodd's own memory use. `BasicPacker` assembles each pack in a `BytesList`,
 /// so a target approaching 4 GiB would let one pack hold that much memory. The
@@ -335,14 +326,18 @@ impl Packer {
     /// * `cancel` - The backup's stop signal, where the packer records its failure.
     /// * `compressors` - Blobs compressed and encrypted at once
     ///   ([`crate::parallelism::Parallelism::compressors`]).
-    pub(crate) fn new<BE: DecryptWriteBackend>(
+    ///
+    /// # Errors
+    ///
+    /// * If either packer thread could not start.
+    pub(crate) fn try_new<BE: DecryptWriteBackend>(
         be: BE,
         blob_type: BlobType,
         indexer: SharedIndexer<BE>,
         pack_sizer: PackSizer,
         cancel: Cancel,
         compressors: usize,
-    ) -> Self {
+    ) -> RusticResult<Self> {
         let aborted = Arc::new(AtomicBool::new(false));
         let mut raw_packer = RawPacker::new(
             be.clone(),
@@ -351,94 +346,101 @@ impl Packer {
             pack_sizer,
             aborted.clone(),
             cancel.clone(),
-        );
+        )?;
         let admitted_ids = raw_packer.basic.ids.clone();
 
-        let (tx, rx) = sync_channel(0);
+        let (tx, rx) = sync_channel(RENDEZVOUS_CAPACITY);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the constructor is infallible; making it fallible reaches every packer caller"
-        )]
-        let thread = std::thread::spawn(move || {
-            let aborted = thread_aborted;
-            let cancel = thread_cancel;
-            let _guard = crate::pipeline::StopOnPanic(&cancel);
-            let stage = match blob_type {
-                BlobType::Data => Stage::Data,
-                BlobType::Tree => Stage::Trees,
-            };
-            let status = crate::pipeline::run(&cancel, Some(&aborted), |pipeline| {
-                let iter = pipeline
-                    .readahead(rx.into_iter())
-                    // An early skip before compression. `add_raw` makes the decision;
-                    // a blob admitted after this check is dropped there.
-                    .filter(|(_, id)| {
-                        !admitted_ids
-                            .read()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .contains(id)
+        // If spawn refuses the closure, dropping it closes and joins the raw packer's writer.
+        let thread = Builder::new()
+            .name("hodd-pack-assemble".into())
+            .spawn(move || {
+                let aborted = thread_aborted;
+                let cancel = thread_cancel;
+                let _guard = crate::pipeline::StopOnPanic(&cancel);
+                let stage = match blob_type {
+                    BlobType::Data => Stage::Data,
+                    BlobType::Tree => Stage::Trees,
+                };
+                let status = crate::pipeline::run(&cancel, Some(&aborted), |pipeline| {
+                    let iter = pipeline
+                        .readahead(rx.into_iter())
+                        // An early skip before compression. `add_raw` makes the decision;
+                        // a blob admitted after this check is dropped there.
+                        .filter(|(_, id)| {
+                            !admitted_ids
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .contains(id)
+                        });
+                    let iter = pipeline.readahead(iter);
+                    let iter = iter.map(|item: (Bytes, BlobId)| {
+                        let bytes = item.0.len();
+                        Work::track(cancel.observer(), stage, item, bytes)
                     });
-                let iter = pipeline.readahead(iter);
-                let iter = iter.map(|item: (Bytes, BlobId)| {
-                    let bytes = item.0.len();
-                    Work::track(cancel.observer(), stage, item, bytes)
+                    let iter = pipeline.ordered_map(
+                        iter,
+                        compressors,
+                        |item| {
+                            item.run(
+                                |item| compress_blob(&be, &cancel, item),
+                                |result| result.as_ref().map_or(0, |(data, ..)| data.len()),
+                            )
+                        },
+                        Work::yielded,
+                    );
+                    let mut output = pipeline.readahead(iter).map(Work::consume);
+                    output.try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
+                        // a dropped packer discards what is still in its pipeline
+                        if aborted.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        if cancel.is_set() {
+                            return Err(Cancelled);
+                        }
+                        let (data, id, data_len, ul) = item?;
+                        raw_packer
+                            .add_raw(data.into(), &id, data_len, ul)
+                            .map_err(|err| {
+                                cancel.fail(err);
+                                Cancelled
+                            })
+                    })
                 });
-                let iter = pipeline.ordered_map(
-                    iter,
-                    compressors,
-                    |item| {
-                        item.run(
-                            |item| compress_blob(&be, &cancel, item),
-                            |result| result.as_ref().map_or(0, |(data, ..)| data.len()),
-                        )
-                    },
-                    Work::yielded,
-                );
-                let mut output = pipeline.readahead(iter).map(Work::consume);
-                output.try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
-                    // a dropped packer discards what is still in its pipeline
-                    if aborted.load(Ordering::SeqCst) {
-                        return Ok(());
-                    }
-                    if cancel.is_set() {
-                        return Err(Cancelled);
-                    }
-                    let (data, id, data_len, ul) = item?;
-                    raw_packer
-                        .add_raw(data.into(), &id, data_len, ul)
-                        .map_err(|err| {
-                            cancel.fail(err);
-                            Cancelled
-                        })
-                })
-            });
-            if let Some(observer) = cancel.observer() {
-                observer.joined(stage);
-            }
-            if aborted.load(Ordering::SeqCst) {
-                // Drop joins the writer and discards the unfinished pack.
-                return Ok(PackerStats::default());
-            }
-            if status.is_err() || cancel.is_set() {
-                raw_packer.collect_writer();
-                return Err(Cancel::stopped());
-            }
-            let packed = raw_packer.finalize().map_err(|err| cancel.record(err))?;
-            // a stop during the final write may have discarded the last pack
-            if cancel.is_set() {
-                return Err(Cancel::stopped());
-            }
-            Ok(packed)
-        });
+                if let Some(observer) = cancel.observer() {
+                    observer.joined(stage);
+                }
+                if aborted.load(Ordering::SeqCst) {
+                    // Drop joins the writer and discards the unfinished pack.
+                    return Ok(PackerStats::default());
+                }
+                if status.is_err() || cancel.is_set() {
+                    raw_packer.collect_writer();
+                    return Err(Cancel::stopped());
+                }
+                let packed = raw_packer.finalize().map_err(|err| cancel.record(err))?;
+                // a stop during the final write may have discarded the last pack
+                if cancel.is_set() {
+                    return Err(Cancel::stopped());
+                }
+                Ok(packed)
+            })
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to start the pack assembler.",
+                    err,
+                )
+                .attach_context("blob_type", format!("{blob_type:?}"))
+            })?;
 
-        Self {
+        Ok(Self {
             sender: Some(tx),
             thread: Some(thread),
             aborted,
             cancel,
-        }
+        })
     }
 
     /// Adds the blob to the packfile
@@ -487,7 +489,7 @@ impl Packer {
     pub(crate) fn finalize(mut self) -> RusticResult<PackerStats> {
         drop(self.sender.take());
         let Some(thread) = self.thread.take() else {
-            unreachable!("finalize consumes the packer")
+            unreachable!("try_new returns a packer only with its thread, and finalize consumes it")
         };
         thread.join().unwrap_or_else(|panic| resume_unwind(panic))
     }
@@ -589,7 +591,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         pack_sizer: PackSizer,
         aborted: Arc<AtomicBool>,
         cancel: Cancel,
-    ) -> Self {
+    ) -> RusticResult<Self> {
         let file_writer = Some(Actor::new(
             FileWriterHandle {
                 be: be.clone(),
@@ -598,15 +600,15 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
             },
             aborted.clone(),
             cancel.clone(),
-        ));
+        )?);
 
-        Self {
+        Ok(Self {
             basic: BasicPacker::new(blob_type, pack_sizer),
             be,
             file_writer,
             aborted,
             cancel,
-        }
+        })
     }
 
     /// Saves the packfile and returns the stats
@@ -837,9 +839,9 @@ impl BasicPacker {
         let size_limit = self.pack_sizer.pack_size();
 
         !self.is_empty()
-            && (self.count >= constants::MAX_COUNT
+            && (self.count >= PACK_BLOB_LIMIT
                 || self.size >= size_limit
-                || self.created.elapsed() >= constants::MAX_AGE)
+                || self.created.elapsed() >= PERSISTENCE_STAGE_AGE)
     }
 
     pub fn header_bytes(&self) -> Bytes {
@@ -973,7 +975,7 @@ impl Actor {
         fwh: FileWriterHandle<BE>,
         aborted: Arc<AtomicBool>,
         cancel: Cancel,
-    ) -> Self {
+    ) -> RusticResult<Self> {
         let (tx, rx) = sync_channel::<Work<PackLoad>>(PACK_WRITER_QUEUE);
         let stage = match fwh.blob_type {
             BlobType::Data => Stage::DataWriter,
@@ -984,38 +986,44 @@ impl Actor {
         // One pack at a time: write it, index it, then take the next. The loop owns `rx`,
         // so stopping at the first error (or at an abort) drops it and the packer's next
         // send fails at once instead of queueing packs that would never be written.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the constructor is infallible; making it fallible reaches every packer caller"
-        )]
-        let thread = std::thread::spawn(move || -> RusticResult<()> {
-            let cancel = thread_cancel;
-            let _guard = crate::pipeline::StopOnPanic(&cancel);
-            for load in rx {
-                // The admission point: a dropped packer or a stopped backup finishes only
-                // the write in progress, with its index entry.
-                if aborted.load(Ordering::SeqCst) || cancel.is_set() {
-                    break;
+        let thread = Builder::new()
+            .name("hodd-pack-write".into())
+            .spawn(move || -> RusticResult<()> {
+                let cancel = thread_cancel;
+                let _guard = crate::pipeline::StopOnPanic(&cancel);
+                for load in rx {
+                    // The admission point: a dropped packer or a stopped backup finishes only
+                    // the write in progress, with its index entry.
+                    if aborted.load(Ordering::SeqCst) || cancel.is_set() {
+                        break;
+                    }
+                    // recorded before the thread ends, so it is the cause even if the packer
+                    // only notices later
+                    let written = load
+                        .run(|load| fwh.process(load), |_| 0)
+                        .yielded()
+                        .consume();
+                    written
+                        .and_then(|index| fwh.index(index))
+                        .map_err(|err| cancel.record(err))?;
                 }
-                // recorded before the thread ends, so it is the cause even if the packer
-                // only notices later
-                let written = load
-                    .run(|load| fwh.process(load), |_| 0)
-                    .yielded()
-                    .consume();
-                written
-                    .and_then(|index| fwh.index(index))
-                    .map_err(|err| cancel.record(err))?;
-            }
-            Ok(())
-        });
+                Ok(())
+            })
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to start the pack writer.",
+                    err,
+                )
+                .attach_context("stage", format!("{stage:?}"))
+            })?;
 
-        Self {
+        Ok(Self {
             sender: Some(tx),
             stage,
             cancel,
             thread: Some(thread),
-        }
+        })
     }
 
     /// Sends the given pack to the writer; `false` if the writer has stopped.
@@ -1286,7 +1294,7 @@ mod tests {
         cancel: &Cancel,
     ) -> Packer {
         let sizer = PackSizer::new(PackSizing::resolve(1000, 0, 1000, "datapack").unwrap(), 0);
-        Packer::new(
+        Packer::try_new(
             be.clone(),
             blob_type,
             indexer.clone(),
@@ -1294,6 +1302,7 @@ mod tests {
             cancel.clone(),
             Parallelism::for_cores(4).compressors(blob_type),
         )
+        .unwrap()
     }
 
     /// The recorded cause, asserted to be the store's write failure.

@@ -23,8 +23,7 @@ use crate::{
     repofile::{RepoConfig, snapshotfile::SnapshotSummary},
 };
 
-// Retaining every rebuilt tree could hold all of a backup's metadata in memory.
-const MAX_SKIPPED_TREE_BYTES: usize = 64 * crate::units::MIB_USIZE;
+use crate::parallelism::budget::MAX_SKIPPED_TREE_BYTES;
 
 pub(crate) type TreeItem = TreeType<(ParentResult<()>, u64), ParentResult<TreeId>>;
 
@@ -84,6 +83,10 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * `failures` - Trees the parent could not read from any live copy.
     /// * `cancel` - The backup's stop signal.
     /// * `compressors` - The tree packer's compression workers.
+    ///
+    /// # Errors
+    ///
+    /// * If a tree packer thread could not start.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
@@ -94,21 +97,21 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         failures: LiveReadFailures,
         cancel: Cancel,
         compressors: usize,
-    ) -> Self {
+    ) -> RusticResult<Self> {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Tree),
             index.total_size(BlobType::Tree),
         );
-        let tree_packer = Packer::new(
+        let tree_packer = Packer::try_new(
             be,
             BlobType::Tree,
             indexer,
             pack_sizer,
             cancel.clone(),
             compressors,
-        );
+        )?;
 
-        Self {
+        Ok(Self {
             tree: Tree::new(),
             stack: Vec::new(),
             index,
@@ -121,7 +124,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             #[cfg(test)]
             skipped_tree_budget: MAX_SKIPPED_TREE_BYTES,
             cancel,
-        }
+        })
     }
 
     /// Adds the given item to the tree.
@@ -429,7 +432,7 @@ mod tests {
             LiveReadFailures::default(),
             Cancel::default(),
             1,
-        );
+        )?;
         let (id, summary, _) = archiver.finalize(Some(root))?;
         indexer.finalize()?;
         assert_eq!(id, root);
@@ -477,7 +480,7 @@ mod tests {
             failures.clone(),
             Cancel::default(),
             1,
-        );
+        )?;
         let (id, _, unrepaired) = archiver.finalize(parent)?;
         assert_eq!(unrepaired, []);
         indexer.finalize()?;
@@ -534,7 +537,7 @@ mod tests {
         assert_late_tree_repair(true)
     }
 
-    fn write_single_file_tree(repo: &TestRepo, file: &Node, tree_id: TreeId) -> anyhow::Result<()> {
+    fn write_single_node_tree(repo: &TestRepo, node: &Node) -> anyhow::Result<TreeId> {
         let be = repo.dbe().clone();
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut original = TreeArchiver::new(
@@ -546,17 +549,47 @@ mod tests {
             LiveReadFailures::default(),
             Cancel::default(),
             1,
-        );
+        )?;
         original.add(TreeType::Other((
             PathBuf::new(),
-            file.clone(),
+            node.clone(),
             (ParentResult::NotFound, 0),
         )))?;
-        assert_eq!(original.finalize(None)?.0, tree_id);
+        let (id, _, unrepaired) = original.finalize(None)?;
+        assert_eq!(unrepaired, []);
         indexer.finalize()?;
-        Ok(())
+        Ok(id)
     }
 
+    fn mark_tree_pack(repo: &TestRepo, blob_id: crate::blob::BlobId) -> anyhow::Result<()> {
+        use crate::{
+            FileType, WriteBackend,
+            backend::decrypt::{DecryptReadBackend, ListedFile},
+            repofile::indexfile::IndexFile,
+        };
+
+        for listed in repo.dbe().stream_all::<IndexFile>()? {
+            let ListedFile::Read(index_id, mut index) = listed? else {
+                anyhow::bail!("expected a readable fixture index");
+            };
+            if let Some(position) = index.packs.iter().position(|pack| {
+                pack.blobs
+                    .iter()
+                    .any(|blob| blob.tpe == BlobType::Tree && blob.id == blob_id)
+            }) {
+                index.packs_to_delete.push(index.packs.remove(position));
+                let _saved = repo.dbe().save_file(&index)?;
+                repo.dbe().remove(FileType::Index, &index_id)?;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("fixture tree has no pack to mark")
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear scenario shared by both repair sources"
+    )]
     fn assert_late_tree_repair(use_marked: bool) -> anyhow::Result<()> {
         use std::ffi::OsStr;
 
@@ -577,13 +610,25 @@ mod tests {
         tree.add(file.clone());
         let (expected, tree_id) = tree.serialize()?;
         let blob_id = BlobId::from(*tree_id);
-        write_single_file_tree(&repo, &file, tree_id)?;
+        assert_eq!(write_single_node_tree(&repo, &file)?, tree_id);
+        if use_marked {
+            mark_tree_pack(&repo, blob_id)?;
+            // The fixture's original index view is empty. Write a second,
+            // independently encrypted copy, which will be the sole live entry.
+            assert_eq!(write_single_node_tree(&repo, &file)?, tree_id);
+        }
 
+        let baseline_name = OsStr::new("baseline");
+        let mut baseline = Node::new_node(baseline_name, NodeType::Dir, Metadata::default());
+        baseline.subtree = Some(tree_id);
+        let parent_root = write_single_node_tree(&repo, &baseline)?;
         let repo = reopen(&backends)?;
         let copies = repo.index().get_ids(BlobType::Tree, &blob_id);
         assert_eq!(copies.len(), 1);
         let old = &copies[0];
-        let failures = LiveReadFailures::default();
+        let mut parent = Parent::new(repo.dbe(), repo.index(), Some(parent_root), false, false);
+        assert_eq!(parent.loaded_root(), Some(parent_root));
+        let failures = parent.live_read_failures();
         let indexer = Indexer::new(repo.dbe().clone()).into_shared();
         let mut archiver = TreeArchiver::new(
             repo.dbe().clone(),
@@ -594,7 +639,7 @@ mod tests {
             failures.clone(),
             Cancel::default(),
             1,
-        );
+        )?;
         if use_marked {
             archiver.skipped_tree_budget = expected.len();
             archiver.add(TreeType::NewTree((
@@ -621,18 +666,23 @@ mod tests {
             retained.as_deref(),
             (!use_marked).then_some(expected.as_slice())
         );
-        let marked = if use_marked {
-            Some(repo.dbe().read_encrypted_partial(
-                BackendFile::Pack(BlobType::Tree),
-                &old.pack,
-                old.location,
-                &blob_id,
-            )?)
-        } else {
-            None
-        };
         repo.dbe().remove(FileType::Pack, &old.pack)?;
-        failures.record(tree_id, marked);
+        // The parent only looks up this subtree after the archiver has skipped it.
+        let found = parent.process::<()>(
+            repo.dbe(),
+            repo.index(),
+            TreeType::NewTree((
+                PathBuf::from(baseline_name),
+                baseline,
+                baseline_name.to_owned(),
+            )),
+        )?;
+        assert!(match found {
+            TreeType::NewTree((_, _, ParentResult::Matched(id))) => use_marked && id == tree_id,
+            TreeType::NewTree((_, _, ParentResult::NotFound)) => !use_marked,
+            _ => false,
+        });
+        assert!(failures.contains(&tree_id));
         // Another unsuccessful lookup must preserve any repair bytes already found.
         failures.record(tree_id, None);
         let (new_root, _, unrepaired) = archiver.finalize(None)?;

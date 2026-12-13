@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -8,9 +8,9 @@ use bytes::Bytes;
 use log::trace;
 
 use crate::backend::{
-    FILE_EXISTS, FileSink, check_at_most, check_range, existing_file_conflict, io_err,
+    FILE_EXISTS, FileSink, ensure_type_dir, existing_file_conflict, io_err,
     layout::{RepoLayout, ensure_shard_dir, has_entry_named},
-    write_atomically,
+    read_file_at_most, read_file_range, write_atomically,
 };
 
 use crate::{
@@ -170,14 +170,7 @@ impl ReadBackend for LocalBackend {
         let path = self.path(tpe, id);
         let read_error = |err| io_err("Failed to read the file `{path}`.", &path, err);
         let file = File::open(&path).map_err(read_error)?;
-        check_at_most(tpe, id, file.metadata().map_err(read_error)?.len(), limit)?;
-        let mut data = Vec::new();
-        _ = file
-            .take(u64::from(limit) + 1)
-            .read_to_end(&mut data)
-            .map_err(read_error)?;
-        check_at_most(tpe, id, data.len() as u64, limit)?;
-        Ok(data.into())
+        read_file_at_most(file, &path, tpe, id, limit)
     }
 
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
@@ -220,30 +213,9 @@ impl ReadBackend for LocalBackend {
     ) -> RusticResult<Bytes> {
         trace!("reading tpe: {tpe:?}, id: {id}, offset: {offset}, length: {length}");
         let path = self.path(tpe, id);
-        let mut file = File::open(&path)
+        let file = File::open(&path)
             .map_err(|err| io_err("Failed to open the file `{path}`.", &path, err))?;
-        let file_len = file
-            .metadata()
-            .map_err(|err| io_err("Failed to query the file `{path}`.", &path, err))?
-            .len();
-        check_range(tpe, id, offset, length, file_len)
-            .map_err(|err| err.attach_context("path", path.display().to_string()))?;
-        _ = file.seek(SeekFrom::Start(offset.into())).map_err(|err| {
-            io_err("Failed to seek to offset {offset} in `{path}`.", &path, err)
-                .attach_context("offset", offset.to_string())
-        })?;
-
-        let mut vec = vec![0; length as usize];
-        file.read_exact(&mut vec).map_err(|err| {
-            io_err(
-                "Failed to read {length} bytes at offset {offset} from `{path}`.",
-                &path,
-                err,
-            )
-            .attach_context("length", length.to_string())
-            .attach_context("offset", offset.to_string())
-        })?;
-        Ok(vec.into())
+        read_file_range(file, &path, tpe, id, offset, length)
     }
 }
 
@@ -263,20 +235,8 @@ impl LocalBackend {
         // Create the type (and for packs the shard) directory if it is missing, but never
         // the repository itself: its durability is `create`'s job, and a missing root is
         // an error. A shard must be a real directory, where the listing looks.
-        let type_dir = RepoLayout::Local.type_dir(&self.path, tpe);
         if tpe != FileType::Config {
-            match fs::create_dir(&type_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(RusticError::with_source(
-                        ErrorKind::InputOutput,
-                        "Failed to create the directory `{path}`. Does the repository exist?",
-                        err,
-                    )
-                    .attach_context("path", type_dir.display().to_string()));
-                }
-            }
+            ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
         }
         if RepoLayout::Local.is_sharded(tpe) {
             ensure_shard_dir(&parent)?;
@@ -350,15 +310,9 @@ impl WriteBackend for LocalBackend {
         })?;
 
         for tpe in ALL_FILE_TYPES {
-            let path = RepoLayout::Local.type_dir(&self.path, tpe);
-            fs::create_dir_all(path.clone()).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to create the repository directory `{path}`.",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
-            })?;
+            if tpe != FileType::Config {
+                ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
+            }
         }
 
         let pack_dir = RepoLayout::Local.type_dir(&self.path, FileType::Pack);

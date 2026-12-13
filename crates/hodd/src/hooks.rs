@@ -146,7 +146,7 @@ impl HookEnv {
 }
 
 /// Captures the environment for a worker spawn: the hook runtime allowlist, the
-/// proxy variables, Unix `TMPDIR`, the TLS root overrides where supported, and in
+/// proxy inputs, Unix `TMPDIR`, the TLS root overrides where supported, and in
 /// hodd-test builds the worker seam controls.
 pub(crate) fn worker_environment() -> Vec<(OsString, OsString)> {
     std::env::vars_os()
@@ -167,6 +167,8 @@ const WORKER_PROXY_ENV: &[&str] = &[
     "https_proxy",
     "all_proxy",
     "no_proxy",
+    // The HTTP client disables environment proxies when the CGI marker is present.
+    "REQUEST_METHOD",
 ];
 
 // On Linux reqwest's platform verifier loads roots through rustls-native-certs, which
@@ -582,6 +584,18 @@ mod tests {
     use super::*;
     use crate::config::OnFailure;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn hook_phase_matches_serde() -> Result<()> {
+        for when in [
+            HookWhen::BeforeSnapshot,
+            HookWhen::AfterSuccess,
+            HookWhen::AlwaysAfter,
+        ] {
+            assert_eq!(serde_json::to_value(when)?, phase(when));
+        }
+        Ok(())
+    }
 
     /// Roots for test manifests: artifacts must lie under `/s`.
     #[cfg(unix)]
@@ -1137,6 +1151,9 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         assert!(inherits("no_proxy", false));
         assert_eq!(inherits("Https_Proxy", false), cfg!(windows));
         assert!(!inherited_hook_env_name(OsStr::new("HTTPS_PROXY")));
+        assert!(inherits("REQUEST_METHOD", false));
+        assert_eq!(inherits("request_method", false), cfg!(windows));
+        assert!(!inherited_hook_env_name(OsStr::new("REQUEST_METHOD")));
         for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
             assert_eq!(inherits(name, false), WORKER_USES_NATIVE_CERT_OVERRIDES);
             assert!(!inherited_hook_env_name(OsStr::new(name)));

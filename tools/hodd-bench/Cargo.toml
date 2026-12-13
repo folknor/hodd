@@ -1,0 +1,14 @@
+[package]
+name = "hodd-bench"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hodd-repo = { workspace = true, features = ["bench-harness"] }
+
+[lints]
+workspace = true

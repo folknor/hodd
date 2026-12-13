@@ -177,7 +177,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ///
     /// # Errors
     ///
-    /// * If the repository chunker parameters are unsupported.
+    /// * If the repository chunker parameters are unsupported or a packer thread
+    ///   could not start.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         be: BE,
@@ -204,7 +205,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             chunker,
             cancel.clone(),
             widths.compressors(BlobType::Data),
-        );
+        )?;
         let tree_archiver = TreeArchiver::new(
             be.clone(),
             index,
@@ -214,7 +215,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             parent.live_read_failures(),
             cancel.clone(),
             widths.compressors(BlobType::Tree),
-        );
+        )?;
+        if cancel.is_set() {
+            // Startup has admitted no input. Join the packers before taking the cause.
+            drop(tree_archiver);
+            drop(file_archiver);
+            return Err(cancel.take_cause().unwrap_or_else(Cancel::stopped));
+        }
 
         Ok(Self {
             file_archiver,

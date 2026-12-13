@@ -200,13 +200,6 @@ argument to a Windows file path first. (windows-scripts)
 Every script and the SQL hook now declare `#Requires -Version 7.2`. CI runs 7.4, so 7.2 itself is
 never exercised; the smoke and e2e stderr redirections rely on 7.2 behaviour. (windows-scripts)
 
-## DEF-220 - A concurrent spawn outside hodd's paths can inherit its stdio duplicates
-
-Windows worker and hook spawns now pass an explicit three-handle list, and the spawn lock that
-serialised hodd's two paths is gone. Another spawn in the process that asks for unrestricted
-inheritance (std's `Command::spawn` in any dependency) at that moment could still pick up the
-temporary inheritable stdio duplicates. (found while adding the handle list)
-
 ## DEF-094 - Directories hodd creates on Windows are not made durable
 
 Status, password, lock and repository writes now share one ancestor sync on Unix. On Windows,
@@ -227,25 +220,3 @@ has run on Windows yet, and short-name and link spellings of `-Stage` are still 
 `is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
 checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
 unproven. (vss, windows-scripts)
-
-## DEF-226 - Mount-edge verification follows ancestor reparse points
-
-Shadow roots are now verified top-down without following reparse points, but mount-edge
-verification in hodd-vss `win/volume.rs` still opens the full folder path with protection on the
-final component only, so a reparse point on an ancestor below a verified root can redirect that
-metadata lookup. (found while adding shadow-root file-id verification)
-
-## DEF-227 - Concurrent keyed-lock guard drops can leave an idle slot
-
-In hodd-repo `backend/keyed_lock.rs`, two guards for one key dropped concurrently can each
-observe the other's `Arc` reference before either releases it, so neither removes the entry and
-an idle slot stays in the map. It costs memory per distinct key, not correctness. (found while
-gating the keyed-lock test)
-
-## DEF-228 - The worker drops REQUEST_METHOD, which changes reqwest proxy selection
-
-reqwest's system proxy matcher (hyper-util) ignores proxy variables when `REQUEST_METHOD` is set,
-the CGI guard. The worker inherits the proxy variables but not `REQUEST_METHOD`, so where it is
-set the supervisor goes direct while the worker uses the proxy. Unlikely for a scheduled task;
-either pass it through with the proxy variables or document it. (found while checking the TLS
-variables)

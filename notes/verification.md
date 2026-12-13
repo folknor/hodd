@@ -127,27 +127,6 @@ topology the Windows CI produces, and `LiveTopology` (`win/volume.rs`), which do
 normalisation, has no test at all. `normalized_mount_preserves_scope_and_case_sensitive_siblings`
 covers only the pure `mount_folder_components` helper, not the handle-based path. (vss)
 
-## VER-054 - Nothing runs the VSS retry loop's real sleep and teardown
-
-`retry.rs` tests are thorough on decisions, with a fake clock and scripted results. On Windows no
-test ever triggers a retryable error, so unproven are: the real composition in
-`requester::create` (jitter from `RandomState`, `std::thread::sleep`, and the claim that an
-attempt has fully torn down its requester before returning), and `Error.attempts` /
-`prior_failures` surfacing as hodd warnings. The second could be checked with an injected
-retryable fault (`VSS_E_SNAPSHOT_SET_IN_PROGRESS`) and a status assertion. (vss)
-
-## VER-061 - "Matches restic" password semantics are hand-asserted, not checked against restic
-
-`plain_password_matches_restic_text_file_semantics` and its invalid-UTF-8 sibling claim restic
-parity: BOM stripping, UTF-16LE decoding, Go `strings.TrimSpace` over Unicode spaces including
-U+00A0 and U+3000, multi-line content kept. The expected bytes are written by hand; the hunter
-believes they are right, but nothing compares them with restic. `interop-bin/restic` is already
-present; writing each fixture file and running `restic --password-file <f> cat config` against a
-repository whose password is the expected value would prove the claim. The Windows CI uses
-`password-format = "dpapi"` and `RESTIC_PASSWORD` for restic, so plain-file parity is not
-exercised there either. Separately, `plain_roundtrip` carries a regression check for "the old
-pid-based" temp name, guarding a scheme the code no longer has: harmless noise. (binary-control)
-
 ## VER-064 - Assert-Reaped identifies processes by PID only
 
 `windows-lifecycle.ps1` `Assert-Reaped` identifies processes by PID only. The binary-control
@@ -226,18 +205,6 @@ of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, 
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
 
-## VER-178 - Windows hook console isolation and cleanup on interrupt are unproven
-
-Windows hooks now start with `CREATE_NO_WINDOW` (`platform::win::spawn_hook`), so a Ctrl-C or
-console close on hodd's console is meant not to reach a console hook, and `always-after` hooks
-run on after an interrupt (`hooks::runs_on_interrupt`, `OnInterrupt::RunOn`). Both are
-lint-checked only. No Windows case shows: that `pwsh -File` and `cmd /c` hooks still write their
-log under the flag; that a first Ctrl-C leaves a running `always-after` hook alive while a
-before-snapshot hook is stopped by hodd; that a console close cuts the cleanup hook at the close
-cutoff with status still written; or that a Ctrl-C followed by a close shortens a cleanup hook
-already waiting. The Linux e2e tests `interrupt_exits_130_with_status` and
-`interrupt_does_not_stop_a_running_cleanup_hook` prove the supervisor side only.
-
 ## VER-202 - Exit 10 and 23 have untested edges
 
 Exit 10 now comes from both the REST probe and the open path (an empty config listing). Unpinned:
@@ -310,19 +277,6 @@ node-field parity and atime and ctime are not compared. (repo-pipeline, source)
 The weak verifier cases are strengthened and the short gate deadlines are gone; a stalled gate
 now reports only the case-wide watchdog failure, not which gate stalled. Reporting the active
 gate from the child would make it specific. (repo-verify)
-
-## VER-020 - Two pipeline.rs assertions still accept doing nothing
-
-The archiver and packer tests now use derived bounds and channel gates. In `pipeline.rs`,
-`dropping_output_does_not_drain_readahead` and `a_cancelled_map_never_refills_its_window` still
-assert only upper bounds that an implementation pulling nothing also satisfies. (repo-pipeline)
-
-## VER-021 - Marked-pack discovery in tree repair is untested
-
-The tree repair tests now distinguish their sources and check bytes, packs are checked end to end
-and indexer flushes are tested. The marked-bytes repair case supplies its bytes through
-`LiveReadFailures` directly, so how the archiver discovers marked packs is left untested.
-(repo-pipeline)
 
 ## VER-030 - The Windows walker tests have not run
 
@@ -412,3 +366,19 @@ Windows, `CTRL_CLOSE`, `CTRL_LOGOFF` and `CTRL_SHUTDOWN` delivery, the close dea
 VSS leave-set path are uncovered, as is the worker-first interrupt fallback: a Windows session
 fixture that delivers real events, or a driver seam injecting close state, would reach them.
 (binary-control)
+
+## VER-054 - The VSS retry test is not selected by the Windows runner
+
+`create_retries_after_deleting_the_failed_snapshot` injects a retryable error after a real
+snapshot and checks the retry, but it is a hodd-vss unit test the Windows VSS script does not
+select, its elapsed-time check includes teardown so it does not isolate the sleep, and terminal
+`Error.attempts` and hodd's status warnings for a retried create are still unasserted on Windows.
+(vss)
+
+## VER-178 - The new Windows lifecycle cases have not run
+
+`windows-lifecycle.ps1` now covers `cmd /c` and `pwsh -File` hook logs under `CREATE_NO_WINDOW`,
+a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cutting a cleanup
+hook. None has run on Windows. `cleanup-interrupt` has no direct acknowledgement that the
+handler ran before release, and the close cases need a classic console window, so pseudoconsole
+behaviour is uncovered. (binary-control)

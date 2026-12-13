@@ -156,7 +156,7 @@ function Assert-Backup($status = (Read-Status)) {
 # Read the fixture root node and recurse by subtree ID so names need no path quoting.
 function Read-FixtureNodes([string]$Repository, [string]$Tree, [string]$Parent, [string]$OnlyName, $Nodes) {
     $kind = if ($OnlyName) { 'tree' } else { 'blob' }
-    $raw = (Invoke-Native $restic @('--repo', $Repository, 'cat', $kind, $Tree)) -join "`n"
+    $raw = (Invoke-Native $restic @('--repo', $Repository, '--password-file', $resticPasswordFile, 'cat', $kind, $Tree)) -join "`n"
     foreach ($node in ($raw | ConvertFrom-Json -AsHashtable).nodes) {
         if ($OnlyName -and $node.name -cne $OnlyName) { continue }
         $path = "$Parent/$($node.name)"
@@ -201,8 +201,8 @@ function Compare-StockResticTree {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         # Use an independent repository so stock restic cannot reuse hodd's nodes.
         $oracle = $url -replace '/smoke/$', '/oracle/'
-        Invoke-Native $restic @('--repo', $oracle, 'init') | Out-Host
-        $events = @(Invoke-Native $restic @('--repo', $oracle, 'backup', '--json', $source) |
+        Invoke-Native $restic @('--repo', $oracle, '--password-file', $resticPasswordFile, 'init') | Out-Host
+        $events = @(Invoke-Native $restic @('--repo', $oracle, '--password-file', $resticPasswordFile, 'backup', '--json', $source) |
             ForEach-Object { $_ | ConvertFrom-Json })
         $stockId = ($events | Where-Object message_type -eq 'summary').snapshot_id
         if (-not $stockId) { throw 'Missing stock restic snapshot ID' }
@@ -578,19 +578,27 @@ try {
         Test-Case 'hodd snapshots' { Invoke-Hodd 'snapshots' @('--json') }
         . (Join-Path $PSScriptRoot 'windows-cache.ps1')
 
-        $env:RESTIC_REPOSITORY = $url
-        $env:RESTIC_PASSWORD = $password
-        Test-Case 'stock restic check --read-data' { Invoke-Native $restic @('check', '--read-data') }
-        Test-Case 'whole source tree nodes agree with stock restic' {
-            Compare-StockResticTree
-        }
-        Test-Case 'stock restic restore' {
-            if (-not $backup.snapshot_id) { throw 'No successful backup snapshot' }
-            New-SmokeRestoreTarget $restore $source
-            Invoke-Native $restic @('restore', $backup.snapshot_id, '--target', $restore)
-            $script:restoredSource = Join-Path $restore ($source.Substring(0, 1) + $source.Substring(2))
-            $script:restoredAccess = [IO.File]::GetLastAccessTimeUtc(
-                (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
+        $resticPasswordFile = Join-Path $root 'restic-password.txt'
+        try {
+            Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
+            Test-Case 'stock restic check --read-data' {
+                Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'check', '--read-data')
+            }
+            Test-Case 'whole source tree nodes agree with stock restic' {
+                Compare-StockResticTree
+            }
+            Test-Case 'stock restic restore' {
+                if (-not $backup.snapshot_id) { throw 'No successful backup snapshot' }
+                New-SmokeRestoreTarget $restore $source
+                Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'restore', $backup.snapshot_id, '--target', $restore)
+                $script:restoredSource = Join-Path $restore ($source.Substring(0, 1) + $source.Substring(2))
+                $script:restoredAccess = [IO.File]::GetLastAccessTimeUtc(
+                    (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
+            }
+        } finally {
+            if (Test-Path -LiteralPath $resticPasswordFile) {
+                Remove-Item -LiteralPath $resticPasswordFile -Force
+            }
         }
         Test-Case 'restored long Unicode paths, payload bytes and link targets' {
             if (-not $restoredSource) { throw 'No restored tree' }
@@ -764,7 +772,6 @@ timeout = "15s"
         }
     }
     if ($server -and -not $server.HasExited) { $server.Kill() }
-    Remove-Item Env:RESTIC_PASSWORD, Env:RESTIC_REPOSITORY -ErrorAction SilentlyContinue
     Stop-Transcript | Out-Null
 }
 if ($script:failures) { exit 1 }

@@ -25,58 +25,12 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-006 - The pipeline's memory budget is spread over nine places
-
-`parallelism.rs` claims to be the memory and NAS-load story, then defers ("Trees and pack
-assembly have their own sizing"). The knobs: the stage widths (`parallelism.rs`),
-`MAX_BACKUP_CHUNK` 64 MiB (`chunker.rs`), pack `MAX_COUNT` 10 000 and `MAX_AGE` 5 min and
-`PACK_TARGET_CEILING` 128 MiB (`packer.rs`), the writer queue length `1` as a bare argument (its restatement in the bench report is
-in `bugs-defect.md`), the `sync_channel(0)` handoffs,
-`MAX_SKIPPED_TREE_BYTES` 64 MiB, index `MAX_COUNT` 50 000 and `MAX_AGE` 5 min (`indexer.rs`),
-config pack and chunk defaults. The two `MAX_AGE`s are one decision split in two (their sum
-is the work a crash can lose before an index lands); the two `MAX_COUNT`s share a name.
-In-flight pack memory (one assembling, one queued, one writing per packer, with the target
-size growing with the repository) is not stated next to the budget. Proposed: one
-`pipeline::budget` module owning all of it, the memory equation written once, a test
-computing worst-case in-flight bytes against a stated ceiling.
-(pipeline, tooling)
-
-**Rec:** fix; the benches from this session can check the equation against measured peaks.
-
-The 2026-12-13 design hunt adds: `Indexer` flushes by count or 5-minute age, checked only on
-`add`; with `MAX_AGE` on both packer and indexer, a slow backup can leave written packs unindexed
-for up to the pack age plus the index age, and those packs are invisible to restic if the process
-dies (orphan packs, not corruption). The hunter calls it fine for the contract but worth knowing.
-(repo-pipeline)
-
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
 Residue: run the updated lifecycle, server smoke and E2E scripts on Windows. The lifecycle
 assertions now read the named `exit_codes` from `check-config --json`. Each scheduler script
 names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)
-
-## HYG-012 - Version strings, and a release check that guards nothing
-
-The supervisor-worker gate is two checks, `protocol::VERSION` (hand-bumped) and
-`RELEASE = env!("CARGO_PKG_VERSION")`, and neither catches the skew it exists for: a binary
-replaced at `current_exe()`'s path between the supervisor's start and the worker spawn, which
-is usually a rebuild of the same version. The worker also decodes the whole job (master key
-included) before comparing, so a shape-skewed job fails as a parse error, and nothing tests a
-mismatch.
-
-Decided (spar 01a26efd-8d35-73b3-a8f3-a9edaef86111, implementation waits on `supervisor.rs` and
-`worker.rs`): one gate. `VERSION` and `RELEASE` go. Each produced executable carries a fresh
-build id minted per artifact (by the build driver, or a `rustc` workspace wrapper for the final
-`hodd` binary, embedded with `env!` so a new id invalidates the cached compile; never a value
-a `build.rs` mints only when it happens to rerun, never a source hash, which misses features,
-profiles, toolchain and flags). Not a digest of `current_exe()` either: the path may already
-hold the replacement when it is hashed. The worker writes a bounded greeting with its id before
-reading stdin; the supervisor compares it under the existing deadline before sending any job
-bytes, so a mismatched child never receives the key. Tests: mismatched greeting gets no job
-bytes, missing or malformed greeting times out, matching greeting proceeds. The snapshot
-`program_version` stamp stays the package version (a repository-format fact, not a gate); one
-`const fn` for it, textlint `env!\("CARGO_PKG_VERSION"\)` outside its owner. (supervisor)
 
 ## HYG-013 - Diagnostic caps and samplers are chosen per site, and some are uncapped
 
@@ -103,22 +57,6 @@ only a count and samples. Proposed: a bounded nonblocking handoff on both sides 
 (bounded in records and bytes), drop counts reported where delivery succeeds, counts and
 samples for status kept regardless; a regression with a blocked sink while supervision still
 reaches its deadline. (supervisor, operator)
-
-## HYG-020 - Enum and value spellings owned twice
-
-`status::Commit`, `status::Cleanup`, `journal::State`, `journal::Quality` derive serde
-`kebab-case` and also hand-write `Display` with the same strings; `hooks::phase(HookWhen)`
-likewise; `Commit` and `State` share `committed`/`not`/`unknown` as separate enums. The
-`"-"` for an absent quality is spelled in `report::status` and the supervisor's final line.
-hodd-vss owns status spellings for hodd's `status.json` under two conventions (`WriterState`
-kebab-case, `Phase` lowercase, `BlockReason` PascalCase, which also reaches operators as
-`"volume {v} not snapshotted: {r}"`). hodd-source turns `BlockReason` and `EntryClass` into
-status text through `Debug` (`MountChanged at C:\Data\M`, a reparse tag in decimal).
-`decrypt.rs` and `cache.rs` format one subject as `{tpe:?},{id}` and `{tpe}:{id}`. Proposed:
-derive `Display` from serde (or the reverse); hodd's `status` module owns the status
-spellings and maps from library enums; `Display` impls for the source enums. Enforce: a test
-per enum that `to_string()` equals the serde value; textlint `:?}` in `format!` in
-`crates/hodd-source/src`. (operator, vss, source, storage)
 
 ## HYG-023 - The repository location is held twice and its scheme spelled by several owners
 
@@ -178,24 +116,6 @@ failures (could not load parent tree, marked copy, no subtree, unrepaired tree i
 `debug!` as the escape from it. Proposed: one rule (every sink variant carries its message
 and producers never `warn!`, or the sink only counts); extend the rule's paths; a rule that
 `debug!` in those files does not take `display_log()`. (storage, repocore, pipeline)
-
-## HYG-032 - Master key rules and types owned in several places
-
-Restic's validity rule (no part all zero) is implemented in `Key::validate` and again in
-`MasterKey::key`, which also owns the length check `Key::from_keys` relies on. `Key::from_slice`
-and `Key::from_keys` are `pub` and panic on wrong lengths. The 64-byte length is spelled as
-`AeadKey`, in `Credentials::master_key(&[u8; 64])`, `Key::copy_bytes_to`, and across the crate
-boundary in `hodd::protocol::MasterKey` with its visitor's `65` and text. Two public types are
-named `MasterKey` (the key-file JSON shape and the 64 wiped bytes for the worker), each with a
-hand-written redacting `Debug`, while `Secret<T>` exists for that. `CryptoKey::decrypt_data`
-returns plaintext out of `Zeroizing` into a plain `Vec`; nothing says when to use
-`decrypt_secret`. Proposed: `pub const MASTER_KEY_LEN` and `MasterKeyBytes`, array-typed
-constructors, one validity function, rename the repofile type (`KeyFilePayload`), protocol
-type wraps `Secret`; name the decrypt contract. (repocore)
-
-The 2026-12-13 design hunt adds: the public `MasterKey`/`Mac` in `keyfile.rs` (with
-`MasterKey::new`) shares a name with the binary's `protocol::MasterKey`; the repofile one only
-needs to be a private wire struct. (repo-storage)
 
 ## HYG-035 - Upstream surface in hodd-repo that nothing uses
 
@@ -422,73 +342,6 @@ Reach: `worker.rs`, `requester.rs`. On `security()`'s process-wide `OnceLock` ca
 supervisor-level retry), the cached failure is replayed; moving the call into hodd's `main` (hodd
 is the COM host) makes the invariant structural and removes `ComSecurity`. (vss)
 
-## HYG-053 - Secrets and personal data on diagnostic paths
-
-URL redaction is applied per site: `repo::probe` and `write_new` use `rest::redact`,
-`rest::retry` logs reqwest's `Display` (safe only because `Endpoint::new` moved userinfo to a
-header), and `Repository.name` is `location()`, which strips userinfo by a different mechanism.
-`read_key_file` quotes serde errors that can include a key file's `hostname` and `username`
-into the passed-over warning in status. `read_worker_output` echoes 200 characters of any
-unreadable worker stdout line, the one unfiltered path from linked crates into diagnostics.
-The event log, enabled by one boolean, gets host labels, artifact paths and sampled source
-paths (user profile paths especially, given the presets), and is readable by more principals
-than `C:\ProgramData\hodd`; `status.rs` documents it, the README does not. The smoke zip
-contains up to 24 h of events and status and is meant for tickets, with no warning.
-`windows-e2e.ps1` puts the repository password in `$env:RESTIC_PASSWORD` for the rest of the
-process. Proposed: one redaction rule for every URL in a log, with a capturing-logger test
-on `https://user:pw@host/`; line and column only for key-file serde errors; a README note on
-the event log; `--password-file` in e2e. A config test refusing URL userinfo was proposed;
-whether config already refuses it was not checked. (operator, repocore, supervisor, source,
-vss, tooling)
-
-**Rec:** fix the redaction rule and the README note. If the tailnet-only option in `todo.md`
-is adopted, the URL half shrinks.
-
-## HYG-056 - Storage read, range and directory policies written per backend
-
-`LocalBackend::read_full_at_most`, `Cache::read_full_at_most` and the REST client each
-implement "check metadata length, `take(limit + 1)`, check again", differently.
-`read_partial` is the same sequence twice. Directory creation differs between local
-`write_file` (`create_dir`, never the root), cache (`create_dir_all`) and local `create`.
-Idempotent duplicate writes read the whole existing file back to compare, in `local.rs`
-`check_existing_file` and in REST `check_existing`, with different buffer sizes.
-`has_entry_named` reads the entire shard directory on every pack write into an existing shard.
-Proposed: `read_at_most`, a range helper and one directory rule in `backend.rs`; measure the
-shard scan with the backup bench. (storage)
-
-## HYG-058 - Source walker events recorded once, inconsistently or not at all
-
-Directories pruned by `if-present` or a glob and files dropped by `larger-than` leave no
-count or sample (an `if-present` marker can silently drop a department's data). `if_present`
-names are never validated (empty, separators) and non-UTF-8 entries are skipped by the marker
-check without saying so; `larger_than = 0` excludes every non-empty file. Of three
-timestamp-loss paths only one is reported (negative creation times and unconvertible
-FILETIMEs are dropped silently). Walk-note headlines live in `worker.rs` and details in
-`source.rs`, and have diverged: "volume mount folders not read" is also raised for recall-vetoed
-junctions, blocked junctions below a mount and unresolvable paths. The `FilesNotToBackup`
-origin label is spelled in three places. `escape_glob` and `fntb::escape` are two escape
-policies meeting in one compile. Entry errors name the original path but not the read path
-(shadow or live). Glob errors show the normalised pattern without its origin or position, and
-the supervisor compiles the set N+3 times to find bad FNTB entries because `compile` stops at
-the first. Duplicate tree node names abort the whole backup, unlike every other per-entry
-source problem. Proposed: counts and samples for exclusion effects; validate `if_present`;
-one timestamp helper; headlines next to details or split kinds; an `Origin` enum; one escape
-with a parameter; `io_error(original, read, ..)`; `compile` returning every bad pattern;
-per-directory refusal for duplicate names. (source, pipeline, supervisor)
-
-**Rec:** fix the exclusion-effect counts first; silently excluded data is the failure an
-operator would least expect from a backup tool.
-
-The 2026-12-13 design hunt adds: detail strings are written in `source.rs` and headlines in
-`worker.rs` `headline`; the walk reports each note to a required `hodd_source::NoteSink`, and
-the worker's sink logs it and samples it under one `NoteGroup::record` shared with changed
-files. The SACL-dropped warning travels sys (`SdPolicy` atomics) to source
-(`take_sacl_dropped`) to winattrs (`WindowsMetadataNote::SaclDropped`) to the sink, three hops
-for one boolean with an atomic swap protocol to avoid losing it. Proposed: `WalkNoteKind` owns
-its headline text next to its detail text; `SdPolicy` becomes plain walk state that emits the
-note itself when it flips, given the sink. Reach: `source.rs`, sys, `winattrs.rs`,
-`worker.rs`. (source)
-
 ## HYG-059 - Small one-offs
 
 - `ByteSize::kib`/`mib` are `const fn` with unchecked multiplication; `ByteSize`'s `Display`
@@ -526,17 +379,6 @@ None`, where restic fills both in; harmless, but a choice worth making deliberat
 (repo-storage). `Config.version` is stored and never needed after the version gate
 (binary-control).
 
-## HYG-015 - Rejected host-path exclude anchors are still dropped silently
-
-The Windows registry and known-folder reads now return and report their errors. What remains is
-in hodd-source: `profile_glob_roots` drops host-path anchors that fail `local_directory` or
-parsing without saying so, and the supervisor's `lost_host_patterns` rebuilds part of that
-knowledge with stand-in paths. Proposed: `ExcludeSet::compile` returns rejected anchors beside
-the matcher (as `fntb::to_globs` returns `skipped`), reported once per run and by
-`check-config`, and `lost_host_patterns` goes. It reaches every `compile` caller (hodd-source
-tests, `config.rs`, `commands.rs`, `supervisor.rs`), and `add_files_not_to_backup` compiles
-repeatedly, so reporting once needs a separate anchor step. (supervisor, source)
-
 ## HYG-049 - VSS HRESULT names and checkpoint lint rules
 
 Requester calls now go through one `Budget::call` helper, access denied is classified at the
@@ -566,24 +408,6 @@ archive-aware cancel from the worker side. (supervisor, operator)
 is still a string, so a malformed value makes `status --max-age` exit 1 rather than being refused
 when the status is written; typing it removes that path. (operator, binary-reporting)
 
-## HYG-028 - A wrong master key's config error names no file
-
-`display_log` now renders unused context and the whole source chain, and hodd's open path returns
-a typed `OpenError`. The repository config decryption failure, what a wrong master key produces,
-still carries no config id or backend location: enrich the config error mapping in
-`repository.rs`, alone or together with framing, key selection and validation. The CLI and worker
-still use the tuple-returning adapter. (repocore, operator)
-
-## HYG-037 - hodd-bench lives in the hodd crate
-
-Third-target code is gone behind a compile-time Windows and Linux guard, the interrupt shims are
-folded into `interrupt.rs`, and supervision is one method. What remains: `hodd-bench` is a binary
-of the hodd crate, built through a forwarding feature, calling the public
-`hodd_repo::bench::run_pipeline` and taking `scenario: String` instead of a clap `ValueEnum`.
-Move it to a hodd-repo binary or example or to `tools/hodd-bench`; moving the driver out of the
-library means either keeping a public pipeline entry point or making the observer public.
-(supervisor, tooling, repo-verify)
-
 ## HYG-009 - The VSS close poll remains
 
 The platform and REST 100 ms poll fallbacks are gone (one named `CHILD_EXIT_POLL` for Linux
@@ -602,3 +426,44 @@ processing passing both markers through, with separate underflow messages; and h
 queued directory handles are bounded by a hodd-repo read-ahead it does not name. One shared frame
 identity, or tree assembly before the readers, would make it one owner; both change the pipeline
 handoff. (pipeline, source)
+
+## HYG-020 - Two spellings still shared across types
+
+Status enums now declare serde and `Display` spellings together in one macro. Two pairs remain:
+status `Commit` and journal `State` each declare `committed`, `not` and `unknown` (a test checks
+they agree; one settled-state type that also models `Started` would make it one owner), and the
+hook phase is spelled both on `HookWhen` in `config.rs` and in the `config_json.rs` static-string
+contract. (operator, vss, source)
+
+## HYG-006 - The pipeline memory budget is unmeasured
+
+`parallelism/budget.rs` now owns the in-flight memory equation and a test against a stated
+ceiling. It is workload-specific (serialized trees have no size ceiling, and a cap would refuse
+backups stock restic accepts) and has not been checked against measured peaks: a bench that
+stalls the ordered head and the pack writers and records payload bytes per stage, pack bytes in
+assembly, queue and write, retained skipped-tree bytes, pending index entries and peak RSS would
+validate it. The packer and index five-minute age checks are admission-driven, so idle time and
+slow I/O can push index publication past ten minutes. (pipeline, tooling)
+
+## HYG-012 - The worker gate cannot tell a same-version rebuild
+
+The worker now greets with the package version before reading stdin, and the supervisor checks it
+before sending any job bytes, so a mismatched child never receives the master key. What it cannot
+catch is the skew the entry was about: a binary replaced at `current_exe()`'s path between the
+supervisor's start and the worker spawn, usually a rebuild of the same version. Ruled out: any
+rustc wrapping in hodd.
+
+The mechanism to use is brokkr's `[cargo_env]` (`brokkr man config cargo_env`): a project script
+computes a content-exact source identity per cargo invocation, brokkr sets it on cargo, and a
+`crates/hodd` build script embeds it with `cargo::rerun-if-env-changed`, so hodd recompiles only
+when the identity changes. Equal identities mean the same source, so a same-source rebuild passes
+harmlessly and any source change is refused. A plain `cargo` (rust-analyzer, or CI's Windows
+`cargo build` unless it goes through brokkr) never sets the variable, so the build script must
+treat it as absent and the gate falls back to the package version there; whether CI's Windows
+build should go through brokkr to get the identity is part of the work. Lessons from mogwai, which
+did the same (bz mogwai#18): read the identity only at the executable entry point, with a
+textlint guard keeping it out of the libraries, so a changed identity recompiles the binary and
+not every consumer; and give the `[cargo_env]` entry an `if_exists` on its script, so `--commit`
+builds of older commits see it absent instead of failing. A `[cargo_env]` name may
+not start with `CARGO`, `RUST`, `BROKKR_`, `LD_`, and a cargo config `[env]` entry for the same
+name is refused. (supervisor)

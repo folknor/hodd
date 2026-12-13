@@ -8,6 +8,29 @@ use crate::{
     blob::tree::comp_to_osstr,
 };
 
+fn ancestor_metadata() -> Metadata {
+    #[cfg(unix)]
+    let (uid, gid) = effective_owner();
+    Metadata {
+        // Synthetic directories must be traversable. On Unix their owner is the
+        // backup process, as with a directory it creates. Without explicit IDs,
+        // restic restores them as UID and GID 0, which may be unmapped.
+        mode: Some(0o755),
+        #[cfg(unix)]
+        uid: Some(uid),
+        #[cfg(unix)]
+        gid: Some(gid),
+        ..Metadata::default()
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_owner() -> (u32, u32) {
+    // SAFETY: These functions have no arguments or caller preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
 /// `TreeIterator` turns an Iterator yielding items with paths and Nodes into an
 /// Iterator which ensures that all subdirectories are visited and closed.
 /// The resulting Iterator yields a `TreeType` which either contains the original
@@ -24,6 +47,7 @@ pub(crate) struct TreeIterator<T, I> {
     path: PathBuf,
     /// The current item.
     item: Option<T>,
+    ancestor_metadata: Metadata,
 }
 
 impl<T, I> TreeIterator<T, I>
@@ -36,6 +60,7 @@ where
             iter,
             path: PathBuf::new(),
             item,
+            ancestor_metadata: ancestor_metadata(),
         }
     }
 
@@ -100,12 +125,11 @@ where
                                     let name = node.name().into_owned();
                                     return Some(TreeType::NewTree((path, node, name)));
                                 }
-                                // Use mode 755 for missing dirs, so they can be accessed
-                                let meta = Metadata {
-                                    mode: Some(0o755),
-                                    ..Default::default()
-                                };
-                                let node = Node::new_node(&p, NodeType::Dir, meta);
+                                let node = Node::new_node(
+                                    &p,
+                                    NodeType::Dir,
+                                    self.ancestor_metadata.clone(),
+                                );
                                 return Some(TreeType::NewTree((
                                     self.path.clone(),
                                     node,

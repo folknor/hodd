@@ -8,20 +8,12 @@ use crate::blob::{BlobId, BlobType};
 use crate::{
     backend::decrypt::DecryptWriteBackend,
     error::RusticResult,
+    parallelism::budget::PERSISTENCE_STAGE_AGE,
     repofile::indexfile::{IndexFile, IndexPack},
 };
 
-pub(super) mod constants {
-    use std::time::Duration;
-
-    /// The maximum number of blobs to index before saving the index.
-    pub(super) const MAX_COUNT: usize = 50_000;
-    // This bounds how long written packs wait for an index save.
-    // The packer's age limit applies to blobs still waiting for a pack write.
-    /// The maximum age of an index before saving the index. Checked when a pack is
-    /// added, not by a timer; like the packer's, the age is monotonic and not injected.
-    pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
-}
+/// Number of pending blobs that triggers a save after admitting a whole pack.
+pub(crate) const INDEX_BATCH_BLOB_THRESHOLD: usize = 50_000;
 
 /// The index of the packs a backup writes, shared by both pack writers. It records
 /// packs; whether a blob is already stored this backup is each packer's own decision.
@@ -94,7 +86,7 @@ impl PendingIndex {
     }
 
     fn should_save(&self) -> bool {
-        self.count >= constants::MAX_COUNT || self.created.elapsed() >= constants::MAX_AGE
+        self.count >= INDEX_BATCH_BLOB_THRESHOLD || self.created.elapsed() >= PERSISTENCE_STAGE_AGE
     }
 }
 
@@ -226,7 +218,9 @@ mod tests {
             pack.add(BlobId::default(), BlobType::Data, 0, 32, None);
             pack
         });
-        first.blobs.resize(constants::MAX_COUNT, first.blobs[0]);
+        first
+            .blobs
+            .resize(INDEX_BATCH_BLOB_THRESHOLD, first.blobs[0]);
 
         thread::scope(|scope| -> anyhow::Result<()> {
             let first_add = scope.spawn(|| indexer.add(first));
@@ -294,7 +288,7 @@ mod tests {
         let mut pack = IndexPack::default();
         pack.add(BlobId::default(), BlobType::Data, 0, 32, None);
         let blob = pack.blobs[0];
-        pack.blobs.resize(constants::MAX_COUNT - 1, blob);
+        pack.blobs.resize(INDEX_BATCH_BLOB_THRESHOLD - 1, blob);
         indexer.add(pack)?;
         assert_eq!(backend.list_with_size(FileType::Index)?.len(), before);
 
@@ -324,7 +318,7 @@ mod tests {
         let before = backend.list_with_size(FileType::Index)?.len();
         indexer.add(IndexPack::default())?;
         let now = Instant::now();
-        indexer.0.pending.lock().unwrap().created = now.checked_sub(constants::MAX_AGE).unwrap();
+        indexer.0.pending.lock().unwrap().created = now.checked_sub(PERSISTENCE_STAGE_AGE).unwrap();
         assert_eq!(backend.list_with_size(FileType::Index)?.len(), before);
 
         indexer.add(IndexPack::default())?;

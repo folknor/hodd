@@ -356,12 +356,12 @@ fn check_config(
             log::warn!("{warning}");
         }
     });
+    let (set, rejected) = hodd_source::ExcludeSet::compile(&rules)?;
     if cfg!(windows) && !machine_output {
-        for warning in crate::supervisor::lost_host_patterns(&rules) {
+        for warning in rejected {
             log::warn!("{warning}");
         }
     }
-    let set = hodd_source::ExcludeSet::compile(&rules)?;
     match output {
         Report::Config => report::check_config(&cfg, &host, roots.as_paths(), &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,

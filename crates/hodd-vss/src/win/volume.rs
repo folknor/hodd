@@ -26,8 +26,9 @@ use super::com::Budget;
 use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, ParsedPath, ShadowMap, is_extended_unc_path, mount_folder_components,
-    nt_volume_name, parse_reparse_link, push_component, split_volume_path, wide_eq_ascii_ci,
+    BACKSLASH, ParsedPath, ShadowMap, ShadowPath, classify_shadow_path, is_extended_unc_path,
+    mount_folder_components, nt_volume_name, parse_reparse_link, push_component, split_volume_path,
+    wide_eq_ascii_ci,
 };
 use crate::plan::{SourceRoot, Topology};
 
@@ -209,34 +210,50 @@ pub(crate) fn verify_root(
     device: &[u16],
     budget: &Budget,
 ) -> Result<(), Error> {
-    let mut path = device.to_vec();
     let changed = |shadow: &[u16]| {
         Error::new(ErrorKind::ShadowRootChanged {
             root: to_path(&source.original.original()),
             shadow: to_path(shadow),
         })
     };
-    let open_plain = |path: &[u16]| {
-        let handle = open_no_follow(path, FILE_READ_ATTRIBUTES, budget)?;
-        if is_reparse_point(&handle, path, budget)? {
-            return Err(changed(path));
-        }
-        Ok(handle)
-    };
-    if let Some((leaf, ancestors)) = source.rel.split_last() {
-        for component in ancestors {
-            push_component(&mut path, component);
-            open_plain(&path)?;
-        }
-        push_component(&mut path, leaf);
-    }
     // Compare the full ID on the planned volume's shadow. Opening the bare device
     // with its trailing separator opens the root directory for drive-root sources.
-    let handle = open_plain(&path)?;
-    if file_id(&handle, &path, budget)? != source.file_id {
+    let (handle, path) = open_shadow_leaf(
+        device,
+        source.rel.iter().map(Vec::as_slice),
+        FILE_READ_ATTRIBUTES,
+        budget,
+        changed,
+    )?;
+    if is_reparse_point(&handle, &path, budget)?
+        || file_id(&handle, &path, budget)? != source.file_id
+    {
         return Err(changed(&path));
     }
     Ok(())
+}
+
+/// Walk the immutable shadow top-down. A reparse point is allowed at the leaf
+/// so the caller can inspect its metadata without crossing it.
+fn open_shadow_leaf<'a>(
+    device: &[u16],
+    mut components: impl DoubleEndedIterator<Item = &'a [u16]>,
+    access: u32,
+    budget: &Budget,
+    reparse_ancestor: impl FnOnce(&[u16]) -> Error,
+) -> Result<(Handle, Vec<u16>), Error> {
+    let mut path = device.to_vec();
+    if let Some(leaf) = components.next_back() {
+        for component in components {
+            push_component(&mut path, component);
+            let handle = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget)?;
+            if is_reparse_point(&handle, &path, budget)? {
+                return Err(reparse_ancestor(&path));
+            }
+        }
+        push_component(&mut path, leaf);
+    }
+    Ok((open_no_follow(&path, access, budget)?, path))
 }
 
 fn query_final_path(
@@ -423,7 +440,27 @@ const REPARSE_WORDS: u32 = MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 4;
 
 /// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
 fn read_mount_target(path: &[u16], budget: &Budget) -> Result<Option<Vec<u16>>, Error> {
-    let h = open_no_follow(path, 0, budget)?;
+    let ShadowPath::Shadow { device_len } = classify_shadow_path(path) else {
+        return Err(ErrorKind::BadDevice {
+            device: lossy(path),
+        }
+        .into());
+    };
+    let (device, folder) = path.split_at(device_len);
+    let (h, _) = open_shadow_leaf(
+        device,
+        folder.split(|&c| c == BACKSLASH),
+        0,
+        budget,
+        |ancestor| {
+            ErrorKind::Win32 {
+                op: "verify mount ancestor",
+                path: Some(to_path(ancestor)),
+                source: io::Error::new(io::ErrorKind::InvalidData, "ancestor is a reparse point"),
+            }
+            .into()
+        },
+    )?;
     let mut buf = vec![0u32; REPARSE_WORDS as usize];
     let mut returned = 0u32;
     budget.check("DeviceIoControl")?;
@@ -484,6 +521,61 @@ mod tests {
         source.file_id[0] ^= 1;
         let error = verify_root(&source, &source.volume, &budget).expect_err("ID mismatch");
         assert!(matches!(error.kind, ErrorKind::ShadowRootChanged { .. }));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs Windows directory symlink privileges"]
+    fn mount_walk_rejects_reparse_ancestors_but_opens_reparse_leaves() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let parent = exe.parent().expect("test executable has a parent");
+        let device: Vec<_> = parent.canonicalize()?.as_os_str().encode_wide().collect();
+        let name = format!("vss-ancestor-probe-{}", std::process::id());
+        let link = parent.join(&name);
+        std::os::windows::fs::symlink_dir(parent, &link)?;
+        struct RemoveLink(PathBuf);
+        impl Drop for RemoveLink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _remove = RemoveLink(link);
+        let alias: Vec<_> = name.encode_utf16().collect();
+        let file: Vec<_> = exe
+            .file_name()
+            .expect("test executable name")
+            .encode_wide()
+            .collect();
+        let budget = Budget::until(Instant::now() + Duration::from_secs(30));
+        let reject = |path: &[u16]| {
+            Error::new(ErrorKind::RootIsReparsePoint {
+                root: to_path(path),
+            })
+        };
+        let (handle, alias_path) = open_shadow_leaf(
+            &device,
+            [alias.as_slice()].into_iter(),
+            FILE_READ_ATTRIBUTES,
+            &budget,
+            reject,
+        )?;
+        assert!(is_reparse_point(&handle, &alias_path, &budget)?);
+        let mut redirected = alias_path.clone();
+        push_component(&mut redirected, &file);
+        open_no_follow(&redirected, 0, &budget)?;
+
+        let Err(error) = open_shadow_leaf(
+            &device,
+            [alias.as_slice(), file.as_slice()].into_iter(),
+            0,
+            &budget,
+            reject,
+        ) else {
+            panic!("the ancestor must block the open");
+        };
+        assert!(
+            matches!(error.kind, ErrorKind::RootIsReparsePoint { root } if root == to_path(&alias_path))
+        );
         Ok(())
     }
 }

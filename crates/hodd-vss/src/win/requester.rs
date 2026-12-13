@@ -23,6 +23,9 @@ use crate::writer::{WriterFinding, WriterPolicy, decide};
 // Retry contention and retryable writer failures within the same create budget.
 const CREATE_RETRIES: u32 = 2;
 
+#[cfg(all(test, feature = "fault-injection"))]
+type AfterSnapshot<'a> = Option<&'a mut dyn FnMut(&Session) -> Result<(), Error>>;
+
 /// Plain-data result of a successful create, handed to the caller's thread.
 #[derive(Debug)]
 pub(crate) struct Created {
@@ -40,16 +43,12 @@ pub(crate) struct Created {
 /// Discovers roots once, then runs fresh requester attempts under the same soft budget
 /// using [`retry::run`]. The budget was fixed by the caller before the worker thread
 /// started, so worker and COM setup count against it.
-///
-/// The real clock, jitter and sleep are supplied here rather than taken as parameters:
-/// the retry decisions are tested on Linux through `retry::run`'s closures, and no test
-/// deliberately drives the live retry path (the Windows fault case injects a permanent
-/// error). A test that does belongs on the `fault-injection` seam, with its own backoff.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
     mut warnings: Vec<String>,
+    #[cfg(all(test, feature = "fault-injection"))] mut after_snapshot: AfterSnapshot<'_>,
 ) -> Result<(Session, Created), Error> {
     let sources = roots
         .iter()
@@ -66,7 +65,15 @@ pub(crate) fn create(
             std::thread::sleep(backoff);
         },
         // `attempt` has fully torn down its requester before returning an error.
-        || attempt(&sources, opts, &budget),
+        || {
+            attempt(
+                &sources,
+                opts,
+                &budget,
+                #[cfg(all(test, feature = "fault-injection"))]
+                &mut after_snapshot,
+            )
+        },
     )?;
     let (session, mut created) = retried.value;
     warnings.append(&mut created.warnings);
@@ -80,6 +87,7 @@ fn attempt(
     sources: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
+    #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
 ) -> Result<(Session, Created), Error> {
     const OP: &str = "CreateVssBackupComponentsInternal";
     let mut raw = std::ptr::null_mut();
@@ -93,7 +101,15 @@ fn attempt(
     // SAFETY: an owned, non-null IVssBackupComponents pointer from the constructor.
     let components = unsafe { IVssBackupComponents::from_raw(raw) };
     let mut session = Session::new(components);
-    match steps(&mut session, sources, opts, budget) {
+    let result = steps(&mut session, sources, opts, budget);
+    #[cfg(all(test, feature = "fault-injection"))]
+    let result = result.and_then(|created| {
+        if let Some(inject) = after_snapshot {
+            inject(&session)?;
+        }
+        Ok(created)
+    });
+    match result {
         Ok(created) => Ok((session, created)),
         Err(mut e) => {
             e.cleanup.extend(session.teardown());
@@ -340,4 +356,67 @@ pub(crate) fn snapshot_properties(
         .into());
     }
     Ok((device, ticks))
+}
+
+#[cfg(all(test, feature = "fault-injection"))]
+mod tests {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::win::com::{ComGuard, hres, security};
+    use crate::writer::OtherWriters;
+
+    #[test]
+    #[ignore = "needs an elevated Windows VM"]
+    fn create_retries_after_deleting_the_failed_snapshot() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().expect("the executable has a parent directory");
+        let root = crate::path::parse(&root.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        let opts = SnapshotOptions::new(WriterPolicy {
+            required: Vec::new(),
+            others: OtherWriters::Warn,
+        });
+        let _com = ComGuard::init()?;
+        let warnings = security()?.into_iter().collect();
+        let budget = Budget::until(Instant::now() + Duration::from_mins(10));
+        let mut first_failure = None;
+        let (mut session, created) = create(
+            &[root],
+            &opts,
+            budget,
+            warnings,
+            Some(&mut |attempt| {
+                let Some((id, failed_at)) = first_failure else {
+                    first_failure = Some((attempt.snapshot_ids[0], Instant::now()));
+                    return Err(com_err(
+                        "injected after snapshot",
+                        VSS_E_SNAPSHOT_SET_IN_PROGRESS,
+                    ));
+                };
+                assert!(failed_at.elapsed() >= retry::jittered_backoff(0));
+                assert_ne!(attempt.snapshot_ids[0], id);
+                let error = snapshot_properties(&attempt.components(), id, None)
+                    .expect_err("the previous attempt's snapshot must already be gone");
+                assert!(matches!(
+                    error.kind,
+                    ErrorKind::Com { hr, .. } if hr == hres(VSS_E_OBJECT_NOT_FOUND)
+                ));
+                Ok(())
+            }),
+        )?;
+        let cleanup = session.teardown();
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+        assert_eq!(created.attempts, 2);
+        let [prior] = created.prior_failures.as_slice() else {
+            panic!("expected one prior failure: {:?}", created.prior_failures);
+        };
+        assert!(prior.cleanup.is_empty(), "{:?}", prior.cleanup);
+        assert!(matches!(
+            prior.kind,
+            ErrorKind::Com { op: "injected after snapshot", hr }
+                if hr == hres(VSS_E_SNAPSHOT_SET_IN_PROGRESS)
+        ));
+        Ok(())
+    }
 }

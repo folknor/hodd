@@ -516,6 +516,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn is_parent_compares_sizes() {
+        let parent_node = file_with_inode(1);
+        let mut current = parent_node.clone();
+        current.meta.size = 1;
+        let parent = parent_over(
+            Tree {
+                nodes: vec![parent_node.clone()],
+            },
+            false,
+            false,
+        );
+
+        assert!(matches!(
+            parent.is_parent(&parent_node, OsStr::new("file")),
+            ParentResult::Matched(_)
+        ));
+        assert!(matches!(
+            parent.is_parent(&current, OsStr::new("file")),
+            ParentResult::NotMatched
+        ));
+    }
+
     fn parent_over(tree: Tree, ignore_ctime: bool, ignore_inode: bool) -> Parent {
         Parent {
             root: None,

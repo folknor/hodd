@@ -240,7 +240,7 @@ pub use {
     },
     configfile::{Chunker, ConfigFile, RepoConfig},
     indexfile::{IndexBlob, IndexFile, IndexId, IndexPack},
-    keyfile::{KeyFile, KeyId, MasterKey},
+    keyfile::{KeyFile, KeyId},
     packfile::{HeaderEntry, PackHeaderLength, PackHeaderRef, PackId},
     snapshotfile::{DeleteOption, SnapshotFile, SnapshotId, SnapshotSummary, StringList},
 };

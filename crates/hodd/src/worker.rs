@@ -17,9 +17,7 @@ use hodd_repo::{
 use hodd_source::{LiveResolver, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind};
 
 use crate::exit::Exit;
-use crate::protocol::{
-    self, Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult,
-};
+use crate::protocol::{Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
 
 const MAX_FILE_ERRORS: usize = 20;
 /// Samples status keeps of each note kind; the run log has every note.
@@ -171,24 +169,42 @@ fn log_send_failure(e: &std::io::Error) {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "worker stdout carries newline-delimited messages to the supervisor"
-)]
 fn send_checked(m: &Msg) -> std::io::Result<()> {
     let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
+    write_stdout(line.as_bytes())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker stdout carries the version greeting and newline-delimited protocol messages"
+)]
+fn write_stdout(line: &[u8]) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
-    writeln!(out, "{line}")?;
+    out.write_all(line)?;
+    out.write_all(b"\n")?;
     out.flush()
+}
+
+pub(crate) const fn package_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 
 fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
 }
 
+/// Reports a startup failure after greeting the supervisor.
+pub fn fatal(message: String) -> Exit {
+    if greet() {
+        return report_fatal(message);
+    }
+    log::error!("{message}");
+    Exit::Fatal
+}
+
 /// Reports a fatal error to the supervisor, which logs and records it. The worker logs it
 /// only when the report cannot be written, so it appears in the run log once.
-pub fn fatal(message: String) -> Exit {
+fn report_fatal(message: String) -> Exit {
     let msg = Msg::Fatal { message };
     if let Err(e) = send_checked(&msg) {
         log_send_failure(&e);
@@ -199,21 +215,32 @@ pub fn fatal(message: String) -> Exit {
     Exit::Fatal
 }
 
+fn greet() -> bool {
+    if let Err(e) = write_stdout(package_version().as_bytes()) {
+        log_send_failure(&e);
+        return false;
+    }
+    true
+}
+
 /// `seams` were read at process start, so a bad one never reaches here.
 pub fn run(seams: &seams::WorkerSeams) -> Exit {
+    if !greet() {
+        return Exit::Fatal;
+    }
     if let Err(e) = seams.hang(seams::HangPoint::BeforeRead) {
-        return fatal(e);
+        return report_fatal(e);
     }
     // The job text holds the master key: every buffer it passes through is wiped on drop.
     let input = match read_job(&mut std::io::stdin().lock()) {
         Ok(input) => input,
-        Err(e) => return fatal(format!("reading job: {e}")),
+        Err(e) => return report_fatal(format!("reading job: {e}")),
     };
     let job: Job = match serde_json::from_slice(&input) {
         Ok(j) => j,
         // serde_json's message can quote the input; report only its category and position.
         Err(e) => {
-            return fatal(format!(
+            return report_fatal(format!(
                 "parsing job: {:?} error at line {} column {}",
                 e.classify(),
                 e.line(),
@@ -222,15 +249,6 @@ pub fn run(seams: &seams::WorkerSeams) -> Exit {
         }
     };
     drop(input);
-    if job.protocol_version != protocol::VERSION || job.release != protocol::RELEASE {
-        return fatal(format!(
-            "incompatible worker job: supervisor protocol {} and release {}, worker protocol {} and release {}",
-            job.protocol_version,
-            job.release,
-            protocol::VERSION,
-            protocol::RELEASE
-        ));
-    }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
     execute(job, seams)
@@ -271,7 +289,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // Decoding the job accepted its roots only unchanged; a shadow map must register
     // exactly those roots, or it would read a root through another one's volume.
     if let Err(e) = job.check_resolver_roots() {
-        return fatal(e);
+        return report_fatal(e);
     }
     let roots = job.roots.clone();
     let diagnostics = Arc::new(EntryDiagnostics::default());
@@ -290,11 +308,11 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         None,
     ) {
         Ok(r) => r,
-        Err((_, msg)) => return fatal(msg),
+        Err((_, msg)) => return report_fatal(msg),
     };
     let opened = repo.config().id.to_hex();
     if opened.as_str() != job.repository_id {
-        return fatal(format!(
+        return report_fatal(format!(
             "repository at {} is now {}, not the {} the supervisor opened",
             job.repository,
             opened.as_str(),
@@ -303,7 +321,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     }
     let repo = match repo.to_indexed_ids() {
         Ok(r) => r,
-        Err(e) => return fatal(e.display_log()),
+        Err(e) => return report_fatal(e.display_log()),
     };
     // Decoding the job validated the rules and compiled the matcher.
     let excludes = job.excludes.clone().into_set();
@@ -319,19 +337,19 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         Arc::clone(&diagnostics) as Arc<dyn NoteSink>,
     );
 
-    let program_version = format!("hodd {}", env!("CARGO_PKG_VERSION"));
+    let program_version = format!("hodd {}", package_version());
     let mut snap_opts = SnapshotOptions::default()
         .host(job.host.clone())
         .command(program_version.clone());
     for t in &job.tags {
         snap_opts = match snap_opts.add_tags(t) {
             Ok(o) => o,
-            Err(e) => return fatal(e.display_log()),
+            Err(e) => return report_fatal(e.display_log()),
         };
     }
     let mut snap = match snap_opts.to_snapshot() {
         Ok(s) => s,
-        Err(e) => return fatal(e.display_log()),
+        Err(e) => return report_fatal(e.display_log()),
     };
     snap.program_version = program_version;
     // Read the supervisor's chosen snapshot once.
@@ -344,7 +362,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         Some(id) => {
             let id = match id.parse::<Id>() {
                 Ok(id) => SnapshotId::from(id),
-                Err(e) => return fatal(e.display_log()),
+                Err(e) => return report_fatal(e.display_log()),
             };
             match repo.get_snapshot(&id) {
                 Ok(parent) => Some(parent),
@@ -370,7 +388,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     };
 
     if let Err(e) = seams.hang(seams::HangPoint::BeforeStarted) {
-        return fatal(e);
+        return report_fatal(e);
     }
     // `started` is the publication boundary: the supervisor records `commit = not` only
     // for a run whose whole output it read without this line, so nothing that can POST a
@@ -380,7 +398,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         return Exit::Fatal;
     }
     if let Err(e) = seams.hang(seams::HangPoint::AfterStarted) {
-        return fatal(e);
+        return report_fatal(e);
     }
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
@@ -395,7 +413,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
                 {
                     send(&Msg::Warning { message });
                 }
-                return fatal(e.display_log());
+                return report_fatal(e.display_log());
             }
         };
     let unreadable_root = parent_outcome.unreadable_root();
@@ -525,15 +543,7 @@ fn write_bench_report(
 /// What a note kind's status line and log lines lead with.
 fn headline(key: NoteKey) -> &'static str {
     match key {
-        NoteKey::Walk(WalkNoteKind::BlockedMount) => "volume mount folders not read",
-        NoteKey::Walk(WalkNoteKind::MetadataOnly) => "entries backed up as metadata only",
-        NoteKey::Walk(WalkNoteKind::SecurityDescriptor) => "security descriptors not read",
-        NoteKey::Walk(WalkNoteKind::ExtendedAttributes) => "extended attributes not read",
-        NoteKey::Walk(WalkNoteKind::SecurityDescriptorAndExtendedAttributes) => {
-            "security descriptors and extended attributes not read"
-        }
-        NoteKey::Walk(WalkNoteKind::SaclDropped) => "SACLs not backed up",
-        NoteKey::Walk(WalkNoteKind::Timestamp) => "timestamps omitted",
+        NoteKey::Walk(kind) => kind.headline(),
         NoteKey::ChangedFile => "files changed while being read",
     }
 }

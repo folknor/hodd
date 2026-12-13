@@ -87,7 +87,7 @@ impl<'s> Pipeline<'s, '_> {
         I: Iterator + Send + 's,
         I::Item: Send + 's,
     {
-        let (tx, rx) = sync_channel(0);
+        let (tx, rx) = sync_channel(crate::parallelism::budget::RENDEZVOUS_CAPACITY);
         self.spawn(move |stop| {
             while !stop.requested() {
                 let Some(item) = input.next() else { break };
@@ -235,6 +235,28 @@ mod tests {
     #[test]
     fn dropping_output_does_not_drain_readahead() -> Result<()> {
         let pulls = AtomicUsize::new(0);
+        let (prefetched, wait) = sync_channel(1);
+        let input = (0..10_000).inspect(|_| {
+            if pulls.fetch_add(1, Ordering::SeqCst) == 1 {
+                assert!(prefetched.send(()).is_ok());
+            }
+        });
+        run(&Cancel::default(), None, |pipeline| -> Result<()> {
+            let mut output = pipeline.readahead(input);
+            assert_eq!(output.next(), Some(0));
+            wait.recv_timeout(TIMEOUT)?;
+            drop(output);
+            Ok(())
+        })?;
+        // The second item was pulled without a second receive. Disconnecting
+        // that handoff must end the producer without another input pull.
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_output_disconnects_composed_stages() {
+        let pulls = AtomicUsize::new(0);
         let input = (0..10_000).inspect(|_| {
             _ = pulls.fetch_add(1, Ordering::SeqCst);
         });
@@ -245,8 +267,7 @@ mod tests {
         });
         // One consumed, one at each readahead and two in the map. A
         // worker racing disconnect may have started another input pull.
-        anyhow::ensure!(pulls.load(Ordering::SeqCst) <= 6);
-        Ok(())
+        assert!((1..=6).contains(&pulls.load(Ordering::SeqCst)));
     }
 
     #[test]
@@ -256,23 +277,34 @@ mod tests {
         let input = (0..100).inspect(|_| {
             _ = pulls.fetch_add(1, Ordering::SeqCst);
         });
+        let (tail_started, wait) = sync_channel(1);
+        let wait = Mutex::new(wait);
         run(&cancel, None, |pipeline| {
             let map = pipeline.ordered_map(
                 input,
                 2,
                 |i| {
                     if i == 0 {
+                        // Keep the head from yielding until both slots are occupied.
+                        assert!(
+                            wait.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .recv_timeout(TIMEOUT)
+                                .is_ok()
+                        );
                         cancel.fail(crate::RusticError::new(crate::ErrorKind::Backend, "stop"));
+                    } else if i == 1 {
+                        assert!(tail_started.send(()).is_ok());
                     }
                     i
                 },
                 identity,
             );
             // Even a consumer that keeps asking must not admit more work.
-            map.for_each(drop);
+            assert!(map.eq([0, 1]));
         });
         anyhow::ensure!(cancel.take_cause().is_some());
-        assert!(pulls.load(Ordering::SeqCst) <= 2);
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
         Ok(())
     }
 

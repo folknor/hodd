@@ -24,7 +24,7 @@ mod sys;
 pub mod winattrs;
 
 pub use excludes::{
-    ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, ValidatedExcludes,
+    ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, RejectedAnchor, ValidatedExcludes,
     WINDOWS_SYSTEM_PRESET,
 };
 pub use resolve::{LiveResolver, Resolved, Resolver};

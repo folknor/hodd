@@ -13,7 +13,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::exit::Exit;
-use crate::rest::{Budget, Probe, RestBackend, RestOptions, probe_config, redact};
+use crate::rest::{Budget, Probe, RestBackend, RestOptions, probe_config, redacted_url};
 
 /// Resolved options for the selected repository backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,19 +131,16 @@ impl RepoLocation {
                         Exit::RepoMissing,
                         format!(
                             "repository {} does not exist (404 on config)",
-                            redact(url.as_str())
+                            redacted_url(url)
                         ),
                     )),
                     Probe::Denied(s) => Err((
                         Exit::Fatal,
-                        format!(
-                            "repository {} access denied (HTTP {s})",
-                            redact(url.as_str())
-                        ),
+                        format!("repository {} access denied (HTTP {s})", redacted_url(url)),
                     )),
                     Probe::Other(e) => Err((
                         Exit::Fatal,
-                        format!("repository {} probe failed: {e}", redact(url.as_str())),
+                        format!("repository {} probe failed: {e}", redacted_url(url)),
                     )),
                 }
             }

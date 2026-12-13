@@ -83,6 +83,10 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `chunker` - The checked repository chunker parameters.
     /// * `cancel` - The backup's stop signal.
     /// * `compressors` - The data packer's compression workers.
+    ///
+    /// # Errors
+    ///
+    /// * If a data packer thread could not start.
     pub(crate) fn new<BE: DecryptWriteBackend>(
         be: BE,
         index: &'a I,
@@ -91,19 +95,19 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         chunker: ChunkerParams,
         cancel: Cancel,
         compressors: usize,
-    ) -> Self {
+    ) -> RusticResult<Self> {
         let pack_sizer = PackSizer::new(
             config.packs(BlobType::Data),
             index.total_size(BlobType::Data),
         );
-        let data_packer = Packer::new(
+        let data_packer = Packer::try_new(
             be,
             BlobType::Data,
             indexer,
             pack_sizer,
             cancel.clone(),
             compressors,
-        );
+        )?;
 
         let chunk_len_zeroes = chunker.zero_chunk_len();
         let zero_chunk = (
@@ -111,13 +115,13 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
             DataId::from(hash(&vec![0; chunk_len_zeroes])),
         );
 
-        Self {
+        Ok(Self {
             index,
             data_packer,
             cancel,
             chunker,
             zero_chunk,
-        }
+        })
     }
 
     /// Processes the given item.
@@ -310,7 +314,7 @@ mod tests {
             repo.config().chunker().for_backup()?,
             Cancel::default(),
             1,
-        );
+        )?;
         let diagnostics = Recorded::default();
         let size = 7;
         let cases = [

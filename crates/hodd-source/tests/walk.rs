@@ -56,7 +56,7 @@ impl Resolver for PrefixResolver {
 }
 
 #[derive(Default)]
-struct Notes(std::sync::Mutex<Vec<String>>);
+struct Notes(std::sync::Mutex<Vec<(WalkNoteKind, Option<PathBuf>, String)>>);
 
 impl Notes {
     fn is_empty(&self) -> bool {
@@ -65,6 +65,19 @@ impl Notes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
     }
+
+    /// Every recorded note as `(kind, path)`, sorted.
+    fn kinds_and_paths(&self) -> Vec<(WalkNoteKind, Option<PathBuf>)> {
+        let mut all: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(kind, path, _)| (*kind, path.clone()))
+            .collect();
+        all.sort();
+        all
+    }
 }
 
 impl NoteSink for Notes {
@@ -72,7 +85,7 @@ impl NoteSink for Notes {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(format!("{kind:?} {path:?}: {detail}"));
+            .push((kind, path.map(Path::to_path_buf), detail.to_owned()));
     }
 }
 
@@ -126,7 +139,7 @@ fn source(fix: &Path) -> anyhow::Result<(ShadowSource<PrefixResolver>, Arc<Notes
     let roots = parse_roots(&["/orig/other.txt", "/orig/data"])?;
     let resolver = PrefixResolver::new("/orig", fix).block("/orig/data/blocked");
     let (notes, sink) = notes();
-    let src = ShadowSource::new(roots, resolver, ExcludeSet::compile(&rules())?, sink);
+    let src = ShadowSource::new(roots, resolver, ExcludeSet::compile(&rules())?.0, sink);
     Ok((src, notes))
 }
 
@@ -158,7 +171,16 @@ fn walk_order_excludes_and_uses_parent_mapping_for_directories() -> anyhow::Resu
     // The resolver would block this path if asked. The walker inherits the
     // parent read path for the ordinary directory and visits its descendants.
     assert_eq!(paths, expect);
-    assert!(notes.is_empty());
+    // Each exclusion reports its effect once, at the excluded entry.
+    let excluded = |kind, path: &str| (kind, Some(PathBuf::from(path)));
+    assert_eq!(
+        notes.kinds_and_paths(),
+        vec![
+            excluded(WalkNoteKind::ExcludedByGlob, "/orig/data/skipme"),
+            excluded(WalkNoteKind::ExcludedByMarker, "/orig/data/marked"),
+            excluded(WalkNoteKind::ExcludedBySize, "/orig/data/b/big.bin"),
+        ]
+    );
     Ok(())
 }
 
@@ -169,7 +191,7 @@ fn missing_root_is_an_error_entry() -> anyhow::Result<()> {
     let src = ShadowSource::new(
         roots,
         PrefixResolver::new("/orig", fix.path()),
-        ExcludeSet::compile(&ExcludeRules::default())?,
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
         notes().1,
     );
     let items: Vec<_> = src.entries().collect();
@@ -190,7 +212,7 @@ fn live_symlink_root_is_an_error_entry() -> anyhow::Result<()> {
     let src = ShadowSource::new(
         roots,
         hodd_source::LiveResolver,
-        ExcludeSet::compile(&ExcludeRules::default())?,
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
         notes().1,
     );
     let mut entries = src.entries();
@@ -216,7 +238,7 @@ fn blocked_root_is_an_error() -> anyhow::Result<()> {
     let src = ShadowSource::new(
         roots,
         PrefixResolver::new("/orig", fix.path()).block("/orig/data"),
-        ExcludeSet::compile(&ExcludeRules::default())?,
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
         sink,
     );
     let items: Vec<_> = src.entries().collect();
@@ -235,7 +257,7 @@ fn roots_are_exempt_from_excludes_but_children_are_not() -> anyhow::Result<()> {
     let fix = fixture()?;
     fs::write(fix.path().join("data/.nobackup"), b"")?;
     let roots = parse_roots(&["/orig/data", "/orig/other.txt"])?;
-    let excludes = ExcludeSet::compile(&ExcludeRules {
+    let (excludes, _) = ExcludeSet::compile(&ExcludeRules {
         globs: vec!["/orig/data".into()],
         if_present: vec![".nobackup".into()],
         larger_than: Some(0),

@@ -73,10 +73,3 @@ directory), the status temporary write, its rename and directory sync. None of i
 and Windows ends the process about 5 s after the event, so on a slow or wedged disk status is
 lost. Nothing measures whether 1 s covers it. Fix needs either a measured reserve or writes that
 can give up, which plain file I/O cannot. (supervisor)
-
-## BUG-218 - The packer still panics if its writer thread cannot start
-
-The supervisor's panic paths after the worker starts are gone, and `std::thread::spawn` is now
-in clippy's disallowed methods. The production packer's two writer threads in
-`blob/packer.rs` still use it under a scoped `expect`, so a refused thread there panics; making
-the packer constructors fallible reaches every packer caller. (supervisor)

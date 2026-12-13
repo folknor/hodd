@@ -17,13 +17,13 @@
 //! pulling input and released at ordered yield, including the time an
 //! out-of-order result spends waiting for its predecessors.
 //!
-//! Data chunks in flight scale with these windows times the repository's maximum chunk
-//! size, which a backup refuses above `chunker::MAX_BACKUP_CHUNK`. Trees and pack
-//! assembly have their own sizing.
+//! The backup payload equation and shared persistence policy live in [`budget`].
 
 use std::{num::NonZeroUsize, sync::OnceLock, thread::available_parallelism};
 
 use crate::blob::BlobType;
+
+pub(crate) mod budget;
 
 /// Repository files (index, snapshot) read at once by one enumeration, whatever the
 /// host. Each read may hold up to the stored-metadata ceiling plus its decoded form. The

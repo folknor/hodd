@@ -20,45 +20,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::lock::RunLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum State {
-    /// Written before anything else; a hard kill leaves it. A power loss before the
-    /// run's binding step can still erase it with a newly created journal (see
-    /// `Journal::append_line`).
-    Started,
-    /// A snapshot with this run's tag exists.
-    Committed,
-    /// Definitely no snapshot.
-    Not,
-    /// Could not tell (timeout, lost reply); resolved by a later run.
-    Unknown,
-}
-
-impl std::fmt::Display for State {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Started => "started",
-            Self::Committed => "committed",
-            Self::Not => "not",
-            Self::Unknown => "unknown",
-        })
+crate::status::display_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum State {
+        /// Written before anything else; a hard kill leaves it. A power loss before the
+        /// run's binding step can still erase it with a newly created journal (see
+        /// `Journal::append_line`).
+        Started => "started",
+        /// A snapshot with this run's tag exists.
+        Committed => "committed",
+        /// Definitely no snapshot.
+        Not => "not",
+        /// Could not tell (timeout, lost reply); resolved by a later run.
+        Unknown => "unknown",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Quality {
-    Complete,
-    Partial,
+crate::status::display_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Quality {
+        Complete => "complete",
+        Partial => "partial",
+    }
 }
 
-impl std::fmt::Display for Quality {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-        })
+impl Quality {
+    /// Operator-facing label for the run quality, including runs without one.
+    pub(crate) fn label(quality: Option<Self>) -> &'static str {
+        quality.map_or("-", Self::as_str)
     }
 }
 
@@ -440,6 +429,32 @@ const TEMP_PREFIX: &str = ".hodd-journal.tmp-";
 mod tests {
     use super::*;
     use crate::state::StateDir;
+
+    #[test]
+    fn state_display_matches_serde() -> Result<()> {
+        use crate::status::Commit;
+
+        for (state, spelling) in [
+            (State::Started, "started"),
+            (State::Committed, Commit::Committed.as_str()),
+            (State::Not, Commit::Not.as_str()),
+            (State::Unknown, Commit::Unknown.as_str()),
+        ] {
+            assert_eq!(serde_json::to_value(state)?, spelling);
+            assert_eq!(state.to_string(), spelling);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quality_display_matches_serde() -> Result<()> {
+        for value in [Quality::Complete, Quality::Partial] {
+            assert_eq!(serde_json::to_value(value)?, value.to_string());
+            assert_eq!(Quality::label(Some(value)), value.as_str());
+        }
+        assert_eq!(Quality::label(None), "-");
+        Ok(())
+    }
 
     fn directory_names(dir: &Path) -> Result<Vec<String>> {
         let mut names = std::fs::read_dir(dir)?

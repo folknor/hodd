@@ -34,7 +34,9 @@ impl<K> Default for KeyedLock<K> {
 pub(crate) struct KeyedGuard<'a, K: Eq + Hash> {
     lock: &'a KeyedLock<K>,
     key: K,
-    slot: Arc<Slot>,
+    slot: Option<Arc<Slot>>,
+    #[cfg(test)]
+    after_cleanup: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 /// Takes the guard whether or not a holder panicked: the state is a flag or a map.
@@ -65,7 +67,9 @@ impl<K: Eq + Hash + Clone> KeyedLock<K> {
         KeyedGuard {
             lock: self,
             key,
-            slot,
+            slot: Some(slot),
+            #[cfg(test)]
+            after_cleanup: None,
         }
     }
 
@@ -77,12 +81,20 @@ impl<K: Eq + Hash + Clone> KeyedLock<K> {
 
 impl<K: Eq + Hash> Drop for KeyedGuard<'_, K> {
     fn drop(&mut self) {
-        *relock(self.slot.held.lock()) = false;
-        self.slot.released.notify_one();
+        let slot = self.slot.take().expect("guard owns a slot until drop");
+        *relock(slot.held.lock()) = false;
+        slot.released.notify_one();
         let mut slots = relock(self.lock.slots.lock());
         // Count is the map's reference plus ours when nobody else holds or waits.
-        if Arc::strong_count(&self.slot) == 2 {
+        if Arc::strong_count(&slot) == 2 {
             _ = slots.remove(&self.key);
+        }
+        // A successor's cleanup must see this reference gone before it counts.
+        drop(slot);
+        drop(slots);
+        #[cfg(test)]
+        if let Some(after_cleanup) = self.after_cleanup.take() {
+            after_cleanup();
         }
     }
 }
@@ -110,7 +122,7 @@ mod tests {
         };
         thread::scope(|scope| -> anyhow::Result<()> {
             let holder = lock.lock(7);
-            let slot = Arc::downgrade(&holder.slot);
+            let slot = Arc::downgrade(holder.slot.as_ref().unwrap());
             let (acquired, entered) = channel();
             let (leave, done) = channel::<()>();
             let lock = &lock;
@@ -124,7 +136,7 @@ mod tests {
             contended.recv_timeout(Duration::from_secs(5))?;
             // Taking the slot mutex proves the waiter has reached the condition
             // wait (which releases it) or incorrectly taken the held slot.
-            let held = *super::relock(holder.slot.held.lock());
+            let held = *super::relock(holder.slot.as_ref().unwrap().held.lock());
             assert!(held);
             assert!(matches!(
                 entered.try_recv(),
@@ -180,5 +192,43 @@ mod tests {
         assert_eq!(lock.len(), 1);
         drop(b);
         assert_eq!(lock.len(), 0);
+    }
+
+    #[test]
+    fn overlapping_guard_drops_remove_the_idle_slot() -> anyhow::Result<()> {
+        let (waiting, contended) = channel();
+        let lock = KeyedLock {
+            waiting: Some(waiting),
+            ..KeyedLock::default()
+        };
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let mut first = lock.lock(7);
+            let (cleaned, cleanup) = channel();
+            let (finish, wait) = channel::<()>();
+            let (release, ready) = channel::<()>();
+            let lock = &lock;
+            let successor = scope.spawn(move || {
+                let second = lock.lock(7);
+                let _ = ready.recv();
+                drop(second);
+            });
+            contended.recv_timeout(Duration::from_secs(5))?;
+            // The hook must be Sync, which a bare Receiver is not.
+            let wait = std::sync::Mutex::new(wait);
+            first.after_cleanup = Some(Box::new(move || {
+                if cleaned.send(()).is_ok() {
+                    let _ = wait.lock().map(|wait| wait.recv());
+                }
+            }));
+            let dropping = scope.spawn(move || drop(first));
+
+            cleanup.recv_timeout(Duration::from_secs(5))?;
+            drop(release);
+            assert!(successor.join().is_ok());
+            assert_eq!(lock.len(), 0);
+            drop(finish);
+            assert!(dropping.join().is_ok());
+            Ok(())
+        })
     }
 }

@@ -447,8 +447,8 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
             0
         },
         kind,
-        mtime: filetime_to_system_time(basic.LastWriteTime),
-        ctime: filetime_to_system_time(basic.ChangeTime),
+        mtime: None,
+        ctime: None,
         id: file_id(f, &bh)?,
         mode: windows_mode(mode_kind, attrs),
         uid: None,
@@ -647,6 +647,17 @@ fn query_extended_attributes(
     }
 }
 
+fn record_timestamp<T>(
+    value: Option<T>,
+    field: &'static str,
+    notes: &mut Vec<WindowsMetadataNote>,
+) -> Option<T> {
+    if value.is_none() {
+        notes.push(WindowsMetadataNote::Timestamp(field));
+    }
+    value
+}
+
 /// Stat plus the Windows node metadata (creation time, attributes, SD, EAs). Like restic,
 /// SD and EAs only for files and directories (here also the entries recorded as plain
 /// file or directory nodes), not for links. Failures to read SD or EAs are warnings, not
@@ -661,7 +672,21 @@ fn stat_full(
     let (f, access) = open_meta(open, policy, &mut notes)?;
     let (mut st, basic) = stat_basic(&f, recall_on_open)?;
     let mut win = WinMeta::default();
-    win.attrs.creation_time = u64::try_from(basic.CreationTime).ok();
+    st.mtime = record_timestamp(
+        filetime_to_system_time(basic.LastWriteTime),
+        "mtime",
+        &mut notes,
+    );
+    st.ctime = record_timestamp(
+        filetime_to_system_time(basic.ChangeTime),
+        "ctime",
+        &mut notes,
+    );
+    win.attrs.creation_time = record_timestamp(
+        u64::try_from(basic.CreationTime).ok(),
+        "creation",
+        &mut notes,
+    );
     // A filter-backed file restores as a plain file, an opaque directory as an empty
     // ordinary one and a metadata-only file as an empty one: none may carry the source's
     // reparse or provider state.
@@ -815,7 +840,7 @@ fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "file changed class between stat and open (now {class:?})"
+            "file changed class between stat and open (now {class})"
         )))
     }
 }

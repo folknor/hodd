@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt::{self, Display},
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -14,13 +14,13 @@ use crate::{
     ReadWarningSink, RepositoryWarning,
     backend::{
         AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
-        check_at_most, check_id, check_range, io_err,
+        check_id, check_range, ensure_type_dir, io_err,
         keyed_lock::KeyedLock,
         layout::{
             CACHEDIR_TAG_TEMP_PREFIX, RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link,
             remove_stale_cache_temps,
         },
-        verify_file_id, verify_file_id_list, write_atomically,
+        read_file_at_most, read_file_range, verify_file_id, verify_file_id_list, write_atomically,
     },
     crypto::hasher::Hasher,
     error::{ErrorKind, RusticError, RusticResult},
@@ -183,7 +183,7 @@ impl CachedBackend {
         if let Some(err) = cached_failure {
             (self.read_warnings)(RepositoryWarning::RecoveredRead {
                 message: format!(
-                    "read {tpe:?},{id} from the repository after the cached copy failed: {}",
+                    "read {tpe}:{id} from the repository after the cached copy failed: {}",
                     err.display_log()
                 ),
             });
@@ -424,7 +424,7 @@ fn report_cache_write_failure(
     err: &RusticError,
 ) {
     warn!(
-        "Error in cache backend writing {tpe:?},{id}: {}",
+        "Error in cache backend writing {tpe}:{id}: {}",
         err.display_log()
     );
     read_warnings(RepositoryWarning::CacheWriteFailed {});
@@ -492,7 +492,7 @@ impl WriteBackend for CachedBackend {
             let _guard = self.lock_pool.lock(*id);
             if let Err(err) = self.cache.remove(tpe, id) {
                 warn!(
-                    "Error in cache backend removing {tpe:?},{id}: {}",
+                    "Error in cache backend removing {tpe}:{id}: {}",
                     err.display_log()
                 );
             }
@@ -710,37 +710,18 @@ impl Cache {
         trace!("cache reading tpe: {tpe:?}, id: {id}");
 
         let path = self.path(tpe, id);
-        let read = || -> io::Result<Result<Vec<u8>, u64>> {
-            let file = File::open(&path)?;
-            let len = file.metadata()?.len();
-            if len > u64::from(limit) {
-                return Ok(Err(len));
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(io_err("Failed to open the file `{path}`.", &path, err)
+                    .attach_context("tpe", tpe.to_string())
+                    .attach_context("id", id.to_string()));
             }
-            #[allow(clippy::cast_possible_truncation)] // at most u32::MAX
-            let mut data = Vec::with_capacity(len as usize);
-            _ = file.take(u64::from(limit) + 1).read_to_end(&mut data)?;
-            if data.len() as u64 > u64::from(limit) {
-                return Ok(Err(data.len() as u64));
-            }
-            Ok(Ok(data))
         };
-
-        match read() {
-            Ok(Ok(data)) => {
-                trace!("cache hit!");
-                Ok(Some(data.into()))
-            }
-            Ok(Err(len)) => check_at_most(tpe, id, len, limit).map(|()| None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to read full data of file at `{path}`",
-                err,
-            )
-            .attach_context("path", path.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())),
-        }
+        let data = read_file_at_most(file, &path, tpe, id, limit)?;
+        trace!("cache hit!");
+        Ok(Some(data))
     }
 
     /// Reads partial data of the given file.
@@ -766,38 +747,18 @@ impl Cache {
 
         let path = self.path(tpe, id);
 
-        let range_io_error = |message, err| {
-            io_err(message, &path, err)
-                .attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_string())
-                .attach_context("offset", offset.to_string())
-                .attach_context("length", length.to_string())
-        };
-        let mut file = match File::open(&path) {
+        let file = match File::open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(range_io_error("Failed to open the file `{path}`.", err)),
+            Err(err) => {
+                return Err(io_err("Failed to open the file `{path}`.", &path, err)
+                    .attach_context("tpe", tpe.to_string())
+                    .attach_context("id", id.to_string())
+                    .attach_context("offset", offset.to_string())
+                    .attach_context("length", length.to_string()));
+            }
         };
-
-        let file_len = file
-            .metadata()
-            .map_err(|err| range_io_error("Failed to query the file `{path}`.", err))?
-            .len();
-        check_range(tpe, id, offset, length, file_len)
-            .map_err(|err| err.attach_context("path", path.display().to_string()))?;
-        _ = file
-            .seek(SeekFrom::Start(offset.into()))
-            .map_err(|err| range_io_error("Failed to seek to offset {offset} in `{path}`.", err))?;
-
-        let mut vec = vec![0; length as usize];
-        file.read_exact(&mut vec).map_err(|err| {
-            range_io_error(
-                "Failed to read {length} bytes at offset {offset} from `{path}`.",
-                err,
-            )
-        })?;
-
-        Ok(Some(vec.into()))
+        read_file_range(file, &path, tpe, id, offset, length).map(Some)
     }
 
     /// Writes the given data to the given file.
@@ -830,15 +791,9 @@ impl Cache {
     fn create_dir(&self, tpe: FileType, id: &Id) -> RusticResult<PathBuf> {
         let dir = self.dir(tpe, id);
         let type_dir = RepoLayout::Cache.type_dir(&self.path, tpe);
-        fs::create_dir_all(&type_dir).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to create directories at `{path}`",
-                err,
-            )
-            .attach_context("path", type_dir.display().to_string())
-            .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
+        ensure_type_dir(&type_dir).map_err(|err| {
+            err.attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_string())
         })?;
         ensure_shard_dir(&dir).map_err(|err| {
             err.attach_context("tpe", tpe.to_string())
@@ -980,11 +935,22 @@ mod tests {
         Ok((dir, cache))
     }
 
+    #[test]
+    fn a_cache_write_does_not_recreate_a_missing_root() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        fs::remove_dir(cache.location())?;
+        let id = Id::random()?;
+        let content = Bytes::from_static(b"pack").into();
+        assert!(cache.write_bytes(FileType::Pack, &id, &content).is_err());
+        assert!(!cache.location().exists());
+        Ok(())
+    }
+
     /// A cached backend whose store serves `stored` for every full read, `reads` times.
     fn cached(cache: &Cache, stored: Bytes, reads: usize) -> Arc<dyn WriteBackend> {
         let mock = ScriptedBackend::new(move |call| match *call {
             Call::Read(tpe, id, limit) => {
-                check_at_most(tpe, &id, stored.len() as u64, limit)?;
+                crate::check_at_most(tpe, &id, stored.len() as u64, limit)?;
                 Ok(Reply::Bytes(stored.clone()))
             }
             _ => panic!("unexpected backend call: {call:?}"),

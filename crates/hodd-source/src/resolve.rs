@@ -82,7 +82,7 @@ impl Resolver for ShadowMap {
         match ShadowMap::resolve(self, &wide) {
             Ok(Resolution::Shadow(p)) => Resolved::Read(from_wide(&p)),
             Ok(Resolution::Blocked { mount, reason }) => Resolved::Blocked {
-                reason: format!("{reason:?} at {}", from_wide(&mount).display()),
+                reason: format!("{reason} at {}", from_wide(&mount).display()),
                 // `mount` is the original spelled from the registered root plus the
                 // consumed names, so it can differ from `original` in drive-letter case
                 // only; equal depth, counted by the split `resolve` itself used, means the

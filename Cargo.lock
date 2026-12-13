@@ -464,6 +464,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hodd-bench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hodd-repo",
+]
+
+[[package]]
 name = "hodd-repo"
 version = "0.1.0"
 dependencies = [

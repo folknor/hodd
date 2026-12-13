@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use crate::crypto::aespoly1305::{Key, secret::Secret};
+use crate::crypto::{MasterKeyBytes, Secret, aespoly1305::Key};
 
 #[derive(Debug, Clone)]
 /// Credential to open a repository
@@ -25,14 +25,15 @@ impl Credentials {
 
     /// Copies the 64 master key bytes into a buffer wiped on drop.
     #[must_use]
-    pub fn master_key(key: &[u8; 64]) -> Self {
-        Self::Masterkey(Key::from_slice(key))
+    pub fn master_key(key: &MasterKeyBytes) -> Self {
+        Self::Masterkey(Key::from_bytes(key))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Credentials;
+    use crate::crypto::MASTER_KEY_LEN;
 
     #[test]
     fn password_debug_redacts_bytes() {
@@ -42,7 +43,7 @@ mod tests {
 
     #[test]
     fn master_key_debug_redacts_bytes() {
-        let credentials = Credentials::master_key(&[7; 64]);
+        let credentials = Credentials::master_key(&[7; MASTER_KEY_LEN]);
         assert_eq!(format!("{credentials:?}"), "Masterkey(Key([redacted]))");
     }
 }

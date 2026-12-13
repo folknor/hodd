@@ -17,24 +17,50 @@ use crate::deadline::Deadline;
 use crate::protocol::{ArtifactCheck, Summary};
 use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Commit {
-    /// The worker supplied a snapshot ID.
-    Committed,
-    /// There is evidence that this run could not have published a snapshot.
-    Not,
-    /// Publication may have happened without an acknowledgement. See supervisor::settle.
-    Unknown,
+// Declare each variant's serialized and operator-facing spelling together.
+macro_rules! display_enum {
+    (
+        $(#[$enum_attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $spelling:literal),+ $(,)?
+        }
+    ) => {
+        $(#[$enum_attr])*
+        pub enum $name {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $spelling)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling,)+
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
 }
 
-impl std::fmt::Display for Commit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Committed => "committed",
-            Self::Not => "not",
-            Self::Unknown => "unknown",
-        })
+pub(crate) use display_enum;
+
+display_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Commit {
+        /// The worker supplied a snapshot ID.
+        Committed => "committed",
+        /// There is evidence that this run could not have published a snapshot.
+        Not => "not",
+        /// Publication may have happened without an acknowledgement. See supervisor::settle.
+        Unknown => "unknown",
     }
 }
 
@@ -46,24 +72,14 @@ pub enum Vss {
     Off,
 }
 
-/// Increasing severity, so later cleanup steps can retain the worst outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Cleanup {
-    Ok,
-    Warnings,
-    VssUnfinished,
-    WorkerStuck,
-}
-
-impl std::fmt::Display for Cleanup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Ok => "ok",
-            Self::Warnings => "warnings",
-            Self::VssUnfinished => "vss-unfinished",
-            Self::WorkerStuck => "worker-stuck",
-        })
+display_enum! {
+    /// Increasing severity, so later cleanup steps can retain the worst outcome.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum Cleanup {
+        Ok => "ok",
+        Warnings => "warnings",
+        VssUnfinished => "vss-unfinished",
+        WorkerStuck => "worker-stuck",
     }
 }
 
@@ -340,6 +356,27 @@ pub fn read(path: &Path) -> Result<Status> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn commit_display_matches_serde() -> Result<()> {
+        for value in [Commit::Committed, Commit::Not, Commit::Unknown] {
+            assert_eq!(serde_json::to_value(value)?, value.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_display_matches_serde() -> Result<()> {
+        for value in [
+            Cleanup::Ok,
+            Cleanup::Warnings,
+            Cleanup::VssUnfinished,
+            Cleanup::WorkerStuck,
+        ] {
+            assert_eq!(serde_json::to_value(value)?, value.to_string());
+        }
+        Ok(())
+    }
+
     fn golden_status() -> Status {
         let report = crate::protocol::strict_tests::worker_result();
         let mut status = Status::new(
@@ -359,8 +396,8 @@ mod tests {
         status.vss_release = Some(VssRelease::Completed);
         status.writers = vec![WriterStatus {
             name: "SqlServerWriter".into(),
-            state: "stable".into(),
-            phase: Some("complete".into()),
+            state: hodd_vss::WriterState::Stable.to_string(),
+            phase: Some(hodd_vss::Phase::Complete.to_string()),
             failure: None,
             consistency_unverified: true,
         }];

@@ -1,0 +1,87 @@
+//! Backup pipeline payload and persistence budget.
+//!
+//! For each packer, let R be its upstream producer count (file readers or one
+//! tree serializer), W its compression width, U the maximum input blob bytes,
+//! E the maximum stored blob bytes, and T its effective pack target. Use the
+//! active repository chunk size for data U and the largest serialized tree for
+//! tree U. The pack sizer grows T with repository size up to its resolved limit.
+//!
+//! Per packer, count R producer slots, two raw readaheads and W compressor
+//! inputs. Count W stored outputs, one output readahead and one assembler input.
+//! Each rendezvous leaves one payload with its sender even with a zero-length
+//! queue. The pack term covers one assembling or blocked on send, one writing,
+//! and the configured writer queue. Each pack can cross T by one E and then
+//! append a full header. The assembler input term conservatively counts the
+//! incoming blob even when it aliases bytes already in that pack term.
+//!
+//! The combined payload budget adds both packers and the skipped-tree bytes.
+//! The test below expresses that equation with the production limits. Its
+//! ceiling applies to the supplied blob sizes. The skipped-tree limit bounds
+//! retained repair bytes, and ordinary serialized tree size depends on the
+//! directory. Repository defaults set operating points for chunk size and pack
+//! target within the backup's policies.
+//!
+//! Index entries are a separate budget. With two writers, a batch can cross
+//! the threshold by up to two packs while waiting for the upload lock. Allow
+//! 2 * (index threshold - 1 + 2 * pack blob limit) entries across a detached
+//! upload and pending batch, including when a failed upload merges them.
+//!
+//! Payload lengths exclude allocation slack, plaintext header and index
+//! serialization scratch, codec workspace, backend buffering, tree construction,
+//! per-file chunk IDs, and the admitted ID sets that grow with the backup.
+//! Budget measurements should record these separately from payload bytes and RSS.
+
+use std::time::Duration;
+
+use crate::units::MIB_USIZE;
+
+/// Readahead and packer input exchange payloads directly with the receiver.
+pub(crate) const RENDEZVOUS_CAPACITY: usize = 0;
+
+/// Retained serialized trees available to repair failed parent reads. Retaining every
+/// rebuilt tree could hold all of a backup's metadata in memory.
+pub(crate) const MAX_SKIPPED_TREE_BYTES: usize = 64 * MIB_USIZE;
+
+/// Pack assembly and index publication get the same age allowance. They
+/// check it on blob and pack admission respectively. Under continued admission
+/// their nominal allowances add to ten minutes. Idle periods and slow I/O can
+/// extend elapsed time, and a crash before index publication can orphan packs.
+pub(crate) const PERSISTENCE_STAGE_AGE: Duration = Duration::from_mins(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        blob::packer::{PACK_BLOB_LIMIT, PACK_TARGET_CEILING, PACK_WRITER_QUEUE},
+        chunker::MAX_BACKUP_CHUNK,
+        parallelism::Parallelism,
+        repofile::packfile::{HeaderEntry, PACK_FIXED_OVERHEAD},
+    };
+
+    #[test]
+    fn payload_budget_at_max_width_and_pack_targets() {
+        // Reference workload: trees no larger than the data chunk ceiling,
+        // with 1 MiB per blob allowed for compression expansion and encryption.
+        let raw = MAX_BACKUP_CHUNK as u64;
+        let stored = raw + MIB_USIZE as u64;
+        let widths = Parallelism::for_cores(64);
+        let handoff = RENDEZVOUS_CAPACITY as u64;
+        let header = u64::from(PACK_BLOB_LIMIT) * u64::from(HeaderEntry::ENTRY_LEN_COMPRESSED)
+            + u64::from(PACK_FIXED_OVERHEAD);
+        let pack = u64::from(PACK_TARGET_CEILING) + stored + header;
+        let packer = |producers: usize, compressors: usize| {
+            (producers as u64 + compressors as u64 + 2 + 3 * handoff) * raw
+                + (compressors as u64 + 2 + handoff) * stored
+                + (2 + PACK_WRITER_QUEUE as u64) * pack
+        };
+        let total = packer(widths.file_readers, widths.data_compressors)
+            + packer(1, widths.tree_compressors)
+            + MAX_SKIPPED_TREE_BYTES as u64;
+
+        let ceiling = 2560 * MIB_USIZE as u64;
+        assert!(
+            total <= ceiling,
+            "pipeline payload budget: {total} > {ceiling}"
+        );
+    }
+}

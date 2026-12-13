@@ -51,8 +51,7 @@ fn write_status<W: Write>(out: &mut W, st: &Status, as_json: bool) -> Result<()>
         "result     exit {} commit {} quality {} cleanup {}",
         st.exit_code,
         st.commit,
-        st.quality
-            .map_or_else(|| "-".into(), |quality| quality.to_string()),
+        crate::journal::Quality::label(st.quality),
         st.cleanup
     )?;
     writeln!(

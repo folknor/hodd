@@ -28,7 +28,7 @@ pub(crate) enum ChunkerParams {
 /// Largest data chunk a backup will produce. Restic's chunker stops at 8 MiB; rustic lets a
 /// repository config choose its own sizes, and every file reader and compressor holds a
 /// chunk in flight (`parallelism.rs`), so an unchecked value set by mistake can exhaust
-/// memory. This bounds the length of one emitted chunk, not total backup memory.
+/// memory. The payload equation in `parallelism::budget` uses this emitted length.
 pub(crate) const MAX_BACKUP_CHUNK: usize = 64 * crate::units::MIB_USIZE;
 
 impl ChunkerParams {

@@ -47,6 +47,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Nodes and snapshot metadata
 
+- Synthetic directories above selected backup paths use mode 0755. Unix backups
+  record the backup process's effective user and group IDs for these directories so
+  stock restic can restore them where UID and GID 0 are unmapped.
+
 - `Node::generic_attributes` carries restic's generic attributes, including Windows
   security descriptors and file attributes. The node serializer places the field
   between `meta` and `content`, and node comparisons include it in field order.

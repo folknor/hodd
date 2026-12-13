@@ -54,7 +54,6 @@ workspace = true
 # Builds the `hodd-test` driver. The `hodd` binary is the same whatever features are on:
 # the seams switch on the binary's name, not on this feature (see `worker/seams.rs`).
 test-seams = []
-bench-harness = ["hodd-repo/bench-harness"]
 
 # Both binaries compile `src/main.rs`; declaring `hodd` explicitly keeps it built once
 # `hodd-test` claims the same file.
@@ -69,8 +68,3 @@ name = "hodd-test"
 path = "src/main.rs"
 required-features = ["test-seams"]
 test = false
-
-[[bin]]
-name = "hodd-bench"
-path = "src/bin/hodd-bench.rs"
-required-features = ["bench-harness"]

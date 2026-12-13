@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 const MAX_ALTERNATION_DEPTH: usize = 100;
 
 /// Quotes wildcard punctuation using singleton classes. Backslashes still separate paths.
-fn escape_glob(path: &str) -> String {
+pub(crate) fn escape_glob(path: &str, literal_wildcards: bool) -> String {
     let mut escaped = String::with_capacity(path.len());
     for ch in path.chars() {
-        if matches!(ch, '?' | '*' | '[' | ']' | '{' | '}') {
+        if matches!(ch, '[' | ']' | '{' | '}') || (literal_wildcards && matches!(ch, '?' | '*')) {
             escaped.extend(['[', ch, ']']);
         } else {
             escaped.push(ch);
@@ -558,7 +558,7 @@ pub struct ExcludeRules {
     pub globs: Vec<String>,
     /// A directory containing an entry with one of these names is skipped entirely.
     pub if_present: Vec<String>,
-    /// Files larger than this many bytes are skipped.
+    /// Files larger than this many bytes are skipped. Zero keeps only empty files below roots.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub larger_than: Option<u64>,
     /// Extra raw globs from the host (Windows `FilesNotToBackup`), already in glob form.
@@ -594,23 +594,26 @@ impl ExcludeHostPaths {
     }
 
     /// Glob prefixes for individual profiles and the one-level default directory pattern.
-    pub(crate) fn profile_glob_roots(&self) -> Vec<String> {
-        let default = self.profiles_directory();
+    pub(crate) fn profile_glob_roots(&self, rejected: &mut Vec<RejectedAnchor>) -> Vec<String> {
+        let default = checked_anchor(
+            "ProfilesDirectory",
+            self.profiles_directory.as_deref(),
+            rejected,
+        );
         let mut roots = Vec::new();
         if let Some(dir) = default {
-            roots.push(format!(r"{}\*", escape_glob(dir)));
+            roots.push(format!(r"{}\*", escape_glob(dir, true)));
         }
-        for dir in self
-            .profile_image_paths
-            .iter()
-            .filter_map(|path| local_directory(path))
-        {
+        for path in &self.profile_image_paths {
+            let Some(dir) = checked_anchor("ProfileImagePath", Some(path), rejected) else {
+                continue;
+            };
             if dir.rsplit_once('\\').is_some_and(|(parent, _)| {
                 default.is_some_and(|default| parent.eq_ignore_ascii_case(default))
             }) {
                 continue;
             }
-            let escaped = escape_glob(dir);
+            let escaped = escape_glob(dir, true);
             if !roots.contains(&escaped) {
                 roots.push(escaped);
             }
@@ -634,12 +637,73 @@ pub(crate) fn local_directory(path: &str) -> Option<&str> {
     (!parsed.components().is_empty()).then_some(path)
 }
 
+/// A required host anchor that could not be used to generate exclusion globs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedAnchor {
+    field: &'static str,
+    value: Option<String>,
+}
+
+impl std::fmt::Display for RejectedAnchor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.value {
+            Some(value) => write!(
+                f,
+                "exclude anchor {} `{value}` is not a usable local directory",
+                self.field
+            ),
+            None => write!(f, "exclude anchor {} is unavailable", self.field),
+        }
+    }
+}
+
+fn checked_anchor<'a>(
+    field: &'static str,
+    value: Option<&'a str>,
+    rejected: &mut Vec<RejectedAnchor>,
+) -> Option<&'a str> {
+    let usable = value.and_then(local_directory);
+    if usable.is_none()
+        && !rejected
+            .iter()
+            .any(|item| item.field == field && item.value.as_deref() == value)
+    {
+        rejected.push(RejectedAnchor {
+            field,
+            value: value.map(str::to_owned),
+        });
+    }
+    usable
+}
+
+/// Windows registry value group that supplies host glob rules.
+pub const FILES_NOT_TO_BACKUP: &str = "FilesNotToBackup";
+
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Preset(&'a str),
+    UserGlob,
+    HostGlob,
+}
+
+impl std::fmt::Display for Origin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Preset(name) => write!(f, "preset {name}"),
+            Self::UserGlob => f.write_str("glob"),
+            Self::HostGlob => f.write_str(FILES_NOT_TO_BACKUP),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ExcludeError {
     #[error("unknown exclude preset `{0}` (known: {known})", known = PRESETS.iter().map(|preset| preset.name).collect::<Vec<_>>().join(", "))]
     UnknownPreset(String),
-    #[error("invalid exclude glob `{pattern}`: {source}")]
-    Glob { pattern: String, source: GlobError },
+    #[error("{0}")]
+    Globs(String),
+    #[error("invalid if-present name #{position} `{name}`: expected a single filename component")]
+    Marker { position: usize, name: String },
 }
 
 const WINDOWS_SYSTEM: &[&str] = &[
@@ -674,7 +738,7 @@ struct Preset {
     name: &'static str,
     globs: &'static [&'static str],
     under_host: &'static [&'static str],
-    host_roots: fn(&ExcludeHostPaths) -> Vec<String>,
+    host_roots: fn(&ExcludeHostPaths, &mut Vec<RejectedAnchor>) -> Vec<String>,
 }
 
 const PRESETS: &[Preset] = &[
@@ -687,7 +751,12 @@ const PRESETS: &[Preset] = &[
             r"SoftwareDistribution\Download",
             "Temp",
         ],
-        host_roots: |host| host.system_root().map(escape_glob).into_iter().collect(),
+        host_roots: |host, rejected| {
+            checked_anchor("SystemRoot", host.system_root.as_deref(), rejected)
+                .map(|dir| escape_glob(dir, true))
+                .into_iter()
+                .collect()
+        },
     },
     Preset {
         name: "user-caches",
@@ -705,22 +774,30 @@ const PRESETS: &[Preset] = &[
         name: "pst",
         globs: PST,
         under_host: &[],
-        host_roots: |_| Vec::new(),
+        host_roots: |_, _| Vec::new(),
     },
     Preset {
         name: "sql-data",
         globs: SQL_DATA,
         under_host: &[],
-        host_roots: |_| Vec::new(),
+        host_roots: |_, _| Vec::new(),
     },
 ];
 
 /// Expands a compiled-in preset. An unavailable host directory omits its dependent globs.
 #[must_use]
 pub fn preset(name: &str, host_paths: &ExcludeHostPaths) -> Option<Vec<String>> {
+    expand_preset(name, host_paths, &mut Vec::new())
+}
+
+fn expand_preset(
+    name: &str,
+    host_paths: &ExcludeHostPaths,
+    rejected: &mut Vec<RejectedAnchor>,
+) -> Option<Vec<String>> {
     let preset = PRESETS.iter().find(|preset| preset.name == name)?;
     let mut globs: Vec<_> = preset.globs.iter().map(|&glob| glob.to_owned()).collect();
-    for dir in (preset.host_roots)(host_paths) {
+    for dir in (preset.host_roots)(host_paths, rejected) {
         globs.extend(
             preset
                 .under_host
@@ -758,7 +835,7 @@ impl TryFrom<ExcludeRules> for ValidatedExcludes {
     type Error = ExcludeError;
 
     fn try_from(rules: ExcludeRules) -> Result<Self, Self::Error> {
-        let set = ExcludeSet::compile(&rules)?;
+        let (set, _) = ExcludeSet::compile(&rules)?;
         Ok(Self { rules, set })
     }
 }
@@ -771,6 +848,26 @@ impl<'de> Deserialize<'de> for ValidatedExcludes {
 }
 
 impl ValidatedExcludes {
+    /// Compiles a job on the host and drops unusable registry globs from its wire rules.
+    /// Returns all skipped glob and anchor diagnostics for the caller to report.
+    pub fn for_host(mut rules: ExcludeRules) -> Result<(Self, Vec<String>), ExcludeError> {
+        let mut bad_system = Vec::new();
+        let (set, rejected) = ExcludeSet::compile_rules(&rules, Some(&mut bad_system))?;
+        let mut warnings: Vec<_> = rejected.iter().map(ToString::to_string).collect();
+        let mut bad_indices = bad_system.iter().map(|(index, _)| *index).peekable();
+        let mut positions = 0..rules.system_globs.len();
+        rules.system_globs.retain(|_| {
+            if bad_indices.peek() == positions.next().as_ref() {
+                _ = bad_indices.next();
+                false
+            } else {
+                true
+            }
+        });
+        warnings.extend(bad_system.into_iter().map(|(_, message)| message));
+        Ok((Self { rules, set }, warnings))
+    }
+
     #[must_use]
     pub fn rules(&self) -> &ExcludeRules {
         &self.rules
@@ -796,45 +893,85 @@ pub struct ExcludeSet {
 }
 
 impl ExcludeSet {
-    pub fn compile(rules: &ExcludeRules) -> Result<Self, ExcludeError> {
-        let mut patterns = Vec::new();
+    /// Compiles the matcher and returns any rejected host anchors beside it.
+    pub fn compile(rules: &ExcludeRules) -> Result<(Self, Vec<RejectedAnchor>), ExcludeError> {
+        Self::compile_rules(rules, None)
+    }
+
+    fn compile_rules(
+        rules: &ExcludeRules,
+        mut bad_system: Option<&mut Vec<(usize, String)>>,
+    ) -> Result<(Self, Vec<RejectedAnchor>), ExcludeError> {
+        for (index, name) in rules.if_present.iter().enumerate() {
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains(['/', '\\', '\0'])
+            {
+                return Err(ExcludeError::Marker {
+                    position: index + 1,
+                    name: name.clone(),
+                });
+            }
+        }
+
+        let mut rejected = Vec::new();
+        let mut inputs = Vec::new();
         for name in &rules.presets {
-            let globs = preset(name, &rules.host_paths)
+            let globs = expand_preset(name, &rules.host_paths, &mut rejected)
                 .ok_or_else(|| ExcludeError::UnknownPreset(name.clone()))?;
-            patterns.extend(
+            inputs.extend(
                 globs
-                    .iter()
-                    .map(|g| (format!("preset {name}"), normalise(g))),
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, raw)| (Origin::Preset(name), index, Cow::Owned(raw))),
             );
         }
-        patterns.extend(
-            rules
-                .globs
-                .iter()
-                .map(|g| ("glob".to_string(), normalise(g))),
-        );
-        patterns.extend(
-            rules
-                .system_globs
-                .iter()
-                .map(|g| ("FilesNotToBackup".to_string(), normalise(g))),
-        );
-        let set = patterns
-            .iter()
-            .map(|(origin, pattern)| {
-                let invalid = |source| ExcludeError::Glob {
-                    pattern: pattern.clone(),
-                    source,
-                };
-                let matcher = Matcher::compile(pattern).map_err(invalid)?;
-                // A walked entry has no trailing path separator. A separator consumed
+        for (origin, globs) in [
+            (Origin::UserGlob, &rules.globs),
+            (Origin::HostGlob, &rules.system_globs),
+        ] {
+            inputs.extend(
+                globs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, raw)| (origin, index, Cow::Borrowed(raw.as_str()))),
+            );
+        }
+
+        let mut patterns = Vec::new();
+        let mut set = Vec::new();
+        let mut errors = Vec::new();
+        for (origin, index, raw) in inputs {
+            let pattern = normalise(&raw);
+            let result = Matcher::compile(&pattern).and_then(|matcher| {
+                // A walked entry has no trailing separator. A separator consumed
                 // by a recursive wildcard (such as **/) is part of the wildcard syntax.
-                if origin == "glob" && matcher.final_literal() == Some(b'/') {
-                    return Err(invalid(GlobError("remove the trailing path separator")));
+                if matches!(origin, Origin::UserGlob) && matcher.final_literal() == Some(b'/') {
+                    Err(GlobError("remove the trailing path separator"))
+                } else {
+                    Ok(matcher)
                 }
-                Ok(matcher)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            });
+            match result {
+                Ok(matcher) => {
+                    patterns.push((origin.to_string(), pattern));
+                    set.push(matcher);
+                }
+                Err(error) => {
+                    let message = format!("invalid {origin} #{} `{raw}`: {error}", index + 1);
+                    if matches!(origin, Origin::HostGlob)
+                        && let Some(bad_system) = &mut bad_system
+                    {
+                        bad_system.push((index, message));
+                    } else {
+                        errors.push(message);
+                    }
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(ExcludeError::Globs(errors.join("; ")));
+        }
         let mut by_last_byte: Box<[_]> = std::iter::repeat_with(Vec::new).take(256).collect();
         let mut without_last_byte = Vec::new();
         for (index, glob) in set.iter().enumerate() {
@@ -844,21 +981,28 @@ impl ExcludeSet {
                 without_last_byte.push(index);
             }
         }
-        Ok(Self {
-            set,
-            by_last_byte,
-            without_last_byte,
-            patterns,
-            if_present: rules.if_present.clone(),
-            larger_than: rules.larger_than,
-        })
+        Ok((
+            Self {
+                set,
+                by_last_byte,
+                without_last_byte,
+                patterns,
+                if_present: rules.if_present.clone(),
+                larger_than: rules.larger_than,
+            },
+            rejected,
+        ))
     }
 
     /// True if the original path matches any glob.
     #[must_use]
     pub fn is_excluded(&self, original: &Path) -> bool {
+        self.first_match(original).is_some()
+    }
+
+    pub(crate) fn first_match(&self, original: &Path) -> Option<&(String, String)> {
         if self.set.is_empty() {
-            return false;
+            return None;
         }
         let key = match_key(original);
         let path = MatchPath::new(&key);
@@ -869,7 +1013,8 @@ impl ExcludeSet {
         indexed
             .iter()
             .chain(&self.without_last_byte)
-            .any(|&index| self.set[index].matches(&path, &mut scratch))
+            .find(|&&index| self.set[index].matches(&path, &mut scratch))
+            .map(|&index| &self.patterns[index])
     }
 
     /// The `(origin, glob)` pairs that match an original path (for `hodd check-config`).
@@ -914,11 +1059,18 @@ impl ExcludeSet {
         mut names: impl Iterator<Item = &'a std::ffi::OsStr>,
     ) -> bool {
         !self.if_present.is_empty()
-            && names.any(|n| {
-                self.if_present
-                    .iter()
-                    .any(|m| n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(m)))
+            && names.any(|name| {
+                name.to_str()
+                    .and_then(|name| self.matching_marker(name))
+                    .is_some()
             })
+    }
+
+    pub(crate) fn matching_marker(&self, name: &str) -> Option<&str> {
+        self.if_present
+            .iter()
+            .find(|marker| name.eq_ignore_ascii_case(marker))
+            .map(String::as_str)
     }
 }
 
@@ -941,6 +1093,7 @@ mod tests {
             host_paths: host_paths(),
             ..ExcludeRules::default()
         })
+        .map(|(set, _)| set)
     }
 
     fn hit(s: &ExcludeSet, p: &str) -> bool {
@@ -1000,7 +1153,7 @@ mod tests {
     #[test]
     fn unusable_host_paths_keep_only_host_independent_patterns() -> anyhow::Result<()> {
         for path in [None, Some(r"Users"), Some(r"C:\"), Some(r"C:\Users\..")] {
-            let s = ExcludeSet::compile(&ExcludeRules {
+            let (s, _) = ExcludeSet::compile(&ExcludeRules {
                 presets: [WINDOWS_SYSTEM_PRESET, "user-caches", "onedrive"]
                     .map(str::to_owned)
                     .into(),
@@ -1020,6 +1173,74 @@ mod tests {
     }
 
     #[test]
+    fn reports_distinct_rejected_anchors_once_and_keeps_usable_profiles() -> anyhow::Result<()> {
+        let (set, rejected) = ExcludeSet::compile(&ExcludeRules {
+            presets: ["windows-system", "user-caches", "onedrive"]
+                .map(str::to_owned)
+                .into(),
+            host_paths: ExcludeHostPaths {
+                system_root: Some(r"C:\Windows\..".into()),
+                profiles_directory: None,
+                profile_image_paths: [
+                    r"\\server\profiles\Pat",
+                    r"\\server\profiles\Pat",
+                    r"D:\Local\Pat",
+                ]
+                .map(str::to_owned)
+                .into(),
+            },
+            ..ExcludeRules::default()
+        })?;
+        let labels: Vec<_> = rejected.iter().map(|item| item.field).collect();
+        assert_eq!(
+            labels,
+            ["SystemRoot", "ProfilesDirectory", "ProfileImagePath"]
+        );
+        assert!(hit(&set, r"D:\Local\Pat\OneDrive - Org"));
+        assert!(hit(&set, r"D:\Local\Pat\AppData\Local\Temp"));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_all_bad_globs_and_keeps_good_host_rules() -> anyhow::Result<()> {
+        let mut rules = ExcludeRules {
+            globs: vec!["[".into(), "dir/".into()],
+            system_globs: vec!["{".into(), "*.tmp".into(), "[".into()],
+            ..ExcludeRules::default()
+        };
+        let error = ExcludeSet::compile(&rules)
+            .expect_err("the rule lists contain four invalid globs")
+            .to_string();
+        for item in [
+            "glob #1 `[`",
+            "glob #2 `dir/`",
+            "FilesNotToBackup #1 `{`",
+            "FilesNotToBackup #3 `[`",
+        ] {
+            assert!(error.contains(item), "{error}");
+        }
+
+        rules.globs.clear();
+        let (valid, warnings) = ValidatedExcludes::for_host(rules)?;
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(valid.rules().system_globs, ["*.tmp"]);
+        assert!(hit(&valid.into_set(), r"C:\foo.tmp"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_markers_identify_their_position() {
+        for name in ["", ".", "..", "dir/file", r"dir\file", "\0"] {
+            let error = ExcludeSet::compile(&ExcludeRules {
+                if_present: vec![".keep".into(), name.into()],
+                ..ExcludeRules::default()
+            })
+            .expect_err("expected an invalid marker");
+            assert!(matches!(error, ExcludeError::Marker { position: 2, .. }));
+        }
+    }
+
+    #[test]
     fn pst_and_sql_any_depth() -> anyhow::Result<()> {
         let s = set(&["pst", "sql-data"], &[])?;
         assert!(hit(&s, r"C:\a.pst"));
@@ -1034,7 +1255,7 @@ mod tests {
     fn matching_and_is_excluded_share_the_key_for_presets() -> anyhow::Result<()> {
         for preset in PRESETS {
             let name = preset.name;
-            let s = ExcludeSet::compile(&ExcludeRules {
+            let (s, _) = ExcludeSet::compile(&ExcludeRules {
                 presets: vec![name.into()],
                 host_paths: ExcludeHostPaths {
                     system_root: Some(r"E:\Windows".into()),
@@ -1140,7 +1361,7 @@ mod tests {
 
     #[test]
     fn marker() -> anyhow::Result<()> {
-        let s = ExcludeSet::compile(&ExcludeRules {
+        let (s, _) = ExcludeSet::compile(&ExcludeRules {
             if_present: vec![".nobackup".into()],
             ..ExcludeRules::default()
         })?;
@@ -1390,7 +1611,8 @@ mod glob_regression {
             let compiled = ExcludeSet::compile(&ExcludeRules {
                 system_globs: vec![pattern.into()],
                 ..ExcludeRules::default()
-            });
+            })
+            .map(|(set, _)| set);
             let Some(row) = expected else {
                 assert!(compiled.is_err(), "{pattern:?}");
                 continue;
@@ -1425,7 +1647,7 @@ mod glob_regression {
             ("[\u{e9}][\u{e9}].txt", "\u{e9}.txt", true),
             ("[\u{e9}][\u{e9}].txt", "\u{c9}.txt", false),
         ] {
-            let set = ExcludeSet::compile(&ExcludeRules {
+            let (set, _) = ExcludeSet::compile(&ExcludeRules {
                 globs: vec![pattern.into()],
                 ..ExcludeRules::default()
             })?;
@@ -1460,7 +1682,7 @@ mod glob_regression {
             ("???a", true, true),
             ("[\u{fffd}][\u{fffd}][\u{fffd}]a", false, true),
         ] {
-            let rules = ExcludeSet::compile(&ExcludeRules {
+            let (rules, _) = ExcludeSet::compile(&ExcludeRules {
                 globs: vec![glob.into()],
                 ..ExcludeRules::default()
             })?;
@@ -1486,7 +1708,7 @@ mod glob_regression {
 
     #[test]
     fn star_before_fixed_wildcard_tail() -> anyhow::Result<()> {
-        let set = ExcludeSet::compile(&ExcludeRules {
+        let (set, _) = ExcludeSet::compile(&ExcludeRules {
             globs: vec!["f*[1-9]0".into(), "x*?".into(), "/a/*[1-9]suffix".into()],
             ..ExcludeRules::default()
         })?;
@@ -1501,7 +1723,7 @@ mod glob_regression {
 
     #[test]
     fn matching_preserves_rule_order_and_duplicates() -> anyhow::Result<()> {
-        let set = ExcludeSet::compile(&ExcludeRules {
+        let (set, _) = ExcludeSet::compile(&ExcludeRules {
             presets: vec!["pst".into()],
             globs: vec!["*.PST".into(), "junk".into(), "*.PST".into()],
             system_globs: vec!["*.pst".into()],

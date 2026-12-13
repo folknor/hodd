@@ -49,6 +49,32 @@ pub enum WalkNoteKind {
     SecurityDescriptorAndExtendedAttributes,
     SaclDropped,
     Timestamp,
+    ExcludedByGlob,
+    ExcludedByMarker,
+    ExcludedBySize,
+    MarkerNameNotUnicode,
+}
+
+impl WalkNoteKind {
+    /// The status and log headline for this note.
+    #[must_use]
+    pub const fn headline(self) -> &'static str {
+        match self {
+            Self::BlockedMount => "mount points or junctions not followed",
+            Self::MetadataOnly => "entries backed up as metadata only",
+            Self::SecurityDescriptor => "security descriptors not read",
+            Self::ExtendedAttributes => "extended attributes not read",
+            Self::SecurityDescriptorAndExtendedAttributes => {
+                "security descriptors and extended attributes not read"
+            }
+            Self::SaclDropped => "SACLs not backed up",
+            Self::Timestamp => "timestamps omitted",
+            Self::ExcludedByGlob => "entries excluded by glob",
+            Self::ExcludedByMarker => "directories excluded by if-present",
+            Self::ExcludedBySize => "files excluded by larger-than",
+            Self::MarkerNameNotUnicode => "non-Unicode names skipped by if-present",
+        }
+    }
 }
 
 /// Where the walk reports every note, one call per item, as it is raised. Required, like
@@ -74,9 +100,18 @@ impl Notes {
         self.0.note(kind, path, detail);
     }
 
+    fn omitted_timestamp(&self, path: &Path, field: &str) {
+        self.warn(
+            WalkNoteKind::Timestamp,
+            Some(path),
+            &format!("{field} timestamp is outside the supported range and was omitted"),
+        );
+    }
+
     #[cfg(any(windows, test))]
     fn windows_metadata(&self, path: &Path, note: &WindowsMetadataNote) {
         match note {
+            WindowsMetadataNote::Timestamp(field) => self.omitted_timestamp(path, field),
             WindowsMetadataNote::SaclDropped => self.warn(
                 WalkNoteKind::SaclDropped,
                 None,
@@ -156,7 +191,7 @@ enum OpenFrom {
     /// Relative to the (validated) parent directory handle.
     At(sys::Dir, OsString),
     /// By path (a root that is a file).
-    Path(PathBuf),
+    Path,
 }
 
 /// How to read one file's content.
@@ -171,6 +206,7 @@ pub struct BackupFile {
 #[derive(Debug, Clone)]
 struct Read {
     from: OpenFrom,
+    path: PathBuf,
     expect: FileId,
     filter: Option<u32>,
 }
@@ -214,22 +250,28 @@ impl ReadSourceOpen for BackupFile {
             None => Ok(BackupReader::Empty),
             Some(Read {
                 from,
+                path,
                 expect,
                 filter,
             }) => match from {
                 OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect, filter),
-                OpenFrom::Path(path) => sys::open(&path, expect, filter),
+                OpenFrom::Path => sys::open(&path, expect, filter),
             }
             .map(BackupReader::File)
-            .map_err(|e| io_error(&self.original, "open", e)),
+            .map_err(|e| io_error(&self.original, &path, "open", e)),
         }
     }
 }
 
-fn io_error(original: &Path, during: &str, e: io::Error) -> Box<RusticError> {
-    RusticError::with_source(ErrorKind::InputOutput, "{during} `{path}` failed", e)
-        .attach_context("path", original.display().to_string())
-        .attach_context("during", during.to_string())
+fn io_error(original: &Path, read: &Path, during: &str, e: io::Error) -> Box<RusticError> {
+    RusticError::with_source(
+        ErrorKind::InputOutput,
+        "{during} `{path}` failed (read path `{read}`)",
+        e,
+    )
+    .attach_context("path", original.display().to_string())
+    .attach_context("read", read.display().to_string())
+    .attach_context("during", during.to_string())
 }
 
 /// One open directory of the walk. Every active ancestor keeps its handle and its whole
@@ -287,11 +329,7 @@ fn timestamp(
     t.and_then(|t| match Timestamp::try_from(t) {
         Ok(t) => Some(t),
         Err(_) => {
-            notes.warn(
-                WalkNoteKind::Timestamp,
-                Some(original),
-                &format!("{field} timestamp is outside the supported range and was omitted"),
-            );
+            notes.omitted_timestamp(original, field);
             None
         }
     })
@@ -304,7 +342,12 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     let mount_link = matches!(st.kind, Kind::MountPoint { .. });
     #[cfg(any(windows, test))]
     for note in &st.win.notes {
-        if !mount_link || matches!(note, WindowsMetadataNote::AccessDenied) {
+        if !mount_link
+            || matches!(
+                note,
+                WindowsMetadataNote::AccessDenied | WindowsMetadataNote::Timestamp(_)
+            )
+        {
             notes.windows_metadata(original, note);
         }
     }
@@ -355,16 +398,37 @@ impl<R: Resolver> ShadowWalk<R> {
             (Some((parent, name)), Some(expect)) => sys::open_dir_at(parent, name, expect),
             _ => sys::open_dir(read, expect),
         }
-        .map_err(|e| io_error(original, "open directory", e))?;
-        let mut names = sys::read_dir(&dir).map_err(|e| io_error(original, "list", e))?;
-        let excluded_by_marker = self
-            .shared
-            .excludes
-            .excluded_by_marker(names.iter().map(|e| e.name.as_os_str()));
-        if !is_root && excluded_by_marker {
-            return Ok(None);
-        }
+        .map_err(|e| io_error(original, read, "open directory", e))?;
+        let mut names = sys::read_dir(&dir).map_err(|e| io_error(original, read, "list", e))?;
         names.sort();
+        if !is_root && !self.shared.excludes.if_present().is_empty() {
+            for entry in &names {
+                let Some(name) = entry.name.to_str() else {
+                    self.shared.notes.warn(
+                        WalkNoteKind::MarkerNameNotUnicode,
+                        Some(original),
+                        &format!("entry name bytes {:02x?}", entry.name.as_encoded_bytes()),
+                    );
+                    continue;
+                };
+                if let Some(marker) = self.shared.excludes.matching_marker(name) {
+                    self.shared.notes.warn(
+                        WalkNoteKind::ExcludedByMarker,
+                        Some(original),
+                        &format!("contains marker `{marker}`"),
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        if let Some(pair) = names.windows(2).find(|pair| pair[0].name == pair[1].name) {
+            return Err(io_error(
+                original,
+                read,
+                "validate directory listing",
+                io::Error::other(format!("duplicate entry name {:?}", pair[0].name)),
+            ));
+        }
         Ok(Some((dir, names)))
     }
 
@@ -447,13 +511,18 @@ impl<R: Resolver> ShadowWalk<R> {
                 .notes
                 .windows_metadata(original, &WindowsMetadataNote::SaclDropped);
         }
-        st.map_err(|e| io_error(original, "stat", e))
+        st.map_err(|e| io_error(original, read, "stat", e))
     }
 
     fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
         // Selected roots are explicit backup targets; exclusions apply to entries below them.
         // This includes FilesNotToBackup directory matches, which prune at the matched path.
-        if !is_root && self.shared.excludes.is_excluded(&original) {
+        if !is_root && let Some((origin, glob)) = self.shared.excludes.first_match(&original) {
+            self.shared.notes.warn(
+                WalkNoteKind::ExcludedByGlob,
+                Some(&original),
+                &format!("{origin} matched `{glob}`"),
+            );
             return None;
         }
         let st = match self.stat(&original, read, at) {
@@ -594,17 +663,20 @@ impl<R: Resolver> ShadowWalk<R> {
         st: &Stat,
         filter: Option<u32>,
     ) -> Option<(NodeType, Option<BackupFile>)> {
-        let exceeds_size_limit = self
-            .shared
-            .excludes
-            .larger_than()
-            .is_some_and(|max| st.size > max);
-        if !is_root && exceeds_size_limit {
+        if !is_root
+            && let Some(max) = self.shared.excludes.larger_than()
+            && st.size > max
+        {
+            self.shared.notes.warn(
+                WalkNoteKind::ExcludedBySize,
+                Some(original),
+                &format!("{} bytes exceeds the {max}-byte limit", st.size),
+            );
             return None;
         }
         let from = match at {
             Some((d, e)) => OpenFrom::At(d.clone(), e.name.clone()),
-            None => OpenFrom::Path(read.to_path_buf()),
+            None => OpenFrom::Path,
         };
         Some((
             NodeType::File,
@@ -612,6 +684,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 original: original.to_path_buf(),
                 read: Some(Read {
                     from,
+                    path: read.to_path_buf(),
                     expect: st.id,
                     filter,
                 }),
@@ -629,6 +702,7 @@ impl<R: Resolver> ShadowWalk<R> {
                         &original,
                         io_error(
                             &original,
+                            read,
                             "stat mount target",
                             io::Error::other("expected a directory on the mapped shadow"),
                         ),
@@ -700,6 +774,7 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                                 &invalid,
                                 io_error(
                                     &invalid,
+                                    &frame.read,
                                     "validate directory entry",
                                     io::Error::other(format!(
                                         "expected a single filename component, got {name:?}"
@@ -769,7 +844,7 @@ mod tests {
         let source = ShadowSource::new(
             Roots::none(),
             resolver,
-            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?,
+            ExcludeSet::compile(&crate::excludes::ExcludeRules::default())?.0,
             Arc::clone(&notes) as Arc<dyn NoteSink>,
         );
         Ok((source, notes))
@@ -790,6 +865,73 @@ mod tests {
         ok(file
             .ok_or_else(|| anyhow::anyhow!("the entry has no open handle"))?
             .open())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_each_exclusion_once_at_the_path_it_drops() -> anyhow::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(root.join("glob/nested"))?;
+        std::fs::create_dir(root.join("marker"))?;
+        std::fs::create_dir(root.join("bad-name"))?;
+        std::fs::write(root.join(".nobackup"), b"")?;
+        std::fs::write(root.join("marker/.NoBackup"), b"")?;
+        std::fs::write(root.join("marker/big"), b"123")?;
+        std::fs::write(root.join("big"), b"123")?;
+        std::fs::write(root.join("equal"), b"12")?;
+        std::fs::write(
+            root.join("bad-name")
+                .join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
+            b"",
+        )?;
+        let roots = crate::parse_roots(&[root.to_str().expect("UTF-8 test root")])?;
+        let (excludes, _) = ExcludeSet::compile(&crate::ExcludeRules {
+            globs: vec!["glob".into(), "glob".into(), "root".into()],
+            if_present: vec![".nobackup".into()],
+            larger_than: Some(2),
+            ..crate::ExcludeRules::default()
+        })?;
+        let notes = Arc::new(Recorded::default());
+        let source = ShadowSource::new(
+            roots,
+            crate::LiveResolver,
+            excludes,
+            Arc::clone(&notes) as Arc<dyn NoteSink>,
+        );
+        let entries = ok(source.entries().collect::<Result<Vec<_>, _>>())?;
+        assert!(entries.iter().any(|entry| entry.path == root.join("equal")));
+
+        for (kind, relative, detail) in [
+            (
+                WalkNoteKind::ExcludedByGlob,
+                "glob",
+                "glob matched `**/glob`",
+            ),
+            (
+                WalkNoteKind::ExcludedByMarker,
+                "marker",
+                "contains marker `.nobackup`",
+            ),
+            (
+                WalkNoteKind::ExcludedBySize,
+                "big",
+                "3 bytes exceeds the 2-byte limit",
+            ),
+            (
+                WalkNoteKind::MarkerNameNotUnicode,
+                "bad-name",
+                "entry name bytes",
+            ),
+        ] {
+            let samples = notes.of(kind);
+            assert_eq!(samples.len(), 1, "{kind:?}");
+            assert_eq!(samples[0].0.as_deref(), Some(root.join(relative).as_path()));
+            assert!(samples[0].1.starts_with(detail), "{samples:?}");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1188,6 +1330,21 @@ mod tests {
         let sacl = recorded.of(WalkNoteKind::SaclDropped);
         assert_eq!(sacl.len(), 1);
         assert_eq!(sacl[0].0, None);
+    }
+
+    #[test]
+    fn windows_timestamp_omission_uses_the_walk_timestamp_note() {
+        let recorded = Arc::new(Recorded::default());
+        let notes = Notes(Arc::clone(&recorded) as Arc<dyn NoteSink>);
+        let path = Path::new("original");
+        notes.windows_metadata(path, &WindowsMetadataNote::Timestamp("creation"));
+        assert_eq!(
+            recorded.of(WalkNoteKind::Timestamp),
+            vec![(
+                Some(path.to_path_buf()),
+                "creation timestamp is outside the supported range and was omitted".into(),
+            )],
+        );
     }
 
     #[test]

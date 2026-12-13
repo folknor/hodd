@@ -25,7 +25,7 @@ use crate::{
     },
     blob::tree::TreeId,
     commands::{self, backup::BackupOptions, config::ConfigOptions, key::KeyOptions},
-    crypto::aespoly1305::Key,
+    crypto::{aespoly1305::Key, hasher::hash},
     error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
     repofile::{
@@ -231,7 +231,13 @@ impl<S> Repository<S> {
                     )
                 })
             })
-            .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
+            .map_err(|err| {
+                err.prepend_guidance_line(
+                    "Reading repository config file `{id}` from backend `{backend}` failed.",
+                )
+                .attach_context("id", hash(&stored).to_hex().as_str().to_owned())
+                .attach_context("backend", self.name.clone())
+            })?;
         let config = RepoConfig::parse(&config)?;
         let mut open = self.open_raw(key, config, read_warnings);
         open.status.passed_over = passed_over;
@@ -603,6 +609,31 @@ mod tests {
         let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
         config.compression = Some(99);
         assert!(open_error(&config)?.contains("compression level `99`"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_wrong_master_key_identifies_config_and_backend() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap());
+        let backends = RepositoryBackends::new(Arc::new(backend));
+        let repo = Repository::new(&RepositoryOptions::default(), &backends);
+        let location = repo.name.clone();
+        let repository_key = Key::new()?;
+        let wrong_key = Key::new()?;
+        let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
+        let stored = repository_key.encrypt_data(&serde_json::to_vec(&config).unwrap())?;
+        let id = hash(&stored);
+        let id_hex = id.to_hex().as_str().to_owned();
+
+        repo.be.create()?;
+        repo.be.write_new(FileType::Config, &id, stored.into())?;
+
+        let err = repo.open(&Credentials::Masterkey(wrong_key)).unwrap_err();
+        assert!(err.is_code(ErrorCode::AuthenticationFailed), "{err}");
+        let rendered = err.display_log();
+        assert!(rendered.contains(&id_hex), "{rendered}");
+        assert!(rendered.contains(&location), "{rendered}");
         Ok(())
     }
 }

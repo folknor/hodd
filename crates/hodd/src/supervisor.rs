@@ -54,6 +54,29 @@ const FRAME_MAX: usize = 32 << 20;
 /// [`FRAME_MAX`] this bounds what the queue can hold at about 256 MiB of wire payload.
 const QUEUE: usize = 8;
 
+/// A missing or malformed greeting leaves a live child subject to the normal soft
+/// deadline. Check the bound here too: supervise calls its drain before checking time.
+fn take_worker_job<T>(
+    pending: &mut Option<T>,
+    greeting: &Receiver<String>,
+    stop_at: Deadline,
+) -> io::Result<Option<T>> {
+    if pending.is_none() || stop_at.remaining(Instant::now()).is_err() || interrupt::requested() {
+        return Ok(None);
+    }
+    let Ok(version) = greeting.try_recv() else {
+        return Ok(None);
+    };
+    // This catches a different version, not a rebuild of the same version.
+    if version != crate::worker::package_version() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker package version does not match the supervisor",
+        ));
+    }
+    Ok(pending.take())
+}
+
 /// Reads the worker's newline-delimited messages into `tx` until end of file. Returns
 /// whether every line was read and decoded: only then can the absence of `started` prove
 /// the worker never reached the archive. A line over [`FRAME_MAX`] is skipped up to its
@@ -926,8 +949,6 @@ impl Run<'_> {
             return Exit::Fatal;
         };
         let job = Job {
-            protocol_version: protocol::VERSION,
-            release: protocol::RELEASE.into(),
             verbosity: self.args.verbosity,
             run_id: self.run_id.clone(),
             repository: cfg.repository.url.clone(),
@@ -935,7 +956,7 @@ impl Run<'_> {
             repository_id: self.repositories.concat(),
             repository_options: cfg.repository.options.clone(),
             master_key: {
-                let mut bytes = zeroize::Zeroizing::new([0; 64]);
+                let mut bytes = zeroize::Zeroizing::new([0; hodd_repo::MASTER_KEY_LEN]);
                 master_key.copy_bytes_to(&mut bytes);
                 drop(master_key);
                 protocol::MasterKey::new(bytes)
@@ -962,67 +983,54 @@ impl Run<'_> {
     }
 
     /// The job's exclude rules: the config's, plus (with the `windows-system` preset, on
-    /// Windows) the host's `FilesNotToBackup` entries. Unusable entries are
-    /// skipped with a warning. The full job rules are validated here, before handoff; a
-    /// failure stops the run.
+    /// Windows) the host's `FilesNotToBackup` entries. Unusable registry entries and
+    /// unavailable host anchors are skipped with one warning each. The full job rules are
+    /// validated here, before handoff; a failure stops the run.
     fn excludes(&mut self) -> Result<ValidatedExcludes, Exit> {
         let mut rules = self.cfg.excludes.rules().clone();
         rules.host_paths =
             crate::platform::exclude_host_paths(|warning| self.diagnostics.warn(warning));
-        // Off Windows there are no host directories and nothing to warn about.
-        if cfg!(windows) {
-            for warning in lost_host_patterns(&rules) {
-                self.diagnostics.warn(warning);
-            }
-        }
+        let mut warnings = Vec::new();
         if rules
             .presets
             .iter()
             .any(|p| p == hodd_source::WINDOWS_SYSTEM_PRESET)
         {
-            self.add_files_not_to_backup(&mut rules);
+            warnings = self.add_files_not_to_backup(&mut rules);
         }
-        ValidatedExcludes::try_from(rules).map_err(|e| {
+        let (excludes, host_warnings) = ValidatedExcludes::for_host(rules).map_err(|e| {
             self.diagnostics.error(format!("job exclusions: {e}"));
             Exit::Fatal
-        })
+        })?;
+        for warning in host_warnings {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        // Off Windows there are no host directories, so rejected anchors are expected.
+        if cfg!(windows) {
+            for warning in warnings {
+                self.diagnostics.warn(warning);
+            }
+        }
+        Ok(excludes)
     }
 
-    fn add_files_not_to_backup(&mut self, rules: &mut hodd_source::ExcludeRules) {
+    /// Appends the host's `FilesNotToBackup` globs to `rules` and returns the skipped
+    /// entries. Globs that do not compile are dropped later by `ValidatedExcludes::for_host`.
+    fn add_files_not_to_backup(&mut self, rules: &mut hodd_source::ExcludeRules) -> Vec<String> {
+        use hodd_source::excludes::FILES_NOT_TO_BACKUP;
         let values = match crate::platform::files_not_to_backup(|warning| {
             self.diagnostics.warn(warning);
         }) {
             Ok(v) => v,
-            Err(e) => {
-                self.diagnostics
-                    .warn(format!("reading FilesNotToBackup failed: {e}"));
-                return;
-            }
+            Err(e) => return vec![format!("reading {FILES_NOT_TO_BACKUP} failed: {e}")],
         };
         // Machine variables come from the host's records, not this process's environment.
         let machine = crate::platform::machine_folders(rules.host_paths.system_root.as_deref());
         let (globs, skipped) = hodd_source::fntb::to_globs(&values, &rules.host_paths, &machine);
-        for warning in skipped {
-            self.diagnostics.warn(warning);
-        }
-        // Normal path: the whole set compiles together. Otherwise check each entry so the
-        // unusable ones are skipped with a warning and the rest are kept.
-        let mut combined = rules.clone();
-        combined.system_globs.extend(globs.iter().cloned());
-        if hodd_source::ExcludeSet::compile(&combined).is_ok() {
-            *rules = combined;
-            return;
-        }
-        for g in globs {
-            let one = hodd_source::ExcludeRules {
-                system_globs: vec![g.clone()],
-                ..hodd_source::ExcludeRules::default()
-            };
-            match hodd_source::ExcludeSet::compile(&one) {
-                Ok(_) => rules.system_globs.push(g),
-                Err(e) => self.diagnostics.warn(format!("FilesNotToBackup: {e}")),
-            }
-        }
+        rules.system_globs.extend(globs);
+        skipped
     }
 
     /// Creates VSS if enabled. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
@@ -1431,6 +1439,8 @@ impl Run<'_> {
             // Bounded: a full queue stops the reader, which stops the worker at its next write.
             let (tx, rx) = mpsc::sync_channel(QUEUE);
             let (finished_tx, finished_rx) = mpsc::channel();
+            let (greeting_tx, greeting) = mpsc::channel();
+            let (accept_report, accepted) = mpsc::channel();
             let reader_output = Arc::clone(&output);
             let reader = match thread::Builder::new().spawn(move || {
                 struct NotifyOnDrop(Arc<Wake>);
@@ -1443,11 +1453,20 @@ impl Run<'_> {
                 // The completion sender also drops before the wakeup if the reader panics.
                 let wake = NotifyOnDrop(reader_output);
                 let finished_tx = finished_tx;
-                let clean = read_worker_output(BufReader::new(stdout), |msg| {
-                    let sent = tx.send(msg).is_ok();
-                    wake.0.notify();
-                    sent
-                });
+                let mut stdout = BufReader::new(stdout);
+                let Some(version) = protocol::read_greeting(&mut stdout) else {
+                    _ = finished_tx.send(false);
+                    return;
+                };
+                let sent = greeting_tx.send(version).is_ok();
+                wake.0.notify();
+                let clean = sent
+                    && accepted.recv().is_ok()
+                    && read_worker_output(stdout, |msg| {
+                        let sent = tx.send(msg).is_ok();
+                        wake.0.notify();
+                        sent
+                    });
                 _ = finished_tx.send(clean);
             }) {
                 Ok(reader) => reader,
@@ -1457,23 +1476,17 @@ impl Run<'_> {
                 }
             };
 
-            let (tx, handoff) = mpsc::channel();
-            let wake = Arc::clone(&output);
-            // Killing the worker closes its read end and releases a blocked write.
-            // The supervisor must keep its deadline and reap bounds even if exit
-            // cannot be confirmed, so only the sender owns stdin and the job bytes.
-            if let Err(e) = thread::Builder::new().spawn(move || {
-                let result = protocol::write_job(stdin, encoded);
-                _ = tx.send(result);
-                wake.notify();
-            }) {
-                drop(rx);
-                let error = io::Error::new(e.kind(), format!("starting job writer: {e}"));
-                return Err((error, Worker::from(child.stop(&reap))));
-            }
-            Ok((child, handoff, relay, rx, finished_rx, reader))
+            Ok((
+                child,
+                (stdin, encoded, accept_report),
+                greeting,
+                relay,
+                rx,
+                finished_rx,
+                reader,
+            ))
         };
-        let (child, handoff, relay, rx, finished_rx, reader) = match start_io() {
+        let (child, job, greeting, relay, rx, finished_rx, reader) = match start_io() {
             Ok(started) => started,
             Err((e, worker)) => {
                 self.diagnostics.error(format!("starting worker: {e}"));
@@ -1491,7 +1504,24 @@ impl Run<'_> {
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
         let stop_at = self.soft_bound();
+        let (handoff_tx, handoff) = mpsc::channel();
+        let mut pending = Some((job, handoff_tx));
         let outcome = child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
+            if let Some(((stdin, encoded, accept_report), tx)) =
+                take_worker_job(&mut pending, &greeting, stop_at)?
+            {
+                let wake = Arc::clone(&output);
+                // Killing the worker releases a blocked write. Only this sender owns
+                // stdin and the job bytes, so the supervisor never blocks on either.
+                thread::Builder::new()
+                    .spawn(move || {
+                        let result = protocol::write_job(stdin, encoded);
+                        _ = tx.send(result);
+                        wake.notify();
+                    })
+                    .map_err(|e| io::Error::new(e.kind(), format!("starting job writer: {e}")))?;
+                _ = accept_report.send(());
+            }
             self.drain(&rx, &mut started, &mut fatal);
             if let Ok(Err(err)) = handoff.try_recv() {
                 return Err(io::Error::new(
@@ -1501,6 +1531,8 @@ impl Run<'_> {
             }
             Ok(())
         });
+        // Release the withheld job and tell the reader to discard any unaccepted report.
+        drop(pending);
         let mut exit_status = None;
         let mut stop = None;
         let gone = match outcome {
@@ -1863,62 +1895,10 @@ impl Run<'_> {
             "finished: exit {}, commit {}, quality {}",
             exit.code(),
             self.commit,
-            self.quality
-                .map_or_else(|| "-".into(), |quality| quality.to_string())
+            Quality::label(self.quality)
         );
         exit
     }
-}
-
-/// One warning per selected preset that loses host-rooted patterns because a host
-/// directory it depends on (system root, default profiles directory) is unavailable in
-/// `rules.host_paths`. Availability is checked directly, so patterns anchored at extra
-/// `ProfileImagePath` entries cannot hide the loss of the default directory.
-pub(crate) fn lost_host_patterns(rules: &hodd_source::ExcludeRules) -> Vec<String> {
-    use hodd_source::ExcludeHostPaths;
-    use hodd_source::excludes::preset;
-    // Stand-in directories that make every host-rooted pattern of a preset appear.
-    let complete = ExcludeHostPaths {
-        system_root: Some(r"C:\Windows".into()),
-        profiles_directory: Some(r"C:\Users".into()),
-        profile_image_paths: Vec::new(),
-    };
-    let host = &rules.host_paths;
-    let missing = [
-        (
-            host.system_root().is_none(),
-            ExcludeHostPaths {
-                system_root: None,
-                ..complete.clone()
-            },
-        ),
-        (
-            host.profiles_directory().is_none(),
-            ExcludeHostPaths {
-                profiles_directory: None,
-                ..complete.clone()
-            },
-        ),
-    ];
-    rules
-        .presets
-        .iter()
-        .filter_map(|name| {
-            let full = preset(name, &complete)?.len();
-            let lost: usize = missing
-                .iter()
-                .filter(|(unavailable, _)| *unavailable)
-                .filter_map(|(_, without)| preset(name, without))
-                .map(|kept| full.saturating_sub(kept.len()))
-                .sum();
-            (lost > 0).then(|| {
-                format!(
-                    "exclude preset `{name}`: {lost} host-rooted patterns omitted because the \
-                     host directory they depend on is unavailable"
-                )
-            })
-        })
-        .collect()
 }
 
 /// The run's errors and warnings bound for `status.json`, logged as they are recorded.
@@ -2082,6 +2062,116 @@ mod diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    mod greeting {
+        use super::*;
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        const JOB: &[u8] = b"job bytes";
+
+        fn supervise_greeting(
+            greeting: &str,
+            budget: Duration,
+        ) -> anyhow::Result<(ChildOutcome, bool, Vec<u8>)> {
+            // Echo any stdin bytes. With stdin held open, the child only ends
+            // on supervisor stop, or after the matching job writer closes stdin.
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", r#"printf '%s' "$1"; exec cat"#, "worker", greeting])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let reap = Reap {
+                bound: Duration::from_secs(5),
+                ceiling: Deadline::never(),
+            };
+            let mut child =
+                crate::platform::spawn_contained(&mut cmd, &reap).map_err(|e| e.error)?;
+            let mut stdin = child.take_stdin();
+            let stdout = child
+                .take_stdout()
+                .ok_or_else(|| io::Error::other("no stdout"))?;
+            let output = Wake::new()?;
+            let (tx, rx) = mpsc::channel();
+            let (outcome, echoed) = thread::scope(|scope| -> anyhow::Result<_> {
+                let reader = scope.spawn(|| {
+                    let mut stdout = BufReader::new(stdout);
+                    if let Some(version) = protocol::read_greeting(&mut stdout) {
+                        _ = tx.send(version);
+                        output.notify();
+                    }
+                    let mut echoed = Vec::new();
+                    stdout.read_to_end(&mut echoed)?;
+                    Ok::<_, io::Error>(echoed)
+                });
+                let stop_at = Deadline::after(Instant::now(), budget);
+                let outcome =
+                    child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
+                        if let Some(stdin) = take_worker_job(&mut stdin, &rx, stop_at)? {
+                            protocol::write_job(stdin, zeroize::Zeroizing::new(JOB.to_vec()))?;
+                        }
+                        Ok(())
+                    });
+                let echoed = reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+                Ok((outcome, echoed))
+            })?;
+            Ok((outcome, stdin.is_some(), echoed))
+        }
+
+        #[test]
+        fn mismatched_greeting_gets_no_job_bytes() -> anyhow::Result<()> {
+            let version = crate::worker::package_version();
+            let wrong = if version == "0.0.0" { "10.0.0" } else { "0.0.0" };
+            let (outcome, withheld, echoed) =
+                supervise_greeting(&format!("{wrong}\n"), Duration::from_secs(5))?;
+            assert!(matches!(
+                outcome,
+                ChildOutcome::Stopped { reason: ChildStop::WaitFailed(error), gone: Ok(_) }
+                    if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(withheld);
+            assert!(echoed.is_empty());
+            Ok(())
+        }
+
+        fn assert_greeting_timeout(greeting: &str) -> anyhow::Result<()> {
+            let (outcome, withheld, echoed) =
+                supervise_greeting(greeting, Duration::from_millis(100))?;
+            assert!(matches!(
+                outcome,
+                ChildOutcome::Stopped {
+                    reason: ChildStop::Deadline(_),
+                    gone: Ok(_)
+                }
+            ));
+            assert!(withheld);
+            assert!(echoed.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn missing_greeting_times_out() -> anyhow::Result<()> {
+            assert_greeting_timeout("")
+        }
+
+        #[test]
+        fn malformed_greeting_times_out() -> anyhow::Result<()> {
+            assert_greeting_timeout("0.1.0!\n")
+        }
+
+        #[test]
+        fn matching_greeting_proceeds() -> anyhow::Result<()> {
+            let version = crate::worker::package_version();
+            let (outcome, withheld, echoed) =
+                supervise_greeting(&format!("{version}\n"), Duration::from_secs(5))?;
+            assert!(matches!(outcome, ChildOutcome::Exited(status, _) if status.success()));
+            assert!(!withheld);
+            assert_eq!(echoed, JOB);
+            Ok(())
+        }
+    }
 
     fn read_all(input: Vec<u8>, capacity: usize) -> (bool, Vec<Msg>) {
         let (tx, rx) = mpsc::sync_channel(QUEUE);

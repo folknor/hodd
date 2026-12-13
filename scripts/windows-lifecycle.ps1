@@ -35,6 +35,15 @@ if ($args[0] -eq 'argv') {
     $result | ConvertTo-Json -Compress | Set-Content -LiteralPath probe.json
     [Console]::Out.WriteLine('hook stdout sentinel')
     [Console]::Error.WriteLine('hook stderr sentinel')
+} elseif ($args[0] -eq 'cleanup') {
+    "$PID,$env:HODD_RESULT" | Set-Content -LiteralPath cleanup-ready.tmp
+    Move-Item -LiteralPath cleanup-ready.tmp -Destination cleanup-ready
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath cleanup-release)) {
+        if ($timer.Elapsed.TotalSeconds -ge 30) { throw 'Cleanup test gate was never released' }
+        Start-Sleep -Milliseconds 30
+    }
+    Set-Content -LiteralPath cleanup-done -Value $env:HODD_RESULT
 } else {
     $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -PassThru -ArgumentList @(
         '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 120'
@@ -55,14 +64,32 @@ public static class HoddTestConsole {
     public static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern uint GetConsoleProcessList([Out] uint[] processes, uint count);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AttachConsole(uint processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeConsole();
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 }
 '@
 
-function Assert-PrivateConsole {
+function Assert-PrivateConsole([uint[]]$Expected = @($PID)) {
     $attached = [uint[]]::new(32)
     $count = [HoddTestConsole]::GetConsoleProcessList($attached, $attached.Length)
-    if ($count -ne 1 -or $attached[0] -ne $PID) {
-        throw 'Expected an isolated console containing only the lifecycle harness'
+    if ($count -ne $Expected.Count -or ($Expected | Where-Object { $_ -notin $attached })) {
+        throw "Expected only PIDs $Expected in the private console, got $count attached processes"
+    }
+}
+
+function Wait-HookMarker([string]$Name) {
+    Wait-Ready $supervisor {
+        if (Test-Path -LiteralPath $facts.state.runs) {
+            Get-ChildItem -LiteralPath $facts.state.runs -Recurse -Filter $Name | Select-Object -First 1
+        }
     }
 }
 
@@ -107,7 +134,7 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         $script:failed = $true
         Write-Host "FAIL $Name - $($_ | Out-String)"
     } finally {
-        if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $supervisor.WaitForExit() }
+        if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
         foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         if ($supervisor) { $supervisor.Dispose() }
         $null = [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
@@ -141,8 +168,8 @@ $Extra
     $result
 }
 
-function Start-Supervisor([string]$Program) {
-    Start-Process -FilePath $Program -ArgumentList "-vv backup --dry-run --config `"$cfg`"" -NoNewWindow -PassThru `
+function Start-Supervisor([string]$Program, [switch]$NewConsole) {
+    Start-Process -FilePath $Program -ArgumentList "-vv backup --dry-run --config `"$cfg`"" -NoNewWindow:(-not $NewConsole) -PassThru `
         -RedirectStandardOutput (Join-Path $caseLogs 'stdout.txt') `
         -RedirectStandardError (Join-Path $caseLogs 'stderr.txt')
 }
@@ -259,23 +286,151 @@ timeout = "$timeout"
             }
             return
         }
-        $ready = Wait-Ready $supervisor {
-            $runs = $facts.state.runs
-            if (Test-Path -LiteralPath $runs) {
-                Get-ChildItem -LiteralPath $runs -Recurse -Filter ready | Select-Object -First 1
-            }
-        }
+        $ready = Wait-HookMarker 'ready'
         $observed = [int[]]((Get-Content -LiteralPath $ready.FullName -Raw).Trim().Split(','))
         Write-Host "Observed hook and descendant PIDs $observed"
         switch ($mode) {
             'normal' { Assert-Exit 'ok' }
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
             'timeout' { Assert-Exit 'hook_abort' }
-            'interrupt' { Send-Interrupt; Assert-Exit 'interrupted' }
+            'interrupt' {
+                Assert-PrivateConsole @($PID, $supervisor.Id)
+                Send-Interrupt
+                Assert-Exit 'interrupted'
+                $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+                if ($status.hooks.Count -ne 1 -or $status.hooks[0].ok -ne $false -or
+                    $status.hooks[0].error -ne 'interrupted') {
+                    throw 'Expected hodd to stop the before-snapshot hook on Ctrl-C'
+                }
+            }
         }
         Assert-Reaped $observed
     }
 }
 Remove-Item Env:HODD_TEST_PRIVATE
+
+Invoke-LifecycleCase 'hook-cmd-log' {
+    $argv = ConvertTo-Json -InputObject @(
+        (Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d', '/c',
+        'echo cmd stdout sentinel&1>&2 echo cmd stderr sentinel'
+    ) -Compress
+    $facts = Write-FixtureConfig $cfg '45s' @"
+[[hook]]
+name = "cmd-probe"
+when = "before-snapshot"
+command = $argv
+on-failure = "abort"
+timeout = "15s"
+"@
+    $supervisor = Start-Supervisor $Exe
+    Assert-Exit 'ok'
+    $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+    $log = Get-Content -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)/cmd-probe.log")
+    foreach ($sentinel in 'cmd stdout sentinel', 'cmd stderr sentinel') {
+        if ($sentinel -cnotin $log) { throw "Missing $sentinel" }
+    }
+}
+
+# Put the close cases last. The harness detaches before closing the target window
+# so Windows can terminate the supervisor without terminating the verifier.
+foreach ($mode in 'interrupt', 'close', 'interrupt-close') {
+    Invoke-LifecycleCase "cleanup-$mode" {
+        $close = $mode -ne 'interrupt'
+        if (-not $close) { Assert-PrivateConsole }
+        $pwsh = Join-Path $PSHOME 'pwsh.exe'
+        $argv = ConvertTo-Json -InputObject @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook, 'cleanup') -Compress
+        $before = ''
+        if ($mode -eq 'interrupt-close') {
+            $beforeArgv = ConvertTo-Json -InputObject @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook, 'wait') -Compress
+            $before = @"
+[[hook]]
+name = "before"
+when = "before-snapshot"
+command = $beforeArgv
+on-failure = "abort"
+timeout = "25s"
+"@
+        }
+        $facts = Write-FixtureConfig $cfg '45s' @"
+$before
+[[hook]]
+name = "cleanup"
+when = "always-after"
+command = $argv
+timeout = "20s"
+"@
+        $supervisor = Start-Supervisor $Exe -NewConsole:$close
+        if ($close) {
+            if (-not [HoddTestConsole]::FreeConsole() -or
+                -not [HoddTestConsole]::AttachConsole($supervisor.Id)) {
+                throw "Could not attach to the supervisor's console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            }
+        }
+
+        $ending = 'ok'
+        if ($mode -eq 'interrupt-close') {
+            $beforeReady = Wait-HookMarker 'ready'
+            $observed = [int[]]((Get-Content -LiteralPath $beforeReady.FullName -Raw).Trim().Split(','))
+            Assert-PrivateConsole @($PID, $supervisor.Id)
+            Send-Interrupt
+            $ending = 'interrupted'
+        }
+
+        $ready = Wait-HookMarker 'cleanup-ready'
+        $hookId, $result = (Get-Content -LiteralPath $ready.FullName -Raw).Trim().Split(',')
+        $observed += [int]$hookId
+        if ($result -cne $ending) { throw "Expected cleanup to start with result $ending, got $result" }
+        Assert-PrivateConsole @($PID, $supervisor.Id)
+        $done = Join-Path $ready.DirectoryName 'cleanup-done'
+        if (-not $close) {
+            Send-Interrupt
+            # Leave the live hook gated while the supervisor handles the asynchronous event.
+            Start-Sleep -Seconds 1
+            New-Item -ItemType File (Join-Path $ready.DirectoryName 'cleanup-release') | Out-Null
+            Assert-Exit 'ok'
+            if ((Get-Content -LiteralPath $done -Raw).Trim() -cne 'ok') {
+                throw 'Cleanup did not finish with the settled backup result'
+            }
+        } else {
+            $window = [HoddTestConsole]::GetConsoleWindow()
+            $class = [Text.StringBuilder]::new(64)
+            if ($window -eq [IntPtr]::Zero -or
+                [HoddTestConsole]::GetClassName($window, $class, $class.Capacity) -eq 0 -or
+                $class.ToString() -cne 'ConsoleWindowClass') {
+                throw 'Expected a private Windows console window to close'
+            }
+            if (-not [HoddTestConsole]::FreeConsole()) { throw 'Could not leave the target console' }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            # WM_CLOSE asks the console host to deliver CTRL_CLOSE_EVENT to attached clients.
+            if (-not [HoddTestConsole]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw "Could not close the private console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            }
+            if (-not $supervisor.WaitForExit(8000) -or $timer.Elapsed.TotalSeconds -lt 2) {
+                throw "Supervisor exited outside the console close window ($($timer.Elapsed.TotalSeconds)s)"
+            }
+            if (Test-Path -LiteralPath $done) { throw 'Gated cleanup unexpectedly finished' }
+        }
+
+        # Windows can terminate the supervisor as its close handler returns.
+        # The published status is the outcome contract for a console close.
+        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+        $cleanup = @($status.hooks | Where-Object name -CEQ 'cleanup')
+        $expectedCleanup = if ($close) { 'warnings' } else { 'ok' }
+        if ($status.run_id -ne $ready.Directory.Name -or $status.commit -ne 'not' -or
+            $status.exit_code -ne (Get-ExitCode $facts $ending) -or $status.cleanup -ne $expectedCleanup -or
+            $cleanup.Count -ne 1 -or $cleanup[0].ok -ne (-not $close)) {
+            throw "Unexpected cleanup status - $($status | ConvertTo-Json -Depth 10 -Compress)"
+        }
+        if ($close -and $cleanup[0].error -notlike '*timed out at the console close grace after *') {
+            throw "Expected the console close cutoff, got $($cleanup[0].error)"
+        }
+        if ($mode -eq 'interrupt-close' -and ($status.hooks.Count -ne 2 -or
+            $status.hooks[0].name -ne 'before' -or $status.hooks[0].ok -ne $false -or
+            $status.hooks[0].error -ne 'interrupted')) {
+            throw 'Expected Ctrl-C to stop the before-snapshot hook before console close'
+        }
+        Assert-Reaped $observed
+    }
+}
 if ($script:failed) { exit 1 }
 exit 0

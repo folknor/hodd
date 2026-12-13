@@ -91,6 +91,7 @@ pub(crate) enum WindowsMetadataNote {
     AccessDenied,
     SecurityDescriptor(String),
     ExtendedAttributes(String),
+    Timestamp(&'static str),
 }
 
 /// Windows metadata collected for one entry, beyond what the plain stat has.

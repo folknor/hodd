@@ -85,7 +85,7 @@ pub use crate::{
     backend::{
         ALL_FILE_TYPES, BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType,
         ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
-        RepositoryBackends, WriteBackend, check_at_most, check_existing,
+        RepositoryBackends, WriteBackend, check_at_most, existing_file_conflict,
     },
     blob::{BlobId, BlobType, DataId, PackedId, tree::TreeId},
     commands::{
@@ -93,6 +93,7 @@ pub use crate::{
         config::ConfigOptions,
         key::KeyOptions,
     },
+    crypto::{MASTER_KEY_LEN, MasterKeyBytes, Secret},
     diagnostics::{BackupDiagnostics, SourceStage},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},

@@ -83,6 +83,23 @@ pub enum EntryClass {
     OpaqueDir(String),
 }
 
+impl std::fmt::Display for EntryClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File => f.write_str("file"),
+            Self::FilterFile(tag) => write!(f, "filter-backed file (tag {tag:#010x})"),
+            Self::Dir => f.write_str("directory"),
+            Self::Symlink => f.write_str("symlink"),
+            Self::MountPoint { recall: false } => f.write_str("junction or volume mount"),
+            Self::MountPoint { recall: true } => {
+                f.write_str("junction or volume mount with a recall attribute")
+            }
+            Self::MetadataOnly(reason) => write!(f, "metadata-only file ({reason})"),
+            Self::OpaqueDir(reason) => write!(f, "opaque directory ({reason})"),
+        }
+    }
+}
+
 /// Recall attributes never admit anything: they only veto reads, descent and mount
 /// crossing. A directory is never read through a filter tag.
 ///

@@ -77,6 +77,7 @@ except = [
     '^\s*#\[serde\(rename = "data"\)\]$',
     '^\s*\.field\("snapshots", &self\.data\.snapshots\)$',
     '^\s*"config",$', # Report detail key.
+    '^\s*\.args\(\["cat", "config"\]\)$', # Stock restic subcommand, not a path.
     '^\s*std::fs::write\(&config, b"config"\)\?;$',
     '^\s*let data = d\.path\(\)\.join\("data"\);$',
     '^\s*\.join\("data"\)$', # Pack path in the archiver fixture.
@@ -235,3 +236,17 @@ multiline = true
 test_code = "skip"
 require_live_paths = true
 message = "name production millisecond durations in a const declaration"
+
+[[textlint]]
+name = "package-version-owner"
+paths = ["crates/hodd/**/*.rs"]
+# The interop test is a separate crate that cannot call the owner; it asserts
+# the package stamp independently of the worker.
+except = [
+    '^            concat!\("hodd ", env!\("CARGO_PKG_VERSION"\)\)$',
+]
+except_above = { lines = 1, pattern = '^pub\(crate\) const fn package_version\(\) -> &' }
+pattern = '\benv\s*!\s*\(\s*"CARGO_PKG_VERSION"'
+multiline = true
+require_live_paths = true
+message = "read the package version through crate::worker::package_version"

@@ -554,14 +554,16 @@ impl Harness {
         let before = self.pack_inventory()?;
         let cancel = Cancel::default();
         let indexer = Indexer::new(self.backend.clone()).into_shared();
-        let packer = Packer::new(
+        // A startup refusal ends the case here instead of leaving the wait below with no
+        // writer to observe.
+        let packer = Packer::try_new(
             self.backend.clone(),
             BlobType::Data,
             indexer,
             PackSizer::new(self.config.packs(BlobType::Data), 0),
             cancel.clone(),
             widths().compressors(BlobType::Data),
-        );
+        )?;
         let probe = Arc::<Probe>::default();
         let fault = if fail { Fault::PackWrite } else { Fault::None };
         self.store.arm(fault, Arc::clone(&probe));

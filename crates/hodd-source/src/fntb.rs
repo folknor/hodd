@@ -24,7 +24,9 @@
 
 use hodd_vss::path::{is_drive, split_drive_absolute};
 
-use crate::excludes::{ExcludeHostPaths, local_directory};
+use crate::excludes::{
+    ExcludeHostPaths, FILES_NOT_TO_BACKUP, RejectedAnchor, escape_glob, local_directory,
+};
 
 /// The machine folders behind the `%VAR%` names an entry may use, resolved by the caller
 /// from the host's own records (the Windows directory and the shell's known folders), never
@@ -134,26 +136,12 @@ pub fn expand_env<E>(s: &str, lookup: impl Fn(&str) -> Result<String, E>) -> Res
     Ok(out)
 }
 
-fn escape(component: &str) -> String {
-    let mut out = String::with_capacity(component.len());
-    for c in component.chars() {
-        match c {
-            '[' | ']' | '{' | '}' => {
-                out.push('[');
-                out.push(c);
-                out.push(']');
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Converts one entry into one or more globs. `Err` names why it was skipped.
 fn entry_to_globs(
     entry: &str,
     host_paths: &ExcludeHostPaths,
     machine: &MachineFolders,
+    rejected: &mut Vec<RejectedAnchor>,
 ) -> Result<Vec<String>, String> {
     let mut e = entry.trim();
     let mut recursive = false;
@@ -178,7 +166,7 @@ fn entry_to_globs(
             },
         )?;
     let (prefixes, path) = if let Some(rest) = strip_prefix_ci(&e, r"$UserProfile$\") {
-        let roots = host_paths.profile_glob_roots();
+        let roots = host_paths.profile_glob_roots(rejected);
         if roots.is_empty() {
             return Err(format!("profiles directory unavailable for `{entry}`"));
         }
@@ -197,7 +185,7 @@ fn entry_to_globs(
     let mut comps: Vec<String> = path
         .split('\\')
         .filter(|c| !c.is_empty())
-        .map(escape)
+        .map(|component| escape_glob(component, false))
         .collect();
     if comps.iter().any(|c| c == "." || c == "..") {
         return Err(format!("`.`/`..` in `{entry}`"));
@@ -238,7 +226,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     .then(|| &s[prefix.len()..])
 }
 
-/// All entries of all values, converted; the second list holds skip messages.
+/// All entries of all values, converted, with skip messages and rejected profile anchors.
 /// `%VAR%` references expand only from `host_paths` and `machine` (see [`MachineFolders`]).
 pub fn to_globs(
     values: &[Vec<u16>],
@@ -247,13 +235,16 @@ pub fn to_globs(
 ) -> (Vec<String>, Vec<String>) {
     let mut globs = Vec::new();
     let mut skipped = Vec::new();
+    let mut rejected = Vec::new();
     for v in values {
         for entry in parse_multi_sz(v) {
             let Ok(entry) = entry else {
-                skipped.push("FilesNotToBackup: skipped entry containing invalid UTF-16".into());
+                skipped.push(format!(
+                    "{FILES_NOT_TO_BACKUP}: skipped entry containing invalid UTF-16"
+                ));
                 continue;
             };
-            match entry_to_globs(&entry, host_paths, machine) {
+            match entry_to_globs(&entry, host_paths, machine, &mut rejected) {
                 Ok(entries) => {
                     for glob in entries {
                         if !globs.contains(&glob) {
@@ -261,10 +252,11 @@ pub fn to_globs(
                         }
                     }
                 }
-                Err(e) => skipped.push(format!("FilesNotToBackup: {e}")),
+                Err(e) => skipped.push(format!("{FILES_NOT_TO_BACKUP}: {e}")),
             }
         }
     }
+    skipped.extend(rejected.iter().map(ToString::to_string));
     (globs, skipped)
 }
 
@@ -295,7 +287,7 @@ mod tests {
     }
 
     fn g(e: &str) -> Result<String, String> {
-        entry_to_globs(e, &host_paths(), &machine()).map(|mut globs| {
+        entry_to_globs(e, &host_paths(), &machine(), &mut Vec::new()).map(|mut globs| {
             assert_eq!(globs.len(), 1);
             globs.remove(0)
         })
@@ -475,7 +467,11 @@ mod tests {
             &machine(),
         );
         assert_eq!(globs, [r"?:\Pagefile.sys"]);
-        assert_eq!(skipped.len(), 5);
+        assert_eq!(skipped.len(), 6);
+        assert_eq!(
+            skipped[5],
+            "exclude anchor ProfilesDirectory is unavailable"
+        );
         assert!(
             skipped[..3]
                 .iter()
@@ -503,7 +499,7 @@ mod tests {
             &machine(),
         );
         assert_eq!(skipped.len(), 1, "{skipped:?}");
-        let set = ExcludeSet::compile(&ExcludeRules {
+        let (set, _) = ExcludeSet::compile(&ExcludeRules {
             system_globs: globs,
             ..ExcludeRules::default()
         })?;
@@ -543,11 +539,23 @@ mod tests {
             ..ExcludeHostPaths::default()
         };
         let (globs, skipped) = to_globs(
-            &[multi(&[r"$UserProfile$\AppData\Local\Temp\**"])],
+            &[multi(&[
+                r"$UserProfile$\AppData\Local\Temp\**",
+                r"$UserProfile$\AppData\Local\Temp\*",
+            ])],
             &host_paths,
             &machine(),
         );
-        assert!(skipped.is_empty());
+        assert_eq!(skipped.len(), 4);
+        assert_eq!(
+            skipped[0],
+            "exclude anchor ProfilesDirectory is unavailable"
+        );
+        assert!(
+            skipped[1..]
+                .iter()
+                .all(|note| note.contains("ProfileImagePath"))
+        );
         assert_eq!(globs, [r"D:\Staff\Europe\Anna[[]1[]]\AppData\Local\Temp\*"]);
     }
 }

@@ -407,8 +407,11 @@ impl Config {
 
     pub fn locate_status(path: &Path) -> Result<PathBuf> {
         let (path, config): (_, StatusPaths) = load_fields(path)?;
-        let (state, status) =
-            resolve_status_paths(&path, config.backup.state_dir.as_deref(), config.status.file.as_deref())?;
+        let (state, status) = resolve_status_paths(
+            &path,
+            config.backup.state_dir.as_deref(),
+            config.status.file.as_deref(),
+        )?;
         Ok(status.unwrap_or_else(|| state.default_status()))
     }
 
@@ -592,8 +595,11 @@ impl Config {
                 manifest: h.manifest,
             });
         }
-        let (state, status_override) =
-            resolve_status_paths(&path, raw.backup.state_dir.as_deref(), raw.status.file.as_deref())?;
+        let (state, status_override) = resolve_status_paths(
+            &path,
+            raw.backup.state_dir.as_deref(),
+            raw.status.file.as_deref(),
+        )?;
         raw.repository.password_file =
             resolve_password_path(config_dir, &raw.repository.password_file)?;
         state::check_layout(
@@ -1496,11 +1502,12 @@ password-file = "PASSWORD"
             derived.repository.password_file,
             dir.join(TEST_PASSWORD_FILE)
         );
-        let set = hodd_source::ExcludeSet::compile(derived.excludes.rules())?;
+        let (set, _) = hodd_source::ExcludeSet::compile(derived.excludes.rules())?;
         assert!(set.patterns().iter().any(|(_, g)| g == "/private/**"));
         assert_eq!(
             set.patterns().len(),
             hodd_source::ExcludeSet::compile(original.excludes.rules())?
+                .0
                 .patterns()
                 .len()
                 + 1

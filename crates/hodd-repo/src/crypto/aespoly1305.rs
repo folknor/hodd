@@ -10,17 +10,14 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
-    crypto::{CryptoKey, MAC_LEN, NONCE_LEN, OVERHEAD},
+    crypto::{CryptoKey, MAC_LEN, MASTER_KEY_LEN, MasterKeyBytes, NONCE_LEN, OVERHEAD, Secret},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     hex,
 };
 
 pub(crate) mod secret;
 
-use secret::Secret;
-
 pub(crate) type Nonce = [u8; 16];
-type AeadKey = [u8; 64];
 type Tag = [u8; 16];
 type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -42,9 +39,9 @@ fn poly1305_aes(k: &[u8], r: &[u8], nonce: &Nonce) -> Result<Poly1305, BoxedErro
 }
 
 /// Encrypts `buf` in place and returns the tag over the ciphertext.
-fn seal_detached(key: &AeadKey, nonce: &Nonce, buf: &mut [u8]) -> Result<Tag, BoxedError> {
+fn seal_detached(key: &MasterKeyBytes, nonce: &Nonce, buf: &mut [u8]) -> Result<Tag, BoxedError> {
     Aes256Ctr::new_from_slices(&key[..32], nonce)?.try_apply_keystream(buf)?;
-    let mac = poly1305_aes(&key[32..48], &key[48..64], nonce)?;
+    let mac = poly1305_aes(&key[32..48], &key[48..], nonce)?;
     let mut tag = [0u8; 16];
     tag.copy_from_slice(mac.compute_unpadded(buf).as_slice());
     Ok(tag)
@@ -53,12 +50,12 @@ fn seal_detached(key: &AeadKey, nonce: &Nonce, buf: &mut [u8]) -> Result<Tag, Bo
 /// Verifies `tag` over the ciphertext `buf` in constant time, and only then decrypts it in
 /// place.
 fn open_detached(
-    key: &AeadKey,
+    key: &MasterKeyBytes,
     nonce: &Nonce,
     buf: &mut [u8],
     tag: &[u8],
 ) -> Result<(), BoxedError> {
-    let mac = poly1305_aes(&key[32..48], &key[48..64], nonce)?;
+    let mac = poly1305_aes(&key[32..48], &key[48..], nonce)?;
     let expected = mac.compute_unpadded(buf);
     if !bool::from(expected.as_slice().ct_eq(tag)) {
         return Err("MAC mismatch".into());
@@ -91,7 +88,7 @@ pub(crate) fn framing_problem(data: &[u8]) -> Option<&'static str> {
 ///
 /// Cloning a key shares its allocation. The last owner wipes it in place.
 #[derive(Clone, Debug)]
-pub struct Key(Arc<Secret<Zeroizing<AeadKey>>>);
+pub struct Key(Arc<Secret<Zeroizing<MasterKeyBytes>>>);
 
 impl Key {
     /// Create a new random [`Key`] using the operating system's entropy source.
@@ -105,13 +102,9 @@ impl Key {
         Ok(key)
     }
 
-    /// Create a new [`Key`] from a slice.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The slice to create the [`Key`] from.
+    /// Copy master key bytes into a shared zeroizing allocation.
     #[must_use]
-    pub fn from_slice(key: &[u8]) -> Self {
+    pub(crate) fn from_bytes(key: &MasterKeyBytes) -> Self {
         let mut out = Self::zeroed();
         out.fresh_bytes().copy_from_slice(key);
         out
@@ -125,7 +118,7 @@ impl Key {
     /// * `k` - The number k for `Poly1305AES`.
     /// * `r` - The number r for `Poly1305AES`.
     #[must_use]
-    pub fn from_keys(encrypt: &[u8], k: &[u8], r: &[u8]) -> Self {
+    pub(crate) fn from_keys(encrypt: &[u8; 32], k: &[u8; 16], r: &[u8; 16]) -> Self {
         let mut key = Self::zeroed();
         let bytes = key.fresh_bytes();
         bytes[..32].copy_from_slice(encrypt);
@@ -135,10 +128,10 @@ impl Key {
     }
 
     fn zeroed() -> Self {
-        Self(Arc::new(Secret(Zeroizing::new([0; 64]))))
+        Self(Arc::new(Secret(Zeroizing::new([0; MASTER_KEY_LEN]))))
     }
 
-    fn fresh_bytes(&mut self) -> &mut AeadKey {
+    fn fresh_bytes(&mut self) -> &mut MasterKeyBytes {
         &mut Arc::get_mut(&mut self.0)
             .expect("fresh key has one owner")
             .0
@@ -155,24 +148,20 @@ impl Key {
         Ok(key)
     }
 
-    fn bytes(&self) -> &AeadKey {
-        &self.0.0
+    fn bytes(&self) -> &MasterKeyBytes {
+        self.0.expose()
     }
 
     /// Copy the key into the caller's zeroizing buffer for process transfer.
-    pub fn copy_bytes_to(&self, out: &mut Zeroizing<[u8; 64]>) {
+    pub fn copy_bytes_to(&self, out: &mut Zeroizing<MasterKeyBytes>) {
         out.copy_from_slice(self.bytes());
     }
 
     /// Check restic's validity rule: none of the AES key, MAC `k` or MAC `r`
     /// may be all zero.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let bytes = self.bytes();
-        let parts = [
-            ("encryption key", &bytes[0..32]),
-            ("MAC k", &bytes[32..48]),
-            ("MAC r", &bytes[48..64]),
-        ];
+        let (encrypt, k, r) = self.to_keys();
+        let parts = [("encryption key", encrypt), ("MAC k", k), ("MAC r", r)];
         for (name, part) in parts {
             if part.iter().all(|b| *b == 0) {
                 return Err(format!("has an all-zero {name}"));
@@ -187,7 +176,9 @@ impl Key {
         (&key[..32], &key[32..48], &key[48..])
     }
 
-    /// Returns the decrypted data from the given encrypted/MACed data.
+    /// Decrypt plaintext containing secrets, such as a key-file payload.
+    ///
+    /// The returned buffer is wiped on drop. Keep it wrapped while using the plaintext.
     ///
     /// # Arguments
     ///
@@ -271,16 +262,21 @@ mod tests {
 
     /// Restic's key layout: encryption key, then MAC `k`, then MAC `r`.
     fn restic_key() -> Result<Key> {
-        Ok(Key::from_keys(
-            &hex::decode("303e8687b1d7db18421bdc6bb8588ccadac4d59ee87b8ff70c44e635790cafef")?,
-            &hex::decode("ef4d8824cb80b2bcc5fbff8a9b12a42c")?,
-            &hex::decode("cc8d4b948ee0ebfe1d415de921d10353")?,
-        ))
+        let mut bytes = Zeroizing::new([0; MASTER_KEY_LEN]);
+        hex::decode_into(
+            concat!(
+                "303e8687b1d7db18421bdc6bb8588ccadac4d59ee87b8ff70c44e635790cafef",
+                "ef4d8824cb80b2bcc5fbff8a9b12a42c",
+                "cc8d4b948ee0ebfe1d415de921d10353",
+            ),
+            &mut bytes[..],
+        )?;
+        Ok(Key::from_bytes(&bytes))
     }
 
     #[test]
     fn key_debug_redacts_bytes() {
-        let key = Key::from_slice(&[42; 64]);
+        let key = Key::from_bytes(&[42; MASTER_KEY_LEN]);
         assert_eq!(format!("{key:?}"), "Key([redacted])");
     }
 
