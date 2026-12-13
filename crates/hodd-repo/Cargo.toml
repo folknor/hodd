@@ -12,11 +12,13 @@ doctest = true
 
 [features]
 bench-harness = ["dep:anyhow"]
-verify-pipelines = ["dep:anyhow"]
+verify-pipelines = ["dep:anyhow", "dep:hodd-test-fixture"]
 
 [dependencies]
 # errors
 anyhow = { workspace = true, optional = true }
+# the stock restic oracle behind `verify-pipelines`
+hodd-test-fixture = { workspace = true, optional = true }
 displaydoc = "0.2.5"
 thiserror.workspace = true
 

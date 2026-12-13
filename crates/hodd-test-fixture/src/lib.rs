@@ -1,9 +1,13 @@
-//! Owned scratch directories for tests and developer tools.
+//! Owned scratch directories and the stock restic oracle for tests and developer tools.
 //!
 //! Scratch lives in the project, not in Cargo's build output: under the gitignored
 //! `data/test-scratch` of the checkout that built this crate, or under the directory
 //! named by `HODD_TEST_SCRATCH` at run time (for a binary run away from that checkout).
 //! `cargo clean` and Cargo's build-directory layout do not touch it.
+//!
+//! [`interop`] locates and runs the pinned stock restic and rest-server releases.
+
+pub mod interop;
 
 use std::{
     fs::{self, DirBuilder},

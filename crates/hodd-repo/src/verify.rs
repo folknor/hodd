@@ -1,5 +1,13 @@
 //! Feature-gated backup pipeline verification. Each archive is watched by its own
 //! [`Probe`] (see `crate::observe`).
+//!
+//! Two questions are checked separately. Pipeline behaviour (first cause, cancellation, no
+//! snapshot after a failure, thread joins, ordering, the open set of an incremental) is
+//! checked against hodd-repo's own reader, which shares the serializer, node model, index
+//! reader and crypto with the writer, so it cannot see restic-format drift. Restorability
+//! is checked by stock restic: every snapshot a case publishes goes through `restic check
+//! --read-data` and a `restic restore` of its exact id, compared with the fixture's
+//! plaintext, permissions and mtimes rather than with anything hodd-repo decoded.
 
 mod fixture;
 mod storage;
@@ -284,7 +292,12 @@ enum ArchiveFailure {
 
 type ArchiveOutcome = std::result::Result<SnapshotFile, ArchiveFailure>;
 
+const PASSWORD: &str = "disposable pipeline verifier password";
+
 struct Harness {
+    /// The repository directory and its password file, for stock restic.
+    path: PathBuf,
+    password_file: PathBuf,
     store: Arc<Store>,
     config: RepoConfig,
     backend: DecryptBackend<Key>,
@@ -296,8 +309,10 @@ impl Harness {
     fn new(path: &Path, pack_kib: u64, compression: Option<i32>) -> Result<Self> {
         let store = Arc::new(Store::new(path)?);
         let backends = RepositoryBackends::new(store.clone());
+        let password_file = path.with_extension("password");
+        std::fs::write(&password_file, PASSWORD)?;
         let repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
-            "disposable parity verifier password",
+            PASSWORD,
             &KeyOptions::default(),
             &ConfigOptions {
                 set_compression: compression,
@@ -307,6 +322,8 @@ impl Harness {
             },
         )?;
         Ok(Self {
+            path: path.to_path_buf(),
+            password_file,
             store,
             config: *repo.config(),
             backend: repo.dbe().clone(),
@@ -639,7 +656,7 @@ fn threads() -> Result<BTreeSet<std::ffi::OsString>> {
             .collect::<io::Result<_>>()?)
     }
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("the parity verifier needs Linux procfs to check live threads")
+    anyhow::bail!("the pipeline verifier needs Linux procfs to check live threads")
 }
 
 fn check_threads(baseline: &BTreeSet<std::ffi::OsString>) -> Result<()> {

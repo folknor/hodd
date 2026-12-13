@@ -1,11 +1,13 @@
-//! Interop against a real `rest-server --append-only` with stock `restic`. On Linux x86_64, runs against release binaries in `interop-bin/`; a missing binary
-//! fails the test. Fetch them with `scripts/fetch-interop-bins.sh`.
+//! Interop against a real `rest-server --append-only` with stock `restic`. On Linux x86_64,
+//! runs against the release binaries in `interop-bin/` (located by
+//! `hodd_test_fixture::interop`); a missing binary fails the test. Fetch them with
+//! `scripts/fetch-interop-bins.sh`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,41 +15,8 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use hodd_test_fixture::interop::{self, Restic};
 use serde_json::Value;
-
-/// Release versions shared with `scripts/fetch-interop-bins.sh`.
-const INTEROP_VERSIONS: &str = include_str!("../../../scripts/interop-versions.env");
-
-fn release_version(key: &str) -> &str {
-    INTEROP_VERSIONS
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find_map(|(name, version)| (name == key).then_some(version))
-        .expect("interop release version is defined")
-}
-
-fn restic_binary() -> String {
-    format!("restic_{}_linux_amd64", release_version("RESTIC_VERSION"))
-}
-
-fn rest_server_binary() -> String {
-    format!(
-        "rest-server_{}_linux_amd64/rest-server",
-        release_version("REST_SERVER_VERSION")
-    )
-}
-
-fn tool(rel: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../interop-bin")
-        .join(rel);
-    assert!(
-        path.is_file(),
-        "{} missing: run scripts/fetch-interop-bins.sh",
-        path.display()
-    );
-    path
-}
 
 struct Server {
     child: Child,
@@ -64,7 +33,7 @@ impl Drop for Server {
 fn start_server(data: &Path) -> Result<(Server, String)> {
     let log_dir = hodd_test_fixture::TestDir::new()?;
     let log = log_dir.path().join("rest-server.log");
-    let child = Command::new(tool(&rest_server_binary()))
+    let child = Command::new(interop::rest_server()?)
         .env_clear()
         .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
         .arg("--path")
@@ -98,20 +67,9 @@ fn start_server(data: &Path) -> Result<(Server, String)> {
 }
 
 fn restic(repo: &str, pw: &Path, args: &[&str]) -> Output {
-    let out = Command::new(tool(&restic_binary()))
-        .arg("-r")
-        .arg(repo)
-        .arg("--password-file")
-        .arg(pw)
-        .args(args)
-        .output()
-        .expect("spawn restic");
-    assert!(
-        out.status.success(),
-        "restic {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
+    Restic::new(repo, pw)
+        .and_then(|restic| restic.run(args))
+        .unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// A TCP proxy in front of `upstream` that forwards everything, except that the reply to

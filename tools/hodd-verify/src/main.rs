@@ -15,25 +15,106 @@ use hodd_test_fixture::TestDir;
 
 fn supervise(case: &str) -> Result<()> {
     let work = TestDir::new()?;
+    // The case stays in the supervisor's process group, so a terminal interrupt still
+    // reaches it.
     let mut child = Command::new(env::current_exe()?)
         .arg("--case-child")
         .arg(case)
         .arg(work.path())
         .env("RUST_BACKTRACE", "0")
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "case exited with {status}");
             return Ok(());
         }
         if Instant::now() >= deadline {
+            // Kill the stock restic processes the case started before the case itself, so
+            // a hung restic is not orphaned.
+            let descendants = kill_descendants(child.id());
             let _ = child.kill();
             let _ = child.wait();
-            bail!("watchdog timed out");
+            match descendants {
+                Ok(()) => bail!("watchdog timed out"),
+                Err(err) => bail!("watchdog timed out; descendants may survive: {err:#}"),
+            }
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Every process below `pid`, from Linux procfs `children` lists. A task or process that
+/// exits during the walk is skipped, not an error.
+fn descendants(pid: u32, found: &mut Vec<u32>) -> Result<()> {
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        tasks => tasks?,
+    };
+    for task in tasks {
+        let children = match std::fs::read_to_string(task?.path().join("children")) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            children => children?,
+        };
+        for child in children.split_whitespace() {
+            let child: u32 = child.parse()?;
+            found.push(child);
+            descendants(child, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether every thread of `pid` is in procfs state `T` (stopped). The state follows the
+/// parenthesised command name in `stat`.
+fn stopped(pid: u32) -> Result<bool> {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let stat = match std::fs::read_to_string(task?.path().join("stat")) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            stat => stat?,
+        };
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .context("unparsable procfs stat")?;
+        // Stopped, or a thread already exiting that can spawn nothing.
+        if !matches!(state, "T" | "t" | "Z" | "X") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn signal(name: &str, pids: &[u32]) -> Result<()> {
+    let status = Command::new("kill")
+        .arg(format!("-{name}"))
+        .arg("--")
+        .args(pids.iter().map(u32::to_string))
+        .status()
+        .context("run kill")?;
+    ensure!(
+        status.success(),
+        "kill -{name} {pids:?} exited with {status}"
+    );
+    Ok(())
+}
+
+/// Stop the case first, so it cannot start another restic while its descendants are
+/// listed, then kill every descendant. The caller kills the case itself.
+fn kill_descendants(pid: u32) -> Result<()> {
+    signal("STOP", &[pid])?;
+    // Delivery is asynchronous: list nothing until every thread of the case reports stopped.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped(pid)? {
+        ensure!(Instant::now() < deadline, "case {pid} did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut found = Vec::new();
+    descendants(pid, &mut found)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    signal("KILL", &found)
 }
 
 fn run() -> Result<()> {
@@ -71,6 +152,8 @@ fn run() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?
     };
+    hodd_test_fixture::interop::restic()
+        .context("the verifier checks every case with stock restic")?;
     let mut failures = 0;
     for case in cases {
         writeln!(io::stdout().lock(), "RUN  {case}")?;

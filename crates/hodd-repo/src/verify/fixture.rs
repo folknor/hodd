@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -8,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use hodd_test_fixture::interop::Restic;
 use serde::Deserialize;
 
 use crate::{
@@ -28,11 +30,27 @@ use super::{
     storage::{Blobs, Locations},
 };
 
+/// Go's `os.ModeDir`: production unix nodes carry the Go type bits above the permissions
+/// (`hodd_source::mode`), so the fixture's directory nodes do too.
+const GO_MODE_DIR: u32 = 1 << 31;
+
 #[derive(Clone)]
 pub(super) struct Entry {
     pub(super) path: PathBuf,
     pub(super) node: Node,
     pub(super) content: Option<Bytes>,
+    /// What a stock restic restore must reproduce, taken from the manifest rather than from
+    /// `node`, so the restore comparison does not lean on hodd-repo's node model.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "read by the unix restore comparison")
+    )]
+    permissions: u32,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "read by the unix restore comparison")
+    )]
+    mtime: i64,
 }
 
 #[derive(Deserialize)]
@@ -127,12 +145,21 @@ impl Fixture {
             }
             Some(Bytes::from(fs::read(&physical)?))
         };
+        let permissions = u32::from_str_radix(mode, 8)?;
+        let (uid, gid) = owner(work)?;
         let node = Node::new_node(
             name,
             if dir { NodeType::Dir } else { NodeType::File },
             Metadata {
-                mode: Some(u32::from_str_radix(mode, 8)?),
+                mode: Some(if dir {
+                    GO_MODE_DIR | permissions
+                } else {
+                    permissions
+                }),
                 mtime: Some(Timestamp::from_second(mtime)?),
+                // The restoring user, so a stock restic restore's lchown is a no-op.
+                uid,
+                gid,
                 size: content.as_ref().map_or(0, |content| content.len() as u64),
                 ..Metadata::default()
             },
@@ -141,6 +168,8 @@ impl Fixture {
             path: path.to_path_buf(),
             node,
             content,
+            permissions,
+            mtime,
         });
         if dir {
             self.order.push(Handoff::Enter(path.to_path_buf()));
@@ -221,6 +250,14 @@ impl Fixture {
         );
 
         let (collector, locations) = super::storage::read_index(&harness.backend)?;
+        // Before any collector collapses them: each blob is indexed exactly once.
+        for ((tpe, id), copies) in &locations {
+            ensure!(
+                copies.len() == 1,
+                "{tpe:?} blob {id} is indexed {} times: {copies:?}",
+                copies.len()
+            );
+        }
         let index = GlobalIndex::new_from_index(collector.into_index());
         let mut expected_blobs = Blobs::new();
         let skip_path = skipped
@@ -253,6 +290,44 @@ impl Fixture {
             expected_blobs.difference(&actual_blobs).count(),
             actual_blobs.difference(&expected_blobs).count()
         );
+        self.check_restic(harness, snapshot, skip_path)
+    }
+
+    /// Stock restic must accept the repository and restore this exact snapshot to the
+    /// fixture's plaintext, permissions and mtimes, with no path missing or extra.
+    fn check_restic(
+        &self,
+        harness: &Harness,
+        snapshot: &SnapshotFile,
+        skip_path: Option<&PathBuf>,
+    ) -> Result<()> {
+        let restic = Restic::new(harness.path.as_os_str(), &harness.password_file)?;
+        _ = restic.run(&["check", "--read-data"])?;
+        let target = harness.path.with_extension("restored");
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        let id = snapshot.id.to_string();
+        _ = restic.run(&[
+            OsStr::new("restore"),
+            OsStr::new(&id),
+            OsStr::new("--target"),
+            target.as_os_str(),
+        ])?;
+        let expected: BTreeMap<&Path, &Entry> = self
+            .entries
+            .iter()
+            .filter(|entry| Some(&entry.path) != skip_path)
+            .map(|entry| (entry.path.as_path(), entry))
+            .collect();
+        let mut restored = 0;
+        compare_restored(&target, Path::new(""), &expected, &mut restored)?;
+        ensure!(
+            restored == expected.len(),
+            "stock restic restored {restored} of {} fixture entries",
+            expected.len()
+        );
+        fs::remove_dir_all(&target)?;
         Ok(())
     }
 
@@ -315,6 +390,84 @@ impl Fixture {
         );
         edited.verify(harness, &snapshot, false, &previous)
     }
+}
+
+/// The owner of the scratch directory, which is the user the restore runs as.
+#[cfg(unix)]
+fn owner(work: &Path) -> Result<(Option<u32>, Option<u32>)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(work)?;
+    Ok((Some(meta.uid()), Some(meta.gid())))
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the unix owner lookup"
+)]
+fn owner(_: &Path) -> Result<(Option<u32>, Option<u32>)> {
+    Ok((None, None))
+}
+
+/// Walk what stock restic restored under `root`, matching every entry to the fixture
+/// without following symlinks, and count the entries seen.
+#[cfg(unix)]
+fn compare_restored(
+    root: &Path,
+    relative: &Path,
+    expected: &BTreeMap<&Path, &Entry>,
+    seen: &mut usize,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for child in fs::read_dir(root.join(relative))? {
+        let path = relative.join(child?.file_name());
+        let entry = expected
+            .get(path.as_path())
+            .with_context(|| format!("stock restic restored unexpected {}", path.display()))?;
+        let meta = fs::symlink_metadata(root.join(&path))?;
+        *seen += 1;
+        if let Some(content) = &entry.content {
+            ensure!(
+                meta.file_type().is_file(),
+                "{} restored as {:?}, not a file",
+                path.display(),
+                meta.file_type()
+            );
+            ensure!(
+                fs::read(root.join(&path))? == *content,
+                "stock restic restored wrong bytes at {}",
+                path.display()
+            );
+        } else {
+            ensure!(
+                meta.file_type().is_dir(),
+                "{} restored as {:?}, not a directory",
+                path.display(),
+                meta.file_type()
+            );
+            compare_restored(root, &path, expected, seen)?;
+        }
+        ensure!(
+            meta.permissions().mode() & 0o7777 == entry.permissions,
+            "stock restic restored mode {:o} at {}, expected {:o}",
+            meta.permissions().mode() & 0o7777,
+            path.display(),
+            entry.permissions
+        );
+        ensure!(
+            meta.mtime() == entry.mtime,
+            "stock restic restored mtime {} at {}, expected {}",
+            meta.mtime(),
+            path.display(),
+            entry.mtime
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn compare_restored(_: &Path, _: &Path, _: &BTreeMap<&Path, &Entry>, _: &mut usize) -> Result<()> {
+    anyhow::bail!("the restore comparison reads unix permissions")
 }
 
 fn check_tree(

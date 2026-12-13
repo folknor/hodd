@@ -455,11 +455,13 @@ independently and now overlap (a fault-injection verifier, a pipeline benchmark,
 benchmark), each with its own synthetic source, instrumented backend, scenario enum and
 instrumentation channel into production code. The right end state is one in-crate
 instrumentation seam, one test backend, one fixture model, fault cases that run under `brokkr
-check`, and a stock-restic oracle applied to every repository any harness produces (the oracle
-half is recorded with the verifier-divergence defect in `bugs-defect.md`).
+check`, and a stock-restic oracle applied to every repository any harness produces. The oracle
+exists: `hodd_test_fixture::interop::Restic`, used by `rest_server.rs` and by every verifier case
+(`restic check --read-data` and an exact-id restore compared with the fixture); this entry is
+now only about where the cases run.
 
 Shape now. The cases are a library module behind the `verify-pipelines` feature, driven by a
-separate binary (`tools/hodd-verify`) that re-execs itself per case with a 60 s watchdog,
+separate binary (`tools/hodd-verify`) that re-execs itself per case under a watchdog,
 exposed as `brokkr run verify` (`brokkr.d/programs.toml`). `brokkr check` runs tests, not this
 program, so the archive pipeline's most important concurrency properties (first-cause
 preservation, no pack write after failure, no live threads after return, panic propagation)

@@ -1,0 +1,139 @@
+//! The pinned stock `restic` and `rest-server` releases that prove repositories hodd writes
+//! stay restorable by stock restic.
+//!
+//! The versions come from `scripts/interop-versions.env`, the same file
+//! `scripts/fetch-interop-bins.sh` reads, and the binaries from the checkout's gitignored
+//! `interop-bin/`. Only Linux x86_64 assets are fetched; on any other host locating a tool is
+//! an error, never a silent skip.
+
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+/// Release versions shared with `scripts/fetch-interop-bins.sh`.
+const VERSIONS: &str = include_str!("../../../scripts/interop-versions.env");
+
+/// The pinned version for `key` (`RESTIC_VERSION`, `REST_SERVER_VERSION`).
+///
+/// # Errors
+///
+/// Returns an error if the pins file does not define `key`.
+pub fn release_version(key: &str) -> io::Result<&'static str> {
+    VERSIONS
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(name, version)| (name.trim() == key).then_some(version.trim()))
+        .ok_or_else(|| io::Error::other(format!("interop pins file does not define {key}")))
+}
+
+/// The pinned release asset `rel` under the checkout's `interop-bin/`.
+///
+/// # Errors
+///
+/// Returns an error off Linux x86_64 (no asset is fetched for it) or if the file is missing.
+pub fn tool(rel: &str) -> io::Result<PathBuf> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(io::Error::other(
+            "stock restic interop binaries are fetched for Linux x86_64 only",
+        ));
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../interop-bin")
+        .join(rel);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(io::Error::other(format!(
+            "{} missing: run scripts/fetch-interop-bins.sh",
+            path.display()
+        )))
+    }
+}
+
+/// The pinned `rest-server` binary.
+///
+/// # Errors
+///
+/// As [`tool`].
+pub fn rest_server() -> io::Result<PathBuf> {
+    tool(&format!(
+        "rest-server_{}_linux_amd64/rest-server",
+        release_version("REST_SERVER_VERSION")?
+    ))
+}
+
+/// The pinned stock `restic` binary.
+///
+/// # Errors
+///
+/// As [`tool`].
+pub fn restic() -> io::Result<PathBuf> {
+    tool(&format!(
+        "restic_{}_linux_amd64",
+        release_version("RESTIC_VERSION")?
+    ))
+}
+
+/// The pinned stock `restic` binary, run against one repository.
+#[derive(Debug, Clone)]
+pub struct Restic {
+    binary: PathBuf,
+    repo: OsString,
+    password_file: PathBuf,
+}
+
+impl Restic {
+    /// Stock restic for the repository `repo` (a local directory or a `rest:` URL), opened
+    /// with the password in `password_file`.
+    ///
+    /// # Errors
+    ///
+    /// As [`tool`].
+    pub fn new(repo: impl Into<OsString>, password_file: impl Into<PathBuf>) -> io::Result<Self> {
+        Ok(Self {
+            binary: restic()?,
+            repo: repo.into(),
+            password_file: password_file.into(),
+        })
+    }
+
+    /// Run `restic <args>` and return its output.
+    ///
+    /// The environment is cleared, so no inherited `RESTIC_*` setting can redirect the
+    /// repository, the password or the features, and `--no-cache` keeps restic from needing a
+    /// home directory. Stdin is closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the command, exit status, stdout and stderr if restic cannot
+    /// be started or exits unsuccessfully.
+    pub fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> io::Result<Output> {
+        let output = Command::new(&self.binary)
+            .env_clear()
+            .arg("--no-cache")
+            .arg("-r")
+            .arg(&self.repo)
+            .arg("--password-file")
+            .arg(&self.password_file)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            Ok(output)
+        } else {
+            let args: Vec<_> = args
+                .iter()
+                .map(|arg| arg.as_ref().to_string_lossy())
+                .collect();
+            Err(io::Error::other(format!(
+                "restic {args:?} exited with {}\nstdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )))
+        }
+    }
+}
