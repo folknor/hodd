@@ -696,7 +696,7 @@ impl Cache {
     ///
     /// * If the file could not be read or is longer than `limit`.
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Option<Bytes>> {
-        trace!("cache reading tpe: {tpe:?}, id: {id}");
+        trace!("cache reading tpe: {tpe:?}, id: {}", id.short());
 
         let path = self.path(tpe, id);
         let file = match File::open(&path) {
@@ -732,7 +732,10 @@ impl Cache {
         offset: u32,
         length: u32,
     ) -> RusticResult<Option<Bytes>> {
-        trace!("cache reading tpe: {tpe:?}, id: {id}, offset: {offset}");
+        trace!(
+            "cache reading tpe: {tpe:?}, id: {}, offset: {offset}",
+            id.short()
+        );
 
         let path = self.path(tpe, id);
 
@@ -767,7 +770,7 @@ impl Cache {
         id: &Id,
         content: &BytesList,
     ) -> RusticResult<()> {
-        trace!("cache writing tpe: {tpe:?}, id: {id}");
+        trace!("cache writing tpe: {tpe:?}, id: {}", id.short());
         let dir = self.create_dir(tpe, id)?;
         let filename = self.path(tpe, id);
         write_atomically(
@@ -829,7 +832,7 @@ impl Cache {
     ///
     /// * If the file could not be removed.
     pub(crate) fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
-        trace!("cache removing tpe: {tpe:?}, id: {id}");
+        trace!("cache removing tpe: {tpe:?}, id: {}", id.short());
         let filename = self.path(tpe, id);
         match fs::remove_file(&filename) {
             Ok(()) => Ok(()),
@@ -1005,6 +1008,12 @@ mod tests {
             .read_full_verified_at_most(FileType::Index, &id, u32::MAX)
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
+        let message = err.display_log();
+        assert!(message.contains(id.to_hex().as_str()), "{message}");
+        assert!(
+            message.contains(hash(b"something else").to_hex().as_str()),
+            "{message}"
+        );
         assert_eq!(cache.read_full(FileType::Index, &id).unwrap(), None);
         Ok(())
     }

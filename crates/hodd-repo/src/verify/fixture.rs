@@ -338,10 +338,10 @@ impl Fixture {
         if target.exists() {
             fs::remove_dir_all(&target)?;
         }
-        let id = snapshot.id.to_string();
+        let id = snapshot.id.to_hex();
         _ = restic.run(&[
             OsStr::new("restore"),
-            OsStr::new(&id),
+            OsStr::new(id.as_str()),
             OsStr::new("--target"),
             target.as_os_str(),
         ])?;

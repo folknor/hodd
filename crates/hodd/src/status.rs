@@ -18,6 +18,33 @@ use crate::protocol::{ArtifactCheck, Summary};
 use hodd_repo::durable::{ReplaceError, TempFile, remove_leftovers};
 use hodd_repo::jiff::Timestamp;
 
+/// Fixed sample and text bounds for run diagnostics.
+pub(crate) mod limits {
+    pub(crate) const MAX_WARNINGS: usize = 50;
+    pub(crate) const MAX_ERRORS: usize = 50;
+    pub(crate) const MAX_FILE_ERRORS: usize = 20;
+    pub(crate) const MAX_NOTE_SAMPLES: usize = 5;
+    /// Journal lines described individually before counting the rest.
+    pub(crate) const WARNING_SAMPLE: usize = 20;
+    pub(crate) const MESSAGE_BYTES: usize = 4096;
+    pub(crate) const NOTE_SAMPLE_BYTES: usize = 512;
+    pub(crate) const ARTIFACT_PROBLEM_BYTES: usize = 1024;
+
+    pub(crate) fn shorten(message: &mut String, max: usize) {
+        const SUFFIX: &str = "...";
+        if message.len() > max {
+            message.truncate(message.floor_char_boundary(max - SUFFIX.len()));
+            message.push_str(SUFFIX);
+            message.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn bounded(mut message: String, max: usize) -> String {
+        shorten(&mut message, max);
+        message
+    }
+}
+
 // Declare each variant's serialized and operator-facing spelling together.
 macro_rules! display_enum {
     (

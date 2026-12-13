@@ -103,12 +103,15 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
 }
 
 /// Plain `status` is a report: it exits 0 once the report is printed, whatever the last
-/// run did. `--max-age` is the monitoring check, of the last complete backup even if a
-/// later attempt failed: 0 when it is no older than the limit, 30 (stale) when the status
-/// records none or it is older, 1 when freshness cannot be judged (unreadable or missing
-/// status file, config error, unsupported status version, malformed or future time).
+/// run did. `--max-age` checks the last complete backup recorded in the status file,
+/// even if a later attempt failed. It exits 0 when the record is within the limit,
+/// 30 (stale) when the record is absent or older, and 1 when freshness cannot be judged
+/// (unreadable or missing status file, config error, unsupported status version,
+/// malformed or future time).
 /// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
 /// run reconciled later, the snapshot's own time. The report prints before the verdict.
+/// The config supplies the status location. The configured repository's identity is
+/// unverified by this command.
 fn status(path: &Path, json: bool, max_age: Option<SignedDuration>) -> Result<Exit> {
     let st = crate::status::read(&Config::locate_status(path)?)?;
     report::status(&st, json)?;

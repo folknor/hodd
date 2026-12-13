@@ -25,6 +25,7 @@
 //! child processes, but work already handed to a service can continue after a hook stops.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(not(windows))]
@@ -38,7 +39,7 @@ use serde::Deserialize;
 use crate::config::{Hook, HookWhen};
 use crate::deadline::{Cutoff, Deadline};
 use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed};
-use crate::protocol::Artifact;
+use crate::protocol::{ARTIFACT_BUDGET, Artifact, MAX_MANIFEST_ARTIFACTS};
 use crate::run_id::RunId;
 use crate::state::RunDir;
 use crate::status::HookStatus;
@@ -289,9 +290,16 @@ pub fn runs_on_interrupt(when: HookWhen) -> OnInterrupt {
 /// worker's exact lookup in the committed snapshot uses the spelling the walker records.
 /// The worker checks file type and size against the committed snapshot.
 fn read_manifest(path: &Path, run_id: &str, roots: &Roots) -> Result<Vec<Artifact>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("manifest {} not written", path.display()))?;
-    let m: Manifest = serde_json::from_str(&text).context("manifest is not valid JSON")?;
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("manifest {} not written", path.display()))?
+        .take(ARTIFACT_BUDGET as u64 + 1)
+        .read_to_end(&mut text)
+        .with_context(|| format!("reading manifest {}", path.display()))?;
+    if text.len() > ARTIFACT_BUDGET {
+        bail!("manifest exceeds {ARTIFACT_BUDGET} bytes");
+    }
+    let m: Manifest = serde_json::from_slice(&text).context("manifest is not valid JSON")?;
     if m.run_id != run_id {
         bail!(
             "manifest run_id `{}` is not this run (`{run_id}`)",
@@ -300,6 +308,9 @@ fn read_manifest(path: &Path, run_id: &str, roots: &Roots) -> Result<Vec<Artifac
     }
     if m.files.is_empty() {
         bail!("manifest must list at least one artifact");
+    }
+    if m.files.len() > MAX_MANIFEST_ARTIFACTS {
+        bail!("manifest exceeds {MAX_MANIFEST_ARTIFACTS} artifacts");
     }
     m.files
         .into_iter()
@@ -641,6 +652,19 @@ mod tests {
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(runs.join(id).exists(), n >= 4, "{n}");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn manifest_over_byte_limit_is_refused_before_parsing() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let path = d.path().join("manifest.json");
+        std::fs::File::create(&path)?.set_len(ARTIFACT_BUDGET as u64 + 1)?;
+        let Err(err) = read_manifest(&path, "r1", &roots()?) else {
+            anyhow::bail!("oversized manifest was accepted");
+        };
+        assert!(err.to_string().contains("manifest exceeds"));
         Ok(())
     }
 

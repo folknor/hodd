@@ -101,13 +101,6 @@ status writes) can still outlast that allowance, so admission alone does not mak
 the window exclusive of a backup. Closing it needs prune to check that no backup is running, or
 a shared exclusion between backup and prune (repository locks hodd does not take). (binary-control)
 
-## DEF-052 - Parent selection and reconciliation disagree about the host
-
-`select_parent` filters on `Some(&s.hostname) == self.host.as_ref()` (`self.host` is `None` only
-when the run already failed, which is fine), but `reconcile` matches run tags regardless of host.
-A snapshot carrying this state directory's run tag but another host is reconciled as this run's
-commit. Only reachable with hand-edited tags. (binary-control)
-
 ## DEF-053 - The run's fixed bounds have no home and the task margin is not derived from them
 
 `task_time_limit_minutes`' 30-minute margin assumes every wait ends by `max-runtime`; the
@@ -134,16 +127,6 @@ configurable defaults (`cleanup-budget`, `vss-cleanup-timeout`, REST options, ho
 effective value, but nothing documents the defaults. Its recommendation was to fix the
 derivation and the reserve, and to document the defaults. (binary-control;
 earlier hygiene: supervisor, operator)
-
-## DEF-060 - status --max-age stays green for a repository nobody is backing up to
-
-If the config is pointed at a different repository, every run is refused at the binding check, and
-each refused run's status.json still carries `last_success` from the old journal binding (the
-entries are attributable to one binding), so `--max-age` stays green until the old success ages
-out. `repository_id` is in status.json but `status` compares it with nothing. The doc on
-`repository_id` hints at this ("reports this binding unverified"), so it may be intended; the
-README's "fails unless a complete backup is under 24h old" reads stronger. Flagged by the hunter
-as not clearly a defect. (binary-reporting)
 
 ## DEF-061 - last_success can name a snapshot that has been pruned
 

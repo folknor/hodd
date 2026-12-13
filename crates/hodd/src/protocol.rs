@@ -25,6 +25,26 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 use crate::repo::RepoTarget;
+use crate::status::limits::ARTIFACT_PROBLEM_BYTES;
+
+/// Maximum stdout frame, excluding its newline.
+pub(crate) const FRAME_MAX: usize = 32 << 20;
+/// Leave room for the result envelope, IDs, counters, and diagnostic samples.
+const RESULT_RESERVE: usize = 2 << 20;
+pub(crate) const ARTIFACT_BUDGET: usize = FRAME_MAX - RESULT_RESERVE;
+
+const ARTIFACT_CHECK_OVERHEAD: usize = 64 + 6 * ARTIFACT_PROBLEM_BYTES;
+pub(crate) const MAX_MANIFEST_ARTIFACTS: usize = ARTIFACT_BUDGET / ARTIFACT_CHECK_OVERHEAD;
+
+/// JSON may escape one input byte as six. Include the object fields, quotes and
+/// array separator in the fixed overhead. Budget for a failed check for every path.
+pub(crate) fn artifact_charge(artifact: &Artifact) -> usize {
+    artifact
+        .path
+        .len()
+        .saturating_mul(6)
+        .saturating_add(ARTIFACT_CHECK_OVERHEAD)
+}
 
 /// Count the JSON bytes without retaining any of them, then serialize into a
 /// fixed slice so growth cannot leave repository secrets in a freed allocation.
@@ -374,7 +394,7 @@ pub enum Msg {
     Committed { snapshot_id: String },
     /// Final report.
     Result(WorkerResult),
-    /// The worker failed before committing.
+    /// The worker failed. A preceding commit report still stands.
     Fatal { message: String },
 }
 
@@ -383,6 +403,36 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
+
+    #[test]
+    fn artifact_charge_covers_json_escaping_and_result_overhead() -> Result<()> {
+        use crate::status::limits::{MAX_FILE_ERRORS, MAX_WARNINGS, MESSAGE_BYTES};
+
+        let artifact = Artifact {
+            path: "\u{0000}".repeat(4096),
+            size: u64::MAX,
+        };
+        let charge = artifact_charge(&artifact);
+        let check = ArtifactCheck {
+            path: artifact.path,
+            in_snapshot: false,
+            problem: Some("\u{0000}".repeat(ARTIFACT_PROBLEM_BYTES)),
+        };
+        assert!(serde_json::to_vec(&check)?.len() < charge);
+
+        let message = "\u{0000}".repeat(MESSAGE_BYTES);
+        let mut report = WorkerResult {
+            snapshot_id: Some("a".repeat(64)),
+            parent_id: Some("b".repeat(64)),
+            errors: vec![message.clone(); MAX_FILE_ERRORS],
+            warnings: vec![message; MAX_WARNINGS],
+            ..WorkerResult::default()
+        };
+        assert!(serde_json::to_vec(&Msg::Result(report.clone()))?.len() <= RESULT_RESERVE);
+        report.artifacts = vec![check; ARTIFACT_BUDGET / charge];
+        assert!(serde_json::to_vec(&Msg::Result(report))?.len() <= FRAME_MAX);
+        Ok(())
+    }
 
     #[test]
     fn handoff_wipes_job_before_closing_stdin() -> Result<()> {

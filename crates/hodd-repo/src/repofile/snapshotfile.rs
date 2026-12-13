@@ -67,11 +67,6 @@ impl SnapshotListing {
 ///
 /// This struct derives [`serde::Deserialize`] allowing to use it in config files.
 ///
-/// # Features
-///
-/// * With the feature `merge` enabled, this also derives [`conflate::Merge`] to allow merging [`SnapshotOptions`] from multiple sources.
-/// * With the feature `clap` enabled, this also derives [`clap::Parser`] allowing it to be used as CLI options.
-///
 /// # Note
 ///
 /// The preferred way is to use [`SnapshotFile::from_options`] to create a `SnapshotFile` for a new backup.
@@ -667,7 +662,7 @@ impl Ord for SnapshotFile {
     }
 }
 
-/// `StringList` is a rustic-internal list of Strings. It is used within [`SnapshotFile`]
+/// A sorted set of strings used by [`SnapshotFile`].
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct StringList(pub(crate) BTreeSet<String>);
 

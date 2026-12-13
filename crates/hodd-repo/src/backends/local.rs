@@ -165,7 +165,7 @@ impl ReadBackend for LocalBackend {
     }
 
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        trace!("reading tpe: {tpe:?}, id: {id}");
+        trace!("reading tpe: {tpe:?}, id: {}", id.short());
         let path = self.path(tpe, id);
         let read_error = |err| io_err("Failed to read the file `{path}`.", &path, err);
         let file = File::open(&path).map_err(read_error)?;
@@ -210,7 +210,10 @@ impl ReadBackend for LocalBackend {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        trace!("reading tpe: {tpe:?}, id: {id}, offset: {offset}, length: {length}");
+        trace!(
+            "reading tpe: {tpe:?}, id: {}, offset: {offset}, length: {length}",
+            id.short()
+        );
         let path = self.path(tpe, id);
         let file = File::open(&path)
             .map_err(|err| io_err("Failed to open the file `{path}`.", &path, err))?;
@@ -227,7 +230,7 @@ impl LocalBackend {
         content: &BytesList,
         replace: bool,
     ) -> RusticResult<()> {
-        trace!("writing tpe: {tpe:?}, id: {id}");
+        trace!("writing tpe: {tpe:?}, id: {}", id.short());
         let filename = self.path(tpe, id);
         let parent = RepoLayout::Local.file_dir(&self.path, tpe, id);
 
@@ -384,7 +387,7 @@ impl WriteBackend for LocalBackend {
     ///
     /// * If the file could not be removed.
     fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
-        trace!("removing tpe: {tpe:?}, id: {id}");
+        trace!("removing tpe: {tpe:?}, id: {}", id.short());
         let filename = self.path(tpe, id);
         fs::remove_file(&filename).map_err(|err| {
             RusticError::with_source(

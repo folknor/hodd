@@ -34,9 +34,10 @@ use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unc
 use crate::protocol::tags::{
     ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of, run_tag,
 };
-use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
+use crate::protocol::{self, Artifact, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
 use crate::state::StateDir;
+use crate::status::limits::{MESSAGE_BYTES, bounded, shorten};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
 use crate::vss::{self, Finish, Release, ShadowSet, Start};
 
@@ -46,10 +47,6 @@ use diagnostics::{Diagnostics, RepositoryWarnings};
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
 /// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
-/// Longest worker protocol line kept, excluding its newline. The largest real line is the
-/// result, whose size follows the manifest's artifact count; a longer line is discarded
-/// as unreadable, which leaves the report incomplete.
-const FRAME_MAX: usize = 32 << 20;
 /// Decoded worker messages queued between the reader and the supervisor. With
 /// [`FRAME_MAX`] this bounds what the queue can hold at about 256 MiB of wire payload.
 const QUEUE: usize = 8;
@@ -695,6 +692,38 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     run.finish(exit)
 }
 
+fn reconciled_entry(listing: &SnapshotListing, host: &str, id: &str) -> Option<Entry> {
+    let tag = run_tag(id);
+    let found = listing
+        .snapshots
+        .iter()
+        .find(|s| s.hostname == host && s.tags.contains(&tag));
+    let mut e = match found {
+        Some(s) => {
+            // Freshness uses the snapshot time even if we discover it much later.
+            let mut e = Entry::at(id, State::Committed, s.time.timestamp());
+            e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
+            e.quality = Some(match &s.summary {
+                Some(sum)
+                    if sum.error_count == 0
+                        && sum.unrepaired_trees == 0
+                        && !s.tags.contains(MANIFEST_FAILURE_TAG)
+                        && !s.tags.contains(ARTIFACT_CHECKS_TAG)
+                        && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
+                {
+                    Quality::Complete
+                }
+                _ => Quality::Partial,
+            });
+            e
+        }
+        None if listing.is_complete() => Entry::new(id, State::Not),
+        None => return None,
+    };
+    e.reconciled = true;
+    Some(e)
+}
+
 impl Run<'_> {
     fn soft_deadline(&self) -> Instant {
         self.deadline - self.cfg.cleanup_budget
@@ -1205,7 +1234,7 @@ impl Run<'_> {
         }
     }
 
-    /// Every `started`/`unknown` run is looked up by its run tag.
+    /// Every `started`/`unknown` run is looked up by its run tag on the backup host.
     /// A run not found is `not` only if the listing is complete; otherwise its snapshot
     /// may be one of the unreadable files, and it stays unresolved. A match supplies
     /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
@@ -1213,7 +1242,10 @@ impl Run<'_> {
     /// ([`ARTIFACT_CHECKS_TAG`]) reconciles as partial, since only the worker's final
     /// result, which this run never recorded, says whether they passed.
     fn reconcile(&mut self, listing: &SnapshotListing) {
-        let snaps = &listing.snapshots;
+        let Some(host) = self.host.as_deref() else {
+            log::info!("open runs left unresolved: the backup host name is unknown");
+            return;
+        };
         let open: Vec<String> = self
             .entries
             .iter()
@@ -1221,35 +1253,10 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         for id in open {
-            let tag = run_tag(&id);
-            let found = snaps.iter().find(|s| s.tags.contains(&tag));
-            let mut e = match found {
-                Some(s) => {
-                    // Freshness must use the snapshot time even if we discover it
-                    // much later.
-                    let mut e = Entry::at(&id, State::Committed, s.time.timestamp());
-                    e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
-                    e.quality = Some(match &s.summary {
-                        Some(sum)
-                            if sum.error_count == 0
-                                && sum.unrepaired_trees == 0
-                                && !s.tags.contains(MANIFEST_FAILURE_TAG)
-                                && !s.tags.contains(ARTIFACT_CHECKS_TAG)
-                                && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
-                        {
-                            Quality::Complete
-                        }
-                        _ => Quality::Partial,
-                    });
-                    e
-                }
-                None if listing.is_complete() => Entry::new(&id, State::Not),
-                None => {
-                    log::info!("run {id} left unresolved: the snapshot listing is incomplete");
-                    continue;
-                }
+            let Some(e) = reconciled_entry(listing, host, &id) else {
+                log::info!("run {id} left unresolved: the snapshot listing is incomplete");
+                continue;
             };
-            e.reconciled = true;
             if let Err(err) = self.journal.append(&e) {
                 self.journal_intact = false;
                 self.diagnostics
@@ -1285,6 +1292,7 @@ impl Run<'_> {
             .filter(|e| e.is_good())
             .map(|e| e.run_id.as_str())
             .collect();
+        let host = self.host.as_deref()?;
         let paths = Self::root_strings(roots);
         snaps
             .iter()
@@ -1295,7 +1303,7 @@ impl Run<'_> {
                     .filter_map(|t| run_id_of(t))
                     .any(|id| good.contains(id))
             })
-            .filter(|s| Some(&s.hostname) == self.host.as_ref())
+            .filter(|s| s.hostname == host)
             .filter(|s| s.paths.iter().cloned().collect::<BTreeSet<_>>() == paths)
             .max_by_key(|s| s.time.timestamp())
             .map(|s| s.id.to_hex().as_str().to_string())
@@ -1310,6 +1318,7 @@ impl Run<'_> {
     fn run_hooks(&mut self, when: HookWhen, result: &str, roots: Option<&ValidatedRoots>) -> Hooks {
         let cfg = self.cfg;
         let run_dir = self.state.run(&self.run_id);
+        let mut artifact_budget = protocol::ARTIFACT_BUDGET;
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
             // An interrupt (a console close is one too) starts no further before-snapshot
             // or after-success hook. One that arrives after the backup's ending is settled
@@ -1342,7 +1351,7 @@ impl Run<'_> {
                 },
             };
             log::info!("hook {} ({})", h.name, when);
-            let Some(o) = hooks::run(
+            let Some(mut o) = hooks::run(
                 h,
                 &self.run_id,
                 &run_dir,
@@ -1354,8 +1363,24 @@ impl Run<'_> {
                 skipped(self);
                 continue;
             };
+            // Admit the whole manifest or fail the hook under its configured policy.
+            match o
+                .artifacts
+                .iter()
+                .try_fold(artifact_budget, |left, artifact| {
+                    left.checked_sub(protocol::artifact_charge(artifact))
+                }) {
+                Some(left) => artifact_budget = left,
+                None => {
+                    o.artifacts.clear();
+                    o.status.ok = false;
+                    o.status.error = Some(format!(
+                        "manifest exceeds the remaining worker report budget ({artifact_budget} bytes)"
+                    ));
+                }
+            }
             let ok = o.status.ok;
-            if let Some(e) = &o.status.error {
+            if let Some(e) = &mut o.status.error {
                 // The hook runner does not log failures; the phase and policy choose
                 // the severity, and recording logs it.
                 let msg = format!("hook {}: {e}", h.name);
@@ -1364,6 +1389,7 @@ impl Run<'_> {
                 } else {
                     self.diagnostics.warn(msg);
                 }
+                shorten(e, MESSAGE_BYTES);
             }
             self.artifacts.extend(o.artifacts);
             self.hooks.push(o.status);
@@ -1852,7 +1878,7 @@ impl Run<'_> {
                 // After hooks already saw the earlier result. Serialize the updated
                 // status so the event agrees with the final process exit.
                 st.exit_code = exit.code();
-                st.errors.push(message);
+                st.errors.push(bounded(message, MESSAGE_BYTES));
                 tail.status_failed = true;
                 self.cfg
                     .event_log
@@ -1905,14 +1931,12 @@ mod diagnostics {
 
     use crate::eventlog::Tail;
     use crate::status::Status;
-
-    /// Warnings kept for `status.json`; every one is still logged. The count bounds the
-    /// stored list, not the length of each message.
-    pub(super) const MAX_WARNINGS: usize = 50;
+    use crate::status::limits::{MAX_ERRORS, MAX_WARNINGS, MESSAGE_BYTES, bounded};
 
     #[derive(Default)]
     pub(super) struct Diagnostics {
         errors: Vec<String>,
+        omitted_errors: u64,
         warnings: Vec<String>,
         omitted_warnings: u64,
         omitted_journal_lines: u64,
@@ -1939,7 +1963,7 @@ mod diagnostics {
                 | RepositoryWarning::CacheMaintenanceFailed { message } => {
                     log::warn!("{message}");
                     if self.messages.len() < MAX_WARNINGS {
-                        self.messages.push(message);
+                        self.messages.push(bounded(message, MESSAGE_BYTES));
                     } else {
                         self.omitted += 1;
                     }
@@ -1960,13 +1984,17 @@ mod diagnostics {
     impl Diagnostics {
         pub(super) fn error(&mut self, message: String) {
             log::error!("{message}");
-            self.errors.push(message);
+            if self.errors.len() < MAX_ERRORS {
+                self.errors.push(bounded(message, MESSAGE_BYTES));
+            } else {
+                self.omitted_errors += 1;
+            }
         }
 
         pub(super) fn warn(&mut self, message: String) {
             log::warn!("{message}");
             if self.warnings.len() < MAX_WARNINGS {
-                self.warnings.push(message);
+                self.warnings.push(bounded(message, MESSAGE_BYTES));
             } else {
                 self.omitted_warnings += 1;
             }
@@ -2036,6 +2064,12 @@ mod diagnostics {
                 log::error!("{message}");
                 status.errors.push(message);
             }
+            if self.omitted_errors > 0 {
+                status.errors.push(format!(
+                    "{} more supervisor errors not shown. {details}",
+                    self.omitted_errors
+                ));
+            }
             let samples = self.warnings.len();
             if self.omitted_warnings > 0 {
                 self.warnings.push(format!(
@@ -2062,7 +2096,7 @@ mod diagnostics {
                 ));
             }
             let tail = Tail {
-                errors: usize::from(omitted_errors > 0),
+                errors: usize::from(omitted_errors > 0) + usize::from(self.omitted_errors > 0),
                 warnings: self.warnings.len() - samples,
                 status_failed: false,
             };
@@ -2259,9 +2293,77 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_requires_the_snapshot_host() -> anyhow::Result<()> {
+        let run = "old-run";
+        let tag = run_tag(run);
+        let wrong_host = hodd_repo::SnapshotOptions::default()
+            .host("other".to_owned())
+            .add_tags(&tag)?
+            .to_snapshot()?;
+        let same_host = hodd_repo::SnapshotOptions::default()
+            .host("local".to_owned())
+            .add_tags(&tag)?
+            .to_snapshot()?;
+        let mut listing = SnapshotListing {
+            snapshots: vec![wrong_host],
+            unreadable: Vec::new(),
+        };
+        let entry = reconciled_entry(&listing, "local", run).expect("complete listing");
+        assert_eq!(entry.state, State::Not);
+
+        listing.unreadable.push((
+            same_host.id,
+            hodd_repo::RusticError::new(hodd_repo::ErrorKind::InvalidInput, "bad snapshot"),
+        ));
+        assert!(reconciled_entry(&listing, "local", run).is_none());
+
+        let expected_time = same_host.time.timestamp();
+        listing.snapshots.push(same_host);
+        let entry = reconciled_entry(&listing, "local", run).expect("same-host snapshot");
+        assert_eq!(entry.state, State::Committed);
+        assert_eq!(entry.time, expected_time);
+        assert!(entry.reconciled);
+        Ok(())
+    }
+
+    #[test]
+    fn status_error_samples_are_bounded_and_keep_both_omission_counts() {
+        use crate::status::limits::MAX_ERRORS;
+
+        let mut d = Diagnostics::default();
+        let long = "\u{1f600}".repeat(MESSAGE_BYTES);
+        for _ in 0..MAX_ERRORS + 3 {
+            d.error(long.clone());
+        }
+        let mut st = Status::new(
+            Some("h".into()),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            0,
+            Commit::Not,
+        );
+        let tail = d.write_status(&mut st, vec!["worker sample".into()], 2);
+        assert!(
+            st.errors[..MAX_ERRORS]
+                .iter()
+                .all(|message| { message.len() <= MESSAGE_BYTES && message.ends_with("...") })
+        );
+        assert_eq!(
+            &st.errors[MAX_ERRORS..],
+            [
+                "worker sample",
+                "2 more file errors not shown. See stderr for details.",
+                "3 more supervisor errors not shown. See stderr for details.",
+            ]
+        );
+        assert_eq!(tail.errors, 2);
+    }
+
+    #[test]
     fn status_warnings_are_capped_with_an_omitted_count() {
         let mut d = diagnostics::Diagnostics::default();
-        for n in 0..diagnostics::MAX_WARNINGS + 7 {
+        for n in 0..status::limits::MAX_WARNINGS + 7 {
             d.warn(format!("w{n}"));
         }
         d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {
@@ -2277,24 +2379,26 @@ mod tests {
         );
         st.log = Some("runs/r/hodd.log".into());
         d.write_status(&mut st, Vec::new(), 0);
-        assert_eq!(st.warnings.len(), diagnostics::MAX_WARNINGS + 2);
+        assert_eq!(st.warnings.len(), status::limits::MAX_WARNINGS + 2);
         assert_eq!(
-            st.warnings[diagnostics::MAX_WARNINGS],
+            st.warnings[status::limits::MAX_WARNINGS],
             "7 more warnings not shown. See the run log for details."
         );
-        assert!(st.warnings[diagnostics::MAX_WARNINGS + 1].starts_with("Repository REST retries"));
+        assert!(
+            st.warnings[status::limits::MAX_WARNINGS + 1].starts_with("Repository REST retries")
+        );
     }
 
     #[test]
     fn preflight_warnings_share_the_cap_and_journal_counts_stand_apart() {
         use hodd_repo::RepositoryWarning;
         let mut d = diagnostics::Diagnostics::default();
-        for n in 0..diagnostics::MAX_WARNINGS - 2 {
+        for n in 0..status::limits::MAX_WARNINGS - 2 {
             d.warn(format!("w{n}"));
         }
         d.journal_lines_omitted(9);
         let mut batch = RepositoryWarnings::default();
-        for n in 0..diagnostics::MAX_WARNINGS + 3 {
+        for n in 0..status::limits::MAX_WARNINGS + 3 {
             batch.record(RepositoryWarning::RecoveredRead {
                 message: format!("r{n}"),
             });
@@ -2321,22 +2425,22 @@ mod tests {
             st.errors,
             ["2 more file errors not shown. See stderr for details."]
         );
-        let n = diagnostics::MAX_WARNINGS + 3;
-        assert_eq!(st.warnings[diagnostics::MAX_WARNINGS - 1], "r1");
+        let n = status::limits::MAX_WARNINGS + 3;
+        assert_eq!(st.warnings[status::limits::MAX_WARNINGS - 1], "r1");
         assert_eq!(
-            st.warnings[diagnostics::MAX_WARNINGS],
+            st.warnings[status::limits::MAX_WARNINGS],
             format!("{} more warnings not shown. See stderr for details.", n - 2)
         );
         assert_eq!(
-            st.warnings[diagnostics::MAX_WARNINGS + 1],
+            st.warnings[status::limits::MAX_WARNINGS + 1],
             "9 more unreadable journal lines not described."
         );
         assert_eq!(
-            st.warnings[diagnostics::MAX_WARNINGS + 2],
+            st.warnings[status::limits::MAX_WARNINGS + 2],
             format!("Repository cache write failures: {n}. See stderr for details.")
         );
         assert_eq!(
-            st.warnings[diagnostics::MAX_WARNINGS + 3],
+            st.warnings[status::limits::MAX_WARNINGS + 3],
             format!("Repository REST retries scheduled: {n}. See stderr for details.")
         );
     }

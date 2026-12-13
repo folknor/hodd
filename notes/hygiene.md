@@ -32,18 +32,6 @@ assertions now read the named `exit_codes` from `check-config --json`. Each sche
 names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)
 
-## HYG-013 - Diagnostic caps and samplers are chosen per site, and some are uncapped
-
-`Diagnostics::MAX_WARNINGS` 50, `worker::MAX_FILE_ERRORS` 20, `worker::MAX_NOTE_SAMPLES` 5
-(walk notes and changed files, one `NoteGroup::record`), `journal::WARNING_SAMPLE` 20, `ECHO`
-200. `Diagnostics.errors` is uncapped, and `run_worker` pushes one error per missing
-artifact, with the artifact count from hook manifests (also uncapped). `ErrorSample`,
-`Diagnostics::warn` and `Msg::Warning` cap counts but not message length (a 32 KiB path or a
-hostile manifest path is stored whole in status and the event log). The worker result scales
-with artifact count and `FRAME_MAX` (32 MiB) discards a larger line, so the run degrades to
-"no report" with nothing saying why. `render_warning` joins up to five full paths on one line.
-Proposed: one `status::limits`; cap message lengths; derive the manifest cap from `FRAME_MAX`. (supervisor, operator, source)
-
 ## HYG-208 - Log delivery is synchronous on the backup's path
 
 Every log call writes stderr and the run log inline. The worker's stderr is a pipe the
@@ -57,17 +45,6 @@ only a count and samples. Proposed: a bounded nonblocking handoff on both sides 
 (bounded in records and bytes), drop counts reported where delivery succeeds, counts and
 samples for status kept regardless; a regression with a blocked sink while supervision still
 reaches its deadline. (supervisor, operator)
-
-## HYG-027 - Repository ids in operator messages are the eight-character short form
-
-`Id`'s `Display` writes the first 8 hex characters. Damage and read errors (`check_id`,
-`check_at_most`, `check_range`, cache errors, `RecoveredRead`, every `decrypt.rs` error),
-`init`'s "key ... published" and "repository ... created", "using parent", and the cache
-eviction warning interpolate `{id}`; the less urgent `existing_file_conflict` and `parse_file`
-use `to_hex()`, and `format_passed_over_keys` documents that full ids are needed to act.
-Proposed: make `Display` the full hex with an explicit `.short()`. (storage, repocore)
-
-**Rec:** fix; an operator resolving damage with stock restic needs the full id.
 
 ## HYG-043 - Growth bounded only by the input
 
@@ -262,13 +239,6 @@ Linux, without `/proc`. It still needs `openat2` and a symlink-free cache path o
 Windows every ancestor opened denying write and delete sharing; other platforms warn and skip.
 The Windows sharing, reparse refusal and deletion paths have not run. (storage)
 
-## HYG-017 - Worker-side log severity and a deaf supervisor
-
-Supervisor controlled stops now log at error level, matching status. In the worker, per-file
-errors still log at warn while status counts them as errors, and a worker whose protocol write to
-the supervisor failed keeps archiving with every later report dropped; stopping it needs an
-archive-aware cancel from the worker side. (supervisor, operator)
-
 ## HYG-042 - Two stacks still share the walk's nesting markers
 
 Parent now looks nodes up by name, so parent matching no longer depends on source sibling order.
@@ -299,8 +269,14 @@ still passes there. Either move that build through brokkr (and check the script 
 runner) or accept it. The identity deliberately covers source, not compiler or features.
 (supervisor)
 
-## HYG-229 - Upstream leftovers the surface sweep did not reach
+## HYG-017 - A worker that loses its supervisor mid-archive keeps archiving
 
-The dead public surface of hodd-repo and hodd-source is gone. Left over from that sweep: the
-hodd-repo `randomness.rs` test helpers still print with `eprintln!`, and the `StringList` doc
-still mentions upstream's `merge` and `clap` features. (repocore)
+Per-file errors now log at error level, and after a failed protocol write the worker stops sending
+diagnostics and exits at the next boundary before or after the archive. A write failure detected
+while the archive is already running is not acted on until the archive returns, because the
+public archive entry point exposes no cancellation handle. Either expose cooperative cancellation
+through hodd-repo and observe it in the pipeline and before snapshot publication, or accept that
+the supervisor's own termination bounds it. Separately, the worker's send-failed flag is also set
+by an oversize best-effort message (`InvalidData`), not only a dead pipe, so one too-large message
+would end the run as if the supervisor were gone; every best-effort message is bounded today, so
+it should be unreachable, but the two causes are one flag. (supervisor, operator)

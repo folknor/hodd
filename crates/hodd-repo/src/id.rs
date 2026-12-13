@@ -124,9 +124,9 @@ impl<'de> Deserialize<'de> for Id {
 }
 
 impl fmt::Display for Id {
-    /// Writes the first eight hexadecimal characters.
+    /// Writes all 64 lowercase hexadecimal characters.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex().as_str()[0..8])
+        f.write_str(self.to_hex().as_str())
     }
 }
 
@@ -196,6 +196,12 @@ impl Id {
         let mut hex_id = HexId::EMPTY;
         hex::encode_into(&self.0, &mut hex_id.0);
         hex_id
+    }
+
+    /// Returns the first eight lowercase hexadecimal characters for compact display.
+    #[must_use]
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..4])
     }
 
     /// Returns the lowercase hexadecimal shard name for this id.
@@ -306,9 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn display_is_the_first_eight_characters() {
+    fn display_is_full_and_short_is_eight_characters() {
         let id: Id = LOWER.parse().unwrap();
-        assert_eq!(id.to_string(), "01234567");
+        assert_eq!(id.to_string(), LOWER);
+        assert_eq!(id.short(), "01234567");
         assert_eq!(format!("{id:?}"), LOWER);
         assert_eq!(Id::new(id.0), id);
     }
@@ -317,7 +324,8 @@ mod tests {
     fn newtype_forwards_to_id() {
         define_new_id_struct!(TestId, "test");
         let id: TestId = LOWER.parse().unwrap();
-        assert_eq!(id.to_string(), "01234567");
+        assert_eq!(id.to_string(), LOWER);
+        assert_eq!(id.short(), "01234567");
         assert_eq!(*id, LOWER.parse::<Id>().unwrap());
         assert_eq!(TestId::from(*id), id);
         assert!("xyz".parse::<TestId>().is_err());

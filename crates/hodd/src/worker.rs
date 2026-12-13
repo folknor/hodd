@@ -5,7 +5,7 @@ pub mod seams;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -18,10 +18,10 @@ use hodd_source::{LiveResolver, NoteSink, Resolved, Resolver, ShadowSource, Walk
 
 use crate::exit::Exit;
 use crate::protocol::{Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
-
-const MAX_FILE_ERRORS: usize = 20;
-/// Samples status keeps of each note kind; the run log has every note.
-const MAX_NOTE_SAMPLES: usize = 5;
+use crate::status::limits::{
+    ARTIFACT_PROBLEM_BYTES, MAX_FILE_ERRORS, MAX_NOTE_SAMPLES, MESSAGE_BYTES, NOTE_SAMPLE_BYTES,
+    bounded, shorten,
+};
 
 #[derive(Debug, Clone, Default)]
 struct ErrorSample {
@@ -32,7 +32,7 @@ struct ErrorSample {
 impl ErrorSample {
     fn push(&mut self, message: String) {
         if self.messages.len() < MAX_FILE_ERRORS {
-            self.messages.push(message);
+            self.messages.push(bounded(message, MESSAGE_BYTES));
         } else {
             self.omitted += 1;
         }
@@ -47,18 +47,11 @@ enum NoteKey {
     ChangedFile,
 }
 
-/// A retained example. Run-level notes have no path.
-#[derive(Debug, Clone)]
-struct NoteSample {
-    path: Option<PathBuf>,
-    detail: String,
-}
-
 /// The full count and the first few examples of a note kind.
 #[derive(Debug, Clone, Default)]
 struct NoteGroup {
     count: u64,
-    samples: Vec<NoteSample>,
+    samples: Vec<String>,
 }
 
 impl NoteGroup {
@@ -66,10 +59,11 @@ impl NoteGroup {
     fn record(&mut self, path: Option<&Path>, detail: &str) {
         self.count += 1;
         if self.samples.len() < MAX_NOTE_SAMPLES {
-            self.samples.push(NoteSample {
-                path: path.map(Path::to_path_buf),
-                detail: detail.to_owned(),
-            });
+            let sample = match path {
+                Some(path) => format!("{}: {detail}", path.display()),
+                None => detail.to_owned(),
+            };
+            self.samples.push(bounded(sample, NOTE_SAMPLE_BYTES));
         }
     }
 }
@@ -114,7 +108,7 @@ impl BackupDiagnostics for EntryDiagnostics {
         // Every error is logged, beyond the sample status keeps: the run log is the only
         // full record of which files this backup missed. The worker's stderr is relayed
         // into it on a best-effort basis, and it is kept as long as its run directory.
-        log::warn!("{line}");
+        log::error!("{line}");
         self.errors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -155,10 +149,11 @@ impl Resolver for AnyResolver {
 /// Set once a protocol write has failed and been logged.
 static SEND_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Sends `m`; a failure is logged once per process, since a dead reader fails every later
-/// write too.
+/// Best-effort diagnostics stop writing once a previous send failed.
 fn send(m: &Msg) {
-    if let Err(e) = send_checked(m) {
+    if !SEND_FAILED.load(Ordering::Relaxed)
+        && let Err(e) = send_checked(m)
+    {
         log_send_failure(&e);
     }
 }
@@ -171,6 +166,15 @@ fn log_send_failure(e: &std::io::Error) {
 
 fn send_checked(m: &Msg) -> std::io::Result<()> {
     let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
+    if line.len() > crate::protocol::FRAME_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "worker message exceeds {} bytes",
+                crate::protocol::FRAME_MAX
+            ),
+        ));
+    }
     write_stdout(line.as_bytes())
 }
 
@@ -198,7 +202,22 @@ pub(crate) fn greeting() -> &'static str {
     }
 }
 
-fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
+fn send_warning(message: String) {
+    send(&Msg::Warning {
+        message: bounded(message, MESSAGE_BYTES),
+    });
+}
+
+fn send_read_warning(mut warning: hodd_repo::RepositoryWarning) {
+    use hodd_repo::RepositoryWarning::*;
+    let message = match &mut warning {
+        RecoveredRead { message }
+        | CacheInitFailed { message }
+        | CacheWriteFailed { message }
+        | CacheMaintenanceFailed { message }
+        | RestRetry { message } => message,
+    };
+    shorten(message, MESSAGE_BYTES);
     send(&Msg::RepositoryWarning { warning });
 }
 
@@ -214,7 +233,9 @@ pub fn fatal(message: String) -> Exit {
 /// Reports a fatal error to the supervisor, which logs and records it. The worker logs it
 /// only when the report cannot be written, so it appears in the run log once.
 fn report_fatal(message: String) -> Exit {
-    let msg = Msg::Fatal { message };
+    let msg = Msg::Fatal {
+        message: bounded(message, MESSAGE_BYTES),
+    };
     if let Err(e) = send_checked(&msg) {
         log_send_failure(&e);
         if let Msg::Fatal { message } = msg {
@@ -291,9 +312,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     let failed = crate::platform::enable_privileges(&privileges);
     if !failed.is_empty() {
         // Report this before opening the repository so it survives a fatal exit.
-        send(&Msg::Warning {
-            message: format!("could not enable {}", failed.join(", ")),
-        });
+        send_warning(format!("could not enable {}", failed.join(", ")));
     }
     // Decoding the job accepted its roots only unchanged; a shadow map must register
     // exactly those roots, or it would read a root through another one's volume.
@@ -401,6 +420,9 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // `started` is the publication boundary: the supervisor records `commit = not` only
     // for a run whose whole output it read without this line, so nothing that can POST a
     // snapshot may come before it, and the archive must not run unless it was written.
+    if SEND_FAILED.load(Ordering::Relaxed) {
+        return Exit::Fatal;
+    }
     if let Err(e) = send_checked(&Msg::Started {}) {
         log::error!("reporting the start of the walk: {e}");
         return Exit::Fatal;
@@ -419,7 +441,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
                     .into_iter()
                     .chain(diagnostics.note_warnings())
                 {
-                    send(&Msg::Warning { message });
+                    send_warning(message);
                 }
                 return report_fatal(e.display_log());
             }
@@ -431,14 +453,19 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             id.to_hex().as_str()
         ));
     }
-    // Full ids: hodd-repo's `Display` for ids is the 8-character short form.
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
     // Report publication before the artifact check so the supervisor has the ID even
     // if the worker dies during verification.
-    if let Some(id) = &snapshot_id {
-        send(&Msg::Committed {
+    if let Some(id) = &snapshot_id
+        && let Err(e) = send_checked(&Msg::Committed {
             snapshot_id: id.clone(),
-        });
+        })
+    {
+        log_send_failure(&e);
+        return Exit::Fatal;
+    }
+    if SEND_FAILED.load(Ordering::Relaxed) {
+        return Exit::Fatal;
     }
 
     // Manifest files must be regular files of the stated size in the committed
@@ -482,6 +509,9 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // The supervisor settles the commit from what it read; a worker whose result was not
     // written does not claim success.
     if let Err(e) = send_checked(&Msg::Result(result)) {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            return report_fatal(format!("reporting the worker result: {e}"));
+        }
         log_send_failure(&e);
         return Exit::Fatal;
     }
@@ -518,7 +548,10 @@ fn build_result(
         },
         errors: sample.messages,
         omitted_errors: sample.omitted,
-        warnings,
+        warnings: warnings
+            .into_iter()
+            .map(|message| bounded(message, MESSAGE_BYTES))
+            .collect(),
         artifacts,
     }
 }
@@ -557,14 +590,7 @@ fn headline(key: NoteKey) -> &'static str {
 }
 
 fn render_warning(what: &str, group: &NoteGroup) -> String {
-    let samples: Vec<String> = group
-        .samples
-        .iter()
-        .map(|sample| match &sample.path {
-            Some(path) => format!("{}: {}", path.display(), sample.detail),
-            None => sample.detail.clone(),
-        })
-        .collect();
+    let samples = &group.samples;
     if samples.is_empty() {
         return format!("{what}: {}", group.count);
     }
@@ -585,6 +611,7 @@ fn check_artifacts(
     snap: &hodd_repo::repofile::SnapshotFile,
 ) -> Vec<ArtifactCheck> {
     let fail = |problem: String| -> Vec<ArtifactCheck> {
+        let problem = bounded(problem, ARTIFACT_PROBLEM_BYTES);
         artifacts
             .iter()
             .map(|a| ArtifactCheck {
@@ -618,7 +645,7 @@ fn check_artifacts(
             ArtifactCheck {
                 path: a.path.clone(),
                 in_snapshot: problem.is_none(),
-                problem,
+                problem: problem.map(|message| bounded(message, ARTIFACT_PROBLEM_BYTES)),
             }
         })
         .collect()
@@ -722,6 +749,25 @@ mod tests {
             5
         );
         Ok(())
+    }
+
+    #[test]
+    fn long_note_samples_keep_the_kind_count_and_fit_the_message_limit() {
+        let mut group = NoteGroup::default();
+        let path = "\u{1f600}".repeat(NOTE_SAMPLE_BYTES);
+        for _ in 0..MAX_NOTE_SAMPLES + 1 {
+            group.record(Some(Path::new(&path)), "detail");
+        }
+        assert_eq!(group.samples.len(), MAX_NOTE_SAMPLES);
+        assert!(
+            group
+                .samples
+                .iter()
+                .all(|sample| { sample.len() <= NOTE_SAMPLE_BYTES && sample.ends_with("...") })
+        );
+        let warning = render_warning("walk notes", &group);
+        assert!(warning.starts_with(&format!("walk notes: {} (e.g. ", MAX_NOTE_SAMPLES + 1)));
+        assert!(warning.len() <= MESSAGE_BYTES);
     }
 
     /// A noisy kind is counted in full but sampled to its limit, without crowding out

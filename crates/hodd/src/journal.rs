@@ -8,6 +8,8 @@
 //! journal itself so the two are lost or restored together: a journal without a
 //! binding holds only runs that never got past the repository open.
 
+use crate::status::limits::{MESSAGE_BYTES, WARNING_SAMPLE, bounded};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -274,10 +276,13 @@ impl<'a> Journal<'a> {
         let mut omitted_warnings = 0;
         let mut unreadable = |n: usize, err: &dyn std::fmt::Display| {
             if warnings.len() < WARNING_SAMPLE {
-                warnings.push(format!(
-                    "journal line {} unreadable: {err} ({})",
-                    n + 1,
-                    self.path.display()
+                warnings.push(bounded(
+                    format!(
+                        "journal line {} unreadable: {err} ({})",
+                        n + 1,
+                        self.path.display()
+                    ),
+                    MESSAGE_BYTES,
                 ));
             } else {
                 omitted_warnings += 1;
@@ -430,10 +435,6 @@ impl<'a> Journal<'a> {
 /// not a wait: the compaction tests append this many cheap lines to cross the real
 /// threshold, so it stays fixed rather than a parameter no caller varies.
 pub const COMPACT_SLACK: usize = 64;
-
-/// Unreadable lines a read describes one by one; the rest are only counted, so a journal
-/// full of damage costs a read no more than its entries do.
-pub const WARNING_SAMPLE: usize = 20;
 
 /// In the namespace `state::RESERVED_PREFIX` reserves.
 const TEMP_PREFIX: &str = ".hodd-journal.tmp-";

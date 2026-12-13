@@ -77,13 +77,15 @@ or are reserved device names. SYSTEM must be sysadmin on the instance, and the S
 service account must be able to write to the stage folder. Keep the stage under a configured backup root
 and make sure the backup excludes and size limit allow its artifacts.
 
-With `manifest = true`, hodd requires a valid manifest for the run and checks its
-listed artifacts in the committed snapshot. If the hook or manifest fails under
+With `manifest = true`, hodd requires a valid manifest within the run's artifact report
+budget and checks its listed artifacts in the committed snapshot. If the hook or manifest
+fails under
 `on-failure = "warn"`, the backup can still commit, but it reports `partial`,
 skips `after-success` hooks, and does not advance `status --max-age` freshness. Such a
 snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run checked artifacts
 carries `hodd-artifact-checks`: if that run ended before reporting the checks, the next
-run finds the snapshot and records it as `partial`, since the checks were never reported.
+run looks for the snapshot on the same backup host and records a match as `partial`,
+since the checks were never reported.
 Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
 your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
 and any `hodd-run=` tag there.
@@ -142,15 +144,21 @@ see the allowance in minutes, including hodd's margin.
 
 ```powershell
 & $h status --config $c                  # report only: exits 0 whatever the last run did
-& $h status --config $c --max-age 24h    # the check: exit 30 unless a complete backup is no older than 24h
+& $h status --config $c --max-age 24h    # check the recorded backup age against 24h
 & $h snapshots --config $c
 ```
 
-`--max-age` judges the last complete backup, even if a later attempt failed. It exits 30
-(stale) when the status records no complete backup or the last one is older, and 1 when it
-cannot judge: a missing or unreadable status file, an unreadable config or invalid status
-location, or a malformed or future success time. `status` reads the status location from
-the config. `snapshots` reads the repository and password settings and lists snapshots
+`--max-age` measures the age of the last complete backup recorded in the status file,
+even if a later attempt failed. It exits 0 when that record is within the limit and 30
+(stale) when the record is absent or older. A missing, unreadable or invalid status file,
+a config error affecting status, or a future success time yields exit 1.
+
+`status` uses the config to locate the status file and works offline. The
+`repository_id` in JSON identifies the journal binding for the recorded history.
+The configured repository's identity is unverified by `status`. If the repository
+setting changes while the status location stays the same, a recent success from the
+old repository can still yield exit 0, even after a backup fails the binding check.
+`snapshots` reads the repository and password settings and lists snapshots
 with caching disabled. `password set` reads the password settings and checks the file
 against the state layout. These commands still require valid TOML and a supported config
 version, and can run while unrelated backup settings are under repair.
@@ -163,7 +171,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 
 | Code | Name | Meaning |
 |---|---|---|
-| 0 | `ok` | Complete backup, or a successful command; `status --max-age`: fresh |
+| 0 | `ok` | Complete backup, or a successful command; `status --max-age`: recorded success within the age limit |
 | 1 | `fatal` | Failed, nothing committed (or `commit` is `unknown`); any command error |
 | 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks |
 | 10 | `repository_missing` | The repository config is missing (its HEAD ended in HTTP 404, or a local repository has no `config`) |

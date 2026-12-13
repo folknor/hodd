@@ -31,7 +31,7 @@ pub(crate) fn check_byte_cases(
     mut check: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let all_bytes: Vec<_> = (0..=u8::MAX).collect();
     for bytes in [
@@ -65,10 +65,39 @@ pub(crate) fn check_byte_cases(
         match catch_unwind(AssertUnwindSafe(|| check(&bytes))) {
             Ok(result) => result.with_context(|| format!("seed {seed}, length {len}"))?,
             Err(panic) => {
-                eprintln!("seed {seed}, length {len}");
-                resume_unwind(panic);
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&'static str>().copied())
+                    .unwrap_or("non-string panic payload");
+                panic!("seed {seed}, length {len}: {message}");
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_byte_cases;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn check_byte_cases_reports_seed_when_check_panics() {
+        let mut calls = 0;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = check_byte_cases(|_| {
+                calls += 1;
+                assert!(calls != 7, "sentinel panic");
+                Ok(())
+            });
+        }))
+        .expect_err("the seeded case should panic");
+
+        let message = panic
+            .downcast_ref::<String>()
+            .expect("the helper should add a string panic message");
+        assert!(message.contains("seed 0, length 1"), "{message}");
+        assert!(message.contains("sentinel panic"), "{message}");
+    }
 }
