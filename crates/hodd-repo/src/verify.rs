@@ -33,6 +33,7 @@ use crate::{
     blob::packer::{Cancel, PackSizer, Packer},
     commands::backup::archive_with_parent_outcome,
     crypto::{aespoly1305::Key, hasher::hash},
+    diagnostics::{Recorded, SourceStage},
     index::indexer::Indexer,
     observe::Observer,
     parallelism::Parallelism,
@@ -153,6 +154,45 @@ impl Observer for Probe {
             self.mark(Event::Cancelled);
         }
     }
+}
+
+/// A successful archive reported every entry it counted, under the file's own path: the
+/// skippable fault fails the first file with content, at archival. Fixture files never
+/// change length while read.
+fn check_diagnostics(
+    source: &Source,
+    snapshot: &SnapshotFile,
+    diagnostics: &Recorded,
+) -> Result<()> {
+    let errors = diagnostics.source_errors();
+    let counted = snapshot
+        .summary
+        .as_ref()
+        .context("snapshot summary missing")?
+        .error_count;
+    ensure!(
+        errors.len() as u64 == counted,
+        "{} source errors reported, {counted} counted",
+        errors.len()
+    );
+    if source.fault == Fault::SkipSource {
+        let first = source
+            .entries
+            .iter()
+            .find(|entry| entry.content.is_some())
+            .context("fixture has no file with content")?;
+        ensure!(
+            matches!(errors.as_slice(), [(path, SourceStage::Archival, _)] if *path == first.path),
+            "skipped file reported as {errors:?}, expected {} at archival",
+            first.path.display()
+        );
+    }
+    ensure!(
+        diagnostics.size_changes().is_empty(),
+        "fixture files reported as changed while read: {:?}",
+        diagnostics.size_changes()
+    );
+    Ok(())
 }
 
 fn record_secondary_failure(cancel: &Cancel) {
@@ -344,6 +384,7 @@ impl Harness {
         let snapshot = SnapshotOptions::default().to_snapshot()?;
         self.store.arm(source.fault, Arc::clone(&source.probe));
         let observer: Arc<dyn Observer> = source.probe.clone();
+        let diagnostics = Recorded::default();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             archive_with_parent_outcome(
                 &repo,
@@ -352,6 +393,7 @@ impl Harness {
                 source,
                 snapshot,
                 &[PathBuf::from("source")],
+                &diagnostics,
                 Some(observer),
                 widths(),
             )
@@ -359,9 +401,11 @@ impl Harness {
         // Disarm before inspecting the outcome, so no path leaves the store armed.
         self.store.disarm();
         match outcome {
-            Ok(result) => Ok(result
-                .map(|(snapshot, _)| snapshot)
-                .map_err(ArchiveFailure::Returned)),
+            Ok(Ok((snapshot, _))) => {
+                check_diagnostics(source, &snapshot, &diagnostics)?;
+                Ok(Ok(snapshot))
+            }
+            Ok(Err(err)) => Ok(Err(ArchiveFailure::Returned(err))),
             Err(payload) if source.fault == Fault::WriterPanic => {
                 ensure!(
                     payload.downcast_ref::<&str>() == Some(&WRITER_PANIC),

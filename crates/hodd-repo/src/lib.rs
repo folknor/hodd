@@ -58,6 +58,7 @@ pub(crate) mod blob;
 pub(crate) mod chunker;
 pub(crate) mod commands;
 pub(crate) mod crypto;
+pub(crate) mod diagnostics;
 pub mod durable;
 pub(crate) mod error;
 pub(crate) mod hex;
@@ -92,13 +93,11 @@ pub use crate::{
         config::ConfigOptions,
         key::KeyOptions,
     },
+    diagnostics::{BackupDiagnostics, SourceStage},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
     observe::SourceWork,
-    progress::{
-        HiddenProgress, NoProgress, NoProgressBars, Progress, ProgressBars, ProgressType,
-        RusticProgress,
-    },
+    progress::{NoProgressBars, ProgressBars},
     repofile::{
         keyfile::format_passed_over_keys,
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},

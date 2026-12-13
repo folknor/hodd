@@ -1,6 +1,6 @@
 //! `init` subcommand
 
-use log::info;
+use log::debug;
 
 use crate::{
     backend::{FileType, WriteBackend},
@@ -102,14 +102,14 @@ pub(crate) fn init<S>(
     // Re-publish identical bytes on resume so the local backend repeats any failed
     // directory sync before we make the config visible.
     repo.be.write_new(FileType::Key, &key_id, key_data)?;
-    info!("key {key_id} successfully published.");
+    debug!("key {key_id} successfully published.");
     // A different key here can make stock restic pick the wrong master key.
     if repo.be.list(FileType::Key)? != [key_id] {
         return Err(invalid_keys());
     }
     repo.be
         .write_new(FileType::Config, &hash(&config_data), config_data.into())?;
-    info!("repository {repo_id} successfully created.");
+    debug!("repository {repo_id} successfully created.");
 
     Ok((key, parsed))
 }

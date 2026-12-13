@@ -565,8 +565,15 @@ impl<R: Resolver> ShadowWalk<R> {
             #[cfg(not(windows))]
             Kind::Special(t) => (t.clone(), None),
         };
+        let mut node = node(&original, st, node_type, &self.shared.notes);
+        if matches!(st.kind, Kind::MetadataOnly(_)) {
+            // The empty content is what the snapshot holds and restic restores, so the
+            // node says size 0: stat, read and the parent's node then agree, the archiver
+            // reports no size change, and an unchanged entry matches its parent next run.
+            node.meta.size = 0;
+        }
         Some(Ok(ReadSourceEntry {
-            node: node(&original, st, node_type, &self.shared.notes),
+            node,
             path: original,
             open,
         }))
@@ -976,6 +983,10 @@ mod tests {
         let entry =
             next_entry(walk.visit_stat(PathBuf::from("/original/file"), &file, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::File);
+        assert_eq!(
+            entry.node.meta.size, 0,
+            "the size of the empty content stored"
+        );
         let mut content = String::new();
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "");

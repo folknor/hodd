@@ -18,9 +18,8 @@ use serde_json::{Value, json};
 
 use super::edges::Edges;
 use crate::{
-    BackendFile, BlobType, BytesList, ErrorKind, FileType, Id, NoProgress, Progress, ReadBackend,
-    ReadSource, ReadSourceEntry, ReadSourceError, RusticError, RusticResult, SnapshotOptions,
-    WriteBackend,
+    BackendFile, BlobType, BytesList, ErrorKind, FileType, Id, ReadBackend, ReadSource,
+    ReadSourceEntry, ReadSourceError, RusticError, RusticResult, SnapshotOptions, WriteBackend,
     archiver::{Archiver, parent::Parent},
     backend::{
         decrypt::DecryptBackend,
@@ -327,6 +326,22 @@ fn prepare_template(sizes: &[usize]) -> Result<Bytes> {
     Ok(template.into())
 }
 
+/// Runs the archive and takes its end instant; the bench sources neither fail an entry
+/// nor change a file's length, so any per-entry diagnostic is an error.
+fn archive_clean<BE: crate::backend::decrypt::DecryptFullBackend>(
+    archive: Archiver<'_, BE, GlobalIndex>,
+    source: &Source,
+) -> Result<(RusticResult<crate::repofile::SnapshotFile>, Instant)> {
+    let diagnostics = crate::diagnostics::Recorded::default();
+    let outcome = archive.archive(source, false, &diagnostics);
+    let end = Instant::now();
+    ensure!(
+        diagnostics.source_errors().is_empty() && diagnostics.size_changes().is_empty(),
+        "benchmark archive reported per-entry diagnostics"
+    );
+    Ok((outcome, end))
+}
+
 fn repository_config(nested: bool) -> Result<RepoConfig> {
     // Freeze the Rabin polynomial so the input has the same chunk boundaries in each run.
     let mut config = ConfigFile::new(
@@ -420,9 +435,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         Some(observer.clone()),
         workers,
     )?;
-    let outcome = archive.archive(&source, false, &Progress::new(NoProgress));
-    let end = Instant::now();
-
+    let (outcome, end) = archive_clean(archive, &source)?;
     if mode == Scenario::Cancel {
         ensure!(
             sink.cancel_gate_reached.load(Relaxed),

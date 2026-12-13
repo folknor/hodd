@@ -1,5 +1,5 @@
 //! `backup` subcommand
-use log::info;
+use log::debug;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -9,6 +9,7 @@ use crate::{
     ReadSource,
     archiver::{Archiver, parent::Parent},
     backend::dry_run::DryRunBackend,
+    diagnostics::BackupDiagnostics,
     error::{ErrorKind, RusticError, RusticResult},
     observe::{Observer, SourceWork},
     parallelism::Parallelism,
@@ -99,8 +100,10 @@ impl ParentOutcome {
 impl<R: IndexedIds> Repository<R> {
     /// Archive a source and return the snapshot and the outcome of loading its parent.
     ///
-    /// The caller chooses the parent as in [`Self::archive`]. Check the summary
-    /// for source errors, parent degradation and unrepaired trees.
+    /// The caller chooses the parent as in [`Self::archive`]. Every skipped entry and
+    /// every file whose read length differed from its stat goes to `diagnostics`, as it
+    /// happens and whether or not the archive succeeds. Check the summary for the source
+    /// error count, parent degradation and unrepaired trees.
     ///
     /// # Errors
     ///
@@ -112,6 +115,7 @@ impl<R: IndexedIds> Repository<R> {
         src: &S,
         snap: SnapshotFile,
         backup_paths: &[PathBuf],
+        diagnostics: &dyn BackupDiagnostics,
     ) -> RusticResult<(SnapshotFile, ParentOutcome)>
     where
         S: ReadSource + 'static,
@@ -129,6 +133,7 @@ impl<R: IndexedIds> Repository<R> {
             src,
             snap,
             backup_paths,
+            diagnostics,
             observer,
             Parallelism::host(),
         )
@@ -149,6 +154,7 @@ impl<R: IndexedIds> Repository<R> {
 /// * `parent` - The parent snapshot the caller chose, if any (see [`Repository::archive`])
 /// * `src` - The source to backup
 /// * `snap` - The snapshot with raw information
+/// * `diagnostics` - Receives the per-entry diagnostics
 ///
 /// # Errors
 ///
@@ -164,6 +170,7 @@ pub(crate) fn archive<S, R>(
     src: &S,
     snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    diagnostics: &dyn BackupDiagnostics,
 ) -> RusticResult<SnapshotFile>
 where
     R: IndexedIds,
@@ -171,7 +178,7 @@ where
     <S as ReadSource>::Open: Send,
     <S as ReadSource>::Iter: Send,
 {
-    repo.archive_with_parent_outcome(opts, parent, src, snap, backup_paths)
+    repo.archive_with_parent_outcome(opts, parent, src, snap, backup_paths, diagnostics)
         .map(|(snapshot, _)| snapshot)
 }
 
@@ -185,6 +192,7 @@ pub(crate) fn archive_with_parent_outcome<S, R>(
     src: &S,
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    diagnostics: &dyn BackupDiagnostics,
     observer: Option<Arc<dyn Observer>>,
     widths: Parallelism,
 ) -> RusticResult<(SnapshotFile, ParentOutcome)>
@@ -240,12 +248,12 @@ where
     // Return a failed root read to the caller that owns backup diagnostics.
     let outcome = match parent {
         None => {
-            info!("using no parent");
+            debug!("using no parent");
             ParentOutcome::NoParent
         }
         Some(parent) => tree.root_error.take().map_or_else(
             || {
-                info!("using parent {}", parent.id);
+                debug!("using parent {}", parent.id);
                 ParentOutcome::Used
             },
             |error| ParentOutcome::RootUnreadable {
@@ -259,7 +267,7 @@ where
     let parent = tree;
 
     let be = DryRunBackend::new(repo.dbe().clone(), opts.dry_run);
-    info!("starting to backup {backup_paths:?} ...");
+    debug!("starting to backup {backup_paths:?} ...");
     let archiver = Archiver::new(
         be,
         index,
@@ -270,8 +278,6 @@ where
         observer,
         widths,
     )?;
-    let p = repo.progress_bytes("backing up...");
-
-    let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, &p)?;
+    let snapshot = archiver.archive(src, opts.parent_opts.skip_if_unchanged, diagnostics)?;
     Ok((snapshot, outcome))
 }

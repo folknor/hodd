@@ -57,7 +57,7 @@ impl Parallelism {
         static HOST: OnceLock<Parallelism> = OnceLock::new();
         *HOST.get_or_init(|| {
             let host = Self::for_cores(available_parallelism().map_or(1, NonZeroUsize::get));
-            log::info!(
+            log::debug!(
                 "parallelism: {} cores; {} file readers, {} data and {} tree compressors",
                 host.cores,
                 host.file_readers,

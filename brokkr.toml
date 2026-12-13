@@ -78,6 +78,23 @@ require_live_paths = true
 message = "use FileType::CONFIG_NAME, FileType::dirname(), or RepoLayout for repository paths"
 
 [[textlint]]
+name = "state-layout-name-owner"
+paths = ["crates/hodd/src/**/*.rs"]
+exclude = ["crates/hodd/src/state.rs"]
+# `status.json` is left out: the status file may be any path, and tests name one freely.
+# Config tests spell the names they refuse; the worker tests' cache is not a state directory.
+except = [
+    '^\s*\("password", "(?:runs\.jsonl|cache)"\),$',
+    '^\s*\("sub/\.\./runs\.jsonl/secret", "status\.json"\),$',
+    '^\s*cache_dir: "cache"\.into\(\),$',
+    '^\s*let options = RepositoryOptions::default\(\)\.cache_dir\(dir\.path\(\)\.join\("cache"\)\);$',
+]
+pattern = '"(?:runs\.jsonl|\.hodd-run\.lock|run\.lock|runs|cache)"'
+region = "string"
+require_live_paths = true
+message = "use state::StateDir for paths in the state directory"
+
+[[textlint]]
 name = "run-tag-owner"
 paths = ["crates/hodd/**/*.rs"]
 exclude = ["crates/hodd/src/protocol.rs"]
@@ -100,13 +117,24 @@ paths = [
     "crates/hodd-repo/src/archiver.rs",
     "crates/hodd-repo/src/archiver/**/*.rs",
     "crates/hodd-repo/src/blob/**/*.rs",
+    "crates/hodd-repo/src/diagnostics.rs",
     "crates/hodd-repo/src/index/indexer.rs",
+    "crates/hodd-repo/src/progress.rs",
 ]
 pattern = '\bwarn\s*!'
 region = "code"
 multiline = true
 require_live_paths = true
 message = "report backup warnings through the backup diagnostics instead of calling warn!"
+
+[[textlint]]
+name = "repository-library-info"
+paths = ["crates/hodd-repo/src/**/*.rs"]
+pattern = '\binfo\s*!'
+region = "code"
+multiline = true
+require_live_paths = true
+message = "hodd-repo writes no operator-level output: trace at debug!, and return or report through a sink what the operator needs"
 
 [[textlint]]
 name = "owned-temporary-paths"

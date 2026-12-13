@@ -16,18 +16,20 @@ use crate::{
 };
 
 use crate::{
-    Progress,
     archiver::{
         file_archiver::{FileArchiver, FileError},
         parent::Parent,
         tree::TreeIterator,
         tree_archiver::TreeArchiver,
     },
-    backend::{ReadSource, ReadSourceEntry, ReadSourceError, decrypt::DecryptFullBackend},
+    backend::{
+        ReadSource, ReadSourceEntry, ReadSourceError, decrypt::DecryptFullBackend, node::NodeType,
+    },
     blob::{
         BlobType,
         packer::{Cancel, Cancelled},
     },
+    diagnostics::{BackupDiagnostics, SourceStage},
     error::{ErrorKind, RusticError, RusticResult},
     index::{
         ReadGlobalIndex,
@@ -39,16 +41,39 @@ use crate::{
     },
 };
 
-/// Report a source-file error, count it, and continue the backup.
+/// Count a skipped entry and report it: the two always happen together, so a successful
+/// archive reports exactly the entries its `error_count` counts.
 fn report_source_error(
-    p: &Progress,
+    diagnostics: &dyn BackupDiagnostics,
     errors: &AtomicU64,
-    path: Option<&str>,
-    during: &'static str,
+    path: &std::path::Path,
+    stage: SourceStage,
     err: &RusticError,
 ) {
     _ = errors.fetch_add(1, Ordering::Relaxed);
-    p.error(path, during, &err.display_log());
+    diagnostics.source_error(path, stage, &err.display_log());
+}
+
+/// The walk contract for a non-directory entry, beyond what the source error type can
+/// say: its path ends in the node's name (the archiver places the node in the tree under
+/// its directory and reports it by `directory/name`), and a file brings its reader. A
+/// violation stops the backup with an internal error rather than dropping the entry.
+/// The check runs before the parent comparison, so a matching parent cannot hide it.
+fn check_entry_contract(
+    path: &std::path::Path,
+    node: &crate::backend::node::Node,
+    has_reader: bool,
+) -> RusticResult<()> {
+    let violation = if path.file_name() != Some(&*node.name()) {
+        "Source entry `{path}` does not end in its node's name."
+    } else if node.node_type == NodeType::File && !has_reader {
+        "Backup traversal did not provide a reader for source file `{path}`."
+    } else {
+        return Ok(());
+    };
+    Err(RusticError::new(ErrorKind::Internal, violation)
+        .attach_context("path", path.display().to_string())
+        .ask_report())
 }
 
 /// Rejects Windows paths whose prefix is not a plain drive letter (`C:`): verbatim
@@ -218,13 +243,14 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ///
     /// * `src` - The source to archive.
     /// * `skip_identical_parent` - Skip saving an identical tree when no trees are unrepaired.
-    /// * `p` - The progress bar.
+    /// * `diagnostics` - Receives each skipped entry and each changed file length.
     ///
     /// # Errors
     ///
     /// * The first fatal error of the backup: a failed pack write, a failed index or
-    ///   snapshot write, an error building the trees. Per-entry source errors are not
-    ///   fatal; they are counted in the summary's `error_count`.
+    ///   snapshot write, an error building the trees, a source entry breaking the walk
+    ///   contract. Per-entry source errors are not fatal; they are counted in the
+    ///   summary's `error_count` and reported to `diagnostics`.
     ///
     /// A fatal error stops the backup promptly: no source entry is pulled after the stop
     /// is seen, a file being read stops at its next chunk, and no pack write starts (see
@@ -233,7 +259,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         self,
         src: &R,
         skip_identical_parent: bool,
-        p: &Progress,
+        diagnostics: &dyn BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
         R: ReadSource + 'static,
@@ -241,7 +267,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let cancel = self.cancel.clone();
-        let result = self.run(src, skip_identical_parent, p);
+        let result = self.run(src, skip_identical_parent, diagnostics);
         if let Some(observer) = cancel.observer() {
             observer.archive_returning(cancel.is_set());
         }
@@ -250,7 +276,12 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     }
 
     /// Reads the source and builds its trees; stops early once `self.cancel` is set.
-    fn walk<R>(&mut self, src: &R, p: &Progress, error_count: &AtomicU64) -> Result<(), Cancelled>
+    fn walk<R>(
+        &mut self,
+        src: &R,
+        diagnostics: &dyn BackupDiagnostics,
+        error_count: &AtomicU64,
+    ) -> Result<(), Cancelled>
     where
         R: ReadSource + 'static,
         <R as ReadSource>::Open: Send,
@@ -263,19 +294,27 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             let path_cancel = cancel.clone();
             let iter = entries.filter_map(move |item| match item {
                 Err(ReadSourceError { path, error }) => {
-                    let path = path.to_string_lossy();
-                    report_source_error(p, error_count, Some(&path), "scan", &error);
+                    report_source_error(diagnostics, error_count, &path, SourceStage::Scan, &error);
                     None
                 }
                 Ok(ReadSourceEntry { path, node, open }) => {
                     if let Err(err) = check_path_prefix(&path) {
-                        let path = path.to_string_lossy();
-                        report_source_error(p, error_count, Some(&path), "scan", &err);
+                        report_source_error(
+                            diagnostics,
+                            error_count,
+                            &path,
+                            SourceStage::Scan,
+                            &err,
+                        );
                         return None;
                     }
                     let directory = if node.is_dir() {
                         path
                     } else if let Some(parent) = path.parent() {
+                        if let Err(err) = check_entry_contract(&path, &node, open.is_some()) {
+                            path_cancel.fail(err);
+                            return None;
+                        }
                         parent.to_path_buf()
                     } else {
                         path_cancel.fail(
@@ -314,7 +353,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 readers,
                 |item| {
                     item.run(
-                        |item| self.file_archiver.process(item, p),
+                        |item| self.file_archiver.process(item, diagnostics),
                         file_output_bytes,
                     )
                 },
@@ -325,13 +364,13 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 Ok(item) => Some(item),
                 // not a property of the file: the cause is recorded in `cancel`
                 Err(FileError::Cancelled) => None,
-                Err(FileError::Source(err)) => {
+                Err(FileError::Source { path, error }) => {
                     report_source_error(
-                        p,
+                        diagnostics,
                         error_count,
-                        err.context_value("path"),
-                        "archival",
-                        &err,
+                        &path,
+                        SourceStage::Archival,
+                        &error,
                     );
                     None
                 }
@@ -357,7 +396,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         mut self,
         src: &R,
         skip_identical_parent: bool,
-        p: &Progress,
+        diagnostics: &dyn BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
         R: ReadSource + 'static,
@@ -367,7 +406,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let error_count = AtomicU64::new(0);
         let cancel = self.cancel.clone();
 
-        let walked = self.walk(src, p, &error_count);
+        let walked = self.walk(src, diagnostics, &error_count);
         if let Some(observer) = cancel.observer() {
             observer.walk_finished();
         }
@@ -442,7 +481,6 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             log::debug!("unrepaired tree IDs (sample): {}", sample.join(", "));
         }
 
-        p.finish();
         Ok(self.snap)
     }
 }
@@ -649,6 +687,7 @@ mod tests {
             &src,
             snap,
             &[PathBuf::from("/src")],
+            &crate::diagnostics::Recorded::default(),
             None,
             widths,
         )
@@ -703,7 +742,7 @@ mod tests {
     }
 
     /// A file node's size is the bytes read, not the stat size, whether the file shrank
-    /// or grew after its stat.
+    /// or grew after its stat, and each differing file is reported by its own path.
     #[test]
     fn a_file_node_records_the_bytes_read_as_its_size() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
@@ -715,7 +754,8 @@ mod tests {
             .unwrap()
             .to_indexed_ids()
             .unwrap();
-        let src = MisstatedSource(vec![(100, 40), (10, 70), (0, 5)]);
+        let src = MisstatedSource(vec![(100, 40), (10, 70), (0, 5), (3, 3)]);
+        let diagnostics = crate::diagnostics::Recorded::default();
         let snap = repo
             .archive(
                 &BackupOptions::default(),
@@ -723,21 +763,188 @@ mod tests {
                 &src,
                 SnapshotOptions::default().to_snapshot().unwrap(),
                 &[PathBuf::from("/src")],
+                &diagnostics,
             )
             .unwrap();
+        let mut changes = diagnostics.size_changes();
+        changes.sort();
+        assert_eq!(
+            changes,
+            [
+                (PathBuf::from("/src/f0"), 100, 40),
+                (PathBuf::from("/src/f1"), 10, 70),
+                (PathBuf::from("/src/f2"), 0, 5),
+            ]
+        );
+        assert_eq!(diagnostics.source_errors(), []);
         let repo = Repository::new(&RepositoryOptions::default(), &backends)
             .unwrap()
             .open(&crate::Credentials::password("test"))
             .unwrap()
             .to_indexed_ids()
             .unwrap();
-        for (i, len) in [40, 70, 5].into_iter().enumerate() {
+        for (i, len) in [40, 70, 5, 3].into_iter().enumerate() {
             let node = repo
                 .node_from_snapshot_and_path(&snap, &format!("src/f{i}"))
                 .unwrap();
             assert_eq!(node.meta.size, len, "f{i}");
         }
-        assert_eq!(snap.summary.unwrap().total_bytes_processed, 115);
+        assert_eq!(snap.summary.unwrap().total_bytes_processed, 118);
+        Ok(())
+    }
+
+    /// How a scripted file opens: with its bytes, failing to open, or failing its read.
+    #[derive(Clone)]
+    enum Opener {
+        Bytes(Vec<u8>),
+        FailOpen,
+        FailRead,
+    }
+
+    struct FailingRead;
+
+    impl std::io::Read for FailingRead {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("scripted read failure"))
+        }
+    }
+
+    impl crate::ReadSourceOpen for Opener {
+        type Reader = Box<dyn std::io::Read + Send>;
+
+        fn open(self) -> RusticResult<Self::Reader> {
+            match self {
+                Self::Bytes(bytes) => Ok(Box::new(Cursor::new(bytes))),
+                Self::FailOpen => Err(RusticError::new(
+                    ErrorKind::InputOutput,
+                    "scripted open failure",
+                )),
+                Self::FailRead => Ok(Box::new(FailingRead)),
+            }
+        }
+    }
+
+    /// Files under `/src`, `f0`, `f1` and so on, each opening as scripted (`None` for no
+    /// reader at all); the stat size is 3.
+    struct ScriptedSource(Vec<Option<Opener>>);
+
+    impl ReadSource for ScriptedSource {
+        type Open = Opener;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn entries(&self) -> Self::Iter {
+            let files = self.0.clone();
+            Box::new(files.into_iter().enumerate().map(|(i, open)| {
+                let meta = Metadata {
+                    size: 3,
+                    ..Metadata::default()
+                };
+                let name = OsString::from(format!("f{i}"));
+                Ok(ReadSourceEntry {
+                    path: PathBuf::from("/src").join(&name),
+                    node: Node::new_node(&name, NodeType::File, meta),
+                    open,
+                })
+            }))
+        }
+    }
+
+    fn new_repo(
+        dir: &hodd_test_fixture::TestDir,
+    ) -> Repository<crate::repository::IndexedIdsStatus> {
+        let backends =
+            RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap())));
+        Repository::new(&RepositoryOptions::default(), &backends)
+            .unwrap()
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())
+            .unwrap()
+            .to_indexed_ids()
+            .unwrap()
+    }
+
+    /// A file that cannot be opened or read is skipped, counted, and reported under its
+    /// own path, not its directory's.
+    #[test]
+    fn a_skipped_file_is_reported_by_its_own_path() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let repo = new_repo(&dir);
+        let src = ScriptedSource(vec![
+            Some(Opener::Bytes(b"abc".to_vec())),
+            Some(Opener::FailOpen),
+            Some(Opener::FailRead),
+        ]);
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let snap = repo.archive(
+            &BackupOptions::default(),
+            None,
+            &src,
+            SnapshotOptions::default().to_snapshot()?,
+            &[PathBuf::from("/src")],
+            &diagnostics,
+        )?;
+        assert_eq!(snap.summary.as_ref().map(|s| s.error_count), Some(2));
+        let mut errors = diagnostics.source_errors();
+        errors.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for ((path, stage, message), name) in errors.iter().zip(["f1", "f2"]) {
+            let file = PathBuf::from("/src").join(name);
+            assert_eq!(*path, file);
+            assert_eq!(*stage, SourceStage::Archival);
+            assert!(message.contains(&file.display().to_string()), "{message}");
+        }
+        assert_eq!(diagnostics.size_changes(), []);
+        Ok(())
+    }
+
+    /// A file entry without a reader breaks the walk contract and stops the backup, also
+    /// when its parent node matches and nothing would be read.
+    #[test]
+    fn a_file_without_a_reader_stops_the_backup() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let repo = new_repo(&dir);
+        let paths = [PathBuf::from("/src")];
+        let opts = BackupOptions::default();
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let bytes = || Some(Opener::Bytes(b"abc".to_vec()));
+        let err = repo
+            .archive(
+                &opts,
+                None,
+                &ScriptedSource(vec![bytes(), None]),
+                SnapshotOptions::default().to_snapshot()?,
+                &paths,
+                &diagnostics,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal, "{err}");
+
+        let parent = repo.archive(
+            &opts,
+            None,
+            &ScriptedSource(vec![bytes(), bytes()]),
+            SnapshotOptions::default().to_snapshot()?,
+            &paths,
+            &diagnostics,
+        )?;
+        let repo = Repository::new(
+            &RepositoryOptions::default(),
+            &RepositoryBackends::new(Arc::new(LocalBackend::new(dir.path().to_str().unwrap()))),
+        )?
+        .open(&crate::Credentials::password("test"))?
+        .to_indexed_ids()?;
+        let err = repo
+            .archive(
+                &opts,
+                Some(&parent),
+                &ScriptedSource(vec![bytes(), None]),
+                SnapshotOptions::default().to_snapshot()?,
+                &paths,
+                &diagnostics,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal, "{err}");
+        assert_eq!(diagnostics.source_errors(), []);
         Ok(())
     }
 
@@ -780,6 +987,7 @@ mod tests {
                 &source(),
                 SnapshotOptions::default().to_snapshot().unwrap(),
                 &paths,
+                &crate::diagnostics::Recorded::default(),
             )
             .unwrap();
 
@@ -808,6 +1016,7 @@ mod tests {
                 &source(),
                 SnapshotOptions::default().to_snapshot().unwrap(),
                 &paths,
+                &crate::diagnostics::Recorded::default(),
             )
             .unwrap();
         assert_eq!(outcome.unreadable_root().unwrap().0, first.id);

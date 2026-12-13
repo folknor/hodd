@@ -451,7 +451,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   times, not differences of wall-clock readings; `total_duration` is no longer measured
   from the snapshot `time`.
   Source iterators return scan failures with a required logical path, which the
-  archiver passes to progress diagnostics.
+  archiver passes to the backup diagnostics.
 - `RusticTime` writes `Timestamp`s (node `mtime`/`atime`/`ctime`, index `time`) in UTC
   instead of the system zone, so tree bytes and ids do not depend on the host's zone or
   DST. restic writes the local offset but reads any. `ZonedDateTime` fields (snapshot
@@ -492,6 +492,18 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - A successful read whose byte count differs from the stat size (the file changed while
   being read) is reported through the backup diagnostics; the node records the bytes
   read, as before.
+- Per-entry backup diagnostics have their own sink, `BackupDiagnostics`, a required
+  argument of every archive entry point with no default method bodies: a skipped entry
+  (scan or archival stage, under the file's own path rather than its directory) and a
+  changed file length. They no longer travel through the progress traits, whose default
+  bodies logged them; `RusticProgress` keeps only progress, `ProgressType`,
+  `HiddenProgress` and `is_hidden` are gone, and the archiver takes no progress. A file
+  entry without a reader, or whose path does not end in its node's name, stops the
+  backup with an internal error instead of being counted as a skipped file, even when
+  its parent matches.
+- The library writes no `info!`: its trace lines (password check, cache location,
+  parent choice, init, parallelism, progress titles) are `debug!`. What an operator
+  needs is returned or reported through a sink.
 - `ExtendedAttribute` is re-exported from `hodd_repo::repofile`, so a source can build
   node attributes from raw bytes; the serializer keeps restic's base64 form.
 - Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the

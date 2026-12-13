@@ -18,9 +18,9 @@ use crate::{
     },
     chunker::{ChunkIter, ChunkerParams},
     crypto::hasher::hash,
+    diagnostics::BackupDiagnostics,
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
-    progress::Progress,
     repofile::RepoConfig,
 };
 
@@ -28,8 +28,12 @@ use crate::{
 pub(crate) enum FileError {
     /// The backup was stopped; the cause is in its [`Cancel`], not in this file.
     Cancelled,
-    /// The file could not be read: a source error, counted and reported.
-    Source(Box<RusticError>),
+    /// The file could not be opened or read: a source error, counted and reported under
+    /// the file's own logical path.
+    Source {
+        path: std::path::PathBuf,
+        error: Box<RusticError>,
+    },
 }
 
 impl From<Cancelled> for FileError {
@@ -38,19 +42,15 @@ impl From<Cancelled> for FileError {
     }
 }
 
-impl From<Box<RusticError>> for FileError {
-    fn from(err: Box<RusticError>) -> Self {
-        Self::Source(err)
-    }
+/// How reading a file ended early.
+enum ReadError {
+    Cancelled,
+    Source(Box<RusticError>),
 }
 
-impl FileError {
-    /// Applies `f` to a source error.
-    fn map_source(self, f: impl FnOnce(Box<RusticError>) -> Box<RusticError>) -> Self {
-        match self {
-            Self::Cancelled => Self::Cancelled,
-            Self::Source(err) => Self::Source(f(err)),
-        }
+impl From<Cancelled> for ReadError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::Cancelled
     }
 }
 
@@ -133,11 +133,11 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// # Arguments
     ///
     /// * `item` - The item to process.
-    /// * `p` - The progress tracker.
+    /// * `diagnostics` - Receives a file whose read length differed from its stat.
     ///
     /// # Errors
     ///
-    /// * [`FileError::Source`] if the file could not be read.
+    /// * [`FileError::Source`] if the file could not be opened or read.
     /// * [`FileError::Cancelled`] if the backup was stopped, checked before the file is
     ///   opened and before each chunk is read.
     ///
@@ -147,56 +147,68 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     pub(crate) fn process<O: ReadSourceOpen>(
         &self,
         item: ItemWithParent<Option<O>>,
-        p: &Progress,
+        diagnostics: &dyn BackupDiagnostics,
     ) -> Result<TreeItem, FileError> {
         Ok(match item {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
-            TreeType::Other((path, node, (open, parent))) => {
+            TreeType::Other((dir, node, (open, parent))) => {
                 let (node, filesize) = if matches!(parent, ParentResult::Matched(())) {
                     let size = node.meta.size;
-                    p.inc(size);
                     (node, size)
                 } else if node.node_type == NodeType::File {
                     if self.cancel.is_set() {
                         return Err(FileError::Cancelled);
                     }
-                    let r = open
-                        .ok_or_else(
-                            || RusticError::new(
+                    // The tree iterator carries the containing directory for files; the
+                    // walk has checked that the entry's path is `dir` plus the node name.
+                    let path = dir.join(&*node.name());
+                    let source = |error: Box<RusticError>| FileError::Source {
+                        error,
+                        path: path.clone(),
+                    };
+                    // The walk refuses a file entry without a reader before this point.
+                    let Some(open) = open else {
+                        self.cancel.fail(
+                            RusticError::new(
                                 ErrorKind::Internal,
                                 "Backup traversal did not provide a reader for source file `{path}`.",
                             )
                             .attach_context("path", path.display().to_string())
                             .ask_report(),
-                        )?
-                        .open()
-                        .map_err(|err| {
-                            err
-                            .overwrite_kind(ErrorKind::InputOutput)
-                            .prepend_guidance_line("Failed to open source file `{path}`")
-                            .attach_context("path", path.display().to_string())
-                        })?;
+                        );
+                        return Err(FileError::Cancelled);
+                    };
+                    let r = open.open().map_err(|err| {
+                        source(
+                            err.overwrite_kind(ErrorKind::InputOutput)
+                                .prepend_guidance_line("Failed to open source file `{path}`")
+                                .attach_context("path", path.display().to_string()),
+                        )
+                    })?;
 
                     if let Some(observer) = self.cancel.observer() {
                         observer.file_opened();
                     }
                     let stat_size = node.meta.size;
-                    let (node, filesize) = self.backup_reader(r, node, p).map_err(|err| {
-                        err.map_source(|err| {
-                            err.prepend_guidance_line("Error while backing up `{path}`")
-                                .attach_context("path", path.display().to_string())
-                        })
-                    })?;
+                    let (node, filesize) = match self.backup_reader(r, node) {
+                        Ok(read) => read,
+                        Err(ReadError::Cancelled) => return Err(FileError::Cancelled),
+                        Err(ReadError::Source(err)) => {
+                            return Err(source(
+                                err.prepend_guidance_line("Error while backing up `{path}`")
+                                    .attach_context("path", path.display().to_string()),
+                            ));
+                        }
+                    };
                     if filesize != stat_size {
-                        // The tree iterator carries the containing directory for files.
-                        p.file_size_changed(&path.join(&*node.name()), stat_size, filesize);
+                        diagnostics.file_size_changed(&path, stat_size, filesize);
                     }
                     (node, filesize)
                 } else {
                     (node, 0)
                 };
-                TreeType::Other((path, node, (parent, filesize)))
+                TreeType::Other((dir, node, (parent, filesize)))
             }
         })
     }
@@ -206,8 +218,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         &self,
         r: impl Read + Send + 'static,
         node: Node,
-        p: &Progress,
-    ) -> Result<(Node, u64), FileError> {
+    ) -> Result<(Node, u64), ReadError> {
         let iter = ChunkIter::new(
             self.chunker,
             r,
@@ -215,7 +226,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         );
         let mut chunks = Vec::new();
         for chunk in until_cancelled(&self.cancel, iter) {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(ReadError::Source)?;
             // Checking for zeros is much faster than hashing, which speeds up sparse files and
             // disk images.
             let id = if chunk.len() == self.zero_chunk.0 && is_zero(&chunk) {
@@ -231,11 +242,10 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
             if !self.index.has_data(&id) {
                 self.data_packer.add(chunk.into(), BlobId::from(id))?;
             }
-            p.inc(size);
             chunks.push((id, size));
         }
         if self.cancel.is_set() {
-            return Err(FileError::Cancelled);
+            return Err(ReadError::Cancelled);
         }
 
         let filesize = chunks.iter().map(|x| x.1).sum();

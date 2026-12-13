@@ -3,11 +3,11 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use hodd_repo::{
-    BackupOptions, Id, IndexedIdsStatus, Progress, ProgressBars, ProgressType, Repository,
-    RusticProgress, SnapshotOptions,
+    BackupDiagnostics, BackupOptions, Id, IndexedIdsStatus, Repository, SnapshotOptions,
+    SourceStage,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
 use hodd_source::source::{WalkNoteGroup, WalkNoteKind, WalkNoteSample};
@@ -43,13 +43,13 @@ impl ErrorSample {
 }
 
 /// Collects bounded samples of the archiver's per-entry diagnostics.
-#[derive(Debug, Clone, Default)]
-struct BackupDiagnostics {
-    errors: Arc<Mutex<ErrorSample>>,
-    changed_files: Arc<Mutex<WalkNoteGroup>>,
+#[derive(Debug, Default)]
+struct EntryDiagnostics {
+    errors: Mutex<ErrorSample>,
+    changed_files: Mutex<WalkNoteGroup>,
 }
 
-impl BackupDiagnostics {
+impl EntryDiagnostics {
     fn changed_file_warning(&self) -> Option<String> {
         let group = self
             .changed_files
@@ -59,19 +59,9 @@ impl BackupDiagnostics {
     }
 }
 
-impl RusticProgress for BackupDiagnostics {
-    fn is_hidden(&self) -> bool {
-        true
-    }
-    fn set_length(&self, _len: u64) {}
-    fn set_title(&self, _title: &str) {}
-    fn inc(&self, _inc: u64) {}
-    fn finish(&self) {}
-    fn error(&self, item: Option<&str>, during: &str, message: &str) {
-        let line = match item {
-            Some(i) => format!("{during} {i}: {message}"),
-            None => format!("{during}: {message}"),
-        };
+impl BackupDiagnostics for EntryDiagnostics {
+    fn source_error(&self, path: &Path, stage: SourceStage, message: &str) {
+        let line = format!("{stage} {}: {message}", path.display());
         // Every error is logged, beyond the sample status keeps: the log is the only
         // full record of which files this backup missed. It is a stream to the
         // inherited stderr, not state hodd keeps; retention belongs to its sink.
@@ -94,12 +84,6 @@ impl RusticProgress for BackupDiagnostics {
                 detail: format!("stat size {stat_size} bytes, read {read_size} bytes"),
             });
         }
-    }
-}
-
-impl ProgressBars for BackupDiagnostics {
-    fn progress(&self, _t: ProgressType, _prefix: &str) -> Progress {
-        Progress::new(self.clone())
     }
 }
 
@@ -230,7 +214,7 @@ fn execute(job: Job) -> Exit {
             message: format!("could not enable {}", failed.join(", ")),
         });
     }
-    let diagnostics = BackupDiagnostics::default();
+    let diagnostics = EntryDiagnostics::default();
     let repo = match crate::repo::open(
         &job.repository,
         &job.repository_options,
@@ -241,7 +225,7 @@ fn execute(job: Job) -> Exit {
             credentials
         },
         Some(job.cache_dir.clone()),
-        diagnostics.clone(),
+        hodd_repo::NoProgressBars,
         std::sync::Arc::new(send_read_warning),
         // The supervisor bounds the worker by killing it.
         None,
@@ -339,25 +323,31 @@ fn execute(job: Job) -> Exit {
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.
-    let (snap, parent_outcome) =
-        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &job.roots) {
-            Ok(result) => result,
-            Err(e) => {
-                let notes = notes
-                    .groups()
-                    .iter()
-                    .map(|(kind, group)| render_notes(*kind, group))
-                    .collect::<Vec<_>>();
-                for message in parent_warning
-                    .into_iter()
-                    .chain(notes)
-                    .chain(diagnostics.changed_file_warning())
-                {
-                    send(&Msg::Warning { message });
-                }
-                return fatal(e.display_log());
+    let (snap, parent_outcome) = match repo.archive_with_parent_outcome(
+        &opts,
+        parent.as_ref(),
+        &src,
+        snap,
+        &job.roots,
+        &diagnostics,
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            let notes = notes
+                .groups()
+                .iter()
+                .map(|(kind, group)| render_notes(*kind, group))
+                .collect::<Vec<_>>();
+            for message in parent_warning
+                .into_iter()
+                .chain(notes)
+                .chain(diagnostics.changed_file_warning())
+            {
+                send(&Msg::Warning { message });
             }
-        };
+            return fatal(e.display_log());
+        }
+    };
     let unreadable_root = parent_outcome.unreadable_root();
     if let Some((id, error)) = unreadable_root {
         parent_warning = Some(format!(
@@ -424,7 +414,7 @@ fn build_result(
     snapshot_id: Option<String>,
     mut warnings: Vec<String>,
     artifacts: Vec<ArtifactCheck>,
-    diagnostics: &BackupDiagnostics,
+    diagnostics: &EntryDiagnostics,
 ) -> WorkerResult {
     warnings.extend(diagnostics.changed_file_warning());
     let sample = diagnostics
@@ -563,7 +553,7 @@ fn check_artifacts(
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, io::Cursor, path::PathBuf};
+    use std::{ffi::OsString, io::Cursor, path::PathBuf, sync::Arc};
 
     use anyhow::Context as _;
     use hodd_repo::{
@@ -608,8 +598,8 @@ mod tests {
             location.to_str().context("non-UTF-8 repository path")?,
         )));
         let options = RepositoryOptions::default().cache_dir(dir.path().join("cache"));
-        let diagnostics = BackupDiagnostics::default();
-        let repo = Repository::new_with_progress(&options, &backends, diagnostics.clone())?
+        let diagnostics = EntryDiagnostics::default();
+        let repo = Repository::new(&options, &backends)?
             .init("test", &KeyOptions::default(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         let snap = repo.archive(
@@ -618,6 +608,7 @@ mod tests {
             &ChangedFiles,
             SnapshotOptions::default().to_snapshot()?,
             &[PathBuf::from("/src")],
+            &diagnostics,
         )?;
         let summary = snap.summary.as_ref().context("missing snapshot summary")?;
         let result = build_result(&snap, summary, None, vec![], vec![], &diagnostics);

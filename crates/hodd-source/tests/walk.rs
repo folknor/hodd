@@ -8,10 +8,43 @@ use std::sync::Arc;
 use hodd_repo::backends::LocalBackend;
 use hodd_repo::repofile::NodeType;
 use hodd_repo::{
-    BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource, Repository,
-    RepositoryBackends, RepositoryOptions, SnapshotOptions,
+    BackupDiagnostics, BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource,
+    Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions, SourceStage,
 };
 use hodd_source::{ExcludeRules, ExcludeSet, PrefixResolver, ShadowSource, parse_roots};
+
+/// Every per-entry diagnostic of the backups, rendered; the fixture backs up cleanly.
+#[derive(Default)]
+struct Diagnostics(std::sync::Mutex<Vec<String>>);
+
+impl Diagnostics {
+    fn push(&self, line: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line);
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl BackupDiagnostics for Diagnostics {
+    fn source_error(&self, path: &Path, stage: SourceStage, message: &str) {
+        self.push(format!("{stage} {}: {message}", path.display()));
+    }
+
+    fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
+        self.push(format!(
+            "{}: stat size {stat_size}, read {read_size}",
+            path.display()
+        ));
+    }
+}
 
 /// Folds an error that is `Debug` but not `std::error::Error` into `anyhow`.
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
@@ -191,7 +224,8 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     let roots: Vec<PathBuf> = parse_roots(&["/orig/data", "/orig/other.txt"])?;
     let snap = ok(SnapshotOptions::default().to_snapshot())?;
     let opts = BackupOptions::default();
-    let snap = ok(repo.archive(&opts, None, &src, snap, &roots))?;
+    let diagnostics = Diagnostics::default();
+    let snap = ok(repo.archive(&opts, None, &src, snap, &roots, &diagnostics))?;
     assert_eq!(snap.summary.as_ref().map(|s| s.error_count), Some(0));
     let paths: Vec<_> = snap.paths.iter().cloned().collect();
     assert_eq!(
@@ -229,7 +263,8 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
     // does, as the parent reuses content.
     let parent = ok(repo.get_snapshot(&snap.id, 1 << 20))?;
     let snap2 = ok(SnapshotOptions::default().to_snapshot())?;
-    let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &roots))?;
+    let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &roots, &diagnostics))?;
+    assert_eq!(diagnostics.lines(), Vec::<String>::new());
     assert_eq!(snap2.parent, Some(snap.id));
     assert_eq!(snap2.tree, snap.tree);
     let s = snap2

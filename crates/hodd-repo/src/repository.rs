@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use log::{info, warn};
+use log::{debug, warn};
 
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
@@ -24,7 +24,7 @@ use crate::{
     crypto::aespoly1305::Key,
     error::{ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
-    progress::{NoProgressBars, Progress, ProgressBars, ProgressType},
+    progress::{NoProgressBars, Progress, ProgressBars},
     repofile::{
         ConfigFile, RepoConfig, SnapshotFile, Tree,
         configfile::ConfigId,
@@ -125,7 +125,6 @@ impl From<RepositoryOptions> for RepositoryOptionsSerde {
 ///
 /// # Type Parameters
 ///
-/// * `P` - The type of the progress bar
 /// * `S` - The type of the status
 ///
 /// # Notes
@@ -197,23 +196,9 @@ impl Repository<()> {
 }
 
 impl<S> Repository<S> {
-    /// Start a new progress which counts something
-    ///
-    /// # Arguments
-    ///
-    /// * `prefix` - The prefix of the progress
-    pub fn progress_counter(&self, prefix: &str) -> Progress {
-        self.pb.progress(ProgressType::Counter, prefix)
-    }
-
-    // Backup requests byte progress from the caller-supplied progress provider.
-    /// Start a new progress which counts bytes
-    ///
-    /// # Arguments
-    ///
-    /// * `prefix` - The prefix of the progress
-    pub(crate) fn progress_bytes(&self, prefix: &str) -> Progress {
-        self.pb.progress(ProgressType::Bytes, prefix)
+    /// Start a new progress titled `prefix`.
+    pub(crate) fn progress(&self, prefix: &str) -> Progress {
+        self.pb.progress(prefix)
     }
 
     /// Returns the Id of the config file
@@ -283,7 +268,7 @@ impl<S> Repository<S> {
         let (key, passed_over) = match credentials {
             Credentials::Password(password) => {
                 let found = find_key(&self.be, password.as_ref(), &stored)?;
-                info!("repository {}: password is correct.", self.name);
+                debug!("repository {}: password is correct.", self.name);
                 (found.key, found.passed_over)
             }
             Credentials::Masterkey(key) => {
@@ -366,9 +351,9 @@ impl<S> Repository<S> {
         if let Some(cache) = &cache {
             self.be =
                 CachedBackend::new_cache(self.be.clone(), cache.clone(), read_warnings.clone());
-            info!("using cache at {}", cache.location().display());
+            debug!("using cache at {}", cache.location().display());
         } else {
-            info!("using no cache");
+            debug!("using no cache");
         }
 
         let dbe = DecryptBackend::new(self.be.clone(), key, &config, read_warnings);
@@ -440,7 +425,7 @@ impl<S: Open> Repository<S> {
     ///
     /// * If the snapshot files could not be listed, or one could not be read at all.
     pub fn get_all_snapshots(&self) -> RusticResult<SnapshotListing> {
-        let p = self.progress_counter("getting snapshots...");
+        let p = self.progress("getting snapshots...");
         let result = SnapshotFile::list_all(self.dbe(), &p);
         p.finish();
         result
@@ -485,7 +470,7 @@ impl<S: Open> Repository<S> {
             .map_or_else(HashSet::new, |list| list.into_keys().collect());
         let index = GlobalIndex::only_full_trees_with_unreferenced(
             self.dbe(),
-            &self.progress_counter(""),
+            &self.progress(""),
             &mut unreferenced,
         )?;
         if let Some(cache) = &cache {
@@ -498,7 +483,7 @@ impl<S: Open> Repository<S> {
                 }
             }
             if !unreferenced.is_empty() {
-                info!("cache: evicted {} packs no index names", unreferenced.len());
+                debug!("cache: evicted {} packs no index names", unreferenced.len());
             }
         }
         Ok(self.into_indexed_ids_with_index(index))
@@ -575,7 +560,8 @@ impl<S: IndexedIds> Repository<S> {
     /// * An invalid-input error if `backup_paths` is empty.
     /// * The first fatal error of the backup.
     ///
-    /// Check the returned summary for source errors and unrepaired trees.
+    /// Skipped entries and changed file lengths go to `diagnostics`. Check the returned
+    /// summary for the source error count and unrepaired trees.
     pub fn archive<R>(
         &self,
         opts: &BackupOptions,
@@ -583,6 +569,7 @@ impl<S: IndexedIds> Repository<S> {
         src: &R,
         snap: SnapshotFile,
         backup_paths: &[PathBuf],
+        diagnostics: &dyn crate::BackupDiagnostics,
     ) -> RusticResult<SnapshotFile>
     where
         S: IndexedIds,
@@ -590,7 +577,7 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(self, opts, parent, src, snap, backup_paths)
+        commands::backup::archive(self, opts, parent, src, snap, backup_paths, diagnostics)
     }
 }
 

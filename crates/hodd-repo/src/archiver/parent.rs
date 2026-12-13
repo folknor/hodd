@@ -380,7 +380,9 @@ impl Parent {
                             self.nodes_rejected += 1;
                             debug!(
                                 "parent file {} has unusable content references; re-reading file",
-                                path.display()
+                                // `path` is the file's directory: the walk carries files
+                                // under the directory they belong to.
+                                path.join(node.name()).display()
                             );
                             ParentResult::NotFound
                         }

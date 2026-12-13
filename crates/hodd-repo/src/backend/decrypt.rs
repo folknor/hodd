@@ -19,7 +19,7 @@ use mzstd::{
 };
 
 use crate::{
-    BackendFile, BytesList, Progress, ReadWarningSink,
+    BackendFile, BytesList, ReadWarningSink,
     backend::{
         BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
         MAX_STORED_CONFIG, ReadBackend, WriteBackend, check_at_most,
@@ -29,6 +29,7 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     parallelism::METADATA_READS,
+    progress::Progress,
     repofile::{RepoConfig, RepoFile},
 };
 
