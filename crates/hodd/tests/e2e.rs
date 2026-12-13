@@ -799,11 +799,18 @@ fn vss_test_command() -> Result<()> {
     assert!(out.contains("aborted     ok"), "{out}");
     assert_eq!(e.vss_log(), vec!["create", "abort"]);
 
+    // A bad seam refuses the invocation before any work, whatever the command and VSS
+    // mode: no create, and a backup under `vss = "off"` takes no lock and writes no status.
+    e.write_config("off", "")?;
     for mode in ["", "typo"] {
-        let (code, out) = e.hodd_env(&["vss-test"], &[("HODD_FAKE_VSS", Path::new(mode))])?;
-        assert_eq!(code, 22, "{out}");
-        assert!(out.contains("invalid HODD_FAKE_VSS"), "{out}");
+        for args in [&["vss-test"][..], &["backup"], &["backup", "--no-vss"]] {
+            let (code, out) = e.hodd_env(args, &[("HODD_FAKE_VSS", Path::new(mode))])?;
+            assert_eq!(code, 1, "{args:?}: {out}");
+            assert!(out.contains("invalid HODD_FAKE_VSS"), "{args:?}: {out}");
+        }
     }
+    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    assert!(e.status().is_err(), "a refused invocation wrote status");
     Ok(())
 }
 

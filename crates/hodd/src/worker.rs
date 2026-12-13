@@ -115,18 +115,14 @@ fn send_read_warning(warning: hodd_repo::RepositoryWarning) {
     send(&Msg::RepositoryWarning { warning });
 }
 
-fn fatal(message: String) -> Exit {
+pub fn fatal(message: String) -> Exit {
     log::error!("{message}");
     send(&Msg::Fatal { message });
     Exit::Fatal
 }
 
-pub fn run() -> Exit {
-    // Read before anything else, so a bad seam fails the worker before it does any work.
-    let seams = match seams::worker() {
-        Ok(seams) => seams,
-        Err(e) => return fatal(e),
-    };
+/// `seams` were read at process start, so a bad one never reaches here.
+pub fn run(seams: &seams::WorkerSeams) -> Exit {
     if let Err(e) = seams.hang(seams::HangPoint::BeforeRead) {
         return fatal(e);
     }
@@ -159,7 +155,7 @@ pub fn run() -> Exit {
     }
     crate::logging::set_verbosity(job.verbosity);
     log::debug!("worker: running job for run {}", job.run_id);
-    execute(job, &seams)
+    execute(job, seams)
 }
 
 /// Reads all of `input` without leaving unwiped copies: growth copies into a new zeroizing
@@ -194,12 +190,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             message: format!("could not enable {}", failed.join(", ")),
         });
     }
-    // The job's roots are labels the supervisor already parsed and handed to VSS and the
-    // hooks: accepted only unchanged, before the repository is opened.
-    let roots = match hodd_source::Roots::from_labels(&job.roots) {
-        Ok(roots) => roots,
-        Err(e) => return fatal(format!("job roots: {e}")),
-    };
+    // Decoding the job accepted its roots only unchanged; a shadow map must register
+    // exactly those roots, or it would read a root through another one's volume.
+    if let Err(e) = job.check_resolver_roots() {
+        return fatal(e);
+    }
+    let roots = job.roots.clone();
     let diagnostics = EntryDiagnostics::default();
     let repo = match crate::repo::open(
         &job.repository,

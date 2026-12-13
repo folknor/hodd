@@ -282,6 +282,32 @@ pub struct Hook {
     pub manifest: bool,
 }
 
+/// The configured roots after [`Config::validated_roots`], its only constructor: in
+/// on-disk spelling where it could be read, in `Roots` form, and with no overlap among
+/// the identities the alias check could inspect (incomplete checks were warned about).
+/// VSS, parent selection and the worker job take this, never the configured `Roots`.
+/// The job carries only the inner `Roots`: a receiver cannot re-establish the alias check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRoots(Roots);
+
+impl ValidatedRoots {
+    /// Unit tests whose providers never look at the roots.
+    #[cfg(test)]
+    pub(crate) fn unchecked(roots: Roots) -> Self {
+        Self(roots)
+    }
+
+    #[must_use]
+    pub fn roots(&self) -> &Roots {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_paths(&self) -> &[PathBuf] {
+        self.0.as_paths()
+    }
+}
+
 /// The validated configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -570,14 +596,12 @@ impl Config {
 
     /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
     /// Report incomplete identity checks as warnings, as some roots may be unavailable.
-    /// The list is in `Roots` form (the worker accepts it only unchanged); it leaves as a
-    /// `Vec` because the supervisor's run state and job still hold plain paths.
-    pub fn validated_roots(&self, mut warn: impl FnMut(String)) -> Result<Vec<PathBuf>> {
+    pub fn validated_roots(&self, mut warn: impl FnMut(String)) -> Result<ValidatedRoots> {
         let roots = hodd_source::canonical_roots(&self.roots)?;
         for skipped in hodd_source::check_aliases(&roots)? {
             warn(skipped.to_string());
         }
-        Ok(roots.into_paths())
+        Ok(ValidatedRoots(roots))
     }
 
     /// The snapshot host: `[repository] host`, else the machine's host name, lower-case.

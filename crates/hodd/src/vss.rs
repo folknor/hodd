@@ -14,12 +14,11 @@
 //!   replaces that with a fake set whose worker reads live files, for the end-to-end tests
 //!   of the modes and the release. The `hodd` binary never reads it.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hodd_vss::{Guid, OtherWriters, Phase, WriterPolicy, WriterSelector};
 
-use crate::config::{VssMode, VssWriters, WriterPreset};
+use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
 use crate::deadline::{Cutoff, Deadline};
 use crate::protocol::ResolverSpec;
 use crate::status::WriterStatus;
@@ -147,7 +146,8 @@ impl Failure {
 }
 
 pub trait Provider {
-    fn create(&self, roots: &[PathBuf], opts: &Options) -> Result<Box<dyn ShadowSet>, Failure>;
+    fn create(&self, roots: &ValidatedRoots, opts: &Options)
+    -> Result<Box<dyn ShadowSet>, Failure>;
 }
 
 /// What the run reads from.
@@ -161,7 +161,12 @@ pub enum Start {
     Failed(Failure),
 }
 
-pub fn start(mode: VssMode, provider: &dyn Provider, roots: &[PathBuf], opts: &Options) -> Start {
+pub fn start(
+    mode: VssMode,
+    provider: &dyn Provider,
+    roots: &ValidatedRoots,
+    opts: &Options,
+) -> Start {
     match mode {
         VssMode::Off => Start::Off,
         VssMode::Required => match provider.create(roots, opts) {
@@ -301,19 +306,12 @@ fn phase_is_creation(p: Phase) -> bool {
     matches!(p, Phase::Prepare | Phase::Snapshot)
 }
 
-/// The provider for this platform, or the fake one the test driver's seam selects.
-pub fn system() -> Box<dyn Provider> {
-    let seams = match crate::worker::seams::vss() {
-        Ok(seams) => seams,
-        Err(message) => return Box::new(Unavailable(message)),
-    };
+/// The provider for this platform, or the fake one the test driver's seam selects. The
+/// seams were read and checked at process start (a fake mode on Windows is refused there).
+pub fn system(seams: &crate::worker::seams::VssSeams) -> Box<dyn Provider> {
     #[cfg(windows)]
     {
-        if seams.mode.is_some() {
-            return Box::new(Unavailable(
-                "the fake VSS provider does not exist on Windows".into(),
-            ));
-        }
+        _ = seams;
         Box::new(win::System)
     }
     #[cfg(not(windows))]
@@ -322,17 +320,19 @@ pub fn system() -> Box<dyn Provider> {
             None => Box::new(Unavailable("VSS is only available on Windows".into())),
             Some(mode) => Box::new(fake::Fake {
                 mode,
-                log: seams.log,
+                log: seams.log.clone(),
             }),
         }
     }
 }
 
 /// A provider whose every create fails with `message`.
+#[cfg(not(windows))]
 struct Unavailable(String);
 
+#[cfg(not(windows))]
 impl Provider for Unavailable {
-    fn create(&self, _: &[PathBuf], _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+    fn create(&self, _: &ValidatedRoots, _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
         Err(Failure::new(self.0.clone()))
     }
 }
@@ -341,7 +341,6 @@ impl Provider for Unavailable {
 mod win {
     //! Unproven until run on Windows.
 
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use hodd_vss::{
@@ -353,16 +352,21 @@ mod win {
         CLOSE_POLL, Created, Failure, Finished, Options, Pending, Provider, ShadowSet,
         phase_is_creation, writer_status,
     };
+    use crate::config::ValidatedRoots;
     use crate::protocol::ResolverSpec;
 
     pub struct System;
 
     impl Provider for System {
-        fn create(&self, roots: &[PathBuf], opts: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+        fn create(
+            &self,
+            roots: &ValidatedRoots,
+            opts: &Options,
+        ) -> Result<Box<dyn ShadowSet>, Failure> {
             // The library ends the create at the earlier of this deadline and its own
             // default budget; this wait also ends at a console close.
             let o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone());
-            let mut creating = SnapshotSet::start(roots, &o, opts.deadline.instant())
+            let mut creating = SnapshotSet::start(roots.as_paths(), &o, opts.deadline.instant())
                 .map_err(|e| Failure::from_error(&e))?;
             let set = loop {
                 let deadline = opts.deadline.live();
@@ -576,7 +580,7 @@ mod fake {
     impl Provider for Fake {
         fn create(
             &self,
-            _roots: &[PathBuf],
+            _roots: &crate::config::ValidatedRoots,
             _opts: &Options,
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             if self.mode == FakeVssMode::Fail {
@@ -763,7 +767,7 @@ mod tests {
     }
 
     impl Provider for TestProvider {
-        fn create(&self, _: &[PathBuf], _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+        fn create(&self, _: &ValidatedRoots, _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
             self.log.push("create");
             if self.fail {
                 return Err(Failure::new("boom"));
@@ -784,7 +788,8 @@ mod tests {
     }
 
     #[test]
-    fn modes() {
+    fn modes() -> Result<(), hodd_source::RootError> {
+        let roots = &ValidatedRoots::unchecked(crate::protocol::sample_roots()?);
         let log = Log::default();
         let ok = TestProvider {
             log: log.clone(),
@@ -794,24 +799,28 @@ mod tests {
             log: log.clone(),
             fail: true,
         };
-        assert!(matches!(start(VssMode::Off, &ok, &[], &opts()), Start::Off));
+        assert!(matches!(
+            start(VssMode::Off, &ok, roots, &opts()),
+            Start::Off
+        ));
         assert!(log.get().is_empty(), "off never creates a set");
         assert!(matches!(
-            start(VssMode::Required, &ok, &[], &opts()),
+            start(VssMode::Required, &ok, roots, &opts()),
             Start::Shadow(_)
         ));
         assert!(matches!(
-            start(VssMode::Required, &bad, &[], &opts()),
+            start(VssMode::Required, &bad, roots, &opts()),
             Start::Failed(e) if e.message == "boom"
         ));
         assert!(matches!(
-            start(VssMode::Preferred, &ok, &[], &opts()),
+            start(VssMode::Preferred, &ok, roots, &opts()),
             Start::Shadow(_)
         ));
         assert!(matches!(
-            start(VssMode::Preferred, &bad, &[], &opts()),
+            start(VssMode::Preferred, &bad, roots, &opts()),
             Start::Fallback(e) if e.message == "boom"
         ));
+        Ok(())
     }
 
     fn wait(t: Instant, bound: Duration) -> Deadline {

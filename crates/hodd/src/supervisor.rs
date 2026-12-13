@@ -12,7 +12,6 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -24,7 +23,7 @@ use hodd_repo::jiff::{Timestamp, tz::TimeZone};
 use hodd_repo::repofile::SnapshotFile;
 use hodd_source::ValidatedExcludes;
 
-use crate::config::{Config, HookWhen, OnFailure, VssMode};
+use crate::config::{Config, HookWhen, OnFailure, ValidatedRoots, VssMode};
 use crate::deadline::{Cutoff, Deadline};
 use crate::exit::Exit;
 use crate::hooks;
@@ -134,7 +133,7 @@ fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) ->
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Args {
     pub dry_run: bool,
     pub no_vss: bool,
@@ -143,6 +142,8 @@ pub struct Args {
     pub task_time_limit_minutes: Option<u64>,
     /// The `-v` count, handed to the worker in its job.
     pub verbosity: u8,
+    /// Read and checked at process start, so a bad seam refused the run before its lock.
+    pub vss_seams: crate::worker::seams::VssSeams,
 }
 
 /// Task Scheduler's outer backstop for a run of `max_runtime`, in whole
@@ -161,7 +162,9 @@ pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
 /// Mutable state of one run, turned into `status.json` at the end.
 struct Run<'a> {
     cfg: &'a Config,
-    roots: Vec<PathBuf>,
+    /// Set once root validation succeeded; `None` before that and for a refused run, so
+    /// the hooks of its ending get no roots. The active path borrows its own copy.
+    roots: Option<ValidatedRoots>,
     /// The host variables every hook of this run inherits, read once at its start.
     hook_env: hooks::HookEnv,
     args: Args,
@@ -441,7 +444,7 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
 }
 
 /// The run reads its ambient inputs (run id, wall clock, `Instant`, the FNTB registry and
-/// machine folders, `current_exe`, `vss::system()`, interrupt state) where it acts on them, not through an
+/// machine folders, `current_exe`, the VSS provider, interrupt state) where it acts on them, not through an
 /// injected context: every `Run` step is interleaved with repository, worker, hook and
 /// filesystem effects, so a context of those reads alone would make no step unit-testable.
 /// Instead each decision is a pure function over the facts observed (`settle`,
@@ -570,8 +573,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
-        // Filled in by `main` through `Config::validated_roots`; a refused run has none.
-        roots: Vec::new(),
+        roots: None,
         hook_env: hooks::HookEnv::capture(),
         state,
         journal,
@@ -693,13 +695,15 @@ impl Run<'_> {
         // The same root validation `check-config` and `vss-test` run: canonical spelling,
         // then the aliases the lexical check at config time could not see. Incomplete
         // identity checks stay visible as warnings even if no overlap could be proven.
-        match cfg.validated_roots(|warning| self.diagnostics.warn(warning)) {
-            Ok(roots) => self.roots = roots,
+        let roots = match cfg.validated_roots(|warning| self.diagnostics.warn(warning)) {
+            Ok(roots) => roots,
             Err(e) => {
                 self.diagnostics.error(e.to_string());
                 return Exit::Fatal;
             }
-        }
+        };
+        self.roots = Some(roots.clone());
+        let roots = &roots;
         let password = match crate::password::load(
             &cfg.repository.password_file,
             cfg.repository.password_format,
@@ -828,7 +832,7 @@ impl Run<'_> {
         }
         let parent = snaps
             .as_ref()
-            .and_then(|s| self.select_parent(&s.snapshots));
+            .and_then(|s| self.select_parent(&s.snapshots, roots));
         match &parent {
             Some(p) => log::info!("parent snapshot {p}"),
             None => log::info!("no hodd parent: reading all files"),
@@ -862,7 +866,7 @@ impl Run<'_> {
             }
         }
 
-        let resolver = match self.start_vss() {
+        let resolver = match self.start_vss(roots) {
             Ok(r) => r,
             Err(exit) => return exit,
         };
@@ -894,7 +898,7 @@ impl Run<'_> {
                 protocol::MasterKey::new(bytes)
             },
             cache_dir: self.state.cache(),
-            roots: self.roots.clone(),
+            roots: roots.roots().clone(),
             resolver,
             excludes,
             host,
@@ -978,21 +982,21 @@ impl Run<'_> {
     }
 
     /// Creates VSS if enabled. `Ok(resolver)` for the worker; `Err(exit)` when `required` cannot be met.
-    fn start_vss(&mut self) -> Result<ResolverSpec, Exit> {
+    fn start_vss(&mut self, roots: &ValidatedRoots) -> Result<ResolverSpec, Exit> {
         let cfg = self.cfg;
         let mode = if self.args.no_vss {
             VssMode::Off
         } else {
             cfg.vss
         };
-        let provider = vss::system();
+        let provider = vss::system(&self.args.vss_seams);
         let writers = vss::writer_policy(&cfg.vss_writers);
         let deadline = self.soft_bound();
         if deadline.remaining(Instant::now()).is_err() {
             return Err(self.deadline_before("VSS"));
         }
         let opts = vss::Options { writers, deadline };
-        match vss::start(mode, &*provider, &self.roots, &opts) {
+        match vss::start(mode, &*provider, roots, &opts) {
             Start::Off => {
                 self.vss = Vss::Off;
                 Ok(ResolverSpec::Live)
@@ -1208,9 +1212,11 @@ impl Run<'_> {
         }
     }
 
-    /// Paths as recorded in `snapshot.paths`.
-    fn root_strings(&self) -> BTreeSet<String> {
-        self.roots
+    /// Paths as recorded in `snapshot.paths` (the worker's `ReadSource::roots()` are
+    /// these labels, unchanged).
+    fn root_strings(roots: &ValidatedRoots) -> BTreeSet<String> {
+        roots
+            .as_paths()
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
@@ -1221,14 +1227,14 @@ impl Run<'_> {
     /// is insufficient provenance. The archiver treats inode zero as a wildcard, so a
     /// parent from a different producer could cause stale content to be reused. Changing
     /// the recorded spelling of a root starts a new lineage.
-    fn select_parent(&self, snaps: &[SnapshotFile]) -> Option<String> {
+    fn select_parent(&self, snaps: &[SnapshotFile], roots: &ValidatedRoots) -> Option<String> {
         let good: BTreeSet<&str> = self
             .entries
             .iter()
             .filter(|e| e.is_good())
             .map(|e| e.run_id.as_str())
             .collect();
-        let paths = self.root_strings();
+        let paths = Self::root_strings(roots);
         snaps
             .iter()
             .filter(|s| s.tags.contains(HODD_TAG))
@@ -1286,7 +1292,7 @@ impl Run<'_> {
                 &run_dir,
                 result,
                 limits,
-                &self.roots,
+                self.roots.as_ref().map_or(&[], ValidatedRoots::as_paths),
                 &self.hook_env,
             ) else {
                 skipped(self);

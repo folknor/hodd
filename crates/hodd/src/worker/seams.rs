@@ -7,12 +7,12 @@
 //! `hodd`, [`DRIVER`] is false and every reader below returns "no seams" without looking
 //! at the environment, so a stray variable on a production host does nothing.
 //!
-//! Each variable is parsed once per process. Unset means off; an empty or unknown value
-//! is refused with an error naming the variable.
+//! [`read`] parses every variable once, at process start, and the result is handed to
+//! whatever needs it. Unset means off; an empty or unknown value is refused with an
+//! error naming the variable, and the process exits 1 before its command runs.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 /// Whether this binary is the `hodd-test` driver.
 pub const DRIVER: bool = is_driver(env!("CARGO_BIN_NAME").as_bytes());
@@ -97,30 +97,35 @@ impl WorkerSeams {
     }
 }
 
-/// The supervisor's seams, read once.
-pub fn vss() -> Result<VssSeams, String> {
-    static SEAMS: OnceLock<Result<VssSeams, String>> = OnceLock::new();
-    SEAMS
-        .get_or_init(|| {
-            if !DRIVER {
-                return Ok(VssSeams::default());
-            }
-            vss_from(&|name| std::env::var_os(name))
-        })
-        .clone()
+/// Every seam of the process: the supervisor's and the worker's.
+#[derive(Debug, Clone, Default)]
+pub struct Seams {
+    pub vss: VssSeams,
+    pub worker: WorkerSeams,
 }
 
-/// The worker's seams, read once.
-pub fn worker() -> Result<WorkerSeams, String> {
-    static SEAMS: OnceLock<Result<WorkerSeams, String>> = OnceLock::new();
-    SEAMS
-        .get_or_init(|| {
-            if !DRIVER {
-                return Ok(WorkerSeams::default());
-            }
-            worker_from(&|name| std::env::var_os(name))
-        })
-        .clone()
+/// Reads every seam once, at process start, before any command does work. A bad value
+/// in any of them refuses the whole invocation, whichever command it would have reached,
+/// so a seam a run never consults (fake VSS under `vss = "off"`, say) is still reported.
+/// The worker child is the same driver binary with the same environment, so it reads
+/// them again for itself.
+pub fn read() -> Result<Seams, String> {
+    if !DRIVER {
+        return Ok(Seams::default());
+    }
+    let get = |name: &str| std::env::var_os(name);
+    let vss = vss_from(&get)?;
+    // A fake mode Windows has no provider for is a driver configuration error, never a
+    // provider that fails (which `preferred` would fall back from).
+    if cfg!(windows) && vss.mode.is_some() {
+        return Err(format!(
+            "{FAKE_VSS} is set, but the fake VSS provider does not exist on Windows"
+        ));
+    }
+    Ok(Seams {
+        vss,
+        worker: worker_from(&get)?,
+    })
 }
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;

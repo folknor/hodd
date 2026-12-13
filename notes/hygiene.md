@@ -140,18 +140,6 @@ with artifact count and `FRAME_MAX` (32 MiB) discards a larger line, so the run 
 Proposed: one `status::limits`; `WalkNoteGroup::record` as the only push with one limit;
 cap message lengths; derive the manifest cap from `FRAME_MAX`. (supervisor, operator, source)
 
-## HYG-014 - The supervisor reads the fake VSS seam late
-
-Test seams live only in the `hodd-test` driver binary (`crates/hodd/src/worker/seams.rs`,
-switched on the binary name; `hodd` never reads them), are parsed once with empty and unknown
-values refused, and the worker refuses a bad seam before doing any work. What remains is the
-supervisor side: `vss::system()` is still built in `start_vss` and `vss-test`, so a bad
-`HODD_FAKE_VSS` under `vss = "off"`, `--no-vss` or a failed before-snapshot hook is never
-reported, and under `preferred` it is an ordinary create failure that falls back to live reads
-(the message names the variable). Proposed: read the seams at the start of `backup` and
-`vss-test` and refuse with a distinct exit before the run starts. Reach: `main.rs` or
-`supervisor.rs` (held by another item when this was narrowed). (supervisor, tooling)
-
 ## HYG-015 - Host path and privilege reads swallow their errors
 
 `exclude_host_paths`, `profile_list_value` and `system_windows_directory` turn every registry
@@ -571,14 +559,9 @@ symlinks works on Windows. (storage)
 `hodd_vss::path` is the one grammar (volume and NT names, drive splits, component joins, DOS
 device stems, the shadow device shape, the lenient walker split), and `hodd_source::Roots`
 carries the roots invariant through config, the worker, `ShadowSource` and hodd-repo
-(`ReadSource::roots`). What is left (spar 01a26f15-1ec4-7473-822d-23dd51304683):
+(`ReadSource::roots`); the supervisor holds `config::ValidatedRoots` and the job decodes
+`Roots` through `from_labels`. What is left (spar 01a26f15-1ec4-7473-822d-23dd51304683):
 
-- The supervisor boundary is untyped. `Config::validated_roots` returns `Vec<PathBuf>` because
-  `Run.roots`, `protocol::Job.roots`, `vss::start` and `hooks::run` hold plain paths
-  (`supervisor.rs`, `commands.rs`); the worker re-checks the labels with `Roots::from_labels`
-  instead. The binary-control shape stands: a `ValidatedRoots` (canonical and alias-checked)
-  that the run, the job (validating deserialisation) and VSS accept; hooks keep a slice, since
-  some calls pass none.
 - Drive offset enforcement remains open. A literal rule for `[..2]`, `[2..]` and
   `len() > 3` also catches repository pack sharding, hex ID tests and placeholder parsing.
 - `LiveResolver::resolve` still blocks a non-drive-absolute path with its own message; with

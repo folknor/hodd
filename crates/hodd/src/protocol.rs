@@ -163,9 +163,10 @@ pub struct Job {
     pub repository_options: BackendOptions,
     pub master_key: MasterKey,
     pub cache_dir: PathBuf,
-    /// Original roots exactly as `hodd_source::Roots` emits them (sorted, non-overlapping,
-    /// canonical spelling); the worker refuses a list that is not already in that form.
-    pub roots: Vec<PathBuf>,
+    /// Decoding refuses a list not exactly as `Roots` emits it (sorted, non-overlapping,
+    /// canonical spelling). Only the lexical form travels: the supervisor's alias check
+    /// cannot be re-established by the receiver.
+    pub roots: hodd_source::Roots,
     pub resolver: ResolverSpec,
     /// Validated when the job is decoded; the worker keeps the compiled matcher.
     pub excludes: ValidatedExcludes,
@@ -178,6 +179,49 @@ pub struct Job {
     /// Hook manifest files to look up in the committed tree.
     pub artifacts: Vec<Artifact>,
     pub dry_run: bool,
+}
+
+impl Job {
+    /// The cross-field rule neither field's own decoding can check: a shadow map must
+    /// register exactly the job's roots, same spelling, same order, none missing or extra.
+    /// `ShadowMap::resolve` picks the longest registered root, so a map built for another
+    /// list could read a job root through another root's volume instead of refusing it.
+    pub fn check_resolver_roots(&self) -> Result<(), String> {
+        let ResolverSpec::Shadow { map } = &self.resolver else {
+            return Ok(());
+        };
+        let labels: Vec<Vec<u16>> = self
+            .roots
+            .as_paths()
+            .iter()
+            // `Roots` labels are valid Unicode.
+            .map(|p| p.to_string_lossy().encode_utf16().collect())
+            .collect();
+        same_roots(&map.root_originals(), &labels)
+    }
+}
+
+fn same_roots(registered: &[Vec<u16>], labels: &[Vec<u16>]) -> Result<(), String> {
+    if registered == labels {
+        return Ok(());
+    }
+    let show = |list: &[Vec<u16>]| {
+        list.iter()
+            .map(|p| String::from_utf16_lossy(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(format!(
+        "the shadow map registers roots [{}], not the job's roots [{}]",
+        show(registered),
+        show(labels)
+    ))
+}
+
+/// One valid root in the host's grammar, for job fixtures.
+#[cfg(test)]
+pub(crate) fn sample_roots() -> Result<hodd_source::Roots, hodd_source::RootError> {
+    hodd_source::Roots::parse(&[if cfg!(windows) { r"C:\root" } else { "/root" }])
 }
 
 /// Where the worker reads from.
@@ -412,7 +456,7 @@ mod tests {
             repository_options: BackendOptions::Rest(crate::rest::RestOptions::default()),
             master_key: MasterKey::new(Zeroizing::new(KEY)),
             cache_dir: "cache".into(),
-            roots: vec!["root".into()],
+            roots: sample_roots()?,
             resolver: ResolverSpec::Live,
             excludes: ValidatedExcludes::try_from(hodd_source::ExcludeRules::default())?,
             host: "host".into(),
@@ -581,7 +625,7 @@ pub(crate) mod strict_tests {
             repository_options: options,
             master_key: MasterKey::new(Zeroizing::new([7; 64])),
             cache_dir: "cache".into(),
-            roots: vec!["root".into()],
+            roots: sample_roots()?,
             resolver: ResolverSpec::Live,
             excludes: ValidatedExcludes::try_from(rules)?,
             host: "host".into(),
@@ -618,10 +662,60 @@ pub(crate) mod strict_tests {
             BackendOptions::Local(crate::repo::LocalOptions::default()),
             None,
         )?)?;
-        shadow["resolver"] = serde_json::to_value(ResolverSpec::Shadow {
-            map: hodd_vss::path::ShadowMap::default(),
-        })?;
+        // Populated, so every nested object of the map is in the sample. Its roots are not
+        // the job's: decoding accepts that, the worker's correspondence check refuses it.
+        shadow["resolver"] = serde_json::json!({
+            "kind": "shadow",
+            "map": {
+                "roots": [{ "drive": 67, "original": [[68]], "volume": 0, "rel": [] }],
+                "volumes": [{
+                    "name": [86],
+                    "device": null,
+                    "skip_reason": "VolumeSkipped",
+                    "mounts": [{ "folder": [[109]], "child": 0, "state": "Crossable" }],
+                }],
+            },
+        });
         assert_strict::<Job>(&shadow)
+    }
+
+    fn wide(paths: &[&str]) -> Vec<Vec<u16>> {
+        paths.iter().map(|p| p.encode_utf16().collect()).collect()
+    }
+
+    #[test]
+    fn a_shadow_map_must_register_exactly_the_job_roots() {
+        let labels = wide(&[r"C:\", r"D:\Data"]);
+        assert!(same_roots(&labels, &labels).is_ok());
+        for (registered, why) in [
+            (wide(&[r"C:\", r"D:\data"]), "spelling"),
+            (wide(&[r"D:\Data", r"C:\"]), "order"),
+            (wide(&[r"C:\"]), "a missing root"),
+            (wide(&[r"C:\", r"D:\Data", r"E:\"]), "an extra root"),
+            (wide(&[r"C:\", r"D:\"]), "a broader root"),
+        ] {
+            assert!(same_roots(&registered, &labels).is_err(), "{why}");
+        }
+    }
+
+    /// The decoded sample above carries a map for another root list.
+    #[test]
+    fn the_worker_check_refuses_a_map_for_other_roots() -> Result<()> {
+        let mut value = serde_json::to_value(job(
+            BackendOptions::Local(crate::repo::LocalOptions::default()),
+            None,
+        )?)?;
+        let live: Job = serde_json::from_value(value.clone())?;
+        assert!(live.check_resolver_roots().is_ok());
+        value["resolver"] = serde_json::json!({
+            "kind": "shadow",
+            "map": { "roots": [{ "drive": 67, "original": [], "volume": 0, "rel": [] }],
+                     "volumes": [{ "name": [86], "device": null,
+                                   "skip_reason": "VolumeSkipped", "mounts": [] }] },
+        });
+        let shadow: Job = serde_json::from_value(value)?;
+        assert!(shadow.check_resolver_roots().is_err());
+        Ok(())
     }
 
     /// A fully populated report: `status.json` embeds the same summary and artifact checks.

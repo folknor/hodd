@@ -85,9 +85,7 @@ impl ParsedPath {
     /// Caller spelling without a trailing separator (`C:\` for the drive root), with the
     /// drive letter upper-cased.
     pub fn original(&self) -> Vec<u16> {
-        let mut out = vec![self.drive, COLON, BACKSLASH];
-        join_into(&mut out, &self.components);
-        out
+        spell_original(self.drive, &self.components)
     }
 
     /// `\\?\` + [`ParsedPath::original`]: the spelling used for the no-follow open.
@@ -112,6 +110,13 @@ impl ParsedPath {
     pub fn drive_root(&self) -> Vec<u16> {
         vec![self.drive, COLON, BACKSLASH]
     }
+}
+
+/// `X:\c1\c2`, `X:\` for the drive root.
+fn spell_original(drive: u16, components: &[Vec<u16>]) -> Vec<u16> {
+    let mut out = vec![drive, COLON, BACKSLASH];
+    join_into(&mut out, components);
+    out
 }
 
 fn join_into(out: &mut Vec<u16>, comps: &[Vec<u16>]) {
@@ -804,6 +809,18 @@ impl ShadowMap {
             }
         }
         Ok(())
+    }
+
+    /// Every registered root as the caller spelled it ([`ParsedPath::original`]), skipped
+    /// ones included, in the order the snapshot set was asked for them. A holder of the
+    /// map compares these with its own roots: [`ShadowMap::resolve`] picks the longest
+    /// registered root, so a map built for another root list would read a root through
+    /// a different volume instead of answering `Outside`.
+    pub fn root_originals(&self) -> Vec<Vec<u16>> {
+        self.roots
+            .iter()
+            .map(|r| spell_original(r.drive, &r.original))
+            .collect()
     }
 
     /// The index of the root [`ShadowMap::resolve`] reads `comps` (on `drive`) through: the

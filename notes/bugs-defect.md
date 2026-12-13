@@ -892,16 +892,6 @@ whether a valid result stays authoritative for quality when the stream around it
 if it does, say so at `settle` and keep report integrity as a separate status fact, otherwise
 make an incomplete report partial. (found while routing the reader's discards into status)
 
-## DEF-198 - A job's roots and its shadow map are never checked against each other
-
-The worker now accepts `Job.roots` only in `Roots` form, and the `ShadowMap` validates its own
-structure on deserialisation, but nothing checks that the map's registered root labels are the
-job's roots. A map built for a different list, with a broader matching root, makes
-`ShadowMap::resolve` select another volume or relative path for a job root instead of
-answering `Outside`. For shadow jobs, compare the map's root originals (skipped roots
-included) with the job's roots before walking. A cross-field check on the job, separate from
-either type's own invariant. (found in the HYG-046 spar)
-
 ## DEF-214 - A second interrupt on Windows exits outside the exit code table
 
 The README exit table promises 130 (`interrupted`) for Ctrl-C, console close, SIGINT or SIGTERM,

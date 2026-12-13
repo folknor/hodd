@@ -19,10 +19,10 @@ use crate::cli::{Cli, Command, PasswordAction};
 use crate::config::Config;
 use crate::exit::Exit;
 
-pub fn dispatch(cli: Cli) -> Exit {
+pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
     let verbosity = cli.verbose;
     let r = match cli.command {
-        Command::Worker => return crate::worker::run(),
+        Command::Worker => return crate::worker::run(&seams.worker),
         Command::Backup {
             config,
             dry_run,
@@ -37,6 +37,7 @@ pub fn dispatch(cli: Cli) -> Exit {
                         no_vss,
                         task_time_limit_minutes,
                         verbosity,
+                        vss_seams: seams.vss,
                     },
                 ),
                 Err(e) => {
@@ -90,7 +91,7 @@ pub fn dispatch(cli: Cli) -> Exit {
                 vss,
             },
         ),
-        Command::VssTest { config } => vss_test(&config.config),
+        Command::VssTest { config } => vss_test(&config.config, &seams.vss),
     };
     match r {
         Ok(e) => e,
@@ -255,12 +256,12 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
 /// prints devices and writers, and aborts it. Exits 22 on create failure, 1 on abort
 /// problems or timeout, and 130 if interrupted. The interrupt handler stays installed
 /// through the bounded abort wait.
-fn vss_test(path: &Path) -> Result<Exit> {
+fn vss_test(path: &Path, seams: &crate::worker::seams::VssSeams) -> Result<Exit> {
     let cfg = Config::load(path)?;
     // Installed before the set exists, so an interrupt cannot end the process with the
     // set held. Read `requested()` before `done()`, which clears it.
     crate::interrupt::install();
-    let result = vss_test_inner(&cfg);
+    let result = vss_test_inner(&cfg, &*crate::vss::system(seams));
     let interrupted = crate::interrupt::requested();
     crate::interrupt::done();
     if interrupted {
@@ -273,7 +274,7 @@ fn vss_test(path: &Path) -> Result<Exit> {
     result
 }
 
-fn vss_test_inner(cfg: &Config) -> Result<Exit> {
+fn vss_test_inner(cfg: &Config, provider: &dyn crate::vss::Provider) -> Result<Exit> {
     let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     let writers = crate::vss::writer_policy(&cfg.vss_writers);
     // No run deadline: hodd-vss's own default budget bounds the create, and a console
@@ -282,7 +283,6 @@ fn vss_test_inner(cfg: &Config) -> Result<Exit> {
         writers,
         deadline: crate::deadline::Deadline::never(),
     };
-    let provider = crate::vss::system();
     let set = match provider.create(&roots, &opts) {
         Ok(s) => s,
         Err(f) => {
@@ -363,10 +363,10 @@ fn check_config(
     }
     let set = hodd_source::ExcludeSet::compile(&rules)?;
     match output {
-        Report::Config => report::check_config(&cfg, &host, &roots, &set, tests)?,
+        Report::Config => report::check_config(&cfg, &host, roots.as_paths(), &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
         Report::EventSource => report::event_source()?,
-        Report::Json => config_json::print(&cfg, &host, &roots, &set)?,
+        Report::Json => config_json::print(&cfg, &host, roots.as_paths(), &set)?,
     }
     Ok(Exit::Ok)
 }
@@ -487,7 +487,8 @@ mod tests {
                 "{error:#}"
             );
         }
-        let Err(error) = vss_test_inner(&Config::load(&path)?) else {
+        let provider = crate::vss::system(&crate::worker::seams::VssSeams::default());
+        let Err(error) = vss_test_inner(&Config::load(&path)?, &*provider) else {
             panic!("vss-test accepted overlapping roots");
         };
         assert!(

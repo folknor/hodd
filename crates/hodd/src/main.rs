@@ -43,6 +43,15 @@ fn main() -> std::process::ExitCode {
         logging::Role::Owner
     };
     logging::init(cli.verbose, role);
-    let code = commands::dispatch(cli);
+    // Before any command does work; `hodd` itself has none and always gets the defaults.
+    let code = match worker::seams::read() {
+        Ok(seams) => commands::dispatch(cli, seams),
+        // A worker reports it on the protocol too, for the supervisor that spawned it.
+        Err(e) if role == logging::Role::Relayed => worker::fatal(e),
+        Err(e) => {
+            log::error!("{e}");
+            exit::Exit::Fatal
+        }
+    };
     std::process::ExitCode::from(code.code())
 }

@@ -443,6 +443,22 @@ impl Roots {
     }
 }
 
+/// A sequence of labels.
+impl serde::Serialize for Roots {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// Through [`Roots::from_labels`]: labels decoded from another process are accepted only
+/// exactly as [`Roots::parse`] emitted them, never repaired.
+impl<'de> serde::Deserialize<'de> for Roots {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let labels = Vec::<PathBuf>::deserialize(deserializer)?;
+        Self::from_labels(&labels).map_err(serde::de::Error::custom)
+    }
+}
+
 /// [`Roots::parse`].
 pub fn parse_roots<S: AsRef<str>>(paths: &[S]) -> Result<Roots, RootError> {
     Roots::parse(paths)
@@ -536,6 +552,21 @@ mod tests {
         assert!(from_labels_in(&labels(&["/a/"]), RootGrammar::Unix).is_err());
         assert!(from_labels_in(&labels(&["/a"]), RootGrammar::Unix).is_ok());
         assert!(from_labels_in(&labels(&["/a\0b"]), RootGrammar::Unix).is_err());
+        Ok(())
+    }
+
+    /// Decoding goes through `from_labels`: a list parsing emitted round-trips, any
+    /// other spelling or order is refused rather than repaired.
+    #[cfg(unix)]
+    #[test]
+    fn roots_decode_only_as_parsing_emits_them() -> anyhow::Result<()> {
+        let roots = Roots::parse(&["/b", "/a"])?;
+        let text = serde_json::to_string(&roots)?;
+        assert_eq!(text, r#"["/a","/b"]"#);
+        assert_eq!(serde_json::from_str::<Roots>(&text)?, roots);
+        for bad in [r#"["/b","/a"]"#, r#"["/a/"]"#, "[]", r#"["a"]"#] {
+            assert!(serde_json::from_str::<Roots>(bad).is_err(), "{bad}");
+        }
         Ok(())
     }
 
