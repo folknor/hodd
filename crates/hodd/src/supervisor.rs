@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,8 +58,6 @@ const QUEUE: usize = 8;
 /// the worker never reached the archive. A line over [`FRAME_MAX`] is skipped up to its
 /// own newline, so the next line is still read.
 fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) -> bool {
-    // Longest prefix of an unreadable line echoed to the log.
-    const ECHO: usize = 200;
     let mut clean = true;
     let mut line = Vec::new();
     loop {
@@ -98,9 +97,12 @@ fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) ->
                 break;
             }
         }
-        if over {
-            clean = false;
-            log::warn!("worker wrote a line over {FRAME_MAX} bytes; discarded");
+        // A discarded line reaches status as a worker warning, so a report left
+        // incomplete says why. Its text is not echoed: serde_json's message can quote it.
+        let discarded = if over {
+            Some(format!(
+                "worker wrote a line over {FRAME_MAX} bytes; discarded, its report is incomplete"
+            ))
         } else if !(eof && line.is_empty()) {
             let text = line.strip_suffix(b"\r").unwrap_or(&line);
             match serde_json::from_slice::<Msg>(text) {
@@ -108,21 +110,22 @@ fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) ->
                     if !send(m) {
                         return false;
                     }
+                    None
                 }
-                Err(e) => {
-                    clean = false;
-                    let text = String::from_utf8_lossy(text);
-                    let end = text
-                        .char_indices()
-                        .map(|(i, _)| i)
-                        .nth(ECHO)
-                        .unwrap_or(text.len());
-                    let more = if end < text.len() { " ..." } else { "" };
-                    log::warn!(
-                        "worker said something unreadable ({e}): {}{more}",
-                        &text[..end]
-                    );
-                }
+                Err(e) => Some(format!(
+                    "worker wrote an unreadable line ({:?} error at column {}, {} bytes); discarded, its report is incomplete",
+                    e.classify(),
+                    e.column(),
+                    text.len()
+                )),
+            }
+        } else {
+            None
+        };
+        if let Some(message) = discarded {
+            clean = false;
+            if !send(Msg::Warning { message }) {
+                return false;
             }
         }
         if eof {
@@ -138,6 +141,8 @@ pub struct Args {
     /// The registered task's `ExecutionTimeLimit` from its command line; `None` for a
     /// manual run, which is not checked.
     pub task_time_limit_minutes: Option<u64>,
+    /// The `-v` count, handed to the worker in its job.
+    pub verbosity: u8,
 }
 
 /// Task Scheduler's outer backstop for a run of `max_runtime`, in whole
@@ -349,6 +354,85 @@ enum Stop {
     Interrupt,
 }
 
+/// Longest wait for the worker's stderr to end after its exit was confirmed. Its group is
+/// gone by then, so end of file is immediate unless something outside the group holds
+/// the pipe; the wait must not eat the time kept for VSS release and after hooks.
+const RELAY_TAIL: Duration = Duration::from_secs(2);
+
+/// The thread copying the worker's stderr into the log.
+struct Relay {
+    live: Arc<AtomicBool>,
+    done: Receiver<()>,
+}
+
+impl Relay {
+    /// Waits up to [`RELAY_TAIL`] (never past `by`) for the relay to reach end of file,
+    /// then switches it off. Whether it ended.
+    fn finish(self, by: Deadline) -> bool {
+        let wait = by
+            .live()
+            .remaining(Instant::now())
+            .map_or(Duration::ZERO, |left| left.min(RELAY_TAIL));
+        self.done.recv_timeout(wait).is_ok()
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        // A relay still running (a pipe held open past the worker) starts no more lines.
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+fn start_relay(stderr: Option<impl io::Read + Send + 'static>) -> Option<Relay> {
+    let stderr = stderr?;
+    let live = Arc::new(AtomicBool::new(true));
+    let (tx, done) = mpsc::channel();
+    let flag = Arc::clone(&live);
+    match thread::Builder::new().spawn(move || {
+        crate::logging::relay(stderr, &flag);
+        _ = tx.send(());
+    }) {
+        Ok(_) => Some(Relay { live, done }),
+        Err(e) => {
+            // Losing worker log lines must not fail the backup: the pipe closes and the
+            // worker's writes to it fail, which its logger ignores.
+            log::warn!("starting the worker log relay: {e}; worker log lines are lost");
+            None
+        }
+    }
+}
+
+enum OpenLog {
+    /// The run directory existed: the run must not proceed in it.
+    Taken(io::Error),
+    /// No log file; the run goes on without one, with this status warning.
+    Failed(String),
+}
+
+/// Creates the run's directory and its log, and tags the logger with the run.
+fn open_run_log(state: &StateDir, run_id: &str) -> Result<(), OpenLog> {
+    let dir = state.run(run_id);
+    match dir.create() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(OpenLog::Taken(e)),
+        Err(e) => {
+            return Err(OpenLog::Failed(format!(
+                "no run log: creating {}: {e}",
+                dir.path().display()
+            )));
+        }
+    }
+    let path = dir.log();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| OpenLog::Failed(format!("no run log: creating {}: {e}", path.display())))?;
+    crate::logging::begin_run(run_id, file);
+    Ok(())
+}
+
 pub fn backup(cfg: &Config, args: Args) -> Exit {
     interrupt::install();
     let exit = backup_inner(cfg, args);
@@ -414,10 +498,21 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     }
     // Every state path of the run comes from the lock's resolved directory.
     let state = lock.state().clone();
+    // The run log starts here: the refusals above (lock, run id, window) reach stderr
+    // only, and every attempt past them, including those that publish a refusal, has one.
+    let log_warning = match open_run_log(&state, &run_id) {
+        Ok(()) => None,
+        Err(OpenLog::Taken(e)) => {
+            log::error!("run {run_id}: run directory already exists, not reusing it: {e}");
+            return Exit::Fatal;
+        }
+        // Logged with the run's other warnings once diagnostics exist.
+        Err(OpenLog::Failed(warning)) => Some(warning),
+    };
     let mut journal = Journal::new(&mut lock);
     let start_error = journal.append(&Entry::new(&run_id, State::Started)).err();
     if start_error.is_none() {
-        log::info!("run {run_id} started");
+        log::info!("started");
     }
     // Clocks first, so the journal read counts against max-runtime.
     #[expect(
@@ -501,7 +596,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         writer_findings: Vec::new(),
         worker: Worker::NotSpawned,
     };
-    for warning in journal_warnings {
+    for warning in log_warning.into_iter().chain(journal_warnings) {
         run.diagnostics.warn(warning);
     }
     run.diagnostics.journal_lines_omitted(omitted_journal_lines);
@@ -786,7 +881,7 @@ impl Run<'_> {
         let job = Job {
             protocol_version: protocol::VERSION,
             release: protocol::RELEASE.into(),
-            verbosity: crate::logging::verbosity(),
+            verbosity: self.args.verbosity,
             run_id: self.run_id.clone(),
             repository: cfg.repository.url.clone(),
             // `check_binding` passed, so the journal names exactly this one.
@@ -939,7 +1034,7 @@ impl Run<'_> {
                     self.diagnostics.warn(format!("{label}: {warning}"));
                 }
                 let resolver = c.resolver.clone();
-                log::info!("run {}: {label} created", self.run_id);
+                log::info!("{label} created");
                 self.vss_set = Some(set);
                 Ok(resolver)
             }
@@ -1246,6 +1341,9 @@ impl Run<'_> {
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
             let mut child = crate::platform::spawn_worker(&exe, &reap)
                 .map_err(|e| (e.error, Worker::from(e.gone)))?;
+            // The relay runs before the job is sent, so nothing the worker writes to
+            // stderr waits on a reader that is not there yet.
+            let relay = start_relay(child.take_stderr());
             let Some(stdin) = child.take_stdin() else {
                 drop(encoded);
                 return Err((
@@ -1265,11 +1363,11 @@ impl Run<'_> {
             }) {
                 return Err((e, Worker::from(child.stop(&reap))));
             }
-            Ok((child, rx))
+            Ok((child, rx, relay))
         };
         // Fail closed: only evidence moves this on.
         self.worker = Worker::Unconfirmed;
-        let (mut child, handoff) = match spawn() {
+        let (mut child, handoff, relay) = match spawn() {
             Ok(started) => started,
             Err((e, worker)) => {
                 self.diagnostics
@@ -1382,6 +1480,18 @@ impl Run<'_> {
         // a send it is blocked in fail so it exits.
         self.drain(&rx, &mut started, &mut fatal);
         drop(rx);
+        // Worker log lines are diagnostics, not the report: a relay that has not ended
+        // shortly after a confirmed exit is switched off with a warning. After an
+        // unconfirmed exit it is switched off without waiting.
+        if let Some(relay) = relay
+            && gone.is_ok()
+            && !relay.finish(join_by)
+        {
+            self.diagnostics.warn(
+                "the worker's log output did not end with it; the run log may miss its last lines"
+                    .into(),
+            );
+        }
         self.worker = Worker::from(gone);
 
         let settled = settle(&WorkerOutcome {
@@ -1581,6 +1691,13 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         let result = self.result.take().unwrap_or_default();
+        // Only failures before this point can reach status; later lines (housekeeping,
+        // the final record) are written after it.
+        if let Some(err) = crate::logging::take_file_error() {
+            self.diagnostics.warn(format!(
+                "the run log is incomplete: a write to it failed: {err}"
+            ));
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "status reports the run's wall-clock finish"
@@ -1633,14 +1750,11 @@ impl Run<'_> {
             match json {
                 Ok(json) => {
                     if let Err(err) = crate::eventlog::write(exit, &json) {
-                        log::error!("run {}: writing the event log entry: {err}", self.run_id);
+                        log::error!("writing the event log entry: {err}");
                     }
                 }
                 Err(err) => {
-                    log::error!(
-                        "run {}: serializing status for the event log: {err}",
-                        self.run_id
-                    );
+                    log::error!("serializing status for the event log: {err}");
                 }
             }
         }
@@ -1651,12 +1765,11 @@ impl Run<'_> {
                 .journal
                 .compact(self.listed_runs.as_ref(), &self.run_id)
         {
-            log::warn!("run {}: compacting the journal: {err:#}", self.run_id);
+            log::warn!("compacting the journal: {err:#}");
         }
         hooks::prune_run_dirs(&self.state.runs(), &self.run_id);
         log::info!(
-            "run {} finished: exit {}, commit {}, quality {}",
-            self.run_id,
+            "finished: exit {}, commit {}, quality {}",
             exit.code(),
             self.commit,
             self.quality
@@ -1896,9 +2009,15 @@ mod tests {
                 "{msgs:?}"
             );
         }
-        let (clean, msgs) = read_all(b"not json\n".to_vec(), 8192);
+        let (clean, msgs) = read_all(b"not json secret\n".to_vec(), 8192);
         assert!(!clean);
-        assert!(msgs.is_empty());
+        match &msgs[..] {
+            [Msg::Warning { message }] => {
+                assert!(message.contains("unreadable"), "{message}");
+                assert!(!message.contains("secret"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
         Ok(())
     }
 
@@ -1913,7 +2032,10 @@ mod tests {
         for capacity in [4096, FRAME_MAX * 2] {
             let (clean, msgs) = read_all(input.clone(), capacity);
             assert!(!clean);
-            assert!(matches!(msgs[..], [Msg::Started {}]), "{msgs:?}");
+            assert!(
+                matches!(msgs[..], [Msg::Warning { .. }, Msg::Started {}]),
+                "{msgs:?}"
+            );
         }
         Ok(())
     }

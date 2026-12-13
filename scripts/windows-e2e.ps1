@@ -211,8 +211,14 @@ event-log = true
         Test-Case 'hodd backup while a source file is locked' {
             if (-not $held) { throw 'The exclusive handle was not acquired' }
             [IO.File]::SetLastAccessTimeUtc($probe, [datetime]'2011-12-13T14:15:16Z')
-            Invoke-Hodd 'backup'
+            Invoke-Hodd 'backup' @('-v')
             $script:backup = Assert-Backup
+            # The worker's debug line proves its stderr reaches the run log through the
+            # supervisor's relay, tagged with the run.
+            $runLog = Get-Content -Raw -LiteralPath (Join-Path $state "runs\$($backup.run_id)\hodd.log")
+            if ($runLog -notmatch "run $($backup.run_id) hodd\[\d+\] debug: worker: running job for run") {
+                throw 'Run log has no relayed worker line'
+            }
             Copy-Item -LiteralPath (Join-Path $state 'status.json') -Destination (Join-Path $logs 'backup-status.json')
         }
         if ($held) { $held.Dispose(); $held = $null }
@@ -272,7 +278,7 @@ event-log = true
             $script:provider = (Invoke-Hodd 'check-config' @('--event-source')).Trim()
             $previous = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-                -Exe $hodd -Config $config -TaskName $taskName -LogDirectory $logs
+                -Exe $hodd -Config $config -TaskName $taskName
             $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
             Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -287,6 +293,11 @@ event-log = true
                     $status = Read-Status
                     if ($status.run_id -and $status.run_id -ne $previous) {
                         $script:scheduled = Assert-Backup $status
+                        # The production action has no stderr; its record is the run log.
+                        $runLog = Get-Content -Raw -LiteralPath (Join-Path $state "runs\$($status.run_id)\hodd.log")
+                        if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {
+                            throw 'Scheduled run log has no finish record for its run'
+                        }
                         return
                     }
                 }

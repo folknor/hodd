@@ -101,7 +101,11 @@ after raising `max-runtime`; until then, backups refuse to start.
 & $h snapshots --config $c
 ```
 
-Details of each run are in `status.json` and the Application event log.
+Details of each run are in `status.json` and the Application event log. Its full log,
+every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,
+the run id on every line); only the newest run directories are kept. A run refused before
+it starts (lock held, `no-start-after`, a config that does not load) logs only to stderr.
+`-v` adds hodd's debug lines, `-vv` its trace lines.
 
 ## Restore
 

@@ -9,7 +9,7 @@ use hodd_repo::jiff::SignedDuration;
 #[derive(Debug, Parser)]
 #[command(name = "hodd", version, about = "Backup to a restic-format repository")]
 pub struct Cli {
-    /// More log output (repeat for debug).
+    /// More log output from hodd: -v debug, -vv trace. Other crates log warnings only.
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
 

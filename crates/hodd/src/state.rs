@@ -5,7 +5,8 @@
 //! <state-dir>/
 //!   .hodd-run.lock        the run lock, held for a whole backup
 //!   runs.jsonl            the run journal
-//!   runs/<run-id>/        hook logs and manifests, pruned to the newest few
+//!   runs/<run-id>/        the run's log (hodd.log), hook logs and manifests, pruned to
+//!                         the newest few
 //!   cache/                the repository cache (its shape is hodd-repo's)
 //!   status.json           the status file, unless `[status] file` names another
 //! ```
@@ -30,6 +31,7 @@ const JOURNAL: &str = "runs.jsonl";
 const RUNS: &str = "runs";
 const CACHE: &str = "cache";
 const STATUS: &str = "status.json";
+const RUN_LOG: &str = "hodd.log";
 
 /// Whether `path`'s file name is in the namespace [`RESERVED_PREFIX`] reserves.
 #[cfg(test)]
@@ -65,7 +67,7 @@ impl StateDir {
         self.0.join(JOURNAL)
     }
 
-    /// The parent of every run's hook directory.
+    /// The parent of every run's directory.
     pub fn runs(&self) -> PathBuf {
         self.0.join(RUNS)
     }
@@ -85,7 +87,7 @@ impl StateDir {
     }
 }
 
-/// One run's hook directory: `<state-dir>/runs/<run-id>`.
+/// One run's directory: `<state-dir>/runs/<run-id>`, holding its log and its hooks'.
 #[derive(Debug, Clone)]
 pub struct RunDir(PathBuf);
 
@@ -102,6 +104,28 @@ impl RunDir {
     /// The same directory as an absolute path, which hooks are started in and handed.
     pub fn absolute(&self) -> std::io::Result<Self> {
         std::path::absolute(&self.0).map(Self)
+    }
+
+    /// Creates the directory for a fresh run. An existing one is an error: a run id names
+    /// one run, and a directory already there (a collision or a planted path) is not reused.
+    pub fn create(&self) -> std::io::Result<()> {
+        if let Some(runs) = self.0.parent() {
+            std::fs::create_dir_all(runs)?;
+        }
+        std::fs::create_dir(&self.0)
+    }
+
+    /// The run's own log, beside its hooks' logs.
+    pub fn log(&self) -> PathBuf {
+        self.0.join(RUN_LOG)
+    }
+
+    /// Whether a hook of this name would write its log over the run log. Hook names are
+    /// ASCII and NTFS folds their case, so the comparison ignores ASCII case.
+    pub fn reserves_hook_name(name: &str) -> bool {
+        RUN_LOG
+            .strip_suffix(".log")
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
     }
 
     pub fn hook_log(&self, hook: &str) -> PathBuf {

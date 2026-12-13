@@ -37,7 +37,12 @@ use clap::Parser;
 
 fn main() -> std::process::ExitCode {
     let cli = cli::Cli::parse();
-    logging::init(cli.verbose);
+    let role = if matches!(cli.command, cli::Command::Worker) {
+        logging::Role::Relayed
+    } else {
+        logging::Role::Owner
+    };
+    logging::init(cli.verbose, role);
     let code = commands::dispatch(cli);
     std::process::ExitCode::from(code.code())
 }

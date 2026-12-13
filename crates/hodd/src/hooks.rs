@@ -217,14 +217,18 @@ fn read_manifest(path: &Path, run_id: &str, roots: &[PathBuf]) -> Result<Vec<Art
         .collect()
 }
 
-/// Hook directories kept under `<state-dir>/runs`, the current run's included. A count,
+/// Run directories (run log, hook logs, manifests) kept under `<state-dir>/runs`, the
+/// current run's included: every attempt past admission makes one. A count,
 /// not a wait: the prune test drives it with a few dozen empty directories, so it stays a
 /// fixed value rather than a parameter no caller varies.
 pub const KEPT_RUN_DIRS: usize = 30;
 
-/// Keeps the [`KEPT_RUN_DIRS`] hook directories with the newest modification time, always
-/// including `current`'s when it exists, and removes the rest. Logs and manifests are disposable. Only real directories named by a run id are touched; a `runs` that is
-/// itself a link or junction is left alone. Best effort: failures are logged.
+/// Keeps the [`KEPT_RUN_DIRS`] run directories with the newest modification time, always
+/// including `current`'s when it exists, and removes the rest. Logs and manifests are
+/// disposable. Only real directories named by a run id are touched; a `runs` that is
+/// itself a link or junction is left alone. Best effort: failures are logged. A run that
+/// never reaches publication (a hard kill) does not prune, so the next one that does
+/// catches up.
 ///
 /// Ordered by directory time, not by the journal: compaction drops runs resolved as
 /// `not` or partial, so the journal cannot rank the failed runs whose hook logs an
@@ -262,8 +266,8 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
                 .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
         })
         .collect();
-    // The current run takes a slot only when it made a directory (a run without hooks,
-    // or one refused at admission, makes none).
+    // The current run takes a slot only when it made a directory (one refused before its
+    // run log opened, or whose directory could not be created, has none).
     let own = usize::from(std::fs::symlink_metadata(runs.join(current)).is_ok_and(|m| m.is_dir()));
     let keep = KEPT_RUN_DIRS.saturating_sub(own);
     if dirs.len() <= keep {
@@ -274,7 +278,7 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
     dirs.sort_by(|a, b| b.cmp(a));
     for (_, path) in dirs.drain(keep..) {
         if let Err(e) = std::fs::remove_dir_all(&path) {
-            log::warn!("removing old hook directory {}: {e}", path.display());
+            log::warn!("removing old run directory {}: {e}", path.display());
         }
     }
 }

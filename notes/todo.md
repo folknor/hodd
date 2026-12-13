@@ -126,11 +126,6 @@ Open laterals:
     restic until then.
   Whatever hodd covers, stock restic stays the disaster-recovery path: an independent
   implementation reading the repository is the proof the backups are good.
-- A per-run log file. `logging.rs` writes only to stderr, which Task Scheduler discards, so a
-  scheduled run's log lines (and the worker's) go nowhere. Proposal: the supervisor writes
-  `<run_dir>/hodd.log` (tee stderr, pipe the worker's stderr into it), with RFC 3339 times
-  and the run id on every line. Also emit an event for refusals that happen before status is
-  written (`no-start-after`, lock held, config load failure).
 - Distinct `hodd status` exit codes. Today a missing file, an unparsable file, a config
   error, and "too old" all exit 1, so a check script cannot tell "never ran" from "stale"
   from an unreadable report. Invalid CLI arguments already exit 2 through clap

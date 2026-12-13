@@ -34,8 +34,7 @@ param(
     [string]$TaskName = 'hodd backup',
     [string]$TaskPath = '\hodd\',
     # Overrides the runtime used to calculate the task limit only (at least the configured max-runtime).
-    [string]$MaxRuntime = '',
-    [string]$LogDirectory
+    [string]$MaxRuntime = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,17 +73,8 @@ $configFile = Get-Item -LiteralPath $Config -Force
 if ($configFile -isnot [System.IO.FileInfo]) { throw "config is not a file: $Config" }
 $Config = $configFile.FullName
 
-if ($LogDirectory) {
-    $LogDirectory = (Get-Item -LiteralPath $LogDirectory).FullName
-}
-
 function Invoke-ConfigProbe([string]$Label, [string[]]$Arguments) {
-    if ($LogDirectory) {
-        $prefix = Join-Path $LogDirectory "hodd-register-$Label"
-        & $Exe @Arguments 2> "$prefix.stderr.txt" | Tee-Object -FilePath "$prefix.stdout.txt"
-    } else {
-        & $Exe @Arguments
-    }
+    & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "hodd check-config $Label failed ($LASTEXITCODE)" }
 }
 
@@ -105,28 +95,9 @@ $limit = New-TimeSpan -Minutes $limitMinutes
 $configArgument = Quote-WindowsCommandLineArgument $Config
 # The same minutes go on the command line, so `backup` can refuse a config that outgrew them.
 $backupArguments = "backup --config $configArgument --task-time-limit-minutes $limitMinutes"
-if ($LogDirectory) {
-    $job = @{
-        exe = $Exe
-        arguments = $backupArguments
-        stdout = Join-Path $LogDirectory 'hodd-scheduled-backup.stdout.txt'
-        stderr = Join-Path $LogDirectory 'hodd-scheduled-backup.stderr.txt'
-    } | ConvertTo-Json -Compress
-    $command = @"
-`$ErrorActionPreference = 'Stop'
-`$job = @'
-$job
-'@ | ConvertFrom-Json
-`$process = Start-Process -FilePath `$job.exe -ArgumentList `$job.arguments -Wait -PassThru ``
-    -RedirectStandardOutput `$job.stdout -RedirectStandardError `$job.stderr
-exit `$process.ExitCode
-"@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') `
-        -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
-} else {
-    $action = New-ScheduledTaskAction -Execute $Exe -Argument $backupArguments
-}
+# hodd is the task's action itself: its log is the run's hodd.log in the state directory,
+# so no wrapper stands between Task Scheduler and the process it ends at the time limit.
+$action = New-ScheduledTaskAction -Execute $Exe -Argument $backupArguments
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount
 $settings = New-ScheduledTaskSettingsSet `

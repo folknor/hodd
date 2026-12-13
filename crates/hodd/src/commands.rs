@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::exit::Exit;
 
 pub fn dispatch(cli: Cli) -> Exit {
+    let verbosity = cli.verbose;
     let r = match cli.command {
         Command::Worker => return crate::worker::run(),
         Command::Backup {
@@ -34,6 +35,7 @@ pub fn dispatch(cli: Cli) -> Exit {
                         dry_run,
                         no_vss,
                         task_time_limit_minutes,
+                        verbosity,
                     },
                 ),
                 Err(e) => {

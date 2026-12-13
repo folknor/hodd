@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::Command;
 use std::process::ExitStatus;
 #[cfg(not(windows))]
-use std::process::{Child, ChildStdin, ChildStdout};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::time::{Duration, Instant};
 
 use crate::deadline::{Cutoff, Deadline};
@@ -27,7 +27,7 @@ use crate::deadline::{Cutoff, Deadline};
 #[cfg(windows)]
 use self::win::{Child, Group};
 #[cfg(windows)]
-use std::io::{PipeReader as ChildStdout, PipeWriter as ChildStdin};
+use std::io::{PipeReader as ChildStdout, PipeReader as ChildStderr, PipeWriter as ChildStdin};
 
 pub enum ChildStop {
     /// The supervision deadline passed; the bound that set it.
@@ -145,7 +145,7 @@ pub fn spawn_worker(exe: &Path, reap: &Reap) -> Result<ContainedChild, SpawnErro
         cmd.arg("worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         spawn_contained(&mut cmd, reap)
     }
 }
@@ -169,6 +169,11 @@ impl ContainedChild {
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
+    }
+
+    /// The worker's stderr, which the supervisor relays into the log.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// Kills the group, then the direct child, and waits for its exit within `reap`.
@@ -714,7 +719,6 @@ mod win {
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -740,6 +744,7 @@ mod win {
         process: OwnedHandle,
         pub(super) stdin: Option<PipeWriter>,
         pub(super) stdout: Option<PipeReader>,
+        pub(super) stderr: Option<PipeReader>,
     }
 
     impl AsHandle for Child {
@@ -831,8 +836,7 @@ mod win {
         // stream needs overlapped I/O.
         let (stdin_read, stdin) = io::pipe()?;
         let (stdout, stdout_write) = io::pipe()?;
-        // SAFETY: GetStdHandle borrows the process standard error handle.
-        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let (stderr, stderr_write) = io::pipe()?;
         let mut child = spawn_in_job(
             &application,
             command,
@@ -841,7 +845,7 @@ mod win {
             [
                 stdin_read.as_raw_handle(),
                 stdout_write.as_raw_handle(),
-                stderr,
+                stderr_write.as_raw_handle(),
             ],
         )
         .map_err(|error| {
@@ -849,6 +853,7 @@ mod win {
         })?;
         child.child.stdin = Some(stdin);
         child.child.stdout = Some(stdout);
+        child.child.stderr = Some(stderr);
         Ok(child)
     }
 
@@ -1220,6 +1225,7 @@ mod win {
                 process,
                 stdin: None,
                 stdout: None,
+                stderr: None,
             },
             group,
         })

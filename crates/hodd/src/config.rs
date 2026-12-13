@@ -405,6 +405,12 @@ impl Config {
             if hodd_vss::path::parse(&probe) == Err(hodd_vss::path::PathError::ReservedName) {
                 bail!("hook name `{}` is a reserved DOS device name", h.name);
             }
+            if crate::state::RunDir::reserves_hook_name(&h.name) {
+                bail!(
+                    "hook name `{}` is reserved: the run's own log uses it",
+                    h.name
+                );
+            }
             if hooks
                 .iter()
                 .any(|x: &Hook| x.name.eq_ignore_ascii_case(&h.name))
@@ -829,6 +835,8 @@ command = ["x"]
             );
         }
         assert!(config("sql", "console").is_ok());
+        assert!(config("sql", "HODD").is_err_and(|e| e.contains("run's own log")));
+        assert!(config("sql", "hodd-dump").is_ok());
         Ok(())
     }
 
