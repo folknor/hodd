@@ -308,18 +308,6 @@ failures (could not load parent tree, marked copy, no subtree, unrepaired tree i
 and producers never `warn!`, or the sink only counts); extend the rule's paths; a rule that
 `debug!` in those files does not take `display_log()`. (storage, repocore, pipeline)
 
-## HYG-031 - Hex encoding four times, and RunId parsing defines "ours"
-
-`hex::encode`/`decode_into`, `Id::to_hex` and `Id::shard_from_byte` (each re-implementing
-nibble-to-digit), and `RunId`'s own parser with its own table. `Id` parsing accepts upper case
-and `RunId` refuses it (deliberate, undocumented). hodd's journal, status, hooks and password
-code decide whether a temp file or run directory is hodd's own, and so deletable, by
-`parse::<RunId>().is_ok()`, which accepts any lowercase UUID-shaped name without checking the
-v4 version and variant bits that `random()` sets. Proposed: one `hex::encode_into`/
-`decode_into_lower`; check version and variant in `from_str`; one ownership helper (prefix
-plus id) instead of four sites. Enforce: textlint `DIGITS[` outside `hex.rs`; a test that a
-v1 or v7 UUID does not parse. (repocore)
-
 ## HYG-032 - Master key rules and types owned in several places
 
 Restic's validity rule (no part all zero) is implemented in `Key::validate` and again in
@@ -905,14 +893,6 @@ The 2026-12-13 design hunt adds: `KeyFile::generate` writes `username: None` as 
 None`, where restic fills both in; harmless, but a choice worth making deliberately
 (repo-storage). `Config.version` is stored and never needed after the version gate
 (binary-control).
-
-## HYG-060 - spawn_worker takes a reap bound only Unix uses
-
-`platform::spawn_worker(exe, reap)` discards `reap` on Windows (`_ = reap;`): `win::spawn_worker`
-creates the worker in its job at process creation and has no adopt step that could fail after
-the child started, so nothing is reaped there. The parameter exists for the Unix path, where
-`spawn_contained` reaps the child if adopting it into its process group fails. A cfg-shaped
-signature; it pairs with the unified-spawn proposal for `platform.rs` in `design.md`. (supervisor)
 
 ## HYG-092 - Exclude matching replaces ill-formed names lossily
 

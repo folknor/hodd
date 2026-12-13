@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -50,6 +51,66 @@ impl Env {
         let e = Self { dir };
         e.write_config("off", "")?;
         Ok(e)
+    }
+
+    fn initialized() -> Result<Self> {
+        static REPO: OnceLock<std::result::Result<FixtureFiles, String>> = OnceLock::new();
+        let e = Self::new()?;
+        let repo = REPO
+            .get_or_init(|| {
+                let result = (|| -> Result<_> {
+                    let seed = Self::new()?;
+                    let (code, err) = seed.hodd(&["init"])?;
+                    anyhow::ensure!(code == 0, "hodd init exited {code}: {err}");
+                    let mut files = FixtureFiles::default();
+                    files.capture(seed.dir.path(), Path::new("repo"))?;
+                    Ok(files)
+                })();
+                result.map_err(|err| format!("{err:#}"))
+            })
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("initial repository fixture: {err}"))?;
+        repo.materialize(e.dir.path())?;
+        Ok(e)
+    }
+
+    fn with_complete_backup() -> Result<Self> {
+        // Historical snapshots keep the seed's source paths. Tests that need
+        // parent reuse make both backups in the same Env.
+        static BACKUP: OnceLock<std::result::Result<FixtureFiles, String>> = OnceLock::new();
+        let e = Self::new()?;
+        let backup = BACKUP
+            .get_or_init(|| {
+                let result = (|| -> Result<_> {
+                    let seed = Self::initialized()?;
+                    let status = seed.backup()?;
+                    anyhow::ensure!(
+                        status["quality"] == "complete",
+                        "expected a complete backup: {status}"
+                    );
+                    let mut files = FixtureFiles::default();
+                    for path in [
+                        "repo",
+                        "state/.hodd-run.lock",
+                        "state/status.json",
+                        "state/runs.jsonl",
+                    ] {
+                        files.capture(seed.dir.path(), Path::new(path))?;
+                    }
+                    Ok(files)
+                })();
+                result.map_err(|err| format!("{err:#}"))
+            })
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("complete backup fixture: {err}"))?;
+        backup.materialize(e.dir.path())?;
+        Ok(e)
+    }
+
+    fn backup(&self) -> Result<Value> {
+        let (code, err) = self.hodd(&["backup"])?;
+        anyhow::ensure!(code == 0, "hodd backup exited {code}: {err}");
+        self.status()
     }
 
     fn path(&self, p: &str) -> PathBuf {
@@ -145,6 +206,39 @@ presets = ["pst"]
     }
 }
 
+// Keep the shared seeds in memory so the directories that built them are removed
+// by TestDir. Each test writes its own copy, including empty repository directories.
+#[derive(Default)]
+struct FixtureFiles {
+    directories: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl FixtureFiles {
+    fn capture(&mut self, root: &Path, path: &Path) -> Result<()> {
+        let source = root.join(path);
+        if source.is_dir() {
+            self.directories.push(path.to_owned());
+            for entry in fs::read_dir(source)? {
+                self.capture(root, &path.join(entry?.file_name()))?;
+            }
+        } else {
+            self.files.push((path.to_owned(), fs::read(source)?));
+        }
+        Ok(())
+    }
+
+    fn materialize(&self, root: &Path) -> Result<()> {
+        for path in &self.directories {
+            fs::create_dir_all(root.join(path))?;
+        }
+        for (path, bytes) in &self.files {
+            fs::write(root.join(path), bytes)?;
+        }
+        Ok(())
+    }
+}
+
 fn manifest_hook(bak: &Path) -> String {
     format!(
         r#"
@@ -221,7 +315,7 @@ on-failure = "abort"
 }
 
 #[test]
-fn full_cycle() -> Result<()> {
+fn missing_repository_and_status() -> Result<()> {
     let e = Env::new()?;
 
     // No status file yet: freshness cannot be judged -> 1, not stale.
@@ -238,10 +332,12 @@ fn full_cycle() -> Result<()> {
     assert_eq!(code, 30, "{err}");
     assert!(err.contains("no complete backup recorded"), "{err}");
     assert_eq!(e.hodd(&["status"])?.0, 0);
+    Ok(())
+}
 
-    let (code, err) = e.hodd(&["init"])?;
-    assert_eq!(code, 0, "{err}");
-
+#[test]
+fn manifest_artifact_is_committed() -> Result<()> {
+    let e = Env::initialized()?;
     // First run with a manifest hook: complete, artifact found in the committed tree.
     let hook = manifest_hook(&e.path("data/stage/db.bak"));
     fs::write(e.config(), fs::read_to_string(e.config())? + &hook)?;
@@ -254,21 +350,32 @@ fn full_cycle() -> Result<()> {
     assert!(s1["parent_id"].is_null());
     assert_eq!(s1["artifacts"][0]["in_snapshot"], true, "{s1}");
     assert_eq!(s1["hooks"][0]["ok"], true);
-    let snap1 = s1["snapshot_id"]
-        .as_str()
-        .context("expected a string")?
-        .to_string();
-    assert_eq!(s1["last_success"]["snapshot_id"], snap1.as_str());
+    let snap1 = s1["snapshot_id"].as_str().context("expected a string")?;
+    assert_eq!(s1["last_success"]["snapshot_id"], snap1);
     assert_eq!(s1["summary"]["error_count"], 0);
+    Ok(())
+}
 
-    // Second run: incremental against the first.
-    let (code, err) = e.hodd(&["backup"])?;
-    assert_eq!(code, 0, "{err}");
-    let s2 = e.status()?;
-    assert_eq!(s2["parent_id"], snap1.as_str());
+#[test]
+fn unchanged_backup_reuses_parent_files() -> Result<()> {
+    let e = Env::initialized()?;
+    let first = e.backup()?;
+    let snap1 = first["snapshot_id"].as_str().context("snapshot_id")?;
+    let s2 = e.backup()?;
+    assert_eq!(s2["parent_id"], snap1);
     assert_eq!(s2["summary"]["files_new"], 0, "{s2}");
+    assert_eq!(s2["summary"]["files_changed"], 0, "{s2}");
+    // Only a.txt and sub/b.txt should be reused. sub/c.pst is excluded.
+    assert_eq!(s2["summary"]["files_unmodified"], 2, "{s2}");
+    Ok(())
+}
 
-    // Snapshots carry the run tags; the excluded file is absent.
+#[test]
+fn snapshots_list_run_tags_and_host() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let s1 = e.status()?;
+    let s2 = e.backup()?;
+
     let out = hodd_command()
         .args(["snapshots", "--json", "--config"])
         .arg(e.config())
@@ -293,7 +400,12 @@ fn full_cycle() -> Result<()> {
         assert!(tags.contains(&expected_run_tag.as_str()));
         assert_eq!(s["hostname"], "testhost");
     }
+    Ok(())
+}
 
+#[test]
+fn reconciles_ghost_run_as_not_committed() -> Result<()> {
+    let e = Env::with_complete_backup()?;
     // A run killed hard leaves `started`; the next run reconciles it as `not`.
     fs::write(
         e.path("state/runs.jsonl"),
@@ -316,11 +428,20 @@ fn full_cycle() -> Result<()> {
             .len(),
         0
     );
+    Ok(())
+}
 
-    // status --max-age.
+#[test]
+fn status_reports_a_fresh_complete_backup() -> Result<()> {
+    let e = Env::with_complete_backup()?;
     assert_eq!(e.hodd(&["status", "--max-age", "1h"])?.0, 0);
     assert_eq!(e.hodd(&["status", "--json"])?.0, 0);
+    Ok(())
+}
 
+#[test]
+fn held_run_lock_preserves_status() -> Result<()> {
+    let e = Env::with_complete_backup()?;
     // Run lock held -> 11, and the status file is left alone.
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -329,16 +450,48 @@ fn full_cycle() -> Result<()> {
     let before = e.status()?;
     assert_eq!(e.hodd(&["backup"])?.0, 11);
     assert_eq!(e.status()?, before);
-    drop(lock);
+    Ok(())
+}
 
-    // Wrong password -> 12.
+#[test]
+fn maintenance_window_allowance_refusal_preserves_run_state() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    // A full day's allowance reaches the daily window at any UTC start time.
+    let config = fs::read_to_string(e.config())?.replace(
+        r#"max-runtime = "10m""#,
+        "max-runtime = \"24h\"\nno-start-after = \"04:00-07:00\"",
+    );
+    fs::write(e.config(), config)?;
+    let status = e.status()?;
+    let journal = e.journal()?;
+    let mut command = hodd_command();
+    command.env("TZ", "UTC");
+    let (code, err) = e.run(command, &["backup"], &[])?;
+    assert_eq!(code, 23, "{err}");
+    assert!(
+        err.contains("allowance reaches the maintenance window"),
+        "{err}"
+    );
+    assert_eq!(e.status()?, status);
+    assert_eq!(e.journal()?, journal);
+    Ok(())
+}
+
+#[test]
+fn wrong_repository_password_is_refused() -> Result<()> {
+    let e = Env::initialized()?;
     fs::write(e.path("pw"), b"wrong\n")?;
     assert_eq!(e.hodd(&["backup"])?.0, 12);
-    fs::write(e.path("pw"), b"secret\n")?;
+    Ok(())
+}
 
-    // VSS required cannot be met in M1 -> 22.
+#[test]
+fn required_vss_on_unix_can_be_overridden() -> Result<()> {
+    let e = Env::initialized()?;
     e.write_config("required", "")?;
-    assert_eq!(e.hodd(&["backup"])?.0, 22);
+    let (code, err) = e.hodd(&["backup"])?;
+    assert_eq!(code, 22, "{err}");
+    assert!(err.contains("VSS is only available on Windows"), "{err}");
     assert_eq!(e.hodd(&["backup", "--no-vss"])?.0, 0);
     Ok(())
 }

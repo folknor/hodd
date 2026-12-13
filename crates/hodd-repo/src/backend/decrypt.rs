@@ -990,8 +990,12 @@ impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {
 mod tests {
     use crate::{
         backend::scripted::{Call, Reply, ScriptedBackend},
-        crypto::aespoly1305::Key,
-        repofile::indexfile::{IndexFile, IndexId},
+        crypto::{NONCE_LEN, aespoly1305::Key},
+        repofile::{
+            configfile::{ConfigFile, RepositoryId},
+            indexfile::{IndexFile, IndexId},
+            keyfile::find_key,
+        },
     };
     use anyhow::Result;
 
@@ -1008,7 +1012,7 @@ mod tests {
     }
 
     /// A decrypt backend whose store serves `stored` for every full and partial read.
-    fn serving(stored: &[u8]) -> Result<DecryptBackend<Key>> {
+    fn serving(stored: &[u8], key: Key) -> DecryptBackend<Key> {
         let stored = Bytes::copy_from_slice(stored);
         let mock = ScriptedBackend::new(move |call| match *call {
             Call::Read(tpe, id, limit) => {
@@ -1020,12 +1024,86 @@ mod tests {
             )),
             _ => panic!("unexpected backend call: {call:?}"),
         });
-        Ok(DecryptBackend::with_write_settings(
-            Arc::new(mock),
-            Key::new()?,
-            Some(Level::DEFAULT),
-            false,
-        ))
+        DecryptBackend::with_write_settings(Arc::new(mock), key, Some(Level::DEFAULT), false)
+    }
+
+    const RESTIC_CONFIG: &[u8] = include_bytes!("../../tests/fixtures/restic-v2/config.bin");
+
+    fn restic_fixture_key() -> Result<Key> {
+        let data = Bytes::from_static(include_bytes!("../../tests/fixtures/restic-v2/key.bin"));
+        let id = hash(&data);
+        let size = u32::try_from(data.len())?;
+        let backend = ScriptedBackend::new(move |call| match *call {
+            Call::List(FileType::Key) => Ok(Reply::List(vec![(id, size)])),
+            Call::Read(FileType::Key, key_id, limit) if key_id == id && limit == size => {
+                Ok(Reply::Bytes(data.clone()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
+        let found = find_key(&backend, &"hodd-restic-fixture", RESTIC_CONFIG)?;
+        assert_eq!(*found.id, id);
+        Ok(found.key)
+    }
+
+    #[test]
+    fn opens_a_restic_key_and_config() -> Result<()> {
+        let key = restic_fixture_key()?;
+        let config: ConfigFile = serde_json::from_slice(&decrypt_file(&key, RESTIC_CONFIG)?)?;
+        assert_eq!(config.poly(), 0x002a_da07_b7f1_4555);
+        let parsed = RepoConfig::parse(&config)?;
+        assert_eq!(parsed.version(), 2);
+        assert_eq!(
+            parsed.id,
+            "6d070e3ec335e29315950e31e70d4b5a69f17ff55a969de3899f8c833645b07e"
+                .parse::<RepositoryId>()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_restic_indexes_and_packed_data() -> Result<()> {
+        let key = restic_fixture_key()?;
+        let compressed = b"restic fixture payload\n".repeat(1000);
+        for (index, pack, plain, uncompressed_length) in [
+            (
+                &include_bytes!("../../tests/fixtures/restic-v2/compressed-index.bin")[..],
+                &include_bytes!("../../tests/fixtures/restic-v2/compressed-pack.bin")[..],
+                compressed.as_slice(),
+                NonZeroU32::new(23_000),
+            ),
+            (
+                &include_bytes!("../../tests/fixtures/restic-v2/raw-index.bin")[..],
+                &include_bytes!("../../tests/fixtures/restic-v2/raw-pack.bin")[..],
+                &b"raw restic fixture\n"[..],
+                None,
+            ),
+        ] {
+            // Version 2 indexes use the whole-file compression marker. Pack blobs
+            // instead signal compression through the index's uncompressed length.
+            assert_eq!(key.decrypt_data(index)?.first(), Some(&2));
+            let index: IndexFile = serde_json::from_slice(&decrypt_file(&key, index)?)?;
+            let pack_id = hash(pack);
+            let entry = index
+                .packs
+                .iter()
+                .find(|entry| *entry.id == pack_id)
+                .ok_or_else(|| anyhow::anyhow!("fixture data pack is missing from index"))?;
+            let [blob] = entry.blobs.as_slice() else {
+                anyhow::bail!("expected exactly one data blob in the fixture pack");
+            };
+            assert_eq!(blob.tpe, crate::BlobType::Data);
+            assert_eq!(blob.location.uncompressed_length, uncompressed_length);
+
+            let backend = serving(pack, key.clone());
+            let decoded = backend.read_encrypted_partial(
+                BackendFile::Pack(blob.tpe),
+                &pack_id,
+                blob.location,
+                &blob.id,
+            )?;
+            assert_eq!(&*decoded, plain);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1294,10 +1372,7 @@ mod tests {
     fn read_encrypted_full_checks_the_file_id() -> Result<()> {
         let (be, data) = init(false)?;
         let stored = be.encrypt_file(data)?;
-        let be = DecryptBackend {
-            key: be.key,
-            ..serving(&stored)?
-        };
+        let be = serving(&stored, be.key);
         let id = hash(&stored);
 
         assert_eq!(
@@ -1328,10 +1403,7 @@ mod tests {
     fn read_encrypted_partial_checks_the_blob_id() -> Result<()> {
         let (be, data) = init(false)?;
         let (stored, _, uncompressed_length) = be.encrypt_data(data)?;
-        let be = DecryptBackend {
-            key: be.key,
-            ..serving(&stored)?
-        };
+        let be = serving(&stored, be.key);
         let location = BlobLocation {
             offset: 0,
             length: stored.len().try_into()?,
@@ -1368,24 +1440,25 @@ mod tests {
     }
 
     #[test]
-    fn verify_encrypt_file_no_test() -> Result<()> {
-        let (be, data) = init(false)?;
-        let mut data_encrypted = be.encrypt_file(data)?;
-        // modify some data
-        data_encrypted[5] = !data_encrypted[5];
-        // won't be detected
-        be.very_file(&data_encrypted, data)?;
-        Ok(())
-    }
+    fn verify_encrypt_file_rejects_damage_and_mismatch() -> Result<()> {
+        let (mut be, _) = init(true)?;
+        let data = br#"{"value":"original"}"#;
+        for compression in [None, Some(Level::DEFAULT)] {
+            be.zstd = compression;
+            let mut ciphertext = be.encrypt_file(data)?;
+            let marker = if compression.is_some() { 2 } else { b'{' };
+            assert_eq!(be.key().decrypt_data(&ciphertext)?.first(), Some(&marker));
 
-    #[test]
-    fn verify_encrypt_file_nok() -> Result<()> {
-        let (be, data) = init(true)?;
-        let mut data_encrypted = be.encrypt_file(data)?;
-        // modify some data
-        data_encrypted[5] = !data_encrypted[5];
-        // will be detected
-        assert!(be.very_file(&data_encrypted, data).is_err());
+            let err = be
+                .very_file(&ciphertext, br#"{"value":"different"}"#)
+                .unwrap_err();
+            assert!(err.is_code(ErrorCode::VerificationMismatch), "{err}");
+
+            ciphertext[NONCE_LEN as usize] ^= 1;
+            let err = be.very_file(&ciphertext, data).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Verification);
+            assert!(!err.is_code(ErrorCode::VerificationMismatch), "{err}");
+        }
         Ok(())
     }
 
@@ -1413,24 +1486,27 @@ mod tests {
     }
 
     #[test]
-    fn verify_encrypt_data_no_test() -> Result<()> {
-        let (be, data) = init(false)?;
-        let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
-        // modify some data
-        data_encrypted[0] = !data_encrypted[0];
-        // won't be detected
-        be.very_data(&data_encrypted, ul, data)?;
-        Ok(())
-    }
+    fn verify_encrypt_data_rejects_damage_and_mismatch() -> Result<()> {
+        let (mut be, _) = init(true)?;
+        let data = b"blob data";
+        let length = NonZeroU32::new(u32::try_from(data.len())?);
+        for (compression, expected_length) in [(None, None), (Some(Level::DEFAULT), length)] {
+            be.zstd = compression;
+            let (mut ciphertext, _, uncompressed_length) = be.encrypt_data(data)?;
+            assert_eq!(uncompressed_length, expected_length);
 
-    #[test]
-    fn verify_encrypt_data_nok() -> Result<()> {
-        let (be, data) = init(true)?;
-        let (mut data_encrypted, _, ul) = be.encrypt_data(data)?;
-        // modify some data
-        data_encrypted[5] = !data_encrypted[5];
-        // will be detected
-        assert!(be.very_data(&data_encrypted, ul, data).is_err());
+            let err = be
+                .very_data(&ciphertext, uncompressed_length, b"wrong data")
+                .unwrap_err();
+            assert!(err.is_code(ErrorCode::VerificationMismatch), "{err}");
+
+            ciphertext[NONCE_LEN as usize] ^= 1;
+            let err = be
+                .very_data(&ciphertext, uncompressed_length, data)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Verification);
+            assert!(!err.is_code(ErrorCode::VerificationMismatch), "{err}");
+        }
         Ok(())
     }
 }

@@ -297,9 +297,15 @@ fn timestamp(
 }
 
 fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node {
+    // A flattened mount has already been converted to Kind::Dir. Keep the
+    // existing link metadata policy for junctions and mounts left as links.
+    #[cfg(any(windows, test))]
+    let mount_link = matches!(st.kind, Kind::MountPoint { .. });
     #[cfg(any(windows, test))]
     for note in &st.win.notes {
-        notes.windows_metadata(original, note);
+        if !mount_link || matches!(note, WindowsMetadataNote::AccessDenied) {
+            notes.windows_metadata(original, note);
+        }
     }
     let name = original.file_name().unwrap_or(original.as_os_str());
     let mtime = timestamp(st.mtime, original, "mtime", notes);
@@ -321,6 +327,13 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     let mut node = Node::new_node(name, node_type, meta);
     // Encode Windows metadata in restic's node format (crate::winattrs).
     node.generic_attributes = st.win.attrs.to_generic();
+    #[cfg(any(windows, test))]
+    if mount_link {
+        node.meta.extended_attributes.clear();
+        _ = node
+            .generic_attributes
+            .remove(crate::winattrs::SECURITY_DESCRIPTOR);
+    }
     node
 }
 
@@ -356,11 +369,13 @@ impl<R: Resolver> ShadowWalk<R> {
 
     /// Lists and pushes a resolved directory and returns its entry when it has its own node.
     /// Hodd-repo synthesises volume roots. `at` is the parent directory and the name, for
-    /// a child read where its parent led.
+    /// a child read where its parent led. `expect` identifies the directory being listed,
+    /// which for a mount is a different object from the node described by `st`.
     fn dir(
         &mut self,
         original: PathBuf,
         st: Option<&Stat>,
+        expect: Option<FileId>,
         resolved: Resolved,
         is_root: bool,
         at: Option<(&sys::Dir, &std::ffi::OsStr)>,
@@ -376,22 +391,20 @@ impl<R: Resolver> ShadowWalk<R> {
             })
         };
         match resolved {
-            Resolved::Read(read) => {
-                match self.list(&read, &original, at, st.map(|st| st.id), is_root) {
-                    Err(e) => Some(failed(&original, e)),
-                    Ok(None) => None,
-                    Ok(Some((dir, names))) => {
-                        let item = emit(st);
-                        self.stack.push(Frame {
-                            original,
-                            read,
-                            dir,
-                            names: names.into_iter(),
-                        });
-                        item
-                    }
+            Resolved::Read(read) => match self.list(&read, &original, at, expect, is_root) {
+                Err(e) => Some(failed(&original, e)),
+                Ok(None) => None,
+                Ok(Some((dir, names))) => {
+                    let item = emit(st);
+                    self.stack.push(Frame {
+                        original,
+                        read,
+                        dir,
+                        names: names.into_iter(),
+                    });
+                    item
                 }
-            }
+            },
             Resolved::Blocked { reason, .. } => {
                 if is_root {
                     let e = RusticError::new(
@@ -466,6 +479,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 return self.dir(
                     original,
                     Some(st),
+                    Some(st.id),
                     Resolved::Read(read.to_path_buf()),
                     is_root,
                     at.map(|(d, e)| (d, e.name.as_os_str())),
@@ -527,7 +541,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 if let Some(resolved) =
                     crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
                 {
-                    return self.mount(original, st.clone(), resolved);
+                    return self.mount(original, st, resolved);
                 }
                 if *is_volume_mount {
                     self.shared.notes.warn(
@@ -603,10 +617,10 @@ impl<R: Resolver> ShadowWalk<R> {
     }
 
     #[cfg(any(windows, test))]
-    fn mount(&mut self, original: PathBuf, st: Stat, resolved: Resolved) -> Option<Item> {
-        let st = match &resolved {
+    fn mount(&mut self, original: PathBuf, st: &Stat, resolved: Resolved) -> Option<Item> {
+        let expect = match &resolved {
             Resolved::Read(read) => match self.stat(&original, read, None) {
-                Ok(st) if st.kind == Kind::Dir => st,
+                Ok(target) if target.kind == Kind::Dir => Some(target.id),
                 Ok(_) => {
                     return Some(failed(
                         &original,
@@ -619,10 +633,14 @@ impl<R: Resolver> ShadowWalk<R> {
                 }
                 Err(e) => return Some(failed(&original, e)),
             },
-            Resolved::Blocked { .. } => st.blocked_mount(),
-            Resolved::Outside => st,
+            // ShadowMap reports Outside only when no source root matches. An unplanned
+            // mount under a mapped root resolves to the same read path and stays a link.
+            Resolved::Blocked { .. } | Resolved::Outside => None,
         };
-        self.dir(original, Some(&st), resolved, false, None)
+        // Both crossed and blocked mounts restore as ordinary directories. The target
+        // stat supplies only the identity check for listing the mapped directory.
+        let st = st.clone().blocked_mount();
+        self.dir(original, Some(&st), expect, resolved, false, None)
     }
 
     fn root(&mut self, original: PathBuf) -> Option<Item> {
@@ -647,11 +665,11 @@ impl<R: Resolver> ShadowWalk<R> {
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
             // volume roots get no metadata of their own.
-            return self.dir(original, None, resolved, true, None);
+            return self.dir(original, None, None, resolved, true, None);
         }
         match resolved {
             Resolved::Read(read) => self.visit(original, &read, None, true),
-            resolved => self.dir(original, None, resolved, true, None),
+            resolved => self.dir(original, None, None, resolved, true, None),
         }
     }
 }
@@ -669,12 +687,19 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                             Path::new(name).components().next(),
                             Some(Component::Normal(component)) if component == name.as_os_str()
                         ) {
+                            // Report a diagnostic child under this parent. Joining the raw
+                            // name could replace the parent or name an unrelated entry.
+                            let invalid = frame
+                                .original
+                                .join(format!("<invalid entry {:02x?}>", name.as_encoded_bytes()));
                             return Some(failed(
-                                &frame.original,
+                                &invalid,
                                 io_error(
-                                    &frame.original,
+                                    &invalid,
                                     "validate directory entry",
-                                    io::Error::other("expected a single filename component"),
+                                    io::Error::other(format!(
+                                        "expected a single filename component, got {name:?}"
+                                    )),
                                 ),
                             ));
                         }
@@ -836,6 +861,11 @@ mod tests {
                 is_volume_mount,
                 recall: false,
             };
+            st.win.attrs.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
+            st.win.attrs.creation_time = Some(123);
+            st.win.attrs.security_descriptor = Some(vec![1, 2, 3]);
+            st.win.eas.push(("mount-ea".into(), vec![4, 5, 6]));
+
             let (source, notes) = recorded_source(MountResolver(resolution))?;
             let mut walk = source.entries();
             let Some(Err(error)) = walk.visit_stat(original.clone(), &mount, None, true, &st)
@@ -852,6 +882,41 @@ mod tests {
             let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
             assert_eq!(entry.path, original);
             assert_eq!(entry.node.node_type, expected);
+            if expected == NodeType::Dir {
+                let mut directory_attrs = st.win.attrs.clone();
+                directory_attrs.file_attributes = Some(0x10);
+                let expected_attrs = directory_attrs.to_generic();
+                for (key, value) in &expected_attrs {
+                    assert_eq!(
+                        entry.node.generic_attributes.get(key).map(|raw| raw.get()),
+                        Some(value.get()),
+                        "{key}"
+                    );
+                }
+                assert_eq!(entry.node.generic_attributes.len(), expected_attrs.len());
+                assert_eq!(entry.node.meta.extended_attributes.len(), 1);
+                let ea = &entry.node.meta.extended_attributes[0];
+                assert_eq!(ea.name, "mount-ea");
+                assert_eq!(ea.value.as_deref(), Some([4, 5, 6].as_slice()));
+                assert_eq!(entry.node.meta.inode, st.id.inode());
+                assert_eq!(entry.node.meta.device_id, st.id.volume);
+                assert_eq!(
+                    entry.node.meta.mtime,
+                    timestamp(st.mtime, &original, "mtime", &source.shared.notes)
+                );
+                assert_eq!(
+                    entry.node.meta.ctime,
+                    timestamp(st.ctime, &original, "ctime", &source.shared.notes)
+                );
+            } else {
+                assert!(entry.node.meta.extended_attributes.is_empty());
+                assert!(
+                    !entry
+                        .node
+                        .generic_attributes
+                        .contains_key(crate::winattrs::SECURITY_DESCRIPTOR)
+                );
+            }
             if crosses {
                 let child = next_entry(walk.next())?;
                 assert_eq!(child.path, original.join("file"));
@@ -916,6 +981,43 @@ mod tests {
         assert_eq!(next_entry(walk.next())?.path, original.join("file"));
         assert!(walk.next().is_none());
         assert_eq!(notes.of(WalkNoteKind::BlockedMount).len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_directory_entry_is_reported_below_its_parent() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let read = fixture.path().to_path_buf();
+        std::fs::write(read.join("valid"), b"content")?;
+        let original = PathBuf::from("/original/dir");
+        let (source, _) = recorded_source(crate::LiveResolver)?;
+        let mut walk = source.entries();
+        let dir = sys::open_dir(&read, None)?;
+        walk.stack.push(Frame {
+            original: original.clone(),
+            read,
+            dir,
+            names: vec![
+                sys::Entry {
+                    name: "/elsewhere".into(),
+                    recall_on_open: false,
+                },
+                sys::Entry {
+                    name: "valid".into(),
+                    recall_on_open: false,
+                },
+            ]
+            .into_iter(),
+        });
+
+        let Some(Err(error)) = walk.next() else {
+            anyhow::bail!("the malformed child must be an error entry");
+        };
+        assert_eq!(error.path.parent(), Some(original.as_path()));
+        assert!(error.error.display_log().contains("/elsewhere"));
+        assert_eq!(next_entry(walk.next())?.path, original.join("valid"));
+        assert!(walk.next().is_none());
         Ok(())
     }
 

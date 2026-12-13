@@ -420,6 +420,115 @@ fn derive_test_config(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn status_command_fixture() -> Result<(hodd_test_fixture::TestDir, PathBuf, PathBuf)> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source)?;
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state)?;
+        let config = dir.path().join("hodd.toml");
+        let text = format!(
+            concat!(
+                "version = 1\n\n",
+                "[repository]\n",
+                "url = 'local:repo'\n",
+                "password-file = 'password'\n",
+                "host = 'test'\n\n",
+                "[backup]\n",
+                "paths = [{:?}]\n",
+                "state-dir = 'state'\n",
+            ),
+            source.display().to_string()
+        );
+        std::fs::write(&config, text)?;
+        Ok((dir, config, state.join("status.json")))
+    }
+
+    fn run_status_command(path: &Path, max_age: Option<SignedDuration>) -> Exit {
+        dispatch(
+            Cli {
+                verbose: 0,
+                command: Command::Status {
+                    config: crate::cli::ConfigArg {
+                        config: path.to_path_buf(),
+                    },
+                    json: false,
+                    max_age,
+                },
+            },
+            crate::worker::seams::Seams::default(),
+        )
+    }
+
+    #[test]
+    fn status_command_exits_fatal_for_status_version_mismatch() -> Result<()> {
+        let (_dir, config, status_file) = status_command_fixture()?;
+        std::fs::write(
+            &status_file,
+            format!(r#"{{"version":{}}}"#, crate::status::STATUS_VERSION + 1),
+        )?;
+        assert_eq!(
+            run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
+            Exit::Fatal.code()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_command_exits_fatal_for_malformed_last_success_time() -> Result<()> {
+        let (_dir, config, status_file) = status_command_fixture()?;
+        let mut status = crate::status::Status::new(
+            Some("test".into()),
+            "run".into(),
+            "started".into(),
+            "finished".into(),
+            0,
+            crate::status::Commit::Committed,
+        );
+        status.last_success = Some(crate::status::LastSuccess {
+            time: "not-a-time".into(),
+            snapshot_id: Some("snapshot".into()),
+        });
+        std::fs::write(&status_file, serde_json::to_vec(&status)?)?;
+        assert_eq!(
+            run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
+            Exit::Fatal.code()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the max-age check compares against the real wall clock"
+    )]
+    fn status_max_age_accepts_a_recent_partial_run_with_a_prior_complete_success() -> Result<()> {
+        let (_dir, config, status_file) = status_command_fixture()?;
+        let last_success_time = hodd_repo::jiff::Timestamp::now().to_string();
+        std::thread::sleep(Duration::from_millis(2));
+        let partial_time = hodd_repo::jiff::Timestamp::now().to_string();
+        let mut status = crate::status::Status::new(
+            Some("test".into()),
+            "recent-partial".into(),
+            partial_time.clone(),
+            partial_time,
+            3,
+            crate::status::Commit::Committed,
+        );
+        status.quality = Some(crate::journal::Quality::Partial);
+        status.last_success = Some(crate::status::LastSuccess {
+            time: last_success_time,
+            snapshot_id: Some("older-complete".into()),
+        });
+        std::fs::write(&status_file, serde_json::to_vec(&status)?)?;
+        assert_eq!(
+            run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
+            Exit::Ok.code()
+        );
+        Ok(())
+    }
 
     #[test]
     fn freshness_covers_every_branch() -> Result<()> {

@@ -13,11 +13,12 @@ mod fixture;
 mod storage;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::{self, Cursor, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 
@@ -25,9 +26,10 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 
 use crate::{
-    BackupOptions, BlobId, BlobType, ConfigOptions, Credentials, ErrorKind, FileType, KeyOptions,
-    OpenStatus, ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
-    Repository, RepositoryBackends, RepositoryOptions, RusticError, SnapshotOptions,
+    BackupOptions, BlobId, BlobType, ConfigOptions, Credentials, ErrorKind, FileType, Id,
+    KeyOptions, OpenStatus, ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError,
+    ReadSourceOpen, Repository, RepositoryBackends, RepositoryOptions, RusticError,
+    SnapshotOptions,
     archiver::{tree::TreeType, tree_archiver::TreeItem},
     backend::decrypt::DecryptBackend,
     blob::packer::{Cancel, PackSizer, Packer},
@@ -40,7 +42,10 @@ use crate::{
     repofile::{RepoConfig, snapshotfile::SnapshotFile},
 };
 
-use self::{fixture::Fixture, storage::Store};
+use self::{
+    fixture::Fixture,
+    storage::{PackWrite, Store},
+};
 
 /// Cases accepted by the verifier.
 pub const CASES: &[&str] = &[
@@ -90,6 +95,7 @@ enum Event {
     FilePanicInjected,
     SecondRead,
     HeadReleased,
+    PackWriteGateTimedOut,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +103,9 @@ struct State {
     handoffs: Vec<Handoff>,
     events: BTreeSet<Event>,
     data_writes_after_walk: Vec<bool>,
+    pack_writes: Vec<PackWrite>,
+    source_pulls: Vec<(ThreadId, Instant)>,
+    stop_seen: HashMap<ThreadId, Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -136,6 +145,12 @@ impl Probe {
 }
 
 impl Observer for Probe {
+    fn cancel_observed(&self, at: Instant) {
+        self.update(|state| {
+            _ = state.stop_seen.entry(thread::current().id()).or_insert(at);
+        });
+    }
+
     fn tree_item(&self, item: &TreeItem) {
         let event = match item {
             TreeType::NewTree((path, ..)) => Handoff::Enter(path.clone()),
@@ -265,6 +280,7 @@ impl Read for Reader {
                         .probe
                         .wait(|state| !state.data_writes_after_walk.is_empty()) =>
                 {
+                    self.probe.mark(Event::PackWriteGateTimedOut);
                     return Err(io::Error::other("full pack did not reach the writer"));
                 }
                 _ => {}
@@ -301,6 +317,10 @@ impl ReadSource for Source {
         let (fault, opens, probe) = (self.fault, Arc::clone(&self.opens), Arc::clone(&self.probe));
         let mut file = 0;
         Box::new(self.entries.clone().into_iter().map(move |entry| {
+            if fault == Fault::PackWrite {
+                let pull = (thread::current().id(), Instant::now());
+                probe.update(|state| state.source_pulls.push(pull));
+            }
             let mut path = entry.path;
             let open = entry.content.map(|bytes| {
                 if fault == Fault::FatalSource && file == 0 {
@@ -406,6 +426,11 @@ impl Harness {
         }));
         // Disarm before inspecting the outcome, so no path leaves the store armed.
         self.store.disarm();
+        // A read error can be skipped by the archiver. Report the gate failure first.
+        ensure!(
+            !source.probe.saw(Event::PackWriteGateTimedOut),
+            "timed out waiting for the first full pack to reach the writer"
+        );
         match outcome {
             Ok(Ok((snapshot, _))) => {
                 check_diagnostics(source, &snapshot, &diagnostics)?;
@@ -450,7 +475,54 @@ impl Harness {
         Ok(())
     }
 
+    fn check_packs(&self, probe: &Probe, before: BTreeSet<Id>, fault: Fault) -> Result<()> {
+        let expected = probe.update(|state| -> Result<_> {
+            let writes = &state.pack_writes;
+            let valid = match fault {
+                Fault::PackWrite | Fault::FinalWrite | Fault::WriterPanic => {
+                    matches!(writes.as_slice(), [write] if write.kind == BlobType::Data && !write.published)
+                }
+                Fault::FilePanic => {
+                    // The panicking head holds its slot. At most the other two readers
+                    // can contribute one 16 KiB file each, enough for one full data
+                    // pack. Ordered handoff prevents them from completing a tree.
+                    writes.is_empty()
+                        || matches!(writes.as_slice(), [write] if write.kind == BlobType::Data && write.published)
+                }
+                _ => writes.is_empty(),
+            };
+            ensure!(
+                valid,
+                "unexpected pack write attempts after {fault:?}: {writes:?}"
+            );
+            let mut expected = before;
+            expected.extend(
+                writes
+                    .iter()
+                    .filter(|write| write.published)
+                    .map(|write| write.id),
+            );
+            Ok(expected)
+        })?;
+        let actual = self.pack_inventory()?;
+        ensure!(
+            actual == expected,
+            "unexpected pack inventory after {fault:?}: expected {expected:?}, found {actual:?}"
+        );
+        Ok(())
+    }
+
+    fn pack_inventory(&self) -> Result<BTreeSet<Id>> {
+        Ok(self
+            .store
+            .list_with_size(FileType::Pack)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn drop_packer(&self, files: &[Bytes], fail: bool) -> Result<()> {
+        let before = self.pack_inventory()?;
         let cancel = Cancel::default();
         let indexer = Indexer::new(self.backend.clone()).into_shared();
         let packer = Packer::new(
@@ -462,9 +534,8 @@ impl Harness {
             widths().compressors(BlobType::Data),
         );
         let probe = Arc::<Probe>::default();
-        if fail {
-            self.store.arm(Fault::PackWrite, Arc::clone(&probe));
-        }
+        let fault = if fail { Fault::PackWrite } else { Fault::None };
+        self.store.arm(fault, Arc::clone(&probe));
         for bytes in files {
             let id = BlobId::from(hash(bytes));
             if packer.add(bytes.clone(), id).is_err() {
@@ -472,18 +543,11 @@ impl Harness {
                 break;
             }
         }
-        if fail {
-            ensure!(
-                probe.wait(|state| !state.data_writes_after_walk.is_empty()),
-                "drop case never reached the pack writer"
-            );
-        }
+        let reached_writer = !fail || probe.wait(|state| !state.data_writes_after_walk.is_empty());
         drop(packer);
         self.store.disarm();
-        ensure!(
-            self.store.list_with_size(FileType::Pack)?.is_empty(),
-            "drop published a pack"
-        );
+        ensure!(reached_writer, "drop case never reached the pack writer");
+        self.check_packs(&probe, before, fault)?;
         if fail {
             ensure!(cancel.is_set(), "dropped packer lost the write failure");
             record_secondary_failure(&cancel);
@@ -551,13 +615,15 @@ pub fn run_case(case: &str, work: &Path) -> Result<()> {
         check_threads(&baseline)?;
     }
     let source = fixture.source(fault);
+    let before = harness.pack_inventory()?;
     let outcome = harness.archive(&source, None)?;
     check_threads(&baseline)?;
     check_gates(&source.probe, fault)?;
     match outcome {
         Err(failure) => {
-            check_failure(fault, &source, &failure, count)?;
+            check_failure(fault, &source, &failure)?;
             harness.no_snapshot()?;
+            harness.check_packs(&source.probe, before, fault)?;
             _ = back_up_clean(&fixture, &harness, &BTreeSet::new())?;
         }
         Ok(snapshot) => {
@@ -594,12 +660,7 @@ fn check_gates(probe: &Probe, fault: Fault) -> Result<()> {
     })
 }
 
-fn check_failure(
-    fault: Fault,
-    source: &Source,
-    failure: &ArchiveFailure,
-    count: usize,
-) -> Result<()> {
+fn check_failure(fault: Fault, source: &Source, failure: &ArchiveFailure) -> Result<()> {
     let expected_error = match fault {
         Fault::PackWrite | Fault::FinalWrite => Some((ErrorKind::Backend, PACK_FAILURE)),
         Fault::FatalSource => Some((ErrorKind::InvalidInput, "has no parent directory")),
@@ -618,15 +679,28 @@ fn check_failure(
             "unexpected backup error: {err}"
         );
         if fault == Fault::PackWrite {
-            ensure!(
-                source
-                    .opens
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len()
-                    < count,
-                "backup opened all files after the first full pack write failed"
-            );
+            source.probe.update(|state| -> Result<()> {
+                let first_stop = state
+                    .stop_seen
+                    .values()
+                    .min()
+                    .context("stop was never observed")?;
+                let mut raced = 0;
+                for (thread, pull) in &state.source_pulls {
+                    ensure!(
+                        state.stop_seen.get(thread).is_none_or(|stop| pull <= stop),
+                        "a source reader pulled another entry after observing the stop"
+                    );
+                    raced += usize::from(pull > first_stop);
+                }
+                // The ordered map serializes input pulls. At most one can be
+                // between its stop check and next() when another thread sees the stop.
+                ensure!(
+                    raced <= 1,
+                    "source pulled {raced} entries after the stop was observed"
+                );
+                Ok(())
+            })?;
         }
     } else {
         ensure!(
@@ -724,6 +798,6 @@ fn check_threads(baseline: &BTreeSet<std::ffi::OsString>) -> Result<()> {
             "pipeline left live threads: {:?}",
             current.difference(baseline)
         );
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }

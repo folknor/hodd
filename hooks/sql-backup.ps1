@@ -28,7 +28,7 @@
 # this script, so a fixed per-command limit could cancel a valid long backup without matching
 # the total hook budget. A hard-killed hook still cannot cancel SQL Server's request.
 
-#Requires -Version 7.1
+#Requires -Version 7.2
 [CmdletBinding()]
 param(
     [string]$Instance = '.',

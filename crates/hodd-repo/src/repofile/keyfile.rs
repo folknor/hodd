@@ -741,19 +741,48 @@ mod tests {
 
     #[test]
     fn a_stray_key_before_the_right_one_is_passed_over() -> anyhow::Result<()> {
-        let r = repo()?;
-        // two strays the password opens, holding other master keys, and the real key
-        _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
-        _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
-        let good = store(&r.be, &keyfile(&r.master, "pw")?);
-        let found = find_key(&r.be, &"pw", &r.config).unwrap();
+        let master = Key::new()?;
+        let config = master.encrypt_data(b"{}")?;
+        let mut listing = Vec::new();
+        let mut files = std::collections::HashMap::new();
+        for key in [Key::new()?, Key::new()?, master] {
+            let data = Bytes::from(serde_json::to_vec(&keyfile(&key, "pw")?)?);
+            let id = hash(&data);
+            listing.push((id, u32::try_from(data.len())?));
+            _ = files.insert(id, data);
+        }
+        let [(first, _), (second, _), (good, _)] = listing.as_slice() else {
+            unreachable!();
+        };
+        let (first, second, good) = (*first, *second, *good);
+        let be = ScriptedBackend::new(move |call| match *call {
+            Call::List(FileType::Key) => Ok(Reply::List(listing.clone())),
+            Call::Read(FileType::Key, id, limit) => {
+                let data = &files[&id];
+                crate::check_at_most(FileType::Key, &id, data.len() as u64, limit)?;
+                Ok(Reply::Bytes(data.clone()))
+            }
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(4);
+
+        let found = find_key(&be, &"pw", &config)?;
         assert_eq!(*found.id, good);
-        assert!(found.key.decrypt_data(&r.config).is_ok());
-        // exactly the strays listed before the good key are reported
-        let listed = r.be.list(FileType::Key).unwrap();
-        let before: Vec<Id> = listed.into_iter().take_while(|id| *id != good).collect();
-        let passed: Vec<Id> = found.passed_over.iter().map(|(id, _)| *id).collect();
-        assert_eq!(passed, before);
+        assert_eq!(found.key.decrypt_data(&config)?, b"{}");
+        assert_eq!(
+            found
+                .passed_over
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+        for (_, problem) in &found.passed_over {
+            assert!(
+                problem.contains("the config does not authenticate"),
+                "{problem}"
+            );
+        }
         Ok(())
     }
 

@@ -644,9 +644,17 @@ fn stat_full(
         attrs
     };
     win.attrs.file_attributes = Some(recorded);
+    // A mount can be emitted as a directory. Read its metadata through the same
+    // no-follow handle used for its stat. SD and EA reads on this kind of handle
+    // still need runtime verification on Windows.
     let with_sd = matches!(
         st.kind,
-        Kind::File | Kind::FilterFile(_) | Kind::Dir | Kind::OpaqueDir(_) | Kind::MetadataOnly(_)
+        Kind::File
+            | Kind::FilterFile(_)
+            | Kind::Dir
+            | Kind::OpaqueDir(_)
+            | Kind::MetadataOnly(_)
+            | Kind::MountPoint { recall: false, .. }
     );
     if with_sd && access != SdAccess::None {
         let info = if access == SdAccess::High {

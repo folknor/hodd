@@ -181,18 +181,17 @@ fn local_backend(path: &Path) -> Result<LocalBackend> {
     Ok(LocalBackend::new(path))
 }
 
-/// A colon before the first path separator introduces a scheme, except in an
-/// absolute Windows drive path. `local:` explicitly accepts any path.
+/// A colon before the first path separator introduces a scheme, except in a
+/// Windows drive path. `local:` explicitly accepts any path.
 fn local_path(url: &str) -> Result<&str> {
     if let Some(path) = url.strip_prefix("local:") {
         return Ok(path);
     }
     let first = url.split(['/', '\\']).next().unwrap_or_default();
-    if let Some((scheme, _)) = first.split_once(':') {
-        let drive = matches!(url.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
-        if !drive {
-            return Err(anyhow!("unsupported repository scheme {scheme:?}"));
-        }
+    if let Some((scheme, _)) = first.split_once(':')
+        && !hodd_vss::path::has_drive_prefix(url.as_bytes())
+    {
+        return Err(anyhow!("unsupported repository scheme {scheme:?}"));
     }
     Ok(url)
 }
@@ -264,6 +263,8 @@ mod tests {
     fn local_repository_paths() -> Result<()> {
         for path in [
             "repo",
+            r"C:repo",
+            "C:",
             r"C:\repo",
             "C:/repo",
             r"\\server\share\repo",

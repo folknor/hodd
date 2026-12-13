@@ -445,6 +445,28 @@ mod tests {
     use super::*;
     use crate::state::StateDir;
 
+    fn directory_names(dir: &Path) -> Result<Vec<String>> {
+        let mut names = std::fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Sorted names of the state files a journal test leaves, plus any extras.
+    fn state_names(dir: &Path, extra: &[&str]) -> Vec<String> {
+        let state = StateDir::new(dir.into());
+        let name = |p: PathBuf| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let mut names = vec![name(state.lock_file()), name(state.journal())];
+        names.extend(extra.iter().map(|s| (*s).to_string()));
+        names.sort();
+        names
+    }
+
     #[test]
     fn last_line_wins_and_torn_lines_skipped() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
@@ -501,6 +523,7 @@ mod tests {
             .path()
             .join(format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef"));
         std::fs::write(&leftover, b"x")?;
+        std::fs::write(d.path().join("operator-note.txt"), b"keep")?;
         let mut lock =
             crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
         let mut j = Journal::new(&mut lock);
@@ -536,7 +559,10 @@ mod tests {
         let text = std::fs::read_to_string(&p)?;
         assert!(text.starts_with("{\"repository\":\"repo-a\"}\n"), "{text}");
         assert!(!leftover.exists());
-        assert_eq!(std::fs::read_dir(d.path())?.count(), 2);
+        assert_eq!(
+            directory_names(d.path())?,
+            state_names(d.path(), &["operator-note.txt"])
+        );
         Ok(())
     }
 
@@ -589,7 +615,7 @@ mod tests {
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
         assert_eq!(ids, ["before", "after"]);
         assert_eq!(read.warnings.len(), 1);
-        assert_eq!(std::fs::read_dir(d.path())?.count(), 2);
+        assert_eq!(directory_names(d.path())?, state_names(d.path(), &[]));
         Ok(())
     }
 

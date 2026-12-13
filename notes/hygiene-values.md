@@ -20,23 +20,6 @@ reports are in git history (`notes/hunt-*.md`). Sibling documents: `hygiene-poli
    inline instead.
 ```
 
-## VAL-042 - Design docs: intent questions the code cannot answer
-
-Still open, waiting on the owner:
-- Whether the block-mount, contention and msdb Windows tests are still planned. The docs
-  describe only current coverage.
-- The `tests/windows.rs` header mentions a SQL host fixture, but no SQL test exists.
-
-(vss-tooling, hodd-source, wave-2 docs pass)
-
-The 2026-12-12 hunt confirms the second point: `tests/windows.rs`'s header still mentions a
-SQL fixture it does not have. (vss)
-
-**Rec:** the msdb question is answered (the Windows workflow's SQL job, `-f sql=true`, found
-no msdb history for hodd's non-component snapshot and is recorded in `todo.md`), and SQL
-coverage now lives in `scripts/windows-sql.ps1`. Reword the header to point there and close
-this entry.
-
 ## VAL-106 - A filter-backed file whose read length differs from its stat is only a warning
 
 A stat size that differs from the bytes read reaches status as the sampled "files changed

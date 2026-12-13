@@ -1051,11 +1051,16 @@ mod tests {
                     .replace('*', "candidate")
                     .replace('/', "\\");
                 let path = Path::new(&sample);
+                let matches = s.matching(path);
                 assert!(
-                    s.matching(path).contains(entry),
-                    "{name}: {pattern} missed {sample}"
+                    matches.contains(entry),
+                    "{name}: generated probe {sample:?} did not exercise {pattern:?}"
                 );
-                assert!(s.is_excluded(path), "{name}: {pattern} missed {sample}");
+                assert_eq!(
+                    s.is_excluded(path),
+                    !matches.is_empty(),
+                    "{name}: indexed and unindexed matching disagree for {sample:?}"
+                );
             }
         }
         Ok(())
@@ -1146,7 +1151,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod glob_compatibility {
+mod glob_regression {
     use super::*;
 
     const PATHS: &[&str] = &[
@@ -1378,7 +1383,7 @@ mod glob_compatibility {
     ];
 
     #[test]
-    fn globset_compatibility() -> anyhow::Result<()> {
+    fn captured_glob_regression_snapshot() -> anyhow::Result<()> {
         for &(pattern, expected) in CASES {
             // Exercise matching independently of the user glob validation.
             let compiled = ExcludeSet::compile(&ExcludeRules {
@@ -1403,6 +1408,36 @@ mod glob_compatibility {
                     "{pattern:?} against {path:?}",
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn globs_fold_ascii_and_count_utf8_bytes() -> anyhow::Result<()> {
+        for (pattern, path, expected) in [
+            (r"C:\Data\Report.TXT", "c:/dAtA/report.txt", true),
+            ("caf\u{e9}.txt", "nested/CAF\u{e9}.TXT", true),
+            ("caf\u{e9}.txt", "nested/CAF\u{c9}.TXT", false),
+            ("?.txt", "\u{e9}.txt", false),
+            ("??.txt", "\u{e9}.txt", true),
+            ("[\u{e9}].txt", "\u{e9}.txt", false),
+            ("[\u{e9}][\u{e9}].txt", "\u{e9}.txt", true),
+            ("[\u{e9}][\u{e9}].txt", "\u{c9}.txt", false),
+        ] {
+            let set = ExcludeSet::compile(&ExcludeRules {
+                globs: vec![pattern.into()],
+                ..ExcludeRules::default()
+            })?;
+            assert_eq!(
+                set.is_excluded(Path::new(path)),
+                expected,
+                "{pattern:?} against {path:?}"
+            );
+            assert_eq!(
+                !set.matching(path).is_empty(),
+                expected,
+                "{pattern:?} against {path:?}"
+            );
         }
         Ok(())
     }

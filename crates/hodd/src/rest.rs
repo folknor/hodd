@@ -1320,8 +1320,12 @@ impl WriteBackend for RestBackend {
     ///   files are read back, since rest-server may acknowledge an upload whose name is
     ///   already taken; only different bytes fail (a failed readback is logged, the
     ///   acknowledgement stands).
-    /// * Any attempt answered 5xx: the error stands even if the bytes are now readable,
-    ///   since rest-server answers 500 when it stored the file but could not sync it.
+    ///   This holds after an earlier 5xx too: rest-server syncs a file before its 2xx,
+    ///   and in append-only mode answers 403 for a name already taken, so a later 2xx
+    ///   means that attempt wrote and synced the file, and the readback checks its bytes.
+    /// * The sequence ends in error after any attempt answered 5xx: the error stands even
+    ///   if the bytes are now readable, since rest-server answers 500 when it stored the
+    ///   file but could not sync it.
     /// * Otherwise (lost replies, then 403 or no answer): the stored bytes decide. Over
     ///   REST this proves the file is visible; whether the server synced it after a lost
     ///   reply cannot be asked.
@@ -1585,16 +1589,24 @@ mod tests {
         assert!(!permanent_status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
-    /// One-shot HTTP server answering every request with `status`; reports request lines
-    /// and headers.
+    /// Answers every request with `status` and reports request lines and headers.
     fn server(status: &'static str) -> (String, mpsc::Receiver<Vec<String>>) {
-        serve(format!(
-            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        ))
+        serve(response(status, ""))
     }
 
-    /// One-shot HTTP server answering every request with the raw `reply`.
+    fn response(status: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n{body}")
+    }
+
+    /// Answers every request with the raw `reply`.
     fn serve(reply: String) -> (String, mpsc::Receiver<Vec<String>>) {
+        serve_with(move |_| Some(reply.clone()))
+    }
+
+    /// Chooses a reply from the request line. A missing reply closes the connection.
+    fn serve_with(
+        mut reply_to: impl FnMut(&str) -> Option<String> + Send + 'static,
+    ) -> (String, mpsc::Receiver<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
         let addr = listener.local_addr().expect("the bound address");
         let (tx, rx) = mpsc::channel();
@@ -1619,8 +1631,16 @@ mod tests {
                     .find_map(|h| h.strip_prefix("content-length: "))
                     .map_or(0, |l| l.parse().expect("a numeric content-length"));
                 _ = std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink());
+                let Some(request) = lines.first() else {
+                    continue;
+                };
+                let reply = reply_to(request);
+                // Record the request before writing the reply or closing the connection,
+                // so callers can count requests as soon as the backend call returns.
                 _ = tx.send(lines);
-                _ = stream.write_all(reply.as_bytes());
+                if let Some(reply) = reply {
+                    _ = stream.write_all(reply.as_bytes());
+                }
             }
         });
         (format!("http://{addr}/repo/"), rx)
@@ -1977,41 +1997,94 @@ mod tests {
         Ok(())
     }
 
-    /// Publishes `abcd` to a server answering every request with `reply` (so the POST
-    /// is acknowledged when `reply` is a 200) and reads it back.
-    fn publish(reply: &str) -> RusticResult<()> {
-        let (url, _rx) = serve(reply.to_string());
+    /// Publishes `abcd` and checks the method and path of every request in order.
+    fn publish(
+        script: Vec<(&str, Option<String>)>,
+        retries: usize,
+    ) -> anyhow::Result<RusticResult<()>> {
+        let id = Id::default();
+        let expected: Vec<_> = script
+            .iter()
+            .map(|(method, _)| format!("{method} /repo/index/{} http/1.1", id.to_hex().as_str()))
+            .collect();
+        // Collect first: the server closure must be 'static, and `script` borrows.
+        let replies: Vec<_> = script.into_iter().map(|(_, reply)| reply).collect();
+        let mut replies = expected.clone().into_iter().zip(replies);
+        let (url, rx) = serve_with(move |request| match replies.next() {
+            Some((line, reply)) if line == request => reply,
+            _ => Some(response("400 Bad Request", "")),
+        });
         let opts = RestOptions {
-            retry: 0,
+            retry: retries,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)?;
-        be.write_new(
-            FileType::Snapshot,
-            &Id::default(),
-            Bytes::from_static(b"abcd"),
-        )
+        let be = RestBackend::new(&url, &opts, None)?.without_backoff();
+        let result = be.write_new(FileType::Index, &id, Bytes::from_static(b"abcd"));
+        let actual: Vec<_> = rx.try_iter().map(|lines| lines[0].clone()).collect();
+        assert_eq!(actual, expected);
+        Ok(result)
     }
 
     #[test]
     fn read_back_compares_without_buffering_more() -> anyhow::Result<()> {
-        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}");
-        publish(&ok("abcd"))?;
+        let acknowledged = |body| {
+            publish(
+                vec![
+                    ("post", Some(response("200 OK", ""))),
+                    ("get", Some(response("200 OK", body))),
+                ],
+                0,
+            )
+        };
+        acknowledged("abcd")??;
         // Longer, shorter or other bytes are another file.
         for body in ["abcde", "abc", "abxd", ""] {
-            let err = unwrap_error(publish(&ok(body)));
+            let err = unwrap_error(acknowledged(body)?);
             assert!(err.is_code(hodd_repo::FILE_EXISTS), "{body}");
         }
         Ok(())
     }
 
     #[test]
-    fn read_partial_refuses_an_empty_range() -> anyhow::Result<()> {
-        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None)?;
-        assert!(
-            be.read_partial(FileType::Pack, &Id::default(), 0, 0)
-                .is_err()
+    fn write_new_reads_back_after_lost_reply_and_append_only_refusal() -> anyhow::Result<()> {
+        publish(
+            vec![
+                ("post", None),
+                ("post", Some(response("403 Forbidden", ""))),
+                ("get", Some(response("200 OK", "abcd"))),
+            ],
+            2,
+        )??;
+        Ok(())
+    }
+
+    #[test]
+    fn write_new_preserves_server_error_after_append_only_refusal() -> anyhow::Result<()> {
+        // A 500 followed by a 403 can mean the first POST stored the file but failed
+        // to sync it. Reading back matching bytes cannot establish durability.
+        let err = unwrap_error(publish(
+            vec![
+                ("post", Some(response("500 Internal Server Error", ""))),
+                ("post", Some(response("403 Forbidden", ""))),
+            ],
+            2,
+        )?);
+        assert_eq!(
+            err.context_value("published_status"),
+            Some("500 Internal Server Error")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_partial_refuses_an_empty_range() -> anyhow::Result<()> {
+        let (url, rx) = server("400 Bad Request");
+        let be = RestBackend::new(&url, &RestOptions::default(), None)?.without_backoff();
+        // A nonzero offset also makes a missing guard send a malformed range
+        // instead of panicking while subtracting one from zero.
+        let err = unwrap_error(be.read_partial(FileType::Pack, &Id::default(), 1, 0));
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(rx.try_iter().count(), 0);
         Ok(())
     }
 

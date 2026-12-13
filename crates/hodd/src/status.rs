@@ -331,6 +331,63 @@ pub fn read(path: &Path) -> Result<Status> {
 mod tests {
     use super::*;
 
+    fn golden_status() -> Status {
+        let report = crate::protocol::strict_tests::worker_result();
+        let mut status = Status::new(
+            Some("db".into()),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            3,
+            Commit::Committed,
+        );
+        status.quality = Some(crate::journal::Quality::Partial);
+        status.cleanup = Cleanup::Warnings;
+        status.snapshot_id = Some("s".into());
+        status.parent_id = Some("p".into());
+        status.vss = Vss::Used;
+        status.vss_release = Some(VssRelease::Completed);
+        status.writers = vec![WriterStatus {
+            name: "SqlServerWriter".into(),
+            state: "stable".into(),
+            phase: Some("complete".into()),
+            failure: None,
+            consistency_unverified: true,
+        }];
+        status.writer_findings = vec!["f".into()];
+        status.summary = report.summary;
+        status.errors = report.errors;
+        status.warnings = report.warnings;
+        status.hooks = vec![HookStatus {
+            name: "sql".into(),
+            ok: false,
+            secs: 1,
+            error: Some("exited with 1".into()),
+            log: Some("runs/r/sql.log".into()),
+        }];
+        status.artifacts = report.artifacts;
+        status.unresolved_runs = vec!["u".into()];
+        status.last_success = Some(LastSuccess {
+            time: "t".into(),
+            snapshot_id: Some("last".into()),
+        });
+        status.repository_id = Some("id".into());
+        status
+    }
+
+    #[test]
+    fn status_json_matches_the_golden_contract() -> Result<()> {
+        let status = golden_status();
+        let mut text = serde_json::to_string_pretty(&status)?;
+        text.push('\n');
+        assert_eq!(text, include_str!("status.golden.json"));
+        assert_eq!(
+            serde_json::from_str::<Status>(include_str!("status.golden.json"))?,
+            status
+        );
+        Ok(())
+    }
+
     #[test]
     fn write_read_roundtrip() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;

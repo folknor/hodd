@@ -12,7 +12,9 @@ use super::sys::*;
 use crate::error::{CleanupIssue, Error, ErrorKind};
 use crate::path::ParsedPath;
 use crate::types::{Completion, DeletionOutcome, Phase, SnapshotOptions, StatusReport};
-use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN;
+use windows_sys::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +201,11 @@ pub(crate) enum Command {
     },
 }
 
-// Reject all emulation, including x64 on ARM64. The project requires a native
-// requester even on WOW layers beyond the restriction on 32-bit requesters.
+// IsWow64Process2 reports IMAGE_FILE_MACHINE_UNKNOWN for pProcessMachine when the
+// process is not under WOW64, and pNativeMachine identifies the host architecture.
+// x64 emulation on ARM64 has no WOW64 layer, so it reports UNKNOWN and ARM64; matching
+// the host to this binary's target rejects that case. These Windows API results are
+// lint-checked from Linux only and have not been exercised on a Windows host here.
 fn native_only() -> Result<(), Error> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: pseudo-handle of this process; valid out pointers.
@@ -212,10 +217,25 @@ fn native_only() -> Result<(), Error> {
             source: std::io::Error::last_os_error(),
         }));
     }
-    if process != IMAGE_FILE_MACHINE_UNKNOWN {
+    let target_machine = if cfg!(target_arch = "x86_64") {
+        Some(IMAGE_FILE_MACHINE_AMD64)
+    } else if cfg!(target_arch = "aarch64") {
+        Some(IMAGE_FILE_MACHINE_ARM64)
+    } else {
+        None
+    };
+    if !is_native_requester(process, native, target_machine) {
         return Err(Error::new(ErrorKind::NotNative));
     }
     Ok(())
+}
+
+fn is_native_requester(
+    process_machine: u16,
+    native_machine: u16,
+    target_machine: Option<u16>,
+) -> bool {
+    process_machine == IMAGE_FILE_MACHINE_UNKNOWN && target_machine == Some(native_machine)
 }
 
 fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
@@ -228,7 +248,10 @@ fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
     }
 }
 
-/// Thread body.
+/// Thread body. The detached worker returns outcomes through replies. When the
+/// handle goes away before handoff or before sending a command, the worker logs
+/// teardown issues directly. Actual COM teardown on these abandonment paths
+/// remains unverified on Windows.
 pub(crate) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
@@ -298,5 +321,49 @@ pub(crate) fn run(
                 log::warn!("VSS cleanup after drop: {issue}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_I386;
+
+    // These cover the decision only. IsWow64Process2's actual Windows results remain
+    // unverified here because this code is lint-checked from Linux, not run on Windows.
+    #[test]
+    fn accepts_native_x64_on_amd64() {
+        assert!(is_native_requester(
+            IMAGE_FILE_MACHINE_UNKNOWN,
+            IMAGE_FILE_MACHINE_AMD64,
+            Some(IMAGE_FILE_MACHINE_AMD64),
+        ));
+    }
+
+    #[test]
+    fn rejects_x64_emulation_on_arm64() {
+        assert!(!is_native_requester(
+            IMAGE_FILE_MACHINE_UNKNOWN,
+            IMAGE_FILE_MACHINE_ARM64,
+            Some(IMAGE_FILE_MACHINE_AMD64),
+        ));
+    }
+
+    #[test]
+    fn accepts_native_arm64_on_arm64() {
+        assert!(is_native_requester(
+            IMAGE_FILE_MACHINE_UNKNOWN,
+            IMAGE_FILE_MACHINE_ARM64,
+            Some(IMAGE_FILE_MACHINE_ARM64),
+        ));
+    }
+
+    #[test]
+    fn rejects_a_wow64_process() {
+        assert!(!is_native_requester(
+            IMAGE_FILE_MACHINE_I386,
+            IMAGE_FILE_MACHINE_AMD64,
+            Some(IMAGE_FILE_MACHINE_AMD64),
+        ));
     }
 }

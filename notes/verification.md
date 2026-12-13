@@ -233,25 +233,6 @@ The Windows e2e starts rest-server with `--no-auth` and without `--append-only`,
 hodd-repo README implies that is the protection model), the Windows run never proves that the
 Windows build's write pattern is accepted by an append-only server. (windows-scripts)
 
-## VER-013 - Incremental checks pass with parent matching broken
-
-- `e2e.rs::full_cycle` asserts `s2["summary"]["files_new"] == 0` for the second run. With parent
-  matching completely broken, every file is still present in the parent tree, so it counts as
-  changed, not new, and `files_new` stays 0: the assertion cannot fail on the regression it
-  appears to guard. Assert `files_unmodified` equals the file count and `files_changed == 0`
-  (or `data_added == 0`).
-- `rest_server.rs` asserts "second run is incremental" only as `status["parent_id"].is_string()`,
-  proving a parent was named, not that any node was reused.
-- The one check that proves reuse is hodd-verify's `incremental` case
-  (`verify/fixture.rs::check_incremental`: exact set of opened files, `files_changed`,
-  `files_unmodified`), which does not run in `brokkr check`.
-- `archiver/parent.rs` tests cover only inode, ctime and device id comparison. The comparisons
-  that decide reuse on Windows (mtime, size, and whatever hodd-source fills into inode,
-  device id and ctime there) have no unit test, and the Windows values are untested anywhere
-  automated.
-
-(repo-pipeline)
-
 ## VER-014 - The verifier models every file as one chunk
 
 `check_tree` `ensure!`s every fixture file is smaller than `chunk_min_size()` and models each
@@ -373,48 +354,6 @@ the host's widths. (repo-pipeline)
   locations kept). Rename or delete.
 
 (repo-pipeline)
-
-## VER-022 - a_stray_key_before_the_right_one_is_passed_over is vacuous about a third of the time
-
-`repofile/keyfile.rs`. The test stores two strays and the good key under content hashes (random
-order), then asserts `passed_over` equals the ids listed before the good one. `find_key` returns
-at the first key that authenticates the config, so when the good key lists first (about one run
-in three, decided by readdir order of random hashes) no stray is tried and the test asserts
-`[] == []`; when it lists second, only one stray is exercised. Whether the name's promise holds
-depends on the hash of a random salt. Proposed: a `ScriptedBackend` (already used in this
-module) returning a fixed listing order, strays first. (repo-storage)
-
-## VER-023 - No restic-produced key file or config in the unit tests
-
-The crypto layer has proper restic vectors (`restic_known_answer`, `poly1305_aes_vectors`,
-`counter_carries_into_high_64_bits`). The layer above has none: no test opens a key file restic
-produced (scrypt plus JSON plus padded base64 plus sealed master-key JSON) with a known
-password, and no test opens a restic config. Both are covered only by
-`lost_snapshot_reply_is_reconciled` running `restic init` before hodd opens the repository, in
-the slow, Linux-x86_64-only, binaries-required interop file. A checked-in restic key file and
-config (tiny, with low scrypt N) would pin the read path in a millisecond on every platform,
-Windows CI included. (repo-storage)
-
-## VER-024 - Encrypt, decrypt and verify tests are self-consistency only
-
-`encrypt_decrypt_hello`, `encrypt_decrypt_empty`, `decrypt_file_decodes_a_compressed_file`,
-`read_encrypted_*` and `verify_encrypt_*` (`decrypt.rs`) all seal and open with the same code
-and a fresh random key. A symmetric format mistake above the crypto primitive (the compression
-header byte, the version-2 `[2, zstd...]` framing, length prefixes) passes them; only the
-interop test catches it. `decrypt_file_decodes_a_compressed_file` does check that the first
-plaintext byte is 2, which is good, but nothing checks that a restic-produced compressed file
-decodes. Proposed: a few checked-in restic-produced blobs and files, as for the key file.
-(repo-storage)
-
-## VER-025 - verify_encrypt_file_no_test and verify_encrypt_data_no_test pin a non-feature
-
-These upstream tests assert that with extra verification off, a corrupted ciphertext passes
-`very_file`/`very_data`: "the check does nothing when disabled", true of any no-op. They prove
-nothing and would fail only if verification became always-on, which would be fine.
-`verify_encrypt_data_no_test` also flips byte 0 (the nonce), unlike its siblings that flip byte
-5. Proposed: delete both. Separately, the `_nok` tests use the 6-byte `{test}`, and whether
-`encrypt_file` at level 0 compresses that input or stores it raw is not asserted, so the test
-does not say which framing it verified. (repo-storage)
 
 ## VER-026 - Timing-based concurrency tests in storage
 
@@ -573,34 +512,6 @@ regenerate the fixture from stock restic on the Windows runner (`restic cat tree
 of a known tree, commit the bytes, record the restic version), or better do the whole-tree live
 diff and drop the hand-built fixture; move the `Node` round trip to hodd-repo. (source)
 
-## VER-035 - walk.rs claims more than it checks
-
-- `rules()` includes the `windows-system` preset, which can never fire on Linux: its globs are
-  `?:/...` drive-anchored (`excludes.rs` `WINDOWS_SYSTEM`) or host-path rooted, and `host_paths`
-  is empty. The fixture puts `pagefile.sys` in `data/b/`, where it would be kept on Windows too,
-  so `/orig/data/b/pagefile.sys` in the expected list proves nothing about the preset; the preset
-  is inert decoration, as `excludes.rs::unix_shaped_paths_for_linux_tests` asserts.
-- "replaced_mount" in `walk_order_excludes_and_replaced_mount` and the "blocked" parts of
-  `archive_records_original_paths`: `PrefixResolver::block("/orig/data/blocked")` on an ordinary
-  directory has no effect, since the walker consults the resolver only for roots and
-  `Kind::MountPoint`, as `PrefixResolver::block`'s doc says. The test proves "the resolver is not
-  consulted for directories", not anything about a mount folder replaced before the snapshot,
-  which needs a real shadow.
-- `archive_records_original_paths`' atime assertions: the test sets access times of `data`,
-  `data/a` and `data/a/1.txt` to the epoch ("The first backup can advance these old access
-  times") and then asserts `atime == mtime`, but `source.rs::node` unconditionally writes `atime:
-  mtime`, so the assertion passes whatever the filesystem atime is. Keep the assertion if wanted,
-  but drop the `set_times` setup and the misleading comment.
-- The `\\?\GLOBALROOT` directory is a literal filename on Unix; it looks like a shadow path but
-  exercises no VSS or prefix handling.
-- Readback is by hodd-repo itself: `archive_records_original_paths` writes and reads back
-  (`node_from_snapshot_and_path`) with hodd-repo, proving path placement and parent reuse within
-  hodd's own reader. It is a hodd-repo archiver integration test sitting in hodd-source, costing
-  a repository init plus two archive runs mainly to check that `entry.path` starts with `/orig`,
-  which the first loop over `src.entries()` already shows for free.
-
-(source)
-
 ## VER-036 - Parser tests share their buffer builders with the code's reading of the layout
 
 - `reparse.rs::tests::buf` and the link builder in `le_cursor.rs` lay names back to back: print
@@ -626,50 +537,6 @@ diff and drop the hand-built fixture; move the `Node` round trip to hodd-repo. (
 
 (source)
 
-## VER-037 - globset_compatibility is a frozen snapshot with no oracle
-
-`excludes.rs::glob_compatibility::globset_compatibility` holds about 120 patterns by 89 paths
-captured from globset 0.4.22 and now documented as pinning hodd's own glob rule (ASCII-only
-literal folding, byte classes), not globset parity. It still proves only that the matcher gives
-the answers it gave when captured: nothing re-derives a row, and nobody would notice one
-recaptured from hodd itself. The test is still named for compatibility. Proposed: rename it as a
-regression snapshot and add rule cases derived from the module's stated contract (an ASCII case
-variant, a non-ASCII case variant that must not match, a byte class over a multi-byte name).
-
-Related: `matching_and_is_excluded_share_the_key_for_presets` derives its sample path from each
-pattern by string substitution (`**` to `sample`, `*` to `candidate`), so the "pattern matches"
-half is self-fulfilling. Its real value, the agreement between `matching` and `is_excluded` (the
-last-byte index), is what the name says; the per-preset "missed" messages suggest more.
-(source)
-
-## VER-038 - live_resolver_is_identity_off_windows passes on Windows with an empty body
-
-`resolve.rs::live_resolver_is_identity_off_windows` has an empty body on Windows, and the
-Windows `verbatim` path (`\\?\` prefixing through `hodd_vss::path::verbatim_disk_path`) has no
-native test. Proposed: make it `#[cfg(not(windows))]` and add a `#[cfg(windows)]` twin asserting
-the prefix. (source)
-
-## VER-039 - Root ordering is asserted for the wrong platform's Path
-
-`roots.rs::windows_roots_parse_and_sort` runs on Linux, where `PathBuf` ordering of `C:\` against
-`D:\Shares\Timpex` is plain byte order of single-component names. On Windows, `Path` ordering
-compares components with a `Prefix`. The walker contract (siblings in `Path` order, roots sorted)
-is therefore asserted for the wrong platform's `Path`, and since the e2e has a single root,
-multi-root ordering on Windows is unproven. (source)
-
-## VER-040 - overlaps_rejected treats D:\a and D:\A as distinct
-
-`roots.rs::overlaps_rejected` asserts that `D:\a` and `D:\A` are accepted as distinct
-("case-sensitive dirs stay distinct"). On default NTFS they are the same directory. The defence
-is `canonical_roots` plus `check_aliases` at run time, which runs only on Windows and has no
-Windows test; the comment reads as if the case were handled at parse time. (source)
-
-## VER-041 - fntb multibyte_ending_does_not_panic discards its result
-
-`fntb.rs::multibyte_ending_does_not_panic` discards the result of `g` on a drive path ending in
-a multibyte character (an accented e) and proves only
-"no panic", which is all its name claims; it could also assert the glob. (source)
-
 ## VER-042 - source.rs and walk.rs define the same ok() helper
 
 The `source.rs` tests and `walk.rs` each define an identical `ok()` helper, minor duplication
@@ -683,56 +550,6 @@ its attributes as read (free of `FILE_ATTRIBUTE_REPARSE_POINT`), and a
 restic only if restic does the same; restic's restore calls `SetFileAttributes` with the mask on
 the restored link. Unverified either way; a whole-tree hodd-versus-restic node diff would settle
 it. (source)
-
-## VER-044 - The two-hop VSS test is green while proving nothing, and its fixture is expensive
-
-`crates/hodd-vss/tests/windows.rs` `two_hop_mount_resolves_to_child_shadow` treats
-`VSS_E_NESTED_VOLUME_LIMIT` from `AddToSnapshotSet` as a pass: it prints `SKIP` and returns
-`Ok(())`. `notes/todo.md` records that the windows-2022 runner always hits that error for the
-C to v1 to v2 VHDX fixture, so the test has been green on every run ever, libtest reports it
-"ok" rather than ignored, and `windows-vss.ps1` prints `PASS VSS default`. Unproven on real VSS:
-the planner walking a child volume's topology, `verify_edges` against real reparse data, and
-`resolve_path` crossing into a child shadow; only a log line says so. The `>= 3` snapshot count is
-also weaker than the name: one child proves a crossing, three only proves VSS added three
-volumes.
-
-Cost: the script builds two nested VHDX volumes for it, four `diskpart` invocations (two create,
-two detach) each followed by a hard-coded `Start-Sleep -Seconds 15`, a fixed 60 s plus VHDX create
-and format time, on every run, and paid again in the second test run (see the double-run entry).
-
-Proposed: make the skip visible, either as a failure, as an `#[ignore]` with its own reason run
-only behind an explicit flag, or as a distinct outcome the script greps for (`SKIP` printed
-instead of `PASS`); use a one-hop fixture (C to v1) the runner can snapshot, since one hop
-exercises every mount-crossing path (two hops is the same recursion in `plan::expand`), and keep
-two-hop for a real server; drop the VHDX fixture from the default workflow until a runner accepts
-it, and if it stays, replace the 15 s sleeps with a poll on volume state (the "DiskPart requires
-a pause" comment is folklore costing 60 s per run). (vss, windows-scripts)
-
-## VER-045 - drop_without_finish_cleans_up can pass vacuously
-
-The test takes `set.snapshots()[0].device`, drops the set, and passes as soon as
-`std::fs::metadata(&device)` returns any error. It never asserts that `metadata(&device)`
-succeeds before the drop, so if the device path is not stat-able at all (the GLOBALROOT form, a
-missing privilege, the trailing-backslash spelling), it passes on the first iteration with no
-cleanup proven. `notes/todo.md` records half of this (any error is accepted instead of
-not-found); the missing positive control is the other and more serious half. Proposed: assert
-the device is readable before the drop (`exclusive_file_reads_frozen_content` already reads
-through the shadow); then require `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND`, or better query
-VSS for the snapshot id (`GetSnapshotProperties` returning `VSS_E_OBJECT_NOT_FOUND`) as
-`delete_set` itself verifies absence. The 60 x 1 s poll is a timing coupling encoding "the
-worker cleans up within a minute", a bound nothing documents. (vss, windows-scripts)
-
-## VER-046 - The VSS integration tests run twice for one extra test
-
-`windows-vss.ps1` runs `cargo test -p hodd-vss --test windows -- --ignored` twice, once with
-default features and once with `--features fault-injection`. The feature only adds
-`failure_after_prepare_aborts`, and per the file header the injection is scoped to its request,
-so it changes nothing for the other tests. The second invocation recompiles the crate under a
-different feature set and reruns every real VSS test (create, BackupComplete, deletion; tens of
-seconds each, three more real VSS sets) plus the nested-VHDX skip. Proposed: run once with
-`--features fault-injection` (the feature is inert unless set per request), or run the
-fault-injection binary with a name filter; if the point is that the default build has no fault
-seam, a separate compile-only check gives that more cheaply. (vss, windows-scripts)
 
 ## VER-047 - The Linux VSS end-to-end tests never run the production resolver
 
@@ -812,13 +629,6 @@ notes that writing through `$held` would close the gap only if timed after snaps
 which the script cannot observe, and would accept the split as long as it is known which test
 proves what. (vss, windows-scripts)
 
-## VER-052 - inventory_contains_system_writer asserts the runner image, not hodd
-
-The comment admits it: the test proves the runner image has a System Writer, not that hodd's
-inventory parsing is correct (names decode, instance and class ids are not NIL or swapped).
-Proposed: assert structural properties instead - non-empty, ids non-NIL, instance ids unique - so
-it tests hodd rather than the image. (vss)
-
 ## VER-053 - The planner's fake topology and the real one compare differently
 
 `FakeTopo` matches volumes and folders exactly, while `Plan::volume_index` matches volume names
@@ -870,28 +680,6 @@ the console including the hook's own `pwsh`, and hooks are not spawned in a new 
 (`platform.rs` has no `CREATE_NEW_PROCESS_GROUP`). So in `hook-interrupt` the hook dying proves
 nothing about hodd killing it; only the `Start-Process` descendant, which gets its own console,
 proves job-object reaping. (binary-control)
-
-## VER-058 - full_cycle is about ten tests in one
-
-`e2e.rs::full_cycle` chains repository missing (10), init, manifest hook, incremental parent,
-snapshot tags, ghost reconciliation, `status --max-age`, the run lock (11), wrong password (12),
-VSS required (22) and `--no-vss`. Each step depends on the state the previous ones left, so a
-failure at step 2 hides steps 3 to 10 and a cause in step 4 surfaces as a symptom in step 8. The
-comment "VSS required cannot be met in M1 -> 22" refers to a milestone that no longer exists;
-what the step actually proves is the Linux "VSS is only available on Windows" stub. Proposed:
-split into independent tests over a shared "initialised repository plus one good backup" fixture,
-built once and copied (the repository is local). (binary-control, binary-reporting)
-
-## VER-059 - status reporting: wiring gaps and untested formatters
-
-The `--max-age` decision is a pure `freshness` with a unit test over every branch, and
-`full_cycle` checks a missing status file (1), a status with no complete backup (30) and a fresh
-one (0). Untested at the command level: a version-mismatched status file and a malformed
-`last_success.time` (both 1), and a recent partial run after an older complete one (0, the
-"complete" qualifier). `status --json` is asserted only for its exit code and its stdout is never
-parsed, and the text formatters `report::status` and `report::snapshots` (text mode) have no
-test; every e2e check reads `status.json` directly or uses `snapshots --json`.
-(binary-reporting, binary-control)
 
 ## VER-060 - Weak or misdescribed assertions in e2e.rs
 
@@ -990,41 +778,6 @@ it drop the wrong reply. Today `dropped` plus the exit code catches a misfire; n
 The hunter's question why snapshots skip the readback `write_new` gives every other file is
 recorded with the write-contract entry in `design.md`. (binary-reporting)
 
-## VER-067 - read_partial_refuses_an_empty_range cannot tell the guard from a refused connection
-
-The backend points at `http://127.0.0.1:9/repo/`. Without the empty-range guard the request goes
-to port 9, normally closed, and `read_partial` still returns `Err` (connection refused, after
-retries with backoff). The test asserts only `is_err()`. Proposed: use the `serve` helper and
-assert zero requests, or assert the specific error code. (binary-reporting)
-
-## VER-068 - Cache stale-temp traversal cases pass if cleanup never runs
-
-`scripts/windows-cache.ps1` has six cases, "cache stale-temp traversal skips Junction or
-SymbolicLink at root, type or shard". Each plants a two-day-old `aaaa...-tmp-probe` behind a link
-and asserts it survives `hodd snapshots`. There is no positive control: no stale temp in an
-ordinary shard of the same cache that the same run must remove. If `remove_stale_cache_temps` did
-nothing on Windows (deleted, gated off, an early return, a wrong age comparison or name pattern,
-a `read_dir` error swallowed as best-effort, `is_link` treating everything as a link), all six
-stay green; the function is best-effort and logs nothing the test reads. For the `type` and
-`shard` levels the test proves "a file we created still exists". The `root` level does not test
-traversal at all: a cache root that is itself a junction or symlink is refused by `Cache::new`'s
-`check_root`, the repository runs "using no cache", and `remove_stale_cache_temps` is never
-called; the sentinel survives because cleanup never ran. Its stderr check for `using no cache`
-does prove refusal. Proposed: in each case also plant an identically named, two-day-old
-`<64 hex>-tmp-x` in a real shard and assert it is gone; rename the root cases to "cache root
-alias is refused" and leave the traversal claim to `type` and `shard`. (binary-reporting,
-windows-scripts)
-
-## VER-069 - The cache replacement case compares against zeros and repairs the cache for later cases
-
-In 'cache replacement with a second process holding the damaged file open', `$before` is hashed
-after the file is overwritten with zeros, so "Open reader did not retain the old bytes" compares
-against the zeros, not the good snapshot. That is the right check for "the replacement did not
-write in place", but the message reads as if it compared with the original. The `finally` block
-also runs `snapshots --json` again, which repairs the cache whatever happened, so a failure leaves
-later cases on a healthy cache, and a repair that only works on the second try would pass the
-later cases unnoticed. Minor coupling between cases. (binary-reporting)
-
 ## VER-070 - Privilege-dependent tests report PASS having proved nothing
 
 `e2e.rs::unreadable_file_is_partial` and `missing_artifact_survives_file_error_cap` `return Ok(())`
@@ -1081,48 +834,11 @@ on positively. (binary-reporting)
 
 (binary-reporting)
 
-## VER-075 - The scripted REST server cannot model rest-server's append-only behaviour
-
-The `serve` helper answers every request with one canned reply regardless of method or path, so
-`read_back_compares_without_buffering_more` proves the comparison works when the POST and the GET
-get the same 200 body. It does not model rest-server's append-only behaviour (POST to an existing
-name: 403; GET: the stored bytes). The real-server behaviour `write_new`'s doc relies on
-("rest-server may acknowledge an upload whose name is already taken", "answers 500 when it stored
-the file but could not sync it") is exercised against rest-server nowhere; `rest_server.rs` never
-publishes a duplicate pack or index file. The `write_new` decision table (5xx then readable, lost
-reply then 403 then readable, 2xx then different bytes) is tested only against a script that
-cannot tell a POST from a GET. Proposed: a method-aware scripted server (a reply per method and
-attempt), plus one real-server test re-uploading an existing index file.
-`probe_classifies_status` counts requests with `rx.try_iter()` right after the call, correct only
-because the server thread sends on the channel before writing the reply; worth a comment, since
-reordering those two lines in `serve` would make the counts racy. `append_only_403_on_write_is_not_retried`
-uses `write_bytes` with `BackendFile::Snapshot`, so together with the lost-reply test it pins the
-exact path the lost-reply case depends on. (binary-reporting)
-
-## VER-076 - The status.json field set is pinned nowhere as a contract
-
-`status.rs::every_status_field_is_strict` proves every key is written and required and unknown
-keys are refused, but the key names and value spellings themselves are pinned only where
-`write_read_roundtrip` and e2e assert a few of them. A rename on both writer and reader passes;
-a golden JSON fixture would make field renames deliberate. (binary-reporting)
-
-## VER-077 - The journal compaction test counts unrelated files
-
-`journal.rs::compaction_keeps_unresolved_and_good_runs_in_order` asserts
-`read_dir(...).count() == 2` (the lock file plus the journal), which counts unrelated files and
-breaks if the lock moves. Assert on names, as the `status.rs` test does. (binary-reporting)
-
 ## VER-078 - The two backends' "missing repository" semantics are never compared
 
 `repo.rs::local_probe_distinguishes...` is good, but the local `probe` treats an empty
 `list(Config)` as missing while REST relies on a 404. The two backends' "missing" semantics are
 tested separately and never compared against each other. (binary-reporting)
-
-## VER-079 - parse_max_age's overflow branch has no test
-
-The `units.rs` tests are adequate. `parse_duration` feeds `--max-age` through
-`SignedDuration::try_from`, and the overflow branch in `cli.rs::parse_max_age` has no test.
-(binary-reporting)
 
 ## VER-080 - The smoke's production guard is endpoint equality, not repository identity
 
@@ -1162,5 +878,61 @@ a REST `HEAD 200` on the probe followed by `HEAD 404` on open (10) and by `GET 4
 read (1); a terminal `302` without `Location` in the backend listing (an error, not missing; the
 probe's table covers it); and on Windows, a regular file in the local repository's path prefix,
 where `metadata(root/config)` may report `NotFound` and turn a malformed path into 10 instead of
-1. The `no-start-after` refusal's 23 has no e2e case (a window containing the test's wall-clock
-time is needed). (HYG-011 landing)
+1. (HYG-011 landing)
+
+## VER-013 - Incremental reuse is proven only partly in brokkr check
+
+`e2e.rs` and `rest_server.rs` now assert exact parent, unmodified and changed counts. What
+remains: the one check of the exact set of opened files is hodd-verify's `incremental` case, which
+does not run in `brokkr check`; `archiver/parent.rs` has no direct size-comparison test; Windows
+parent reuse (the values hodd-source fills into inode, device id and ctime there) is untested
+anywhere automated; and the hodd-source walk fixture no longer round-trips through a repository,
+so its exact tree equality and zero-changed-files assertions are gone with it. (repo-pipeline)
+
+## VER-024 - hodd's writer output is checked by stock restic only in the interop suite
+
+Stock-restic fixtures now cover decoding compressed metadata and compressed and raw packed blobs.
+What remains: hodd's own encrypt and compress output is verified independently only by the
+interop suite and `brokkr run verify`, not at unit-test scope. Either accept that, or add a
+stock-restic check that reads hodd-written raw and compressed files explicitly. (repo-storage)
+
+## VER-039 - Multi-root walk order on Windows is unproven
+
+A Windows-only unit test now sorts roots whose native component order differs from raw string
+order. A native multi-root walk through real directory entries is still not run anywhere, and the
+Windows e2e has a single root. (source)
+
+## VER-044 - Mount crossing through a real shadow is unproven
+
+The two-hop VSS test is now opt-in (`HODD_VSS_MOUNT_FIXTURE`), fails on VSS errors when enabled,
+and the default run no longer builds the VHDX fixture. Real mount discovery, `verify_edges` and
+`resolve_path` crossing into a child shadow remain unproven: run the opt-in case on a host whose
+provider takes all three volumes in one set, or add a one-hop case to hosted CI once a fixture is
+shown to work there. (vss, windows-scripts)
+
+## VER-045 - drop_without_finish_cleans_up checks the file system, not VSS
+
+The test now reads the shadow probe before drop and accepts only file- or path-not-found after.
+What remains: absence of the snapshot id is not checked through VSS (`GetSnapshotProperties`
+returning `VSS_E_OBJECT_NOT_FOUND`), the runner's actual error code is unverified, and the 60 s
+poll encodes an undocumented cleanup bound. (vss, windows-scripts)
+
+## VER-069 - The cache replacement case repairs the cache for later cases
+
+The message now says it compares with the damaged bytes. The `finally` block still runs a repair
+that later cases inherit; the first repair is checked before it, so it cannot hide that failure,
+but later cases always start on a repaired cache. (binary-reporting)
+
+## VER-075 - write_new's append-only behaviour is unproven against a real rest-server
+
+The scripted server now answers per method, path and attempt, and the lost-reply and 403 paths are
+tested against it. What remains: no test against the pinned real rest-server re-uploads an
+existing index file (expected 403, original bytes kept), and the claim that a real sync failure
+can return 500 while the bytes stay readable is unverified. (binary-reporting)
+
+## VER-203 - A truncated-key test depends on listing order
+
+`a_truncated_key_beside_the_right_one_does_not_stop_the_search` (`repofile/keyfile.rs`) can find
+the valid key before it ever tries the truncated one, the same listing-order gap the stray-key
+test had; give it a scripted listing with the truncated key first. (found fixing the stray-key
+test)

@@ -6,7 +6,10 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::observe::{Observer, Stage, State, Ticket};
+use crate::{
+    blob::packer::PACK_WRITER_QUEUE,
+    observe::{Observer, Stage, State, Ticket},
+};
 
 /// The number of [`Stage`]s.
 const STAGES: usize = 5;
@@ -146,7 +149,7 @@ impl Edges {
             if self.sink().stages[Stage::DataWriter as usize]
                 .submitted_before_start
                 .current
-                >= 2
+                > PACK_WRITER_QUEUE
             {
                 return true;
             }

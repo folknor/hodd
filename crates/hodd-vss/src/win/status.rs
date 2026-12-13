@@ -4,7 +4,7 @@ use windows_core::{BSTR, GUID, HRESULT};
 
 use super::com::{Budget, check, hres, run_async};
 use super::sys::*;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
 
 pub(crate) fn guid(g: &GUID) -> Guid {
@@ -72,9 +72,12 @@ pub(crate) fn inventory(
                 check("GetWriterMetadata", unsafe {
                     c.GetWriterMetadata(i, &mut instance, &mut examine)
                 })?;
-                let Some(examine) = examine else {
-                    continue;
-                };
+                // Skipping this slot would also hide the writer from phase checks.
+                // A successful call with a null interface is untested on Windows.
+                let examine = examine.ok_or(ErrorKind::Com {
+                    op: "GetWriterMetadata",
+                    hr: hres(E_POINTER),
+                })?;
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let (mut usage, mut source) = (0, 0);
                 budget.check("GetIdentity")?;

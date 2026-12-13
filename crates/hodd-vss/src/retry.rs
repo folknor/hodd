@@ -22,7 +22,8 @@ pub(crate) struct Retried<T> {
     pub value: T,
     /// Attempts made, this one included.
     pub attempts: u32,
-    /// The failures of the earlier attempts, oldest first.
+    /// The failures of the earlier attempts, oldest first. Keep the full errors:
+    /// callers use their Display output to report teardown issues after success.
     pub prior: Vec<Error>,
 }
 
@@ -79,7 +80,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::error::{ErrorKind, HResult};
+    use crate::error::{CleanupIssue, ErrorKind, HResult};
     use crate::hresult_names::VSS_E_SNAPSHOT_SET_IN_PROGRESS;
 
     fn retryable() -> Error {
@@ -135,15 +136,26 @@ mod tests {
 
     #[test]
     fn success_after_retries_keeps_the_earlier_failures() {
+        let mut first = retryable();
+        let cleanup = CleanupIssue {
+            op: "DeleteSnapshots",
+            hr: HResult(0x8000_4005_u32.cast_signed()),
+            detail: Some("deleted 1; first undeleted unknown".into()),
+        };
+        first.cleanup.push(cleanup.clone());
         let (out, slept) = script(
             3,
             Duration::from_mins(1),
             Duration::ZERO,
-            vec![Err(retryable()), Err(retryable()), Ok(1)],
+            vec![Err(first), Err(retryable()), Ok(1)],
         );
         let r = out.expect("the third attempt succeeds");
         assert_eq!((r.attempts, r.prior.len()), (3, 2));
         assert_eq!(slept.len(), 2);
+        assert_eq!(r.prior[0].cleanup, vec![cleanup]);
+        assert!(r.prior[0].to_string().contains(
+            "cleanup: DeleteSnapshots failed: E_FAIL (0x80004005) (deleted 1; first undeleted unknown)"
+        ));
     }
 
     #[test]

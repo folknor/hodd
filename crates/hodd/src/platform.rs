@@ -140,10 +140,13 @@ pub fn spawn_contained(cmd: &mut Command, reap: &Reap) -> Result<ContainedChild,
     }
 }
 
-pub fn spawn_worker(exe: &Path, reap: &Reap) -> Result<ContainedChild, SpawnError> {
+// Only the Command-based path can fail adoption after a child has started.
+pub fn spawn_worker(
+    exe: &Path,
+    #[cfg(not(windows))] reap: &Reap,
+) -> Result<ContainedChild, SpawnError> {
     #[cfg(windows)]
     {
-        _ = reap;
         win::spawn_worker(exe).map_err(|error| SpawnError {
             error,
             gone: Ok(ChildGone(())),
@@ -280,6 +283,18 @@ impl ContainedChild {
         ChildOutcome::Stopped {
             reason,
             gone: self.stop_with_wait(reap, Some(&watch)),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ContainedChild {
+    fn drop(&mut self) {
+        // Stop and supervision disarm the group before reaping. On an early drop,
+        // check that the leader is still waitable before signalling its group.
+        if self.group.pgid.is_some() && exited_unreaped(&mut self.child).is_ok() {
+            self.group.kill();
+            _ = self.child.try_wait();
         }
     }
 }
@@ -627,6 +642,40 @@ impl Group {
     }
 }
 
+#[cfg(all(test, unix))]
+#[expect(clippy::unwrap_used, reason = "the test panics on any setup failure")]
+mod tests {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    use super::*;
+
+    #[test]
+    fn dropping_child_kills_its_process_group() {
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(5);
+        reader.set_read_timeout(Some(timeout)).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sh -c 'printf x; exec sleep 30' & wait"])
+            .stdout(Stdio::from(OwnedFd::from(writer)));
+        let reap = Reap {
+            bound: timeout,
+            ceiling: Deadline::after(Instant::now(), timeout),
+        };
+        let child = spawn_contained(&mut cmd, &reap).unwrap_or_else(|e| panic!("{}", e.error));
+        drop(cmd);
+
+        // The descendant writes the marker and keeps stdout open during sleep.
+        let mut marker = [0];
+        reader.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, [b'x']);
+        drop(child);
+        assert_eq!(reader.read(&mut marker).unwrap(), 0);
+    }
+}
+
 /// Windows keeps the exit status in the process handle, so observing the exit
 /// here pins nothing that matters; the job handle names the group.
 #[cfg(windows)]
@@ -737,11 +786,10 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus};
     use std::ptr::{null, null_mut};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError,
-        HANDLE, INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
@@ -758,16 +806,10 @@ mod win {
         CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
         GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcessToken,
-        PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
-
-    // Serialize hodd's spawns while their temporary inheritable stdio handles exist.
-    fn lock_spawn() -> MutexGuard<'static, ()> {
-        static SPAWN: Mutex<()> = Mutex::new(());
-        SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     pub(super) struct Child {
         process: OwnedHandle,
@@ -819,9 +861,9 @@ mod win {
     }
 
     // Keep the pointer-aligned storage alive until the attribute list is deleted.
-    struct JobAttribute(Vec<usize>);
+    struct AttributeList(Vec<usize>);
 
-    impl JobAttribute {
+    impl AttributeList {
         fn as_mut_ptr(
             &mut self,
         ) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
@@ -829,7 +871,7 @@ mod win {
         }
     }
 
-    impl Drop for JobAttribute {
+    impl Drop for AttributeList {
         fn drop(&mut self) {
             // SAFETY: the list was successfully initialized and is deleted once.
             unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
@@ -1166,21 +1208,35 @@ mod win {
     ) -> io::Result<super::ContainedChild> {
         let group = create_job()?;
         let jobs = [group.job];
+        // No spawn lock: the handle list below keeps every spawn through here from
+        // inheriting another's duplicates. A spawn elsewhere in the process that asks
+        // for unrestricted inheritance (std's Command) while these duplicates exist
+        // could still pick them up; a lock here would not stop that either, since
+        // std takes its own. Spawns that must not leak go through this function.
+        let [stdin, stdout, stderr] = stdio;
+        let child_stdin = inheritable(stdin)?;
+        let child_stdout = inheritable(stdout)?;
+        let child_stderr = inheritable(stderr)?;
+        let handles = [
+            child_stdin.as_raw_handle(),
+            child_stdout.as_raw_handle(),
+            child_stderr.as_raw_handle(),
+        ];
         let mut size = 0;
         // SAFETY: the documented sizing call fails and writes the required size.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut size) };
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: aligned, writable storage of the size reported above.
         if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &raw mut size)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &raw mut size)
         } == 0
         {
             return Err(io::Error::last_os_error());
         }
-        let mut attributes = JobAttribute(storage);
+        let mut attributes = AttributeList(storage);
         // SAFETY: the initialized list and job array live until the list is deleted.
         if unsafe {
             UpdateProcThreadAttribute(
@@ -1197,30 +1253,37 @@ mod win {
             return Err(io::Error::last_os_error());
         }
 
-        let _guard = lock_spawn();
-        let [stdin, stdout, stderr] = stdio;
-        let child_stdin = inheritable(stdin)?;
-        let child_stdout = inheritable(stdout)?;
-        let child_stderr = if stderr.is_null() || stderr == INVALID_HANDLE_VALUE {
-            None
-        } else {
-            Some(inheritable(stderr)?)
-        };
+        // The handle list requires real, inheritable handles and bInheritHandles = TRUE.
+        // It shares the job's attribute list. Windows runtime verification of job
+        // assignment and stdio-only inheritance with both attributes is still pending.
+        // SAFETY: the list, array and owned handle duplicates live until list deletion.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attributes.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                size_of_val(&handles),
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
 
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb =
             u32::try_from(size_of::<STARTUPINFOEXW>()).map_err(io::Error::other)?;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = child_stdin.as_raw_handle();
-        startup.StartupInfo.hStdOutput = child_stdout.as_raw_handle();
-        startup.StartupInfo.hStdError = child_stderr
-            .as_ref()
-            .map_or(null_mut(), AsRawHandle::as_raw_handle);
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
         startup.lpAttributeList = attributes.as_mut_ptr();
         let mut process = PROCESS_INFORMATION::default();
         // SAFETY: the strings are NUL-terminated, command is writable, and all
         // attribute and stdio handles are live. Null environment and cwd inherit
-        // those of the supervisor. As with Command, inheritable handles are passed.
+        // those of the supervisor. The handle list limits inheritance to stdio.
         if unsafe {
             CreateProcessW(
                 application.as_ptr(),

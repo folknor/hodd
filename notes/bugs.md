@@ -32,24 +32,6 @@ waits (async reqwest with a cancellation signal). The close path (reap, report, 
 release, the 4 s grace and the repeat-Ctrl-C fallthrough) has not run on Windows.
 (hodd-run)
 
-## BUG-014 - Windows suspended-spawn containment is unproven
-
-Workers and hooks are created suspended, assigned to a kill-on-close job, then resumed
-(`platform::spawn_contained`); on Unix they lead a process group, tested for hook
-descendants. None of the Windows side has run: the Toolhelp lookup and `ResumeThread` of the
-primary thread, nested-job assignment under Task Scheduler, descendant termination with
-pending I/O, and whether a supervisor killed between suspended creation and assignment
-leaves the scheduled task `Running` (the suspended orphan stays in Task Scheduler's job) or
-blocks its next trigger. (hodd-operator)
-
-**Rec:** likely superseded. Workers (b9e3789) and hooks (9d957bd) are now created inside the
-job with `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there is no suspended window, and the Windows
-workflow's lifecycle cases (hard kill right after creation, deadline, interrupt, for worker
-and hooks) pass. What the runs did not prove is the Task Scheduler side: the `-LogDirectory`
-wrapper is gone and CI's scheduled case now registers the production action, but no case
-reaches `ExecutionTimeLimit` (see the task time limit entry in `bugs-defect.md`). Verify and
-close.
-
 ## BUG-058 - Local repository writes are not made durable on Windows
 
 Files `hodd-repo` publishes on Windows now go through a write-through rename
@@ -122,16 +104,6 @@ at config validation, with a test. (supervisor, operator)
 **Rec:** check `config.rs` first; if the operator reading holds, this entry closes with a
 comment at the supervisor's filter saying validation owns it.
 
-## BUG-211 - Retrying an interrupted init with a wrong password says the wrong thing
-
-`init` resumes only with exactly one key, no index and no pack. `unwrap_master_key` returning
-`Rejected` (wrong password) and `Unusable(problem)` both become "already holds keys files",
-and the problem text is dropped, so an operator retrying with a mistyped password is told the
-directory is not resumable. Fix: map `Rejected` to the wrong-password error and
-`Unusable(problem)` to the message plus the problem. (repocore)
-
-**Rec:** fix; this session made init resumable (5afcc7c), so this path is now live.
-
 ## BUG-254 - The profiles directory expands from the process environment
 
 `platform::win::profile_list_value` reads `ProfileList\ProfilesDirectory` (and each
@@ -168,14 +140,6 @@ the production state directory (`backend::cache` replaces damaged files, as `win
 shows). The repository is untouched and scheduled runs are SYSTEM anyway, so impact is low; the
 wording should say it reads the repository, not that it only reads. (windows-scripts)
 
-## BUG-217 - A dropped Unix ContainedChild leaves its process group running
-
-On Windows `Group` has a `Drop` that closes the job and kills everything; on Unix it has none,
-so a `ContainedChild` dropped without `stop()` (a panic between spawn and supervision, or a
-future early return) leaves the group running. `PDEATHSIG` covers only the direct child and
-only on the spawning thread's death. Fix: a Unix `Drop` that kills the group and does a
-non-blocking `try_wait`; a test dropping a child holding `sleep`. (supervisor)
-
 ## BUG-218 - Supervisor panics after the worker started leave no status
 
 `run_worker` uses `child.take_stdout().expect("piped")`, `fatal.expect("settled as failed")`
@@ -186,30 +150,6 @@ handles the error. A panic there unwinds out of `backup_inner` after the worker 
 committed: no status, no journal end entry, and the VSS set dropped, which signals abort.
 Fix: `Ending` variants carrying the values, `spawn_worker` returning the split stdio, and
 `thread::spawn` in `disallowed-methods`. (supervisor)
-
-## BUG-221 - A crossed mount the shadow map does not know asks for a bug report
-
-`Resolved::Outside` from `ShadowMap` for a crossed mount becomes an `ErrorKind::Internal ...
-ask_report()` entry. For a mount added after planning, "please report this bug" is the wrong
-message; `resolve_mount` passes `Outside` through. (source)
-
-## BUG-222 - A bad child name is reported against its parent directory
-
-`ShadowWalk::next`'s single-component name check returns the error at `frame.original`, the
-parent, so the archiver records an error against a directory that was itself fine. (source)
-
-The 2026-12-13 defect hunt adds: the directory has already been emitted successfully, so status
-and the journal attribute the error to the wrong path; tree building is unaffected because the
-archiver only reports errors. (source)
-
-## BUG-223 - A VSS set that was created but could not be handed over reports a clean abort
-
-In hodd-vss `worker::run`, `ready.send(Ok(created)).is_err()` returns `Exit::Aborted(Ok(()))`
-even when teardown logged issues. (vss)
-
-The 2026-12-13 design hunt adds: `worker::run` returns the same `Exit::Aborted(Ok(()))` when the
-command channel disconnects. The value is never observed (nobody joins in those paths), so `Exit`
-could shrink to the two variants that are read. (vss)
 
 ## BUG-225 - Windows CI scripts swallow or double-report setup failures
 

@@ -139,3 +139,15 @@ fn parse_max_age(value: &str) -> anyhow::Result<SignedDuration> {
         value,
     )?)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_age_rejects_signed_duration_overflow() {
+        let value = "18446744073709551615s";
+        assert!(crate::units::parse_duration(value).is_ok());
+        assert!(parse_max_age(value).is_err());
+    }
+}

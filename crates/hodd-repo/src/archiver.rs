@@ -254,7 +254,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     ///
     /// A fatal error stops the backup promptly: no source entry is pulled after the stop
     /// is seen, a file being read stops at its next chunk, and no pack write starts (see
-    /// [`Cancel`]). Reads already under way finish before the error is returned.
+    /// [`Cancel`]). Reads already under way finish before the error is returned. The
+    /// archive joins the pack writers and attempts to save pending index entries for
+    /// completed packs before returning.
     pub fn archive<R>(
         self,
         src: &R,
@@ -419,28 +421,45 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 Ok(())
             }
         };
+        let packed = stopped().and_then(|()| {
+            let stats = self
+                .file_archiver
+                .finalize()
+                .map_err(|err| cancel.record(err))?;
+            stopped()?;
+            let (id, summary, unrepaired) = self
+                .tree_archiver
+                .finalize(self.parent.loaded_root())
+                .map_err(|err| cancel.record(err))?;
+            Ok((stats, id, summary, unrepaired))
+        });
+
+        // The closure consumes both packers. On an early return their drops join the
+        // writers and discard queued packs. Only successful writes reach the indexer.
+        let saved = self.indexer.finalize();
+        let (stats, id, mut summary, unrepaired) = match packed {
+            Ok(packed) => {
+                saved.map_err(|err| cancel.record(err))?;
+                packed
+            }
+            Err(err) => {
+                if let Err(save_err) = saved {
+                    log::debug!(
+                        "could not save the stopped backup's index: {}",
+                        save_err.display_log()
+                    );
+                }
+                return Err(err);
+            }
+        };
         stopped()?;
 
-        let stats = self
-            .file_archiver
-            .finalize()
-            .map_err(|err| cancel.record(err))?;
-        stopped()?;
-        let (id, mut summary, unrepaired) = self
-            .tree_archiver
-            .finalize(self.parent.loaded_root())
-            .map_err(|err| cancel.record(err))?;
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
         summary.parent_tree_read_failures = self.parent.tree_read_failures;
         summary.parent_nodes_rejected = self.parent.nodes_rejected;
         summary.unrepaired_trees = unrepaired.len() as u64;
         self.snap.tree = id;
-        stopped()?;
-
-        self.indexer.finalize().map_err(|err| cancel.record(err))?;
-        // both packers are joined: a failure of either is recorded by now
-        stopped()?;
 
         // One monotonic end for both durations. Timing ends before the snapshot write.
         let end = Instant::now();
@@ -502,10 +521,7 @@ mod tests {
         ffi::OsString,
         io::Cursor,
         path::PathBuf,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize},
-        },
+        sync::{Arc, atomic::AtomicUsize},
         time::{Duration, Instant},
     };
 
@@ -522,16 +538,20 @@ mod tests {
         BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id, KeyOptions,
         ReadBackend, Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions,
         WriteBackend,
-        backend::node::{Metadata, Node, NodeType},
+        backend::{
+            decrypt::{DecryptReadBackend, ListedFile},
+            node::{Metadata, Node, NodeType},
+        },
         backends::LocalBackend,
         error::ErrorKind,
+        repofile::indexfile::IndexFile,
     };
 
-    /// A local repository whose pack writes fail once `fail` is set; counts the failures.
+    /// A local repository that fails pack writes after a configurable number of writes.
     #[derive(Debug)]
     struct FailingPacks {
         inner: LocalBackend,
-        fail: AtomicBool,
+        packs_before_failure: AtomicUsize,
         failed: Arc<AtomicUsize>,
     }
 
@@ -565,7 +585,14 @@ mod tests {
         }
 
         fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
-            if file.file_type() == FileType::Pack && self.fail.load(Ordering::SeqCst) {
+            if file.file_type() == FileType::Pack
+                && self
+                    .packs_before_failure
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_err()
+            {
                 _ = self.failed.fetch_add(1, Ordering::SeqCst);
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
             }
@@ -641,27 +668,36 @@ mod tests {
     /// [`assert_backup_stops_at`] at the widths of a 1-, 2- and 4-core host, each on a
     /// fresh repository and source (the source's copy gate opens on the backend's first
     /// failure, so nothing may carry over between widths).
-    fn assert_backup_stops(files: usize, distinct: usize) -> anyhow::Result<()> {
+    fn assert_backup_stops(
+        files: usize,
+        distinct: usize,
+        completed_packs: usize,
+    ) -> anyhow::Result<()> {
         for cores in [1, 2, 4] {
-            assert_backup_stops_at(files, distinct, Parallelism::for_cores(cores))
-                .map_err(|e| e.context(format!("at {cores} cores")))?;
+            assert_backup_stops_at(
+                files,
+                distinct,
+                Parallelism::for_cores(cores),
+                completed_packs,
+            )
+            .map_err(|e| e.context(format!("at {cores} cores")))?;
         }
         Ok(())
     }
 
     /// Runs a backup of `files` 16 KiB files, `distinct` of them distinct, into a
-    /// repository with 1 MiB data packs whose pack writes all fail, at `widths`. Asserts
-    /// it fails with the write error, read less than half the source and saved no
-    /// snapshot.
+    /// repository with 1 MiB data packs. Fails writes after `completed_packs` and
+    /// checks the original error, the source read bound, and what was persisted.
     fn assert_backup_stops_at(
         files: usize,
         distinct: usize,
         widths: Parallelism,
+        completed_packs: usize,
     ) -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let backend = Arc::new(FailingPacks {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
-            fail: AtomicBool::new(false),
+            packs_before_failure: AtomicUsize::new(usize::MAX),
             failed: Arc::new(AtomicUsize::new(0)),
         });
         let backends = RepositoryBackends::new(backend.clone());
@@ -676,7 +712,9 @@ mod tests {
             .unwrap()
             .to_indexed_ids()
             .unwrap();
-        backend.fail.store(true, Ordering::SeqCst);
+        backend
+            .packs_before_failure
+            .store(completed_packs, Ordering::SeqCst);
 
         let pulled = Arc::new(AtomicUsize::new(0));
         let src = CountingSource {
@@ -705,13 +743,33 @@ mod tests {
         assert!(pulled < files / 2, "{pulled} of {files} entries were read");
         let snapshots = backend.inner.list_with_size(FileType::Snapshot).unwrap();
         assert_eq!(snapshots.len(), 0, "a snapshot was saved");
+
+        let mut written: Vec<_> = backend
+            .list_with_size(FileType::Pack)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(written.len(), completed_packs);
+
+        let mut indexed = Vec::new();
+        for index in repo.dbe().stream_all::<IndexFile>()? {
+            match index? {
+                ListedFile::Read(_, index) => {
+                    indexed.extend(index.packs.into_iter().map(|pack| pack.id.into_inner()));
+                }
+                ListedFile::Unreadable(_, err) => return Err(err.into()),
+            }
+        }
+        written.sort_unstable();
+        indexed.sort_unstable();
+        assert_eq!(indexed, written);
         Ok(())
     }
 
     /// A failed pack write stops the backup: 64 MiB of distinct data, the first pack fails.
     #[test]
     fn a_failed_pack_write_stops_the_backup() -> anyhow::Result<()> {
-        assert_backup_stops(4096, 4096)
+        assert_backup_stops(4096, 4096, 0)
     }
 
     /// The writer's failure stops the backup by itself: after the first full pack, the
@@ -719,7 +777,12 @@ mod tests {
     #[test]
     fn a_failed_last_pack_write_stops_the_backup() -> anyhow::Result<()> {
         // 400 distinct files fill a 1 MiB pack even though the generated data compresses
-        assert_backup_stops(4096, 400)
+        assert_backup_stops(4096, 400, 0)
+    }
+
+    #[test]
+    fn a_failed_backup_indexes_its_completed_packs() -> anyhow::Result<()> {
+        assert_backup_stops(4096, 4096, 1)
     }
 
     /// Files whose stat size is not the length their reader returns: each pair is

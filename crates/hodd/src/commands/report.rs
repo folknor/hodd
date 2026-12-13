@@ -15,17 +15,21 @@ use crate::status::Status;
 use crate::supervisor::task_time_limit_minutes;
 use crate::vss::{Created, Failure, Release};
 
-fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
+fn json<W: Write, T: serde::Serialize + ?Sized>(out: &mut W, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
-    writeln!(io::stdout().lock(), "{text}")?;
+    writeln!(out, "{text}")?;
     Ok(())
 }
 
 pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
-    if as_json {
-        return json(st);
-    }
     let mut out = io::stdout().lock();
+    write_status(&mut out, st, as_json)
+}
+
+fn write_status<W: Write>(out: &mut W, st: &Status, as_json: bool) -> Result<()> {
+    if as_json {
+        return json(out, st);
+    }
     writeln!(
         out,
         "host       {}",
@@ -84,10 +88,14 @@ pub(super) fn status(st: &Status, as_json: bool) -> Result<()> {
 }
 
 pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
-    if as_json {
-        return json(snaps);
-    }
     let mut out = io::stdout().lock();
+    write_snapshots(&mut out, snaps, as_json)
+}
+
+fn write_snapshots<W: Write>(out: &mut W, snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
+    if as_json {
+        return json(out, snaps);
+    }
     for s in snaps {
         let errors = s.summary.as_ref().map_or(0, |x| x.error_count);
         writeln!(
@@ -265,5 +273,104 @@ pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> R
             )?;
             Ok(Exit::Fatal)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{Cleanup, Commit, HookStatus};
+
+    #[test]
+    fn status_json_output_parses_as_the_status() -> Result<()> {
+        let mut status = Status::new(
+            Some("db".into()),
+            "r".into(),
+            "a".into(),
+            "b".into(),
+            3,
+            Commit::Committed,
+        );
+        status.cleanup = Cleanup::Warnings;
+        let mut output = Vec::new();
+        write_status(&mut output, &status, true)?;
+        assert_eq!(serde_json::from_slice::<Status>(&output)?, status);
+        Ok(())
+    }
+
+    #[test]
+    fn status_text_reports_missing_values_and_failure_details() -> Result<()> {
+        let mut status = Status::new(
+            None,
+            "run-1".into(),
+            "started".into(),
+            "finished".into(),
+            1,
+            Commit::Not,
+        );
+        status.errors.push("scan failed".into());
+        status.warnings.push("delayed".into());
+        status.hooks = vec![
+            HookStatus {
+                name: "before".into(),
+                ok: true,
+                secs: 1,
+                error: None,
+                log: Some("runs/run-1/before.log".into()),
+            },
+            HookStatus {
+                name: "post".into(),
+                ok: false,
+                secs: 2,
+                error: Some("exited with 1".into()),
+                log: None,
+            },
+        ];
+        status.unresolved_runs.push("previous-run".into());
+
+        let mut output = Vec::new();
+        write_status(&mut output, &status, false)?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            concat!(
+                "host       (unknown: host name lookup failed)\n",
+                "run        run-1 (started .. finished)\n",
+                "result     exit 1 commit not quality - cleanup ok\n",
+                "snapshot   -\n",
+                "last ok    never\n",
+                "error      scan failed\n",
+                "warning    delayed\n",
+                "hook log   post (none: no output file was created)\n",
+                "unresolved previous-run\n",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_text_reports_ids_time_paths_tags_and_errors() -> Result<()> {
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut snapshot = SnapshotFile::from_options(&hodd_repo::SnapshotOptions::default())?;
+        snapshot.id = id.parse()?;
+        // A zoned time needs its bracketed zone annotation.
+        snapshot.time = "2026-12-13T11:00:00+00:00[UTC]".parse()?;
+        snapshot.hostname = "host".into();
+        snapshot.paths = r"C:\Data,D:\Logs".parse()?;
+        snapshot.tags = "daily,weekly".parse()?;
+        snapshot
+            .summary
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("snapshot options omitted the summary"))?
+            .error_count = 2;
+
+        let mut output = Vec::new();
+        write_snapshots(&mut output, &[snapshot], false)?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            format!(
+                "{id}  2026-12-13T11:00:00Z  host         errors=2   C:\\Data D:\\Logs  [daily,weekly]\n"
+            )
+        );
+        Ok(())
     }
 }

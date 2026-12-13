@@ -1,0 +1,74 @@
+{
+  "version": 2,
+  "host": "db",
+  "run_id": "r",
+  "started": "a",
+  "finished": "b",
+  "exit_code": 3,
+  "commit": "committed",
+  "quality": "partial",
+  "cleanup": "warnings",
+  "snapshot_id": "s",
+  "parent_id": "p",
+  "vss": "used",
+  "vss_release": "completed",
+  "writers": [
+    {
+      "name": "SqlServerWriter",
+      "state": "stable",
+      "phase": "complete",
+      "failure": null,
+      "consistency_unverified": true
+    }
+  ],
+  "writer_findings": [
+    "f"
+  ],
+  "summary": {
+    "files_new": 1,
+    "files_changed": 2,
+    "files_unmodified": 3,
+    "dirs_new": 4,
+    "data_added": 5,
+    "data_added_packed": 6,
+    "total_files_processed": 7,
+    "total_bytes_processed": 8,
+    "error_count": 9,
+    "unrepaired_trees": 0
+  },
+  "errors": [
+    "e"
+  ],
+  "warnings": [
+    "w"
+  ],
+  "hooks": [
+    {
+      "name": "sql",
+      "ok": false,
+      "secs": 1,
+      "error": "exited with 1",
+      "log": "runs/r/sql.log"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "a",
+      "in_snapshot": true,
+      "problem": null
+    },
+    {
+      "path": "b",
+      "in_snapshot": false,
+      "problem": "missing"
+    }
+  ],
+  "unresolved_runs": [
+    "u"
+  ],
+  "last_success": {
+    "time": "t",
+    "snapshot_id": "last"
+  },
+  "repository_id": "id"
+}

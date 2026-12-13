@@ -277,12 +277,15 @@ impl Cancel {
     }
 }
 
+/// The number of packs buffered in each writer's channel.
+pub(crate) const PACK_WRITER_QUEUE: usize = 1;
+
 /// The `Packer` is responsible for packing blobs into pack files.
 ///
 /// Only [`Packer::finalize`] saves the last, unfinished pack. A packer dropped without it
 /// (a backup that failed elsewhere) aborts: blobs still in its pipeline are discarded,
 /// packs queued for writing are not written, and the drop waits for a pack write
-/// already in progress (and its index entry) before returning.
+/// already in progress and its registration with the shared indexer before returning.
 ///
 /// A failure in the packer (compression, a pack write, indexing a written pack) is
 /// recorded in its [`Cancel`] when it happens. From then on no pack write starts,
@@ -593,7 +596,6 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
                 indexer,
                 blob_type,
             },
-            1,
             aborted.clone(),
             cancel.clone(),
         ));
@@ -953,16 +955,14 @@ impl Actor {
     /// # Arguments
     ///
     /// * `fwh` - The file writer handle.
-    /// * `queue_len` - The length of the queue.
     /// * `aborted` - Set when the owning packer is dropped without `finalize`.
     /// * `cancel` - The backup's stop signal; a write or index failure is recorded there.
     fn new<BE: DecryptWriteBackend>(
         fwh: FileWriterHandle<BE>,
-        queue_len: usize,
         aborted: Arc<AtomicBool>,
         cancel: Cancel,
     ) -> Self {
-        let (tx, rx) = sync_channel::<Work<PackLoad>>(queue_len);
+        let (tx, rx) = sync_channel::<Work<PackLoad>>(PACK_WRITER_QUEUE);
         let stage = match fwh.blob_type {
             BlobType::Data => Stage::DataWriter,
             BlobType::Tree => Stage::TreeWriter,

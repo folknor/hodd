@@ -37,7 +37,8 @@ try {
     $stream.Dispose()
 }
 '@ | Set-Content -LiteralPath $readerScript
-    $before = (Get-FileHash -LiteralPath $cachedSnapshot).Hash
+    # The reader must retain the damaged bytes from before hodd atomically replaces the file.
+    $preReplacementHash = (Get-FileHash -LiteralPath $cachedSnapshot).Hash
     $output = Join-Path $logs 'cache-reader.txt'
     $reader = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -PassThru `
         -ArgumentList "-NoProfile -File `"$readerScript`" `"$cachedSnapshot`" `"$marker`" `"$release`"" `
@@ -52,20 +53,25 @@ try {
         if ((Get-FileHash -LiteralPath $cachedSnapshot).Hash -ne $knownGood) { throw 'Snapshot cache was not repaired' }
         Set-Content -LiteralPath $release -Value 'read now'
         if (-not $reader.WaitForExit(10000) -or $reader.ExitCode -ne 0) { throw 'Cache reader failed' }
-        if ((Get-Content -LiteralPath $output -Raw).Trim() -ne $before) {
-            throw 'Open reader did not retain the old bytes'
+        if ((Get-Content -LiteralPath $output -Raw).Trim() -ne $preReplacementHash) {
+            throw 'Open reader did not retain the pre-replacement damaged bytes'
         }
     } finally {
         if (-not $reader.HasExited) { $reader.Kill() }
         $reader.Dispose()
-        # Leave the rest of the cases a usable cache if repair failed.
+        # The first repair was asserted above; restore the fixture for subsequent cases.
         Invoke-Hodd 'snapshots' @('--json') | Out-Null
     }
 }
 
 foreach ($kind in 'Junction', 'SymbolicLink') {
     foreach ($level in 'root', 'type', 'shard') {
-        Test-Case "cache stale-temp traversal skips $kind at $level" {
+        $caseName = if ($level -eq 'root') {
+            "cache root $kind is refused"
+        } else {
+            "cache stale-temp traversal skips $kind at $level"
+        }
+        Test-Case $caseName {
             if (-not $cacheRoot) { throw 'No cache fixture' }
             $dir = (New-Item -ItemType Directory (Join-Path $root "cache-$kind-$level")).FullName
             $aliasState = Join-Path $dir 'state'
@@ -83,10 +89,13 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
                 'shard' { $left = Join-Path $left 'index\aa'; $suffix = '.' }
             }
             $tempDir = (New-Item -ItemType Directory -Force (Join-Path $right $suffix)).FullName
-            $name = ('a' * 64) + '-tmp-probe'
-            $sentinel = Join-Path $tempDir $name
-            Set-Content -LiteralPath $sentinel -Value 'must survive cache cleanup'
-            [IO.File]::SetLastWriteTimeUtc($sentinel, [datetime]::UtcNow.AddDays(-2))
+            $sentinel = $null
+            if ($level -ne 'root') {
+                $name = ('a' * 64) + '-tmp-probe'
+                $sentinel = Join-Path $tempDir $name
+                Set-Content -LiteralPath $sentinel -Value 'must survive cache cleanup'
+                [IO.File]::SetLastWriteTimeUtc($sentinel, [datetime]::UtcNow.AddDays(-2))
+            }
             $null = New-Item -ItemType Directory -Force (Split-Path $left)
             $null = New-Item -ItemType $kind -Path $left -Target $right
             # Below the root, a stale temp in an ordinary shard of the same cache must go on
@@ -99,7 +108,9 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
                 [IO.File]::SetLastWriteTimeUtc($control, [datetime]::UtcNow.AddDays(-2))
             }
             Invoke-LoggedHodd "cache-$kind-$level" @('snapshots', '--config', $cfg)
-            if (-not (Test-Path -LiteralPath $sentinel -PathType Leaf)) { throw "Cleanup followed the $kind" }
+            if ($sentinel -and -not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
+                throw "Cleanup followed the $kind"
+            }
             if ($control -and (Test-Path -LiteralPath $control)) { throw 'Cleanup did not run in the ordinary shard' }
             if ($level -eq 'root') {
                 $stderr = Join-Path $logs ('hodd-{0:D2}-cache-{1}-{2}.stderr.txt' -f $script:hoddInvocation, $kind, $level)

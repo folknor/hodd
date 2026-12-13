@@ -31,7 +31,7 @@ use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
-use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
+use crate::protocol::tags::{HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
 use crate::state::StateDir;
@@ -185,6 +185,7 @@ struct Run<'a> {
     diagnostics: Diagnostics,
     hooks: Vec<crate::status::HookStatus>,
     artifacts: Vec<Artifact>,
+    manifest_failed: bool,
     entries: Vec<Entry>,
     /// The history read and every append of this run succeeded, so compaction may run.
     journal_intact: bool,
@@ -587,6 +588,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         diagnostics: Diagnostics::default(),
         hooks: Vec::new(),
         artifacts: Vec::new(),
+        manifest_failed: false,
         entries,
         journal_intact,
         repositories,
@@ -866,6 +868,9 @@ impl Run<'_> {
         }
 
         let mut tags = vec![HODD_TAG.to_string(), run_tag(&self.run_id)];
+        if self.manifest_failed {
+            tags.push(MANIFEST_FAILURE_TAG.to_string());
+        }
         tags.extend(cfg.tags.iter().filter(|t| *t != HODD_TAG).cloned());
         // `backup_inner` finishes the run before `main` when the host lookup failed.
         let Some(host) = self.host.clone() else {
@@ -1148,8 +1153,8 @@ impl Run<'_> {
     /// Every `started`/`unknown` run is looked up by its run tag.
     /// A run not found is `not` only if the listing is complete; otherwise its snapshot
     /// may be one of the unreadable files, and it stays unresolved. A match supplies
-    /// the snapshot timestamp and summary. Artifact verification is not replayed, so
-    /// reconciled quality only reflects the evidence stored in the snapshot.
+    /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
+    /// verification is not replayed during reconciliation.
     fn reconcile(&mut self, listing: &SnapshotListing) {
         let snaps = &listing.snapshots;
         let open: Vec<String> = self
@@ -1171,6 +1176,7 @@ impl Run<'_> {
                         Some(sum)
                             if sum.error_count == 0
                                 && sum.unrepaired_trees == 0
+                                && !s.tags.contains(MANIFEST_FAILURE_TAG)
                                 && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
                         {
                             Quality::Complete
@@ -1310,6 +1316,9 @@ impl Run<'_> {
                     } else {
                         Hooks::Abort
                     };
+                } else if h.manifest {
+                    // No artifacts reach the worker for a failed required manifest.
+                    self.manifest_failed = true;
                 }
             }
         }
@@ -1335,8 +1344,12 @@ impl Run<'_> {
         let spawn = || {
             let encoded = encoded.map_err(|e| (io::Error::other(e), Worker::NotSpawned))?;
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
-            let mut child = crate::platform::spawn_worker(&exe, &reap)
-                .map_err(|e| (e.error, Worker::from(e.gone)))?;
+            let mut child = crate::platform::spawn_worker(
+                &exe,
+                #[cfg(not(windows))]
+                &reap,
+            )
+            .map_err(|e| (e.error, Worker::from(e.gone)))?;
             // The relay runs before the job is sent, so nothing the worker writes to
             // stderr waits on a reader that is not there yet.
             let relay = start_relay(child.take_stderr());
@@ -1543,14 +1556,10 @@ impl Run<'_> {
                 hodd_repo::UNREPAIRED_TREES_TAG
             ));
         }
+        let mut partial = self.manifest_failed || r.summary.error_count > 0 || unrepaired > 0;
         if self.args.dry_run {
-            return if r.summary.error_count == 0 && unrepaired == 0 {
-                Exit::Ok
-            } else {
-                Exit::Partial
-            };
+            return if partial { Exit::Partial } else { Exit::Ok };
         }
-        let mut partial = r.summary.error_count > 0 || unrepaired > 0;
         for a in &r.artifacts {
             if !a.in_snapshot {
                 partial = true;

@@ -316,11 +316,16 @@ vss = "off"
     };
     hodd(&["init"]);
     hodd(&["backup"]);
+    let first: Value = serde_json::from_slice(&fs::read(d.join("state/status.json"))?)?;
+    let first_id = first["snapshot_id"].as_str().context("first snapshot_id")?;
     fs::write(d.join("data/a.txt"), b"alpha2")?;
     hodd(&["backup"]);
     let status: Value = serde_json::from_str(&fs::read_to_string(d.join("state/status.json"))?)?;
     let id = status["snapshot_id"].as_str().context("snapshot_id")?;
-    assert!(status["parent_id"].is_string(), "second run is incremental");
+    assert_eq!(status["parent_id"], first_id, "{status}");
+    assert_eq!(status["summary"]["files_new"], 0, "{status}");
+    assert_eq!(status["summary"]["files_changed"], 1, "{status}");
+    assert_eq!(status["summary"]["files_unmodified"], 1, "{status}");
 
     restic(&restic_url, &d.join("pw"), &["check", "--read-data"]);
 

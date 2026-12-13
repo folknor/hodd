@@ -1,10 +1,10 @@
-//! Lowercase hexadecimal encoding and decoding of either case, as the `hex` crate did.
+//! Lowercase hexadecimal encoding and case-sensitive or case-insensitive decoding.
 
 use std::fmt;
 
 /// Why a hexadecimal string could not be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HexError {
+pub enum HexError {
     /// The string has an odd number of characters.
     OddLength,
     /// The string does not decode to the expected number of bytes.
@@ -33,20 +33,32 @@ impl fmt::Display for HexError {
 impl std::error::Error for HexError {}
 
 /// The lowercase hexadecimal digits.
-pub(crate) const DIGITS: &[u8; 16] = b"0123456789abcdef";
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// The value of one hexadecimal digit, in either case.
+/// The value of one lowercase hexadecimal digit.
 const fn value(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
 }
 
 /// Decodes `s`, of either case, into exactly `out.len()` bytes.
 pub(crate) fn decode_into(s: &str, out: &mut [u8]) -> Result<(), HexError> {
+    decode_into_with_case(s, out, true)
+}
+
+/// Decodes lowercase hexadecimal into exactly `out.len()` bytes.
+///
+/// # Errors
+///
+/// Returns an error for a length mismatch or a character outside `0-9a-f`.
+pub fn decode_into_lower(s: &str, out: &mut [u8]) -> Result<(), HexError> {
+    decode_into_with_case(s, out, false)
+}
+
+fn decode_into_with_case(s: &str, out: &mut [u8], allow_uppercase: bool) -> Result<(), HexError> {
     if s.len() % 2 != 0 {
         return Err(HexError::OddLength);
     }
@@ -60,7 +72,13 @@ pub(crate) fn decode_into(s: &str, out: &mut [u8]) -> Result<(), HexError> {
             let (index, c) = digits.next().ok_or(HexError::InvalidLength)?;
             *slot = u8::try_from(c)
                 .ok()
-                .and_then(value)
+                .and_then(|digit| {
+                    value(if allow_uppercase {
+                        digit.to_ascii_lowercase()
+                    } else {
+                        digit
+                    })
+                })
                 .ok_or(HexError::InvalidChar { c, index })?;
         }
         *byte = pair[0] << 4 | pair[1];
@@ -79,12 +97,18 @@ pub(crate) fn decode(s: &str) -> Result<Vec<u8>, HexError> {
 /// Encodes `bytes` as lowercase hexadecimal.
 pub(crate) fn encode(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    let mut out = vec![0; bytes.len() * 2];
+    encode_into(bytes, &mut out);
+    String::from_utf8(out).expect("hexadecimal digits are ASCII")
+}
+
+/// Encodes lowercase hexadecimal into a buffer with two slots per input byte.
+pub(crate) fn encode_into(bytes: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), bytes.len() * 2);
+    for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
-    out
 }
 
 #[cfg(test)]

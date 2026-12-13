@@ -24,6 +24,13 @@ pub(super) type Locations = BTreeMap<(BlobType, BlobId), Vec<IndexEntry>>;
 pub(super) type Blobs = BTreeSet<(BlobType, BlobId)>;
 
 #[derive(Debug)]
+pub(super) struct PackWrite {
+    pub(super) kind: BlobType,
+    pub(super) id: Id,
+    pub(super) published: bool,
+}
+
+#[derive(Debug)]
 pub(super) struct Store {
     inner: LocalBackend,
     control: Mutex<Option<(Fault, Arc<Probe>)>>,
@@ -46,21 +53,7 @@ impl Store {
         *self.control.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn data_write(&self) -> RusticResult<()> {
-        let control = self
-            .control
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some((fault, probe)) = control else {
-            return Ok(());
-        };
-        let first = probe.update(|state| {
-            state
-                .data_writes_after_walk
-                .push(state.events.contains(&Event::WalkFinished));
-            state.data_writes_after_walk.len() == 1
-        });
+    fn data_write(fault: Fault, first: bool) -> RusticResult<()> {
         if fault == Fault::SlowWriter && first {
             // Delay the write independently of the consumer's buffering policy.
             thread::sleep(Duration::from_millis(100));
@@ -130,10 +123,36 @@ impl WriteBackend for Store {
     }
 
     fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
-        if matches!(file, BackendFile::Pack(BlobType::Data)) {
-            self.data_write()?;
+        let control = self
+            .control
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (BackendFile::Pack(kind), Some((fault, probe))) = (file, control) else {
+            return self.inner.write_bytes(file, id, content);
+        };
+        // The writer calls the backend directly after admitting a pack. Record the
+        // attempt before a fault can return or unwind, and publication after success.
+        let (attempt, first_data_write) = probe.update(|state| {
+            let attempt = state.pack_writes.len();
+            state.pack_writes.push(PackWrite {
+                kind,
+                id: *id,
+                published: false,
+            });
+            if kind == BlobType::Data {
+                state
+                    .data_writes_after_walk
+                    .push(state.events.contains(&Event::WalkFinished));
+            }
+            (attempt, state.data_writes_after_walk.len() == 1)
+        });
+        if kind == BlobType::Data {
+            Self::data_write(fault, first_data_write)?;
         }
-        self.inner.write_bytes(file, id, content)
+        self.inner.write_bytes(file, id, content)?;
+        probe.update(|state| state.pack_writes[attempt].published = true);
+        Ok(())
     }
 
     fn write_new(&self, kind: FileType, id: &Id, content: Bytes) -> RusticResult<()> {

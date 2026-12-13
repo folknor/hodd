@@ -134,14 +134,30 @@ mod tests {
     use super::*;
     use hodd_vss::path::SHADOW_DEVICE_NAMESPACE;
 
+    #[cfg(not(windows))]
     #[test]
     fn live_resolver_is_identity_off_windows() {
-        if !cfg!(windows) {
-            assert_eq!(
-                LiveResolver.resolve(Path::new("/a/b")),
-                Resolved::Read("/a/b".into())
-            );
-        }
+        assert_eq!(
+            LiveResolver.resolve(Path::new("/a/b")),
+            Resolved::Read("/a/b".into())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_resolver_adds_verbatim_disk_prefix() {
+        let original = Path::new(r"D:\Data\name. ");
+        let Resolved::Read(read) = LiveResolver.resolve(original) else {
+            panic!("drive-absolute path must resolve");
+        };
+        let plain: Vec<u16> = r"D:\Data\name. ".encode_utf16().collect();
+        let verbatim = hodd_vss::path::verbatim_disk_path(&plain).expect("a disk path");
+        let expected = String::from_utf16(&verbatim).expect("valid UTF-16");
+        assert_eq!(read.as_os_str(), std::ffi::OsStr::new(&expected));
+        assert_eq!(
+            LiveResolver.resolve(Path::new(r"D:relative")),
+            Resolved::Outside
+        );
     }
 
     /// A blocked edge at `C:\Data\M` blocks `M` itself, but a path below it (reached only

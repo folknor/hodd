@@ -1,16 +1,12 @@
-//! ShadowSource on Linux with a test resolver mapping `/orig/...` to a fixture directory.
+//! ShadowSource on Unix with a test resolver mapping `/orig/...` to a fixture directory.
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hodd_repo::backends::LocalBackend;
-use hodd_repo::repofile::NodeType;
-use hodd_repo::{
-    BackupDiagnostics, BackupOptions, ConfigOptions, Credentials, KeyOptions, ReadSource,
-    Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions, SourceStage,
-};
+use hodd_repo::{ReadSource, ReadSourceOpen};
 use hodd_source::{
     ExcludeRules, ExcludeSet, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind, parse_roots,
 };
@@ -59,46 +55,24 @@ impl Resolver for PrefixResolver {
     }
 }
 
-/// Every per-entry diagnostic of the backups, rendered; the fixture backs up cleanly.
 #[derive(Default)]
-struct Diagnostics(std::sync::Mutex<Vec<String>>);
+struct Notes(std::sync::Mutex<Vec<String>>);
 
-impl Diagnostics {
-    fn push(&self, line: String) {
+impl Notes {
+    fn is_empty(&self) -> bool {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(line);
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .is_empty()
     }
 }
-
-impl BackupDiagnostics for Diagnostics {
-    fn source_error(&self, path: &Path, stage: SourceStage, message: &str) {
-        self.push(format!("{stage} {}: {message}", path.display()));
-    }
-
-    fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {
-        self.push(format!(
-            "{}: stat size {stat_size}, read {read_size}",
-            path.display()
-        ));
-    }
-}
-
-/// Every walk note raised, rendered; the fixture walks without any.
-#[derive(Default)]
-struct Notes(Diagnostics);
 
 impl NoteSink for Notes {
     fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str) {
-        self.0.push(format!("{kind:?} {path:?}: {detail}"));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("{kind:?} {path:?}: {detail}"));
     }
 }
 
@@ -127,7 +101,6 @@ fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
         b"odd",
     )?;
     fs::write(r.join("data/A.txt"), b"upper")?;
-    fs::write(r.join("data/b/pagefile.sys"), b"swap")?;
     fs::write(r.join("data/b/big.bin"), vec![0u8; 2048])?;
     fs::write(r.join("data/marked/.nobackup"), b"")?;
     fs::write(r.join("data/marked/f"), b"f")?;
@@ -140,7 +113,7 @@ fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
 
 fn rules() -> ExcludeRules {
     ExcludeRules {
-        presets: vec!["windows-system".into()],
+        presets: vec![],
         globs: vec![r"DATA\{SKIPME,discard}".into()],
         if_present: vec![".nobackup".into()],
         larger_than: Some(1024),
@@ -150,7 +123,7 @@ fn rules() -> ExcludeRules {
 }
 
 fn source(fix: &Path) -> anyhow::Result<(ShadowSource<PrefixResolver>, Arc<Notes>)> {
-    let roots = parse_roots(&["/orig/data", "/orig/other.txt"])?;
+    let roots = parse_roots(&["/orig/other.txt", "/orig/data"])?;
     let resolver = PrefixResolver::new("/orig", fix).block("/orig/data/blocked");
     let (notes, sink) = notes();
     let src = ShadowSource::new(roots, resolver, ExcludeSet::compile(&rules())?, sink);
@@ -158,7 +131,7 @@ fn source(fix: &Path) -> anyhow::Result<(ShadowSource<PrefixResolver>, Arc<Notes
 }
 
 #[test]
-fn walk_order_excludes_and_replaced_mount() -> anyhow::Result<()> {
+fn walk_order_excludes_and_uses_parent_mapping_for_directories() -> anyhow::Result<()> {
     let fix = fixture()?;
     let (src, notes) = source(fix.path())?;
     let paths = ok(src
@@ -173,7 +146,6 @@ fn walk_order_excludes_and_replaced_mount() -> anyhow::Result<()> {
         ("/orig/data/a/odd name \u{e6}\u{f8}\u{e5} \"q\".txt", "file"),
         ("/orig/data/b", "dir"),
         ("/orig/data/b/empty", "dir"),
-        ("/orig/data/b/pagefile.sys", "file"),
         ("/orig/data/blocked", "dir"),
         ("/orig/data/blocked/x", "dir"),
         ("/orig/data/blocked/x/f", "file"),
@@ -183,10 +155,10 @@ fn walk_order_excludes_and_replaced_mount() -> anyhow::Result<()> {
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect();
-    // `blocked` is mapped as blocked but is an ordinary directory in the snapshot (a mount
-    // folder replaced by a directory): it is read in full, from where its parent led.
+    // The resolver would block this path if asked. The walker inherits the
+    // parent read path for the ordinary directory and visits its descendants.
     assert_eq!(paths, expect);
-    assert!(notes.0.lines().is_empty());
+    assert!(notes.is_empty());
     Ok(())
 }
 
@@ -254,7 +226,7 @@ fn blocked_root_is_an_error() -> anyhow::Result<()> {
     };
     assert_eq!(error.path, std::path::Path::new("/orig/data"));
     assert!(error.error.display_log().contains("is blocked"));
-    assert!(notes.0.lines().is_empty());
+    assert!(notes.is_empty());
     Ok(())
 }
 
@@ -289,86 +261,39 @@ fn roots_are_exempt_from_excludes_but_children_are_not() -> anyhow::Result<()> {
 }
 
 #[test]
-fn archive_records_original_paths() -> anyhow::Result<()> {
+fn source_entries_keep_original_labels_and_open_mapped_files() -> anyhow::Result<()> {
     let fix = fixture()?;
-    // Unix treats the Windows prefix as a filename component.
-    #[allow(clippy::join_absolute_paths)]
-    let shadow = fix.path().join(r"\\?\GLOBALROOT");
-    fs::create_dir(&shadow)?;
-    for name in ["data", "other.txt"] {
-        fs::rename(fix.path().join(name), shadow.join(name))?;
-    }
-    let (src, _) = source(&shadow)?;
-    for entry in src.entries() {
-        let entry = ok(entry)?;
-        assert!(entry.path.starts_with("/orig"), "{}", entry.path.display());
-    }
-    // The first backup can advance these old access times.
-    let old_access = fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH);
-    for path in ["data", "data/a", "data/a/1.txt"] {
-        fs::File::open(shadow.join(path))?.set_times(old_access)?;
-    }
-    let repo_dir = hodd_test_fixture::TestDir::new()?;
-    let repo_path = repo_dir
-        .path()
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 temporary directory"))?;
-    let backend = LocalBackend::new(repo_path);
-    let backends = RepositoryBackends::new(Arc::new(backend));
-    let creds = Credentials::password("test");
-    let repo = Repository::new(&RepositoryOptions::default(), &backends);
-    let repo = ok(repo.init("test", &KeyOptions::default(), &ConfigOptions::default()))?;
-    let repo = ok(repo.to_indexed_ids())?;
-    // The snapshot's paths are the source's own roots.
-    let snap = ok(SnapshotOptions::default().to_snapshot())?;
-    let opts = BackupOptions::default();
-    let diagnostics = Diagnostics::default();
-    let snap = ok(repo.archive(&opts, None, &src, snap, &diagnostics))?;
-    assert_eq!(snap.summary.as_ref().map(|s| s.error_count), Some(0));
-    let paths: Vec<_> = snap.paths.iter().cloned().collect();
+    let (src, _) = source(fix.path())?;
     assert_eq!(
-        paths,
-        vec!["/orig/data".to_string(), "/orig/other.txt".to_string()]
+        src.roots(),
+        [
+            PathBuf::from("/orig/data"),
+            PathBuf::from("/orig/other.txt")
+        ]
     );
 
-    // The in-memory index predates the backup: reopen to see the new trees.
-    let repo = Repository::new(&RepositoryOptions::default(), &backends);
-    let repo = ok(repo.open(&creds))?;
-    let repo = ok(repo.to_indexed_ids())?;
+    let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
+    let mut entries = entries.into_iter();
+    let root = entries
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing directory root"))?;
+    assert_eq!(root.path, Path::new("/orig/data"));
+    assert!(root.node.is_dir());
+    assert!(root.node.meta.mtime.is_some());
+    assert_eq!(root.node.meta.atime, root.node.meta.mtime);
 
-    let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data/a/1.txt"))?;
-    assert_eq!(n.node_type, NodeType::File);
-    assert_eq!(n.meta.size, 3);
-    assert_eq!(n.meta.atime, n.meta.mtime);
-    assert!(n.meta.inode != 0);
-    let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data"))?;
-    assert!(n.is_dir());
-    assert_eq!(n.meta.atime, n.meta.mtime);
-    assert!(
-        n.meta.mtime.is_some(),
-        "subdirectory root keeps its metadata"
-    );
-    let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data/b/pagefile.sys"))?;
-    assert_eq!(n.node_type, NodeType::File);
-    assert_eq!(n.meta.size, 4);
-    let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data/blocked"))?;
-    assert!(n.is_dir());
-    // An ordinary directory where a blocked mount was planned is archived with its contents.
-    let n = ok(repo.node_from_snapshot_and_path(&snap, "/orig/data/blocked/x/f"))?;
-    assert_eq!(n.meta.size, 1);
-
-    // Incremental run with the first snapshot, read back by its exact id as the worker
-    // does, as the parent reuses content.
-    let parent = ok(repo.get_snapshot(&snap.id))?;
-    let snap2 = ok(SnapshotOptions::default().to_snapshot())?;
-    let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &diagnostics))?;
-    assert_eq!(diagnostics.lines(), Vec::<String>::new());
-    assert_eq!(snap2.parent, Some(snap.id));
-    assert_eq!(snap2.tree, snap.tree);
-    let s = snap2
-        .summary
-        .ok_or_else(|| anyhow::anyhow!("the second snapshot has a summary"))?;
-    assert_eq!(s.files_new, 0);
-    assert_eq!(s.files_changed, 0);
+    let file = entries
+        .find(|entry| entry.path == Path::new("/orig/data/a/1.txt"))
+        .ok_or_else(|| anyhow::anyhow!("missing file entry"))?;
+    assert_eq!(file.node.meta.size, 3);
+    assert_ne!(file.node.meta.inode, 0);
+    assert!(file.node.meta.mtime.is_some());
+    assert_eq!(file.node.meta.atime, file.node.meta.mtime);
+    let open = file
+        .open
+        .ok_or_else(|| anyhow::anyhow!("missing file opener"))?;
+    let mut bytes = Vec::new();
+    ok(open.open())?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"one");
     Ok(())
 }

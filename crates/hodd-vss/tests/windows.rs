@@ -1,16 +1,21 @@
 //! Windows integration tests. Every test is `#[ignore]`: run explicitly with
-//! `-- --ignored` on a disposable, elevated Windows VM. The two-hop mount case
-//! requires `HODD_VSS_MOUNT_FIXTURE` to name the root of the nested VHDX fixture
-//! containing `v1\v2\probe.txt`. Enable `fault-injection` for the abort case;
-//! the injected failure is scoped to its request. Linux only lint-checks this file.
+//! `scripts/windows-vss.ps1` on a disposable, elevated Windows VM. For the
+//! two-hop case, set `HODD_VSS_MOUNT_FIXTURE` to a directory containing a volume
+//! mounted at `v1`, a second volume mounted at `v1\v2`, and a readable
+//! `v1\v2\probe.txt`. The provider must support all three volumes in one set.
+//! The script enables `fault-injection` for the abort case. Injection is scoped
+//! to that request. SQL coverage lives in `scripts/windows-sql.ps1`.
 #![cfg(windows)]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use hodd_vss::path::ResolvedPath;
 use hodd_vss::{
     ComSecurity, DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy,
 };
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 fn opts() -> SnapshotOptions {
     SnapshotOptions::new(
@@ -73,62 +78,102 @@ fn exclusive_file_reads_frozen_content() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn drop_without_finish_cleans_up() {
-    let set = SnapshotSet::for_paths(&[temp_root()], &opts(), None).expect("create");
-    let device = set.snapshots()[0].device.clone();
+    let root = temp_root();
+    let file = root.join("drop-probe.txt");
+    let contents = b"drop cleanup probe";
+    std::fs::write(&file, contents).expect("write the cleanup probe");
+    let set = SnapshotSet::for_paths(&[&root], &opts(), None).expect("create");
+    let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("resolve the probe")
+    else {
+        panic!("probe did not resolve into the shadow");
+    };
+    assert_eq!(
+        std::fs::read(&shadow).expect("read the probe before drop"),
+        contents
+    );
     drop(set);
-    // The worker cleans up on its own; give it time, then the device must be gone.
-    for _ in 0..60 {
-        if std::fs::metadata(&device).is_err() {
-            return;
+
+    // Bound the test's wait for asynchronous cleanup.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::read(&shadow) {
+            Err(e) => {
+                let code = e.raw_os_error().map(i32::cast_unsigned);
+                assert!(
+                    matches!(code, Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)),
+                    "unexpected error reading {shadow:?} after drop: {e}"
+                );
+                break;
+            }
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "shadow still readable after drop"
+                );
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    panic!("shadow device still present after drop");
+    assert_eq!(
+        std::fs::read(file).expect("live probe still exists"),
+        contents
+    );
 }
 
 #[test]
 #[ignore = "needs an elevated Windows VM"]
-fn inventory_contains_system_writer() -> anyhow::Result<()> {
-    // Fixture assertion for the configured VM, not a general truth.
+fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
     let set = SnapshotSet::for_paths(&[temp_root()], &opts(), None)?;
-    assert!(set.inventory().iter().any(|w| w.name == "System Writer"));
+    let inventory = set.inventory();
+    assert!(!inventory.is_empty(), "no writer identities returned");
+    let mut instances = HashSet::new();
+    for writer in inventory {
+        assert!(
+            !writer.name.trim().is_empty(),
+            "blank writer name: {writer:?}"
+        );
+        assert!(!writer.instance_id.is_nil(), "nil instance ID: {writer:?}");
+        assert!(!writer.class_id.is_nil(), "nil class ID: {writer:?}");
+        assert!(
+            instances.insert(writer.instance_id),
+            "duplicate writer instance: {writer:?}"
+        );
+    }
     finish(set.abort())??;
     Ok(())
 }
 
 #[test]
-#[ignore = "needs an elevated Windows VM with the C -> V1 -> V2 VHDX fixture"]
+#[ignore = "needs an elevated Windows VM and an explicit two-hop volume-mount fixture"]
 fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
-    const VSS_E_NESTED_VOLUME_LIMIT: hodd_vss::HResult =
-        hodd_vss::HResult(0x8004_232C_u32.cast_signed());
     let dir = PathBuf::from(std::env::var("HODD_VSS_MOUNT_FIXTURE")?);
-    let set = match SnapshotSet::for_paths(&[&dir], &opts(), None) {
-        Err(e)
-            if e.cleanup.is_empty()
-                && matches!(
-                    e.kind,
-                    hodd_vss::ErrorKind::Com {
-                        op: "AddToSnapshotSet",
-                        hr: VSS_E_NESTED_VOLUME_LIMIT,
-                    }
-                ) =>
-        {
-            eprintln!(
-                "SKIP two_hop_mount_resolves_to_child_shadow: VSS_E_NESTED_VOLUME_LIMIT \
-                 (0x8004232C), VSS does not support this VHDX fixture in one snapshot set"
-            );
-            return Ok(());
-        }
-        result => result?,
+    let first = dir.join("v1");
+    let second = first.join("v2");
+    let probe = second.join("probe.txt");
+    let expected = std::fs::read(&probe)?;
+    let set = SnapshotSet::for_paths(&[&dir], &opts(), None)?;
+    let resolve_shadow = |path: &std::path::Path| {
+        let ResolvedPath::Shadow(shadow) = set.map().resolve_path(path)? else {
+            panic!("mount fixture path did not resolve into a shadow: {path:?}");
+        };
+        Ok::<_, hodd_vss::path::PathError>(shadow)
     };
-    assert!(set.snapshots().len() >= 3);
-    let inner = dir.join("v1").join("v2").join("probe.txt");
-    match set.map().resolve_path(&inner)? {
-        ResolvedPath::Shadow(p) => {
-            std::fs::metadata(p)?;
-        }
-        other => panic!("{other:?}"),
+    let root_shadow = resolve_shadow(&dir)?;
+    let first_device = resolve_shadow(&first)?;
+    let second_device = resolve_shadow(&second)?;
+    assert_ne!(first_device, second_device);
+    for device in [&first_device, &second_device] {
+        assert!(set.snapshots().iter().any(|s| &s.device == device));
+        assert!(!root_shadow.starts_with(device));
     }
+    assert!(
+        set.snapshots()
+            .iter()
+            .any(|s| root_shadow.starts_with(&s.device))
+    );
+    let shadow = resolve_shadow(&probe)?;
+    assert_eq!(shadow, second_device.join("probe.txt"));
+    assert_eq!(std::fs::read(shadow)?, expected);
     finish(set.abort())??;
     Ok(())
 }

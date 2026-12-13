@@ -1,4 +1,4 @@
-#Requires -Version 7.1
+#Requires -Version 7.2
 #Requires -RunAsAdministrator
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -13,7 +13,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 $logs = (New-Item -Force -ItemType Directory $LogDirectory).FullName
 $root = (New-Item -ItemType Directory (Join-Path $env:SystemDrive "\hodd-e2e-$([guid]::NewGuid())")).FullName
 $source = Join-Path $root 'source tree'
-$config = Join-Path $root 'hodd.toml'
+$config = Join-Path $root 'hodd config.toml'
 $state = Join-Path $root 'state'
 $passwordFile = Join-Path $root 'repo-password.dpapi'
 $facts = $null
@@ -107,23 +107,25 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
 # Every e2e config, the base one and its variants, is rendered here from its inputs. A
 # variant is never a text edit of another config, which would silently do nothing if
 # the other's spelling moved.
-function Write-E2eConfig([string]$Path, [string[]]$Roots, [string]$StateDir) {
+function Write-E2eConfig([string]$Path, [string[]]$Roots, [string]$StateDir,
+    [string]$Runtime = '5m', [string]$Repository = $url, [string]$Extra = '', [string]$Vss = 'required') {
     $paths = ($Roots | ForEach-Object { "'$_'" }) -join ', '
     @"
 version = 1
 [repository]
-url = '$url'
+url = '$Repository'
 password-file = '$passwordFile'
 password-format = "dpapi"
 [backup]
 paths = [$paths]
 state-dir = '$StateDir'
-vss = "required"
+vss = "$Vss"
 vss-writers = "lenient"
-max-runtime = "5m"
+max-runtime = "$Runtime"
 cleanup-budget = "30s"
 [status]
 event-log = true
+$Extra
 "@ | Set-Content -LiteralPath $Path
 }
 
@@ -146,6 +148,181 @@ function Assert-Backup($status = (Read-Status)) {
         throw "Expected a complete VSS backup, got $($status | ConvertTo-Json -Depth 12 -Compress)"
     }
     $status
+}
+
+# A demand start can verify the action, but it bypasses the scheduler's execution limit.
+function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline) {
+    do {
+        $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
+        $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+        # Ready can be visible while LastTaskResult still says running or not yet run.
+        if ($info.LastRunTime -gt $Previous -and $task.State -eq 'Ready' -and
+            $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
+            return $info
+        }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $Deadline)
+    throw "Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult))"
+}
+
+function Test-ScheduledBackstop {
+    $fixture = (New-Item -ItemType Directory (Join-Path $root 'scheduled-backstop')).FullName
+    $fixtureLogs = (New-Item -ItemType Directory (Join-Path $logs 'scheduled-backstop')).FullName
+    $cfg = Join-Path $fixture 'backstop config.toml'
+    $gate = Join-Path $fixture 'stall'
+    $blocked = Join-Path $fixture 'blocked'
+    $relayScript = Join-Path $fixture 'relay.py'
+    $portFile = Join-Path $fixture 'port'
+    # The supervisor finishes its repository preflight before the hook arms this relay.
+    # The worker opens a separate connection and waits for a reply that never comes.
+    @'
+import pathlib
+import select
+import socket
+import socketserver
+import sys
+import time
+
+upstream, gate, blocked, port_file = sys.argv[1:]
+
+class Relay(socketserver.BaseRequestHandler):
+    def handle(self):
+        if pathlib.Path(gate).exists():
+            pathlib.Path(blocked).touch()
+            time.sleep(300)
+            return
+        with socket.create_connection(("127.0.0.1", int(upstream)), timeout=10) as remote:
+            remote.settimeout(None)
+            peers = {self.request: remote, remote: self.request}
+            while True:
+                readable, _, _ = select.select(list(peers), [], [])
+                for peer in readable:
+                    data = peer.recv(65536)
+                    if not data:
+                        return
+                    peers[peer].sendall(data)
+
+with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as server:
+    pathlib.Path(port_file).write_text(str(server.server_address[1]), encoding="ascii")
+    server.serve_forever()
+'@ | Set-Content -LiteralPath $relayScript
+    $upstream = ([uri]($url -replace '^rest:', '')).Port
+    $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+    $relayArgs = @("`"$relayScript`"", $upstream, "`"$gate`"", "`"$blocked`"", "`"$portFile`"")
+    $relay = Start-Process -FilePath $python -ArgumentList $relayArgs `
+        -RedirectStandardError (Join-Path $fixtureLogs 'relay.stderr.txt') -PassThru
+    $backstopFacts = $null
+    $channel = 'Microsoft-Windows-TaskScheduler/Operational'
+    $eventLog = $null
+    $restoreEventLog = $false
+    $supervisor = $null
+    $worker = $null
+    try {
+        $startup = (Get-Date).AddSeconds(10)
+        do {
+            if ($relay.HasExited) { throw "REST relay exited $($relay.ExitCode)" }
+            $port = if (Test-Path -LiteralPath $portFile) { Get-Content -LiteralPath $portFile -Raw }
+            if ($port -match '^[1-9][0-9]*$') { break }
+            Start-Sleep -Milliseconds 100
+        } while ((Get-Date) -lt $startup)
+        if ($port -notmatch '^[1-9][0-9]*$') { throw 'REST relay did not publish its port' }
+        $relayUrl = "rest:http://127.0.0.1:$port/smoke/"
+        $hook = Join-Path $fixture 'arm.ps1'
+        "Set-Content -LiteralPath '$gate' -Value 'stall'" |
+            Set-Content -LiteralPath $hook
+        $argv = ConvertTo-Json -Compress -InputObject @(
+            (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
+        $backstopState = Join-Path $fixture 'state'
+        Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off' -Extra @"
+[[hook]]
+name = "arm-rest-stall"
+when = "before-snapshot"
+command = $argv
+on-failure = "abort"
+timeout = "15s"
+"@
+        $backstopFacts = Get-E2eFacts $cfg @($source) $backstopState
+        & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
+            -Exe $hodd -Config $cfg -TaskName $taskName
+        $registered = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+        $registered.Settings.ExecutionTimeLimit = 'PT1M'
+        $eventLog = Get-WinEvent -ListLog $channel
+        if (-not $eventLog.IsEnabled) {
+            $eventLog.IsEnabled = $true
+            $eventLog.SaveChanges()
+            $restoreEventLog = $true
+        }
+        $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
+        $first = (Get-Date).AddSeconds(30)
+        $second = $first.AddMinutes(3)
+        $triggers = @(
+            (New-ScheduledTaskTrigger -Once -At $first)
+            (New-ScheduledTaskTrigger -Once -At $second)
+        )
+        # Keep the production action, principal and command-line guard. Shorten only the
+        # scheduler setting and use two actual time triggers in one task definition.
+        Set-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Trigger $triggers `
+            -Settings $registered.Settings | Out-Null
+        do {
+            if (Test-Path -LiteralPath $blocked) { break }
+            Start-Sleep -Milliseconds 250
+        } while ((Get-Date) -lt $first.AddSeconds(50))
+        if (-not (Test-Path -LiteralPath $blocked)) { throw 'Worker did not reach the stalled REST request' }
+        $parents = @(Get-CimInstance Win32_Process -Filter "Name = 'hodd.exe'" |
+            Where-Object { $_.ExecutablePath -eq $hodd -and $_.CommandLine -like "*$cfg*" })
+        if ($parents.Count -ne 1) { throw 'Expected one scheduled hodd supervisor' }
+        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($parents[0].ProcessId)" |
+            Where-Object { $_.ExecutablePath -eq $hodd -and $_.CommandLine -match '\sworker$' })
+        if ($children.Count -ne 1) { throw 'Expected one worker under the scheduled supervisor' }
+        $supervisor = Get-Process -Id $parents[0].ProcessId
+        $worker = Get-Process -Id $children[0].ProcessId
+        Write-Host "Observed scheduled supervisor $($supervisor.Id) and stalled worker $($worker.Id)"
+        $ended = Wait-ScheduledTaskRun $before ($second.AddSeconds(-35))
+        if ($ended.LastTaskResult -eq 0 -or (Test-Path -LiteralPath $backstopFacts.state.status_file)) {
+            throw 'Expected scheduler termination before hodd could publish final status'
+        }
+        $timeoutEvents = @(Get-WinEvent -FilterHashtable @{ LogName = $channel; Id = 329; StartTime = $first.AddSeconds(-1) } |
+            Where-Object { $_.Properties.Value -contains "$taskPath$taskName" })
+        if ($timeoutEvents.Count -ne 1) { throw 'Expected one scheduler execution-timeout event for this task' }
+        $timeoutEvents[0].ToXml() | Set-Content -LiteralPath (Join-Path $fixtureLogs 'timeout-event.xml')
+        if (-not $supervisor.WaitForExit(5000) -or -not $worker.WaitForExit(5000)) {
+            throw 'Supervisor or worker survived the scheduler timeout'
+        }
+        $journal = $backstopFacts.state.journal
+        $unfinished = @(Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object state -eq 'started')
+        if ($unfinished.Count -ne 1) { throw 'Expected a single unfinished journal entry' }
+
+        Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off'
+        Remove-Item -LiteralPath $gate
+        $recovered = Wait-ScheduledTaskRun $ended.LastRunTime ($second.AddMinutes(2))
+        if ($recovered.LastTaskResult -ne 0) { throw "Next timed trigger exited $($recovered.LastTaskResult)" }
+        $status = Get-Content -LiteralPath $backstopFacts.state.status_file -Raw | ConvertFrom-Json
+        if ($status.exit_code -ne 0 -or $status.commit -ne 'committed' -or
+            $status.quality -ne 'complete' -or -not $status.snapshot_id) {
+            throw 'Expected a complete backup on the next timed trigger'
+        }
+        $previousRun = Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object run_id -eq $unfinished[0].run_id | Select-Object -Last 1
+        if ($status.run_id -eq $unfinished[0].run_id -or $previousRun.state -ne 'not' -or
+            -not $previousRun.reconciled) {
+            throw 'Next timed trigger did not reconcile the interrupted run as not committed'
+        }
+    } finally {
+        if (-not $relay.HasExited) { $relay.Kill() }
+        $relay.Dispose()
+        if ($supervisor) { $supervisor.Dispose() }
+        if ($worker) { $worker.Dispose() }
+        if ($restoreEventLog) {
+            $eventLog.IsEnabled = $false
+            $eventLog.SaveChanges()
+        }
+        if ($backstopFacts) {
+            foreach ($path in $backstopFacts.state.status_file, $backstopFacts.state.runs, $backstopFacts.state.journal) {
+                if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $fixtureLogs -Recurse }
+            }
+        }
+    }
 }
 
 function Invoke-Sql([string]$Query) {
@@ -328,28 +505,16 @@ try {
                 -Exe $hodd -Config $config -TaskName $taskName
             $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
             Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            do {
-                Start-Sleep -Seconds 1
-                $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
-                $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-                # Ready can be visible while LastTaskResult still says running or not yet run.
-                if ($info.LastRunTime -ne $before -and $task.State -eq 'Ready' -and
-                    $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
-                    if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
-                    $status = Read-Status
-                    if ($status.run_id -and $status.run_id -ne $previous) {
-                        $script:scheduled = Assert-Backup $status
-                        # The production action has no stderr; its record is the run log.
-                        $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
-                        if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {
-                            throw 'Scheduled run log has no finish record for its run'
-                        }
-                        return
-                    }
-                }
-            } while ($timer.Elapsed.TotalMinutes -lt 6)
-            throw "Scheduled task did not finish with a fresh status.json (last result $($info.LastTaskResult))"
+            $info = Wait-ScheduledTaskRun $before ((Get-Date).AddMinutes(6))
+            if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
+            $status = Read-Status
+            if (-not $status.run_id -or $status.run_id -eq $previous) { throw 'Expected fresh scheduled status' }
+            $script:scheduled = Assert-Backup $status
+            # The production action records its finish in the run log.
+            $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
+            if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {
+                throw 'Scheduled run log has no finish record for its run'
+            }
         }
 
         Test-Case 'Application event renders scheduled status JSON' {
@@ -365,6 +530,50 @@ try {
             $rendered = $message | ConvertFrom-Json -ErrorAction Stop
             if ($rendered.run_id -ne $scheduled.run_id -or $rendered.snapshot_id -ne $scheduled.snapshot_id) {
                 throw 'Rendered event does not match status.json'
+            }
+        }
+
+        Test-Case 'scheduled backup refuses an outgrown registration before hooks' {
+            if (-not $scheduled) { throw 'No successful baseline for the existing registration' }
+            $marker = Join-Path $root 'after-hook-ran'
+            $hook = Join-Path $root 'after.ps1'
+            "Set-Content -LiteralPath '$marker' -Value 'ran'" | Set-Content -LiteralPath $hook
+            $argv = ConvertTo-Json -Compress -InputObject @(
+                (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
+            try {
+                Write-E2eConfig $config @($source) $state '6m' $url @"
+[[hook]]
+name = "after"
+when = "always-after"
+command = $argv
+timeout = "15s"
+"@
+                $grown = Get-E2eFacts $config @($source) $state
+                $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
+                # The scheduler reports LastRunTime at whole-second resolution.
+                if ((Get-Date) -lt $before.AddSeconds(1)) { Start-Sleep -Seconds 1 }
+                Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+                $info = Wait-ScheduledTaskRun $before ((Get-Date).AddSeconds(45))
+                $status = Read-Status
+                $status | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $logs 'scheduled-refusal.json')
+                $needed = [regex]::Escape("at least $($grown.task_time_limit_minutes) min")
+                $registered = [regex]::Escape("$($facts.task_time_limit_minutes) min")
+                if ($info.LastTaskResult -ne $grown.exit_codes.fatal -or
+                    $status.exit_code -ne $grown.exit_codes.fatal -or
+                    -not $status.run_id -or $status.run_id -eq $scheduled.run_id -or
+                    $status.commit -ne 'not' -or $status.host -or
+                    $status.last_success.snapshot_id -ne $scheduled.snapshot_id -or $status.hooks -or
+                    (Test-Path -LiteralPath $marker) -or
+                    ($status | ConvertTo-Json -Depth 12 -Compress) -notmatch
+                        "$needed, but the task was registered with $registered") {
+                    throw 'Expected a fresh fatal time-limit refusal with no hooks and the prior snapshot preserved'
+                }
+                $journalEntry = Get-Content -LiteralPath $facts.state.journal |
+                    ForEach-Object { $_ | ConvertFrom-Json } |
+                    Where-Object run_id -eq $status.run_id | Select-Object -Last 1
+                if ($journalEntry.state -ne 'not') { throw 'Expected the refusal to be journaled as not committed' }
+            } finally {
+                Write-E2eConfig $config @($source) $state
             }
         }
 
@@ -428,6 +637,10 @@ try {
                     Tee-Object -FilePath (Join-Path $logs (($filter -replace '::', '-') + '.txt')) |
                     Out-Host
             }
+        }
+
+        Test-Case 'Task Scheduler time limit ends the supervisor and worker and allows the next timed trigger' {
+            Test-ScheduledBackstop
         }
     }
 } finally {

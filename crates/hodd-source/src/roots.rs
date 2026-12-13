@@ -527,14 +527,25 @@ mod tests {
     use crate::sys::IdScheme;
 
     #[test]
-    fn windows_roots_parse_and_sort() -> anyhow::Result<()> {
-        let r = win(&[r"d:\Shares\Timpex", r"C:\"])?;
+    fn windows_grammar_normalizes_drive_letter() -> anyhow::Result<()> {
+        let roots = win(&[r"d:\Shares\Timpex"])?;
+        assert_eq!(roots.as_paths(), [PathBuf::from(r"D:\Shares\Timpex")]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_roots_sort_by_native_path_components() -> anyhow::Result<()> {
+        let roots = Roots::parse(&[r"d:\a-z", r"d:\a\leaf", r"C:\"])?;
+        // In raw string order '-' comes before '\'. Native Path order compares
+        // the components 'a' and 'a-z' before considering the rest of either path.
         assert_eq!(
-            r.as_paths()
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            vec![r"C:\".to_string(), r"D:\Shares\Timpex".to_string()]
+            roots.as_paths(),
+            [
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"D:\a\leaf"),
+                PathBuf::from(r"D:\a-z"),
+            ]
         );
         Ok(())
     }
@@ -731,14 +742,31 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn identical_roots_after_casing_correction_are_rejected_before_identity_lookup() {
-        // `canonical_roots` re-parses its respelled list, so two roots that collapse into
-        // one spelling never reach the identity lookup.
+    fn case_variants_of_one_directory_are_rejected_on_disk() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let created = fixture.path().join("Data");
+        let variant = fixture.path().join("dATA");
+        std::fs::create_dir(&created)?;
+        anyhow::ensure!(
+            variant.is_dir(),
+            "test scratch must support case-insensitive lookup: {}",
+            fixture.path().display()
+        );
+        let created = created
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-Unicode fixture path"))?;
+        let variant = variant
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-Unicode fixture path"))?;
+        let roots = Roots::parse(&[created, variant])?;
         assert!(matches!(
-            win(&[r"C:\Shares\missing", r"C:\Shares\missing"]),
+            canonical_roots(&roots),
             Err(RootError::Overlap(..))
         ));
+        assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
+        Ok(())
     }
 
     #[test]
@@ -755,10 +783,25 @@ mod tests {
             win(&[r"D:\a", r"D:\a\"]),
             Err(RootError::Overlap(..))
         ));
-        // Components compare exactly (case-sensitive dirs stay distinct).
-        assert!(win(&[r"D:\a", r"D:\A"]).is_ok());
         assert!(win(&[r"D:\ab", r"D:\a"]).is_ok());
         assert!(win(&[r"C:\a", r"D:\a"]).is_ok());
+    }
+
+    #[test]
+    fn lexical_root_parsing_preserves_component_case() -> anyhow::Result<()> {
+        // The parser preserves both spellings. Casing correction and the file-id
+        // check establish whether they refer to the same entry at backup time.
+        let roots = win(&[r"D:\a", r"D:\A"])?;
+        assert_eq!(roots.as_paths().len(), 2);
+        for spelling in [r"D:\a", r"D:\A"] {
+            assert!(
+                roots
+                    .as_paths()
+                    .iter()
+                    .any(|path| path.as_os_str() == std::ffi::OsStr::new(spelling))
+            );
+        }
+        Ok(())
     }
 
     #[test]

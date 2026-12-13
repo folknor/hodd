@@ -195,6 +195,16 @@ multiline = true
 require_live_paths = true
 message = "use hodd_test_fixture::TestDir for test or tool scratch paths"
 
+[[textlint]]
+name = "hex-digits-owner"
+paths = ["crates/**/*.rs", "tools/**/*.rs"]
+exclude = ["crates/hodd-repo/src/hex.rs"]
+pattern = '\bDIGITS\s*\['
+region = "code"
+multiline = true
+require_live_paths = true
+message = "use the hexadecimal helpers in hodd_repo::hex"
+
 # Generate VSS and COM imports only. Plain Win32 calls share windows-sys declarations
 # and handle types across the workspace. See vss_bindgen::FILTERS.
 [[textlint]]

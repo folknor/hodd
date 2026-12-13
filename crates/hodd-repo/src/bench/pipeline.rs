@@ -25,6 +25,7 @@ use crate::{
         decrypt::DecryptBackend,
         node::{Metadata, Node, NodeType},
     },
+    blob::packer::PACK_WRITER_QUEUE,
     crypto::aespoly1305::Key,
     index::{GlobalIndex, binarysorted::IndexCollector},
     observe::{Observer, SourceWork, Stage, Ticket},
@@ -212,7 +213,7 @@ impl Sink {
                     thread::sleep(self.delay);
                 }
                 if self.scenario == Scenario::Cancel && self.first_data_write.swap(false, Relaxed) {
-                    // Wait until a pack is queued and another sender is blocked or about to block.
+                    // Wait until the queue is full and the sender is blocked or about to block.
                     if !self.edges.writer_backlogged(GATE_TIMEOUT) {
                         return Err(RusticError::new(
                             ErrorKind::Backend,
@@ -488,7 +489,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
             "file_readers": workers.file_readers,
             "data_compressors": workers.data_compressors,
             "tree_compressors": workers.tree_compressors,
-            "pack_queue_per_writer": 1,
+            "pack_queue_per_writer": PACK_WRITER_QUEUE,
         },
         "writes": {
             "data_packs": sink.data_packs.report(),

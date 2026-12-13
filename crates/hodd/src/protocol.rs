@@ -77,6 +77,9 @@ pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 pub(crate) mod tags {
     pub const HODD_TAG: &str = "hodd";
     pub const RUN_TAG_PREFIX: &str = "hodd-run=";
+    /// Marks a snapshot whose run had a failed required manifest hook under warn, so
+    /// journal reconciliation keeps the run partial.
+    pub const MANIFEST_FAILURE_TAG: &str = "hodd-manifest-failed";
 
     pub fn run_tag(id: &str) -> String {
         format!("{RUN_TAG_PREFIX}{id}")

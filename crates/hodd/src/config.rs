@@ -20,7 +20,7 @@ use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::hooks::HookCommand;
-use crate::protocol::tags::{RUN_TAG_PREFIX, run_id_of};
+use crate::protocol::tags::{MANIFEST_FAILURE_TAG, RUN_TAG_PREFIX, run_id_of};
 use crate::repo::{BackendOptions, RepoLocation};
 use crate::rest::RestOptions;
 use crate::state::{self, StateDir};
@@ -254,6 +254,7 @@ pub struct HookConfig {
     pub on_failure: OnFailure,
     #[serde(default)]
     /// Before-snapshot only. Requires a manifest for this run at `HODD_MANIFEST`.
+    /// A failure under `on-failure = "warn"` lets the run continue as partial.
     pub manifest: bool,
 }
 
@@ -419,6 +420,9 @@ impl Config {
             }
             if t.contains(',') || run_id_of(t).is_some() {
                 bail!("tag `{t}`: no commas, and `{RUN_TAG_PREFIX}` is reserved");
+            }
+            if t == MANIFEST_FAILURE_TAG {
+                bail!("tag `{t}` is reserved");
             }
         }
         let mut hooks = Vec::new();
@@ -1209,6 +1213,14 @@ password-file = "PASSWORD"
         assert!(
             Config::parse(&bad, Path::new("x.toml")).is_err(),
             "reserved tag"
+        );
+        let bad = EXAMPLE.replace(
+            r#"tags = ["site"]"#,
+            &format!(r#"tags = ["{MANIFEST_FAILURE_TAG}"]"#),
+        );
+        assert!(
+            Config::parse(&bad, Path::new("x.toml")).is_err(),
+            "reserved manifest failure tag"
         );
         let bad = EXAMPLE.replace(r#"timeout = "1h""#, r#"timeout = "0s""#);
         assert!(

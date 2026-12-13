@@ -430,7 +430,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   stops at the first error, so no pack write starts after one failed (upstream's readahead
   stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without
   it (a backup failing elsewhere) discards the blobs still in its pipeline and the packs
-  queued for writing, and waits for a write already in progress and its index entry.
+  queued for writing, and waits for a write already in progress and its registration
+  with the shared indexer. On a stopped backup the archiver joins both pack writers and
+  attempts to save the pending index entries for packs already written before it
+  returns the original error; a failure of that save is only logged.
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
   the packer thread, not the writer. Packer and archiver construction is infallible, and
@@ -449,7 +452,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   is pulled, before each file is opened and each chunk read, by `Packer::add`, and at
   pack-write admission. Files stopped this way are not counted as source errors, and
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
-  snapshot after a stop. Reads already under way finish before the archive returns the
+  snapshot after a stop (it does save the index, as above). Reads already under way finish before the archive returns the
   fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`).
 - The pipeline uses scoped threads and bounded standard library channels.
   In `pipeline.rs`, each file reader or compressor

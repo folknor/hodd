@@ -12,7 +12,7 @@ Not ready for production use.
 
 ## Install
 
-On each server (PowerShell 7.1 or later):
+On each server (PowerShell 7.2 or later):
 
 1. Copy `hodd.exe` to `C:\Program Files\hodd\hodd.exe`.
 2. Create `C:\ProgramData\hodd\`, readable only by SYSTEM and Administrators.
@@ -71,6 +71,14 @@ or are reserved device names. SYSTEM must be sysadmin on the instance, and the S
 service account must be able to write to the stage folder. Keep the stage under a configured backup root
 and make sure the backup excludes and size limit allow its artifacts.
 
+With `manifest = true`, hodd requires a valid manifest for the run and checks its
+listed artifacts in the committed snapshot. If the hook or manifest fails under
+`on-failure = "warn"`, the backup can still commit, but it reports `partial`,
+skips `after-success` hooks, and does not advance `status --max-age` freshness. Such a
+snapshot carries the tag `hodd-manifest-failed`. Every hodd snapshot also carries `hodd`
+and `hodd-run=<run_id>`; `[backup] tags` adds your own, and config validation refuses
+`hodd-manifest-failed` and any `hodd-run=` tag there.
+
 ## Set up
 
 Elevated pwsh:
@@ -87,6 +95,14 @@ $h = 'C:\Program Files\hodd\hodd.exe'; $c = 'C:\ProgramData\hodd\hodd.toml'
 & $h backup --config $c --dry-run   # run without committing a backup
 & $h backup --config $c
 ```
+
+`backup --dry-run` reads and chunks the backup data without writing it to the
+repository. It skips the checks against a committed snapshot. Configured
+`before-snapshot` and `always-after` hooks still execute normally, and on Windows
+the run creates real VSS shadow copies with the configured writer coordination
+when VSS is enabled. The SQL hook takes real `COPY_ONLY` backups and updates the
+stage. A dry run updates `status.json` as the latest run and can bind an unbound
+local journal to the repository.
 
 Keep a copy of the repository password off the server. Without it the backups cannot be
 read. `password set` refuses an empty password, surrounding whitespace and a leading UTF-8
@@ -131,7 +147,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 |---|---|---|
 | 0 | `ok` | Complete backup, or a successful command; `status --max-age`: fresh |
 | 1 | `fatal` | Failed, nothing committed (or `commit` is `unknown`); any command error |
-| 3 | `partial` | Committed with source errors, unrepaired trees or failed artifact checks |
+| 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks |
 | 10 | `repository_missing` | The repository config is missing (its HEAD ended in HTTP 404, or a local repository has no `config`) |
 | 11 | `locked` | Another hodd run holds this state directory's run lock |
 | 12 | `wrong_password` | No key matches the password |
@@ -201,7 +217,7 @@ to keep the Windows Server version stable across runner label migrations.
 Download `hodd-x86_64-pc-windows-msvc` and `windows-logs` from the run. The SQL
 job publishes `windows-sql-logs`.
 
-On a real server, use elevated PowerShell 7.1 or later. The default run checks
+On a real server, use elevated PowerShell 7.2 or later. The default run checks
 the config as your account and as SYSTEM, where it also lists snapshots to prove SYSTEM
 can decrypt the password file and reach the repository, then prints the diagnostic zip
 path.

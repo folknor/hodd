@@ -39,23 +39,6 @@ by design because restic shares the prefix, and nothing reports them; its propos
 report-not-delete check for repository temporaries. (pipeline, operator, repocore, source,
 vss, storage, tooling)
 
-## DEF-006 - A cancelled or failed backup drops the index entries of packs it already wrote
-
-The packer `Actor` writes a pack and calls `SharedIndexer::add`, which only appends to the
-in-memory `IndexFile`. That file is saved at 50 000 blobs, after 5 minutes, or in
-`Indexer::finalize`. `Archiver::run` returns at the first `stopped()?` before
-`self.indexer.finalize()`, and nothing else saves the pending `IndexFile`. Every pack written
-since the last periodic index save (up to five minutes of uploads) stays in `data/` with no
-index naming it.
-
-Claims broken: the `Packer` docs and `crates/hodd-repo/README.md` ("waits for a write already
-in progress and its index entry"), and the implication that a written pack is indexed. Stock
-restic stays consistent (they are unreferenced packs and prune removes them), but the retry
-after a transient failure re-uploads all of it. Proposed fix: save the pending index on the
-stop path once both writers are joined (the packs are complete and written, so indexing them
-is safe though no snapshot follows), or reword the docs to say the entry is recorded in memory
-only. (repo-pipeline)
-
 ## DEF-010 - Parent tree reads run inside the ordered_map input lock
 
 `Parent::process`, including parent tree reads from the backend, runs inside the
@@ -82,35 +65,6 @@ held across network I/O. That entry's recommendation was to fix the indexer and 
 and measure with the pipeline bench, and to treat the `KeyedLock` part as a doc comment only.
 (repo-pipeline; earlier hygiene: pipeline, storage)
 
-## DEF-016 - Nothing asserts what a failed backup leaves in data/
-
-Claims at stake: the archiver and packer doc's promise that a failed backup's dropped packer
-writes no queued pack. The verifier now requires each blob to be indexed exactly once (checked on
-the raw index locations before any collector collapses them) and runs stock `restic check
---read-data` plus a restore on every snapshot a case publishes, including each failure case's
-recovery backup. What remains: packs in `data/` that no index references are never counted.
-Only `dropped-packer` lists `FileType::Pack`; `pack-write-failure`, `final-pack-write-failure`,
-`fatal-source-error`, `worker-panic` and `pack-writer-panic` check `no_snapshot()` and the
-recovery. Stock restic 0.20 does not close this: `check` reports orphaned packs as non-critical
-(`cmd_check.go`) and `--read-data` reads only indexed packs. Orphan packs are legal in restic
-(prune removes them), so this is a test-strength gap against the documented abort behaviour, not
-a format break. A fix makes the injected fault deterministic and asserts, right after the failure,
-which pack writes were admitted and which were published. (repo-verify)
-
-## DEF-018 - pack_queue_per_writer is a hard-coded literal in the bench report
-
-Claim at stake: the report field's name asserts a property of the production packer.
-`run_pipeline` emits a literal `1`; the real value is the `1` passed to `Actor::new` in
-`blob/packer.rs`. `edges::writer_backlogged` bakes it in too through its `>= 2` threshold (one
-in the channel plus one blocked sender). If the packer queue length changes, the bench keeps
-reporting `1` and the cancel gate's meaning silently changes. Proposed fix: expose the constant
-from the packer and use it in both places. (repo-verify)
-
-The earlier hygiene account of the pipeline memory budget recorded the same thing: the writer
-queue length `1` is a bare argument, restated as a literal in the bench report, and the bench's
-cancel gate `>= 2` depends on it; it proposed naming it `PACK_WRITER_QUEUE` and having the
-bench read it. (pipeline, tooling)
-
 ## DEF-020 - The guidance placeholder test does not reach tools or test directories
 
 `guidance_placeholders_have_context` scans only `crates/*/src`; `tools/hodd-verify`,
@@ -123,25 +77,6 @@ unchecked. (repo-verify)
 `quoted_len` treats `br"..."` as the identifier `br` followed by a cooked string, so a raw byte
 string containing `\"` would mis-tokenize and could shift call boundaries. An edge case today.
 (repo-verify)
-
-## DEF-022 - A pack-write-failure gate timeout gives the wrong diagnostic
-
-`pack-write-failure` gates file 16's first read on a pack write. On timeout the reader returns
-an `io::Error`, which the archiver treats as a skippable source error rather than a harness
-failure. The case still fails, through `check_gates`, but the diagnostic reads "failure did not
-occur on the first in-walk pack write" instead of the clearer gate-timeout message.
-(repo-verify)
-
-## DEF-023 - check_failure's bound for pack-write-failure proves almost nothing
-
-`check_failure` bounds `pack-write-failure` with `opens.len() < count`, which passes even if
-127 of 128 files were opened after the failure. It does not prove the promise in
-`Archiver::archive`'s doc that no source entry is pulled after the stop is seen. A bound tied to
-readers plus readahead would. (repo-verify)
-
-The verifier's `Probe` is now an `Observer` attached per archive (`src/observe.rs`), the same
-seam the bench's `after_request` counters use, so it can count items submitted to the file stage
-after the stop was seen and assert a real bound. (repo-verify)
 
 ## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
 
@@ -158,31 +93,6 @@ restore now proves restic reads them back as written); owner is set to the resto
 that restore's lchown is a no-op; ctime, inode, ACLs and `generic_attributes` are never set, so
 never checked. It proves the archiver does not mangle nodes it is handed, nothing about metadata
 capture. (repo-verify)
-
-## DEF-027 - A crossed mount folder is recorded with the target volume root's metadata
-
-In `source.rs` `ShadowWalk::mount`, for `Resolved::Read(read)` the node's `Stat` is replaced by
-`self.stat(&original, read, None)`, a stat of the mapped shadow volume's root, and `dir()` emits
-that as the node at the mount folder's original path. So the node at `C:\Data\M` carries another
-object's metadata:
-
-- the `windows.file_attributes` of a volume root, which normally include `HIDDEN | SYSTEM` (0x16
-  on a root); stock restic passes the mask to `SetFileAttributes` on restore, so the restored `M`
-  becomes a hidden system folder;
-- the target root's `windows.security_descriptor` (DACL and owner) instead of the mount
-  folder's, so a restore puts the volume root's ACL on `M`;
-- the target root's `windows.creation_time`, mtime and ctime.
-
-The blocked branch (`st.blocked_mount()`) keeps the mount folder's own stat, but that stat was
-taken as a `MountPoint`, so `stat_full` read no SD and no EAs for it (`with_sd` excludes
-`MountPoint`); a blocked mount restores as an ordinary directory with only an inherited ACL.
-
-Claims broken: the walker module doc (it switches volumes while retaining the original paths,
-attaches Windows metadata from the handles it opened, and encodes it exactly as restic does),
-and "Windows ACLs" in the project description (a directory node should carry its own ACL).
-Proposed fix: always build the node from the mount folder's own handle and read its SD and EAs
-even when it is a mount point emitted as a directory; use the target volume's root only as the
-place to list from, identity-checked as now. (source)
 
 ## DEF-033 - The Windows EA read stops at 1 MiB
 
@@ -208,35 +118,6 @@ its size and mtime and is matched to the parent's content. That is correct becau
 bytes are the same, but it depends on the filter serving identical bytes, which `sys/windows.rs`
 calls unproven until run on Windows. (source)
 
-## DEF-037 - native_only does not reject x64 emulation on ARM64
-
-The comment on `native_only` (`worker.rs`) says it rejects all emulation, including x64 on
-ARM64. The code rejects only when `IsWow64Process2` reports a non-`UNKNOWN` process machine,
-the WOW64 case (32-bit on 64-bit). An x64 process emulated on ARM64 is not WOW64:
-`IsWow64Process2` returns `IMAGE_FILE_MACHINE_UNKNOWN` for `pProcessMachine` and
-`IMAGE_FILE_MACHINE_ARM64` for `pNativeMachine`, and the `native` value is read and ignored. So
-an x64 hodd on ARM64 Windows passes and runs the VSS requester emulated. Proposed fix: compare
-`native` against the machine the binary was built for (AMD64 for x86_64, ARM64 for aarch64) and
-fail with `NotNative` on mismatch; or, if emulation is acceptable, drop the claim. The hunter
-judges the code the likelier wrong side, since the comment states a project requirement. (vss)
-
-## DEF-039 - The writer inventory silently skips a writer whose metadata pointer is null
-
-`status::inventory` `continue`s when `GetWriterMetadata` succeeds but returns no
-`IVssExamineWriterMetadata`. Under `strict` that writer vanishes from the inventory, so its later
-absence from a phase status is never reported as `MissingInstance`. A null out pointer on S_OK is
-unlikely, but skipping without a finding is the quiet direction; treating it as a `Com` error
-(E_POINTER) would match how `run_async` handles a missing `IVssAsync`. (vss)
-
-## DEF-040 - Cleanup issues of a retried VSS attempt may never be reported
-
-`retry::run` retries after an attempt whose teardown left `CleanupIssue`s (a partial
-`DeleteSnapshots`, for example). The issues travel inside `prior_failures`, which hodd renders
-with `Display` only ("VSS attempt failed and was retried: {e}"). If `Error`'s `Display` omits
-`cleanup`, a leftover shadow from an earlier attempt goes unreported while the set is alive. The
-hunter asks for `Error`'s `Display` to be checked and either to include cleanup or to report it
-separately. (vss)
-
 ## DEF-041 - Post-complete writer statuses are rarely seen near the deadline
 
 In `complete`, `Budget::until(deadline)` sets the per-phase limit equal to the whole budget, so a
@@ -251,44 +132,6 @@ Admission now refuses (exit 23) when `max-runtime` plus the task margin reaches 
 status writes) can still outlast that allowance, so admission alone does not make a prune inside
 the window exclusive of a backup. Closing it needs prune to check that no backup is running, or
 a shared exclusion between backup and prune (repository locks hodd does not take). (binary-control)
-
-## DEF-045 - --dry-run runs hooks and creates VSS for real
-
-README: "`backup --dry-run`   # read everything, write nothing"; `cli.rs`: "Read and chunk
-everything, write nothing to the repository". `main` runs every `before-snapshot` hook unchanged
-in a dry run (so the README's SQL hook writes real COPY_ONLY backups of every database to the
-stage), creates a VSS set with writer coordination (writers freeze I/O), and `finish` runs
-`always-after` hooks with `HODD_RESULT=ok`. Hooks get no sign it is a dry run (no `HODD_DRY_RUN`;
-phase and result identical to a real run). The CLI wording ("to the repository") is accurate; the
-README's "write nothing" is not. Either the README says hooks and VSS run for real, or hooks are
-told (an env var) or skipped; the hunter leans towards telling the hook, since the dry run is
-meant to prove the whole pipeline. Related: a dry run overwrites `status.json` as the last run
-and binds an unbound journal to the repository (`check_binding` then `Journal::bind`), both
-writes. (binary-control)
-
-The 2026-12-13 design hunt adds: on a SQL host `backup --dry-run` takes real COPY_ONLY backups of
-every database and rewrites the stage; either the hook phase should be skipped or the README should
-say hooks run. (windows-scripts)
-
-## DEF-047 - manifest = true with on-failure = warn yields a complete run without any artifact check
-
-`HookConfig::manifest` in `config.rs` says it requires a manifest for this run at
-`HODD_MANIFEST`, and the README presents the manifest as what lets hodd verify the SQL backups
-are in the snapshot. If such a hook fails, or succeeds but writes no or an invalid manifest,
-`hooks::run` returns `ok: false` with no artifacts; `run_hooks` downgrades it to a warning, the
-job carries no artifacts, the `r.artifacts.len() != self.artifacts.len()` check passes trivially,
-and the run is `Exit::Ok` with `Quality::Complete`. `status --max-age` then counts it as a
-complete backup. Proposed fix: a required manifest that is missing makes quality at least
-`partial`, independent of whether the hook aborts the run. (binary-control)
-
-Since manifest paths are resolved against the filesystem at manifest read, two more admissions
-fail the manifest this way rather than reaching the worker as a `partial`: a prefix spelled in a
-case that names no entry (under a case-sensitive directory) and an identity lookup that errors
-(access denied). The fix must cover them too.
-
-`after-success` hooks run only on exit 0 with a committed snapshot, so on such a run they act
-(delete the stage, truncate logs) after a snapshot that was never checked for the artifacts:
-this entry's fix is also what makes `after-success` safe for manifest hooks under `warn`.
 
 ## DEF-048 - Refusals before status reach neither status.json nor the event log
 
@@ -361,29 +204,6 @@ effective value, but nothing documents the defaults. Its recommendation was to f
 derivation and the reserve, and to document the defaults. (binary-control;
 earlier hygiene: supervisor, operator)
 
-## DEF-054 - Windows child handle inheritance is not limited to the three stdio handles
-
-The control hunter: Windows `spawn_in_job` passes `bInheritHandles = 1` without
-`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so any handle that happens to be inheritable in the
-supervisor at spawn time leaks into the worker or a hook, and hooks run arbitrary operator programs
-as SYSTEM. Rust opens handles non-inheritable and `lock_spawn` serialises hodd's own temporaries,
-so nothing known leaks today; a handle list would make it a guarantee instead of a convention.
-Unproven on Windows either way. (binary-control)
-
-The earlier hygiene account of the same mechanism, moved here: `win::spawn_in_job` duplicates the
-stdio handles as inheritable and calls `CreateProcessW(bInheritHandles = TRUE)` without the handle
-list. `lock_spawn` serialises hodd's own spawns, but std's `Command::spawn` (in any dependency)
-has its own lock, so any other inheritable handle at that moment leaks into the worker and hooks.
-A hook that starts a long-lived service holding the worker's stdout write end would make the
-supervisor's reader join wait on it. Latent while the supervisor serialises worker and hooks.
-The worker's stderr is now a pipe too, relayed into the run log; a leaked write end holds the
-relay open, which the supervisor bounds (a short wait after a confirmed exit, then the relay
-is switched off with a status warning), so that half costs log lines, not time.
-Proposed there: add `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with exactly the three handles (the
-attribute list is already built for the job list), after which the lock becomes unnecessary. Its
-recommendation was to fix, since it is one more attribute on an existing list and hooks are
-operator code. (binary-control; earlier hygiene: supervisor)
-
 ## DEF-060 - status --max-age stays green for a repository nobody is backing up to
 
 If the config is pointed at a different repository, every run is refused at the binding check, and
@@ -417,11 +237,6 @@ in-memory entries that include this run, so status.json claims a success the jou
 hold. The next run reconciles it from the `started` line and the run tag, so it self-heals, but in
 between the two records disagree. (binary-reporting)
 
-## DEF-065 - A drive-relative repository path gets a misleading scheme error
-
-`local_path` rejects a drive-relative Windows path such as `C:repo` as "unsupported repository
-scheme \"C\"". Nothing is promised either way; the error text is misleading. (binary-reporting)
-
 ## DEF-066 - Event message sizing measures the pretty JSON first
 
 `eventlog::message` measures the pretty JSON first and then the compact JSON. The pretty form
@@ -451,43 +266,6 @@ case, short name or link spelling that differs from the configured root: `window
 `-Stage` with the same `Join-Path` as the root. `server-smoke.ps1` restores with `--iinclude`
 while `windows-e2e.ps1` and `windows-sql.ps1` use `--include`; the case-insensitive include would
 hide a key that differs from the on-disk spelling. (windows-scripts)
-
-## DEF-071 - Nothing proves the task's time limit ends hodd and its worker
-
-The `-LogDirectory` wrapper is gone: the task action is always `hodd.exe`, whose log is the
-run's `hodd.log`, and CI's scheduled case registers and runs that production action. What
-stays unproven is the backstop itself. The register-task.ps1 header and the README say Task
-Scheduler ends hodd at `ExecutionTimeLimit`, the job object takes the worker with it and the
-next run reconciles the journal; no CI case reaches the limit (max-runtime 5m, so the limit
-is 35 min), and the `--task-time-limit-minutes` refusal is tested only in `e2e.rs`, which is
-`#![cfg(unix)]` (`task_time_limit_refuses_an_outgrown_registration`). The test config path
-`C:\hodd-e2e-<guid>\hodd.toml` has no space, quote or trailing backslash, so the edge cases
-`Quote-WindowsCommandLineArgument` was written for are never hit. `register-task.ps1` registers
-the task before the event source, so a refusal at source creation leaves a half-configured
-host. Proposed: a Windows case with a tiny registered limit that the run outlives, a config
-path with a space, and registering the event source first. (windows-scripts)
-
-## DEF-072 - #Requires -Version 7.1 is lower than the scripts need
-
-Claims broken: the README ("PowerShell 7.1 or later", "Run elevated in PowerShell 7.1 or later")
-and `#Requires -Version 7.1` in register-task.ps1, server-smoke.ps1 and the CI scripts. Before 7.2,
-where `PSNotApplyErrorActionPreferenceToStderr` became standard, a native command's stderr under
-redirection (`2> file`, `2>&1`) with `$ErrorActionPreference = 'Stop'` turns its first stderr line
-into a terminating NativeCommandError. Affected: `register-task.ps1` `Invoke-ConfigProbe` with
-`-LogDirectory`; `server-smoke.ps1` `Invoke-SmokeHodd`, `Save-ConfigReport` and the event-source
-probe; `windows-e2e.ps1` `Invoke-LoggedHodd`. hodd logs to stderr (the `validated_roots` warnings,
-info lines from `init` and `backup`), so on 7.1 these steps fail on any log line. CI runs a newer
-pwsh and cannot see it, and `$PSNativeCommandUseErrorActionPreference` (7.3+) is set as if a newer
-runtime were assumed. Proposed fix: raise the floor to 7.2 in every `#Requires` and the README, or
-stop combining Stop with stderr redirection. The hunter is confident about 5.1 and fairly confident
-about 7.0 and 7.1. (windows-scripts)
-
-The 2026-12-13 verification hunt adds: the 7.1 floor every script declares is never exercised
-(the runner ships 7.4), and the same hunter, without having run 7.1, lists `Invoke-SmokeHodd` and
-`Save-ConfigReport` in `server-smoke.ps1` (`2>&1`), `Invoke-ConfigProbe` in `register-task.ps1`
-(`2> file`) and the hook pwsh scripts' callers as paths that would throw on 7.1 even on success.
-Proposed: raise the floor to 7.2 (or 7.4, which CI proves), or say in the README that only the CI
-version is tested; the README tells operators "7.1 or later". (windows-scripts)
 
 ## DEF-077 - The msdb history measurement in windows-sql.ps1 asserts nothing
 
@@ -557,23 +335,67 @@ the check compares raw names case-insensitively, so names Windows maps to one fi
 trailing dots or spaces (`db` and `db.`) also slip through, while the README now says collisions
 are refused. (found while fixing the in-run collision)
 
-## DEF-216 - The writer policy can let creation continue after an unavailable writer status
-
-In hodd-vss, the writer policy can allow snapshot creation to continue when a writer-status
-gather reports unavailable, so a writer whose state was never seen is treated as acceptable.
-Whether `strict` should treat an unavailable status as a failure is undecided. (found while
-fixing the AbortBackup and run_async paths)
-
-## DEF-217 - The verifier README misstates why slow-head needs two readers
-
-`tools/hodd-verify/README.md` says slow-head needs two available reader slots on the host, but
-the harness in `crates/hodd-repo/src/verify.rs` pins its stage widths to those of a four-core host
-precisely so the case gets several readers whatever the host. (found while scoping the verifier
-failure-case entries)
-
 ## DEF-218 - The --task-max-runtime override is not validated like max-runtime
 
 Config parsing now rejects a `max-runtime` whose scheduler allowance overflows the registration
 script's signed 32-bit minute limit, but the separate `--task-max-runtime` CLI override can still
 produce a value the registration script rejects. Validate the override in the CLI, or leave the
 rejection to `register-task.ps1` and say so. (found while bounding max-runtime)
+
+## DEF-071 - The task time limit backstop and its registration are unrun on Windows
+
+`register-task.ps1` now creates the event source before the task, and `windows-e2e.ps1` gained a
+config path with a space, an outgrown-registration refusal case and a scheduled backstop case (a
+one-minute `ExecutionTimeLimit` the run outlives, then reconciliation on the next trigger). None
+of it has run on Windows yet. The quote and trailing-backslash branches of
+`Quote-WindowsCommandLineArgument` stay unexercised, because registration resolves the config
+argument to a Windows file path first. (windows-scripts)
+
+## DEF-072 - The PowerShell 7.2 floor is declared but unproven
+
+Every script and the SQL hook now declare `#Requires -Version 7.2`. CI runs 7.4, so 7.2 itself is
+never exercised; the smoke and e2e stderr redirections rely on 7.2 behaviour. (windows-scripts)
+
+## DEF-219 - Artifact checks are not replayed on reconciliation, and an empty manifest passes
+
+A run lost after a valid manifest reaches the worker can be reconciled as complete even if its
+artifact check would have failed, because reconciliation does not replay those checks. And a
+valid manifest with `files: []` is accepted, so a manifest hook can produce no checks at all while
+the run reports its artifacts verified. (found while making a failed required manifest partial)
+
+## DEF-220 - A concurrent spawn outside hodd's paths can inherit its stdio duplicates
+
+Windows worker and hook spawns now pass an explicit three-handle list, and the spawn lock that
+serialised hodd's two paths is gone. Another spawn in the process that asks for unrestricted
+inheritance (std's `Command::spawn` in any dependency) at that moment could still pick up the
+temporary inheritable stdio duplicates. (found while adding the handle list)
+
+## DEF-221 - VSS diagnostics lost or unattributed on three paths
+
+In hodd-vss: an abandoned create can lose earlier attempts' cleanup details, because the caller
+never renders the ready payload; a lenient phase warning carries no instance id, so per-writer
+`consistency_unverified` flags stay unset; and `CreateVssBackupComponents` wraps a successful
+HRESULT in a COM error when its out pointer is null, rather than an `E_POINTER`. (found while
+fixing the inventory null pointer)
+
+## DEF-222 - server-smoke's event-source query merges stderr into its output
+
+`ps/server-smoke.ps1` merges stderr into the event-source query's output, so a hodd warning on
+stderr (a root-validation warning, say) can stop event collection even when the query succeeded.
+(found while raising the PowerShell floor)
+
+## DEF-223 - A skipped manifest hook may leave a run complete without a manifest
+
+`supervisor.rs` marks a run's manifest as failed only when a manifest hook ran and failed under
+`on-failure = "warn"`. A manifest hook that `hooks::run` skips (its `skipped` branch) sets
+nothing, so if a skip can happen while the run still commits, the run ends `ok` with no manifest,
+contradicting the README's "requires a valid manifest for the run". Check whether that branch is
+reachable on a committing run. (found reviewing the failed-manifest change)
+
+## DEF-224 - An Outside mount resolution is now flattened to a directory
+
+`hodd-source` `ShadowWalk::mount` now sends `Resolved::Outside` through `blocked_mount()` like a
+blocked mount, so it becomes a plain directory with no identity check, where it used to keep the
+mount-link stat. The comment there says an unplanned mount under a mapped root "stays a link",
+which describes the `resolve_mount` returning `None` path, not this branch. Confirm which behaviour
+is intended and make the comment match. (found reviewing the mount-metadata change)

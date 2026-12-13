@@ -1,5 +1,5 @@
 # Registers the scheduled task that runs `hodd backup` as SYSTEM, and hodd's event log
-# source in the Application log. Run elevated in PowerShell 7.1 or later. Idempotent:
+# source in the Application log. Run elevated in PowerShell 7.2 or later. Idempotent:
 # re-running replaces the task with the given settings.
 #
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 20:00
@@ -23,7 +23,7 @@
 #
 # Unproven until run on Windows.
 
-#Requires -Version 7.1
+#Requires -Version 7.2
 #Requires -RunAsAdministrator
 [CmdletBinding()]
 param(
@@ -108,11 +108,7 @@ $settings = New-ScheduledTaskSettingsSet `
 # New-ScheduledTaskSettingsSet leaves StartWhenAvailable off unless asked; make it explicit.
 $settings.StartWhenAvailable = $false
 
-Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `
-    -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limit"
-Write-Host 'the limit does not follow config edits: runs refuse to start after max-runtime outgrows it, until this script is re-run'
-
+# Validate or create the source before publishing the task.
 # Event source for `[status] event-log = true`. PowerShell 7 has no New-EventLog;
 # EventLog.CreateEventSource registers the .NET runtime's event message file, whose text
 # for every event id is the insertion string, so hodd's status JSON shows up as the
@@ -133,3 +129,8 @@ if ([System.Diagnostics.EventLog]::SourceExists($source)) {
     [System.Diagnostics.EventLog]::CreateEventSource($source, 'Application')
     Write-Host "registered event source $source (Application log)"
 }
+
+Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action `
+    -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Write-Host "registered $TaskPath$TaskName daily at $At, ExecutionTimeLimit $limit"
+Write-Host 'the limit does not follow config edits: runs refuse to start after max-runtime outgrows it, until this script is re-run'

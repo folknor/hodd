@@ -8,9 +8,9 @@
 //! Phases. `before-snapshot` runs before VSS and the worker. `after-success` runs only
 //! when the backup ended `ok` with a committed snapshot: not on a partial, a timeout, a
 //! failure after the commit or a dry run, so a hook that acts on success (deleting a
-//! stage, truncating logs) does not act on a snapshot whose artifact check failed. It
-//! keys on the settled exit only: a manifest hook with `on-failure = "warn"` that failed
-//! contributed no artifacts to check, and such a run can still end `ok`.
+//! stage, truncating logs) only acts after the required manifests and artifact checks
+//! succeeded. A failed manifest hook under `on-failure = "warn"` makes the run partial
+//! if it would otherwise finish successfully.
 //! `always-after` is the cleanup phase: one pass for every run that reaches its ending,
 //! interrupted runs included, within what is left of `max-runtime` and of a console
 //! close's grace. An interrupt neither skips nor stops it (see [`runs_on_interrupt`]);
@@ -293,7 +293,7 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
         .flatten()
         .filter(|e| {
             let name = e.file_name();
-            name != OsStr::new(current) && name.to_str().is_some_and(|n| n.parse::<RunId>().is_ok())
+            name != OsStr::new(current) && RunId::is_run_dir_name(&name)
         })
         .filter_map(|e| {
             let meta = e.metadata().ok()?;

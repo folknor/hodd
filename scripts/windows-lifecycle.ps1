@@ -1,4 +1,4 @@
-#Requires -Version 7.1
+#Requires -Version 7.2
 param(
     # The release hodd.exe: repository init and the hook cases, which use no test seam.
     [Parameter(Mandatory)][string]$Exe,

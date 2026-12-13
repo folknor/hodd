@@ -61,7 +61,8 @@ pub(crate) mod crypto;
 pub(crate) mod diagnostics;
 pub mod durable;
 pub(crate) mod error;
-pub(crate) mod hex;
+#[doc(hidden)]
+pub mod hex;
 pub(crate) mod id;
 pub(crate) mod index;
 pub(crate) mod observe;

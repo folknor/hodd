@@ -398,9 +398,10 @@ mod tests {
     }
 
     #[test]
-    fn multibyte_ending_does_not_panic() {
-        _ = g("C:\\é");
-        assert!(g("é").is_err());
+    fn multibyte_ending_is_preserved_in_the_glob() -> Result<(), String> {
+        assert_eq!(g("C:\\\u{e9}")?, "C:\\\u{e9}");
+        assert!(g("\u{e9}").is_err());
+        Ok(())
     }
 
     #[test]

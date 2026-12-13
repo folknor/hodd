@@ -201,10 +201,7 @@ impl Id {
     #[must_use]
     pub fn to_hex(self) -> HexId {
         let mut hex_id = HexId::EMPTY;
-        for (pair, byte) in hex_id.0.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
-            pair[0] = hex::DIGITS[usize::from(byte >> 4)];
-            pair[1] = hex::DIGITS[usize::from(byte & 0x0f)];
-        }
+        hex::encode_into(&self.0, &mut hex_id.0);
         hex_id
     }
 
@@ -215,11 +212,7 @@ impl Id {
     }
 
     pub(crate) fn shard_from_byte(byte: u8) -> String {
-        let digits = [
-            hex::DIGITS[usize::from(byte >> 4)],
-            hex::DIGITS[usize::from(byte & 0x0f)],
-        ];
-        digits.map(char::from).iter().collect()
+        hex::encode([byte])
     }
 
     /// Checks if the [`Id`] is zero

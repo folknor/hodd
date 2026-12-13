@@ -10,7 +10,7 @@ use crate::{
         key::{KeyOptions, key_file},
     },
     crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
-    error::{ErrorKind, RusticError, RusticResult},
+    error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::{
         ConfigFile, RepoConfig,
@@ -90,8 +90,24 @@ pub(crate) fn init<S>(
             }
             let (key_file, data) =
                 read_key_file(&repo.be, id, *size)?.map_err(|_| invalid_keys())?;
-            let Unwrapped::Opened(key) = key_file.unwrap_master_key(&password)? else {
-                return Err(invalid_keys());
+            let key = match key_file.unwrap_master_key(&password)? {
+                Unwrapped::Opened(key) => key,
+                Unwrapped::Rejected => {
+                    return Err(RusticError::new(
+                        ErrorKind::Credentials,
+                        "No key authenticated with the supplied password. Please check your password and \
+                         try again.",
+                    )
+                    .attach_error_code(ErrorCode::IncorrectPassword));
+                }
+                Unwrapped::Unusable(problem) => {
+                    return Err(RusticError::new(
+                        ErrorKind::Configuration,
+                        "`{name}` cannot resume init because its existing key is unusable: {problem}",
+                    )
+                    .attach_context("name", repo.name.clone())
+                    .attach_context("problem", problem));
+                }
             };
             (key, *id, data)
         }
@@ -200,11 +216,42 @@ mod tests {
         let (id, bytes) = key_file(&opts, b"pw", &Key::new()?)?;
         r.be.write_new(FileType::Key, &id, bytes)?;
 
-        assert!(init(&r, b"wrong", &opts, &config_opts).is_err());
+        let err = init(&r, b"wrong", &opts, &config_opts).unwrap_err();
+        assert!(err.is_incorrect_password(), "{err}");
+        assert!(err.display_log().contains("check your password"), "{err}");
+        assert!(
+            !err.display_log().contains("already holds `keys` files"),
+            "{err}"
+        );
         assert_eq!(r.be.list(FileType::Config)?, Vec::<Id>::new());
         let (_, config) = init(&r, b"pw", &opts, &config_opts)?;
         assert_eq!(r.be.list(FileType::Key)?, [*id]);
         assert_eq!(r.open(&Credentials::password("pw"))?.config(), &config);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_init_reports_why_the_existing_key_is_unusable() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let r = repo(dir.path());
+        r.be.create()?;
+        let opts = KeyOptions::cheap_kdf();
+        let (_, bytes) = key_file(&opts, b"pw", &Key::new()?)?;
+        let mut key_json: serde_json::Value = serde_json::from_slice(bytes.as_ref())?;
+        key_json["kdf"] = serde_json::Value::String("unsupported".into());
+        let bytes = serde_json::to_vec(&key_json)?;
+        let id = hash(&bytes);
+        r.be.write_new(FileType::Key, &id, bytes.into())?;
+
+        let err = init(&r, b"pw", &opts, &ConfigOptions::default()).unwrap_err();
+        let rendered = err.display_log();
+        assert!(rendered.contains("existing key is unusable"), "{rendered}");
+        assert!(rendered.contains("unsupported"), "{rendered}");
+        assert!(
+            !rendered.contains("already holds `keys` files"),
+            "{rendered}"
+        );
+        assert_eq!(r.be.list(FileType::Config)?, Vec::<Id>::new());
         Ok(())
     }
 

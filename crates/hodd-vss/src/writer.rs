@@ -124,9 +124,10 @@ fn healthy(phase: Phase, s: &WriterStatus) -> bool {
 /// only the required selectors are checked against the inventory. Later phases
 /// track every matching instance by ID, including multiple instances of one class.
 /// A missing or unhealthy required instance blocks creation. Other instances
-/// follow [`OtherWriters`]. An unavailable status is potentially a failure of
-/// every inventoried writer. The requester still treats failed backup operations
-/// such as PrepareForBackup as errors under any writer policy.
+/// follow [`OtherWriters`]. Before completion, unavailable status is fatal under
+/// [`OtherWriters::Fail`] even with an empty inventory, or if any required writer
+/// matched. Otherwise it is a warning. The requester still treats failed backup
+/// operations such as PrepareForBackup as errors under any writer policy.
 pub fn decide(
     policy: &WriterPolicy,
     phase: Phase,
@@ -398,7 +399,20 @@ mod tests {
         assert!(v.fatal.is_empty());
         assert_eq!(v.warnings.len(), 1);
         let none_fail = policy(vec![], OtherWriters::Fail);
-        let v = decide(&none_fail, Phase::Snapshot, &[a], &unavailable());
-        assert_eq!(v.fatal.len(), 1);
+        for phase in [Phase::Prepare, Phase::Snapshot] {
+            for inventory in [&[][..], std::slice::from_ref(&a)] {
+                for report in [unavailable(), StatusReport::NotCollected] {
+                    let v = decide(&none_fail, phase, inventory, &report);
+                    assert!(matches!(
+                        v.fatal.as_slice(),
+                        [WriterFinding::StatusUnavailable { phase: found, .. }] if *found == phase
+                    ));
+                    assert!(v.warnings.is_empty());
+                }
+            }
+        }
+        let v = decide(&none_fail, Phase::Complete, &[a], &unavailable());
+        assert!(v.fatal.is_empty());
+        assert_eq!(v.warnings.len(), 1);
     }
 }
