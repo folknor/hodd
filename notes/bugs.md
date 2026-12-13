@@ -99,27 +99,6 @@ device outside that shape at ingestion, map deserialisation refuses it too, and 
 `GLOBALROOT` path fails the check instead of passing as live. What remains is the file-id half
 (the discovered root id compared on the shadow), and running all of it on Windows.
 
-## BUG-203 - README shows a check-config form that does not exist
-
-`README.md` shows `& $h check-config --config $c 'C:\some\path'   # is this path excluded?`.
-The CLI takes `--test-path <path>` (`cli.rs`); a positional argument is a clap error (exit 2).
-Enforce: a doc test running each `& $h ...` README line through clap's `try_parse_from`.
-(operator)
-
-**Rec:** fix the README now; the orchestrator wrote that line this session from memory.
-
-The 2026-12-13 defect hunt adds: the README is the wrong side unless the argument was meant to be
-positional, in which case the `--test-path` option should become one; the README form fails with a
-clap usage error. (binary-reporting)
-
-The 2026-12-13 design hunt adds: the binary-control and windows-scripts hunters both report the
-same line and both judge the README wrong and the code right; clap rejects the positional with
-exit 2. (binary-control, windows-scripts)
-
-The 2026-12-13 verification hunt adds: `check_config_lists_matches` uses `--test-path` and so
-cannot notice the README form; the README is never parsed by any test. A cheap guard would parse
-every `& $h ...` line in the README with `Cli::try_parse_from`. (binary-control)
-
 ## BUG-204 - Status and journal publication after a console close are unbounded
 
 `platform.rs` keeps `CLOSE_RESERVE = 1 s` of `CLOSE_GRACE = 4 s` "for the journal and status
@@ -143,14 +122,6 @@ at config validation, with a test. (supervisor, operator)
 **Rec:** check `config.rs` first; if the operator reading holds, this entry closes with a
 comment at the supervisor's filter saying validation owns it.
 
-## BUG-209 - The cache layer stores content under an id it does not hash to
-
-`CachedBackend::write_bytes` writes to the store before checking the content hashes to `id`,
-and checks only to decide whether to cache: a mismatch (a caller bug or memory corruption) is
-logged "not caching" at warn while the wrong content is committed under that id. Fix: check
-before the store write, as an error, in the layer that knows ids are content hashes.
-(storage)
-
 ## BUG-211 - Retrying an interrupted init with a wrong password says the wrong thing
 
 `init` resumes only with exactly one key, no index and no pack. `unwrap_master_key` returning
@@ -160,18 +131,6 @@ directory is not resumable. Fix: map `Rejected` to the wrong-password error and
 `Unusable(problem)` to the message plus the problem. (repocore)
 
 **Rec:** fix; this session made init resumable (5afcc7c), so this path is now live.
-
-## BUG-212 - The event log overflow notice points at the wrong file
-
-`eventlog::message` falls back to "Event status exceeds the size limit; see status.json". The
-status file is configurable, so on a host that sets `[status] file` the notice names a file
-that does not exist, and it drops `run_id`, `exit_code` and `host`. Fix: pass the status path
-and keep the identifying fields. (operator)
-
-The 2026-12-13 defect hunt adds: the notice is wrong in a second way when the status write
-itself failed, because status.json is then the very thing that failed and the event is the only
-surviving record. The same hunt filed the trimming order that drops the status-write failure line
-first as its own defect. (binary-reporting)
 
 ## BUG-254 - The profiles directory expands from the process environment
 
@@ -191,28 +150,6 @@ refuse a template naming anything else. (source)
 `files_not_to_backup` breaks its loop on `ERROR_MORE_DATA` once the buffer reaches 16 MiB and
 returns that as an error for the whole key, so the supervisor warns and skips every entry
 rather than that one value. (supervisor)
-
-## BUG-215 - A DPAPI password with surrounding whitespace will not open with restic
-
-`password::load` trims surrounding whitespace for `plain` (restic semantics) but keeps it for
-`dpapi` and takes only the first line; `read_new` strips only trailing CR and LF. A password
-with leading or trailing spaces stored as DPAPI is used verbatim by hodd, while the same
-password in a restic `--password-file` on the restore machine is trimmed, so the restore fails
-with "wrong password". Fix: trim in `read_new` and refuse surrounding whitespace at
-`password set`, or document it there. (operator)
-
-**Rec:** fix by refusing; a restore that fails on the password is the worst time to find out.
-
-The 2026-12-13 defect hunt adds: restic's `--password-file` and `RESTIC_PASSWORD_FILE` apply
-`strings.TrimSpace`, which `trim_plain` mirrors, so a DPAPI repository is then openable only by
-typing the password or through `RESTIC_PASSWORD`, neither of which the README describes. The
-plain format has the mirror inconsistency: `password set` writes `" secret \n"` and `load` trims
-it, so the key in use differs from the password the operator typed and keeps off the server. A
-whitespace-only password passes `read_new`, is stored, and then fails every load as empty. DPAPI
-also drops everything after the first line while plain keeps interior newlines (the
-`PasswordFormat::Plain` doc in `config.rs`), so the formats disagree on what a password is.
-Proposed: `read_new` refuses or trims surrounding whitespace, and both formats share one
-normalisation matching restic's password-file reading. (binary-control)
 
 ## BUG-216 - hodd snapshots writes into the task's cache without the run lock
 
@@ -250,11 +187,6 @@ committed: no status, no journal end entry, and the VSS set dropped, which signa
 Fix: `Ending` variants carrying the values, `spawn_worker` returning the split stdio, and
 `thread::spawn` in `disallowed-methods`. (supervisor)
 
-## BUG-220 - Indexer::finalize does not reset
-
-`finalize(&self)` saves but leaves `file` in place, so a second call re-uploads the same packs
-as a second index file under a new id. One caller today. Fix: consume or reset. (pipeline)
-
 ## BUG-221 - A crossed mount the shadow map does not know asks for a bug report
 
 `Resolved::Outside` from `ShadowMap` for a crossed mount becomes an `ErrorKind::Internal ...
@@ -278,16 +210,6 @@ even when teardown logged issues. (vss)
 The 2026-12-13 design hunt adds: `worker::run` returns the same `Exit::Aborted(Ok(()))` when the
 command channel disconnects. The value is never observed (nobody joins in those paths), so `Exit`
 could shrink to the two variants that are read. (vss)
-
-## BUG-224 - fetch-interop-bins.sh cannot recover from a bad cached asset
-
-The asset is downloaded only when absent, then verified; a truncated or tampered cached asset
-fails every later run with "SHA-256 mismatch" until deleted by hand, and the message does not
-say so. Fix: download into scratch and move after verifying, or delete and retry once.
-(tooling)
-
-The 2026-12-13 defect hunt adds: the `[ ! -f ... ]` test is what skips the fetch; it fails closed,
-so this is not a correctness issue. (windows-scripts)
 
 ## BUG-225 - Windows CI scripts swallow or double-report setup failures
 

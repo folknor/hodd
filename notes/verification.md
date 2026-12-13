@@ -196,15 +196,6 @@ went unproven. AGENTS.md is honest ("On Linux x86_64"), but a compile-time `cfg`
 proven" into "pass". Proposed: a test that compiles everywhere and fails or prints a loud skip
 off x86_64, or fetch the matching arch asset. (repo-verify)
 
-## VER-010 - The interop binaries are checked against a same-origin checksum
-
-`fetch-interop-bins.sh` downloads `SHA256SUMS` from the same GitHub release as the asset, on
-every run, and `windows-e2e.ps1`'s `Get-ReleaseTool` does the same with `Invoke-WebRequest`.
-That catches a truncated or corrupt download, not a substituted release: a replaced asset with a
-matching SUMS file passes, so the binaries the invariant rests on are not pinned. Proposed: pin
-the expected digests in `scripts/interop-versions.env`, making the version file the real pin
-(two lines). (repo-verify, windows-scripts)
-
 ## VER-011 - Windows trees are restored by stock restic only for a tiny tree, or not at all
 
 The repo-pipeline hunter: the interop test is Linux-only and asserts `generic_attributes` are
@@ -296,13 +287,6 @@ agree; any fixture with escaped or non-UTF-8 names would make the verifier wrong
   passes.
 
 (repo-verify, repo-pipeline)
-
-## VER-017 - The pipeline bench never compares source work with the plan
-
-In non-cancel scenarios of `bench/pipeline.rs::run_pipeline`, the run's `SourceWork` is reported but
-never compared with `planned_files` and `planned_bytes`, so a pipeline that silently dropped
-files would just look faster. The backup bench makes this check in `backup-v1.py summarize`;
-the pipeline bench should do the same. (repo-verify)
 
 ## VER-018 - Bench contract tests echo their stubs
 

@@ -49,7 +49,7 @@ name = "sql-copy-only"
 when = "before-snapshot"
 command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
            '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1',
-           '-Instance', '.', '-Stage', 'D:\HoddStage\sql']
+           '-Instance', '.', '-Stage', 'D:\Shares\Timpex\HoddStage\sql']
 timeout = "1h"
 on-failure = "abort"
 manifest = true
@@ -59,9 +59,17 @@ file = 'C:\ProgramData\hodd\status.json'
 event-log = true
 ```
 
-The SQL hook writes `COPY_ONLY` backups of every online user database to `-Stage` before
-the snapshot. SYSTEM must be sysadmin on the instance, and the SQL Server service account
-must be able to write to the stage folder.
+A backup path that is itself a symlink, junction or volume mount is not followed: the run
+records it as an error, so configure the target path instead. A user glob may not end in a
+path separator; write `D:\Timpex\Temp`, not `D:\Timpex\Temp\`, to exclude a directory and
+everything under it.
+
+The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. By default it
+selects the online user databases, excluding database snapshots and the four system
+databases. It fails before any backup if the selected names collide as Windows file names
+or are reserved device names. SYSTEM must be sysadmin on the instance, and the SQL Server
+service account must be able to write to the stage folder. Keep the stage under a configured backup root
+and make sure the backup excludes and size limit allow its artifacts.
 
 ## Set up
 
@@ -74,25 +82,31 @@ $h = 'C:\Program Files\hodd\hodd.exe'; $c = 'C:\ProgramData\hodd\hodd.toml'
 & $h init --config $c               # creates the repository, once per server
 & $h check-config --config $c       # config, host, roots, password, compiled excludes
 & $h check-config --config $c --json   # every effective value and the state paths
-& $h check-config --config $c 'C:\some\path'   # is this path excluded?
+& $h check-config --config $c --test-path 'C:\some\path'   # is this path excluded?
 & $h vss-test --config $c           # create and abort a shadow copy, list VSS writers
-& $h backup --config $c --dry-run   # read everything, write nothing
+& $h backup --config $c --dry-run   # run without committing a backup
 & $h backup --config $c
 ```
 
 Keep a copy of the repository password off the server. Without it the backups cannot be
-read.
+read. `password set` refuses an empty password, surrounding whitespace and a leading UTF-8
+BOM, so the password you typed is the one the repository uses. To restore with restic, put
+that exact password in a UTF-8 file and pass it with `--password-file`. On Windows, create
+the password file's directory beforehand if the file must survive a crash right after
+`password set`: hodd creates a missing directory but cannot make that creation durable.
 
 ## Schedule
 
 Elevated pwsh:
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File ps\register-task.ps1 -At 22:00
+pwsh -NoProfile -ExecutionPolicy Bypass -File ps\register-task.ps1 -At 20:00
 ```
 
 This registers a daily task running as SYSTEM, plus hodd's event log source. Re-run it
-after raising `max-runtime`; until then, backups refuse to start.
+after raising `max-runtime`; until then, backups refuse to start. Pick a start time whose
+allowance (`max-runtime` plus 30 minutes) ends before `no-start-after`; with the config
+above, 20:00 leaves room until 04:00 and 22:00 would be refused (exit 23).
 
 ## Check
 
@@ -124,7 +138,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 20 | `timeout` | `max-runtime` cut the run; `commit` in status says whether a snapshot landed |
 | 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
 | 22 | `vss_failed` | `vss = "required"` and the snapshot set failed |
-| 23 | `maintenance_window` | Started inside `no-start-after` (checked after the run lock) |
+| 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (`max-runtime` rounded up to minutes, plus 30 minutes), or the system time zone could not be determined (checked after the run lock) |
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
 
@@ -142,7 +156,9 @@ status write that fails after the hooks ran exits 1 with the event 1002 while th
 | `timeout` | 1003 | 20 |
 | `interrupted` | 1002 | 130 |
 
-Details of each run are in `status.json` and the Application event log. Its full log,
+Details of each run go to the configured status file (`status.json` by default) and, when
+`event-log` is enabled, the Application event log. An event too large for the log keeps
+the earliest diagnostic samples and says how many it omitted. Each run's full log,
 every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,
 the run id on every line); only the newest run directories are kept. A run refused before
 it starts (lock held, `no-start-after`, a config that does not load) logs only to stderr.
@@ -165,9 +181,11 @@ restic shows Windows paths as `/C/...`.
 ## Maintenance
 
 hodd does not take repository locks yet, so `restic forget --prune` must never run while a
-backup does. Prune only inside the maintenance window, with rest-server stopped;
-`no-start-after` keeps hodd from starting during that window. `restic check` verifies the
-repository.
+backup does. Prune only inside the maintenance window, with rest-server stopped, after
+confirming no backup is still running. With `no-start-after` configured, hodd refuses to
+start when `max-runtime` rounded up to minutes plus 30 minutes would reach the window, but
+that is an admission check, not a guarantee: synchronous work in flight when `max-runtime`
+expires can outlast the allowance. `restic check` verifies the repository.
 
 ## Upgrade
 
@@ -227,7 +245,7 @@ The zip, scratch files, and restore remain under the printed run directory.
   [rest-server](https://github.com/restic/rest-server) do everything hodd does not.
 - `crates/hodd-repo` is a hard fork of [rustic](https://github.com/rustic-rs)'s
   `rustic_core` and `rustic_backend`, with `rustic_cdc`'s Rabin chunker in-tree. Its
-  README records the upstream versions and every change since.
+  README records its provenance and describes the current crate.
 
 ## License
 

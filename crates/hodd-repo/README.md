@@ -5,17 +5,22 @@ does not track upstream.
 
 ## Provenance
 
-- `src/` except `src/backends*`: `rustic_core` 0.14.0 as published on crates.io (upstream
+- The repository core is based on `rustic_core` 0.14.0 as published on crates.io (upstream
   monorepo `rustic-rs/rustic_core`, path `crates/core`, commit
   `bf1de630bd2e9b3bc82b0b481c12a009f9e07874`).
-- `src/backends/{choose,local,util}.rs`: `rustic_backend` 0.8.0 as published on crates.io
-  (same commit, path `crates/backend`), without the rclone, REST and OpenDAL backends.
+- The local backend in `src/backends/local.rs` is based on `rustic_backend` 0.8.0
+  as published on crates.io (same commit, path `crates/backend`).
+- The Rabin rolling hash and polynomial code in `src/chunker/rolling.rs` come from
+  `rustic_cdc` 0.3.1 (MIT, `LICENSE-rustic_cdc`).
 
 Copyright the rustic-rs team, licensed Apache-2.0 OR MIT (`LICENSE-APACHE`, `LICENSE-MIT`
 in this directory, copied from upstream). hodd's changes are under the same terms.
 
-## Changes from upstream
+## Scope and verification
 
+- The crate writes backups, lists snapshots and provides tree lookup. Stock restic
+  handles restore and maintenance. The caller supplies the backup source and chooses
+  the local backend or its own backend implementation.
 - The hodd binary owns run identifiers. Repository randomness stays internal to hodd-repo.
 
 - The backup pipeline has one observation seam (`src/observe.rs`), always compiled: an
@@ -30,47 +35,42 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The optional `verify-pipelines` feature adds the parity cases the `hodd-verify` tool
   runs; each archive is watched by its own observer.
 
-- The optional `bench-harness` feature adds the pipeline benchmark driver: a synthetic
-  source and a counting backend drive the production archive path, observed per run.
+- The optional `bench-harness` feature drives the production archiver and packers with
+  a synthetic source and a counting backend. Each run starts with an empty index
+  and no parent, and calls the archiver directly.
 
-- `Node::generic_attributes` (`src/backend/node.rs`): restic's `generic_attributes` node
-  field (Windows security descriptors, file attributes), placed between `meta` and
-  `content` as restic writes it, with `PartialEq`/`Eq`/`PartialOrd`/`Ord` in field order.
-  The `vfs.rs` node constructors and the `archiver::tree` golden fixtures carry it, and
-  `serde_json` is built with `raw_value`.
-- Crate renamed. Derive imports come from `serde`, so the crate no longer depends
-  directly on `serde_derive`. The workspace also drops reqwest's `json` feature
-  because hodd decodes REST responses with `serde_json`.
-- Replaced `rstest` with named cases and ordinary test tables, `mockall` with a
-  scripted backend that records calls in arrival order and runs callbacks independently,
-  and `insta` with plain-text tree and chunk fixtures. Removed unused snapshots.
-- Replaced `serde_with` with plain serde attributes and in-tree adapters for the
-  existing restic JSON representation, including time strings and base64.
-- Replaced `enum-map` with two indexed blob slots in tree-then-data order and
-  `itertools` with standard library iteration and joins.
-- Replaced `bytesize` with an in-tree byte count and IEC formatting, and `ecow`
-  with owned standard library strings and vectors in repository errors.
+- Tests use named cases, ordinary tables, a scripted backend that records calls in
+  arrival order and runs callbacks independently, and plain-text tree and chunk
+  fixtures. The workspace's `hodd-test-fixture` crate provides owned scratch directories
+  under `data/test-scratch`. Deterministic byte vectors report the seed and length on
+  failure.
+
+## Nodes and snapshot metadata
+
+- `Node::generic_attributes` carries restic's generic attributes, including Windows
+  security descriptors and file attributes. The node serializer places the field
+  between `meta` and `content`, and node comparisons include it in field order.
+
+- Restic JSON uses serde attributes and in-tree adapters for time strings and base64.
+  The base64 adapter writes padding and accepts input with or without padding.
+
+- Byte counts use in-tree IEC formatting. Repository errors own their strings and
+  vectors.
+
 - No ambient defaults in snapshot creation: `SnapshotFile::from_options` leaves an unset
   host or command empty instead of reading `gethostname()` or the process argv (the
   `gethostname` dependency is gone). Snapshot, summary and pack times come from one
   crate-private `now_utc`, the wall clock in UTC rather than `ZonedDateTime::now`'s system
   zone, and `SnapshotSummary::default` samples it once for both start and end.
-- `rustic_backend`'s URL dispatch lost its feature-gated backends.
-- Removed the upstream repository maintenance, reporting, restore and VFS operations and
-  their supporting tree, pack and index code. Removed local source scanning, stdin and
-  command sources, hot/cold and warm-up support, and CLI-only features and dependencies.
-  The archive path still writes the same format. It retains both chunkers, parent
-  resolution, tree lookup, and the node attribute fields.
-- The repository has one indexed state, `IndexedIdsStatus`: trees with their locations,
-  data blobs by id alone. The upstream full-index state (`IndexedFull`, data blob
-  locations and a `quick_cache` blob cache) is gone with the `quick_cache` dependency, as
-  are the transitions that dropped data or the whole index (`IndexedTreesStatus`,
-  `drop_index`, `drop_data_from_index`, `GlobalIndex::into_index`, which slept and then
-  panicked if the index was still shared), `IndexType`, `ReadIndex::get_id`,
-  `ReadIndex::blob_from_backend` and `Repository::node_from_path`. A restore builds the
-  full index it needs when it is designed.
-- Removed the upstream backend selector and rustic's local post-create and post-delete
-  hooks. hodd chooses REST or local storage directly.
+
+## Initialization and credentials
+
+- `Repository::init` takes a password and validates the new config before publishing
+  the key, then the config. It refuses an existing config or snapshot files. An
+  interrupted init can resume with the same password if exactly one usable key
+  remains and there are no index or pack files. Both publications use
+  `WriteBackend::write_new`, which accepts an existing file only when its bytes
+  match. Run one initializer at a time per repository.
 - Passwords are bytes: `Credentials::password` and `Repository::init` take
   `AsRef<[u8]>`, so plain password files preserve non-UTF-8 password bytes after
   restic-style trimming and BOM handling (done by hodd). Repository password credentials
@@ -88,8 +88,42 @@ in this directory, copied from upstream). hodd's changes are under the same term
   that is zeroized when its last owner drops; key generation and scrypt write straight
   into it. Key-file plaintext and base64 buffers are zeroized, and AES, CTR and Poly1305
   state is scoped to each operation. The on-disk key format is unchanged.
+- `open` reads the config once and tries every key file the password opens until one
+  holds the master key the config authenticates under, instead of the first key the
+  password opens. Key files that cannot be used whatever the password (misnamed, not
+  JSON, a key derivation function other than scrypt, a salt other than 64 bytes, `N` not
+  a power of two above 1, scrypt parameters beyond hodd's limits, data too short or with
+  a zero nonce, or a master key whose parts have the wrong length or are all zero) are
+  skipped and reported, not fatal and not panics. If none opens: C007 when the password
+  opened keys but the config authenticates under none, C006 when there are no key files
+  or some were unusable, C002 (wrong password) only when every key file was well-formed
+  and rejected it. Key files passed over on the way to the right one are not logged; the
+  open repository returns them (full id and reason) from `passed_over_keys`, for the
+  caller to report. They are observations of one open only: files listed after the key
+  that opened are never examined, and an `init` or master-key open has none, so an empty
+  list does not mean the key directory is clean. `find_key_in_backend`'s unused key hint is gone,
+  as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
+- New key files use fixed scrypt parameters (N = 2^17, r = 8, p = 1), below the reader
+  limits.
+  Append-only protection depends on the backend (for example rest-server with
+  `--append-only`), not on any config field. Local content-addressed writes publish
+  without replacing existing files: an identical regular file under the expected name
+  makes a retry succeed, a conflicting occupant returns FILE_EXISTS.
+- Keys, nonces, salts, random IDs and Rabin polynomials draw from the OS CSPRNG
+  through `getrandom`. Entropy failures are returned to the caller. Rabin polynomial
+  selection follows restic's degree-53 irreducibility rule.
+- Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the
+  maintained `aes`, `ctr` and `poly1305` crates, replacing `aes256ctr_poly1305aes`. The
+  counter is 128-bit big-endian like Go's `cipher.NewCTR`; the old crate's 64-bit counter
+  wrapped without carrying and diverged from restic when a nonce's low 64 bits overflowed
+  within a blob. restic's own test vectors pin the output.
+
+## Repository configuration and chunking
+
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
+- `ConfigOptions` is the typed init API. Init creates a version 2 repository.
+  Key files still decode username and creation time.
 - The stored `ConfigFile` is only the wire form. `RepoConfig::parse` is the one rule for
   a usable config and the only way to the settings the crate uses (`Repository::config`
   returns a `RepoConfig`): not hot-only, version 1 or 2, a version 2 compression level
@@ -100,6 +134,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   parses the config `ConfigOptions::apply` built before writing anything, so it never
   publishes one `open` would refuse. `chunker_polynomial` is a `u64`, read from its hex
   string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
+- The Rabin rolling hash uses a fixed window to preserve restic chunk boundaries.
+  Golden chunk fixtures pin those boundaries.
 - The Rabin iterator constructs the rolling hash from the same window definition used
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
 - Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
@@ -125,12 +161,6 @@ in this directory, copied from upstream). hodd's changes are under the same term
   order and duplicate names are rejected.
 - The archiver refuses Windows paths with a verbatim, device-namespace or UNC prefix, both
   for backup roots before they enter snapshot metadata and for source entries.
-- `Parent::is_parent` (`src/archiver/parent.rs`) requires equal `device_id` values,
-  including zero, for every node type. Upstream ignores `device_id`. A different device
-  id prevents reusing the parent node, even when file ids, sizes and timestamps match.
-- A read file node's size is the number of bytes read (`src/archiver/file_archiver.rs`),
-  as in restic. Upstream kept the source's stat size, which disagrees with the content
-  when the file changes between stat and read.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
   panicking.
 - Config size options share a checked conversion with field-specific diagnostics,
@@ -139,6 +169,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
   carries no default upstream documentation or issue destination.
+
+## Verified reads and diagnostics
+
 - `ErrorCode` registers the stable operator-facing codes, C001 onward. Attaching and
   comparing codes uses the enum, and display and log output use the existing code strings.
   An open whose config listing is empty carries `RepositoryConfigMissing` (C011), which the
@@ -150,6 +183,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   unused error constructors and setters, and unused error kinds.
 - `format_passed_over_keys` formats the full ids and reasons for skipped key files.
   Repository open errors use it and callers can use it for warnings.
+- Crypto framing sizes are shared through `crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}` across
+  encryption, decryption, and pack accounting. Short-input diagnostics refer to the
+  missing nonce or framing overhead without embedding a second numeric size.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
   A whole encrypted file (internal `get_file_at_most`, `read_encrypted_full`) that was read but cannot be
@@ -158,9 +194,18 @@ in this directory, copied from upstream). hodd's changes are under the same term
   the cache refuse a range past the end of the file before allocating for it (a cache
   copy that is too short is replaced from the store), and a compressed blob decodes only
   up to one byte past its `uncompressed_length`, without reserving that length up front.
+- Compression uses the Rust zstd implementation from `mzstd`. The parsed config
+  carries the checked `mzstd::Level`. Compressor and decompressor state is reused per
+  thread.
 - A compressed whole file (index, snapshot, config) decodes to at most 16 GiB, restic's
   own zstd decoder limit; past it the read fails (C009 through `read_encrypted_full`), and
   writing a compressed file larger than that is refused.
+- Concurrent metadata decoding has a budget: each enumeration may hold 512 MiB of
+  decompressed buffers at once, through JSON parsing. A file that fills its reader's
+  share discards its partial output and retries alone, under the unchanged per-file
+  format ceiling. Stored input, codec scratch and parsed objects are outside the budget.
+  Closing an enumeration cancels readers waiting for budget, including those queued for
+  an exclusive retry, so they decode nothing more.
 - Repository decoding errors distinguish damaged stored data (`ErrorKind::RepositoryDamage`)
   from internal failures while preserving stable operator error codes. Index loading
   requires every listed index to be readable.
@@ -173,42 +218,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Removed prefix-ID resolution, snapshot batch lookup and incremental refresh, and the
   generic repository listing, reading and streaming wrappers. Exact snapshot reads
   and bounded index streaming remain in use.
-- Removed key-management and config-rewrite commands, repository key accessors and
-  unused key creation options. Key files still decode username and creation time.
-  Init still applies typed `ConfigOptions`, which no longer deserialize and set neither
-  the version (init always writes version 2) nor `append_only`.
 - Removed spinner progress and deprecated ID, time and string-list helpers. Pack IDs
   use the same incremental SHA-256 over the same byte sequence as whole-file
   verification. Backends now implement `WriteBackend::create` explicitly.
-- `init` takes a password only (no master-key-only init, which wrote no key file) and
-  writes like restic: everything is built and checked first, the repository must hold
-  no config, key or snapshot files, and the key is published before the config. Both go
-  through `WriteBackend::write_new`, which creates a file only under a free name and
-  accepts a taken one only if it holds identical bytes (C008 otherwise), so a losing
-  concurrent init leaves no stray key and a lost reply is recognised on retry. The local
-  backend uses a no-replace rename; the hodd REST backend reads back. A crash between the
-  two writes leaves a key without a config, which a retry with the same password resumes.
-- `open` reads the config once and tries every key file the password opens until one
-  holds the master key the config authenticates under, instead of the first key the
-  password opens. Key files that cannot be used whatever the password (misnamed, not
-  JSON, a key derivation function other than scrypt, a salt other than 64 bytes, `N` not
-  a power of two above 1, scrypt parameters beyond hodd's limits, data too short or with
-  a zero nonce, or a master key whose parts have the wrong length or are all zero) are
-  skipped and reported, not fatal and not panics. If none opens: C007 when the password
-  opened keys but the config authenticates under none, C006 when there are no key files
-  or some were unusable, C002 (wrong password) only when every key file was well-formed
-  and rejected it. Key files passed over on the way to the right one are not logged; the
-  open repository returns them (full id and reason) from `passed_over_keys`, for the
-  caller to report. They are observations of one open only: files listed after the key
-  that opened are never examined, and an `init` or master-key open has none, so an empty
-  list does not mean the key directory is clean. `find_key_in_backend`'s unused key hint is gone,
-  as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
-- New key files use fixed scrypt parameters (N = 2^17, r = 8, p = 1), below the reader
-  limits. `ConfigOptions` is a typed init API; the on-disk config keeps its JSON format.
-  Append-only protection depends on the backend (for example rest-server with
-  `--append-only`), not on any config field. Local content-addressed writes publish
-  without replacing existing files: an identical regular file under the expected name
-  makes a retry succeed, a conflicting occupant returns FILE_EXISTS.
+
+## Local storage and cache
+
 - `Repository::open_with_read_warnings` takes a per-open, thread-safe `ReadWarningSink`.
   Successful fallback to another indexed pack copy or from an unusable cached copy to
   the store sends a warning to that sink. A configured cache that fails to initialize
@@ -216,9 +231,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Best-effort cache-write failures log the file and error and send a countable event
   through the same sink. The plain `open` logs recovered reads and cache initialization
   failures.
-- The cache serves a copy only if it passes that check; a failing copy is replaced by a
-  checked read from the store, never deleted. Only checked data enters the cache, and a
-  written file is cached only after the store write succeeded. Unchecked partial reads
+- The cache serves a copy only if it passes the read check; a failing copy is replaced by
+  a checked read from the store and is not deleted by that read. Listing and index-based
+  eviction can still remove a copy another process published concurrently, and a file
+  already missing at removal counts as removed. `CachedBackend::write_bytes` verifies a
+  content-addressed file against its id before the store write, and caches an eligible
+  file only after the store write succeeded. Unchecked partial reads
   bypass the cache. A cached range miss (`read_partial_checked`) streams the whole pack
   through its hash into a temporary cache file via `ReadBackend::read_full_into`, keeping
   only the requested range in memory with the local and REST backends. The file is
@@ -233,13 +251,15 @@ in this directory, copied from upstream). hodd's changes are under the same term
   writes it also reads back. The key search reports keys over either bound through
   the same path as other unusable keys. The default `read_full_into` buffers a bounded
   amount; local and REST stream directly.
-- The local backend and the cache write through a uniquely named, synced temporary file
-  (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - Centralized local repository and cache paths (`backend::layout::RepoLayout`) while
   preserving the restic on-disk layout and existing cache directory structure. The disk
   cache defaults to off and is enabled with the `RepositoryOptions::cache_dir` builder.
   `RepositoryOptions` is not serializable: nothing stores or transmits it. Buffered full reads can reuse verified cached packs, and
   pack listings evict stale cached copies.
+- Checked range reads and buffered writes carry a typed file request. Indexes,
+  snapshots and packs requested with a tree blob type can fill the cache.
+  Buffered whole-pack reads can reuse an existing verified copy. Streaming whole
+  reads and unchecked ranges bypass the cache, and removal evicts any eligible copy.
 - Local and cached range reads share the same bounds check. The decrypt backend takes
   its compression and write-verification settings from the repository config at
   construction. Opening the config decrypts it directly with the key.
@@ -260,18 +280,20 @@ in this directory, copied from upstream). hodd's changes are under the same term
   as it is after `create`. A local write no longer creates the
   repository root, only a missing type or shard directory. On Windows the local backend
   and the cache publish with a rename issued on a write-through handle reopened from the
-  temporary file's own handle (`durable`, the crate's only unsafe code; `unsafe_code` is
-  `deny` rather than `forbid` so that module can allow it), which NTFS documents as
+  temporary file's own handle in `durable`, which NTFS documents as
   flushed before returning. Windows documents no directory flush, so there nothing makes a
   newly created directory durable, nor the entry of an identical file another writer
   published that a no-replace write accepts (open limitations; not yet run on Windows).
   The cache does not sync directories: a lost cache file is fetched again.
+  The crate denies unsafe code by default, with scoped allowances for platform calls
+  in `durable` and Linux cache cleanup in `backend::layout`.
 - `hodd_repo::durable::TempFile` handles temporary-file creation, cleanup and
   publication. It creates a file exclusively beside its destination, using a caller
   prefix followed by 32 lowercase hex digits, and retries collisions. The default
   Unix mode is `0666` subject to the umask. Dropping an unpublished temporary closes
   and removes it and logs cleanup failures. The local backend and cache use
-  `AtomicFile` as a wrapper over `TempFile` and publish through `TempFile::commit`,
+  `AtomicFile` as a wrapper over `TempFile` with names of the form
+  `<stem>-tmp-<random>`. They publish through `TempFile::commit`,
   which syncs the file and supports publishing without replacing an existing target.
 - Status, journal and password writes use `TempFile::replace_durably`. The password
   uses `TempFile::create_with` for private access. `replace_durably` syncs the file
@@ -282,6 +304,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   respective locks to sweep regular files with the exact temporary name pattern.
 - On Unix, `durable::sync_dir` also backs the local backend's `layout::sync_dir`.
   An empty path syncs the current directory.
+- A cache root that is a symlink or reparse point is refused, and stale-temp cleanup
+  walks pinned directories, never follows links and (on Linux) never crosses a mount,
+  so it cannot reach a local repository's files through an alias.
 - Opening the cache evicts, best effort, temporary files of killed writers older than a
   day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
   symbolic links and never removing a link). It does not coordinate with writers: one
@@ -301,10 +326,22 @@ in this directory, copied from upstream). hodd's changes are under the same term
   several repositories can share a cache root and may be in use concurrently.
 - The worker's manifest check reloads the index on its existing repository with
   `Repository::to_indexed_ids` after archiving, using the already authenticated config.
+
+## Index loading and blob lookup
+
+- Index streams deliver results in completion order through a rendezvous.
+  Dropping a stream stops new claims, disconnects blocked sends and joins
+  the outstanding reads and their coordinator. A worker panic terminates
+  the stream with its payload, which the index reader resumes. Snapshot
+  listings preserve listing order and stop claiming new reads after the
+  first backend read failure is recorded.
+- Blob storage uses two indexed slots in tree-then-data order.
+- `IndexedIdsStatus` holds tree locations and data blob IDs. Tree lookup uses the
+  locations, and data deduplication needs only the IDs.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
-  prune marked does not force a full re-read below it. `get_id`, `get_ids` and `has` stay
+  prune marked does not force a full re-read below it. `get_ids` and `has` stay
   live-only, so nothing dedupes against or verifies a snapshot through a marked pack.
   Unlike upstream, marked data blobs are not loaded. The unused `PackIndexes` iterator is
   removed.
@@ -319,9 +356,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   sizer is clamped instead of wrapping. `IndexBlob` ordering compares all fields, so
   sorting and deduplication do not merge distinct records at one location. These are
   in-memory changes; repository bytes are unchanged. `IndexPack::blob_type` is removed.
-- Crypto framing sizes are shared through `crypto::{NONCE_LEN, MAC_LEN, OVERHEAD}` across
-  encryption, decryption, and pack accounting. Short-input diagnostics refer to the
-  missing nonce or framing overhead without embedding a second numeric size.
+
+## Archiving and parent reuse
+
+- `Parent::is_parent` (`src/archiver/parent.rs`) requires equal `device_id` values,
+  including zero, for every node type. Upstream ignores `device_id`. A different device
+  id prevents reusing the parent node, even when file ids, sizes and timestamps match.
 - A parent-matched directory is no longer assumed present: `backup_tree` still writes the
   rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
   parent tree, each later emission of that id is written again regardless of `has_tree`.
@@ -411,8 +451,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `Archiver::archive` returns the recorded error once every stage is joined; it saves no
   snapshot after a stop. Reads already under way finish before the archive returns the
   fatal error. Cancellation uses a typed stopped error (`ErrorKind::Stopped`).
-- Replaced `pariter` and `crossbeam-channel` with scoped threads and bounded
-  standard library channels. In `pipeline.rs`, each file reader or compressor
+- The pipeline uses scoped threads and bounded standard library channels.
+  In `pipeline.rs`, each file reader or compressor
   reserves one slot before pulling input and announces it in input order.
   The slot stays occupied until ordered yield, even if later results finish
   first. Yield proceeds independently of further input. Each readahead holds
@@ -420,25 +460,19 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Packer ingress also uses a rendezvous. The pack writer queues one pack.
   Worker panics stop sibling stages and propagate with their original payload
   through the joins.
-- Every parallel stage has a cap (`parallelism.rs`). The process logs the
-  effective counts once. On hosts with at least four logical cores, up to
-  three file readers and three data compressors run, a combined cap of six
-  payload slots (fewer cores give fewer of each), plus one tree compressor.
-  Each index stream or snapshot listing has up to four concurrent reads.
-  A paused stream cannot starve another enumeration.
-- Index streams deliver results in completion order through a rendezvous.
-  Dropping a stream stops new claims, disconnects blocked sends and joins
-  the outstanding reads and their coordinator. A worker panic terminates
-  the stream with its payload, which the index reader resumes. Snapshot
-  listings preserve listing order and stop claiming new reads after the
-  first backend read failure is recorded.
+- `parallelism.rs` sets the caps for file readers, data and tree compressors,
+  and concurrent index and snapshot reads. The process logs the effective counts
+  once. Each enumeration has its own read workers, so a paused stream leaves
+  another enumeration free to proceed.
 - The parallelism caps apply within each process. NAS-wide request limits belong to
   server admission control, which can account for other clients and work still running
   after a client times out.
 - No parent selection: the caller picks the parent. `Repository::archive` takes the
   parent snapshot (already read, e.g. by exact id with `Repository::get_snapshot`) or
   none. `ParentOptions` keeps only `skip_if_unchanged`, `ignore_ctime` and
-  `ignore_inode`; its `group_by`, `parents` and `force`, `Repository::archive_with_parent`,
+  `ignore_inode`. Parent matching treats a ctime present on only one side as a mismatch
+  unless `ignore_ctime` is set; two missing timestamps compare equal. Processed bytes count
+  regular files only. Its `group_by`, `parents` and `force`, `Repository::archive_with_parent`,
   `get_snapshot_from_str`, `get_snapshots_from_strs`, the `latest`/`latest~N` syntax and
   `SnapshotGroup`/`SnapshotGroupCriterion` are removed. (Upstream's selection silently
   skipped snapshot files it could not read, could return a placeholder snapshot or panic
@@ -450,14 +484,6 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `skip_if_unchanged` against the first root that loaded.) Directories without a parent
   tree still take part in the walk's frame stack, and a walk that closes a directory it
   never opened stops the backup with an internal error instead of dropping the entry.
-- `serde_with` is built with its macros only; base64 fields (key files, node link targets
-  and extended attributes) use our own adapter over `base64`, written padded and read with
-  or without padding as before. This keeps chrono, which `serde_with`'s `alloc` feature
-  names, out of `Cargo.lock`.
-- Checked range reads and buffered writes carry a typed file request. Indexes,
-  snapshots and packs requested with a tree blob type can fill the cache.
-  Buffered whole-pack reads can reuse an existing verified copy. Streaming whole
-  reads and unchecked ranges bypass the cache, and removal evicts any eligible copy.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   The pack and index ages are checked on admission, not by a timer. The summary's
   `backup_duration` (from `Archiver::new`) and `total_duration` (from the start of the
@@ -470,39 +496,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   instead of the system zone, so tree bytes and ids do not depend on the host's zone or
   DST. restic writes the local offset but reads any. `ZonedDateTime` fields (snapshot
   times, key `created`) still carry the offset they were built with.
-- Updated to jiff 1.0's `ZonedDateTime` API for zoned timestamps and bumped `enum-map`
-  to 3.1.0 and `rstest` to 0.29.1.
-- zstd comes from `mzstd`, a safe Rust port whose single-threaded encoder writes the
-  bytes of zstd 1.6.0, instead of the `zstd` bindings to the C library. No C is compiled
-  for compression. The parsed config carries the checked `mzstd::Level`, so writes never
-  validate a level.
-  Compressor and decompressor state is reused per thread instead of built per call and
-  per frame.
-- Concurrent metadata decoding has a budget: each enumeration may hold 512 MiB of
-  decompressed buffers at once, through JSON parsing. A file that fills its reader's
-  share discards its partial output and retries alone, under the unchanged per-file
-  format ceiling. Stored input, codec scratch and parsed objects are outside the budget.
-  Closing an enumeration cancels readers waiting for budget, including those queued for
-  an exclusive retry, so they decode nothing more.
-- `init` writes the key before the config, restic's order, so an interrupted init can be
-  retried: with the same password it reuses the key already written. Run one initializer
-  at a time per repository.
-- A cache root that is a symlink or reparse point is refused, and stale-temp cleanup
-  walks pinned directories, never follows links and (on Linux) never crosses a mount,
-  so it cannot reach a local repository's files through an alias.
-- Removed `rand`. Keys, nonces, salts, random IDs and Rabin polynomials draw from one
-  OS CSPRNG through `getrandom`, and an entropy failure is an error returned to the
-  caller. Rabin polynomial selection keeps restic's degree-53 irreducibility rule.
-  Chunker tests use a deterministic in-tree generator with a fixed byte order.
-- Removed `tempfile` and `proptest`. The local backend and the cache write atomically
-  through same-directory `<stem>-tmp-<random>` files with 128 bits of OS randomness,
-  created exclusively, synced before publication and cleaned up on failure; local writes
-  keep the Unix directory-chain sync and Windows write-through publication. Cache startup
-  removes `<id>-tmp-*` leftovers in cache shards after 24 hours. Leftovers in a local
-  repository are left alone, since the same prefix can belong to a live restic writer.
-  Tests use owned scratch directories from the workspace's `hodd-test-fixture` crate
-  (under the checkout's gitignored `data/test-scratch`), and the former property tests are explicit edge cases plus deterministic byte
-  vectors that report their seed and length on failure.
+- A read file node's size is the number of bytes read (`src/archiver/file_archiver.rs`),
+  as in restic. Upstream kept the source's stat size, which disagrees with the content
+  when the file changes between stat and read.
 - A successful read whose byte count differs from the stat size (the file changed while
   being read) is reported through the backup diagnostics; the node records the bytes
   read, as before.
@@ -521,14 +517,6 @@ in this directory, copied from upstream). hodd's changes are under the same term
   needs is returned or reported through a sink.
 - `ExtendedAttribute` is re-exported from `hodd_repo::repofile`, so a source can build
   node attributes from raw bytes; the serializer keeps restic's base64 form.
-- Encryption is in-tree AES-256-CTR plus Poly1305-AES (`crypto/aespoly1305.rs`) on the
-  maintained `aes`, `ctr` and `poly1305` crates, replacing `aes256ctr_poly1305aes`. The
-  counter is 128-bit big-endian like Go's `cipher.NewCTR`; the old crate's 64-bit counter
-  wrapped without carrying and diverged from restic when a nonce's low 64 bits overflowed
-  within a blob. restic's own test vectors pin the output.
-- The `rustic_cdc` 0.3.1 Rabin rolling hash and polynomial code is in-tree
-  (`chunker/rolling.rs`, MIT, `LICENSE-rustic_cdc`) with a fixed 64-byte window. The
-  arithmetic is unchanged, and the chunker snapshot tests pin the boundaries.
 - Removed `derive_more`, `strum`, `derive_setters`, `hex` and `serde-aux`. `Display`,
   `Deref`, `From`, `FromStr` and the constructor for `Id`, the id newtypes, `BlobType`,
   `FileType`, `NodeType` and `Chunker` are written by hand with the same output. `Id`
@@ -536,10 +524,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   before. Only the setters hodd uses remain (`KeyOptions::hostname`,
   `SnapshotOptions::host` and `command`, `BackupOptions::dry_run`). A local helper in
   `node.rs` maps null node fields to their default.
-- Removed `integer-sqrt`, `rayon`, `cachedir` and `lockable`: std `isqrt` and
-  `sort_unstable`, an in-tree `CACHEDIR.TAG` writer, and an in-tree keyed lock
-  (`backend/keyed_lock.rs`). Index sorting is now single-threaded, so no stage runs on an
-  uncapped thread pool.
-- Removed `binrw` and its derive macros. The hand-written pack header codec keeps
-  restic's entry tags, little-endian lengths and raw 32-byte IDs, and cannot fail.
-  Pack headers are only ever written, so there is no decoder.
+- Index sorting uses single-threaded `sort_unstable`. The cache writes
+  `CACHEDIR.TAG` and coordinates access with an in-tree keyed lock
+  (`backend/keyed_lock.rs`).
+- The pack header encoder writes restic's entry tags, little-endian lengths and
+  raw 32-byte IDs. The crate locates blobs through the index.

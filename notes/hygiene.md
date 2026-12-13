@@ -934,10 +934,3 @@ counters) say "See the run log for details.", but `status.json` does not carry t
 `HookStatus.log` carries a hook's. `rest.rs`'s two retry failures still say "see the log for
 details"; they also reach commands with no run log. Proposed: a `log` field on `Status` (the run
 log path, `null` when the run made none). (supervisor, operator)
-
-## HYG-193 - notes_drop.py removes entries from only some findings documents
-
-`tools/notes_drop.py` searches `notes/bugs.md` and `notes/hygiene-*.md` only (`documents()`),
-so it cannot close an entry in `notes/hygiene.md`, `notes/bugs-defect.md`,
-`notes/verification.md` or `notes/design.md`; those are removed by hand. Proposed: search every
-findings document in `notes/`, keyed by the ID prefix. (tooling)

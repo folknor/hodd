@@ -267,6 +267,16 @@ fn failed(path: &Path, error: Box<RusticError>) -> Item {
     })
 }
 
+fn unread_root(path: &Path, reason: &str) -> Item {
+    let error = RusticError::new(
+        ErrorKind::InputOutput,
+        "root `{path}` is not read: {reason}",
+    )
+    .attach_context("path", path.display().to_string())
+    .attach_context("reason", reason.to_owned());
+    failed(path, error)
+}
+
 fn timestamp(
     t: Option<SystemTime>,
     original: &Path,
@@ -428,6 +438,7 @@ impl<R: Resolver> ShadowWalk<R> {
 
     fn visit(&mut self, original: PathBuf, read: &Path, at: At<'_>, is_root: bool) -> Option<Item> {
         // Selected roots are explicit backup targets; exclusions apply to entries below them.
+        // This includes FilesNotToBackup directory matches, which prune at the matched path.
         if !is_root && self.shared.excludes.is_excluded(&original) {
             return None;
         }
@@ -466,14 +477,7 @@ impl<R: Resolver> ShadowWalk<R> {
             #[cfg(any(windows, test))]
             Kind::OpaqueDir(why) => {
                 if is_root {
-                    // An explicit root that cannot be listed is not a backup of it.
-                    let e = RusticError::new(
-                        ErrorKind::InputOutput,
-                        "root `{path}` is not read: {reason}",
-                    )
-                    .attach_context("path", original.display().to_string())
-                    .attach_context("reason", why.clone());
-                    return Some(failed(&original, e));
+                    return Some(unread_root(&original, why));
                 }
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
@@ -482,6 +486,12 @@ impl<R: Resolver> ShadowWalk<R> {
                 );
                 (NodeType::Dir, None)
             }
+            Kind::Symlink(_) if is_root => {
+                return Some(unread_root(
+                    &original,
+                    "configured root is a symlink. Configure its target path instead",
+                ));
+            }
             Kind::Symlink(target) => (NodeType::from_link(target), None),
             #[cfg(any(windows, test))]
             Kind::MountPoint {
@@ -489,6 +499,12 @@ impl<R: Resolver> ShadowWalk<R> {
                 is_volume_mount,
                 recall,
             } => {
+                if is_root {
+                    return Some(unread_root(
+                        &original,
+                        "configured root is a junction or volume mount. Select a direct path to the data",
+                    ));
+                }
                 // A recall attribute vetoes crossing: the mount is recorded as a link.
                 if *recall {
                     self.shared.notes.warn(
@@ -508,9 +524,8 @@ impl<R: Resolver> ShadowWalk<R> {
                     }));
                 }
                 // A verified mount can be blocked if its shadow entry became a junction.
-                if !is_root
-                    && let Some(resolved) =
-                        crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
+                if let Some(resolved) =
+                    crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
                 {
                     return self.mount(original, st.clone(), resolved);
                 }
@@ -525,14 +540,7 @@ impl<R: Resolver> ShadowWalk<R> {
             }
             Kind::MetadataOnly(why) => {
                 if is_root {
-                    // An explicit root whose content is not read is not a backup of it.
-                    let e = RusticError::new(
-                        ErrorKind::InputOutput,
-                        "root `{path}` is not read: {reason}",
-                    )
-                    .attach_context("path", original.display().to_string())
-                    .attach_context("reason", why.clone());
-                    return Some(failed(&original, e));
+                    return Some(unread_root(&original, why));
                 }
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
@@ -630,10 +638,9 @@ impl<R: Resolver> ShadowWalk<R> {
             "root outside the Roots grammar: {}",
             original.display()
         );
-        // A root that is itself a mount folder never needs its own stat before resolving:
-        // VSS discovery refuses a root that is a reparse point, and the live resolver leaves
-        // the path as is, so the stat below sees the mount point and `visit_stat`'s recall
-        // veto applies to it as to a child. Under VSS, `resolve` reports `Blocked(MountChanged)`
+        // VSS discovery refuses reparse-point roots. With live reads, the resolver leaves
+        // the path as is and the no-follow stat lets `visit_stat` reject a link root.
+        // Under VSS, `resolve` reports `Blocked(MountChanged)`
         // at the root if another scope planned a mount edge on the root's volume at or above
         // its handle-derived location.
         let resolved = self.shared.resolver.resolve(&original);
@@ -831,6 +838,17 @@ mod tests {
             };
             let (source, notes) = recorded_source(MountResolver(resolution))?;
             let mut walk = source.entries();
+            let Some(Err(error)) = walk.visit_stat(original.clone(), &mount, None, true, &st)
+            else {
+                anyhow::bail!("a mount-point root must be an error entry");
+            };
+            assert_eq!(error.path, original);
+            assert!(
+                error
+                    .error
+                    .display_log()
+                    .contains("junction or volume mount")
+            );
             let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
             assert_eq!(entry.path, original);
             assert_eq!(entry.node.node_type, expected);

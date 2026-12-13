@@ -6,6 +6,9 @@
 //! wildcard file name (`*`, `*.*`, `*.tmp`), optionally followed by ` /s` for "and in all
 //! subdirectories". Only supported machine variables are expanded. A path without a
 //! drive (`\Pagefile.sys`) applies to every volume.
+//! Microsoft's registry reference allows the final component to name a file or directory
+//! and to contain wildcards. A matched directory is pruned with its contents. `/s`
+//! broadens where that final component is matched.
 //!
 //! Mapping to globs (glob syntax as compiled by [`crate::ExcludeSet`], ASCII case folded,
 //! `\` separators):

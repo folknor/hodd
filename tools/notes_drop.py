@@ -4,7 +4,7 @@
 Usage: python3 tools/notes_drop.py ID [ID ...]
 
 Each ID (e.g. BUG-009, VAL-003) names a `## ID - title` section in one of
-notes/bugs.md or notes/hygiene-*.md. The section runs to the next `## `
+the notes/*.md documents. The section runs to the next `## `
 heading or the end of the file and is removed whole. Exits non-zero if any
 ID is not found, after removing the ones that were.
 """
@@ -17,7 +17,7 @@ NOTES = pathlib.Path(__file__).resolve().parent.parent / "notes"
 
 
 def documents():
-    return [NOTES / "bugs.md", *sorted(NOTES.glob("hygiene-*.md"))]
+    return sorted(NOTES.glob("*.md"))
 
 
 def drop(text, ident):

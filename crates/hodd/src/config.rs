@@ -13,7 +13,7 @@
 //! way. Bare programs use the platform search and hook arguments pass through verbatim.
 
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
@@ -118,7 +118,9 @@ fn resolve_backend_options(location: &RepoLocation, table: toml::Table) -> Resul
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PasswordFormat {
-    /// DPAPI machine-scope blob (Windows).
+    /// DPAPI machine-scope blob (Windows). The decrypted UTF-8 text is normalised as a
+    /// UTF-8 plain file is: a leading BOM is stripped, surrounding whitespace trimmed
+    /// (Go's `strings.TrimSpace`) and interior newlines kept.
     #[default]
     Dpapi,
     /// Restic-style plain text, used by the integration tests. Trims surrounding whitespace and
@@ -360,6 +362,13 @@ impl Config {
             .context("config path has no parent directory")?;
         let roots = parse_roots(&raw.backup.paths).context("[backup] paths")?;
         let max_runtime = raw.backup.max_runtime;
+        // register-task.ps1 reads the rounded limit, including the margin, as an Int32.
+        if i32::try_from(crate::supervisor::task_time_limit_minutes(max_runtime)).is_err() {
+            bail!("max-runtime exceeds the supported task time limit");
+        }
+        if Instant::now().checked_add(max_runtime).is_none() {
+            bail!("max-runtime exceeds the supported monotonic deadline");
+        }
         let cleanup_budget = raw.backup.cleanup_budget;
         if cleanup_budget >= max_runtime {
             bail!("cleanup-budget must be shorter than max-runtime");
@@ -986,6 +995,25 @@ event-log = true
         assert!(c.hooks[0].manifest);
         assert_eq!(c.vss_writers, VssWriters::Named(WriterPreset::Strict));
         assert_eq!(c.state.path(), dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_max_runtime_beyond_the_task_limit() -> Result<()> {
+        let path = std::env::current_dir()?.join("hodd.toml");
+        for value in ["100000000000000d", "2147483617m1s"] {
+            let text = EXAMPLE.replace(
+                "max-runtime = \"6h\"",
+                &format!("max-runtime = \"{value}\""),
+            );
+            let Err(err) = Config::parse(&text, &path) else {
+                panic!("accepted max-runtime {value}");
+            };
+            assert!(
+                format!("{err:#}").contains("max-runtime exceeds the supported task time limit"),
+                "{err:#}"
+            );
+        }
         Ok(())
     }
 

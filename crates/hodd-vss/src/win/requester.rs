@@ -205,6 +205,10 @@ fn steps(
         c.StartSnapshotSet(&mut set_id)
     })?;
     session.set_id = set_id;
+    // VSS requires AbortBackup if backup ends after StartSnapshotSet succeeds and
+    // before DoSnapshotSet returns. The AbortBackup result and writer callbacks
+    // when aborting before PrepareForBackup have not been verified on Windows.
+    session.abort_armed = true;
 
     let mut snap_ids = Vec::with_capacity(volumes.len());
     for &v in &volumes {
@@ -217,11 +221,9 @@ fn steps(
         session.snapshot_ids.push(id);
         snap_ids.push((v, id));
     }
-    // Arm abort at the Prepare call, when writers can first see this backup session.
-    // An expired budget before the call leaves abort unarmed.
-    run_async(budget, "PrepareForBackup", |p| {
-        session.prepare_attempted = true;
-        unsafe { c.PrepareForBackup(p) }
+    // If writer preparation is unresolved, end the backup through the armed abort.
+    run_async(budget, "PrepareForBackup", |p| unsafe {
+        c.PrepareForBackup(p)
     })?
     .into_result("PrepareForBackup")?;
     #[cfg(feature = "fault-injection")]
@@ -253,7 +255,7 @@ fn steps(
         | WaitOutcome::TimedOut {
             cancel: CancelResult::AlreadyCancelled | CancelResult::OperationFailed(_),
         } => Creation::Failed,
-        _ => Creation::Unresolved,
+        WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. } => Creation::Unresolved,
     };
     outcome.into_result("DoSnapshotSet")?;
 

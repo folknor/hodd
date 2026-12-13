@@ -207,6 +207,36 @@ fn missing_root_is_an_error_entry() -> anyhow::Result<()> {
 }
 
 #[test]
+fn live_symlink_root_is_an_error_entry() -> anyhow::Result<()> {
+    let fix = fixture()?;
+    let link = fix.path().join("link");
+    std::os::unix::fs::symlink(fix.path().join("data"), &link)?;
+    let label = link
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 link path"))?;
+    let roots = parse_roots(&[label])?;
+    let src = ShadowSource::new(
+        roots,
+        hodd_source::LiveResolver,
+        ExcludeSet::compile(&ExcludeRules::default())?,
+        notes().1,
+    );
+    let mut entries = src.entries();
+    let Some(Err(error)) = entries.next() else {
+        anyhow::bail!("the symlink root must be an error entry");
+    };
+    assert_eq!(error.path, link);
+    assert!(
+        error
+            .error
+            .display_log()
+            .contains("configured root is a symlink")
+    );
+    assert!(entries.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn blocked_root_is_an_error() -> anyhow::Result<()> {
     let fix = fixture()?;
     let roots = parse_roots(&["/orig/data"])?;

@@ -647,11 +647,11 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
     fn hash_write_full(&self, tpe: FileType, data: &[u8]) -> RusticResult<Id>;
 
     /// Process some blob data.
-    /// This compresses and encrypts the data as requested
+    /// Encrypts the data and compresses nonempty data when requested.
     ///
     /// # Returns
     ///
-    /// The processed data, the original data length and when compression is used, the uncomressed length
+    /// The processed data, the original data length and, when compressed, the uncompressed length.
     fn process_data(&self, data: &[u8]) -> RusticResult<(Vec<u8>, u32, Option<NonZeroU32>)>;
 
     /// Saves the given file.
@@ -809,10 +809,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
             .ask_report()
         })?;
 
-        let (data_encrypted, uncompressed_length) = match self.zstd {
-            None => (self.key.encrypt_data(data)?, None),
-            // compress if requested
-            Some(level) => {
+        // The pack index uses a nonzero original length to mark a compressed blob.
+        let (data_encrypted, uncompressed_length) = match (self.zstd, NonZeroU32::new(data_len)) {
+            (Some(level), Some(length)) => {
                 let mut compressed = Vec::new();
                 zstd_encode_into(data, level, &mut compressed).map_err(|err| {
                     RusticError::with_source(
@@ -822,11 +821,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
                     )
                     .attach_context("compression_level", level.to_string())
                 })?;
-                (
-                    self.key.encrypt_data(&compressed)?,
-                    NonZeroU32::new(data_len),
-                )
+                (self.key.encrypt_data(&compressed)?, Some(length))
             }
+            _ => (self.key.encrypt_data(data)?, None),
         };
         Ok((data_encrypted, data_len, uncompressed_length))
     }
@@ -1397,6 +1394,21 @@ mod tests {
         let (be, data) = init(true)?;
         let (data_encrypted, _, ul) = be.encrypt_data(data)?;
         be.very_data(&data_encrypted, ul, data)?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_blob_round_trips_with_compression_enabled() -> Result<()> {
+        for extra_verify in [false, true] {
+            let (be, _) = init(extra_verify)?;
+            let (encrypted, original_length, uncompressed_length) = be.process_data(b"")?;
+            assert_eq!(original_length, 0);
+            assert_eq!(uncompressed_length, None);
+            assert!(
+                be.read_encrypted_from_partial(&encrypted, uncompressed_length)?
+                    .is_empty()
+            );
+        }
         Ok(())
     }
 

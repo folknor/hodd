@@ -244,6 +244,9 @@ impl Parent {
 
     /// Whether the parent node named `name` matches `node` (type, size, mtime,
     /// device id, and ctime and inode unless ignored).
+    /// Both timestamp comparisons require equal values or absence on both sides.
+    /// A one-sided gap forces a reread. Matching two missing timestamps allows
+    /// incremental backups when the source consistently cannot supply one.
     ///
     /// The device id (volume serial on Windows, `st_dev` on Unix) is compared by
     /// plain equality, zero included: the same path can resolve to another volume
@@ -259,7 +262,7 @@ impl Parent {
         };
         let p_meta = &p_node.meta;
         let meta = &node.meta;
-        let match_ctime = ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
+        let match_ctime = ignore_ctime || p_meta.ctime == meta.ctime;
         let match_inode =
             ignore_inode || p_meta.inode == 0 || meta.inode == 0 || p_meta.inode == meta.inode;
         if p_node.node_type == node.node_type
@@ -455,6 +458,45 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn is_parent_checks_timestamp_presence() {
+        let epoch = Some(jiff::Timestamp::UNIX_EPOCH);
+        let cases = [
+            (None, None, true),
+            (None, epoch, false),
+            (epoch, None, false),
+        ];
+        let modes = [(false, false), (false, true), (true, false), (true, true)];
+        for (previous_time, current_time, expected_match) in cases {
+            for (is_ctime, ignore_ctime) in modes {
+                let mut previous = file_with_inode(1);
+                let mut current = previous.clone();
+                if is_ctime {
+                    previous.meta.ctime = previous_time;
+                    current.meta.ctime = current_time;
+                } else {
+                    previous.meta.mtime = previous_time;
+                    current.meta.mtime = current_time;
+                }
+                let mut parent = parent_over(
+                    Tree {
+                        nodes: vec![previous],
+                    },
+                    ignore_ctime,
+                    false,
+                );
+
+                let result = parent.is_parent(&current, OsStr::new("file"));
+
+                assert_eq!(
+                    matches!(result, ParentResult::Matched(_)),
+                    expected_match || (is_ctime && ignore_ctime),
+                    "{previous_time:?}, {current_time:?}, {is_ctime}, {ignore_ctime}"
+                );
+            }
+        }
     }
 
     #[test]

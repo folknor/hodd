@@ -50,6 +50,7 @@ impl<BE: DecryptWriteBackend> SharedIndexer<BE> {
             .any(|blob| blob.tpe == tpe && blob.id == *id)
     }
 
+    /// Saves the pending index and clears it after a successful write.
     pub(crate) fn finalize(&self) -> RusticResult<()> {
         self.0
             .write()
@@ -109,13 +110,15 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
         SharedIndexer(Arc::new(RwLock::new(self)))
     }
 
-    /// Finalizes the `Indexer`.
+    /// Saves the pending index file and starts a fresh one.
     ///
     /// # Errors
     ///
     /// * If the index file could not be serialized.
-    fn finalize(&self) -> RusticResult<()> {
-        self.save()
+    fn finalize(&mut self) -> RusticResult<()> {
+        self.save()?;
+        self.reset();
+        Ok(())
     }
 
     /// Save file if it contains packs.
@@ -148,6 +151,44 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             self.save()?;
             self.reset();
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        backend::{FileType, ReadBackend, WriteBackend},
+        backends::LocalBackend,
+        commands::config::ConfigOptions,
+    };
+
+    #[test]
+    fn finalizing_twice_does_not_write_the_same_packs_again() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        let write_backend: Arc<dyn WriteBackend> = backend.clone();
+        let backends = RepositoryBackends::new(write_backend);
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let indexes_before = backend.list_with_size(FileType::Index)?.len();
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+
+        indexer.add(IndexPack::default())?;
+        indexer.finalize()?;
+        let indexes_after_first_finalize = backend.list_with_size(FileType::Index)?.len();
+        assert_eq!(indexes_after_first_finalize, indexes_before + 1);
+
+        indexer.finalize()?;
+        assert_eq!(
+            backend.list_with_size(FileType::Index)?.len(),
+            indexes_after_first_finalize
+        );
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ use super::{
 };
 use crate::mode::{
     MODE_CHAR_DEVICE, MODE_DEVICE, MODE_DIR, MODE_NAMED_PIPE, MODE_SOCKET, MODE_SYMLINK,
+    unix_permissions,
 };
 use crate::winattrs::WinMeta;
 
@@ -119,7 +120,6 @@ pub fn stat(path: &Path, _policy: &SdPolicy) -> io::Result<Stat> {
 fn lstat(path: &Path) -> io::Result<Stat> {
     let m = fs::symlink_metadata(path)?;
     let ft = m.file_type();
-    let perm = m.mode() & 0o7777;
     let (kind, go_type) = if ft.is_dir() {
         (Kind::Dir, MODE_DIR)
     } else if ft.is_symlink() {
@@ -149,7 +149,7 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         mtime: time(m.mtime(), m.mtime_nsec()),
         ctime: time(m.ctime(), m.ctime_nsec()),
         id: file_id(&m),
-        mode: go_type | perm,
+        mode: go_type | unix_permissions(m.mode()),
         uid: Some(m.uid()),
         gid: Some(m.gid()),
         links: m.nlink(),
@@ -178,6 +178,23 @@ fn file_id(m: &fs::Metadata) -> FileId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn lstat_encodes_unix_special_permissions_as_go_file_mode() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let executable = fixture.path().join("executable");
+        let shared = fixture.path().join("shared");
+        File::create(&executable)?;
+        fs::create_dir(&shared)?;
+
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o4755))?;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o3770))?;
+
+        assert_eq!(lstat(&executable)?.mode, 0x0080_01ed);
+        assert_eq!(lstat(&shared)?.mode, 0x8050_01f8);
+        Ok(())
+    }
 
     #[test]
     fn timestamps_before_unix_epoch_keep_fractional_seconds() {

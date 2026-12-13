@@ -24,23 +24,18 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
     let password = match format {
         PasswordFormat::Plain => {
             if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
-                trim_plain(decode_utf16(bytes, true)?.as_bytes()).to_vec()
+                trim_password(decode_utf16(bytes, true)?.as_bytes()).to_vec()
             } else if let Some(bytes) = bytes.strip_prefix(b"\xfe\xff") {
-                trim_plain(decode_utf16(bytes, false)?.as_bytes()).to_vec()
+                trim_password(decode_utf16(bytes, false)?.as_bytes()).to_vec()
             } else {
-                trim_plain(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).to_vec()
+                normalize_utf8_password(&bytes).to_vec()
             }
         }
         PasswordFormat::Dpapi => {
             let text = platform::unprotect(&bytes)
                 .with_context(|| format!("decrypting password file {}", path.display()))?;
-            std::str::from_utf8(&text)
-                .context("password is not UTF-8")?
-                .lines()
-                .next()
-                .unwrap_or("")
-                .as_bytes()
-                .to_vec()
+            std::str::from_utf8(&text).context("password is not UTF-8")?;
+            normalize_utf8_password(&text).to_vec()
         }
     };
     if password.is_empty() {
@@ -74,8 +69,12 @@ fn read_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+fn normalize_utf8_password(bytes: &[u8]) -> &[u8] {
+    trim_password(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
 /// Match Go's strings.TrimSpace: invalid UTF-8 stops trimming at either end.
-fn trim_plain(bytes: &[u8]) -> &[u8] {
+fn trim_password(bytes: &[u8]) -> &[u8] {
     let Some(first) = bytes.utf8_chunks().next() else {
         return bytes;
     };
@@ -111,10 +110,19 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<Zeroizing<String>> 
     Ok(text)
 }
 
-pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> {
+fn validate_new_password(password: &str) -> Result<()> {
     if password.is_empty() {
         bail!("empty password");
     }
+    // Preserve the operator's exact password when they put it in a restic password file.
+    if normalize_utf8_password(password.as_bytes()) != password.as_bytes() {
+        bail!("password must not have surrounding whitespace or begin with a UTF-8 BOM");
+    }
+    Ok(())
+}
+
+pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> {
+    validate_new_password(password)?;
     let data = match format {
         PasswordFormat::Plain => {
             let mut data = Zeroizing::new(Vec::with_capacity(password.len() + 1));
@@ -137,6 +145,10 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
     // seen under it has no live writer: a crashed store's copy of the secret is removed
     // by the next one.
     let _lock = platform::lock_private(&dir.join(LOCK_NAME))?;
+    #[cfg(not(windows))]
+    sync_password_dir_ancestors(dir)?;
+    // On Windows the write-through rename covers publication of the file. A directory
+    // flush is undocumented there, so crash durability requires a provisioned directory path.
     remove_leftovers(dir, TEMP_PREFIX);
     let mut tmp = TempFile::create_with(dir, TEMP_PREFIX, &platform::create_private)?;
     if let Err(e) = tmp.write_all(&data) {
@@ -158,6 +170,21 @@ pub fn store(path: &Path, format: PasswordFormat, password: &str) -> Result<()> 
             )
         }),
     }
+}
+
+#[cfg(not(windows))]
+fn sync_password_dir_ancestors(dir: &Path) -> Result<()> {
+    let resolved = dir
+        .canonicalize()
+        .with_context(|| format!("resolving password directory {}", dir.display()))?;
+    // Sync on every store. An earlier attempt may have created directories and
+    // stopped before syncing them. Path components traversed only before resolution
+    // (such as symlinks) must already be durable. The final rename syncs the directory itself.
+    for parent in resolved.ancestors().skip(1) {
+        hodd_repo::durable::sync_dir(parent)
+            .with_context(|| format!("syncing {} (password directory path)", parent.display()))?;
+    }
+    Ok(())
 }
 
 /// The password directory's store lock, in the namespace `state::RESERVED_PREFIX`
@@ -192,15 +219,19 @@ pub fn read_new() -> Result<Zeroizing<String>> {
         _ = writeln!(std::io::stderr().lock());
     }
     let mut line = r.context("reading password")?;
-    while line.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
+    if line.last() == Some(&b'\n') {
         line.pop();
-    }
-    if line.is_empty() {
-        bail!("empty password");
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
     }
     // `from_utf8` takes over the allocation; the error path hands it back to be wiped.
     match String::from_utf8(std::mem::take(&mut *line)) {
-        Ok(text) => Ok(Zeroizing::new(text)),
+        Ok(text) => {
+            let text = Zeroizing::new(text);
+            validate_new_password(&text)?;
+            Ok(text)
+        }
         Err(e) => {
             drop(Zeroizing::new(e.into_bytes()));
             bail!("password is not UTF-8")
@@ -275,6 +306,54 @@ mod tests {
             let mode = std::fs::metadata(&p)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn store_rejects_passwords_restic_would_change() -> anyhow::Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let dir = d.path().join("missing");
+        let path = dir.join("pw");
+        for format in [PasswordFormat::Plain, PasswordFormat::Dpapi] {
+            for password in [
+                "",
+                " \t",
+                " secret",
+                "secret\t",
+                "secret\u{00a0}",
+                "\u{feff}secret",
+            ] {
+                let err = store(&path, format, password)
+                    .err()
+                    .context("store must reject this password")?;
+                let expected = if password.is_empty() {
+                    "empty password"
+                } else {
+                    "password must not have surrounding whitespace or begin with a UTF-8 BOM"
+                };
+                assert_eq!(err.to_string(), expected);
+            }
+        }
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_password_trims_edges_and_preserves_interior_newlines() -> anyhow::Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let path = d.path().join("pw");
+        std::fs::write(&path, platform::protect(b" first line\nsecond line\r\n")?)?;
+        assert_eq!(
+            load(&path, PasswordFormat::Dpapi)?.as_slice(),
+            b"first line\nsecond line"
+        );
+
+        store(&path, PasswordFormat::Dpapi, "first line\nsecond line")?;
+        assert_eq!(
+            load(&path, PasswordFormat::Dpapi)?.as_slice(),
+            b"first line\nsecond line"
+        );
         Ok(())
     }
 

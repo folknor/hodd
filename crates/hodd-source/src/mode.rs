@@ -17,6 +17,26 @@ pub const MODE_DEVICE: u32 = 1 << 26;
 #[cfg(not(windows))]
 pub const MODE_CHAR_DEVICE: u32 = 1 << 21;
 
+/// Converts Unix permission and special bits to Go `os.FileMode`.
+#[cfg(not(windows))]
+pub(crate) fn unix_permissions(mode: u32) -> u32 {
+    const MODE_SETUID: u32 = 1 << 23;
+    const MODE_SETGID: u32 = 1 << 22;
+    const MODE_STICKY: u32 = 1 << 20;
+
+    let mut permissions = mode & 0o777;
+    if mode & 0o4000 != 0 {
+        permissions |= MODE_SETUID;
+    }
+    if mode & 0o2000 != 0 {
+        permissions |= MODE_SETGID;
+    }
+    if mode & 0o1000 != 0 {
+        permissions |= MODE_STICKY;
+    }
+    permissions
+}
+
 /// `FILE_ATTRIBUTE_READONLY`.
 #[cfg(any(windows, test))]
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;

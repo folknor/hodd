@@ -107,6 +107,9 @@ pub(crate) struct ChunkIter<R: Read + Send> {
     /// The position in the buffer.
     pos: usize,
 
+    /// The number of bytes currently filled in the buffer.
+    filled: usize,
+
     /// The reader.
     reader: R,
 
@@ -141,6 +144,7 @@ impl<R: Read + Send> ChunkIter<R> {
         Self {
             buf: vec![0; constants::BUF_SIZE],
             pos: constants::BUF_SIZE,
+            filled: constants::BUF_SIZE,
             reader,
             split_mask: params.split_mask,
             rabin: Rabin64::new_with_polynom(poly),
@@ -148,6 +152,20 @@ impl<R: Read + Send> ChunkIter<R> {
             min_size: params.min_size,
             max_size: params.max_size,
             finished: false,
+        }
+    }
+
+    fn refill(&mut self) -> io::Result<usize> {
+        loop {
+            match self.reader.read(&mut self.buf[..]) {
+                Ok(size) => {
+                    self.pos = 0;
+                    self.filled = size;
+                    return Ok(size);
+                }
+                Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
         }
     }
 }
@@ -164,7 +182,7 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
         let mut vec = Vec::with_capacity(self.size_hint.min(min_size));
 
         // check if some bytes exist in the buffer and if yes, use them
-        let from_buf_len = (self.buf.len() - self.pos).min(min_size);
+        let from_buf_len = (self.filled - self.pos).min(min_size);
         vec.extend_from_slice(&self.buf[self.pos..self.pos + from_buf_len]);
         self.pos += from_buf_len;
         min_size -= from_buf_len;
@@ -205,18 +223,13 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
                 break;
             }
 
-            if self.buf.len() == self.pos {
-                match self.reader.read(&mut self.buf[..]) {
+            if self.pos == self.filled {
+                match self.refill() {
                     Ok(0) => {
                         self.finished = true;
                         break;
                     }
-                    Ok(size) => {
-                        self.pos = 0;
-                        self.buf.truncate(size);
-                    }
-
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(_) => {}
                     Err(err) => {
                         return Some(Err(RusticError::with_source(
                             ErrorKind::InputOutput,
@@ -419,6 +432,70 @@ mod tests {
 
         assert!(chunks.iter().all(|chunk| chunk.len() <= SMALL_MAX_SIZE));
         assert_eq!(chunks.concat(), data);
+    }
+
+    #[test]
+    fn short_reads_do_not_shrink_later_buffer_requests() {
+        const MIN: usize = constants::WINDOW_SIZE;
+
+        struct ShortThenFullReader {
+            data: Vec<u8>,
+            pos: usize,
+            min_size: usize,
+            buffer_requests: Vec<usize>,
+        }
+
+        impl Read for ShortThenFullReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos == self.data.len() {
+                    return Ok(0);
+                }
+                if self.pos >= self.min_size {
+                    self.buffer_requests.push(out.len());
+                }
+                let remaining = self.data.len() - self.pos;
+                let size = if self.pos == self.min_size {
+                    1
+                } else {
+                    out.len().min(remaining)
+                };
+                out[..size].copy_from_slice(&self.data[self.pos..self.pos + size]);
+                self.pos += size;
+                Ok(size)
+            }
+        }
+
+        const POLY: u64 = 0x003D_A335_8B4D_C173;
+        let mut data = vec![0u8; MIN + 2];
+        fill_seeded(23, &mut data);
+        let mut rabin = Rabin64::new_with_polynom(POLY);
+        let mut window = data[MIN - constants::WINDOW_SIZE..MIN].iter().copied();
+        _ = rabin.reset_and_prefill_window(&mut window);
+        rabin.slide(data[MIN - 1]);
+        let hash_at_min = rabin.hash;
+        assert_ne!(hash_at_min, 0);
+        rabin.slide(data[MIN]);
+        assert_ne!(rabin.hash, 0);
+        let split_mask = hash_at_min | rabin.hash;
+
+        let mut params = RabinParams::new(MIN, MIN, MIN + 2).unwrap();
+        params.split_mask = split_mask;
+        let expected = ChunkIter::new(POLY, params, Cursor::new(data.clone()), 0)
+            .next()
+            .unwrap()
+            .unwrap();
+        let reader = ShortThenFullReader {
+            data,
+            pos: 0,
+            min_size: MIN,
+            buffer_requests: Vec::new(),
+        };
+        let mut chunker = ChunkIter::new(POLY, params, reader, 0);
+
+        let chunk = chunker.next().unwrap().unwrap();
+        assert_eq!(chunk.len(), MIN + 2);
+        assert_eq!(chunk, expected);
+        assert_eq!(chunker.reader.buffer_requests, [constants::BUF_SIZE; 2]);
     }
 
     #[test]

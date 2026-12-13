@@ -171,6 +171,7 @@ struct Run<'a> {
     host: Option<String>,
     started: Timestamp,
     start: Instant,
+    deadline: Instant,
     /// The state directory as the run lock resolved it.
     state: StateDir,
     journal: Journal<'a>,
@@ -445,7 +446,7 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
 /// injected context: every `Run` step is interleaved with repository, worker, hook and
 /// filesystem effects, so a context of those reads alone would make no step unit-testable.
 /// Instead each decision is a pure function over the facts observed (`settle`,
-/// `release_action`, `task_time_limit_minutes`, `TimeWindow::contains`) with unit tests,
+/// `release_action`, `task_time_limit_minutes`, `TimeWindow::intersects`) with unit tests,
 /// and the wiring is tested end to end with the environment-selected fakes.
 /// A new decision follows the same rule.
 fn backup_inner(cfg: &Config, args: Args) -> Exit {
@@ -471,29 +472,36 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     };
     // From here every line carries the run, the refusals before the run log included.
     crate::logging::tag_run(&run_id);
+    // Start the monotonic budget before sampling the wall clock for admission, so
+    // opening the run log and writing the journal cannot move the deadline later.
+    let start = Instant::now();
+    let Some(deadline) = start.checked_add(cfg.max_runtime) else {
+        log::error!("max-runtime exceeds the supported monotonic deadline");
+        return Exit::Fatal;
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "admission and status use the run's wall-clock start"
+    )]
+    let started = Timestamp::now();
     if let Some(w) = cfg.no_start_after {
         let zone = match TimeZone::try_system() {
             Ok(zone) => zone,
             Err(e) => {
-                log::warn!(
-                    "no-start-after is using UTC because the system time zone could not be determined: {e}"
+                log::error!(
+                    "refusing to start: cannot evaluate no-start-after without the system time zone: {e}"
                 );
-                TimeZone::UTC
+                return Exit::MaintenanceWindow;
             }
         };
-        // The zoned timestamp shows the local time, UTC offset and zone used for the check.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the maintenance window is judged against the local wall clock"
-        )]
-        let now = Timestamp::now().to_zoned_datetime(zone);
+        let now = started.to_zoned_datetime(zone);
+        // Reserve the same cleanup slack for manual and scheduled runs. The allowance
+        // is an admission estimate, since synchronous work can outlast the deadline.
+        let allowance = Duration::from_secs(task_time_limit_minutes(cfg.max_runtime) * 60);
         log::info!("evaluating no-start-after at {now}");
-        if w.contains(
-            u32::from(now.hour().unsigned_abs()),
-            u32::from(now.minute().unsigned_abs()),
-        ) {
+        if w.intersects(&now, allowance) {
             log::error!(
-                "refusing to start inside the maintenance window (no-start-after) at {now}"
+                "refusing to start at {now}: the {allowance:?} allowance reaches the maintenance window ({w})"
             );
             return Exit::MaintenanceWindow;
         }
@@ -516,13 +524,6 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
     if start_error.is_none() {
         log::info!("started");
     }
-    // Clocks first, so the journal read counts against max-runtime.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "status reports the run's wall-clock start"
-    )]
-    let started = Timestamp::now();
-    let start = Instant::now();
     // History is read here, before any step that can fail, so every status this run
     // writes keeps `last_success` and `unresolved_runs`: a repository that cannot be
     // reached says nothing about earlier runs. Reconciliation and parent selection
@@ -572,6 +573,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         host: host.as_ref().ok().cloned().flatten(),
         started,
         start,
+        deadline,
         hook_env: hooks::HookEnv::capture(),
         state,
         journal,
@@ -628,17 +630,13 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
 }
 
 impl Run<'_> {
-    fn deadline(&self) -> Instant {
-        self.start + self.cfg.max_runtime
-    }
-
     fn soft_deadline(&self) -> Instant {
-        self.deadline() - self.cfg.cleanup_budget
+        self.deadline - self.cfg.cleanup_budget
     }
 
     /// `max-runtime`, as a bound on a wait.
     fn run_bound(&self) -> Deadline {
-        Deadline::at(self.deadline(), Cutoff::Run)
+        Deadline::at(self.deadline, Cutoff::Run)
     }
 
     /// The soft deadline, as a bound on a wait.
@@ -1078,7 +1076,7 @@ impl Run<'_> {
         let finish = if committed {
             // Bounded: the run bound is.
             Finish::Complete {
-                by: wait.instant().unwrap_or_else(|| self.deadline()),
+                by: wait.instant().unwrap_or(self.deadline),
             }
         } else {
             Finish::Abort
@@ -1709,7 +1707,8 @@ impl Run<'_> {
         st.writers = self.writers;
         st.writer_findings = self.writer_findings;
         st.summary = result.summary;
-        self.diagnostics
+        let mut tail = self
+            .diagnostics
             .write_status(&mut st, result.errors, result.omitted_errors);
         st.hooks = self.hooks;
         st.artifacts = result.artifacts;
@@ -1731,6 +1730,7 @@ impl Run<'_> {
                 // status so the event agrees with the final process exit.
                 st.exit_code = exit.code();
                 st.errors.push(message);
+                tail.status_failed = true;
                 self.cfg
                     .event_log
                     .then(|| serde_json::to_string_pretty(&st))
@@ -1739,7 +1739,12 @@ impl Run<'_> {
         if let Some(json) = json {
             match json {
                 Ok(json) => {
-                    if let Err(err) = crate::eventlog::write(exit, &json) {
+                    if let Err(err) = crate::eventlog::write(
+                        exit,
+                        &json,
+                        &self.cfg.status_file(&self.state),
+                        tail,
+                    ) {
                         log::error!("writing the event log entry: {err}");
                     }
                 }
@@ -1825,6 +1830,7 @@ pub(crate) fn lost_host_patterns(rules: &hodd_source::ExcludeRules) -> Vec<Strin
 mod diagnostics {
     use hodd_repo::RepositoryWarning;
 
+    use crate::eventlog::Tail;
     use crate::status::Status;
 
     /// Warnings kept for `status.json`; every one is still logged. The count bounds the
@@ -1925,12 +1931,14 @@ mod diagnostics {
             self.rest_retries += batch.rest_retries;
         }
 
+        /// Returns how many counter lines it appended after the samples, so the event log
+        /// can keep them when it shortens without recognising their wording.
         pub(super) fn write_status(
             mut self,
             status: &mut Status,
             worker_errors: Vec<String>,
             omitted_errors: u64,
-        ) {
+        ) -> Tail {
             status.errors = self.errors;
             // The worker already logged the individual file errors.
             status.errors.extend(worker_errors);
@@ -1941,6 +1949,7 @@ mod diagnostics {
                 log::error!("{message}");
                 status.errors.push(message);
             }
+            let samples = self.warnings.len();
             if self.omitted_warnings > 0 {
                 self.warnings.push(format!(
                     "{} more warnings not shown. See the run log for details.",
@@ -1965,7 +1974,13 @@ mod diagnostics {
                     self.rest_retries
                 ));
             }
+            let tail = Tail {
+                errors: usize::from(omitted_errors > 0),
+                warnings: self.warnings.len() - samples,
+                status_failed: false,
+            };
             status.warnings = self.warnings;
+            tail
         }
     }
 }

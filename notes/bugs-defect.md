@@ -25,47 +25,6 @@ too and say so. Sibling documents: `bugs.md`, `hygiene.md`, `hygiene-policy.md`,
    inline instead.
 ```
 
-## DEF-001 - An empty blob is stored compressed but indexed as uncompressed
-
-`DecryptBackend::encrypt_data` (`backend/decrypt.rs`) always zstd-encodes when compression
-is on, but takes the uncompressed length as `NonZeroU32::new(data_len)`. For empty input that
-is `None`, so the stored bytes are a zstd frame while the index entry, built through
-`compress_blob` in `blob/packer.rs`, carries no `uncompressed_length` and so declares the blob
-uncompressed.
-
-Claim broken: the restic repository format (an index entry without `uncompressed_length` holds
-plaintext directly), and `process_data`'s own doc ("when compression is used, the uncompressed
-length"). Consequence: every reader, stock restic included, decrypts to the zstd frame, which
-does not hash to the blob id (the hash of the empty string). With `extra_verify` the write
-fails verification instead, so the failure mode depends on a config flag. Reachability is
-latent: tree blobs are never empty and the chunker should not emit an empty chunk, so nothing
-known feeds it an empty blob today, but the function accepts one and silently writes a damaged
-entry. Proposed fix: store `data.is_empty()` uncompressed (restic marks a blob compressed only
-with a non-zero uncompressed length), or reject it. (repo-storage)
-
-## DEF-002 - The cache's "nothing is deleted" guarantee is false for the cache as a whole
-
-`CachedBackend::read_full_verified_at_most` documents that nothing is deleted, so concurrent
-readers in this or another process can never remove a good copy another reader just
-published. The read path indeed never deletes, but two other paths do:
-
-- `CachedBackend::list_with_size` calls `Cache::remove_not_in_list`, deleting every cached
-  file missing from (or sized differently than) the store listing just taken. A process whose
-  listing predates another process's write deletes the copy that writer just published. The
-  cache root is shared across configs, and `hodd snapshots` opens the cache without the run
-  lock, as `Cache::new`'s own comment says.
-- `Repository::to_indexed_ids` evicts cached packs no index names; its doc already admits that
-  a copy another process refills between the load and the removal can still go.
-
-The consequence is lost cache hits only, never wrong data (every cache read is verified by id
-or check), so the hunter calls this a documentation defect: reword the sentence to scope the
-guarantee to the read path.
-
-Related smell in the same place: `remove_not_in_list` goes through `Cache::remove`, which
-reports `NotFound` as an error, so a removal by another process (or by the `to_indexed_ids`
-eviction) surfaces as a "Failed to remove some files from the cache" warning for a file that
-is already in the desired state. (repo-storage)
-
 ## DEF-004 - Temporary files of killed writers accumulate in a local repository
 
 `AtomicFile` names its temporaries `<id>-tmp-<random>` beside the target. A killed writer
@@ -96,33 +55,6 @@ after a transient failure re-uploads all of it. Proposed fix: save the pending i
 stop path once both writers are joined (the packs are complete and written, so indexing them
 is safe though no snapshot follows), or reword the docs to say the entry is recorded in memory
 only. (repo-pipeline)
-
-## DEF-007 - The Rabin chunker shrinks its read buffer for good after one short read
-
-`ChunkIter::next` refills with `self.reader.read(&mut self.buf[..])` and then
-`self.buf.truncate(size)`, and never grows the buffer back. After any read returning fewer than
-4 KiB (pipes, network or filter readers, any `Read` with short counts), every later read for
-the rest of the file is at most that size; one 1-byte read degrades the file to 1-byte `read`
-calls.
-
-Claim broken: `rabin::constants::BUF_SIZE` ("Buffer size used for reading"). Correctness is
-unaffected, but throughput can collapse for readers that return partial reads. Proposed fix:
-track a separate `filled` length, or `buf.resize(BUF_SIZE, 0)` before each read. Inherited from
-upstream rustic. The hunter adds that the 4 KiB size is itself small for a byte-at-a-time loop
-fed by VSS reads and worth a measurement. (repo-pipeline)
-
-## DEF-009 - A missing ctime (or mtime) on either side counts as a match
-
-`Parent::is_parent` computes `match_ctime = ignore_ctime ||
-p_meta.ctime.zip(meta.ctime).is_none_or(eq)`, so when the source omits ctime (hodd-source drops
-out-of-range timestamps with a note) or the parent node has none, ctime silently stops being
-compared. Device id, by contrast, forces a reread on a gap. `mtime` has the same shape through
-`Option` equality, where two `None`s compare equal.
-
-Claims broken: the `is_parent` doc ("type, size, mtime, device id, and ctime and inode unless
-ignored") and the device-id doc's own reasoning that a zero on one side is a gap, not a match.
-Low impact. Proposed fix: make a one-sided `None` a mismatch, or document the wildcard as for
-inode. (repo-pipeline)
 
 ## DEF-010 - Parent tree reads run inside the ordered_map input lock
 
@@ -165,21 +97,6 @@ recovery. Stock restic 0.20 does not close this: `check` reports orphaned packs 
 a format break. A fix makes the injected fault deterministic and asserts, right after the failure,
 which pack writes were admitted and which were published. (repo-verify)
 
-## DEF-017 - The pipeline bench cancel scenario accepts a lost failure
-
-Claim at stake: `run_pipeline`'s doc says it errors if the requested cancellation gate is never
-reached, and the bench exists to measure the cancellation path. In `Scenario::Cancel` the
-`outcome` is discarded and only `cancel_gate_reached` is checked. If the archive returned `Ok`
-after the sink returned `INJECTED_FAILURE` (the writer's failure swallowed), the bench would
-publish a normal-looking timing record with `cancel.request_to_*` filled in. It also never
-checks that the error is the injected one rather than, for example, `Stopped`. Proposed fix:
-`ensure!(outcome.is_err_and(|e| e.to_string().contains(INJECTED_FAILURE)))`. (repo-verify)
-
-The 2026-12-13 verification hunt adds: the same finding, that `Scenario::Cancel` discards the
-archive `outcome` and checks only `cancel_gate_reached`, so an archiver that swallowed the
-injected failure and returned a snapshot would report success with plausible timings; assert the
-outcome is `Err` with the injected cause. (repo-verify)
-
 ## DEF-018 - pack_queue_per_writer is a hard-coded literal in the bench report
 
 Claim at stake: the report field's name asserts a property of the production packer.
@@ -193,17 +110,6 @@ The earlier hygiene account of the pipeline memory budget recorded the same thin
 queue length `1` is a bare argument, restated as a literal in the bench report, and the bench's
 cancel gate `>= 2` depends on it; it proposed naming it `PACK_WRITER_QUEUE` and having the
 bench read it. (pipeline, tooling)
-
-## DEF-019 - The hodd-repo README overstates what the pipeline bench drives
-
-`crates/hodd-repo/README.md` says a synthetic source and a counting backend drive the
-production archive path. `run_pipeline` calls `Archiver::new(...).archive(...)` directly with a
-hand-made `ConfigFile`, an empty `GlobalIndex` and `Parent::new(..., None, ...)`, bypassing
-`Repository::archive` and `commands::backup::archive`: no repository open, index loading,
-parent selection or the backup command's finalization. The backup bench (`benches/backup`)
-covers the full CLI path, so nothing is unmeasured, but the sentence reads as if the pipeline
-bench uses production's entry point. Proposed fix: say "the production archiver and packers",
-as `run_pipeline`'s own doc does. (repo-verify)
 
 ## DEF-020 - The guidance placeholder test does not reach tools or test directories
 
@@ -253,30 +159,6 @@ that restore's lchown is a no-op; ctime, inode, ACLs and `generic_attributes` ar
 never checked. It proves the archiver does not mangle nodes it is handed, nothing about metadata
 capture. (repo-verify)
 
-## DEF-026 - Unix setuid, setgid and sticky bits are stored as raw octal, not Go FileMode bits
-
-In `sys/unix.rs` `lstat`, `let perm = m.mode() & 0o7777;` and then `mode: go_type | perm`. Go's
-`FileMode` gives bits 9 to 11 (`0o7000`) no meaning; Go maps `S_ISUID` to `ModeSetuid` (`1 <<
-23`), `S_ISGID` to `ModeSetgid` (`1 << 22`) and `S_ISVTX` to `ModeSticky` (`1 << 20`). restic
-stores `fi.Mode()`, so a setuid binary that is `0o4755` in POSIX terms is `ModeSetuid | 0o755`
-in a restic node, while hodd writes `0o4755` as a raw number. On restore restic calls
-`os.Chmod(path, mode)`, and Go's `syscallMode` keeps only `Perm()` (`0o777`) plus the three Go
-flag bits, so hodd's raw `0o4000`, `0o2000` and `0o1000` are dropped silently:
-
-- setuid and setgid executables restore without the bits;
-- sticky directories (shared `/tmp`-like ones) restore without the sticky bit;
-- setgid directories lose group inheritance;
-- `restic ls -l` and `restic diff` show modes that differ from a stock restic snapshot of the
-  same tree.
-
-Claims broken: `mode.rs` ("Go `os.FileMode` encoding, as restic stores `mode`"), `Stat::mode`'s
-doc (Go `os.FileMode` encoding), and the restorable-by-stock-restic contract. Only Linux runs are
-affected (the Windows mode is synthesized), but Linux runs are described as supported. Proposed
-fix: translate the three bits into Go's flags, mask `perm` to `0o777`, and add a test with a
-setuid file and a sticky directory checked against restic's encoding; the interop test could
-prove it end to end with `restic restore`. The hunter ranks it the most severe in its scope.
-(source)
-
 ## DEF-027 - A crossed mount folder is recorded with the target volume root's metadata
 
 In `source.rs` `ShadowWalk::mount`, for `Resolved::Read(read)` the node's `Stat` is replaced by
@@ -301,50 +183,6 @@ and "Windows ACLs" in the project description (a directory node should carry its
 Proposed fix: always build the node from the mount folder's own handle and read its SD and EAs
 even when it is a mount point emitted as a directory; use the target volume's root only as the
 place to list from, identity-checked as now. (source)
-
-## DEF-028 - FilesNotToBackup wildcards without /s prune whole subdirectory trees
-
-`fntb.rs` `entry_to_globs` maps `dir\*.tmp` to `dir\*.tmp` ("`*` does not cross a separator")
-and `dir\*` or `dir\*.*` without `/s` to `dir\*`, and its module doc says only `/s` means "and in
-all subdirectories"; the Microsoft semantics it cites describe file names in that directory. But
-the walker runs `is_excluded` on directories as well as files (`ShadowWalk::visit`) and never
-descends an excluded directory. So the glob also matches directories directly in `dir`: `dir\*`
-without `/s` removes every subdirectory of `dir` and everything below, exactly the recursive
-exclusion `/s` is supposed to opt into. Likewise `dir\*.tmp` prunes a subdirectory named `x.tmp`
-with its subtree, and the `/s` form `dir\**\*.tmp` prunes every directory below whose name ends
-in `.tmp`. `$UserProfile$` entries, expanding to every profile, carry the same effect.
-
-User globs are consistent with `excludes.rs` ("The walker prunes excluded directories"); the
-contradiction is only with the FilesNotToBackup mapping, whose source has file-name-only
-semantics. Proposed fix: a "files only" flag on globs (carried from FilesNotToBackup, arguably for
-user globs too) that the walker checks only for non-directory entries; or emit directory-safe
-patterns and test against a tree with both a file and a subdirectory matching the wildcard.
-(source)
-
-## DEF-029 - A root that is a junction or symlink is silently backed up as a link
-
-In `source.rs`, `root` then `visit` then `visit_stat` with `is_root = true`: `Kind::MountPoint`
-skips resolution (`!is_root && ...`), so a non-volume junction falls through to
-`(NodeType::from_link(target), None)` with no note. A `Kind::Symlink` root (Linux, or a Windows
-symlink root under live reads) is likewise recorded as just a link. A configured root such as
-`D:\Shares\Timpex -> E:\Timpex` yields a snapshot with one symlink node and zero errors: the run
-reports success having backed up none of the data. Only a volume mount gets even a
-`BlockedMount` warning.
-
-Claim broken: the walker's own rule for roots, stated twice in `visit_stat`: an explicit root
-that cannot be listed is not a backup of it (`OpaqueDir`), and an explicit root whose content is
-not read is not a backup of it (`MetadataOnly`); both are entry errors. The comment in `root()`
-assumes VSS discovery refuses reparse-point roots, which covers `vss = required` but not live
-reads (`vss = off`, the `preferred` fallback, `--no-vss`) or Linux. Proposed fix: make a link root
-an entry error like the other unread-root cases, or, if following a root link is wanted, resolve
-it explicitly and document it. (source)
-
-## DEF-032 - An exclude glob with a trailing separator silently never matches
-
-`D:\Timpex\Temp\` normalises to `d:/timpex/temp/`, whose final literal is `/`, and no walked path
-ends in `/`, so the exclude is silently a no-op; `check-config` shows it compiled. Consistent
-with globset, but nothing warns. The hunter calls it a usability gap, not a defect against a
-stated claim. (source)
 
 ## DEF-033 - The Windows EA read stops at 1 MiB
 
@@ -408,25 +246,11 @@ not call it a defect, but post-complete writer statuses are rarely seen near the
 
 ## DEF-042 - no-start-after does not keep a backup out of the prune window
 
-README, Maintenance: `restic forget --prune` must never run while a backup does; prune only inside
-the maintenance window, and `no-start-after` keeps hodd from starting during that window. The
-README config pairs `max-runtime = "6h"` with `no-start-after = "04:00-07:00"  # the prune
-window`.
-
-`backup_inner` compares only the wall clock at lock time against the window
-(`TimeWindow::contains(hour, minute)`); nothing relates the window to `max-runtime`, in
-`Config::parse` or at admission. A run admitted at 03:59 (a manual run, a delayed task, or the
-22:00 task with `max-runtime` raised past 6h) runs until 09:59 at most, overlapping the whole
-prune window. That is the concurrent prune the README calls unsafe, with no repository locks to
-catch it: prune can delete packs the running backup's index still refers to, and the snapshot it
-then commits would reference deleted data, not restorable by stock restic.
-
-The README sentence is literally true but the safety property it is offered for does not hold.
-Either admission should refuse when `now + max-runtime` (plus the task margin) reaches into the
-window, or the worker's deadline should be clamped to the window start; or the README must stop
-presenting `no-start-after` as the prune guard. The hunter thinks the code should change, since
-the window is configured for this purpose and the config holds everything needed to enforce it.
-(binary-control)
+Admission now refuses (exit 23) when `max-runtime` plus the task margin reaches the
+`no-start-after` window. What remains: synchronous work after the deadline (reaps, after hooks,
+status writes) can still outlast that allowance, so admission alone does not make a prune inside
+the window exclusive of a backup. Closing it needs prune to check that no backup is running, or
+a shared exclusion between backup and prune (repository locks hodd does not take). (binary-control)
 
 ## DEF-045 - --dry-run runs hooks and creates VSS for real
 
@@ -496,16 +320,6 @@ no event, and only `status --max-age` notices, and only once the window lapses. 
 module doc ("Runs that return before publishing status send no event") is true but hides this
 case, which deserves a line in the README's monitoring section. (binary-reporting)
 
-## DEF-049 - Huge durations panic the supervisor
-
-`parse_duration` accepts anything that fits in `u64` seconds (`max-runtime =
-"100000000000000d"`, for example). `Run::deadline()` computes `self.start +
-self.cfg.max_runtime`, which panics on `Instant` overflow, and `task_time_limit_minutes` hands an
-absurd number to register-task. `check-config` passes such a config. Claim broken: config
-validation (`Config::parse` bails on bad input), meaning a config that parses is one hodd can run.
-Low severity. Proposed fix: a bound in `deserialize_positive_duration`, or `checked_add` in
-`deadline`. (binary-control)
-
 ## DEF-050 - The settle comment on a Ctrl-C reaching the worker is Windows-only
 
 In `interrupt.rs` and `settle`, the comment "A worker killed by the same Ctrl-C (it shares the
@@ -570,49 +384,6 @@ attribute list is already built for the job list), after which the lock becomes 
 recommendation was to fix, since it is one more attribute on an existing list and hooks are
 operator code. (binary-control; earlier hygiene: supervisor)
 
-## DEF-056 - Event log truncation drops the most important error lines first
-
-`eventlog::message` trims an oversized status by popping from the end of `warnings`, then of
-`errors` ("Preserve the earliest diagnostics"). But the supervisor appends its summary and fatal
-lines last: `Diagnostics::write_status` appends "N more file errors not shown" and "N more warnings
-not shown" as the final entries, and `publish_status` appends "run ...: writing status: ..." as
-the final error when the status write failed, which is exactly when the event is the only
-surviving record. So the first entries removed are the omission counts and the status-write
-failure, and the trimmed event carries no marker or count of what was removed.
-
-Claims broken: the `status.rs` module doc (the Application log receives the same report subject to
-its size limit; truncation bounds size) and the "give errors priority" comment in `message`, since
-it silently loses the errors that explain the exit code. Proposed fix: trim from the middle (keep
-the first k and the last entry) or always append an explicit "... K errors trimmed for the event
-log" entry; never drop the supervisor's own trailing lines. The hunter's remark on the fallback
-notice is recorded with the overflow notice entry in `bugs.md`. (binary-reporting)
-
-## DEF-058 - rest.rs contradicts itself on what the reqwest timeout covers
-
-`bounded` says the per-request timeout in reqwest also covers reading the body; `read_body` says
-the reverse (the client's timeout applies to each read of a blocking body, not to the whole of it
-as with `Response::bytes`). The blocking client applies the timeout per read, so `read_body` is
-right and `bounded`'s doc is wrong. The code relies on the correct reading (the `BoundedBody`
-deadline), so this is a doc defect, but the kind that leads someone to delete the body deadline as
-redundant.
-
-A related consequence the docs state but the `Budget` contract arguably does not: `BoundedBody`'s
-start is set when the body read begins, after headers arrived, so one request can spend up to its
-clamped timeout on headers and again on the body. The supervisor's `Budget` ("give up at
-`deadline`") can thus be overrun by roughly one extra clamped timeout per request. The clamp is
-recomputed in `RestBackend::timeout()` at body time, which narrows this, but the body window starts
-fresh rather than at request send. (binary-reporting)
-
-## DEF-059 - read_partial treats a short clean body as permanent, unlike every other read
-
-`read_partial`'s doc: transport and body errors are retried; a complete reply that breaks the
-rules is not. `read_body` turns a body that ends (n == 0) short of `length` into
-`Attempt::Refused`, which `retry` never retries, while `read_file_body` and `ListingBody` treat the
-same condition as `Attempt::Body`, retried. A short body is not a complete reply but a broken-off
-one, so this contradicts the doc and the sibling readers. Low impact (hyper usually reports a
-premature close on Content-Length or chunked framing as an error), but where it surfaces the read
-fails on the first attempt. (binary-reporting)
-
 ## DEF-060 - status --max-age stays green for a repository nobody is backing up to
 
 If the config is pointed at a different repository, every run is refused at the binding check, and
@@ -657,21 +428,6 @@ scheme \"C\"". Nothing is promised either way; the error text is misleading. (bi
 always loses, so the first check only saves a parse for small statuses; the trimming arithmetic is
 done on the compact form, which is what is sent. Noted as fine by the hunter. (binary-reporting)
 
-## DEF-067 - The README's example config fails the SQL hook every night
-
-The README's "Configure" example sets `paths = ['C:\', 'D:\Shares\Timpex']` and the hook's
-`-Stage 'D:\HoddStage\sql'`, a stage under neither root. `hooks::read_manifest` refuses any
-artifact outside every configured root ("manifest artifact path ... is outside every configured
-root"), so the hook fails after the SQL backups ran, and with the example's `on-failure = "abort"`
-the run aborts before VSS. Copied as is, the README config never produces a backup on a SQL host,
-yet spends the hook's SQL time and leaves fresh `.bak` files in the stage every night.
-
-Claims broken: the README presents a working config and says the SQL hook writes COPY_ONLY
-backups to `-Stage` before the snapshot. The code is right and the document wrong: put the stage
-under a root (for example under `D:\Shares\Timpex`, or add `D:\HoddStage` to `paths`), or state
-that the stage must sit under a root. The hook's header comment gives the same `-Stage` without
-mentioning the root requirement. (windows-scripts)
-
 ## DEF-068 - The config.rs EXAMPLE omits the mandatory -Stage
 
 The `EXAMPLE` config in the `crates/hodd/src/config.rs` tests omits `-Stage` entirely. `-Stage`
@@ -695,21 +451,6 @@ case, short name or link spelling that differs from the configured root: `window
 `-Stage` with the same `Join-Path` as the root. `server-smoke.ps1` restores with `--iinclude`
 while `windows-e2e.ps1` and `windows-sql.ps1` use `--include`; the case-insensitive include would
 hide a key that differs from the on-disk spelling. (windows-scripts)
-
-## DEF-070 - Databases whose names differ only by case overwrite one .bak; device names are not refused
-
-On a server with a case-sensitive collation, `Sales` and `sales` are distinct databases, but NTFS
-is case-insensitive, so both map to `<Stage>\Sales.bak` and the second `Move-Item -Force` replaces
-the first database's verified backup. The manifest then lists both entries with one path: if the
-sizes differ the run goes `partial` with a size mismatch that blames the wrong thing; if they are
-equal the run reports `complete` while one database has no backup in the snapshot. The script
-rejects names containing `\/:*?"<>|` but not a case collision within the selected set.
-
-It also does not reject Windows reserved device names (`CON`, `NUL`, `AUX`, `COM1` and so on).
-`NUL.<runid>.bak.partial` resolves to the NUL device under pre-Windows 11 Win32 path rules, so
-BACKUP "succeeds" into nothing and VERIFYONLY fails; that one at least fails loudly, the collision
-silently. Claims broken: the README ("writes COPY_ONLY backups of every online user database") and
-the manifest's meaning of one verified artifact per database. (windows-scripts)
 
 ## DEF-071 - Nothing proves the task's time limit ends hodd and its worker
 
@@ -748,29 +489,6 @@ The 2026-12-13 verification hunt adds: the 7.1 floor every script declares is ne
 Proposed: raise the floor to 7.2 (or 7.4, which CI proves), or say in the README that only the CI
 version is tested; the README tells operators "7.1 or later". (windows-scripts)
 
-## DEF-073 - The SQL hook enables compression on Web edition
-
-The compression gate's comment in `sql-backup.ps1` says compression exists in
-Enterprise, Standard and Developer but not Express (EngineEdition 4), and the code adds
-`COMPRESSION` for every edition other than 4. SQL Server Web edition reports EngineEdition 2 and
-does not support backup compression, so every BACKUP there fails with an unsupported-feature
-error. Proposed fix: key the gate on the edition's capability, not on "not Express".
-(windows-scripts)
-
-## DEF-074 - A relative -Stage resolves two ways and fails late
-
-With a relative `-Stage`, `New-Item` resolves it against the hook's cwd (the run directory) while
-`BACKUP TO DISK` resolves it against the SQL Server service's default backup directory. The
-manifest then carries a relative path, which `read_manifest` refuses: it fails closed, but late,
-after the SQL work. Proposed fix: resolve `-Stage` to a full path up front. (windows-scripts)
-
-## DEF-075 - The SQL hook's database parameter comment suggests system databases are included
-
-The `sql-backup.ps1` parameter comment "Default: every online user database except tempdb"
-suggests system databases are included, but the query `database_id > 4` also excludes master,
-model and msdb. The README ("every online user database") matches the code; the parameter comment
-is the misleading one. (windows-scripts)
-
 ## DEF-077 - The msdb history measurement in windows-sql.ps1 asserts nothing
 
 `windows-sql.ps1`'s "measure msdb history across a hook-free VSS COPY backup" prints the backupset
@@ -788,98 +506,24 @@ wrote a non-COPY or component-mode backup that SQL records, it would stay green.
 backup history or log chain" goes further. Proposed: assert `delta -eq 0`, and if history does
 appear, assert `is_copy_only = 1` on it. (vss, windows-scripts)
 
-## DEF-078 - The hodd-repo README contradicts itself on init order
-
-Filed from the design hunt of 2026-12-13. `crates/hodd-repo/README.md` has an entry starting
-"`init` takes a password only" that says init "writes like restic ... the config is published
-before the key ... A crash between the two writes leaves a config without a key, which init
-refuses to reuse", and a later entry "`init` writes the key before the config" (restic's order,
-so an interrupted init can be retried). The storage hunter checked the code: the later entry
-agrees with `commands/init.rs` and `Repository::init`'s doc (key first, resumable), so the code
-is right and the earlier entry is stale. The earlier entry's claim that "a losing concurrent init
-leaves no stray key" also no longer matches the later "Run one initializer at a time". The verify
-hunter reported the same contradiction without checking the code. Proposed fix: remove the stale
-bullet. (repo-storage, repo-verify)
-
-## DEF-079 - The hodd-repo README says durable is the crate's only unsafe code
-
-Filed from the design hunt of 2026-12-13. `crates/hodd-repo/README.md` calls `durable` "the
-crate's only unsafe code", but `layout.rs` (`CleanupDir::open`, `openat2`) is also
-`#[allow(unsafe_code)]`. The code is right and the sentence is stale. (repo-storage)
-
-## DEF-080 - The hodd-repo README describes removed dependencies as current
-
-Filed from the design hunt of 2026-12-13. `crates/hodd-repo/README.md` says in one bullet that
-local and cache writes go through `tempfile`, in a later one that `tempfile` was removed and
-`AtomicFile` uses in-tree `<stem>-tmp-<random>` files, and in a third still describes
-`tempfile::Builder::make_in`. It says "bumped `enum-map` to 3.1.0 and `rstest` to 0.29.1" while
-earlier bullets say both were replaced, and "`serde_with` is built with its macros only" while an
-earlier bullet says `serde_with` was replaced. The hunter reads the README as accumulating a
-changelog rather than describing the current crate, stale history left in a document of record,
-and says it would be more trustworthy as a current-state description grouped by subsystem.
-(repo-verify)
-
-## DEF-081 - A parent-matched symlink or device with a nonzero size is counted as bytes processed
-
-Filed from the design hunt of 2026-12-13. `FileArchiver::process` treats a parent-matched node of
-any type as having size `node.meta.size` and counts it into `total_bytes_processed`. A matched
-directory never reaches there, but a matched symlink or device with a nonzero size would be
-counted. (repo-pipeline)
-
-## DEF-082 - VSS create arms AbortBackup only at PrepareForBackup
-
-`IVssBackupComponents::AbortBackup`'s documentation calls for it when a backup ends after
-`StartSnapshotSet` and before `DoSnapshotSet` returns; the requester's `Session` sets
-`prepare_attempted` (which arms the abort in `teardown`) only when `PrepareForBackup` is issued
-(`crates/hodd-vss/src/win/requester.rs`). A create that fails or is abandoned between
-`StartSnapshotSet` and `PrepareForBackup` (an `AddToSnapshotSet` failure, the create budget
-running out) releases the requester without `AbortBackup`. The create budget now includes thread
-and COM setup and the caller abandons the create at its deadline, which makes that window easier
-to reach. Proposed: arm the abort when `StartSnapshotSet` succeeds, and check what VSS does with an
-`AbortBackup` before any writer was prepared. Unproven until run on Windows. (vss)
-
-## DEF-083 - run_async cannot tell "never started" from "started, no interface"
-
-`com::run_async` returns `Err` both when the phase deadline had passed before the initiating
-call (the operation never started) and when the initiating call succeeded but returned no
-`IVssAsync` (`E_POINTER`; the operation may be running). Callers that decide cleanup from the
-error, such as the create path's teardown after `PrepareForBackup` or `DoSnapshotSet`, treat both
-alike. `worker::complete` no longer goes through `run_async` for this reason: it aborts only when
-`BackupComplete` provably never started or failed. Proposed: a distinct outcome for "initiated,
-outcome unknown" in `run_async`, and a review of each caller's cleanup on it. (vss)
-
 ## DEF-094 - A password directory that `password set` creates is not made durable
 
-`password::store` creates missing directories with `platform::create_private_dir_all` and syncs
-only the password file's own directory after the rename. On Unix a crash can then lose the new
-directory's entry in its parent, and the stored password with it, although the command reported
-success. The state directory has this covered by `lock::acquire`'s ancestor sync; the password
-directory and a status directory outside the state directory do not. On Windows the
-write-through rename does not cover newly created ancestors either. Proposed: sync each created
-ancestor on Unix, or document the directory as a provisioning prerequisite. (found with the
-shared temporary-file writer)
+On Unix `password set` now syncs the password directory's ancestors before publishing. What
+remains: on Windows, parent directories `password set` creates can still be lost in a crash
+(the write-through rename covers only the file), and `status.rs` creates the status file's parent
+path relying only on the immediate-directory sync, so a status directory outside the state
+directory has the Unix gap too. Either sync created ancestors there, or document the directories
+as provisioning prerequisites. (found with the shared temporary-file writer)
 
 ## DEF-095 - A killed CACHEDIR.TAG repair leaves a temporary in the cache root
 
 `ensure_cachedir_tag` repairs a missing or torn tag through a `.CACHEDIR.TAG.tmp-<hex>`
 temporary. A process killed between create and rename leaves it, and the cache's stale-temp
 eviction recognises only `<64 hex>-tmp-` names, so it stays. Harmless and bounded by one per
-kill during cache open. Proposed: let the eviction also recognise this one name, under its age
-cutoff. (found with the shared temporary-file writer)
-
-## DEF-114 - The pack assembler's byte count can overflow u32 on one oversized blob
-
-`BasicPacker::write_data` (`crates/hodd-repo/src/blob/packer.rs`) converts each blob's length
-to `u32` with a checked `try_into`, but then adds it to the running pack size with a plain
-`self.size += len` on a `u32`. That running size is the offset `add_raw` records in the pack's
-index entry for the next blob. The packer flushes only after a blob is added, so a pack already
-holding up to the 128 MiB target can take one more blob just under 4 GiB (trees are not
-chunked, so a huge directory's tree blob is the realistic case) and wrap the counter: a panic
-with overflow checks on, and silently wrong index offsets in a release build, which sets no
-`overflow-checks`. `PackSizer::add_size` saturates, but that is a different counter. Proposed:
-`checked_add` returning the same error `add_raw` already maps, or refuse a blob that cannot fit
-the pack before writing it. Unlikely in practice, but the failure is a corrupt pack index rather
-than an error. (found in the review of the pack target ceiling)
+kill during cache open. The fix belongs in the pinned walker in `backend/layout.rs`, not a
+path-based sweep in `cache.rs` (concurrent path replacement could redirect one): extend the walk
+to remove exact `.CACHEDIR.TAG.tmp-<hex>` names at the cache base under the existing age cutoff.
+(found with the shared temporary-file writer)
 
 ## DEF-162 - A damaged worker report can still settle as a complete backup
 
@@ -903,3 +547,33 @@ any monitoring keyed on `check-config --json`'s `exit_codes` then see a code hod
 in `exit.rs`. Either make the Windows hard stop exit with the table's interrupted code, as the
 Unix path does with `_exit(130)` in `platform.rs`, or state in the README table what a Windows
 hard stop reports. Windows behaviour here is unproven (lint-checked only). (operator)
+
+## DEF-215 - SQL hook backups of case-colliding databases still collide across runs
+
+`sql-backup.ps1` now refuses a selection whose database names collide as Windows filenames, but
+only within one run. `Sales` selected in one run and `sales` in another, with the same `-Stage`,
+still write the same `.bak`, and the second replaces the first's verified backup. Within one run
+the check compares raw names case-insensitively, so names Windows maps to one file by stripping
+trailing dots or spaces (`db` and `db.`) also slip through, while the README now says collisions
+are refused. (found while fixing the in-run collision)
+
+## DEF-216 - The writer policy can let creation continue after an unavailable writer status
+
+In hodd-vss, the writer policy can allow snapshot creation to continue when a writer-status
+gather reports unavailable, so a writer whose state was never seen is treated as acceptable.
+Whether `strict` should treat an unavailable status as a failure is undecided. (found while
+fixing the AbortBackup and run_async paths)
+
+## DEF-217 - The verifier README misstates why slow-head needs two readers
+
+`tools/hodd-verify/README.md` says slow-head needs two available reader slots on the host, but
+the harness in `crates/hodd-repo/src/verify.rs` pins its stage widths to those of a four-core host
+precisely so the case gets several readers whatever the host. (found while scoping the verifier
+failure-case entries)
+
+## DEF-218 - The --task-max-runtime override is not validated like max-runtime
+
+Config parsing now rejects a `max-runtime` whose scheduler allowance overflows the registration
+script's signed 32-bit minute limit, but the separate `--task-max-runtime` CLI override can still
+produce a value the registration script rejects. Validate the override in the CLI, or leave the
+rejection to `register-task.ps1` and say so. (found while bounding max-runtime)

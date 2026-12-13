@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use windows_core::GUID;
 
-use super::com::{Budget, ComGuard, WaitOutcome, check, com_err, hres, security, wait};
+use super::com::{Budget, ComGuard, WaitOutcome, hres, run_async, security};
 use super::requester::{self, Created};
 use super::status::{check_status, guid};
 use super::sys::*;
@@ -24,12 +24,12 @@ pub(crate) enum Creation {
 }
 
 /// Worker-owned cleanup state. Dropping an armed session runs the abort path, so an unwind
-/// after Prepare still reaches abort and release.
+/// after starting the set still reaches abort and release.
 pub(crate) struct Session {
     components: Option<IVssBackupComponents>,
     pub set_id: GUID,
     pub snapshot_ids: Vec<GUID>,
-    pub prepare_attempted: bool,
+    pub abort_armed: bool,
     pub creation: Creation,
 }
 
@@ -39,7 +39,7 @@ impl Session {
             components: Some(c),
             set_id: GUID::zeroed(),
             snapshot_ids: Vec::new(),
-            prepare_attempted: false,
+            abort_armed: false,
             creation: Creation::NotAttempted,
         }
     }
@@ -48,16 +48,15 @@ impl Session {
         self.components.clone().expect("session already torn down")
     }
 
-    /// Taking the requester makes this idempotent. Abort if Prepare was attempted, even if
-    /// VSS may already have notified writers, then explicitly delete a successful or
-    /// unresolved snapshot set. Releasing the requester backs up explicit deletion for
-    /// auto-release sets.
+    /// Taking the requester makes this idempotent. Abort if armed, then explicitly
+    /// delete a successful or unresolved snapshot set. Releasing the requester backs
+    /// up explicit deletion for auto-release sets.
     pub fn teardown(&mut self) -> Vec<CleanupIssue> {
         let Some(c) = self.components.take() else {
             return Vec::new();
         };
         let mut issues = Vec::new();
-        if self.prepare_attempted {
+        if self.abort_armed {
             issues.extend(abort_backup(&c));
         }
         if !matches!(self.creation, Creation::NotAttempted | Creation::Failed) {
@@ -151,46 +150,29 @@ fn delete_set(
 /// A confirmed BackupComplete permits diagnostic writer-status collection. The session's
 /// implicit abort (its `Drop`) is disarmed before BackupComplete can start, so a panic
 /// after delivery never reaches AbortBackup; from then on abort is decided here, once:
-/// BackupComplete that was never initiated (an expired deadline, a failed initiating call)
-/// or that failed definitely takes the abort path, as VSS requires for a backup that ends
-/// before BackupComplete returns. A timeout, an ambiguous wait, or a successful initiating
-/// call without an async interface leaves delivery uncertain: no abort, and no further
-/// writer calls. Deletion stays armed and every outcome releases the requester. The
+/// An expired deadline, a failed initiating call, a definite operation failure, or
+/// confirmed cancellation takes the abort path. A timeout or an ambiguous result
+/// (including a missing async interface) leaves delivery uncertain: no abort, and no
+/// further writer calls. Deletion stays armed and every outcome releases the requester. The
 /// caller's repository commit already happened and stands regardless of notification.
 fn complete(mut session: Session, budget: Budget) -> Completion {
     const OP: &str = "BackupComplete";
     let c = session.components();
     let mut cleanup = Vec::new();
-    session.prepare_attempted = false;
-    let abort = |cleanup: &mut Vec<CleanupIssue>| cleanup.extend(abort_backup(&c));
-    let (notify, writers) = match budget.phase_deadline(OP) {
-        Err(e) => {
-            abort(&mut cleanup);
-            (Err(e), StatusReport::NotCollected)
-        }
-        Ok(phase_deadline) => {
-            let mut async_op: Option<IVssAsync> = None;
-            // SAFETY: live interface, valid out pointer.
-            let hr = unsafe { c.BackupComplete(&mut async_op) };
-            log::debug!("{OP}: initiating call returned {}", hres(hr));
-            match (check(OP, hr), async_op) {
-                (Err(e), _) => {
-                    abort(&mut cleanup);
-                    (Err(e), StatusReport::NotCollected)
-                }
-                (Ok(()), None) => (Err(com_err(OP, E_POINTER)), StatusReport::NotCollected),
-                (Ok(()), Some(a)) => match wait(&a, OP, phase_deadline) {
-                    WaitOutcome::Finished => (Ok(()), check_status(&c, &budget, Phase::Complete)),
-                    o @ (WaitOutcome::Failed(_) | WaitOutcome::Cancelled) => {
-                        abort(&mut cleanup);
-                        (o.into_result(OP), StatusReport::NotCollected)
-                    }
-                    o @ (WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. }) => {
-                        (o.into_result(OP), StatusReport::NotCollected)
-                    }
-                },
-            }
-        }
+    session.abort_armed = false;
+    // SAFETY: live interface, valid out pointer.
+    let outcome = run_async(&budget, OP, |p| unsafe { c.BackupComplete(p) });
+    if matches!(
+        &outcome,
+        Err(_) | Ok(WaitOutcome::Failed(_) | WaitOutcome::Cancelled)
+    ) {
+        cleanup.extend(abort_backup(&c));
+    }
+    let notify = outcome.and_then(|outcome| outcome.into_result(OP));
+    let writers = if notify.is_ok() {
+        check_status(&c, &budget, Phase::Complete)
+    } else {
+        StatusReport::NotCollected
     };
     let (deletion, issue) = delete_set(&c, &session);
     cleanup.extend(issue);

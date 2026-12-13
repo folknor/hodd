@@ -385,12 +385,11 @@ impl<S: Open> Repository<S> {
     /// This saves only the `Id`s for data blobs. Therefore, not all operations are possible on the repository.
     /// However, operations which add data are fully functional.
     ///
-    /// With a disk cache, a successful load also evicts cached packs that no index file
-    /// names, as restic does after loading its index: the cache admits tree packs and
-    /// nothing else ever removes them, so packs a prune deleted would stay forever.
-    /// Candidates are the packs cached before the load, so a pack another process fills
-    /// meanwhile is not a candidate. Eviction is best effort and only costs cache hits;
-    /// a copy another process refills between the load and the removal can still go.
+    /// With a disk cache, a successful load also evicts cached packs that no loaded
+    /// index names, as restic does after loading its index. This can reclaim packs
+    /// deleted by a prune without waiting for a store pack listing. Candidates are
+    /// limited to IDs observed in the cache before the load. Eviction is best effort
+    /// and can cost a cache hit if another process refills a candidate before removal.
     pub fn to_indexed_ids(self) -> RusticResult<Repository<IndexedIdsStatus>> {
         let cache = self.status.open_status().cache.clone();
         let mut unreferenced: HashSet<Id> = cache

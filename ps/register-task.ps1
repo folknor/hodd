@@ -2,7 +2,7 @@
 # source in the Application log. Run elevated in PowerShell 7.1 or later. Idempotent:
 # re-running replaces the task with the given settings.
 #
-#   pwsh -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 22:00
+#   pwsh -NoProfile -ExecutionPolicy Bypass -File register-task.ps1 -At 20:00
 #
 # The task's command line holds only the exe, the config path and the task time limit: no
 # secrets (event 4688 logs command lines). The password file is read by hodd under the

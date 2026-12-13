@@ -67,13 +67,36 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
     $asset = "${Name}_${Version}_windows_amd64.zip"
     $url = "https://github.com/restic/$Name/releases/download/v$Version"
     $zip = Join-Path $dir $asset
-    Invoke-WebRequest "$url/$asset" -OutFile $zip -TimeoutSec 120
-    $checksums = (Invoke-WebRequest "$url/SHA256SUMS" -TimeoutSec 60).Content
-    if ($checksums -is [byte[]]) { $checksums = [Text.Encoding]::UTF8.GetString($checksums) }
-    $pattern = '^(?<hash>[a-fA-F0-9]{64})\s+\*?(?:\./)?' + [regex]::Escape($asset) + '$'
-    $entries = @($checksums -split '\r?\n' | Where-Object { $_ -match $pattern })
-    if ($entries.Count -ne 1 -or ($entries[0] -split '\s+')[0] -ne (Get-FileHash $zip).Hash) {
-        throw "SHA-256 verification failed for $asset"
+    switch ($Name) {
+        'restic' {
+            $versionKey = 'RESTIC_VERSION'
+            $digestKey = 'RESTIC_WINDOWS_AMD64_SHA256'
+        }
+        'rest-server' {
+            $versionKey = 'REST_SERVER_VERSION'
+            $digestKey = 'REST_SERVER_WINDOWS_AMD64_SHA256'
+        }
+        default { throw "No interop pins are defined for $Name" }
+    }
+    $pinLines = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'interop-versions.env') |
+        Where-Object { $_ -match '^[A-Z_]+=' }
+    $pins = ConvertFrom-StringData ($pinLines -join "`n")
+    if ($Version -cne $pins[$versionKey]) {
+        throw "$Name version $Version does not match the interop pin $($pins[$versionKey])"
+    }
+    $expected = $pins[$digestKey]
+    if ($expected -notmatch '^[a-fA-F0-9]{64}$') {
+        throw "Missing or invalid pinned SHA-256 for $asset"
+    }
+
+    $download = Join-Path $dir ".$asset.download"
+    try {
+        Invoke-WebRequest "$url/$asset" -OutFile $download -TimeoutSec 120
+        $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
+        if ($actual -ine $expected) { throw "Pinned SHA-256 verification failed for $asset" }
+        Move-Item -LiteralPath $download -Destination $zip -Force
+    } finally {
+        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
     }
     Expand-Archive -LiteralPath $zip -DestinationPath $dir
     $bins = @(Get-ChildItem -LiteralPath $dir -Filter "$Name*.exe" -Recurse)

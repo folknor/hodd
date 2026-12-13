@@ -659,7 +659,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     ///
     /// # Errors
     ///
-    /// * If the stored blob length exceeds the index field or a completed pack cannot be queued.
+    /// * If the blob or pack exceeds its size field, or a completed pack cannot be queued.
     fn add_raw(
         &mut self,
         data: Bytes,
@@ -770,9 +770,10 @@ impl BasicPacker {
     ///
     /// The number of bytes written.
     fn write_data(&mut self, data: Bytes) -> Result<u32, TryFromIntError> {
-        let len = data.len().try_into()?;
+        let len = u32::try_from(data.len())?;
+        let size = u32::try_from(u64::from(self.size) + u64::from(len))?;
         self.file.add(data);
-        self.size += len;
+        self.size = size;
         Ok(len)
     }
 
@@ -792,7 +793,7 @@ impl BasicPacker {
     ///
     /// # Errors
     ///
-    /// * If the stored blob length does not fit in the pack index
+    /// * If the stored blob length or resulting pack size does not fit in a u32.
     pub fn add_raw(
         &mut self,
         data: Bytes,
@@ -812,6 +813,7 @@ impl BasicPacker {
                 err,
             )
             .attach_context("id", id.to_string())
+            .attach_context("pack_size", offset.to_string())
             .attach_context("data_length_packed", data_len_packed.to_string())
         })?;
 
@@ -846,8 +848,7 @@ impl BasicPacker {
     ///
     /// # Errors
     ///
-    /// * If converting the header length to u32 fails
-    /// * If the header could not be written
+    /// * If the header length or complete pack size does not fit in a u32.
     pub fn write_header(&mut self, header: Bytes) -> RusticResult<()> {
         let headerlen: u32 = header.len().try_into().map_err(|err| {
             RusticError::with_source(
@@ -858,29 +859,20 @@ impl BasicPacker {
             .attach_context("length", header.len().to_string())
         })?;
 
-        // write header to pack file
-        _ = self.write_data(header).map_err(|err| {
+        let binary_repr = PackHeaderLength::from_u32(headerlen).to_binary();
+        // Check both parts before appending anything to the pack.
+        let total = u64::from(self.size) + u64::from(headerlen) + binary_repr.len() as u64;
+        let size = u32::try_from(total).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
-                "Failed to write header with length `{length}` to packfile.",
+                "Complete pack size `{size}` exceeds the u32 limit.",
                 err,
             )
-            .attach_context("length", headerlen.to_string())
+            .attach_context("size", total.to_string())
         })?;
-
-        let binary_repr = PackHeaderLength::from_u32(headerlen).to_binary();
-
-        // finally write length of header unencrypted to pack file
-        _ = self
-            .write_data(Bytes::copy_from_slice(&binary_repr))
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Failed to write header length `{length}` to packfile.",
-                    err,
-                )
-                .attach_context("length", headerlen.to_string())
-            })?;
+        self.file.add(header);
+        self.file.add(Bytes::copy_from_slice(&binary_repr));
+        self.size = size;
 
         Ok(())
     }
@@ -1241,6 +1233,40 @@ mod tests {
             .collect();
         let id = BlobId::from(hash(&data));
         (data.into(), id)
+    }
+
+    #[test]
+    fn overflowing_blob_leaves_pack_unchanged() {
+        let sizing = PackSizing::resolve(1000, 0, 1000, "datapack").unwrap();
+        let mut pack = BasicPacker::new(BlobType::Data, PackSizer::new(sizing, 0));
+        // Simulate a pack near the limit without allocating gigabytes.
+        pack.size = u32::MAX - 1;
+        let (data, id) = blob(0, 2);
+
+        assert!(pack.add_raw(data, &id, 2, None).is_err());
+        assert_eq!(pack.size, u32::MAX - 1);
+        assert_eq!(pack.file.size(), 0);
+        assert!(pack.is_empty());
+        assert!(pack.header_bytes().is_empty());
+        assert!(!pack.has(&id));
+        assert_eq!(pack.stats.blobs, 0);
+    }
+
+    #[test]
+    fn header_and_length_must_fit_together() {
+        let sizing = PackSizing::resolve(1000, 0, 1000, "datapack").unwrap();
+        let mut pack = BasicPacker::new(BlobType::Data, PackSizer::new(sizing, 0));
+        pack.size = u32::MAX - 4;
+        let header = Bytes::from_static(b"h");
+
+        assert!(pack.write_header(header.clone()).is_err());
+        assert_eq!(pack.size, u32::MAX - 4);
+        assert_eq!(pack.file.size(), 0);
+
+        pack.size -= 1;
+        pack.write_header(header).unwrap();
+        assert_eq!(pack.size, u32::MAX);
+        assert_eq!(pack.file.size(), 5);
     }
 
     #[test]

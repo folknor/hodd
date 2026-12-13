@@ -33,7 +33,7 @@
 param(
     [string]$Instance = '.',
     [Parameter(Mandatory = $true)][string]$Stage,
-    # Default: every online user database except tempdb.
+    # Default: online user databases, excluding database snapshots and the four system databases.
     [string[]]$Databases = @()
 )
 
@@ -44,7 +44,16 @@ $runId = $env:HODD_RUN_ID
 $manifest = $env:HODD_MANIFEST
 if (-not $runId -or -not $manifest) { throw 'HODD_RUN_ID and HODD_MANIFEST must be set (run from hodd)' }
 
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+# Resolve relative paths against PowerShell's location, including stages that do not exist yet.
+# SQL Server and the manifest must receive the same absolute filesystem path.
+$stageProvider = $null
+$stageDrive = $null
+$Stage = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+    $Stage, [ref]$stageProvider, [ref]$stageDrive)
+if ($stageProvider.Name -ne 'FileSystem' -or -not [System.IO.Path]::IsPathFullyQualified($Stage)) {
+    throw '-Stage must resolve to an absolute filesystem path'
+}
+[void][System.IO.Directory]::CreateDirectory($Stage)
 
 $conn = New-Object System.Data.SqlClient.SqlConnection "Server=$Instance;Database=master;Integrated Security=True;Application Name=hodd"
 $conn.Open()
@@ -78,9 +87,32 @@ if ($Databases.Count -eq 0) {
     $Databases = Get-Column "SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND source_database_id IS NULL ORDER BY name"
 }
 
-# Backup compression exists in Enterprise/Standard/Developer, not Express (EngineEdition 4).
-$edition = (Get-Column "SELECT CAST(SERVERPROPERTY('EngineEdition') AS int)")[0]
-$compression = if ($edition -eq 4) { '' } else { ', COMPRESSION' }
+# Validate the whole selection before any BACKUP can overwrite an artifact. Windows device
+# names are reserved even with extensions, including the run suffix on the partial path.
+$names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($db in $Databases) {
+    if (-not $db -or $db -match '[\x00-\x1f\\/:*?"<>|]') {
+        throw "database name '$db' is not usable as a file name"
+    }
+    $stem = ($db -split '\.', 2)[0].TrimEnd(' ')
+    if ($stem -match '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00B9\u00B2\u00B3])$') {
+        throw "database name '$db' maps to a reserved Windows device name"
+    }
+    if (-not $names.Add($db)) {
+        throw "database name '$db' collides with another selected database's backup path"
+    }
+}
+
+# EngineEdition 3 covers Enterprise, Enterprise Developer and Evaluation. EngineEdition 2
+# also includes Web, so use the numeric EditionID (the counterpart of Edition) to select
+# Standard, Standard Developer and Business Intelligence within that group.
+$supportsCompression = (Get-Column @'
+SELECT CASE WHEN SERVERPROPERTY('EngineEdition') = 3
+    OR (SERVERPROPERTY('EngineEdition') = 2
+        AND SERVERPROPERTY('EditionID') IN (-1534726760, -1785266663, 284895786))
+    THEN 1 ELSE 0 END
+'@)[0]
+$compression = if ($supportsCompression -eq 1) { ', COMPRESSION' } else { '' }
 
 # Whether a failed BACKUP or RESTORE VERIFYONLY has finished on the server, so nothing writes
 # its file any more. A synchronous ExecuteNonQuery throws server errors only after reading the
@@ -110,7 +142,6 @@ function Remove-OwnPartial([string]$path) {
 
 $files = @()
 foreach ($db in $Databases) {
-    if ($db -match '[\\/:*?"<>|]') { throw "database name '$db' is not usable as a file name" }
     $final = Join-Path $Stage "$db.bak"
     $partial = Join-Path $Stage "$db.$runId.bak.partial"
     $q = $db.Replace(']', ']]')

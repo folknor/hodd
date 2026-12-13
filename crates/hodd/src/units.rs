@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use hodd_repo::jiff::ZonedDateTime;
 
 /// `1h30m`, `90s`, `15m`, `2d`. At least one `<number><unit>` group.
-/// Groups add in any order, including repeated units. Callers set any minimum
-/// required by the field (for example, `status --max-age` can request zero age).
+/// Groups add in any order, including repeated units. Callers set field-specific
+/// limits (for example, `status --max-age` can request zero age).
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -118,12 +119,46 @@ impl TimeWindow {
     }
 
     /// Is `hour:minute` inside the window?
-    pub fn contains(&self, hour: u32, minute: u32) -> bool {
+    fn contains(&self, hour: u32, minute: u32) -> bool {
         let t = hour * 60 + minute;
         if self.start < self.end {
             (self.start..self.end).contains(&t)
         } else {
             t >= self.start || t < self.end
+        }
+    }
+
+    /// Does the window contain any instant from now through the end of the allowance?
+    pub fn intersects(&self, now: &ZonedDateTime, allowance: Duration) -> bool {
+        let end = now.timestamp().as_nanosecond() + allowance.as_nanos().cast_signed();
+        let zone = now.time_zone();
+        let mut local = now.clone();
+        let mut transitions = zone.following(now.timestamp());
+        loop {
+            let hour = u32::from(local.hour().unsigned_abs());
+            let minute = u32::from(local.minute().unsigned_abs());
+            if self.contains(hour, minute) {
+                return true;
+            }
+
+            // Within a constant-offset segment, civil time advances at the same rate
+            // as elapsed time. Recompute at each transition for skipped or repeated times.
+            let minutes_until_start = (self.start + 1440 - (hour * 60 + minute)) % 1440;
+            let seconds_until_start =
+                minutes_until_start * 60 - u32::from(local.second().unsigned_abs());
+            let next_start = local.timestamp().as_nanosecond()
+                + i128::from(seconds_until_start) * 1_000_000_000
+                - i128::from(local.subsec_nanosecond());
+            let transition = transitions.next().map(|change| change.timestamp());
+            if next_start <= end && transition.is_none_or(|at| next_start < at.as_nanosecond()) {
+                return true;
+            }
+            match transition {
+                Some(at) if at.as_nanosecond() <= end => {
+                    local = at.to_zoned_datetime(zone.clone());
+                }
+                _ => return false,
+            }
         }
     }
 }
@@ -168,6 +203,45 @@ mod tests {
         assert!(!wrap.contains(1, 0));
         assert!(TimeWindow::parse("04:00-04:00").is_err());
         assert!(TimeWindow::parse("25:00-04:00").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn window_intersections() -> Result<()> {
+        for (window, now, seconds, expected) in [
+            ("04:00-07:00", "2026-01-01T22:00:00[UTC]", 23_400, true),
+            ("04:00-07:00", "2026-01-01T21:30:00[UTC]", 23_400, true),
+            ("04:00-07:00", "2026-01-01T21:29:59[UTC]", 23_400, false),
+            ("04:00-07:00", "2026-01-01T03:59:00[UTC]", 23_400, true),
+            ("04:00-07:00", "2026-01-01T07:00:00[UTC]", 23_400, false),
+            ("23:00-01:00", "2026-01-01T00:59:59[UTC]", 0, true),
+            ("23:00-01:00", "2026-01-01T22:59:59.5[UTC]", 1, true),
+            (
+                "02:00-02:30",
+                "2026-03-08T01:59:59-05:00[America/New_York]",
+                1,
+                false,
+            ),
+            (
+                "02:00-03:30",
+                "2026-03-08T01:59:59-05:00[America/New_York]",
+                1,
+                true,
+            ),
+            (
+                "01:15-01:45",
+                "2026-11-01T01:59:59-04:00[America/New_York]",
+                901,
+                true,
+            ),
+        ] {
+            let w = TimeWindow::parse(window)?;
+            assert_eq!(
+                w.intersects(&now.parse()?, Duration::from_secs(seconds)),
+                expected,
+                "{window} at {now} for {seconds}s"
+            );
+        }
         Ok(())
     }
 }

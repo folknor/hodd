@@ -4,52 +4,55 @@
 set -eu
 
 verify_sha256() {
-    checksum_file=$1
-    asset_name=$2
-    asset_path=$3
+    sha_expected=$1
+    sha_asset_path=$2
 
-    if ! expected=$(awk -v asset="$asset_name" '
-        {
-            name = $2
-            sub(/^\*/, "", name)
-            sub(/^\.\//, "", name)
-            if (name == asset) {
-                checksum = tolower($1)
-                count++
-            }
-        }
-        END {
-            if (count != 1) exit 1
-            print checksum
-        }
-    ' "$checksum_file"); then
-        printf 'no unique SHA-256 entry for %s in %s\n' "$asset_name" "$checksum_file" >&2
-        return 1
-    fi
-    case "$expected" in
+    sha_expected=$(printf '%s' "$sha_expected" | tr 'A-F' 'a-f')
+    case "$sha_expected" in
         '' | *[!0-9a-f]*)
-            printf 'invalid SHA-256 entry for %s in %s\n' "$asset_name" "$checksum_file" >&2
+            printf 'invalid pinned SHA-256 for %s\n' "$sha_asset_path" >&2
             return 1
             ;;
     esac
-    if [ "${#expected}" -ne 64 ]; then
-        printf 'invalid SHA-256 length for %s in %s\n' "$asset_name" "$checksum_file" >&2
+    if [ "${#sha_expected}" -ne 64 ]; then
+        printf 'invalid pinned SHA-256 length for %s\n' "$sha_asset_path" >&2
         return 1
     fi
 
     if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$asset_path") || return 1
+        sha_actual=$(sha256sum "$sha_asset_path") || return 1
     elif command -v shasum >/dev/null 2>&1; then
-        actual=$(shasum -a 256 "$asset_path") || return 1
+        sha_actual=$(shasum -a 256 "$sha_asset_path") || return 1
     else
-        printf 'need sha256sum or shasum to verify %s\n' "$asset_path" >&2
+        printf 'need sha256sum or shasum to verify %s\n' "$sha_asset_path" >&2
         return 1
     fi
-    actual=${actual%% *}
-    if [ "$actual" != "$expected" ]; then
-        printf 'SHA-256 mismatch for %s\n' "$asset_path" >&2
+    sha_actual=${sha_actual%% *}
+    if [ "$sha_actual" != "$sha_expected" ]; then
+        printf 'pinned SHA-256 mismatch for %s\n' "$sha_asset_path" >&2
         return 1
     fi
+}
+
+fetch_asset() {
+    fetch_repo=$1
+    fetch_version=$2
+    fetch_asset_name=$3
+    fetch_expected=$4
+    fetch_asset_path=$5
+    fetch_staging_dir=$6
+
+    if [ -f "$fetch_asset_path" ] && verify_sha256 "$fetch_expected" "$fetch_asset_path"; then
+        return 0
+    fi
+    if [ -f "$fetch_asset_path" ]; then
+        printf 'cached asset failed pinned SHA-256; replacing %s\n' "$fetch_asset_path" >&2
+    fi
+
+    gh release download "v$fetch_version" --repo "$fetch_repo" \
+        --pattern "$fetch_asset_name" --dir "$fetch_staging_dir" --clobber
+    verify_sha256 "$fetch_expected" "$fetch_staging_dir/$fetch_asset_name"
+    mv -f "$fetch_staging_dir/$fetch_asset_name" "$fetch_asset_path"
 }
 
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
@@ -66,27 +69,15 @@ restic_asset="restic_${RESTIC_VERSION}_linux_amd64.bz2"
 restic_binary="restic_${RESTIC_VERSION}_linux_amd64"
 rest_server_asset="rest-server_${REST_SERVER_VERSION}_linux_amd64.tar.gz"
 
-gh release download "v$RESTIC_VERSION" --repo restic/restic \
-    --pattern SHA256SUMS --dir "$scratch/restic" --clobber
-if [ ! -f "$bin/$restic_asset" ]; then
-    gh release download "v$RESTIC_VERSION" --repo restic/restic \
-        --pattern "$restic_asset" --dir "$bin" --clobber
-fi
-verify_sha256 "$scratch/restic/SHA256SUMS" "$restic_asset" "$bin/$restic_asset"
+fetch_asset restic/restic "$RESTIC_VERSION" "$restic_asset" \
+    "$RESTIC_LINUX_AMD64_SHA256" "$bin/$restic_asset" "$scratch/restic"
 
-restic_tmp=$bin/.$restic_binary.tmp
-if ! bunzip2 -c "$bin/$restic_asset" >"$restic_tmp"; then
-    rm -f "$restic_tmp"
+if ! bunzip2 -c "$bin/$restic_asset" >"$scratch/$restic_binary"; then
     exit 1
 fi
-chmod +x "$restic_tmp"
-mv -f "$restic_tmp" "$bin/$restic_binary"
+chmod +x "$scratch/$restic_binary"
+mv -f "$scratch/$restic_binary" "$bin/$restic_binary"
 
-gh release download "v$REST_SERVER_VERSION" --repo restic/rest-server \
-    --pattern SHA256SUMS --dir "$scratch/rest-server" --clobber
-if [ ! -f "$bin/$rest_server_asset" ]; then
-    gh release download "v$REST_SERVER_VERSION" --repo restic/rest-server \
-        --pattern "$rest_server_asset" --dir "$bin" --clobber
-fi
-verify_sha256 "$scratch/rest-server/SHA256SUMS" "$rest_server_asset" "$bin/$rest_server_asset"
+fetch_asset restic/rest-server "$REST_SERVER_VERSION" "$rest_server_asset" \
+    "$REST_SERVER_LINUX_AMD64_SHA256" "$bin/$rest_server_asset" "$scratch/rest-server"
 tar -xzf "$bin/$rest_server_asset" -C "$bin"

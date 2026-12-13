@@ -188,6 +188,8 @@ fn millis_until(deadline: Instant) -> u32 {
 }
 
 /// Starts an async operation with `start` and waits for it within `budget`.
+/// The outer error covers an expired budget or a failed initiating HRESULT.
+/// A successful HRESULT without the required interface leaves the operation unresolved.
 pub(crate) fn run_async(
     budget: &Budget,
     op: &'static str,
@@ -198,7 +200,12 @@ pub(crate) fn run_async(
     let hr = start(&mut async_op);
     log::debug!("{op}: initiating call returned {}", hres(hr));
     check(op, hr)?;
-    let async_op = async_op.ok_or_else(|| com_err(op, E_POINTER))?;
+    let Some(async_op) = async_op else {
+        return Ok(WaitOutcome::Ambiguous {
+            call: "initiating call (missing IVssAsync)",
+            hr: hres(E_POINTER),
+        });
+    };
     Ok(wait(&async_op, op, phase_deadline))
     // `async_op` is released here, on every path.
 }
@@ -208,7 +215,7 @@ pub(crate) fn run_async(
 /// operation completed before cancellation. Otherwise the follow-up status is diagnostic:
 /// even FINISHED after S_OK would contradict the reported cancellation. The caller releases
 /// the async interface without a second wait.
-pub(crate) fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> WaitOutcome {
+fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> WaitOutcome {
     // SAFETY: `a` is a live IVssAsync on this thread.
     let hr = unsafe { a.Wait(millis_until(phase_deadline)) };
     log::debug!("{op}: Wait returned {}", hres(hr));

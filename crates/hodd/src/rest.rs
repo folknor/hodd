@@ -136,9 +136,12 @@ pub fn redact(url: &str) -> String {
     }
 }
 
-/// The supervisor's bound on REST work before the worker starts: give up at `deadline`
-/// or on an interrupt. Caller-owned, never configured or sent to the worker (which the
-/// supervisor kills instead); clones share [`Budget::exhausted`].
+/// The supervisor's deadline for REST work before the worker starts. Request timeouts and
+/// hodd's whole-body checks are cut to the time left, but a blocking reqwest body read uses
+/// its timeout per read and cannot be interrupted when the deadline passes; the current
+/// read can return after it. The caller checks the deadline after the REST step. This is
+/// caller-owned, never configured or sent to the worker (which the supervisor kills
+/// instead); clones share [`Budget::exhausted`].
 #[derive(Clone, Debug)]
 pub struct Budget {
     deadline: Instant,
@@ -169,8 +172,9 @@ impl Budget {
     }
 }
 
-/// Bounds a request by the budget, if any. Clamps both the client's per-request timeout,
-/// which in reqwest also covers reading the body, and hodd's own whole-body check.
+/// Clamps a request timeout or hodd's whole-body check to the budget, if any. In reqwest's
+/// blocking API, `Response::read` uses the request timeout for each read; it does not
+/// enforce a cumulative timeout for the body. Hodd's body readers check that separately.
 fn bounded(budget: Option<&Budget>, timeout: Duration) -> Duration {
     budget.map_or(timeout, |b| b.clamp(timeout))
 }
@@ -208,7 +212,9 @@ impl Endpoint {
         })
     }
 
-    /// The client timeout, cut to the budget: per request and for a whole body.
+    /// The request timeout, cut to the budget. Reqwest uses it for the send and each
+    /// blocking body read; hodd's body readers separately use a current clamp as their
+    /// cumulative body timeout.
     fn timeout(&self) -> Duration {
         bounded(self.budget.as_ref(), self.timeout)
     }
@@ -650,9 +656,10 @@ impl std::error::Error for ListingRefused {}
 /// in a value it skips, in a scratch buffer that grows with the input; this scans the bytes
 /// ahead of it and refuses a string longer than [`MAX_LISTING_TOKEN`] or nesting deeper
 /// than [`MAX_LISTING_DEPTH`]. The body is at most its Content-Length (or [`MAX_LISTING`]
-/// without one), a body seen one byte past that is refused, and one ending short of it
-/// broke off. The whole body must arrive within `timeout`, as in [`read_body`], which
-/// shares its limit: a single read may block up to the client timeout past the deadline.
+/// without one, a body seen one byte past that is refused, and one ending short of it
+/// broke off. The whole body must arrive within `timeout`, as in [`read_body`]. Reqwest's
+/// blocking read timeout is per read, however, so an in-progress read can return after the
+/// cumulative body deadline before this reader detects it.
 struct ListingBody<'a> {
     body: BoundedBody<&'a mut Response>,
     pos: usize,
@@ -908,10 +915,11 @@ fn initial_capacity(bound: u64) -> usize {
 
 /// Reads at most `length + 1` bytes of `reply`'s body and requires exactly `length`.
 ///
-/// The client's timeout applies to each read of a blocking body, not to the whole of it
-/// as with `Response::bytes`, so the whole body, its end included, must arrive within
-/// `timeout` of the first read (one read may still block up to `timeout` past it before
-/// the overrun is seen). A body proven too long is refused even when that proof came late.
+/// The timeout passed here is hodd's cumulative body check, starting at the first body
+/// read. Unlike `Response::bytes()`, which waits once for the whole body, reqwest's blocking
+/// `Response::read` applies the request timeout to each individual read, so one read can
+/// return after this body check's deadline. A body proven too long is refused even when
+/// that proof came late; a short body is a retryable EOF.
 fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Bytes, Attempt> {
     let mut bytes = Vec::with_capacity(initial_capacity(u64::from(length)));
     let mut body = BoundedBody::new(reply, u64::from(length), timeout);
@@ -922,13 +930,13 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
                 "a body of more than {length} bytes"
             ))));
         }
-        if n == 0 && body.total != u64::from(length) {
-            return Err(Attempt::Refused(refused(&format!(
-                "a body of {} bytes for a range of {length}",
-                body.total
-            ))));
-        }
         body.check_deadline().map_err(Attempt::Body)?;
+        if n == 0 && body.total != u64::from(length) {
+            return Err(Attempt::Body(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("a body of {} bytes for a range of {length}", body.total),
+            )));
+        }
         if n == 0 {
             return Ok(bytes.into());
         }
@@ -949,8 +957,10 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// when the next attempt could not start before the deadline, which marks the budget
 /// exhausted. The backoff sleep watches for an interrupt with or without a budget; a
 /// process that installed no handler (the worker, which the supervisor kills instead)
-/// never sees one. A request already in flight is
-/// bounded only by its (clamped) timeout.
+/// never sees one. The send/headers wait for an in-flight request uses its clamped timeout.
+/// For a blocking response body, reqwest applies that request timeout per read, while hodd
+/// checks cumulative body time after each read against a fresh clamp captured when body
+/// reading begins; a read already in progress can therefore return after the budget deadline.
 ///
 /// `first` is the first backoff: [`FIRST_BACKOFF`] from every production caller, zero in
 /// tests that only count attempts.
@@ -1031,7 +1041,8 @@ impl RestBackend {
         self
     }
 
-    /// The client timeout, cut to the budget, for hodd's whole-body checks.
+    /// The current timeout, cut to the budget, for hodd's whole-body checks. Reqwest's
+    /// timeout on the response remains the value chosen when its request was sent.
     fn timeout(&self) -> Duration {
         self.endpoint.timeout()
     }
@@ -1755,14 +1766,19 @@ mod tests {
             // a body longer than the range, ended by close
             "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
              connection: close\r\n\r\ncdefghij",
-            // a body shorter than the range, ended by close
-            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
-             connection: close\r\n\r\ncd",
         ] {
             let (read, reqs) = read_range(reply);
             assert!(read.is_err(), "{reply}");
             assert_eq!(reqs, 1, "{reply}");
         }
+
+        // A clean EOF before the requested range ends is a broken-off body and is retried.
+        let (short, reqs) = read_range(
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
+             connection: close\r\n\r\ncd",
+        );
+        assert!(short.is_err());
+        assert_eq!(reqs, 3);
         Ok(())
     }
 

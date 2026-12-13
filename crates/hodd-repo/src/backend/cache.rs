@@ -51,6 +51,10 @@ fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
     if head == signature {
         return Ok(());
     }
+    // A killed repair can leave this temporary in the shared cache base. The
+    // shard sweep only pins per-repository directories and their descendants, so
+    // such leftovers are not removed: cleaning them here would first need the base
+    // itself pinned, so a concurrent path replacement could not redirect removal.
     let mut tmp = crate::durable::TempFile::create(dir, ".CACHEDIR.TAG.tmp-")?;
     tmp.write_all(CACHEDIR_TAG.as_bytes())?;
     _ = tmp.commit(&path, true)?;
@@ -259,10 +263,10 @@ impl ReadBackend for CachedBackend {
 
     /// Reads and verifies the given file, from the cache if the cached copy verifies.
     ///
-    /// A cached copy that fails the check (or cannot be read) is not removed: the file is
-    /// read from the store, and only if that copy verifies does it replace the cached one.
-    /// Nothing is deleted, so concurrent readers, in this or another process, can never
-    /// remove a good copy another reader just published.
+    /// This read path leaves an unusable cached copy in place until it can replace it
+    /// with a verified store copy, for file types eligible to fill the cache. Cache
+    /// eviction runs separately and can remove a copy another process just published
+    /// if it acts on an older store listing or index view.
     ///
     /// A cached copy longer than `limit` is unusable like a damaged one.
     fn read_full_verified_at_most(
@@ -447,9 +451,8 @@ impl WriteBackend for CachedBackend {
 
     /// Writes the given data to the given file.
     ///
-    /// If the file is cacheable, it will also be written to the cache, after the store
-    /// write succeeded (so a failed write leaves no cache-only file) and only if the
-    /// content hashes to `id`.
+    /// For content-addressed files, verifies the hash against `id` before writing to
+    /// the store. Eligible files are cached only after the store write succeeds.
     ///
     /// # Arguments
     ///
@@ -458,14 +461,11 @@ impl WriteBackend for CachedBackend {
     /// * `content` - The data to write.
     fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
         let tpe = file.file_type();
+        verify_file_id_list(tpe, id, &content)?;
         if !file.admits_cache() {
             return self.be.write_bytes(file, id, content);
         }
         self.be.write_bytes(file, id, content.clone())?;
-        if let Err(err) = verify_file_id_list(tpe, id, &content) {
-            warn!("not caching {tpe:?},{id}: {}", err.display_log());
-            return Ok(());
-        }
         let _guard = self.lock_pool.lock(*id);
         if let Err(err) = self.cache.write_bytes(tpe, id, &content) {
             report_cache_write_failure(&self.read_warnings, tpe, id, &err);
@@ -636,7 +636,10 @@ impl Cache {
             .collect())
     }
 
-    /// Removes all files from the cache that are not in the given list.
+    /// Removes cached files absent from the given list or whose size differs.
+    ///
+    /// The list reflects an earlier observation of the store. A concurrent fill
+    /// can publish a good copy that this pass then evicts.
     ///
     /// # Arguments
     ///
@@ -866,7 +869,7 @@ impl Cache {
         file.commit(&self.path(tpe, id), true).map(|_| ())
     }
 
-    /// Removes the given file.
+    /// Removes the given cache file. A missing file counts as already removed.
     ///
     /// # Arguments
     ///
@@ -877,20 +880,20 @@ impl Cache {
     ///
     /// * If the file could not be removed.
     pub fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
-        trace!("cache writing tpe: {tpe:?}, id: {id}");
+        trace!("cache removing tpe: {tpe:?}, id: {id}");
         let filename = self.path(tpe, id);
-        fs::remove_file(&filename).map_err(|err| {
-            RusticError::with_source(
+        match fs::remove_file(&filename) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to remove file at `{path}`",
                 err,
             )
             .attach_context("path", filename.display().to_string())
             .attach_context("tpe", tpe.to_string())
-            .attach_context("id", id.to_string())
-        })?;
-
-        Ok(())
+            .attach_context("id", id.to_string())),
+        }
     }
 }
 
@@ -1053,6 +1056,43 @@ mod tests {
 
         assert_eq!(be.list_with_size(FileType::Pack)?, Vec::new());
         assert_eq!(cache.read_full(FileType::Pack, &id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_cache_entry_twice_succeeds() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let data = Bytes::from_static(b"a pack");
+        let id = hash(&data);
+        cache.write_bytes(FileType::Pack, &id, &data.into())?;
+
+        cache.remove(FileType::Pack, &id)?;
+        cache.remove(FileType::Pack, &id)?;
+        assert_eq!(cache.read_full(FileType::Pack, &id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mismatched_write_never_reaches_the_store() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let mock = ScriptedBackend::new(|call| panic!("unexpected backend call: {call:?}"))
+            .with_call_count(0);
+        let be = CachedBackend::new_cache(
+            Arc::new(mock),
+            cache.clone(),
+            Arc::new(crate::repository::log_read_warning),
+        );
+        let id = hash(b"expected contents");
+        let data = Bytes::from_static(b"different contents");
+
+        for file in [
+            BackendFile::Pack(crate::BlobType::Tree),
+            BackendFile::Pack(crate::BlobType::Data),
+        ] {
+            let err = be.write_bytes(file, &id, data.clone().into()).unwrap_err();
+            assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
+            assert_eq!(cache.read_full(file.file_type(), &id)?, None);
+        }
         Ok(())
     }
 

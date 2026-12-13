@@ -14,6 +14,8 @@
 //! A whole `**` component is recursive. `*`, `?`, and character classes stay within a
 //! component. Wildcards operate on UTF-8 bytes. Braces provide alternation.
 //! The walker prunes excluded directories.
+//! User globs that require a literal separator at the end are rejected. To exclude a
+//! directory and prune its contents, write its path without the trailing separator.
 
 use std::{borrow::Cow, path::Path};
 
@@ -818,11 +820,18 @@ impl ExcludeSet {
         );
         let set = patterns
             .iter()
-            .map(|(_, pattern)| {
-                Matcher::compile(pattern).map_err(|source| ExcludeError::Glob {
+            .map(|(origin, pattern)| {
+                let invalid = |source| ExcludeError::Glob {
                     pattern: pattern.clone(),
                     source,
-                })
+                };
+                let matcher = Matcher::compile(pattern).map_err(invalid)?;
+                // A walked entry has no trailing path separator. A separator consumed
+                // by a recursive wildcard (such as **/) is part of the wildcard syntax.
+                if origin == "glob" && matcher.final_literal() == Some(b'/') {
+                    return Err(invalid(GlobError("remove the trailing path separator")));
+                }
+                Ok(matcher)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut by_last_byte: Box<[_]> = std::iter::repeat_with(Vec::new).take(256).collect();
@@ -1094,7 +1103,7 @@ mod tests {
         assert_eq!(received.rules(), &rules);
         assert!(hit(&received.into_set(), r"D:\Shares\cache.tmp"));
         // Complete documents, so the refusal is the matcher's and not a missing field's.
-        for (field, bad) in [("globs", "["), ("presets", "nope")] {
+        for (field, bad) in [("globs", "["), ("globs", "dir/"), ("presets", "nope")] {
             let mut wire = serde_json::to_value(&rules)?;
             wire[field] = serde_json::json!([bad]);
             let err = serde_json::from_value::<ValidatedExcludes>(wire)
@@ -1103,6 +1112,23 @@ mod tests {
                 .to_string();
             assert!(!err.contains("missing field"), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn user_globs_reject_a_literal_trailing_separator() -> anyhow::Result<()> {
+        for pattern in [r"D:\Timpex\Temp\", "D:/Timpex/Temp/", "Temp/"] {
+            let Err(error) = set(&[], &[pattern]) else {
+                anyhow::bail!("accepted trailing separator in {pattern:?}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("remove the trailing path separator")
+            );
+        }
+        assert!(hit(&set(&[], &[r"D:\Timpex\Temp"])?, r"D:\Timpex\Temp"));
+        assert!(hit(&set(&[], &["**/"])?, r"D:\Timpex\Temp"));
         Ok(())
     }
 
@@ -1354,8 +1380,9 @@ mod glob_compatibility {
     #[test]
     fn globset_compatibility() -> anyhow::Result<()> {
         for &(pattern, expected) in CASES {
+            // Exercise matching independently of the user glob validation.
             let compiled = ExcludeSet::compile(&ExcludeRules {
-                globs: vec![pattern.into()],
+                system_globs: vec![pattern.into()],
                 ..ExcludeRules::default()
             });
             let Some(row) = expected else {

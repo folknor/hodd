@@ -71,7 +71,9 @@ exits! {
     HookAbort = 21, "hook_abort", Failed;
     /// `vss = "required"` and the snapshot set failed.
     VssFailed = 22, "vss_failed", Failed;
-    /// The run started inside `no-start-after`. Checked after the run lock, so a held
+    /// The run could reach `no-start-after` within its runtime allowance (`max-runtime`
+    /// rounded up to minutes plus the task margin), or the system time zone needed to
+    /// judge the window could not be determined. Checked after the run lock, so a held
     /// lock still exits 11; publishes no status, event or hook result.
     MaintenanceWindow = 23, "maintenance_window", Failed;
     /// `status --max-age`: the status file is readable but records no complete backup, or

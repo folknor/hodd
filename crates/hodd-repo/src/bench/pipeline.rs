@@ -374,6 +374,27 @@ fn repository_config(nested: bool) -> Result<RepoConfig> {
     Ok(RepoConfig::parse(&config)?)
 }
 
+fn validate_fixture(fixture: &Fixture, cycles: usize) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&cycles),
+        "cycles must be between 1 and 64"
+    );
+    ensure!(
+        !fixture.sizes.is_empty()
+            && fixture.sizes.len() <= 64
+            && fixture
+                .sizes
+                .iter()
+                .all(|size| (4096..=8 * 1024 * 1024).contains(size)),
+        "invalid pipeline file sizes"
+    );
+    ensure!(
+        (1..=1000).contains(&fixture.gate_ms),
+        "invalid gate duration"
+    );
+    Ok(())
+}
+
 /// Drive one synthetic workload through the production archiver and packers.
 ///
 /// # Errors
@@ -392,25 +413,9 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     } else {
         cycle_limit
     };
-    ensure!(
-        (1..=64).contains(&cycles),
-        "cycles must be between 1 and 64"
-    );
-    ensure!(
-        !fixture.sizes.is_empty()
-            && fixture.sizes.len() <= 64
-            && fixture
-                .sizes
-                .iter()
-                .all(|size| (4096..=8 * 1024 * 1024).contains(size)),
-        "invalid pipeline file sizes"
-    );
+    validate_fixture(&fixture, cycles)?;
 
     let mode = Scenario::parse(scenario)?;
-    ensure!(
-        (1..=1000).contains(&fixture.gate_ms),
-        "invalid gate duration"
-    );
     let delay = Duration::from_millis(fixture.gate_ms);
     let source = Source {
         files: cycles * fixture.sizes.len(),
@@ -450,8 +455,24 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
             sink.cancel_gate_reached.load(Relaxed),
             "archive did not reach the requested cancellation gate"
         );
+        ensure!(
+            outcome.is_err_and(|error| error.to_string().contains(INJECTED_FAILURE)),
+            "archive did not return the injected cancellation failure"
+        );
     } else {
         _ = outcome?;
+    }
+    let planned_bytes = cycles * source.sizes.iter().sum::<usize>();
+    let source_work = observer.source.report();
+    if mode != Scenario::Cancel {
+        ensure!(
+            source_work["file_opens"].as_u64() == Some(source.files as u64),
+            "pipeline source work file count did not match plan"
+        );
+        ensure!(
+            source_work["chunk_bytes"].as_u64() == Some(planned_bytes as u64),
+            "pipeline source work byte count did not match plan"
+        );
     }
     Ok(json!({
         "recipe": fixture.recipe,
@@ -459,9 +480,9 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         "cycles": cycles,
         "gate_ms": fixture.gate_ms,
         "planned_files": source.files,
-        "planned_bytes": cycles * source.sizes.iter().sum::<usize>(),
+        "planned_bytes": planned_bytes,
         "archive_seconds": (end - start).as_secs_f64(),
-        "source": observer.source.report(),
+        "source": source_work,
         "workers_and_map_windows": {
             "available_cores": workers.cores,
             "file_readers": workers.file_readers,

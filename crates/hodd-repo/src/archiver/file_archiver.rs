@@ -7,11 +7,7 @@ use crate::{
         tree_archiver::TreeItem,
         until_cancelled,
     },
-    backend::{
-        ReadSourceOpen,
-        decrypt::DecryptWriteBackend,
-        node::{Node, NodeType},
-    },
+    backend::{ReadSourceOpen, decrypt::DecryptWriteBackend, node::Node},
     blob::{
         BlobId, BlobType, DataId,
         packer::{Cancel, Cancelled, PackSizer, Packer, PackerStats},
@@ -153,10 +149,12 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
             TreeType::Other((dir, node, (open, parent))) => {
-                let (node, filesize) = if matches!(parent, ParentResult::Matched(())) {
+                let (node, filesize) = if !node.is_file() {
+                    (node, 0)
+                } else if matches!(parent, ParentResult::Matched(())) {
                     let size = node.meta.size;
                     (node, size)
-                } else if node.node_type == NodeType::File {
+                } else {
                     if self.cancel.is_set() {
                         return Err(FileError::Cancelled);
                     }
@@ -205,8 +203,6 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         diagnostics.file_size_changed(&path, stat_size, filesize);
                     }
                     (node, filesize)
-                } else {
-                    (node, 0)
                 };
                 TreeType::Other((dir, node, (parent, filesize)))
             }
@@ -281,7 +277,66 @@ fn is_zero(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, io::Empty, path::Path, sync::Arc};
+
     use super::*;
+    use crate::{
+        ConfigOptions, KeyOptions, Repository, RepositoryBackends, RepositoryOptions,
+        backend::node::{Metadata, NodeType},
+        backends::LocalBackend,
+        diagnostics::Recorded,
+        index::indexer::Indexer,
+    };
+
+    #[test]
+    fn matched_entries_count_bytes_only_for_regular_files() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = LocalBackend::new(dir.path().to_str().unwrap());
+        let backends = RepositoryBackends::new(Arc::new(backend));
+        let repo = Repository::new(&RepositoryOptions::default(), &backends)
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let be = repo.dbe().clone();
+        let indexer = Indexer::new(be.clone()).into_shared();
+        let archiver = FileArchiver::new(
+            be,
+            repo.index(),
+            indexer.clone(),
+            repo.config(),
+            repo.config().chunker().for_backup()?,
+            Cancel::default(),
+            1,
+        );
+        let diagnostics = Recorded::default();
+        let size = 7;
+        let cases = [
+            (NodeType::File, size),
+            (NodeType::from_link(Path::new("target")), 0),
+            (NodeType::Dev { device: 1 }, 0),
+        ];
+        for (node_type, expected_bytes) in cases {
+            let meta = Metadata {
+                size,
+                ..Metadata::default()
+            };
+            let node = Node::new_node(OsStr::new("entry"), node_type, meta);
+            let item = TreeType::Other((
+                dir.path().to_path_buf(),
+                node,
+                (None::<Empty>, ParentResult::Matched(())),
+            ));
+            let Ok(TreeType::Other((_, node, (ParentResult::Matched(()), bytes)))) =
+                archiver.process(item, &diagnostics)
+            else {
+                panic!("expected a matched entry");
+            };
+            assert_eq!(bytes, expected_bytes, "{}", node.node_type);
+            assert_eq!(node.meta.size, size);
+        }
+        _ = archiver.finalize()?;
+        indexer.finalize()?;
+        Ok(())
+    }
 
     #[test]
     fn is_zero_finds_any_nonzero_byte() {
