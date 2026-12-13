@@ -958,8 +958,7 @@ carries the journal's semantics, the exclude assembly, the worker transport and 
 together. The hunter argues for a rewrite of the supervisor into typed phases, with a few modules
 (worker session, lineage, history, process) taking over the jobs it does now.
 
-Shape now. `struct Run` holds every fact any phase produces: `roots` (empty until `main` fills
-it, per the comment "Filled in by `main`"), `host: Option`, `commit`, `quality: Option`,
+Shape now. `struct Run` holds every fact any phase produces: `host: Option`, `commit`, `quality: Option`,
 `snapshot_id: Option`, `parent_id`, `result: Option<WorkerResult>`, `artifacts`, `hooks`, `vss`,
 `vss_set: Option<Box<dyn ShadowSet>>`, `vss_release: Option`, `writers`, `writer_findings`,
 `worker`, `entries`, `repositories: Vec<String>`, `history_clean`, `journal_intact`,
@@ -971,9 +970,9 @@ Committed` with `snapshot_id == None`, `quality` set while `commit == Not`, `vss
 `result.snapshot_id`; `drain` patches the last case by hand ("a lost `committed` line does not
 hide the commit"). `repositories: Vec<String>` stands for "none, one, or a conflict", and the job
 is built with `repository_id: self.repositories.concat()`, correct only because `check_binding`
-ran first; if that order breaks, concatenated ids go to the worker. `roots` is a placeholder until
-`main` runs, so a refused run publishes status with empty roots, and `select_parent`/
-`root_strings` depend on call order. The `backup_inner` doc comment accepts that "no step is
+ran first; if that order breaks, concatenated ids go to the worker. (The validated roots are no
+longer a `Run` field: `main` holds them and passes them to `select_parent`, `start_vss` and the
+before-snapshot hooks.) The `backup_inner` doc comment accepts that "no step is
 unit-testable" as the rationale for reading ambient state directly; that follows from this shape
 and is not a law of the problem.
 
