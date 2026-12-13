@@ -9,11 +9,17 @@ use rabin::{ChunkIter as RabinChunkIter, RabinParams};
 
 use crate::{
     error::{ErrorKind, RusticError, RusticResult},
-    repofile::{ConfigFile, configfile::Chunker},
+    repofile::{
+        ConfigFile,
+        configfile::{
+            Chunker,
+            constants::{DEFAULT_CHUNK_MAX_SIZE, DEFAULT_CHUNK_MIN_SIZE, DEFAULT_CHUNK_SIZE},
+        },
+    },
 };
 
 /// Checked sizes for the selected chunker.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkerParams {
     Rabin { poly: u64, sizes: RabinParams },
     FixedSize(NonZeroUsize),
@@ -26,12 +32,11 @@ pub(crate) enum ChunkerParams {
 pub(crate) const MAX_BACKUP_CHUNK: usize = 64 * crate::units::MIB_USIZE;
 
 impl ChunkerParams {
-    /// [`ChunkerParams::from_config`], refusing chunk sizes above [`MAX_BACKUP_CHUNK`].
-    /// Only writing new data needs the ceiling: listing and reading such a repository
-    /// stay possible.
-    pub(crate) fn for_backup(config: &ConfigFile) -> RusticResult<Self> {
-        let params = Self::from_config(config)?;
-        let max = match &params {
+    /// These parameters, refusing chunk sizes above [`MAX_BACKUP_CHUNK`]. Only writing
+    /// new data needs the ceiling: opening and reading such a repository stay possible,
+    /// so the repository config's parse does not apply it.
+    pub(crate) fn for_backup(self) -> RusticResult<Self> {
+        let max = match &self {
             Self::Rabin { sizes, .. } => sizes.max_size(),
             Self::FixedSize(size) => size.get(),
         };
@@ -43,28 +48,38 @@ impl ChunkerParams {
             .attach_context("max", max.to_string())
             .attach_context("limit", MAX_BACKUP_CHUNK.to_string()));
         }
-        Ok(params)
+        Ok(self)
     }
 
+    /// The length the chunker cuts a run of zero bytes at.
+    pub(crate) fn zero_chunk_len(&self) -> usize {
+        match self {
+            // The Rabin hash of a window of zeros is 0, so runs of zeros are cut at the
+            // minimum size.
+            Self::Rabin { sizes, .. } => sizes.min_size(),
+            Self::FixedSize(size) => size.get(),
+        }
+    }
+
+    /// The stored chunker settings, defaults resolved, checked as the chunker needs.
     pub(crate) fn from_config(config: &ConfigFile) -> RusticResult<Self> {
-        match config.chunker() {
+        let size = config.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+        match config.chunker.unwrap_or_default() {
             Chunker::Rabin => RabinParams::new(
-                config.chunk_size(),
-                config.chunk_min_size(),
-                config.chunk_max_size(),
+                size,
+                config.chunk_min_size.unwrap_or(DEFAULT_CHUNK_MIN_SIZE),
+                config.chunk_max_size.unwrap_or(DEFAULT_CHUNK_MAX_SIZE),
             )
             .map(|sizes| Self::Rabin {
-                poly: config.poly(),
+                poly: config.chunker_polynomial,
                 sizes,
             }),
-            Chunker::FixedSize => NonZeroUsize::new(config.chunk_size())
-                .map(Self::FixedSize)
-                .ok_or_else(|| {
-                    RusticError::new(
-                        ErrorKind::Unsupported,
-                        "The fixed-size chunker needs a chunk size above zero.",
-                    )
-                }),
+            Chunker::FixedSize => NonZeroUsize::new(size).map(Self::FixedSize).ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Unsupported,
+                    "The fixed-size chunker needs a chunk size above zero.",
+                )
+            }),
         }
     }
 }
@@ -96,14 +111,5 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
             Self::Rabin(rabin) => rabin.next(),
             Self::FixedSize(fixed_size) => fixed_size.next(),
         }
-    }
-}
-
-/// The chunk size for a sequence of zero bytes
-pub(crate) fn chunk_len_zeroes(config: &ConfigFile) -> usize {
-    match config.chunker() {
-        // The Rabin hash of a window of zeros is 0, so runs of zeros are cut at the minimum size.
-        Chunker::Rabin => config.chunk_min_size(),
-        Chunker::FixedSize => config.chunk_size(),
     }
 }

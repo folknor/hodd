@@ -3,7 +3,7 @@ use crate::{
     backend::{cache::Cache, decrypt::DecryptBackend},
     crypto::aespoly1305::Key,
     index::GlobalIndex,
-    repofile::ConfigFile,
+    repofile::RepoConfig,
 };
 
 /// A repository which is open, i.e. the password has been checked and the decryption key is available.
@@ -34,8 +34,8 @@ pub trait IndexedIds: IndexedTree {}
 pub struct OpenStatus {
     /// The [`DecryptBackend`]
     pub(super) dbe: DecryptBackend<Key>,
-    /// The [`ConfigFile`]
-    pub(super) config: ConfigFile,
+    /// The parsed repository config
+    pub(super) config: RepoConfig,
     /// Key files the password open passed over, with why (`Repository::passed_over_keys`)
     pub(super) passed_over: Vec<(Id, String)>,
     /// The disk cache in use, for evicting packs no index names (`Repository::to_indexed_ids`)

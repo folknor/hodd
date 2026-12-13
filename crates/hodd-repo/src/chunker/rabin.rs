@@ -15,7 +15,7 @@ pub(super) mod constants {
 }
 
 /// Checked Rabin sizes and their derived split mask.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RabinParams {
     split_mask: u64,
     min_size: usize,
@@ -26,6 +26,11 @@ impl RabinParams {
     /// The largest chunk this chunker emits.
     pub(super) fn max_size(&self) -> usize {
         self.max_size
+    }
+
+    /// The shortest chunk this chunker cuts, the end of input aside.
+    pub(super) fn min_size(&self) -> usize {
+        self.min_size
     }
 
     pub(super) fn new(

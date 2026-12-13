@@ -330,7 +330,7 @@ fn check_tree(
         let mut node = entry.node.clone();
         if let Some(content) = &entry.content {
             ensure!(
-                content.len() < harness.config.chunk_min_size(),
+                content.len() < harness.config.chunker().zero_chunk_len(),
                 "fixture file is larger than one chunk"
             );
             let hash = hash(content);

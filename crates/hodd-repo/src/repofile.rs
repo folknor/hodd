@@ -238,7 +238,7 @@ pub use {
         },
         blob::{ALL_BLOB_TYPES, BlobType, tree::Tree},
     },
-    configfile::{Chunker, ConfigFile},
+    configfile::{Chunker, ConfigFile, RepoConfig},
     indexfile::{IndexBlob, IndexFile, IndexId, IndexPack},
     keyfile::{KeyFile, KeyId, MasterKey},
     packfile::{HeaderEntry, PackHeaderLength, PackHeaderRef, PackId},

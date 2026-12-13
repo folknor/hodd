@@ -84,7 +84,6 @@ pub use crate::{
         ALL_FILE_TYPES, BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType,
         ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
         RepositoryBackends, WriteBackend, check_at_most, check_existing,
-        decrypt::{compression_level_range, max_compression_level},
     },
     blob::{BlobId, BlobType, DataId, PackedId, tree::TreeId},
     commands::{

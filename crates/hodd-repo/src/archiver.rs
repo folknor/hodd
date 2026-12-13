@@ -24,14 +24,13 @@ use crate::{
         BlobType,
         packer::{Cancel, Cancelled},
     },
-    chunker::ChunkerParams,
     error::{ErrorKind, RusticError, RusticResult},
     index::{
         ReadGlobalIndex,
         indexer::{Indexer, SharedIndexer},
     },
     repofile::{
-        configfile::ConfigFile,
+        RepoConfig,
         snapshotfile::{SnapshotFile, UNREPAIRED_TREES_TAG},
     },
 };
@@ -147,12 +146,12 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     pub fn new(
         be: BE,
         index: &'a I,
-        config: &ConfigFile,
+        config: &RepoConfig,
         parent: Parent,
         mut snap: SnapshotFile,
         started: Instant,
     ) -> RusticResult<Self> {
-        let chunker = ChunkerParams::for_backup(config)?;
+        let chunker = config.chunker().for_backup()?;
         let indexer = Indexer::new(be.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = crate::repofile::snapshotfile::now_utc();

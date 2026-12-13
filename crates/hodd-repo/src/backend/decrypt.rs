@@ -29,20 +29,8 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     parallelism::Parallelism,
-    repofile::{ConfigFile, RepoFile},
+    repofile::{RepoConfig, RepoFile},
 };
-
-/// The compression levels zstd accepts; `0` selects its default level.
-#[must_use]
-pub fn compression_level_range() -> std::ops::RangeInclusive<i32> {
-    Level::MIN.get()..=Level::MAX.get()
-}
-
-/// The maximum compression level allowed by zstd
-#[must_use]
-pub fn max_compression_level() -> i32 {
-    Level::MAX.get()
-}
 
 thread_local! {
     static ENCODER: RefCell<Compressor> = RefCell::new(Compressor::default());
@@ -52,10 +40,9 @@ thread_local! {
 /// Appends the zstd frame for `data` at `level` to `out`.
 fn zstd_encode_into(
     data: &[u8],
-    level: i32,
+    level: Level,
     out: &mut Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let level = Level::try_from(level)?;
     ENCODER.with_borrow_mut(|encoder| {
         if encoder.config().level() != level {
             encoder.reconfigure(EncoderConfig::default().with_level(level))?;
@@ -715,8 +702,8 @@ pub struct DecryptBackend<C: CryptoKey> {
     be: Arc<dyn WriteBackend>,
     /// The key to decrypt the backend with.
     key: C,
-    /// The compression level to use for zstd.
-    zstd: Option<i32>,
+    /// The zstd level to write with; `None` writes uncompressed.
+    zstd: Option<Level>,
     /// Whether to do an extra verification by decompressing and decrypting the data
     extra_verify: bool,
     read_warnings: ReadWarningSink,
@@ -737,30 +724,26 @@ impl<C: CryptoKey> fmt::Debug for DecryptBackend<C> {
 
 impl<C: CryptoKey> DecryptBackend<C> {
     /// Creates a decrypt backend with the repository's write settings.
-    ///
-    /// # Errors
-    ///
-    /// * If the repository's compression settings are invalid.
     pub fn new(
         be: Arc<dyn WriteBackend>,
         key: C,
-        config: &ConfigFile,
+        config: &RepoConfig,
         read_warnings: ReadWarningSink,
-    ) -> RusticResult<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             be,
             key,
-            zstd: config.zstd()?,
+            zstd: config.compression(),
             extra_verify: config.extra_verify(),
             read_warnings,
-        })
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn with_write_settings(
         be: Arc<dyn WriteBackend>,
         key: C,
-        zstd: Option<i32>,
+        zstd: Option<Level>,
         extra_verify: bool,
     ) -> Self {
         Self {
@@ -1052,7 +1035,7 @@ mod tests {
             panic!("unexpected backend call: {call:?}")
         }));
         let key = Key::new()?;
-        let be = DecryptBackend::with_write_settings(be, key, Some(0), extra_verify);
+        let be = DecryptBackend::with_write_settings(be, key, Some(Level::DEFAULT), extra_verify);
         let data = b"{test}"; // Note we use braces as this should be detected as valid json
         Ok((be, data))
     }
@@ -1073,7 +1056,7 @@ mod tests {
         Ok(DecryptBackend::with_write_settings(
             Arc::new(mock),
             Key::new()?,
-            Some(0),
+            Some(Level::DEFAULT),
             false,
         ))
     }
@@ -1208,12 +1191,12 @@ mod tests {
     fn decode_at_most_stops_at_the_given_length() -> Result<()> {
         let plain = vec![7_u8; 100_000];
         let mut frame = Vec::new();
-        zstd_encode_into(&plain, 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
+        zstd_encode_into(&plain, Level::DEFAULT, &mut frame).map_err(anyhow::Error::from_boxed)?;
 
         assert_eq!(decode_at_most(&frame, 100_000)?, plain);
         // concatenated frames decode as one stream
         let mut two = frame.clone();
-        zstd_encode_into(b"tail", 0, &mut two).map_err(anyhow::Error::from_boxed)?;
+        zstd_encode_into(b"tail", Level::DEFAULT, &mut two).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(decode_at_most(&two, 100_004)?.len(), 100_004);
         // a damaged length: more output than claimed is refused, a huge claim only
         // yields what the data holds (the exact-length check is the caller's)
@@ -1248,7 +1231,8 @@ mod tests {
         for (length, exclusive) in [(63, false), (64, true), (1_000, true)] {
             let data = vec![b'['; length];
             let mut frame = vec![2];
-            zstd_encode_into(&data, 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
+            zstd_encode_into(&data, Level::DEFAULT, &mut frame)
+                .map_err(anyhow::Error::from_boxed)?;
             let parsed = budget.decode_and_parse(
                 frame,
                 |decoded| {
@@ -1305,7 +1289,8 @@ mod tests {
             access: RwLock::default(),
         };
         let mut frame = vec![2];
-        zstd_encode_into(&[b'['; 1000], 0, &mut frame).map_err(anyhow::Error::from_boxed)?;
+        zstd_encode_into(&[b'['; 1000], Level::DEFAULT, &mut frame)
+            .map_err(anyhow::Error::from_boxed)?;
         frame.extend_from_slice(b"garbage");
         assert!(
             budget
@@ -1321,8 +1306,9 @@ mod tests {
         let data = b"reusable zstd state".repeat(8192);
         for level in [0, -3, 6, 0] {
             let mut frame = Vec::new();
+            let level = Level::try_from(level)?;
             zstd_encode_into(&data, level, &mut frame).map_err(anyhow::Error::from_boxed)?;
-            let config = EncoderConfig::default().with_level(Level::try_from(level)?);
+            let config = EncoderConfig::default().with_level(level);
             assert_eq!(frame, Compressor::new(config)?.compress(&data)?);
             assert!(decode_at_most(&frame, 1).is_err());
             assert_eq!(decode_at_most(&frame, data.len() as u64)?, data);

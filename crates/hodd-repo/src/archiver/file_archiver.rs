@@ -16,12 +16,12 @@ use crate::{
         BlobId, BlobType, DataId,
         packer::{Cancel, Cancelled, PackSizer, Packer, PackerStats},
     },
-    chunker::{ChunkIter, ChunkerParams, chunk_len_zeroes},
+    chunker::{ChunkIter, ChunkerParams},
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
     progress::Progress,
-    repofile::configfile::ConfigFile,
+    repofile::RepoConfig,
 };
 
 /// Why a file was not archived.
@@ -90,15 +90,17 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         be: BE,
         index: &'a I,
         indexer: SharedIndexer<BE>,
-        config: &ConfigFile,
+        config: &RepoConfig,
         chunker: ChunkerParams,
         cancel: Cancel,
     ) -> Self {
-        let pack_sizer =
-            PackSizer::from_config(config, BlobType::Data, index.total_size(BlobType::Data));
+        let pack_sizer = PackSizer::new(
+            config.packs(BlobType::Data),
+            index.total_size(BlobType::Data),
+        );
         let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer, cancel.clone());
 
-        let chunk_len_zeroes = chunk_len_zeroes(config);
+        let chunk_len_zeroes = chunker.zero_chunk_len();
         let zero_chunk = (
             chunk_len_zeroes,
             DataId::from(hash(&vec![0; chunk_len_zeroes])),

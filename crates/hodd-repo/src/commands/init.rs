@@ -13,8 +13,8 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::{
-        ConfigFile,
-        configfile::RepositoryId,
+        ConfigFile, RepoConfig,
+        configfile::{INIT_VERSION, RepositoryId},
         keyfile::{Unwrapped, read_key_file},
     },
     repository::Repository,
@@ -41,12 +41,12 @@ pub(crate) fn init<S>(
     password: &[u8],
     key_opts: &KeyOptions,
     config_opts: &ConfigOptions,
-) -> RusticResult<(Key, ConfigFile)> {
+) -> RusticResult<(Key, RepoConfig)> {
     let repo_id = RepositoryId::from(Id::random()?);
     let chunker_poly = random_poly()?;
-    let mut config = ConfigFile::new(2, repo_id, chunker_poly);
-    // validates the result: what `open` would refuse must not be published
-    config_opts.apply(&mut config)?;
+    let mut config = ConfigFile::new(INIT_VERSION, repo_id, chunker_poly);
+    // parsed before anything is written: what `open` would refuse must not be published
+    let parsed = config_opts.apply(&mut config)?;
 
     let config_json = serde_json::to_vec(&config).map_err(|err| {
         RusticError::with_source(ErrorKind::Internal, "Failed to serialize the config.", err)
@@ -111,7 +111,7 @@ pub(crate) fn init<S>(
         .write_new(FileType::Config, &hash(&config_data), config_data.into())?;
     info!("repository {repo_id} successfully created.");
 
-    Ok((key, config))
+    Ok((key, parsed))
 }
 
 #[cfg(test)]

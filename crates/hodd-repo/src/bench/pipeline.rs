@@ -29,7 +29,7 @@ use crate::{
     crypto::aespoly1305::Key,
     index::{GlobalIndex, binarysorted::IndexCollector},
     parallelism::Parallelism,
-    repofile::ConfigFile,
+    repofile::{ConfigFile, RepoConfig},
     units::MIB_U32,
 };
 
@@ -283,9 +283,13 @@ fn prepare_template(sizes: &[usize]) -> Result<Bytes> {
     Ok(template.into())
 }
 
-fn repository_config(nested: bool) -> Result<ConfigFile> {
+fn repository_config(nested: bool) -> Result<RepoConfig> {
     // Freeze the Rabin polynomial so the input has the same chunk boundaries in each run.
-    let mut config = ConfigFile::new(2, Id::default().into(), 0x003D_A335_8B4D_C173);
+    let mut config = ConfigFile::new(
+        crate::repofile::configfile::INIT_VERSION,
+        Id::default().into(),
+        0x003D_A335_8B4D_C173,
+    );
     config.datapack_size = Some(MIB_U32);
     config.datapack_growfactor = Some(0);
     config.datapack_size_limit = config.datapack_size;
@@ -295,8 +299,7 @@ fn repository_config(nested: bool) -> Result<ConfigFile> {
         config.treepack_growfactor = Some(0);
         config.treepack_size_limit = config.treepack_size;
     }
-    config.validate()?;
-    Ok(config)
+    Ok(RepoConfig::parse(&config)?)
 }
 
 /// Drive one synthetic workload through the production archiver and packers.
@@ -350,7 +353,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     };
     let sink = Arc::new(Sink::new(mode, delay));
     let config = repository_config(nested)?;
-    let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}))?;
+    let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}));
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
     let parent = Parent::new(&backend, &index, None, false, false);
     let mut snapshot = SnapshotOptions::default().to_snapshot()?;

@@ -26,7 +26,7 @@ use crate::{
     index::{GlobalIndex, ReadGlobalIndex},
     progress::{NoProgressBars, Progress, ProgressBars, ProgressType},
     repofile::{
-        ConfigFile, SnapshotFile, Tree,
+        ConfigFile, RepoConfig, SnapshotFile, Tree,
         configfile::ConfigId,
         keyfile::{check_config_framing, find_key},
         snapshotfile::{SnapshotId, SnapshotListing},
@@ -252,7 +252,7 @@ impl<S> Repository<S> {
     /// * If no suitable key is found
     /// * If listing the repository config file failed
     /// * If there is more than one repository config file
-    /// * If the config fails [`ConfigFile::validate`]: one stock restic refuses (version,
+    /// * If the config fails [`RepoConfig::parse`]: one stock restic refuses (version,
     ///   reducible chunker polynomial) or hodd cannot back up into
     pub fn open(self, credentials: &Credentials) -> RusticResult<Repository<OpenStatus>> {
         self.open_with_read_warnings(credentials, Arc::new(log_read_warning))
@@ -296,7 +296,7 @@ impl<S> Repository<S> {
         };
         let config = decrypt_file(&key, &stored)
             .and_then(|plain| {
-                serde_json::from_slice(&plain).map_err(|err| {
+                serde_json::from_slice::<ConfigFile>(&plain).map_err(|err| {
                     RusticError::with_source(
                         ErrorKind::Repository,
                         "The repository config is not valid JSON.",
@@ -305,7 +305,8 @@ impl<S> Repository<S> {
                 })
             })
             .map_err(|err| err.prepend_guidance_line("Reading the repository config failed."))?;
-        let mut open = self.open_raw(key, config, read_warnings)?;
+        let config = RepoConfig::parse(&config)?;
+        let mut open = self.open_raw(key, config, read_warnings);
         open.status.passed_over = passed_over;
         Ok(open)
     }
@@ -337,31 +338,16 @@ impl<S> Repository<S> {
         config_opts: &ConfigOptions,
     ) -> RusticResult<Repository<OpenStatus>> {
         let (key, config) = commands::init::init(&self, password.as_ref(), key_opts, config_opts)?;
-        self.open_raw(key, config, Arc::new(log_read_warning))
+        Ok(self.open_raw(key, config, Arc::new(log_read_warning)))
     }
 
-    /// Open the repository with given [`Key`] and [`ConfigFile`].
-    ///
-    /// # Type Parameters
-    ///
-    /// * `P` - The type of the progress bar
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key to use
-    /// * `config` - The config file to use
-    ///
-    /// # Errors
-    ///
-    /// * If the config fails [`ConfigFile::validate`]
+    /// Open the repository with given [`Key`] and parsed config.
     fn open_raw(
         mut self,
         key: Key,
-        config: ConfigFile,
+        config: RepoConfig,
         read_warnings: ReadWarningSink,
-    ) -> RusticResult<Repository<OpenStatus>> {
-        config.validate()?;
-
+    ) -> Repository<OpenStatus> {
         let cache = match &self.opts.cache {
             CacheChoice::Off => None,
             CacheChoice::At(path) => Cache::new(config.id, path.clone())
@@ -385,7 +371,7 @@ impl<S> Repository<S> {
             info!("using no cache");
         }
 
-        let dbe = DecryptBackend::new(self.be.clone(), key, &config, read_warnings)?;
+        let dbe = DecryptBackend::new(self.be.clone(), key, &config, read_warnings);
 
         let open = OpenStatus {
             dbe,
@@ -394,19 +380,19 @@ impl<S> Repository<S> {
             cache,
         };
 
-        Ok(Repository {
+        Repository {
             name: self.name,
             be: self.be,
             opts: self.opts,
             pb: self.pb,
             status: open,
-        })
+        }
     }
 }
 
 impl<S: Open> Repository<S> {
     /// Get the repository configuration
-    pub fn config(&self) -> &ConfigFile {
+    pub fn config(&self) -> &RepoConfig {
         &self.status.open_status().config
     }
 
@@ -687,6 +673,14 @@ mod tests {
         // restic's predicate passes 0, but the Rabin chunker cannot divide by it
         let config = ConfigFile::new(2, RepositoryId::from(Id::random()?), 0);
         assert!(open_error(&config)?.contains("needs 8 to 56"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_a_compression_level_zstd_refuses() -> anyhow::Result<()> {
+        let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);
+        config.compression = Some(99);
+        assert!(open_error(&config)?.contains("compression level `99`"));
         Ok(())
     }
 }

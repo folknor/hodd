@@ -80,21 +80,26 @@ in this directory, copied from upstream). hodd's changes are under the same term
   state is scoped to each operation. The on-disk key format is unchanged.
 - Retained `ConfigFile::is_hot` for existing repositories and reject hot-only configs on
   open. Retained the `jiff` re-export for hodd's existing callers.
-- `ConfigFile::validate` is the one rule for a usable config: not hot-only, version 1 or 2,
-  a chunker polynomial stock restic's `LoadConfig` accepts (irreducible), of degree 8 to 56
-  for the Rabin chunker, and chunk sizes the chunker can use. `open` refuses a config
-  failing it and `ConfigOptions::apply` (used by `init`) never produces one,
-  leaving its argument unchanged on error. `chunker_polynomial` is a `u64`, read from its
-  hex string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
+- The stored `ConfigFile` is only the wire form. `RepoConfig::parse` is the one rule for
+  a usable config and the only way to the settings the crate uses (`Repository::config`
+  returns a `RepoConfig`): not hot-only, version 1 or 2, a version 2 compression level
+  zstd accepts (version 1 compresses nothing whatever the field says), a chunker
+  polynomial stock restic's `LoadConfig` accepts (irreducible), of degree 8 to 56 for the
+  Rabin chunker, chunk sizes the chunker can use, and nonzero pack sizes and size limits.
+  Every default is resolved there once. `open` refuses a config failing it, and `init`
+  parses the config `ConfigOptions::apply` built before writing anything, so it never
+  publishes one `open` would refuse. `chunker_polynomial` is a `u64`, read from its hex
+  string with Go's `ParseUint` rules (no sign or prefix); `poly()` is infallible.
 - The Rabin iterator constructs the rolling hash from the same window definition used
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
 - Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
   definitions there and import the constant matching the byte count's integer type.
-- hodd preserves `min_packsize_tolerate_percent` and `max_packsize_tolerate_percent` in
-  repository config JSON for compatibility. Pack sizing ignores both fields.
+- `ConfigFile` drops the `append_only`, `min_packsize_tolerate_percent` and
+  `max_packsize_tolerate_percent` fields: hodd never rewrites a config it read, so they
+  are ignored on read and never written.
 - Both chunker iterators take checked sizes. The fixed-size iterator requires a
   nonzero size, and the Rabin iterator takes validated sizes and their derived split mask.
-  Repository chunker parameters are validated once at archive setup, and cancellation
+  Repository chunker parameters are checked once, when the config is parsed, and cancellation
   checks before source and chunk reads are shared.
 - Backups refuse repository maximum chunk sizes above 64 MiB (`MAX_BACKUP_CHUNK`).
   Opening and listing those repositories still work. The limit bounds each data chunk
@@ -112,7 +117,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   when the file changes between stat and read.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
   panicking.
-- Config size options share a checked conversion with field-specific diagnostics.
+- Config size options share a checked conversion with field-specific diagnostics,
+  reported as invalid input.
   Packed blob statistics widen the stored length already checked for the index.
 - The hodd worker sets the snapshot's producer version from the executable package version.
   The library leaves the producer field empty by default. Error text identifies hodd and
@@ -151,8 +157,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   and bounded index streaming remain in use.
 - Removed key-management and config-rewrite commands, repository key accessors and
   unused key creation options. Key files still decode username and creation time.
-  Init still applies typed `ConfigOptions`, which no longer deserialize and preserve an
-  existing `extra_verify` value when the option is omitted.
+  Init still applies typed `ConfigOptions`, which no longer deserialize and set neither
+  the version (init always writes version 2) nor `append_only`.
 - Removed spinner progress and deprecated ID, time and string-list helpers. Pack IDs
   use the same incremental SHA-256 over the same byte sequence as whole-file
   verification. Backends now implement `WriteBackend::create` explicitly.
@@ -181,12 +187,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
 - New key files use fixed scrypt parameters (N = 2^17, r = 8, p = 1), below the reader
   limits. `ConfigOptions` is a typed init API; the on-disk config keeps its JSON format.
-  hodd preserves the `append_only` config field as metadata and ignores it when deciding
-  which writes to allow; append-only protection depends on the backend (for example
-  rest-server with `--append-only`). Local content-addressed writes publish without
-  replacing existing files: an identical regular file under the expected name makes a
-  retry succeed, a conflicting occupant returns FILE_EXISTS; explicit config updates
-  still support replacement.
+  Append-only protection depends on the backend (for example rest-server with
+  `--append-only`), not on any config field. Local content-addressed writes publish
+  without replacing existing files: an identical regular file under the expected name
+  makes a retry succeed, a conflicting occupant returns FILE_EXISTS.
 - `Repository::open_with_read_warnings` takes a per-open, thread-safe `ReadWarningSink`.
   Successful fallback to another indexed pack copy or from an unusable cached copy to
   the store sends a warning to that sink. A configured cache that fails to initialize
@@ -315,9 +319,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   only the scan used.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality; `BlobLocation::data_length` uses the shared `OVERHEAD` constant.
-- `PackSizer` computes target pack sizes with saturating `u64` arithmetic. Its
-  `PackSizeLimit` caps the target before narrowing to `u32` and defines the default
-  ceiling for both tree and data packs.
+- `PackSizer` computes target pack sizes with saturating `u64` arithmetic, capped at the
+  `PackSizing` limit before narrowing to `u32`. The config parse resolves that limit once:
+  the stored limit, lowered to `PACK_TARGET_CEILING` (128 MiB, restic's largest
+  `--pack-size`, where upstream allowed 4076 MiB), which is also the default. A stored
+  limit above the ceiling is a hint other tools may write, so it is lowered, not refused.
+  A pack can still exceed its target by one blob plus its header.
 - The packer's pack writer (`blob/packer.rs`) writes and indexes one pack at a time and
   stops at the first error, so no pack write starts after one failed (upstream's readahead
   stages kept writing every queued pack). Only `Packer::finalize` saves the unfinished pack: a packer dropped without
@@ -406,7 +413,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   to 3.1.0 and `rstest` to 0.29.1.
 - zstd comes from `mzstd`, a safe Rust port whose single-threaded encoder writes the
   bytes of zstd 1.6.0, instead of the `zstd` bindings to the C library. No C is compiled
-  for compression. `compression_level_range` is now defined in `backend/decrypt.rs`.
+  for compression. The parsed config carries the checked `mzstd::Level`, so writes never
+  validate a level.
   Compressor and decompressor state is reused per thread instead of built per call and
   per frame.
 - Concurrent metadata decoding has a budget: each enumeration may hold 512 MiB of

@@ -23,7 +23,6 @@ use crate::{
     error::{ErrorKind, RusticError, RusticResult},
     index::indexer::SharedIndexer,
     repofile::{
-        configfile::ConfigFile,
         indexfile::IndexPack,
         packfile::{PackHeaderLength, PackHeaderRef, PackId},
         snapshotfile::SnapshotSummary,
@@ -44,84 +43,94 @@ pub(super) mod constants {
     pub(super) const MAX_AGE: Duration = Duration::from_mins(5);
 }
 
-/// A pack target ceiling that leaves room for the last blob and pack framing.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PackSizeLimit(u32);
+/// hodd's ceiling on a pack's target size: restic's largest `--pack-size`, so no pack
+/// hodd aims for is bigger than one stock restic could be told to write. A target is not
+/// a bound on the file: a pack closes once a blob takes it past the target, so it can
+/// exceed the target by one blob plus the pack header.
+pub(crate) const PACK_TARGET_CEILING: u32 = 128 * MIB_U32;
 
-impl PackSizeLimit {
-    pub(crate) const MAX: u32 = 4076 * MIB_U32;
+/// One blob type's resolved pack sizing, parsed from the repository config.
+///
+/// A stored size limit is a hint: the effective limit is the smaller of it and
+/// [`PACK_TARGET_CEILING`], and the base is capped at that limit, so the target is the
+/// same at every repository size as capping the grown target would give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackSizing {
+    /// The target of an empty repository.
+    base: u32,
+    /// The factor multiplied by the square root of the bytes already stored.
+    grow_factor: u32,
+    /// The effective target ceiling, at most [`PACK_TARGET_CEILING`].
+    limit: u32,
+}
 
-    fn new(configured: u32) -> Self {
-        Self(configured.min(Self::MAX))
-    }
-
-    #[allow(clippy::cast_possible_truncation, reason = "the limit fits in u32")]
-    fn clamp(self, size: u64) -> u32 {
-        size.min(u64::from(self.0)) as u32
+impl PackSizing {
+    /// Resolves stored values. `field` names the config's pack fields in errors.
+    ///
+    /// # Errors
+    ///
+    /// * If the base size or the size limit is zero: every blob would close its own pack.
+    pub(crate) fn resolve(
+        base: u32,
+        grow_factor: u32,
+        limit: u32,
+        field: &'static str,
+    ) -> RusticResult<Self> {
+        if base == 0 || limit == 0 {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "The repository's `{field}` pack size and size limit must be above zero.",
+            )
+            .attach_context("field", field));
+        }
+        let limit = limit.min(PACK_TARGET_CEILING);
+        Ok(Self {
+            base: base.min(limit),
+            grow_factor,
+            limit,
+        })
     }
 }
 
 /// The pack sizer is responsible for computing the size of the pack file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackSizer {
-    /// The default size of a pack file.
-    default_size: u32,
-    /// The grow factor of a pack file.
-    grow_factor: u32,
-    /// The size limit of a pack file.
-    size_limit: PackSizeLimit,
-    /// The current size of a pack file.
+    /// The repository's sizing for this blob type.
+    sizing: PackSizing,
+    /// The bytes of this blob type already stored.
     current_size: u64,
 }
 
 impl PackSizer {
-    /// Creates a new `PackSizer` from a config file.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - The config file.
-    /// * `blob_type` - The blob type.
-    /// * `current_size` - The current size of the pack file.
-    ///
-    /// # Returns
-    ///
-    /// A new `PackSizer`.
+    /// A sizer for a repository already holding `current_size` bytes of the blob type.
     #[must_use]
-    pub fn from_config(config: &ConfigFile, blob_type: BlobType, current_size: u64) -> Self {
-        let (default_size, grow_factor, size_limit) = config.packsize(blob_type);
+    pub fn new(sizing: PackSizing, current_size: u64) -> Self {
         Self {
-            default_size,
-            grow_factor,
-            size_limit: PackSizeLimit::new(size_limit),
+            sizing,
             current_size,
         }
     }
 
     /// Computes the size of the pack file.
     #[must_use]
+    #[allow(clippy::cast_possible_truncation, reason = "at most the u32 limit")]
     pub fn pack_size(&self) -> u32 {
-        let size = if self.grow_factor == 0 {
-            u64::from(self.default_size)
-        } else {
-            self.current_size
-                .isqrt()
-                .saturating_mul(u64::from(self.grow_factor))
-                .saturating_add(u64::from(self.default_size))
-        };
-        self.size_limit.clamp(size)
+        let PackSizing {
+            base,
+            grow_factor,
+            limit,
+        } = self.sizing;
+        let size = self
+            .current_size
+            .isqrt()
+            .saturating_mul(u64::from(grow_factor))
+            .saturating_add(u64::from(base));
+        size.min(u64::from(limit)) as u32
     }
 
     /// Adds the given size to the current size.
-    ///
-    /// # Arguments
-    ///
-    /// * `added` - The size to add
-    ///
-    /// # Panics
-    ///
-    /// * With overflow checks enabled, if the cumulative size exceeds `u64::MAX`.
     pub fn add_size(&mut self, added: u32) {
-        self.current_size += u64::from(added);
+        self.current_size = self.current_size.saturating_add(u64::from(added));
     }
 }
 
@@ -1133,16 +1142,16 @@ mod tests {
 
     #[test]
     fn pack_size_clamps_before_narrowing() {
-        let mut sizer = PackSizer {
-            default_size: u32::MAX,
-            grow_factor: u32::MAX,
-            size_limit: PackSizeLimit::new(1000),
-            current_size: u64::MAX,
-        };
-        assert_eq!(sizer.pack_size(), 1000);
+        let sizing = PackSizing::resolve(u32::MAX, u32::MAX, 1000, "datapack").unwrap();
+        assert_eq!(PackSizer::new(sizing, u64::MAX).pack_size(), 1000);
 
-        sizer.size_limit = PackSizeLimit::new(u32::MAX);
-        assert_eq!(sizer.pack_size(), PackSizeLimit::MAX);
+        let sizing = PackSizing::resolve(u32::MAX, u32::MAX, u32::MAX, "datapack").unwrap();
+        assert_eq!(
+            PackSizer::new(sizing, u64::MAX).pack_size(),
+            PACK_TARGET_CEILING
+        );
+        assert!(PackSizing::resolve(0, 0, 1000, "datapack").is_err());
+        assert!(PackSizing::resolve(1000, 0, 0, "datapack").is_err());
     }
 
     /// A data packer on `store` whose packs are saved once they reach 1000 bytes.
@@ -1166,12 +1175,7 @@ mod tests {
         indexer: &TestIndexer,
         cancel: &Cancel,
     ) -> Packer {
-        let sizer = PackSizer {
-            default_size: 1000,
-            grow_factor: 0,
-            size_limit: PackSizeLimit::new(1000),
-            current_size: 0,
-        };
+        let sizer = PackSizer::new(PackSizing::resolve(1000, 0, 1000, "datapack").unwrap(), 0);
         Packer::new(
             be.clone(),
             blob_type,

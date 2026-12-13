@@ -26,7 +26,7 @@ use crate::{
     crypto::{aespoly1305::Key, hasher::hash},
     index::indexer::Indexer,
     parallelism::Parallelism,
-    repofile::{configfile::ConfigFile, snapshotfile::SnapshotFile},
+    repofile::{RepoConfig, snapshotfile::SnapshotFile},
 };
 
 use self::{fixture::Fixture, storage::Store};
@@ -300,7 +300,7 @@ type ArchiveOutcome = std::result::Result<SnapshotFile, ArchiveFailure>;
 
 struct Harness {
     store: Arc<Store>,
-    config: ConfigFile,
+    config: RepoConfig,
     backend: DecryptBackend<Key>,
     backends: RepositoryBackends,
     credentials: Credentials,
@@ -322,7 +322,7 @@ impl Harness {
         )?;
         Ok(Self {
             store,
-            config: repo.config().clone(),
+            config: *repo.config(),
             backend: repo.dbe().clone(),
             backends,
             credentials: Credentials::Masterkey(repo.master_key()),
@@ -399,7 +399,7 @@ impl Harness {
             self.backend.clone(),
             BlobType::Data,
             indexer,
-            PackSizer::from_config(&self.config, BlobType::Data, 0),
+            PackSizer::new(self.config.packs(BlobType::Data), 0),
             cancel.clone(),
         );
         let probe = Arc::<Probe>::default();

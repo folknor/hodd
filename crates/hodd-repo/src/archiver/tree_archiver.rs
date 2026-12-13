@@ -20,7 +20,7 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
-    repofile::{configfile::ConfigFile, snapshotfile::SnapshotSummary},
+    repofile::{RepoConfig, snapshotfile::SnapshotSummary},
 };
 
 // Retaining every rebuilt tree could hold all of a backup's metadata in memory.
@@ -83,13 +83,15 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         be: BE,
         index: &'a I,
         indexer: SharedIndexer<BE>,
-        config: &ConfigFile,
+        config: &RepoConfig,
         summary: SnapshotSummary,
         failures: LiveReadFailures,
         cancel: Cancel,
     ) -> Self {
-        let pack_sizer =
-            PackSizer::from_config(config, BlobType::Tree, index.total_size(BlobType::Tree));
+        let pack_sizer = PackSizer::new(
+            config.packs(BlobType::Tree),
+            index.total_size(BlobType::Tree),
+        );
         let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer, cancel);
 
         Self {

@@ -1,10 +1,11 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, ops::RangeInclusive, str::FromStr};
 
+use mzstd::Level;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::FileType,
-    blob::{BlobType, packer::PackSizeLimit},
+    blob::{BlobType, packer::PackSizing},
     chunker::{ChunkerParams, rabin::check_polynomial},
     define_new_id_struct,
     error::{ErrorKind, RusticError, RusticResult},
@@ -12,40 +13,50 @@ use crate::{
     repofile::RepoFile,
 };
 
-pub(super) mod constants {
+pub(crate) mod constants {
     use crate::units::{KIB_USIZE, MIB_U32, MIB_USIZE};
 
     /// Default Tree size
-    pub(super) const DEFAULT_TREE_SIZE: u32 = 4 * MIB_U32;
+    pub(crate) const DEFAULT_TREE_SIZE: u32 = 4 * MIB_U32;
 
     /// Default Data size
-    pub(super) const DEFAULT_DATA_SIZE: u32 = 32 * MIB_U32;
+    pub(crate) const DEFAULT_DATA_SIZE: u32 = 32 * MIB_U32;
 
     /// the default factor used for repo-size dependent pack size.
     /// 32 * sqrt(reposize in bytes) = 1 MB * sqrt(reposize in GB)
-    pub(super) const DEFAULT_GROW_FACTOR: u32 = 32;
+    pub(crate) const DEFAULT_GROW_FACTOR: u32 = 32;
 
     /// The default (average) size of a chunk = 1 MiB.
-    pub(super) const DEFAULT_CHUNK_SIZE: usize = MIB_USIZE;
+    pub(crate) const DEFAULT_CHUNK_SIZE: usize = MIB_USIZE;
     /// The default minimum size of a chunk = 512 kiB.
-    pub(super) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * KIB_USIZE;
+    pub(crate) const DEFAULT_CHUNK_MIN_SIZE: usize = 512 * KIB_USIZE;
     /// The default maximum size of a chunk = 8 MiB.
-    pub(super) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * MIB_USIZE;
+    pub(crate) const DEFAULT_CHUNK_MAX_SIZE: usize = 8 * MIB_USIZE;
 }
+
+/// The repository versions hodd opens: restic's two.
+pub(crate) const SUPPORTED_VERSIONS: RangeInclusive<u32> = 1..=2;
+
+/// The version `init` writes: the one with compression.
+pub(crate) const INIT_VERSION: u32 = 2;
 
 define_new_id_struct!(RepositoryId, "repository");
 impl_repofile!(ConfigId, FileType::Config, ConfigFile);
 
-#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[allow(
     missing_copy_implementations,
     reason = "a repository's config is handed around by reference, not copied"
 )]
-/// The config file describes all repository-wide information.
+/// The repository config as stored: the wire form, read once at open and written once
+/// at init. Nothing uses it directly; [`RepoConfig::parse`] turns it into the settings
+/// hodd works with.
 ///
-/// It is usually saved in the repository as `config`
+/// Fields restic or rustic write that hodd has no use for (`append_only`, the pack-size
+/// tolerance percents) are not kept: hodd never rewrites a config it read, and serde
+/// ignores unknown fields on read.
 pub struct ConfigFile {
-    /// Repository version. Currently 1 and 2 are supported
+    /// Repository version.
     pub version: u32,
 
     /// The [`Id`] identifying the repository
@@ -61,18 +72,18 @@ pub struct ConfigFile {
     pub chunker_polynomial: u64,
 
     /// The (average) chunk size. For `FixedSized` chunking, this is the chunk size, for Rabin chunking, this size
-    /// will be reached on average for chunks.
+    /// will be reached on average for chunks. Defaults to 1 MiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) chunk_size: Option<usize>,
 
     /// The minimum chunk size. For Rabin chunking, this defines the minimum chunk size before chunks are defined by
-    /// the Rabin fingerprint.
+    /// the Rabin fingerprint. Defaults to 512 KiB.
     /// Has no effect for `FixedSized` chunking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) chunk_min_size: Option<usize>,
 
     /// The maximum chunk size. For Rabin chunking, this defines the maximum chunk size, i.e. the size when chunks are cut
-    /// even if no cut point has been identified by the Rabin fingerprint.
+    /// even if no cut point has been identified by the Rabin fingerprint. Defaults to 8 MiB.
     /// Has no effect for `FixedSized` chunking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) chunk_max_size: Option<usize>,
@@ -84,13 +95,6 @@ pub struct ConfigFile {
     /// When using hot/cold repositories, this is only set within the hot part of the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_hot: Option<bool>,
-
-    /// Append-only marker preserved for repository config compatibility.
-    ///
-    /// hodd treats this as metadata. Append-only protection is enforced by the
-    /// backend, for example by rest-server's append-only mode.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub append_only: Option<bool>,
 
     /// Compression level
     ///
@@ -114,7 +118,7 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) treepack_growfactor: Option<u32>,
 
-    /// Maximum targeted tree pack size.
+    /// Maximum targeted tree pack size, capped at hodd's pack target ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) treepack_size_limit: Option<u32>,
 
@@ -130,73 +134,39 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) datapack_growfactor: Option<u32>,
 
-    /// maximum targeted data pack size.
+    /// Maximum targeted data pack size, capped at hodd's pack target ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) datapack_size_limit: Option<u32>,
 
-    /// Minimum pack-size tolerance preserved in repository JSON for compatibility.
-    /// hodd does not use it for pack sizing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_packsize_tolerate_percent: Option<u32>,
-
-    /// Maximum pack-size tolerance preserved in repository JSON for compatibility.
-    /// hodd does not use it for pack sizing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_packsize_tolerate_percent: Option<u32>,
-
-    /// Do an extra verification by decompressing/decrypting all data before uploading to the repository
+    /// Do an extra verification by decompressing/decrypting all data before uploading
+    /// to the repository. Defaults to true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) extra_verify: Option<bool>,
 }
 
 impl ConfigFile {
     #[must_use]
-    /// Creates a new `ConfigFile`.
-    ///
-    /// # Arguments
-    ///
-    /// * `version` - The version of the repository
-    /// * `id` - The id of the repository
-    /// * `poly` - The chunker polynomial
+    /// A config of `version` with `id` and the chunker polynomial `poly`, every other
+    /// setting left to its default.
     pub fn new(version: u32, id: RepositoryId, poly: u64) -> Self {
         Self {
             version,
             id,
+            chunker: None,
             chunker_polynomial: poly,
-            ..Self::default()
+            chunk_size: None,
+            chunk_min_size: None,
+            chunk_max_size: None,
+            is_hot: None,
+            compression: None,
+            treepack_size: None,
+            treepack_growfactor: None,
+            treepack_size_limit: None,
+            datapack_size: None,
+            datapack_growfactor: None,
+            datapack_size_limit: None,
+            extra_verify: None,
         }
-    }
-
-    /// Checks that hodd can use this config and stock restic can open it.
-    ///
-    /// `open` refuses a config failing this, and `ConfigOptions::apply` refuses to produce
-    /// one, so `init` never publishes one.
-    ///
-    /// This checks the decoded config, not Go's JSON decoding of it: a config only a key
-    /// holder can write that spells the hex with JSON escapes or repeats a field under
-    /// another letter case can still read differently in restic. No restic, rustic or hodd
-    /// writer emits either, so no wire-level parity check is kept.
-    ///
-    /// # Errors
-    ///
-    /// * If the config is the hot part of a split repository
-    /// * If the version is not 1 or 2
-    /// * If the chunker polynomial is reducible, or unusable by the Rabin chunker
-    /// * If the chunk sizes are unusable by the configured chunker
-    pub fn validate(&self) -> RusticResult<()> {
-        // first: a hot half is unusable whatever else it holds, and saying so is the
-        // useful diagnosis
-        if self.is_hot == Some(true) {
-            return Err(RusticError::new(
-                ErrorKind::Repository,
-                "This repository is the hot part of a split repository. hodd cannot open it.",
-            ));
-        }
-        _ = self.zstd()?;
-        let rabin = self.chunker() == Chunker::Rabin;
-        check_polynomial(self.chunker_polynomial, rabin)?;
-        _ = ChunkerParams::from_config(self)?;
-        Ok(())
     }
 
     /// Get the chunker polynomial
@@ -204,99 +174,131 @@ impl ConfigFile {
     pub fn poly(&self) -> u64 {
         self.chunker_polynomial
     }
+}
 
-    /// Get the compression level
+/// A repository config hodd can use, every default resolved and every value checked:
+/// the only form the rest of the crate sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepoConfig {
+    /// The id identifying the repository.
+    pub id: RepositoryId,
+    version: u32,
+    chunker: ChunkerParams,
+    compression: Option<Level>,
+    tree_packs: PackSizing,
+    data_packs: PackSizing,
+    extra_verify: bool,
+}
+
+impl RepoConfig {
+    /// The one rule for a usable config: checks that hodd can use `file` and stock restic
+    /// can open it, and resolves its settings.
+    ///
+    /// `open` parses the config it reads; `init` parses the config it built before writing
+    /// anything, so it never publishes one `open` would refuse.
+    ///
+    /// This checks the decoded config, not Go's JSON decoding of it: a config only a key
+    /// holder can write that spells the hex with JSON escapes or repeats a field under
+    /// another letter case can still read differently in restic. No restic, rustic or hodd
+    /// writer emits either, so no wire-level parity check is kept.
+    ///
+    /// A version 1 config compresses nothing whatever its `compression` field says, as
+    /// restic and rustic read it. A pack size limit above hodd's pack target ceiling is
+    /// lowered to it, not refused: the stored limit is a hint other tools may set higher.
     ///
     /// # Errors
     ///
-    /// * If the version is not supported
-    pub fn zstd(&self) -> RusticResult<Option<i32>> {
-        match (self.version, self.compression) {
-            (1, _) | (2, Some(0)) => Ok(None),
-            (2, None) => Ok(Some(0)), // use default (=0) zstd compression
-            (2, Some(c)) => Ok(Some(c)),
-            _ => Err(RusticError::new(
+    /// * If the config is the hot part of a split repository
+    /// * If the version is not 1 or 2
+    /// * If a version 2 compression level is outside what zstd accepts
+    /// * If the chunker polynomial is reducible, or unusable by the Rabin chunker
+    /// * If the chunk sizes are unusable by the configured chunker
+    /// * If a pack size or pack size limit is zero
+    pub fn parse(file: &ConfigFile) -> RusticResult<Self> {
+        // first: a hot half is unusable whatever else it holds, and saying so is the
+        // useful diagnosis
+        if file.is_hot == Some(true) {
+            return Err(RusticError::new(
+                ErrorKind::Repository,
+                "This repository is the hot part of a split repository. hodd cannot open it.",
+            ));
+        }
+        if !SUPPORTED_VERSIONS.contains(&file.version) {
+            return Err(RusticError::new(
                 ErrorKind::Unsupported,
-                "Config version `{version}` not supported. Please make sure, that you use the correct version.",
+                "Repository config version `{version}` is not supported. Supported versions are `{supported}`.",
             )
-            .attach_context("version", self.version.to_string())),
+            .attach_context("version", file.version.to_string())
+            .attach_context("supported", format!("{SUPPORTED_VERSIONS:?}")));
         }
+        let compression = match (file.version, file.compression) {
+            (1, _) | (_, Some(0)) => None,
+            (_, None) => Some(Level::DEFAULT),
+            (_, Some(level)) => Some(Level::try_from(level).map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Unsupported,
+                    "The repository's compression level `{level}` is not one zstd accepts.",
+                    err,
+                )
+                .attach_context("level", level.to_string())
+            })?),
+        };
+        check_polynomial(
+            file.chunker_polynomial,
+            file.chunker.unwrap_or_default() == Chunker::Rabin,
+        )?;
+        let chunker = ChunkerParams::from_config(file)?;
+        let tree_packs = PackSizing::resolve(
+            file.treepack_size.unwrap_or(constants::DEFAULT_TREE_SIZE),
+            file.treepack_growfactor
+                .unwrap_or(constants::DEFAULT_GROW_FACTOR),
+            file.treepack_size_limit.unwrap_or(u32::MAX),
+            "treepack",
+        )?;
+        let data_packs = PackSizing::resolve(
+            file.datapack_size.unwrap_or(constants::DEFAULT_DATA_SIZE),
+            file.datapack_growfactor
+                .unwrap_or(constants::DEFAULT_GROW_FACTOR),
+            file.datapack_size_limit.unwrap_or(u32::MAX),
+            "datapack",
+        )?;
+        Ok(Self {
+            id: file.id,
+            version: file.version,
+            chunker,
+            compression,
+            tree_packs,
+            data_packs,
+            extra_verify: file.extra_verify.unwrap_or(true),
+        })
     }
 
-    /// Whether to verify data by decompressing and decrypting it before writing. Defaults to true.
+    /// The repository version.
     #[must_use]
-    pub fn extra_verify(&self) -> bool {
-        self.extra_verify.unwrap_or(true) // default is to do the extra check
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
-    /// Get the repository's pack sizing parameters.
-    ///
-    /// The default base target is 4 MiB for tree packs and 32 MiB for data packs.
-    /// Both default to a grow factor of 32 and a target ceiling of 4076 MiB.
-    /// The pack sizer also caps explicitly configured ceilings at that maximum.
-    ///
-    /// # Arguments
-    ///
-    /// * `blob` - The blob type to get the pack size parameters for
-    ///
-    /// # Returns
-    ///
-    /// A tuple containing the pack size, the grow factor and the size limit
-    #[must_use]
-    pub fn packsize(&self, blob: BlobType) -> (u32, u32, u32) {
+    /// The chunker parameters.
+    pub(crate) fn chunker(&self) -> ChunkerParams {
+        self.chunker
+    }
+
+    /// The zstd level files and blobs are written with; `None` writes them uncompressed.
+    pub(crate) fn compression(&self) -> Option<Level> {
+        self.compression
+    }
+
+    /// Whether to decrypt and decompress every write again before it is sent.
+    pub(crate) fn extra_verify(&self) -> bool {
+        self.extra_verify
+    }
+
+    /// The pack sizing of `blob` packs.
+    pub(crate) fn packs(&self, blob: BlobType) -> PackSizing {
         match blob {
-            BlobType::Tree => (
-                self.treepack_size.unwrap_or(constants::DEFAULT_TREE_SIZE),
-                self.treepack_growfactor
-                    .unwrap_or(constants::DEFAULT_GROW_FACTOR),
-                self.treepack_size_limit.unwrap_or(PackSizeLimit::MAX),
-            ),
-            BlobType::Data => (
-                self.datapack_size.unwrap_or(constants::DEFAULT_DATA_SIZE),
-                self.datapack_growfactor
-                    .unwrap_or(constants::DEFAULT_GROW_FACTOR),
-                self.datapack_size_limit.unwrap_or(PackSizeLimit::MAX),
-            ),
-        }
-    }
-
-    /// Get the chunker. Defaults to Rabin.
-    #[must_use]
-    pub fn chunker(&self) -> Chunker {
-        self.chunker.unwrap_or_default()
-    }
-
-    /// Get the (average) chunk size. Defaults to 1 MiB.
-    #[must_use]
-    pub fn chunk_size(&self) -> usize {
-        self.chunk_size.unwrap_or(constants::DEFAULT_CHUNK_SIZE)
-    }
-    /// Get the minimum Rabin chunk size. Defaults to 512 KiB.
-    #[must_use]
-    pub fn chunk_min_size(&self) -> usize {
-        self.chunk_min_size
-            .unwrap_or(constants::DEFAULT_CHUNK_MIN_SIZE)
-    }
-
-    /// Get the maximum Rabin chunk size. Defaults to 8 MiB.
-    #[must_use]
-    pub fn chunk_max_size(&self) -> usize {
-        self.chunk_max_size
-            .unwrap_or(constants::DEFAULT_CHUNK_MAX_SIZE)
-    }
-
-    /// Determine if two [`ConfigFile`]s have compatible chunker parameters
-    #[must_use]
-    pub fn has_same_chunker(&self, other: &Self) -> bool {
-        match self.chunker() {
-            chunker if chunker != other.chunker() => false,
-            Chunker::Rabin => {
-                self.chunker_polynomial == other.chunker_polynomial
-                    && self.chunk_size() == other.chunk_size()
-                    && self.chunk_min_size() == other.chunk_min_size()
-                    && self.chunk_max_size() == other.chunk_max_size()
-            }
-            Chunker::FixedSize => self.chunk_size() == other.chunk_size(),
+            BlobType::Tree => self.tree_packs,
+            BlobType::Data => self.data_packs,
         }
     }
 }
@@ -364,7 +366,7 @@ impl FromStr for Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Id, commands::config::ConfigOptions};
+    use crate::{Id, blob::packer::PACK_TARGET_CEILING, commands::config::ConfigOptions};
 
     const POLY: u64 = 0x003D_A335_8B4D_C173;
 
@@ -408,7 +410,7 @@ mod tests {
     fn apply_refuses_a_config_open_would_refuse_and_leaves_it_alone() {
         let mut config = ConfigFile::new(2, RepositoryId::default(), 0);
         config.chunker = Some(Chunker::FixedSize);
-        config.validate().unwrap();
+        _ = RepoConfig::parse(&config).unwrap();
         let before = config.clone();
         let opts = ConfigOptions {
             set_chunker: Some(Chunker::Rabin),
@@ -416,5 +418,43 @@ mod tests {
         };
         assert!(opts.apply(&mut config).is_err());
         assert_eq!(config, before);
+    }
+
+    #[test]
+    fn init_version_is_supported() {
+        assert!(SUPPORTED_VERSIONS.contains(&INIT_VERSION));
+    }
+
+    #[test]
+    fn compression_resolves_as_restic_reads_it() {
+        let parse = |version, compression| {
+            let mut config = ConfigFile::new(version, RepositoryId::default(), POLY);
+            config.compression = compression;
+            RepoConfig::parse(&config).map(|parsed| parsed.compression())
+        };
+        assert_eq!(parse(2, None).unwrap(), Some(Level::DEFAULT));
+        assert_eq!(parse(2, Some(0)).unwrap(), None);
+        assert_eq!(parse(2, Some(-5)).unwrap(), Level::try_from(-5).ok());
+        assert!(parse(2, Some(99)).is_err());
+        assert_eq!(parse(1, None).unwrap(), None);
+        assert_eq!(parse(1, Some(5)).unwrap(), None);
+        assert!(parse(3, None).is_err());
+    }
+
+    #[test]
+    fn pack_sizing_is_checked_and_capped_at_parse() {
+        let mut config = ConfigFile::new(2, RepositoryId::default(), POLY);
+        config.datapack_size_limit = Some(u32::MAX);
+        config.datapack_size = Some(u32::MAX);
+        let parsed = RepoConfig::parse(&config).unwrap();
+        assert_eq!(
+            parsed.packs(BlobType::Data),
+            PackSizing::resolve(PACK_TARGET_CEILING, 32, PACK_TARGET_CEILING, "datapack").unwrap()
+        );
+        config.treepack_size = Some(0);
+        assert!(RepoConfig::parse(&config).is_err());
+        config.treepack_size = None;
+        config.datapack_size_limit = Some(0);
+        assert!(RepoConfig::parse(&config).is_err());
     }
 }
