@@ -55,6 +55,40 @@ impl RepoLocation {
         Ok(Self::Local(local_path(location)?.into()))
     }
 
+    /// Whether two locations name the same endpoint: REST by scheme, host, effective port
+    /// and path with the trailing slash the backend adds (userinfo, query and fragment
+    /// ignored, nothing decoded); local by normalized path, or by the resolved directory when
+    /// both exist. Endpoints that differ but reach the same storage are not detected.
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rest(a), Self::Rest(b)) => {
+                let path = |u: &Url| {
+                    let p = u.path();
+                    if p.ends_with('/') {
+                        p.to_owned()
+                    } else {
+                        format!("{p}/")
+                    }
+                };
+                a.scheme() == b.scheme()
+                    && a.host_str().map(str::to_ascii_lowercase)
+                        == b.host_str().map(str::to_ascii_lowercase)
+                    && a.port_or_known_default() == b.port_or_known_default()
+                    && path(a) == path(b)
+            }
+            (Self::Local(a), Self::Local(b)) => {
+                // Lexical normalization only decides the comparison, conservatively; the
+                // backend still opens the path as written.
+                crate::state::normalize(a) == crate::state::normalize(b)
+                    || matches!(
+                        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                        (Ok(a), Ok(b)) if a == b
+                    )
+            }
+            _ => false,
+        }
+    }
+
     pub fn backends(&self, options: &BackendOptions) -> Result<RepositoryBackends> {
         self.backends_with_read_warnings(options, None, None)
     }

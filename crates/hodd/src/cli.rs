@@ -87,6 +87,32 @@ pub enum Command {
         /// Print the Application event log source name on a single line.
         #[arg(long, conflicts_with_all = ["test_paths", "task_time_limit"])]
         event_source: bool,
+        /// Print every effective value and the state layout as one JSON document, for
+        /// scripts. Warnings stay on stderr.
+        #[arg(long, conflicts_with_all = ["test_paths", "task_time_limit", "event_source"])]
+        json: bool,
+    },
+    /// Write a test config derived from the production config: another repository, the
+    /// output's directory as state directory, no hooks, no maintenance window, no event log.
+    DeriveTestConfig {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Where to write the test config. Its directory must be empty or absent; it
+        /// becomes the test's state directory and holds the test password file.
+        #[arg(long)]
+        output: PathBuf,
+        /// The test repository. Refused if it is the production repository's endpoint.
+        #[arg(long)]
+        repository_url: String,
+        /// Replace the backup roots; the production excludes are then dropped.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Add an exclude glob, for example the test's own private files.
+        #[arg(long = "extra-exclude")]
+        extra_excludes: Vec<String>,
+        /// Replace the VSS mode.
+        #[arg(long, value_enum)]
+        vss: Option<crate::config::VssMode>,
     },
     /// Create and abort a VSS snapshot set and print writers.
     VssTest {

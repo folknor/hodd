@@ -73,6 +73,7 @@ $h = 'C:\Program Files\hodd\hodd.exe'; $c = 'C:\ProgramData\hodd\hodd.toml'
 & $h password set --config $c       # prompts; writes the DPAPI password file
 & $h init --config $c               # creates the repository, once per server
 & $h check-config --config $c       # config, host, roots, password, compiled excludes
+& $h check-config --config $c --json   # every effective value and the state paths
 & $h check-config --config $c 'C:\some\path'   # is this path excluded?
 & $h vss-test --config $c           # create and abort a shadow copy, list VSS writers
 & $h backup --config $c --dry-run   # read everything, write nothing
@@ -165,10 +166,17 @@ freeze I/O.
 
 The backup steps use an initialized, dedicated test repository and a separate
 state directory. Create it once with stock restic, e.g.
-`restic -r rest:https://nas.example.net/hodd-smoke/ --password-file C:\Secure\hodd-smoke-password.txt init`. DryRun and FullBackup use the production backup roots and
-excludes from the standard `[backup]` and `[exclude]` tables, with smoke scratch
-files and the test password file excluded. The generated test configs omit
-hooks and the maintenance window. The small backup creates a fixture in the
+`restic -r rest:https://nas.example.net/hodd-smoke/ --password-file C:\Secure\hodd-smoke-password.txt init`. The test configs come from
+`hodd derive-test-config`, which reads the production config through hodd's own
+parser and keeps its roots, excludes, host, repository options and durations. It
+swaps in the test repository, a fresh state directory and the test password, and drops
+hooks, the maintenance window and the event log. It refuses a test URL that names the
+production endpoint. Another name for the same server is not caught, so the test
+repository must be a dedicated one. DryRun and FullBackup add the smoke scratch files and
+the test password file to the excludes. SmallBackup replaces the roots with the fixture,
+drops the production excludes and requires VSS. Scripts read config facts and state paths
+from `hodd check-config --json`, never from the TOML or the human report. The small
+backup creates a fixture in the
 scratch directory by default. To resume at Restore in a later invocation, pass
 `-TestFolder` with the original fixture and `-Snapshot` with its snapshot ID.
 The zip, scratch files, and restore remain under the printed run directory.

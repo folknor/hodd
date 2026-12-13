@@ -88,6 +88,20 @@ fn minutes(s: &str) -> Result<u32> {
     Ok(h * 60 + m)
 }
 
+/// The canonical `HH:MM-HH:MM` spelling, which [`TimeWindow::parse`] reads back.
+impl std::fmt::Display for TimeWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start / 60,
+            self.start % 60,
+            self.end / 60,
+            self.end % 60
+        )
+    }
+}
+
 impl TimeWindow {
     pub fn parse(s: &str) -> Result<Self> {
         let (a, b) = s

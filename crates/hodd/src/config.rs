@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hodd_source::{ExcludeRules, ValidatedExcludes, parse_roots};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::hooks::HookCommand;
 use crate::protocol::tags::{RUN_TAG_PREFIX, run_id_of};
@@ -41,7 +41,7 @@ struct ConfigVersion {
     version: Option<toml::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawConfig {
     version: i64,
@@ -55,7 +55,7 @@ struct RawConfig {
     status: StatusConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RepositoryConfig<O = BackendOptions> {
     /// `rest:https://...` or a local path (tests).
@@ -115,7 +115,7 @@ fn resolve_backend_options(location: &RepoLocation, table: toml::Table) -> Resul
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PasswordFormat {
     /// DPAPI machine-scope blob (Windows).
@@ -126,7 +126,7 @@ pub enum PasswordFormat {
     Plain,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum VssMode {
     #[default]
@@ -137,14 +137,14 @@ pub enum VssMode {
 
 /// `strict` | `lenient` | `["SqlServerWriter", ...]`, mapped to `hodd_vss::WriterPolicy`
 /// by `vss::writer_policy`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum VssWriters {
     Named(WriterPreset),
     List(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WriterPreset {
     Strict,
@@ -157,7 +157,7 @@ impl Default for VssWriters {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BackupConfig {
     /// Backup roots. See hodd_source::parse_roots for syntax and overlap checks.
@@ -169,19 +169,22 @@ pub struct BackupConfig {
     /// Run budget for deadline-aware work, including hooks and VSS cleanup.
     #[serde(
         default = "d_max_runtime",
-        deserialize_with = "deserialize_positive_duration"
+        deserialize_with = "deserialize_positive_duration",
+        serialize_with = "serialize_duration"
     )]
     pub max_runtime: Duration,
     /// Portion of max-runtime reserved for cleanup after the worker stops.
     #[serde(
         default = "d_cleanup_budget",
-        deserialize_with = "deserialize_positive_duration"
+        deserialize_with = "deserialize_positive_duration",
+        serialize_with = "serialize_duration"
     )]
     pub cleanup_budget: Duration,
     /// Maximum wait for VSS completion or abort, also bounded by the run deadline.
     #[serde(
         default = "d_vss_cleanup",
-        deserialize_with = "deserialize_positive_duration"
+        deserialize_with = "deserialize_positive_duration",
+        serialize_with = "serialize_duration"
     )]
     pub vss_cleanup_timeout: Duration,
     /// Daily maintenance window in the system time zone, checked even on manual runs.
@@ -201,7 +204,7 @@ fn d_vss_cleanup() -> Duration {
     Duration::from_secs(5 * 60)
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ExcludeConfig {
     #[serde(default)]
@@ -213,7 +216,7 @@ pub struct ExcludeConfig {
     pub larger_than: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookWhen {
     BeforeSnapshot,
@@ -221,7 +224,7 @@ pub enum HookWhen {
     AlwaysAfter,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OnFailure {
     #[default]
@@ -229,16 +232,20 @@ pub enum OnFailure {
     Warn,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HookConfig {
     pub name: String,
     pub when: HookWhen,
     /// argv, never a shell string.
     pub command: Vec<String>,
+    /// A cap, not a promise: the time actually left is decided at spawn (the soft
+    /// deadline before the snapshot, max-runtime after it), so a timeout longer than
+    /// max-runtime is valid and simply never reached.
     #[serde(
         default = "d_hook_timeout",
-        deserialize_with = "deserialize_positive_duration"
+        deserialize_with = "deserialize_positive_duration",
+        serialize_with = "serialize_duration"
     )]
     pub timeout: Duration,
     #[serde(default)]
@@ -252,7 +259,7 @@ fn d_hook_timeout() -> Duration {
     Duration::from_secs(3600)
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StatusConfig {
     /// Defaults to `<state-dir>/status.json`. Configs targeting the same status file
@@ -313,33 +320,14 @@ impl Config {
     }
 
     pub fn parse(text: &str, path: &Path) -> Result<Self> {
-        let path = std::path::absolute(path)
-            .with_context(|| format!("resolving config {}", path.display()))?;
+        let path = absolute_config_path(path)?;
+        Self::from_raw(read_raw(text, &path)?, path)
+    }
+
+    fn from_raw(mut raw: RawConfig, path: PathBuf) -> Result<Self> {
         let config_dir = path
             .parent()
             .context("config path has no parent directory")?;
-        let parse_context = || format!("parsing config {}", path.display());
-        // Read the version before applying this release's schema. Parse from the original
-        // text again after the gate so schema errors retain their source locations.
-        let header: ConfigVersion = toml::from_str(text).with_context(parse_context)?;
-        let Some(version) = header.version else {
-            bail!(
-                "config {} is missing a top-level version; add `version = {}` before any table",
-                path.display(),
-                SUPPORTED_VERSIONS[0]
-            );
-        };
-        if !version
-            .as_integer()
-            .is_some_and(|v| SUPPORTED_VERSIONS.contains(&v))
-        {
-            let supported = SUPPORTED_VERSIONS.map(|v| v.to_string()).join(", ");
-            bail!(
-                "config {} was written for a different hodd: unsupported version {version}; this hodd supports config versions: {supported}",
-                path.display()
-            );
-        }
-        let mut raw: RawConfig = toml::from_str(text).with_context(parse_context)?;
         let roots = parse_roots(&raw.backup.paths).context("[backup] paths")?;
         let max_runtime = raw.backup.max_runtime;
         let cleanup_budget = raw.backup.cleanup_budget;
@@ -348,8 +336,14 @@ impl Config {
         }
         // The VSS timeout caps one wait. Actual release time and worker reap time
         // determine the remaining after-hook budget, regardless of the two configured caps.
+        // It is deliberately not compared with cleanup-budget: that budget only moves the
+        // soft deadline earlier, and completion and abort share one release path whose wait
+        // is clamped to what is left of max-runtime. An early finish leaves more than the
+        // budget, a late worker reap less, so neither ordering of the two is wrong.
         let vss_cleanup_timeout = raw.backup.vss_cleanup_timeout;
-        // Writer names and class IDs are checked against the live VSS inventory.
+        // Writer names and class IDs are checked against the live VSS inventory, which
+        // only a VSS session on the backup host can read: `vss-test` is that probe, and
+        // check-config does not open one.
         if let VssWriters::List(names) = &raw.backup.vss_writers
             && names.iter().any(|name| name.trim().is_empty())
         {
@@ -379,6 +373,11 @@ impl Config {
         };
         let excludes = ValidatedExcludes::try_from(excludes).context("[exclude]")?;
         for t in &raw.backup.tags {
+            // Tags are stored literally, so a padded tag is kept as written; only one
+            // with no text is refused.
+            if t.trim().is_empty() {
+                bail!("tags must not be empty or blank");
+            }
             if t.contains(',') || run_id_of(t).is_some() {
                 bail!("tag `{t}`: no commas, and `{RUN_TAG_PREFIX}` is reserved");
             }
@@ -428,6 +427,10 @@ impl Config {
             let executable = Path::new(program);
             // Bare program names use the platform's executable search. Files may be
             // provisioned by the time a hook runs, and spawn failures follow on-failure.
+            // Whether the program exists is decided at spawn and nowhere earlier: Windows
+            // may pick an `.exe` sibling of the named path, and the task account's view of
+            // the filesystem and search path is not the caller's, so a load-time or
+            // check-config probe would answer a different question.
             let program = if !executable.is_absolute()
                 && (!matches!(executable.components().next(), Some(Component::Normal(_)))
                     || program.contains(['/', '\\']))
@@ -512,11 +515,20 @@ impl Config {
         } = raw.repository;
         let options = resolve_backend_options(&repository_location, options)
             .context("[repository.options]")?;
-        if configured_host
-            .as_ref()
-            .is_some_and(|h| h.trim().is_empty())
-        {
-            bail!("[repository] host: must not be empty; omit it to use the machine's host name");
+        if let Some(host) = &configured_host {
+            let canonical = canonical_host(host);
+            if canonical.is_empty() {
+                bail!(
+                    "[repository] host: must not be empty; omit it to use the machine's host name"
+                );
+            }
+            // The host selects the parent chain, so it is refused rather than folded: a
+            // silent fold could pick up a lineage another spelling already started.
+            if *host != canonical {
+                bail!(
+                    "[repository] host `{host}`: write it as `{canonical}` (trimmed, lower-case, like the machine-name default)"
+                );
+            }
         }
         Ok(Self {
             path,
@@ -574,12 +586,162 @@ impl Config {
         }
         let name =
             crate::platform::machine_host_name().context("reading the machine's host name")?;
-        let name = name.trim().to_lowercase();
+        let name = canonical_host(&name);
         if name.is_empty() {
             bail!("the machine's host name is empty; set [repository] host");
         }
         Ok(name)
     }
+}
+
+fn absolute_config_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("resolving config {}", path.display()))
+}
+
+/// The version gate, then this release's schema.
+fn read_raw(text: &str, path: &Path) -> Result<RawConfig> {
+    let parse_context = || format!("parsing config {}", path.display());
+    // Read the version before applying this release's schema. Parse from the original
+    // text again after the gate so schema errors retain their source locations.
+    let header: ConfigVersion = toml::from_str(text).with_context(parse_context)?;
+    let Some(version) = header.version else {
+        bail!(
+            "config {} is missing a top-level version; add `version = {}` before any table",
+            path.display(),
+            SUPPORTED_VERSIONS[0]
+        );
+    };
+    if !version
+        .as_integer()
+        .is_some_and(|v| SUPPORTED_VERSIONS.contains(&v))
+    {
+        let supported = SUPPORTED_VERSIONS.map(|v| v.to_string()).join(", ");
+        bail!(
+            "config {} was written for a different hodd: unsupported version {version}; this hodd supports config versions: {supported}",
+            path.display()
+        );
+    }
+    toml::from_str(text).with_context(parse_context)
+}
+
+/// The one spelling of a snapshot host: trimmed and lower-case. The machine-name default
+/// is folded into it; a configured host must already be in it.
+fn canonical_host(host: &str) -> String {
+    host.trim().to_lowercase()
+}
+
+/// The repository password file of a derived test config, beside it. The name says
+/// nothing about the format, which the test config inherits from production.
+pub const TEST_PASSWORD_FILE: &str = "repository-password";
+
+/// What a test config changes about the production one it is derived from.
+pub struct TestProfile {
+    /// The test repository. It must not be the production repository's endpoint.
+    pub repository_url: String,
+    /// Replacement backup roots. When set, the production `[exclude]` table is dropped
+    /// whole before `extra_excludes` are added: its rules were written for other roots.
+    pub paths: Vec<String>,
+    /// Globs added to the test config's excludes, for the test's own private inputs.
+    pub extra_excludes: Vec<String>,
+    /// Replacement VSS mode, for a test that must prove a shadow copy whatever
+    /// production allows.
+    pub vss: Option<VssMode>,
+}
+
+/// Derives a test config from the production config `text` read from `source`, to be
+/// written at `output`. The production config is validated first, from the same text.
+/// The test config keeps the production roots (unless replaced), excludes, host,
+/// repository options, tags, durations and VSS policy, and changes only what a test run
+/// must not share with production: the repository, its password file (named
+/// [`TEST_PASSWORD_FILE`] beside the output), the state directory (the output's
+/// directory), the status file (its default in that directory). It drops every hook, the
+/// maintenance window and the event log entry. The result is parsed again as the config
+/// at `output`, so a key this release no longer accepts fails here.
+///
+/// The repository guard is endpoint equality: the same REST scheme, host, port and path
+/// as the backend normalizes them, or the same local directory. A different endpoint
+/// that reaches the same storage (a DNS alias, a proxy, a local directory also served
+/// over REST) is not detected; a dedicated test repository remains the caller's
+/// precondition.
+pub fn derive_test_config(
+    text: &str,
+    source: &Path,
+    output: &Path,
+    profile: &TestProfile,
+) -> Result<String> {
+    let source = absolute_config_path(source)?;
+    let output = absolute_config_path(output)?;
+    let mut raw = read_raw(text, &source)?;
+    let production =
+        Config::from_raw(raw.clone(), source.clone()).context("the production config")?;
+
+    let test_location =
+        RepoLocation::parse(&profile.repository_url).context("the test repository URL")?;
+    let same_backend = matches!(
+        (&test_location, &production.repository_location),
+        (RepoLocation::Rest(_), RepoLocation::Rest(_))
+            | (RepoLocation::Local(_), RepoLocation::Local(_))
+    );
+    if !same_backend && !raw.repository.options.is_empty() {
+        bail!(
+            "the production [repository.options] belong to another backend type than the test repository's; use a test repository of the same type"
+        );
+    }
+    raw.repository.url = profile.repository_url.clone();
+    raw.repository.password_file = PathBuf::from(TEST_PASSWORD_FILE);
+    raw.backup.state_dir = Some(PathBuf::from("."));
+    raw.backup.no_start_after = None;
+    if let Some(vss) = profile.vss {
+        raw.backup.vss = vss;
+    }
+    if !profile.paths.is_empty() {
+        raw.backup.paths = profile.paths.clone();
+        raw.exclude = ExcludeConfig::default();
+    }
+    let mut globs = profile.extra_excludes.clone();
+    globs.append(&mut raw.exclude.globs);
+    raw.exclude.globs = globs;
+    raw.hooks.clear();
+    raw.status = StatusConfig::default();
+
+    let derived_text = toml::to_string(&raw).context("writing the test config")?;
+    let derived = Config::parse(&derived_text, &output).context("the derived test config")?;
+    let output_dir = output
+        .parent()
+        .context("test config path has no parent directory")?;
+    // The edits above name keys by field, so these hold unless the schema itself moved.
+    if derived.state.path() != state::normalize(output_dir)
+        || !derived.hooks.is_empty()
+        || derived.no_start_after.is_some()
+        || derived.event_log
+        || derived.status_override.is_some()
+    {
+        bail!("the derived test config does not have the test profile's shape");
+    }
+    if derived.state == production.state {
+        bail!(
+            "the test config would share the production state directory {}",
+            production.state.path().display()
+        );
+    }
+    if derived
+        .repository_location
+        .same_endpoint(&production.repository_location)
+    {
+        bail!("the test repository is the production repository's endpoint");
+    }
+    Ok(format!(
+        "# Derived by `hodd derive-test-config` from {}. Do not edit; derive it again.\n{derived_text}",
+        source.display()
+    ))
+}
+
+fn serialize_duration<S: Serializer>(
+    duration: &Duration,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // Durations are whole seconds (`parse_duration`), so this reads back unchanged.
+    serializer.serialize_str(&format!("{}s", duration.as_secs()))
 }
 
 /// Resolve a configured file or directory against the config directory.
@@ -950,5 +1112,133 @@ paths = ['C:\']
             "zero timeout"
         );
         Ok(())
+    }
+
+    #[test]
+    fn host_must_be_canonical_and_tags_nonblank() {
+        for host in ["DB", "db ", " db"] {
+            let text = EXAMPLE.replace(r#"host = "db""#, &format!(r#"host = "{host}""#));
+            let Err(error) = Config::parse(&text, Path::new("x.toml")) else {
+                panic!("accepted host `{host}`");
+            };
+            assert!(
+                format!("{error:#}").contains("write it as `db`"),
+                "{error:#}"
+            );
+        }
+        for tags in [r#"tags = [""]"#, r#"tags = [" "]"#] {
+            let text = EXAMPLE.replace(r#"tags = ["site"]"#, tags);
+            assert!(Config::parse(&text, Path::new("x.toml")).is_err(), "{tags}");
+        }
+    }
+
+    fn profile(url: &str) -> TestProfile {
+        TestProfile {
+            repository_url: url.into(),
+            paths: Vec::new(),
+            extra_excludes: vec!["/private/**".into()],
+            vss: None,
+        }
+    }
+
+    #[test]
+    fn derived_test_config_keeps_production_policy_and_drops_shared_state() -> Result<()> {
+        let source = Path::new("prod/hodd.toml");
+        let output = Path::new("smoke/run/smoke.toml");
+        let production = format!("{EXAMPLE}\n[repository.options]\ntimeout = '1m30s'\n");
+        let text = derive_test_config(
+            &production,
+            source,
+            output,
+            &profile("rest:https://speilegg.example.ts.net:8000/smoke/"),
+        )?;
+        let derived = Config::parse(&text, output)?;
+        let original = Config::parse(&production, source)?;
+        assert_eq!(derived.repository.host.as_deref(), Some("db"));
+        assert!(matches!(
+            derived.repository.options,
+            BackendOptions::Rest(RestOptions { timeout, .. }) if timeout == Duration::from_secs(90)
+        ));
+        assert_eq!(derived.roots, original.roots);
+        assert_eq!(derived.tags, original.tags);
+        assert_eq!(derived.max_runtime, original.max_runtime);
+        assert_eq!(derived.vss_writers, original.vss_writers);
+        assert!(derived.hooks.is_empty());
+        assert!(derived.no_start_after.is_none());
+        assert!(!derived.event_log);
+        assert!(derived.status_override.is_none());
+        let dir = std::path::absolute("smoke/run")?;
+        assert_eq!(derived.state.path(), dir);
+        assert_eq!(
+            derived.repository.password_file,
+            dir.join(TEST_PASSWORD_FILE)
+        );
+        let set = hodd_source::ExcludeSet::compile(derived.excludes.rules())?;
+        assert!(set.patterns().iter().any(|(_, g)| g == "/private/**"));
+        assert_eq!(
+            set.patterns().len(),
+            hodd_source::ExcludeSet::compile(original.excludes.rules())?
+                .patterns()
+                .len()
+                + 1
+        );
+
+        // Replacing the roots drops the production excludes whole.
+        let small = derive_test_config(
+            &production,
+            source,
+            output,
+            &TestProfile {
+                paths: vec![r"C:\fixture".into()],
+                vss: Some(VssMode::Off),
+                ..profile("rest:https://speilegg.example.ts.net:8000/smoke/")
+            },
+        )?;
+        let small = Config::parse(&small, output)?;
+        assert_eq!(small.roots.len(), 1);
+        assert_eq!(small.vss, VssMode::Off);
+        assert!(small.excludes.rules().presets.is_empty());
+        assert!(small.excludes.rules().larger_than.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn derived_test_config_refuses_the_production_endpoint() {
+        let source = Path::new("prod/hodd.toml");
+        let output = Path::new("smoke/run/smoke.toml");
+        for url in [
+            "rest:https://speilegg.example.ts.net:8000/db/",
+            "rest:https://SPEILEGG.example.ts.net:8000/db",
+            "rest:https://user:pw@speilegg.example.ts.net:8000/db/?x=1",
+        ] {
+            let Err(error) = derive_test_config(EXAMPLE, source, output, &profile(url)) else {
+                panic!("derived a test config for the production endpoint {url}");
+            };
+            assert!(format!("{error:#}").contains("production"), "{error:#}");
+        }
+        // Another port or path is another endpoint.
+        for url in [
+            "rest:https://speilegg.example.ts.net:8001/db/",
+            "rest:https://speilegg.example.ts.net:8000/db//",
+        ] {
+            assert!(
+                derive_test_config(EXAMPLE, source, output, &profile(url)).is_ok(),
+                "{url}"
+            );
+        }
+        let local = EXAMPLE.replace(
+            "rest:https://speilegg.example.ts.net:8000/db/",
+            "local:repo",
+        );
+        assert!(
+            derive_test_config(&local, source, output, &profile("local:../../prod/repo")).is_err()
+        );
+        // Options written for one backend type cannot follow the repository to another.
+        let with_options = format!("{EXAMPLE}\n[repository.options]\nretry = 'off'\n");
+        let Err(error) = derive_test_config(&with_options, source, output, &profile("local:other"))
+        else {
+            panic!("carried REST options to a local repository");
+        };
+        assert!(format!("{error:#}").contains("backend type"), "{error:#}");
     }
 }

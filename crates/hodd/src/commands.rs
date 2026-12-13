@@ -4,6 +4,7 @@
 // The password prompt owns its interactive stderr exchange.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod config_json;
 mod report;
 
 use std::fs::File;
@@ -60,15 +61,35 @@ pub fn dispatch(cli: Cli) -> Exit {
             task_time_limit,
             task_max_runtime,
             event_source,
+            json,
         } => {
             if event_source {
                 check_config(&config.config, &[], Report::EventSource, None)
+            } else if json {
+                check_config(&config.config, &[], Report::Json, None)
             } else if task_time_limit {
                 check_config(&config.config, &[], Report::TaskTimeLimit, task_max_runtime)
             } else {
                 check_config(&config.config, &test_paths, Report::Config, None)
             }
         }
+        Command::DeriveTestConfig {
+            config,
+            output,
+            repository_url,
+            paths,
+            extra_excludes,
+            vss,
+        } => derive_test_config(
+            &config.config,
+            &output,
+            &crate::config::TestProfile {
+                repository_url,
+                paths,
+                extra_excludes,
+                vss,
+            },
+        ),
         Command::VssTest { config } => vss_test(&config.config),
     };
     match r {
@@ -259,23 +280,29 @@ enum Report {
     TaskTimeLimit,
     /// One line: the event log source name.
     EventSource,
+    /// One JSON document: every effective value and the state layout.
+    Json,
 }
 
 /// Validates configuration and reads the password file under the calling account
 /// without decrypting it. The human report expands host-rooted exclusions without the
 /// FilesNotToBackup registry rules and shows hook programs and argument counts.
-/// Script reports emit one value for the task time limit or event source.
+/// Script reports emit one value for the task time limit or event source, or the JSON
+/// document of every effective value and state path. It opens no repository connection,
+/// so the TLS trust the task account will see is proven only by something run under that
+/// account against the repository (`snapshots` as SYSTEM, or the first backup).
 fn check_config(
     path: &Path,
     tests: &[String],
     output: Report,
     task_max_runtime: Option<Duration>,
 ) -> Result<Exit> {
-    // Machine-readable output stays a single line: no exclude warnings.
-    let machine_output = output != Report::Config;
+    // Single-value output gets no exclude warnings; JSON's go to stderr like the report's.
+    let machine_output = matches!(output, Report::TaskTimeLimit | Report::EventSource);
     let cfg = Config::load(path)?;
     let host = cfg.snapshot_host()?;
     let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
+    check_state_shape(&cfg)?;
     let password_file = &cfg.repository.password_file;
     File::open(password_file)
         .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
@@ -303,7 +330,54 @@ fn check_config(
         Report::Config => report::check_config(&cfg, &host, &roots, &set, tests)?,
         Report::TaskTimeLimit => report::task_time_limit(task_runtime)?,
         Report::EventSource => report::event_source()?,
+        Report::Json => config_json::print(&cfg, &host, &roots, &set)?,
     }
+    Ok(Exit::Ok)
+}
+
+/// Shape errors in the state layout that no account could get past: the state directory
+/// existing as something other than a directory, or the status file as a directory.
+/// Writability is not probed: check-config runs as the caller, not the task account, and
+/// a probe would write into the production state directory.
+fn check_state_shape(cfg: &Config) -> Result<()> {
+    let state = cfg.state.path();
+    if state.exists() && !state.is_dir() {
+        bail!("state directory {} is not a directory", state.display());
+    }
+    let status = cfg.status_file(&cfg.state);
+    if status.is_dir() {
+        bail!("status file {} is a directory", status.display());
+    }
+    Ok(())
+}
+
+/// Writes the test config `derive_test_config` makes from the production config. The
+/// output's directory must be empty or absent, so a test never inherits state or a
+/// password file it did not create.
+fn derive_test_config(
+    path: &Path,
+    output: &Path,
+    profile: &crate::config::TestProfile,
+) -> Result<Exit> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config {}", path.display()))?;
+    let derived = crate::config::derive_test_config(&text, path, output, profile)?;
+    let dir = std::path::absolute(output)?
+        .parent()
+        .context("test config path has no parent directory")?
+        .to_path_buf();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    if std::fs::read_dir(&dir)?.next().is_some() {
+        bail!(
+            "{} is not empty; derive a test config into a fresh directory",
+            dir.display()
+        );
+    }
+    let mut file =
+        File::create_new(output).with_context(|| format!("creating {}", output.display()))?;
+    io::Write::write_all(&mut file, derived.as_bytes())?;
+    file.sync_all()?;
+    log::info!("wrote {}", output.display());
     Ok(Exit::Ok)
 }
 
@@ -330,7 +404,12 @@ mod tests {
             ),
         )?;
 
-        for output in [Report::Config, Report::TaskTimeLimit, Report::EventSource] {
+        for output in [
+            Report::Config,
+            Report::TaskTimeLimit,
+            Report::EventSource,
+            Report::Json,
+        ] {
             let Err(error) = check_config(&path, &[], output, None) else {
                 panic!("check-config accepted overlapping roots");
             };

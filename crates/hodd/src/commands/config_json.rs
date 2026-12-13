@@ -1,0 +1,176 @@
+//! `check-config --json`: the validated config's effective values and the state layout,
+//! as one document scripts read by field instead of restating names or scraping the
+//! human report. Field names are this document's contract; the human report is not one.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use hodd_source::ExcludeSet;
+use serde::Serialize;
+
+use crate::config::{Config, OnFailure, PasswordFormat, VssMode, VssWriters};
+use crate::repo::{BackendOptions, RepoLocation};
+
+#[derive(Serialize)]
+struct Document<'a> {
+    config: &'a Path,
+    version: i64,
+    /// The resolved snapshot host: configured, or the machine's name.
+    host: &'a str,
+    /// Best-effort on-disk spelling, as a backup on this host would record them. A root
+    /// whose alias check could not complete is still listed, with a warning on stderr.
+    roots: &'a [PathBuf],
+    repository: Repository<'a>,
+    /// Every path in the configured state directory, from the state layout's owner.
+    state: State,
+    backup: Backup<'a>,
+    /// Preflight excludes: host-rooted presets resolved for this host, without the
+    /// FilesNotToBackup registry rules a backup adds.
+    excludes: Excludes<'a>,
+    hooks: Vec<Hook<'a>>,
+    event_log: EventLog,
+    /// The scheduled task's execution time limit in minutes for the configured
+    /// max-runtime (`--task-time-limit` takes an override; this does not).
+    task_time_limit_minutes: u64,
+}
+
+#[derive(Serialize)]
+struct Repository<'a> {
+    /// `rest:` URLs without userinfo, query or fragment; local repositories as resolved.
+    url: String,
+    password_file: &'a Path,
+    password_format: PasswordFormat,
+    options: &'a BackendOptions,
+}
+
+#[derive(Serialize)]
+struct State {
+    dir: PathBuf,
+    status_file: PathBuf,
+    journal: PathBuf,
+    runs: PathBuf,
+    cache: PathBuf,
+    run_lock: PathBuf,
+}
+
+#[derive(Serialize)]
+struct Backup<'a> {
+    vss: VssMode,
+    vss_writers: &'a VssWriters,
+    max_runtime_secs: u64,
+    cleanup_budget_secs: u64,
+    vss_cleanup_timeout_secs: u64,
+    no_start_after: Option<String>,
+    tags: &'a [String],
+}
+
+#[derive(Serialize)]
+struct Excludes<'a> {
+    patterns: Vec<Pattern<'a>>,
+    if_present: &'a [String],
+    larger_than_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct Pattern<'a> {
+    glob: &'a str,
+    origin: &'a str,
+}
+
+/// Program and argument count only: arguments may carry credentials, and this output
+/// gets pasted into tickets.
+#[derive(Serialize)]
+struct Hook<'a> {
+    name: &'a str,
+    phase: &'static str,
+    program: Option<&'a str>,
+    arguments: usize,
+    timeout_secs: u64,
+    on_failure: OnFailure,
+    manifest: bool,
+}
+
+/// The Windows log the event source belongs to. `eventlog.rs` names it only in prose
+/// (it writes through the source, which `register-task.ps1` registers under this log);
+/// the constant belongs there once that module takes it.
+const EVENT_LOG: &str = "Application";
+
+#[derive(Serialize)]
+struct EventLog {
+    enabled: bool,
+    source: &'static str,
+    log: &'static str,
+}
+
+pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSet) -> Result<()> {
+    let state = &cfg.state;
+    let document = Document {
+        config: &cfg.path,
+        version: cfg.version,
+        host,
+        roots,
+        repository: Repository {
+            url: match &cfg.repository_location {
+                // Redact the inner HTTP URL: `rest:` makes the whole string an opaque URL
+                // whose path would keep the credentials.
+                RepoLocation::Rest(url) => format!("rest:{}", crate::rest::redact(url.as_str())),
+                RepoLocation::Local(dir) => format!("local:{}", dir.display()),
+            },
+            password_file: &cfg.repository.password_file,
+            password_format: cfg.repository.password_format,
+            options: &cfg.repository.options,
+        },
+        state: State {
+            dir: state.path().to_path_buf(),
+            status_file: cfg.status_file(state),
+            journal: state.journal(),
+            runs: state.runs(),
+            cache: state.cache(),
+            run_lock: state.lock_file(),
+        },
+        backup: Backup {
+            vss: cfg.vss,
+            vss_writers: &cfg.vss_writers,
+            max_runtime_secs: cfg.max_runtime.as_secs(),
+            cleanup_budget_secs: cfg.cleanup_budget.as_secs(),
+            vss_cleanup_timeout_secs: cfg.vss_cleanup_timeout.as_secs(),
+            no_start_after: cfg.no_start_after.map(|w| w.to_string()),
+            tags: &cfg.tags,
+        },
+        excludes: Excludes {
+            patterns: set
+                .patterns()
+                .iter()
+                .map(|(origin, glob)| Pattern { glob, origin })
+                .collect(),
+            if_present: set.if_present(),
+            larger_than_bytes: set.larger_than(),
+        },
+        hooks: cfg
+            .hooks
+            .iter()
+            .map(|h| {
+                let mut argv = h.command.argv();
+                Hook {
+                    name: &h.name,
+                    phase: crate::hooks::phase(h.when),
+                    program: argv.next(),
+                    arguments: argv.count(),
+                    timeout_secs: h.timeout.as_secs(),
+                    on_failure: h.on_failure,
+                    manifest: h.manifest,
+                }
+            })
+            .collect(),
+        event_log: EventLog {
+            enabled: cfg.event_log,
+            source: crate::eventlog::SOURCE,
+            log: EVENT_LOG,
+        },
+        task_time_limit_minutes: crate::supervisor::task_time_limit_minutes(cfg.max_runtime),
+    };
+    let text = serde_json::to_string_pretty(&document)?;
+    writeln!(io::stdout().lock(), "{text}")?;
+    Ok(())
+}

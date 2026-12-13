@@ -42,7 +42,7 @@ $logs = (New-Item -ItemType Directory (Join-Path $work 'logs')).FullName
 $zip = Join-Path $work 'hodd-smoke.zip'
 $taskName = "hodd smoke $([guid]::NewGuid())"
 $script:failed = $false
-$script:report = @()
+$script:facts = $null
 $script:smallSnapshot = $null
 Start-Transcript -Path (Join-Path $logs 'smoke.txt') | Out-Null
 
@@ -51,10 +51,18 @@ function Invoke-SmokeHodd([string]$Name, [string]$Configuration, [string[]]$Extr
     if ($LASTEXITCODE -ne 0) { throw "hodd $Name exited $LASTEXITCODE" }
 }
 
+# hodd's own account of a config: effective values and the state layout. Read by field;
+# never restate a state file name or parse the TOML here.
+function Get-ConfigFacts([string]$Configuration) {
+    $text = & $Exe check-config --config $Configuration --json
+    if ($LASTEXITCODE -ne 0) { throw "hodd check-config --json exited $LASTEXITCODE" }
+    ($text -join "`n") | ConvertFrom-Json
+}
+
 function Save-ConfigReport {
-    $script:report = @(& $Exe check-config --config $Config 2>&1)
-    $script:report | Out-Host
+    & $Exe check-config --config $Config 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "hodd check-config exited $LASTEXITCODE" }
+    $script:facts = Get-ConfigFacts $Config
 }
 
 function Invoke-SystemCheck {
@@ -96,7 +104,6 @@ exit $LASTEXITCODE
                 }
                 $output = @(Get-Content -LiteralPath $outputPath)
                 $output | Out-Host
-                if (-not $script:report) { $script:report = $output }
                 if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {
                     throw "SYSTEM check failed, task result $($info.LastTaskResult)"
                 }
@@ -112,44 +119,6 @@ exit $LASTEXITCODE
     }
 }
 
-function Get-TestProfile {
-    # Only project the documented table layout. Reject unfamiliar syntax instead of
-    # guessing which repository, paths or settings the original config would select.
-    $sourceText = Get-Content -LiteralPath $Config -Raw
-    if ($sourceText.Contains('"""') -or $sourceText.Contains("'''")) {
-        throw 'Test steps require a config without multiline TOML strings'
-    }
-    $headers = [regex]::Matches($sourceText, '(?m)^\s*\[+[^\r\n]*')
-    $sections = @{}
-    for ($i = 0; $i -lt $headers.Count; $i++) {
-        $header = $headers[$i]
-        $name = $header.Value.Trim() -replace '\s*#.*$', ''
-        if ($name -notin '[repository]', '[repository.options]', '[backup]', '[exclude]', '[status]', '[[hook]]') {
-            throw "Unsupported TOML table in smoke profile - $name"
-        }
-        if ($name -eq '[[hook]]') { continue }
-        $end = if ($i + 1 -lt $headers.Count) { $headers[$i + 1].Index } else { $sourceText.Length }
-        $start = $header.Index + $header.Length
-        $sections[$name] = $sourceText.Substring($start, $end - $start).Trim()
-    }
-
-    $urlLines = @($sections['[repository]'] -split '\r?\n' | Where-Object { $_ -match '^\s*url\s*=' })
-    if ($urlLines.Count -ne 1 -or $urlLines[0] -notmatch '^\s*url\s*=\s*(?:"([^"\\]*)"|''([^'']*)'')\s*(?:#.*)?$') {
-        throw 'Test steps require a simple url assignment in the [repository] table'
-    }
-    $liveUrl = $Matches[1] + $Matches[2]
-    if ($liveUrl -match '^rest:https?://') {
-        $liveUri = [uri]$liveUrl.Substring(5)
-        $testUri = [uri]$TestRepositoryUrl.Substring(5)
-        if ($liveUri.IdnHost -eq $testUri.IdnHost -and $liveUri.Port -eq $testUri.Port -and
-            $liveUri.AbsolutePath.TrimEnd('/') -eq $testUri.AbsolutePath.TrimEnd('/')) {
-            throw 'The supplied test repository matches the production endpoint'
-        }
-    }
-    if (-not $sections.ContainsKey('[backup]')) { throw 'Expected a [backup] table' }
-    $sections
-}
-
 function Assert-TestRepository {
     if ($TestRepositoryUrl -notmatch '^rest:https?://[^\s''"\\]+$' -or
         -not [uri]::IsWellFormedUriString($TestRepositoryUrl.Substring(5), 'Absolute')) {
@@ -158,8 +127,6 @@ function Assert-TestRepository {
     if (-not $ResticPasswordFile -or -not (Test-Path -LiteralPath $ResticPasswordFile -PathType Leaf)) {
         throw 'Supply -ResticPasswordFile for the initialized test repository'
     }
-    if (-not $script:report) { Save-ConfigReport }
-    Get-TestProfile
 }
 
 function Get-FixturePath {
@@ -181,45 +148,26 @@ function Get-FixturePath {
     $folder
 }
 
-function New-BackupConfig([string]$Step, [hashtable]$TestSettings) {
-    $dir = (New-Item -ItemType Directory (Join-Path $work $Step)).FullName
-    $path = Join-Path $dir 'smoke.toml'
+# hodd derives the test config from the production one through its own parser: same
+# roots, excludes, host, repository options and durations; the test repository, a fresh
+# state directory, no hooks, no maintenance window, no event log. It refuses a test
+# repository at the production endpoint (a different endpoint reaching the same storage
+# is not caught, so the test repository must be a dedicated one).
+function New-BackupConfig([string]$Step) {
+    $path = Join-Path (Join-Path $work $Step) 'smoke.toml'
+    $derive = @('derive-test-config', '--config', $Config, '--output', $path,
+        '--repository-url', $TestRepositoryUrl)
     if ($Step -eq 'SmallBackup') {
-        $folder = Get-FixturePath
-        $literal = ConvertTo-Json -Compress -InputObject $folder
-        $backupSettings = "paths = [$literal]`nvss = 'required'"
-        $excludes = ''
+        $derive += @('--path', (Get-FixturePath), '--vss', 'required')
     } else {
-        $backupSettings = $TestSettings['[backup]'] -replace '(?m)^\s*(?:state-dir|no-start-after)\s*=.*$', ''
-        $excludes = [string]$TestSettings['[exclude]']
         $secret = (Get-Item -LiteralPath $ResticPasswordFile).FullName
         if ($secret -match '[\[\]*?{}\r\n]') { throw 'Use a password file path without glob characters' }
-        $privatePaths = @($work, "$work\**", $secret) | ForEach-Object {
-            ConvertTo-Json -Compress -InputObject $_.Replace('\', '/')
-        }
-        $prefix = ($privatePaths -join ', ') + ', '
-        $globs = [regex]::new('(?m)^[ \t]*globs[ \t]*=[ \t]*\[')
-        if ($globs.IsMatch($excludes)) {
-            $excludes = $globs.Replace($excludes, { param($match) $match.Value + $prefix }, 1)
-        } else {
-            $excludes = "globs = [$($privatePaths -join ', ')]`n$excludes"
+        foreach ($private in @($work, "$work\**", $secret)) {
+            $derive += @('--extra-exclude', $private.Replace('\', '/'))
         }
     }
-    @"
-version = 1
-[repository]
-url = '$TestRepositoryUrl'
-password-file = 'password.dpapi'
-password-format = "dpapi"
-[backup]
-state-dir = '.'
-$backupSettings
-[exclude]
-$excludes
-[status]
-file = 'status.json'
-event-log = false
-"@ | Set-Content -LiteralPath $path
+    & $Exe @derive 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "hodd derive-test-config exited $LASTEXITCODE" }
 
     $secretText = (Get-Content -LiteralPath $ResticPasswordFile -Raw).Trim()
     if (-not $secretText -or $secretText -match '[\r\n]') { throw 'Expected a single repository password line' }
@@ -231,9 +179,9 @@ event-log = false
 }
 
 function Invoke-TestBackup([string]$Step) {
-    $testSettings = Assert-TestRepository
-    $cfg = New-BackupConfig $Step $testSettings
-    $path = Join-Path (Split-Path $cfg) 'status.json'
+    Assert-TestRepository
+    $cfg = New-BackupConfig $Step
+    $path = (Get-ConfigFacts $cfg).state.status_file
     try {
         $extra = if ($Step -eq 'DryRun') { @('--dry-run') } else { @() }
         Invoke-SmokeHodd 'backup' $cfg $extra | Out-Host
@@ -257,7 +205,7 @@ function Invoke-TestBackup([string]$Step) {
 }
 
 function Restore-TestFolder {
-    $null = Assert-TestRepository
+    Assert-TestRepository
     $id = if ($Snapshot) { $Snapshot } else { $smallSnapshot }
     if (-not $id -or ($Snapshot -and -not $TestFolder)) {
         throw 'Run SmallBackup in this invocation or supply both -Snapshot and -TestFolder'
@@ -305,10 +253,9 @@ try {
     Write-Host "FAIL smoke setup - $_"
 } finally {
     try {
-        $statusLine = $script:report | ForEach-Object { "$_" } |
-            Where-Object { $_ -match '^status\s+(.+)$' } | Select-Object -Last 1
-        if ($statusLine -match '^status\s+(.+)$' -and (Test-Path -LiteralPath $Matches[1])) {
-            Copy-Item -LiteralPath $Matches[1] -Destination (Join-Path $logs 'production-status.json')
+        $statusFile = if ($script:facts) { $script:facts.state.status_file }
+        if ($statusFile -and (Test-Path -LiteralPath $statusFile)) {
+            Copy-Item -LiteralPath $statusFile -Destination (Join-Path $logs 'production-status.json')
         } elseif ($exeItem -is [IO.FileInfo] -and $configItem -is [IO.FileInfo]) {
             $lastStatus = & $Exe status --config $Config --json 2>&1
             $name = if ($LASTEXITCODE -eq 0) { 'production-status.json' } else { 'production-status.txt' }
