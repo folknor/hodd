@@ -27,15 +27,16 @@ pub struct LocalBackend {
 }
 
 impl LocalBackend {
+    /// The explicit local repository prefix.
+    pub const PREFIX: &str = "local:";
+
     /// Create a new [`LocalBackend`]
     ///
     /// # Arguments
     ///
     /// * `path` - The base path of the backend
-    pub fn new(path: impl AsRef<str>) -> Self {
-        Self {
-            path: path.as_ref().into(),
-        }
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 
     fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
@@ -122,9 +123,7 @@ impl ReadBackend for LocalBackend {
     ///
     /// This is `local:<path>`.
     fn location(&self) -> String {
-        let mut location = "local:".to_string();
-        location.push_str(&self.path.to_string_lossy());
-        location
+        format!("{}{}", Self::PREFIX, self.path.display())
     }
 
     /// Lists all files of the given type.

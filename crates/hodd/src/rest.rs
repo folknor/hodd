@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use hodd_repo::{
     BackendFile, BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend,
@@ -29,13 +30,15 @@ use hodd_repo::{
     existing_file_conflict,
 };
 use log::{trace, warn};
+use percent_encoding::percent_decode;
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE,
     TRANSFER_ENCODING,
 };
 use reqwest::{Method, StatusCode, Url};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -102,8 +105,55 @@ fn client_with(
     })
 }
 
-fn normalise(url: &str) -> RusticResult<Url> {
-    let mut url = Url::parse(url).map_err(|e| {
+/// A validated REST base URL, with routing and authentication kept separate.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RestTarget {
+    #[serde(
+        serialize_with = "serialize_base",
+        deserialize_with = "deserialize_base"
+    )]
+    base: Url,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    authorization: Option<Authorization>,
+    options: RestOptions,
+}
+
+impl RestTarget {
+    pub fn new(input: &str, options: RestOptions) -> RusticResult<Self> {
+        let mut base = parse_http_url(input)?;
+        let authorization = Authorization::from_userinfo(&base)?;
+        redact_url(&mut base);
+        if !base.path().ends_with('/') {
+            let path = format!("{}/", base.path());
+            base.set_path(&path);
+        }
+        Ok(Self {
+            base,
+            authorization,
+            options,
+        })
+    }
+
+    pub fn base(&self) -> &Url {
+        &self.base
+    }
+
+    pub fn options(&self) -> &RestOptions {
+        &self.options
+    }
+}
+
+impl std::fmt::Display for RestTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", REST_PREFIX, self.base)
+    }
+}
+
+pub(crate) const REST_PREFIX: &str = "rest:";
+
+fn parse_http_url(input: &str) -> RusticResult<Url> {
+    let url = Url::parse(input).map_err(|e| {
         RusticError::with_source(
             ErrorKind::InvalidInput,
             "parsing the REST repository URL failed",
@@ -116,11 +166,94 @@ fn normalise(url: &str) -> RusticResult<Url> {
             "The REST repository URL must use HTTP or HTTPS and have a host.",
         ));
     }
-    if !url.path().ends_with('/') {
-        let path = format!("{}/", url.path());
-        url.set_path(&path);
+    Ok(url)
+}
+
+fn serialize_base<S: Serializer>(base: &Url, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(base.as_str())
+}
+
+fn deserialize_base<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error> {
+    let input = Zeroizing::new(String::deserialize(deserializer)?);
+    let url = parse_http_url(&input).map_err(serde::de::Error::custom)?;
+    if url.as_str() != input.as_str()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().ends_with('/')
+    {
+        return Err(serde::de::Error::custom(
+            "expected a normalized REST base URL",
+        ));
     }
     Ok(url)
+}
+
+/// The sensitive header shares a zeroized backing allocation with requests that use it.
+#[derive(Clone, Debug)]
+struct Authorization(HeaderValue);
+
+impl Authorization {
+    const PREFIX: &'static str = "Basic ";
+
+    fn from_userinfo(url: &Url) -> RusticResult<Option<Self>> {
+        if url.username().is_empty() && url.password().is_none() {
+            return Ok(None);
+        }
+        let user = url.username();
+        let password = url.password().unwrap_or_default();
+        let mut credentials = Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.len()));
+        credentials.extend(percent_decode(user.as_bytes()));
+        credentials.push(b':');
+        credentials.extend(percent_decode(password.as_bytes()));
+        if std::str::from_utf8(&credentials).is_err() {
+            return Err(Self::invalid());
+        }
+        let size = base64::encoded_len(credentials.len(), true).ok_or_else(Self::invalid)?;
+        let mut header = Zeroizing::new(String::with_capacity(Self::PREFIX.len() + size));
+        header.push_str(Self::PREFIX);
+        BASE64_STANDARD.encode_string(&credentials, &mut header);
+        Self::from_header(header).map(Some)
+    }
+
+    fn from_header(value: Zeroizing<String>) -> RusticResult<Self> {
+        let mut header = HeaderValue::from_maybe_shared(Bytes::from_owner(value))
+            .map_err(|_| Self::invalid())?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
+
+    fn invalid() -> Box<RusticError> {
+        RusticError::new(
+            ErrorKind::InvalidInput,
+            "Invalid REST repository URL userinfo.",
+        )
+    }
+}
+
+impl Serialize for Authorization {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.to_str().map_err(serde::ser::Error::custom)?)
+    }
+}
+
+impl<'de> Deserialize<'de> for Authorization {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Zeroizing::new(String::deserialize(deserializer)?);
+        let payload = value
+            .strip_prefix(Self::PREFIX)
+            .ok_or_else(|| serde::de::Error::custom("expected Basic authorization"))?;
+        let mut decoded = Zeroizing::new(vec![0; payload.len()]);
+        let len = BASE64_STANDARD
+            .decode_slice(payload, &mut decoded)
+            .map_err(|_| serde::de::Error::custom("invalid Basic authorization"))?;
+        let credentials = &decoded[..len];
+        if !credentials.contains(&b':') || std::str::from_utf8(credentials).is_err() {
+            return Err(serde::de::Error::custom("invalid Basic authorization"));
+        }
+        Self::from_header(value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Removes URL components that must stay out of REST diagnostics.
@@ -129,11 +262,6 @@ fn redact_url(url: &mut Url) {
     _ = url.set_username("");
     url.set_query(None);
     url.set_fragment(None);
-}
-
-/// The REST URL without userinfo, query or fragment, for diagnostics.
-pub fn redact(url: &str) -> String {
-    Url::parse(url).map_or_else(|_| "<unparseable url>".into(), |url| redacted_url(&url))
 }
 
 /// Renders an already parsed URL for diagnostics.
@@ -186,51 +314,26 @@ fn bounded(budget: Option<&Budget>, timeout: Duration) -> Duration {
     budget.map_or(timeout, |b| b.clamp(timeout))
 }
 
-/// Holds the repository URL after reqwest has moved its userinfo into Basic Auth.
+/// Request context shared by the probe and the backend.
 #[derive(Clone, Debug)]
 struct Endpoint {
-    url: Url,
-    authorization: Option<HeaderValue>,
+    target: RestTarget,
     budget: Option<Budget>,
-    timeout: Duration,
 }
 
 impl Endpoint {
-    fn new(
-        mut url: Url,
-        client: &Client,
-        options: &RestOptions,
-        budget: Option<Budget>,
-    ) -> RusticResult<Self> {
-        // Relative repository routes replace the base query and fragment.
-        url.set_query(None);
-        url.set_fragment(None);
-        // Building locally uses reqwest's percent-decoding and Basic Auth encoding.
-        let request = client.head(url).build().map_err(|_| Self::invalid_auth())?;
-        let url = request.url();
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Self::invalid_auth());
-        }
-        Ok(Self {
-            url: url.clone(),
-            authorization: request.headers().get(AUTHORIZATION).cloned(),
+    fn new(target: &RestTarget, budget: Option<Budget>) -> Self {
+        Self {
+            target: target.clone(),
             budget,
-            timeout: options.timeout,
-        })
+        }
     }
 
     /// The request timeout, cut to the budget. Reqwest uses it for the send and each
     /// blocking body read; hodd's body readers separately use a current clamp as their
     /// cumulative body timeout.
     fn timeout(&self) -> Duration {
-        bounded(self.budget.as_ref(), self.timeout)
-    }
-
-    fn invalid_auth() -> Box<RusticError> {
-        RusticError::new(
-            ErrorKind::InvalidInput,
-            "Invalid REST repository URL userinfo.",
-        )
+        bounded(self.budget.as_ref(), self.target.options.timeout)
     }
 
     fn request(&self, client: &Client, method: Method, url: Url) -> RequestBuilder {
@@ -238,8 +341,8 @@ impl Endpoint {
         if self.budget.is_some() {
             request = request.timeout(self.timeout());
         }
-        match &self.authorization {
-            Some(value) => request.header(AUTHORIZATION, value.clone()),
+        match &self.target.authorization {
+            Some(value) => request.header(AUTHORIZATION, value.0.clone()),
             None => request,
         }
     }
@@ -256,29 +359,31 @@ pub enum Probe {
 
 /// hodd's own repository probe: only a definitive 404 means "missing" (exit 10).
 pub fn probe_config(
-    url: &str,
-    options: &RestOptions,
+    target: &RestTarget,
     read_warnings: Option<&ReadWarningSink>,
     budget: Option<&Budget>,
 ) -> Probe {
-    probe_config_backing_off(url, options, read_warnings, budget, FIRST_BACKOFF)
+    probe_config_backing_off(target, read_warnings, budget, FIRST_BACKOFF)
 }
 
 /// [`probe_config`] with its first retry backoff `first`.
 fn probe_config_backing_off(
-    url: &str,
-    options: &RestOptions,
+    target: &RestTarget,
     read_warnings: Option<&ReadWarningSink>,
     budget: Option<&Budget>,
     first: Duration,
 ) -> Probe {
     let probe = || -> RusticResult<Probe> {
-        let url = normalise(url)?;
+        let options = target.options();
         let client = client(options)?;
-        let endpoint = Endpoint::new(url, &client, options, budget.cloned())?;
-        let url = endpoint.url.join(FileType::CONFIG_NAME).map_err(|e| {
-            RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
-        })?;
+        let endpoint = Endpoint::new(target, budget.cloned());
+        let url = endpoint
+            .target
+            .base
+            .join(FileType::CONFIG_NAME)
+            .map_err(|e| {
+                RusticError::with_source(ErrorKind::InvalidInput, "joining URL failed", e)
+            })?;
         let result = retry(options.retry, first, read_warnings, budget, || {
             endpoint
                 .request(&client, Method::HEAD, url.clone())
@@ -309,7 +414,6 @@ pub struct RestBackend {
     client: Client,
     /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
     publish_client: Client,
-    retries: usize,
     /// [`FIRST_BACKOFF`] outside tests.
     first_backoff: Duration,
     read_warnings: Option<ReadWarningSink>,
@@ -1032,14 +1136,13 @@ fn backoff(delay: Duration) -> bool {
 }
 
 impl RestBackend {
-    pub fn new(url: &str, options: &RestOptions, budget: Option<Budget>) -> RusticResult<Self> {
-        let url = normalise(url)?;
+    pub fn new(target: &RestTarget, budget: Option<Budget>) -> RusticResult<Self> {
+        let options = target.options();
         let client = client(options)?;
         Ok(Self {
-            endpoint: Endpoint::new(url, &client, options, budget)?,
+            endpoint: Endpoint::new(target, budget),
             client,
             publish_client: client_with(options, reqwest::redirect::Policy::none())?,
-            retries: options.retry,
             first_backoff: FIRST_BACKOFF,
             read_warnings: None,
         })
@@ -1065,7 +1168,7 @@ impl RestBackend {
 
     fn retry<T, E: Transient>(&self, op: impl FnMut() -> Result<T, E>) -> Result<T, E> {
         retry(
-            self.retries,
+            self.endpoint.target.options.retry,
             self.first_backoff,
             self.read_warnings.as_ref(),
             self.endpoint.budget.as_ref(),
@@ -1113,7 +1216,7 @@ impl RestBackend {
         } else {
             format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
         };
-        self.endpoint.url.join(&path).map_err(|e| {
+        self.endpoint.target.base.join(&path).map_err(|e| {
             RusticError::with_source(ErrorKind::Internal, "joining URL for `{path}` failed", e)
                 .attach_context("path", path)
         })
@@ -1122,7 +1225,7 @@ impl RestBackend {
 
 impl ReadBackend for RestBackend {
     fn location(&self) -> String {
-        format!("rest:{}", redacted_url(&self.endpoint.url))
+        self.endpoint.target.to_string()
     }
 
     /// Other types are listed with a GET that succeeds only with a complete `200` reply in
@@ -1158,7 +1261,8 @@ impl ReadBackend for RestBackend {
         }
         let url = self
             .endpoint
-            .url
+            .target
+            .base
             .join(&format!("{}/", tpe.dirname()))
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
         self.retry(|| {
@@ -1300,10 +1404,12 @@ impl ReadBackend for RestBackend {
 
 impl WriteBackend for RestBackend {
     fn create(&self) -> RusticResult<()> {
-        let url =
-            self.endpoint.url.join("?create=true").map_err(|e| {
-                RusticError::with_source(ErrorKind::Internal, "joining URL failed", e)
-            })?;
+        let url = self
+            .endpoint
+            .target
+            .base
+            .join("?create=true")
+            .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
         self.retry(|| {
             _ = self
                 .endpoint
@@ -1401,7 +1507,7 @@ impl WriteBackend for RestBackend {
                 ReadBack::Unknown(err) => {
                     warn!(
                         "repository {}: {tpe} {} was acknowledged but could not be read back: {}",
-                        redacted_url(&self.endpoint.url),
+                        self.endpoint.target.base(),
                         id.to_hex().as_str(),
                         err.display_log()
                     );
@@ -1678,7 +1784,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_classifies_status() {
+    fn probe_classifies_status() -> anyhow::Result<()> {
         let options = RestOptions {
             retry: 1,
             ..RestOptions::default()
@@ -1709,8 +1815,7 @@ mod tests {
             });
             assert_eq!(
                 probe_config_backing_off(
-                    &url,
-                    &options,
+                    &RestTarget::new(&url, options)?,
                     Some(&read_warnings),
                     None,
                     Duration::ZERO
@@ -1725,6 +1830,7 @@ mod tests {
                 RepositoryWarning::RestRetry { message } if message.contains("retrying in")
             )));
         }
+        Ok(())
     }
 
     #[test]
@@ -1734,7 +1840,7 @@ mod tests {
             retry: 1,
             ..RestOptions::default()
         };
-        let backend = RestBackend::new(&url, &options, None)?.without_backoff();
+        let backend = RestBackend::new(&RestTarget::new(&url, options)?, None)?.without_backoff();
 
         let error = unwrap_error(backend.list_with_size(FileType::Config));
         assert!(error.display_log().contains("HTTP 302"), "{error}");
@@ -1751,7 +1857,7 @@ mod tests {
             retry: 3,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)?;
+        let be = RestBackend::new(&RestTarget::new(&url, opts)?, None)?;
         let mut content = BytesList::from(vec![1u8; 1000]);
         content.add(Bytes::from(vec![2u8; 24]));
         assert!(
@@ -1773,7 +1879,7 @@ mod tests {
             retry: 2,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)
+        let be = RestBackend::new(&RestTarget::new(&url, opts).expect("valid test URL"), None)
             .expect("a backend for the test server")
             .without_backoff();
         let read = be.read_partial(FileType::Pack, &Id::default(), 2, 4);
@@ -1869,7 +1975,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)
+        let be = RestBackend::new(&RestTarget::new(&url, opts).expect("valid test URL"), None)
             .expect("a backend for the test server")
             .without_backoff();
         let read = read(&be);
@@ -1995,7 +2101,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)
+        let be = RestBackend::new(&RestTarget::new(&url, opts).expect("valid test URL"), None)
             .expect("a backend for the test server")
             .without_backoff();
         let listed = be.list_with_size(FileType::Snapshot);
@@ -2068,7 +2174,7 @@ mod tests {
             retry: retries,
             ..RestOptions::default()
         };
-        let be = RestBackend::new(&url, &opts, None)?.without_backoff();
+        let be = RestBackend::new(&RestTarget::new(&url, opts)?, None)?.without_backoff();
         let result = be.write_new(FileType::Index, &id, Bytes::from_static(b"abcd"));
         let actual: Vec<_> = rx.try_iter().map(|lines| lines[0].clone()).collect();
         assert_eq!(actual, expected);
@@ -2129,7 +2235,8 @@ mod tests {
     #[test]
     fn read_partial_refuses_an_empty_range() -> anyhow::Result<()> {
         let (url, rx) = server("400 Bad Request");
-        let be = RestBackend::new(&url, &RestOptions::default(), None)?.without_backoff();
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        let be = RestBackend::new(&target, None)?.without_backoff();
         // A nonzero offset also makes a missing guard send a malformed range
         // instead of panicking while subtracting one from zero.
         let err = unwrap_error(be.read_partial(FileType::Pack, &Id::default(), 1, 0));
@@ -2140,7 +2247,8 @@ mod tests {
 
     #[test]
     fn file_urls_follow_the_rest_layout() -> anyhow::Result<()> {
-        let be = RestBackend::new("http://127.0.0.1:9/repo/", &RestOptions::default(), None)?;
+        let target = RestTarget::new("http://127.0.0.1:9/repo/", RestOptions::default())?;
+        let be = RestBackend::new(&target, None)?;
         assert_eq!(
             be.url(FileType::Config, &Id::default())?.as_str(),
             "http://127.0.0.1:9/repo/config"
@@ -2154,18 +2262,19 @@ mod tests {
     }
 
     #[test]
-    fn normalises_only_the_path() -> anyhow::Result<()> {
-        let url = normalise("https://example.test/team%2Fdb?token=secret#anchor")?;
-        assert_eq!(
-            url.as_str(),
-            "https://example.test/team%2Fdb/?token=secret#anchor"
-        );
+    fn normalizes_base_and_strips_query_and_fragment() -> anyhow::Result<()> {
+        let target = RestTarget::new(
+            "https://example.test/team%2Fdb?token=secret#anchor",
+            RestOptions::default(),
+        )?;
+        let url = target.base();
+        assert_eq!(url.as_str(), "https://example.test/team%2Fdb/");
         assert_eq!(
             url.join(FileType::CONFIG_NAME)?.as_str(),
             "https://example.test/team%2Fdb/config"
         );
-        let url = normalise("https://example.test/db/?token=secret#anchor")?;
-        assert_eq!(url.path(), "/db/");
+        let target = RestTarget::new("https://example.test/db/", RestOptions::default())?;
+        assert_eq!(target.base().path(), "/db/");
         Ok(())
     }
 
@@ -2173,13 +2282,18 @@ mod tests {
     fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() -> anyhow::Result<()> {
         let options = RestOptions::default();
         let client = client(&options)?;
-        let url = normalise("https://u%73er:p%61ss@example.test/db?token=secret#anchor")?;
-        let endpoint = Endpoint::new(url, &client, &options, None)?;
+        let target = RestTarget::new(
+            "https://u%73er:p%61ss@example.test/db?token=secret#anchor",
+            options,
+        )?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&target)?);
+        let decoded = serde_json::from_slice(&encoded)?;
+        let endpoint = Endpoint::new(&decoded, None);
         let request = endpoint
             .request(
                 &client,
                 Method::HEAD,
-                endpoint.url.join(FileType::CONFIG_NAME)?,
+                endpoint.target.base.join(FileType::CONFIG_NAME)?,
             )
             .build()?;
         assert_eq!(request.url().as_str(), "https://example.test/db/config");
@@ -2190,15 +2304,18 @@ mod tests {
     }
 
     #[test]
-    fn probe_rejects_undecodable_userinfo_without_exposing_it() {
-        let (url, rx) = server("200 OK");
-        let url = url.replacen("http://", "http://%FF:password-marker@", 1);
-        let Probe::Other(message) = probe_config(&url, &RestOptions::default(), None, None) else {
-            panic!("the probe accepted invalid userinfo");
-        };
-        assert!(message.contains("Invalid REST repository URL userinfo"));
-        assert!(!message.contains("password-marker"));
-        assert_eq!(rx.try_iter().count(), 0);
+    fn target_rejects_undecodable_userinfo_without_exposing_it() {
+        for url in [
+            "https://%FF:password-marker@example.test/db",
+            "https://user:%FFpassword-marker@example.test/db",
+        ] {
+            let Err(error) = RestTarget::new(url, RestOptions::default()) else {
+                panic!("the target accepted invalid userinfo");
+            };
+            let message = error.display_log();
+            assert!(message.contains("Invalid REST repository URL userinfo"));
+            assert!(!message.contains("password-marker"));
+        }
     }
 
     #[test]
@@ -2254,11 +2371,13 @@ mod tests {
     }
 
     #[test]
-    fn redacts_url_credentials_and_parameters() {
+    fn redacts_url_credentials_and_parameters() -> anyhow::Result<()> {
         assert_eq!(
-            redact("https://u:secret@h:8000/db/?token=secret#anchor"),
+            redacted_url(&Url::parse(
+                "https://u:secret@h:8000/db/?token=secret#anchor"
+            )?),
             "https://h:8000/db/"
         );
-        assert_eq!(redact("invalid-url-with-secret"), "<unparseable url>");
+        Ok(())
     }
 }

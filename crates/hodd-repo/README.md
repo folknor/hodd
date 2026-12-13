@@ -232,6 +232,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Local storage and cache
 
+- `LocalBackend::new` accepts native paths through `Into<PathBuf>`, including
+  non-Unicode paths. The backend's location string is for diagnostics.
+
 - `Repository::open_with_read_warnings` takes a per-open, thread-safe `ReadWarningSink`.
   Successful fallback to another indexed pack copy or from an unusable cached copy to
   the store sends a warning to that sink. A configured cache that fails to initialize

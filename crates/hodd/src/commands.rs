@@ -188,8 +188,8 @@ fn init(path: &Path) -> Result<Exit> {
         &cfg.repository.password_file,
         cfg.repository.password_format,
     )?);
-    let be = cfg.repository_location.backend(&cfg.repository.options)?;
-    let repo = Repository::new(&crate::repo::options(None), be)
+    let be = cfg.repository.target.backend()?;
+    let repo = Repository::new(&hodd_repo::RepositoryOptions::default(), be)
         .init(
             pw.as_slice(),
             &KeyOptions::default().hostname(host),
@@ -208,8 +208,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
     )?);
     // Listing can run alongside a backup or under another account. Leave its cache off.
     let repo = match crate::repo::open(
-        &repository.url,
-        &repository.options,
+        &repository.target,
         &hodd_repo::Credentials::password(&*pw),
         None,
         std::sync::Arc::new(hodd_repo::log_read_warning),

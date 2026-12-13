@@ -444,6 +444,7 @@ name = "hodd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "clap",
  "getrandom 0.4.4",
@@ -453,6 +454,7 @@ dependencies = [
  "hodd-vss",
  "libc",
  "log",
+ "percent-encoding",
  "reqwest",
  "rustls-graviola",
  "serde",

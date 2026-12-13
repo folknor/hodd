@@ -791,11 +791,10 @@ impl Run<'_> {
         };
         // REST waits before the worker end at the soft deadline or on Ctrl-C.
         let budget = crate::rest::Budget::new(self.soft_deadline());
-        let probed = cfg.repository_location.probe(
-            &cfg.repository.options,
-            Some(&read_warnings),
-            Some(&budget),
-        );
+        let probed = cfg
+            .repository
+            .target
+            .probe(Some(&read_warnings), Some(&budget));
         absorb(&mut self.diagnostics);
         if let Err((code, msg)) = probed {
             if let Some(exit) = self.preflight_stopped(&budget, "the repository probe", &msg) {
@@ -810,8 +809,7 @@ impl Run<'_> {
         // recovers, so every key derivation of the run happens here (one per candidate key
         // file the search tries) and passed-over keys are reported once.
         let listed = crate::repo::open_typed(
-            &cfg.repository.url,
-            &cfg.repository.options,
+            &cfg.repository.target,
             &hodd_repo::Credentials::password(&*password),
             Some(self.state.cache()),
             read_warnings,
@@ -951,10 +949,9 @@ impl Run<'_> {
         let job = Job {
             verbosity: self.args.verbosity,
             run_id: self.run_id.clone(),
-            repository: cfg.repository.url.clone(),
+            repository: cfg.repository.target.clone(),
             // `check_binding` passed, so the journal names exactly this one.
             repository_id: self.repositories.concat(),
-            repository_options: cfg.repository.options.clone(),
             master_key: {
                 let mut bytes = zeroize::Zeroizing::new([0; hodd_repo::MASTER_KEY_LEN]);
                 master_key.copy_bytes_to(&mut bytes);

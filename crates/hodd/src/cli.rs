@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use hodd_repo::jiff::SignedDuration;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "hodd", version, about = "Backup to a restic-format repository")]
 pub struct Cli {
     /// More log output from hodd: -v debug, -vv trace. Other crates log warnings only.
@@ -24,7 +24,7 @@ pub struct ConfigArg {
     pub config: PathBuf,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub enum Command {
     /// The scheduled run (supervisor).
     Backup {

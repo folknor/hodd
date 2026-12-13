@@ -21,14 +21,14 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 
 use crate::hooks::HookCommand;
 use crate::protocol::tags;
-use crate::repo::{BackendOptions, RepoLocation};
-use crate::rest::RestOptions;
+use crate::repo::{RepoTarget, local_path, rest_url};
+use crate::rest::{RestOptions, RestTarget};
 use crate::state::{self, StateDir};
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
@@ -97,13 +97,13 @@ struct SnapshotRepository {
     options: toml::Table,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawConfig {
     // The version gate has checked the value. Keep the key for derived test configs.
     #[serde(deserialize_with = "read_gated_version")]
     version: i64,
-    repository: RepositoryConfig<toml::Table>,
+    repository: RawRepositoryConfig,
     backup: BackupConfig,
     #[serde(default)]
     exclude: ExcludeConfig,
@@ -118,9 +118,9 @@ fn read_gated_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64,
     Ok(SUPPORTED_VERSIONS[0])
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct RepositoryConfig<O = BackendOptions> {
+struct RawRepositoryConfig {
     /// `rest:https://...` or a local path (tests).
     pub url: String,
     pub password_file: PathBuf,
@@ -131,7 +131,15 @@ pub struct RepositoryConfig<O = BackendOptions> {
     pub host: Option<String>,
     /// Backend options are quoted strings in TOML. A local repository accepts no options.
     #[serde(default)]
-    pub options: O,
+    options: toml::Table,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepositoryConfig {
+    pub target: RepoTarget,
+    pub password_file: PathBuf,
+    pub password_format: PasswordFormat,
+    pub host: Option<String>,
 }
 
 /// The quoted option values accepted in hodd.toml.
@@ -143,44 +151,37 @@ struct RawRestOptions {
     retry: Option<String>,
 }
 
-fn resolve_backend_options(location: &RepoLocation, table: toml::Table) -> Result<BackendOptions> {
-    let value = toml::Value::Table(table);
-    match location {
-        RepoLocation::Rest(_) => {
-            let raw: RawRestOptions = value.try_into()?;
-            let defaults = RestOptions::default();
-            let retry = match raw.retry.as_deref() {
-                None | Some("default") => defaults.retry,
-                Some("false" | "off") => 0,
-                Some(value) => value
-                    .parse()
-                    .with_context(|| format!("invalid value `{value}` for option `retry`"))?,
-            };
-            Ok(BackendOptions::Rest(RestOptions {
-                retry,
-                timeout: raw
-                    .timeout
-                    .as_deref()
-                    .map(|value| {
-                        parse_duration(value).with_context(|| {
-                            format!("invalid value `{value}` for option `timeout`")
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(defaults.timeout),
-                http_connect_timeout: raw
-                    .http_connect_timeout
-                    .as_deref()
-                    .map(|value| {
-                        parse_duration(value).with_context(|| {
-                            format!("invalid value `{value}` for option `http-connect-timeout`")
-                        })
-                    })
-                    .transpose()?,
-            }))
-        }
-        RepoLocation::Local(_) => Ok(BackendOptions::Local(value.try_into()?)),
-    }
+fn resolve_rest_options(table: toml::Table) -> Result<RestOptions> {
+    let raw: RawRestOptions = toml::Value::Table(table).try_into()?;
+    let defaults = RestOptions::default();
+    let retry = match raw.retry.as_deref() {
+        None | Some("default") => defaults.retry,
+        Some("false" | "off") => 0,
+        Some(value) => value
+            .parse()
+            .with_context(|| format!("invalid value `{value}` for option `retry`"))?,
+    };
+    Ok(RestOptions {
+        retry,
+        timeout: raw
+            .timeout
+            .as_deref()
+            .map(|value| {
+                parse_duration(value)
+                    .with_context(|| format!("invalid value `{value}` for option `timeout`"))
+            })
+            .transpose()?
+            .unwrap_or(defaults.timeout),
+        http_connect_timeout: raw
+            .http_connect_timeout
+            .as_deref()
+            .map(|value| {
+                parse_duration(value).with_context(|| {
+                    format!("invalid value `{value}` for option `http-connect-timeout`")
+                })
+            })
+            .transpose()?,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -387,10 +388,7 @@ pub struct Config {
     pub path: PathBuf,
     // The check-config JSON report exposes the validated version.
     pub version: i64,
-    /// `url` is rewritten to name a resolved local directory.
     pub repository: RepositoryConfig,
-    /// The validated form of `repository.url`.
-    pub repository_location: RepoLocation,
     pub roots: Roots,
     pub vss: VssMode,
     pub vss_writers: VssWriters,
@@ -447,15 +445,11 @@ impl Config {
         let (path, config): (_, SnapshotConfig) = load_fields(path)?;
         let repository = config.repository;
         let dir = config_directory(&path)?;
-        let mut url = repository.url;
-        let location = resolve_repository_location(dir, &mut url)?;
         Ok(RepositoryConfig {
-            url,
+            target: resolve_repository(dir, &repository.url, repository.options)?,
             password_file: resolve_password_path(dir, &repository.password.password_file)?,
             password_format: repository.password.password_format,
             host: None,
-            options: resolve_backend_options(&location, repository.options)
-                .context("[repository.options]")?,
         })
     }
 
@@ -619,16 +613,14 @@ impl Config {
             &raw.repository.password_file,
             &path,
         )?;
-        let repository_location = resolve_repository_location(config_dir, &mut raw.repository.url)?;
-        let RepositoryConfig {
+        let RawRepositoryConfig {
             url,
             password_file,
             password_format,
             host: configured_host,
             options,
         } = raw.repository;
-        let options = resolve_backend_options(&repository_location, options)
-            .context("[repository.options]")?;
+        let target = resolve_repository(config_dir, &url, options)?;
         if let Some(host) = &configured_host {
             let canonical = canonical_host(host);
             if canonical.is_empty() {
@@ -661,13 +653,11 @@ impl Config {
             status_override,
             event_log: raw.status.event_log,
             repository: RepositoryConfig {
-                url,
+                target,
                 password_file,
                 password_format,
                 host: configured_host,
-                options,
             },
-            repository_location,
         })
     }
 
@@ -750,22 +740,18 @@ fn resolve_password_path(dir: &Path, file: &Path) -> Result<PathBuf> {
     Ok(state::normalize(&file))
 }
 
-fn resolve_repository_location(dir: &Path, url: &mut String) -> Result<RepoLocation> {
-    let location = RepoLocation::parse(url).context("[repository] url")?;
-    if let RepoLocation::Local(local) = &location
-        && !local.is_absolute()
-    {
-        let resolved = resolve_config_path(dir, local).context("[repository] url")?;
-        // The worker job and other commands carry the string form as well.
-        *url = format!(
-            "local:{}",
-            resolved
-                .to_str()
-                .context("[repository] url: local repository path must be valid UTF-8")?
-        );
-        return Ok(RepoLocation::Local(resolved));
+fn resolve_repository(dir: &Path, url: &str, options: toml::Table) -> Result<RepoTarget> {
+    if let Some(url) = rest_url(url) {
+        let options = resolve_rest_options(options).context("[repository.options]")?;
+        let target = RestTarget::new(url, options).context("[repository] url")?;
+        return Ok(RepoTarget::Rest(target));
     }
-    Ok(location)
+    let local = Path::new(local_path(url).context("[repository] url")?);
+    if let Some(key) = options.keys().next() {
+        bail!("[repository.options] a local repository does not accept option `{key}`");
+    }
+    let path = resolve_config_path(dir, local).context("[repository] url")?;
+    Ok(RepoTarget::Local(path))
 }
 
 fn absolute_config_path(path: &Path) -> Result<PathBuf> {
@@ -779,10 +765,24 @@ fn read_raw(text: &str, path: &Path) -> Result<RawConfig> {
 }
 
 fn read_fields<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
-    let parse_context = || format!("parsing config {}", path.display());
-    // Read the version before applying the requested schema. Parse from the original
-    // text again after the gate so schema errors retain their source locations.
-    let header: ConfigVersion = toml::from_str(text).with_context(parse_context)?;
+    // TOML's rendered errors include source excerpts. An inline table or malformed
+    // URL line can contain REST credentials, so report the location and reason only.
+    let parse_error = |error: toml::de::Error| {
+        let line = error.span().map(|span| {
+            1 + text
+                .bytes()
+                .take(span.start)
+                .filter(|&c| c == b'\n')
+                .count()
+        });
+        let reason = error.message();
+        match line {
+            Some(line) => anyhow!("parsing config {} at line {line}: {reason}", path.display()),
+            None => anyhow!("parsing config {}: {reason}", path.display()),
+        }
+    };
+    // Read the version before applying the requested schema.
+    let header: ConfigVersion = toml::from_str(text).map_err(parse_error)?;
     let Some(version) = header.version else {
         bail!(
             "config {} is missing a top-level version; add `version = {}` before any table",
@@ -795,12 +795,15 @@ fn read_fields<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
         .is_some_and(|v| SUPPORTED_VERSIONS.contains(&v))
     {
         let supported = SUPPORTED_VERSIONS.map(|v| v.to_string()).join(", ");
+        let version = version
+            .as_integer()
+            .map_or_else(|| "a non-integer".to_owned(), |version| version.to_string());
         bail!(
             "config {} was written for a different hodd: unsupported version {version}; this hodd supports config versions: {supported}",
             path.display()
         );
     }
-    toml::from_str(text).with_context(parse_context)
+    toml::from_str(text).map_err(parse_error)
 }
 
 /// The one spelling of a snapshot host: trimmed and lower-case. The machine-name default
@@ -838,7 +841,7 @@ pub struct TestProfile {
 /// at `output`, so a key this release no longer accepts fails here.
 ///
 /// The repository guard is endpoint equality: the same REST scheme, host, port and path
-/// as the backend normalizes them, or the same local directory. A different endpoint
+/// as configuration resolves them, or the same local directory. A different endpoint
 /// that reaches the same storage (a DNS alias, a proxy, a local directory also served
 /// over REST) is not detected; a dedicated test repository remains the caller's
 /// precondition.
@@ -854,13 +857,8 @@ pub fn derive_test_config(
     let production =
         Config::from_raw(raw.clone(), source.clone()).context("the production config")?;
 
-    let test_location =
-        RepoLocation::parse(&profile.repository_url).context("the test repository URL")?;
-    let same_backend = matches!(
-        (&test_location, &production.repository_location),
-        (RepoLocation::Rest(_), RepoLocation::Rest(_))
-            | (RepoLocation::Local(_), RepoLocation::Local(_))
-    );
+    let same_backend = rest_url(&profile.repository_url).is_some()
+        == matches!(production.repository.target, RepoTarget::Rest(_));
     if !same_backend && !raw.repository.options.is_empty() {
         bail!(
             "the production [repository.options] belong to another backend type than the test repository's; use a test repository of the same type"
@@ -904,8 +902,9 @@ pub fn derive_test_config(
         );
     }
     if derived
-        .repository_location
-        .same_endpoint(&production.repository_location)
+        .repository
+        .target
+        .same_endpoint(&production.repository.target)
     {
         bail!("the test repository is the production repository's endpoint");
     }
@@ -1096,9 +1095,8 @@ event-log = true
         assert!(Config::load(&path).is_err());
         let repository = Config::load_snapshot_repository(&path)?;
         assert_eq!(repository.password_file, parent.join("secret"));
-        assert_eq!(
-            repository.url,
-            format!("local:{}", parent.join("repo").display())
+        assert!(
+            matches!(repository.target, RepoTarget::Local(path) if path == parent.join("repo"))
         );
         assert_eq!(
             Config::locate_password(&path)?,
@@ -1114,21 +1112,53 @@ event-log = true
     }
 
     #[test]
+    fn repository_url_is_validated_by_full_and_snapshot_config() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = dir.path().join("hodd.toml");
+        for url in [
+            "rest:",
+            "rest:https://",
+            "rest:ftp://example.test/db",
+            "rest:https://%FF:password-marker@example.test/db",
+        ] {
+            let text = EXAMPLE.replace("rest:https://speilegg.example.ts.net:8000/db/", url);
+            std::fs::write(&path, &text)?;
+            let full = Config::parse(&text, &path).expect_err("invalid config URL");
+            let snapshot =
+                Config::load_snapshot_repository(&path).expect_err("invalid snapshots URL");
+            for error in [full, snapshot] {
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("[repository] url"), "{diagnostic}");
+                assert!(!diagnostic.contains("password-marker"), "{diagnostic}");
+            }
+        }
+
+        let text = concat!(
+            "version = 1\n",
+            "repository = { url = 'rest:https://user:password-marker@nas/db', unknown = 1 }",
+        );
+        let error = Config::parse(text, &path).expect_err("invalid inline repository table");
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("line 2"), "{diagnostic}");
+        assert!(!diagnostic.contains("password-marker"), "{diagnostic}");
+        Ok(())
+    }
+
+    #[test]
     fn backend_options_are_checked_by_config_parse() -> Result<()> {
         let path = Path::new("hodd.toml");
         let rest = format!(
             "{EXAMPLE}\n[repository.options]\ntimeout = '1m30s'\nhttp-connect-timeout = '2s'\nretry = 'off'\n"
         );
         let config = Config::parse(&rest, path)?;
-        let encoded = serde_json::to_vec(&config.repository.options)?;
-        let BackendOptions::Rest(RestOptions {
+        let RepoTarget::Rest(target) = config.repository.target else {
+            panic!("expected a REST repository");
+        };
+        let RestOptions {
             timeout,
             http_connect_timeout,
             retry,
-        }) = serde_json::from_slice(&encoded)?
-        else {
-            panic!("expected REST options");
-        };
+        } = *target.options();
         assert_eq!(timeout, Duration::from_secs(90));
         assert_eq!(http_connect_timeout, Some(Duration::from_secs(2)));
         assert_eq!(retry, 0);
@@ -1494,8 +1524,8 @@ password-file = "PASSWORD"
         let original = Config::parse(&production, source)?;
         assert_eq!(derived.repository.host.as_deref(), Some("db"));
         assert!(matches!(
-            derived.repository.options,
-            BackendOptions::Rest(RestOptions { timeout, .. }) if timeout == Duration::from_secs(90)
+            derived.repository.target,
+            RepoTarget::Rest(target) if target.options().timeout == Duration::from_secs(90)
         ));
         assert_eq!(derived.roots, original.roots);
         assert_eq!(derived.tags, original.tags);

@@ -58,40 +58,6 @@ only a count and samples. Proposed: a bounded nonblocking handoff on both sides 
 samples for status kept regardless; a regression with a blocked sink while supervision still
 reaches its deadline. (supervisor, operator)
 
-## HYG-023 - The repository location is held twice and its scheme spelled by several owners
-
-`Config.repository.url` (a string, rewritten in `parse` to `local:<dir>`) and
-`Config.repository_location` (parsed) describe one value; `snapshots` and the supervisor pass
-the string to `repo::open`, which parses it again. `LocalBackend::location()` writes
-`"local:" + path` (lossily, so a non-UTF-8 path does not round-trip), `repo.rs` strips
-`"local:"`, `config.rs` formats it, `rest.rs` writes `"rest:"`. `LocalBackend::new` takes a
-`str`, so non-UTF-8 repository paths are unrepresentable on Unix. `repo::options(cache_dir)`
-restates `RepositoryOptions::default().cache_dir(...)`. Proposed: keep only `RepoLocation`
-with `Display` and parse in one place; `repo::open(&RepoLocation)`; `LocalBackend::new(impl
-Into<PathBuf>)`. Enforce: the type plus a round-trip test. (operator, storage, repocore)
-
-The 2026-12-13 design hunt adds, from two scopes. `repo::RepoLocation { Rest(Url), Local(PathBuf)
-}` and `repo::BackendOptions { Rest(RestOptions), Local(LocalOptions) }` are separate types, so
-every use (`backends_with_read_warnings`, `probe`) matches the pair and carries a "repository
-options do not match the repository backend" arm reachable only through a bug or a hand-crafted
-worker job. Callers in `commands::snapshots` and `supervisor::main` pass `cfg.repository.url`
-while `probe` and `init` use `cfg.repository_location`. The worker job sends `repository-url` (a
-string) and `repository_options` separately, and the worker re-parses. REST URL validation is
-split over three parses (`RepoLocation::parse` checks the scheme; `rest::normalise` checks it
-again and adds the host check and trailing slash; `Endpoint::new` strips query and fragment and
-moves userinfo into Basic Auth), so a URL can pass config load and fail at the first open.
-Userinfo credentials live in a plain `String` logged nowhere today, guarded only by
-`RepoLocation`'s custom `Debug`. `RepositoryConfig<O>` is generic only so the raw and validated
-forms can share a struct, and the validated `Config.repository` then has `url` and `options` that
-disagree with `repository_location` in type. Proposed: `enum Repo { Rest(RestTarget),
-Local(PathBuf) }`, where `RestTarget` holds the normalised base URL, the extracted
-`Authorization` (secret, zeroised, redacted `Debug`) and `RestOptions`, built once in config with
-the whole REST validation and serialized as such into the worker job; `repo::open`, `probe` and
-`backends` take `&Repo`; `redact` disappears because the target has no userinfo; separate raw and
-validated config types. Reach: `repo.rs`, `rest.rs` (`normalise`/`Endpoint` move into the
-constructor), `config.rs`, `protocol.rs`, the worker and supervisor call sites.
-(binary-reporting, binary-control)
-
 ## HYG-027 - Repository ids in operator messages are the eight-character short form
 
 `Id`'s `Display` writes the first 8 hex characters. Damage and read errors (`check_id`,

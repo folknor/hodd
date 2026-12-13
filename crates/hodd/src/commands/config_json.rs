@@ -10,7 +10,8 @@ use hodd_source::ExcludeSet;
 use serde::Serialize;
 
 use crate::config::{Config, HookWhen, OnFailure, PasswordFormat, VssMode, VssWriters};
-use crate::repo::{BackendOptions, RepoLocation};
+use crate::repo::RepoTarget;
+use crate::rest::RestOptions;
 
 #[derive(Serialize)]
 struct Document<'a> {
@@ -43,7 +44,14 @@ struct Repository<'a> {
     url: String,
     password_file: &'a Path,
     password_format: PasswordFormat,
-    options: &'a BackendOptions,
+    options: BackendOptions<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum BackendOptions<'a> {
+    Rest(&'a RestOptions),
+    Local {},
 }
 
 #[derive(Serialize)]
@@ -112,15 +120,13 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
         host,
         roots,
         repository: Repository {
-            url: match &cfg.repository_location {
-                // Redact the inner HTTP URL: `rest:` makes the whole string an opaque URL
-                // whose path would keep the credentials.
-                RepoLocation::Rest(url) => format!("rest:{}", crate::rest::redact(url.as_str())),
-                RepoLocation::Local(dir) => format!("local:{}", dir.display()),
-            },
+            url: cfg.repository.target.to_string(),
             password_file: &cfg.repository.password_file,
             password_format: cfg.repository.password_format,
-            options: &cfg.repository.options,
+            options: match &cfg.repository.target {
+                RepoTarget::Rest(target) => BackendOptions::Rest(target.options()),
+                RepoTarget::Local(_) => BackendOptions::Local {},
+            },
         },
         state: State {
             dir: state.path().to_path_buf(),

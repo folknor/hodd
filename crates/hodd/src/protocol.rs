@@ -24,10 +24,10 @@ use hodd_source::ValidatedExcludes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-use crate::repo::BackendOptions;
+use crate::repo::RepoTarget;
 
 /// Count the JSON bytes without retaining any of them, then serialize into a
-/// fixed slice so growth cannot leave repository key bytes in a freed allocation.
+/// fixed slice so growth cannot leave repository secrets in a freed allocation.
 pub(crate) fn encode_job(job: &Job) -> serde_json::Result<Zeroizing<Vec<u8>>> {
     struct Length(usize);
 
@@ -58,7 +58,7 @@ pub(crate) fn encode_job(job: &Job) -> serde_json::Result<Zeroizing<Vec<u8>>> {
     Ok(encoded)
 }
 
-/// Wipe the encoded master key before closing stdin and letting the worker proceed.
+/// Wipe the encoded job secrets before closing stdin and letting the worker proceed.
 pub(crate) fn write_job<T: AsRef<[u8]> + zeroize::Zeroize>(
     mut stdin: impl Write,
     encoded: Zeroizing<T>,
@@ -194,12 +194,10 @@ impl<'de> serde::de::Visitor<'de> for MasterKeyVisitor {
 pub struct Job {
     pub verbosity: u8,
     pub run_id: String,
-    pub repository: String,
+    pub repository: RepoTarget,
     /// The id the supervisor's open found and the journal is bound to. The worker opens
-    /// the URL again and refuses a repository with another id.
+    /// the target and refuses a repository with another id.
     pub repository_id: String,
-    /// Typed and validated at config load.
-    pub repository_options: BackendOptions,
     pub master_key: MasterKey,
     pub cache_dir: PathBuf,
     /// Decoding refuses a list not exactly as `Roots` emits it (sorted, non-overlapping,
@@ -473,6 +471,13 @@ mod tests {
         assert!(serde_json::from_str::<ResolverSpec>(text).is_err());
     }
 
+    pub(super) fn rest_target(options: crate::rest::RestOptions) -> Result<RepoTarget> {
+        Ok(RepoTarget::Rest(crate::rest::RestTarget::new(
+            "https://user:private-marker@nas/repo?query-marker#fragment-marker",
+            options,
+        )?))
+    }
+
     #[test]
     fn job_roundtrip_and_required_fields() -> Result<()> {
         #[expect(
@@ -491,9 +496,8 @@ mod tests {
         let job = Job {
             verbosity: 2,
             run_id: "run".into(),
-            repository: "local-repo".into(),
+            repository: rest_target(crate::rest::RestOptions::default())?,
             repository_id: "id".into(),
-            repository_options: BackendOptions::Rest(crate::rest::RestOptions::default()),
             master_key: MasterKey::new(Zeroizing::new(KEY)),
             cache_dir: "cache".into(),
             roots: sample_roots()?,
@@ -507,6 +511,14 @@ mod tests {
         };
         let debug = format!("{job:?}");
         assert!(debug.contains("master_key: [redacted]"), "{debug}");
+        for secret in [
+            "private-marker",
+            "query-marker",
+            "fragment-marker",
+            "dXNlcj",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
         let value = serde_json::to_value(&job)?;
         let encoded = encode_job(&job)?;
         let decoded: Job = serde_json::from_slice(&encoded)?;
@@ -514,14 +526,31 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded)?, value);
 
         let mut local = value.clone();
-        local["repository-options"] =
-            serde_json::to_value(BackendOptions::Local(crate::repo::LocalOptions::default()))?;
+        local["repository"] =
+            serde_json::to_value(RepoTarget::Local(std::path::absolute("local-repo")?))?;
         let decoded: Job = serde_json::from_value(local.clone())?;
         assert_eq!(serde_json::to_value(decoded)?, local);
+        local["repository"]["local"] = serde_json::to_value(std::ffi::OsStr::new("relative"))?;
+        assert!(serde_json::from_value::<Job>(local).is_err());
 
         let mut untyped = value.clone();
-        untyped["repository-options"] = serde_json::json!({ "timeout": "10s" });
+        untyped["repository"] = serde_json::json!({ "timeout": "10s" });
         assert!(serde_json::from_value::<Job>(untyped).is_err());
+        for base in [
+            "https://user:secret@nas/repo/",
+            "https://nas/repo/?query",
+            "https://nas/repo/#fragment",
+            "https://nas/repo",
+            "file:///repo/",
+        ] {
+            let mut invalid = value.clone();
+            invalid["repository"]["rest"]["base"] = base.into();
+            assert!(serde_json::from_value::<Job>(invalid).is_err());
+        }
+        let mut invalid = value.clone();
+        invalid["repository"]["rest"]["authorization"] = "Basic invalid!".into();
+        assert!(serde_json::from_value::<Job>(invalid).is_err());
+
         // Only exactly MASTER_KEY_LEN bytes decode: not a string, not one byte short or over.
         for bad in [
             serde_json::json!("example"),
@@ -591,6 +620,7 @@ pub(crate) mod strict_tests {
     use serde::de::DeserializeOwned;
     use serde_json::Value;
 
+    use super::tests::rest_target;
     use super::*;
 
     /// JSON pointers of every object in `value`, the root included.
@@ -651,7 +681,7 @@ pub(crate) mod strict_tests {
         Ok(())
     }
 
-    fn job(options: BackendOptions, parent: Option<String>) -> Result<Job> {
+    fn job(repository: RepoTarget, parent: Option<String>) -> Result<Job> {
         let rules = hodd_source::ExcludeRules {
             presets: vec![hodd_source::WINDOWS_SYSTEM_PRESET.into()],
             globs: vec!["*.tmp".into()],
@@ -667,9 +697,8 @@ pub(crate) mod strict_tests {
         Ok(Job {
             verbosity: 1,
             run_id: "run".into(),
-            repository: "rest:https://nas/repo".into(),
+            repository,
             repository_id: "id".into(),
-            repository_options: options,
             master_key: MasterKey::new(Zeroizing::new([7; MASTER_KEY_LEN])),
             cache_dir: "cache".into(),
             roots: sample_roots()?,
@@ -693,20 +722,14 @@ pub(crate) mod strict_tests {
             ..crate::rest::RestOptions::default()
         };
         for (options, parent) in [
-            (BackendOptions::Rest(rest), Some("parent".to_owned())),
-            (
-                BackendOptions::Rest(crate::rest::RestOptions::default()),
-                None,
-            ),
-            (
-                BackendOptions::Local(crate::repo::LocalOptions::default()),
-                None,
-            ),
+            (rest_target(rest)?, Some("parent".to_owned())),
+            (rest_target(crate::rest::RestOptions::default())?, None),
+            (RepoTarget::Local(std::path::absolute("local-repo")?), None),
         ] {
             assert_strict::<Job>(&serde_json::to_value(job(options, parent)?)?)?;
         }
         let mut shadow = serde_json::to_value(job(
-            BackendOptions::Local(crate::repo::LocalOptions::default()),
+            RepoTarget::Local(std::path::absolute("local-repo")?),
             None,
         )?)?;
         // Populated, so every nested object of the map is in the sample. Its roots are not
@@ -756,7 +779,7 @@ pub(crate) mod strict_tests {
     #[test]
     fn the_worker_check_refuses_a_map_for_other_roots() -> Result<()> {
         let mut value = serde_json::to_value(job(
-            BackendOptions::Local(crate::repo::LocalOptions::default()),
+            RepoTarget::Local(std::path::absolute("local-repo")?),
             None,
         )?)?;
         let live: Job = serde_json::from_value(value.clone())?;

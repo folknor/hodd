@@ -240,7 +240,7 @@ pub fn run(seams: &seams::WorkerSeams) -> Exit {
     if let Err(e) = seams.hang(seams::HangPoint::BeforeRead) {
         return report_fatal(e);
     }
-    // The job text holds the master key: every buffer it passes through is wiped on drop.
+    // The job text holds repository secrets, so read it into a zeroizing buffer.
     let input = match read_job(&mut std::io::stdin().lock()) {
         Ok(input) => input,
         Err(e) => return report_fatal(format!("reading job: {e}")),
@@ -304,7 +304,6 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     let diagnostics = Arc::new(EntryDiagnostics::default());
     let repo = match crate::repo::open(
         &job.repository,
-        &job.repository_options,
         // Opening with the supervisor's key skips key files and the KDF.
         &{
             let credentials = hodd_repo::Credentials::master_key(job.master_key.bytes());
