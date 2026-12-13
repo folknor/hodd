@@ -61,20 +61,10 @@ local backend accepts and reports as written. Windows documents no directory-han
 Documented candidates: an admin-only volume `FlushFileBuffers` (volume-wide, heavy per write),
 or creating directories under a staging name and publishing them with a write-through
 no-replace rename top-down from a durable ancestor (leaves pre-existing directories of unknown
-provenance). Separately, the write-through rename passes an absolute path without the
-long-path prefix, so a target past `MAX_PATH` relies on system long-path support. None of it
-has run on Windows. The Windows workflow's NTFS atomic-write tests pass, but power-loss
-durability is still untested. (spar of the status write, storage)
-
-Long-path half, decided (HYG-046 spar 01a26f15-1ec4-7473-822d-23dd51304683): the fix is a
-lexical long-path conversion of the whole destination, disk and UNC forms both, keeping the
-caller's namespace (mapped drive, the named share), so the rename and the `AlreadyExists`
-verification that follows name the same place. Not `canonicalize` of the parent (a second
-spelling, a normalized-name query that can fail on SMB). Not a shared `hodd-winpath` crate built
-from `hodd_vss::path`: that grammar refuses UNC by design, and hodd-source keeps needing hodd-vss
-for `ShadowMap` anyway. Blocked only on where the conversion may spell the verbatim prefix: the
-`verbatim-prefix-owner` textlint in `brokkr.toml` allows it in `hodd-vss/src/path.rs` alone, so
-the conversion needs either a rule exception for `durable.rs` or a home hodd-repo can reach.
+provenance). None of it has run on Windows, nor has the write-through rename's long-path
+destination (verbatim disk and UNC forms, unrun on mapped drives and shares). The Windows
+workflow's NTFS atomic-write tests pass, but power-loss durability is still untested. (spar
+of the status write, storage)
 
 ## BUG-057 - A rename between planning and the snapshot misses a planned mount
 

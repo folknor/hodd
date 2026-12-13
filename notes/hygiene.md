@@ -128,17 +128,15 @@ bytes, missing or malformed greeting times out, matching greeting proceeds. The 
 
 ## HYG-013 - Diagnostic caps and samplers are chosen per site, and some are uncapped
 
-`Diagnostics::MAX_WARNINGS` 50, `worker::MAX_FILE_ERRORS` 20, `MAX_CHANGED_FILE_SAMPLES` 5,
-`journal::WARNING_SAMPLE` 20, `ECHO` 200, `source::MAX_NOTE_SAMPLES` 5. The worker's
-`file_size_changed` hand-builds the same `WalkNoteGroup` that `Notes::warn` builds, with its
-own 5. `Diagnostics.errors` is uncapped, and `run_worker` pushes one error per missing
+`Diagnostics::MAX_WARNINGS` 50, `worker::MAX_FILE_ERRORS` 20, `worker::MAX_NOTE_SAMPLES` 5
+(walk notes and changed files, one `NoteGroup::record`), `journal::WARNING_SAMPLE` 20, `ECHO`
+200. `Diagnostics.errors` is uncapped, and `run_worker` pushes one error per missing
 artifact, with the artifact count from hook manifests (also uncapped). `ErrorSample`,
 `Diagnostics::warn` and `Msg::Warning` cap counts but not message length (a 32 KiB path or a
 hostile manifest path is stored whole in status and the event log). The worker result scales
 with artifact count and `FRAME_MAX` (32 MiB) discards a larger line, so the run degrades to
 "no report" with nothing saying why. `render_warning` joins up to five full paths on one line.
-Proposed: one `status::limits`; `WalkNoteGroup::record` as the only push with one limit;
-cap message lengths; derive the manifest cap from `FRAME_MAX`. (supervisor, operator, source)
+Proposed: one `status::limits`; cap message lengths; derive the manifest cap from `FRAME_MAX`. (supervisor, operator, source)
 
 ## HYG-015 - Host path and privilege reads swallow their errors
 
@@ -155,37 +153,28 @@ and onedrive patterns. These reads happen mid-run, after the repository open, an
 error; `ExcludeSet::compile` returns the dropped host paths as `fntb::to_globs` returns its
 `skipped`. (supervisor, source)
 
-## HYG-016 - Run-log residue: status texts still tag the run by hand, walk notes unlogged
+## HYG-017 - Log levels and status severity disagree per site
 
-The run log, UTC stamps, the logger-owned run tag, the worker stderr relay and the filter
-table landed. What remains:
-- The `Diagnostics` strings in `supervisor.rs` (`error`, `warn`, `stopped`: deadline, worker
-  start, VSS failure, journal write, status write and the rest) still begin `run {id}: `.
-  They are also `status.errors`/`warnings` text, which carries `run_id` already, and in the
-  run log the tag now appears twice. Dropping them needs `e2e.rs`'s VSS-deadline case
-  (asserts `errors[0]` starts `run {id}: worker deadline expired before VSS (`) changed with
-  them; then a textlint against `"run \{` string literals in `crates/hodd/src` holds it.
-- Walk notes keep five samples per kind and are never logged item by item, though the
-  worker's per-file error comment calls the log the only full record. Proposed: a `NoteSink`
-  the worker implements (log every note, sample for status); hodd-source has no `log`
-  dependency.
-- `worker.rs`'s per-file error comment still says the log "is a stream to the inherited
-  stderr, not state hodd keeps; retention belongs to its sink": worker stderr is now a pipe
-  the supervisor relays into the run log, whose retention is the run-directory count.
-- A logged message with an embedded newline produces an unstamped continuation line.
-(supervisor, operator, source)
+The worker logs no diagnostic text it also sends (a fatal is logged by the supervisor on
+receipt), and a failed protocol write is logged once. What remains is severity: a controlled
+stop is `warn` in the log and an error in status; per-file errors are `warn` in the log and
+errors in status; status write failure is `error`, journal compaction failure `warn`, a
+journal temp cleanup failure silent. And a worker whose supervisor stopped reading keeps
+archiving after its first failed write, every later report dropped. (supervisor, operator)
 
-## HYG-017 - One channel, three conventions for worker output
+## HYG-208 - Log delivery is synchronous on the backup's path
 
-The worker's `fatal()` logs and sends `Msg::Fatal`, and the supervisor logs it again, so every
-fatal appears twice under two pids; warnings appear once; per-file errors are logged by the
-worker only. A controlled stop is `warn` in the log and an error in status;
-per-file errors are `warn` in the log and errors in status; status write failure is `error`,
-journal compaction failure `warn`, a journal temp cleanup failure silent. Proposed: the worker
-logs nothing it also sends.
-`worker::send` swallows write errors without a trace after `started`, so a dead reader leaves
-the worker archiving for hours with every message dropped; log the first failure once.
-(supervisor, operator)
+Every log call writes stderr and the run log inline. The worker's stderr is a pipe the
+supervisor's relay thread drains, writing each line synchronously to its own stderr and then
+the run log; a stalled sink stops the relay, the pipe fills, and the worker blocks inside a
+`log::warn!` mid-archive. The supervisor's own logger blocks the same way, including while it
+drains worker stdout. The relay's bounded tail after worker exit does not cover this. Per-entry
+walk notes and per-file errors are now each logged, so a tree where every entry lacks a
+readable security descriptor sends one line per entry through this path, where status keeps
+only a count and samples. Proposed: a bounded nonblocking handoff on both sides of the pipe
+(bounded in records and bytes), drop counts reported where delivery succeeds, counts and
+samples for status kept regardless; a regression with a blocked sink while supervision still
+reaches its deadline. (supervisor, operator)
 
 ## HYG-018 - Direct stdout writes slip past the clippy ban
 
@@ -556,20 +545,11 @@ symlinks works on Windows. (storage)
 
 ## HYG-046 - Windows path grammar spelled in several places
 
-`hodd_vss::path` is the one grammar (volume and NT names, drive splits, component joins, DOS
-device stems, the shadow device shape, the lenient walker split), and `hodd_source::Roots`
-carries the roots invariant through config, the worker, `ShadowSource` and hodd-repo
-(`ReadSource::roots`); the supervisor holds `config::ValidatedRoots` and the job decodes
-`Roots` through `from_labels`. What is left (spar 01a26f15-1ec4-7473-822d-23dd51304683):
-
-- Drive offset enforcement remains open. A literal rule for `[..2]`, `[2..]` and
-  `len() > 3` also catches repository pack sharding, hex ID tests and placeholder parsing.
-- `LiveResolver::resolve` still blocks a non-drive-absolute path with its own message; with
-  `Roots` that only fires for a mount target, and `windows_artifact_key` drops a root that
-  fails `parse` with `filter_map`, unreachable for `Roots` but silent.
-- Win32 error conversion outside hodd-source keeps its own idioms (`cast_signed` in
-  hodd-vss `win/volume.rs` and `platform.rs`, `i32::try_from(..).ok()` in hodd-repo
-  `durable.rs`). (source, binary-control)
+`hodd_source::artifact_key` takes `&[PathBuf]`, so the hook manifest path (`hooks.rs`
+`read_manifest` and `run_hooks`, fed by the supervisor's `Option<ValidatedRoots>`) can hand
+it roots outside the grammar; `windows_artifact_key` now refuses one with
+`ArtifactError::InvalidRoot` instead of dropping it. Proposed: take `&Roots`, deciding what a
+manifest with artifacts means when the supervisor has no roots. (source, binary-control)
 
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
@@ -888,20 +868,15 @@ per-directory refusal for duplicate names. (source, pipeline, supervisor)
 **Rec:** fix the exclusion-effect counts first; silently excluded data is the failure an
 operator would least expect from a backup tool.
 
-The 2026-12-13 design hunt adds: `Notes` is `Arc<Mutex<BTreeMap<..>>>`, cloned out of
-`ShadowSource` before the walk and read after; the walk is a single-threaded iterator, and the
-mutex exists only because the handle is taken before the iterator moves into hodd-repo. Detail
-strings are written in `source.rs` and headlines in `worker.rs` `render_notes`, and `worker.rs`
-reimplements the same count-plus-five-samples logic for `changed_files` on its own
-`Arc<Mutex<WalkNoteGroup>>` (the sampler duplication is also HYG-013's subject). The SACL-dropped
-warning travels sys (`SdPolicy` atomics) to source (`take_sacl_dropped`) to winattrs
-(`WindowsMetadataNote::SaclDropped`) to Notes, three hops for one boolean with an atomic swap
-protocol to avoid losing it. Proposed: a small `Samples<K>` accumulator (count plus capped
-samples) used by the walk and the worker; `WalkNoteKind` owns its headline text next to its
-detail text; `SdPolicy` becomes plain walk state that emits the note itself when it flips, given
-the notes sink. Whether the sink is a mutex or is handed back at the end depends on hodd-repo's
-API: if `archive_with_parent_outcome` returned the source (or its iterator), the lock would be
-unnecessary. Reach: `source.rs`, sys, `winattrs.rs`, `worker.rs`. (source)
+The 2026-12-13 design hunt adds: detail strings are written in `source.rs` and headlines in
+`worker.rs` `headline`; the walk reports each note to a required `hodd_source::NoteSink`, and
+the worker's sink logs it and samples it under one `NoteGroup::record` shared with changed
+files. The SACL-dropped warning travels sys (`SdPolicy` atomics) to source
+(`take_sacl_dropped`) to winattrs (`WindowsMetadataNote::SaclDropped`) to the sink, three hops
+for one boolean with an atomic swap protocol to avoid losing it. Proposed: `WalkNoteKind` owns
+its headline text next to its detail text; `SdPolicy` becomes plain walk state that emits the
+note itself when it flips, given the sink. Reach: `source.rs`, sys, `winattrs.rs`,
+`worker.rs`. (source)
 
 ## HYG-059 - Small one-offs
 
@@ -960,28 +935,14 @@ check (`excluded_by_marker`) takes the other route and skips non-UTF-8 entry nam
 state the rule (ill-formed names never match a literal, or match by their WTF-8 bytes) and test
 it with a name holding a lone surrogate. (source)
 
-## HYG-160 - Status omission lines point at "the log" without saying which
+## HYG-160 - Status does not name the run log its omission lines point at
 
-Every backup past admission now writes `<state>/runs/<run-id>/hodd.log` (`state::RunDir::log`),
-but `status.json` does not name it. `Diagnostics::write_status` in `crates/hodd/src/supervisor.rs`
-appends "N more file errors not shown" with no pointer at all, though the worker's per-file error
-comment in `worker.rs` calls the log the only full record of the files a backup missed; the
-warning, cache-write and REST-retry counters say "See the log for details.", and `rest.rs`'s two
-retry failures say "see the log for details", without saying the log is the run's `hodd.log` and
-not stderr or the event log. `HookStatus.log` already carries a hook's log path. Proposed: a
-`log` field on `Status` (the run log path, `null` when the run made none) and omission texts that
-name it, or at least say "the run log". (supervisor, operator)
-
-## HYG-192 - The hook spawner strips verbatim prefixes by hand outside the path grammar
-
-`hodd_vss::path` is meant to be hodd's one Windows path grammar, but `user_path` in
-`crates/hodd/src/platform.rs` (Windows, used for a hook's current directory with
-`CreateProcess`) strips `\\?\` and `\\?\UNC\` itself: std `Prefix::VerbatimDisk` and
-`Prefix::VerbatimUNC` select the case, then fixed UTF-16 offsets (`original[4..len - 1]`,
-`wide[6] = '\\'`, `wide[6..]`) cut the prefix, and a round trip through `std::path::absolute`
-decides whether the result is kept. No textlint rule catches it because no prefix literal
-appears. Proposed: a `hodd_vss::path` function that turns a verbatim disk or UNC path into its
-DOS spelling when that spelling is lossless, used here. (binary-control)
+Every backup past admission writes `<state>/runs/<run-id>/hodd.log` (`state::RunDir::log`), and
+`Diagnostics::write_status`'s omission lines (file errors, warnings, cache-write and REST-retry
+counters) say "See the run log for details.", but `status.json` does not carry the path, while
+`HookStatus.log` carries a hook's. `rest.rs`'s two retry failures still say "see the log for
+details"; they also reach commands with no run log. Proposed: a `log` field on `Status` (the run
+log path, `null` when the run made none). (supervisor, operator)
 
 ## HYG-193 - notes_drop.py removes entries from only some findings documents
 
