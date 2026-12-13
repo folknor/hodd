@@ -15,12 +15,12 @@
 //!   It exists for the end-to-end tests and is not compiled on Windows.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hodd_vss::{Guid, OtherWriters, Phase, WriterPolicy, WriterSelector};
 
 use crate::config::{VssMode, VssWriters, WriterPreset};
+use crate::deadline::{Cutoff, Deadline};
 use crate::protocol::ResolverSpec;
 use crate::status::WriterStatus;
 
@@ -53,40 +53,63 @@ impl Created {
 pub struct Finished {
     /// Everything succeeded (notification, deletion, no cleanup issue).
     pub ok: bool,
+    /// `BackupComplete` was confirmed delivered to the writers (never, for an abort).
+    pub notified: bool,
     /// Writer statuses after `BackupComplete` (empty for abort).
     pub writers: Vec<WriterStatus>,
     pub messages: Vec<String>,
 }
 
-/// A live snapshot set.
+/// A live snapshot set. `complete` and `abort` start the release and return at once; the
+/// caller decides how long to wait ([`release`]). Nothing joins the thread doing the work.
 pub trait ShadowSet: Send {
     fn created(&self) -> &Created;
     /// `BackupComplete`, then delete and release. Call only after the snapshot is committed.
     /// `deadline` (hodd's release watchdog) alone bounds the asynchronous waits; sets
     /// without such waits ignore it.
-    fn complete(self: Box<Self>, deadline: Instant) -> Finished;
+    fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending>;
     /// `AbortBackup`, then delete and release.
-    fn abort(self: Box<Self>) -> Finished;
+    fn abort(self: Box<Self>) -> Box<dyn Pending>;
+    /// Neither: keep the set until process exit, sending no abort or disconnect signal.
+    /// For a set a worker may still be reading, or when the process is about to end.
+    fn leave(self: Box<Self>);
+}
+
+/// A release in progress.
+pub trait Pending: Send {
+    /// Waits up to `timeout`: `Some` once the release is over (a lost release thread is a
+    /// failed [`Finished`]), `None` while it may still finish.
+    fn wait(&mut self, timeout: Duration) -> Option<Finished>;
+}
+
+/// A release that finished before anyone waited (the fake and test sets).
+#[cfg_attr(windows, allow(dead_code))]
+struct Done(Option<Finished>);
+
+impl Pending for Done {
+    fn wait(&mut self, _: Duration) -> Option<Finished> {
+        self.0.take()
+    }
+}
+
+/// A release that never returns (`HODD_FAKE_VSS=hang`, tests).
+#[cfg_attr(windows, allow(dead_code))]
+struct Hung;
+
+impl Pending for Hung {
+    fn wait(&mut self, timeout: Duration) -> Option<Finished> {
+        std::thread::sleep(timeout);
+        None
+    }
 }
 
 // The Linux fake ignores the options.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Options {
     pub writers: WriterPolicy,
-    /// Upper bound for the whole create (the run's soft deadline may be closer than
-    /// hodd-vss's own default).
-    pub timeout: Duration,
-}
-
-impl Options {
-    /// Use the provider's default create budget.
-    pub fn with_default_timeout(writers: WriterPolicy) -> Self {
-        // The Windows provider takes the minimum of this cap and the library default.
-        Self {
-            writers,
-            timeout: Duration::MAX,
-        }
-    }
+    /// When the create must be over: the run's soft deadline for a backup, none for
+    /// `vss-test`. hodd-vss also ends it after its own default budget from the start.
+    pub deadline: Deadline,
 }
 
 /// Why a set could not be created.
@@ -95,6 +118,9 @@ pub struct Failure {
     pub message: String,
     /// The writer findings that failed it, if that was the reason.
     pub findings: Vec<String>,
+    /// The caller's bound that ended the create wait (a deadline in [`Options`], or a
+    /// console close), as opposed to a failure of VSS itself.
+    pub cutoff: Option<Cutoff>,
 }
 
 impl Failure {
@@ -103,6 +129,7 @@ impl Failure {
         Self {
             message: message.into(),
             findings: Vec::new(),
+            cutoff: None,
         }
     }
 
@@ -116,6 +143,16 @@ impl Failure {
                 }
                 _ => Vec::new(),
             },
+            cutoff: None,
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn cut(cutoff: Cutoff) -> Self {
+        Self {
+            message: format!("the create did not finish within {cutoff}"),
+            findings: Vec::new(),
+            cutoff: Some(cutoff),
         }
     }
 }
@@ -154,128 +191,71 @@ pub fn start(mode: VssMode, provider: &dyn Provider, roots: &[PathBuf], opts: &O
 pub enum Release {
     Completed(Finished),
     Aborted(Finished),
-    /// `complete()`/`abort()` did not return before `cutoff`; the helper thread is left
-    /// behind and process exit is the backstop.
+    /// `complete()`/`abort()` did not return before `cutoff`; the release goes on without
+    /// a listener and process exit is the backstop.
     Unfinished {
         completing: bool,
         cutoff: Cutoff,
     },
-    SpawnFailed(std::io::Error),
 }
 
-/// Which deadline ended an unfinished release wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cutoff {
-    /// `vss-cleanup-timeout`.
-    Timeout,
-    /// The run's `max-runtime` deadline, when it came before `vss-cleanup-timeout`.
-    RunDeadline,
-    /// The console-close deadline, which leaves the rest of the close grace
-    /// for the journal and status writes.
-    ConsoleClose,
+/// Which release to run.
+#[derive(Debug, Clone, Copy)]
+pub enum Finish {
+    /// `complete()`, its asynchronous waits bounded by `by`.
+    Complete {
+        by: Instant,
+    },
+    Abort,
 }
 
-/// How often the release wait re-reads the console-close deadline, which a close can set
-/// while the wait is under way.
+/// How often a VSS wait re-reads the console-close deadline, which a close can set while
+/// the wait is under way.
 const CLOSE_POLL: Duration = Duration::from_millis(100);
 
-/// Calls `complete()` if the worker reported a committed snapshot, else `abort()`, on a
-/// helper thread, waiting at most `timeout`, never past `run_deadline` (a backup's
-/// `max-runtime`; `None` for `vss-test`), and no later than the console-close deadline
-/// once a close is recorded, even mid-wait. The caller must have stopped and reaped the
-/// worker first. One deadline, taken before the helper starts, bounds both the
-/// wait here and the completion's own asynchronous waits (it is the completion's whole
-/// budget, independent of the create's time-left cap); a close cuts only the wait, and
-/// the helper keeps what is left of the process's life. The helper is started even when
-/// the deadline has already passed: a completion handed an expired deadline skips
-/// `BackupComplete` but still releases the set, and the wait here ends at once.
-pub fn release(
-    set: Box<dyn ShadowSet>,
-    committed: bool,
-    timeout: Duration,
-    run_deadline: Option<Instant>,
-) -> Release {
-    release_until(
-        set,
-        committed,
-        timeout,
-        run_deadline,
-        crate::interrupt::close_deadline,
-    )
+/// The bound named in an unfinished release's message. `Own` is `vss-cleanup-timeout`.
+pub fn release_bound(cutoff: Cutoff, cleanup_timeout: Duration) -> String {
+    match cutoff {
+        Cutoff::Own => format!("{}s (vss-cleanup-timeout)", cleanup_timeout.as_secs()),
+        other => other.to_string(),
+    }
+}
+
+/// Starts the release `finish` names and waits for it until `wait`, cut by the
+/// console-close deadline once a close is recorded, even mid-wait. The caller must have
+/// stopped and reaped the worker first. The completion's own budget (`Finish::Complete`)
+/// is fixed by the caller and is independent of the create's; a close cuts only the wait,
+/// and the release keeps what is left of the process's life. The release is started
+/// even when the deadline has already passed: a completion handed an expired deadline
+/// skips `BackupComplete` but still releases the set, and the wait here ends at once.
+pub fn release(set: Box<dyn ShadowSet>, finish: Finish, wait: Deadline) -> Release {
+    release_until(set, finish, wait, crate::interrupt::close_deadline)
 }
 
 /// [`release`] with the close deadline read through `close`, so tests can close.
 fn release_until(
     set: Box<dyn ShadowSet>,
-    committed: bool,
-    timeout: Duration,
-    run_deadline: Option<Instant>,
+    finish: Finish,
+    wait: Deadline,
     close: impl Fn() -> Option<Instant>,
 ) -> Release {
-    let now = Instant::now();
-    // An unrepresentable instant (a `Duration::MAX`-like timeout) means "a year from now".
-    let watchdog = now
-        .checked_add(timeout)
-        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
-    // The configured timeout wins a tie, as it does against a close.
-    let (deadline, expiry) = match run_deadline {
-        Some(run) if run < watchdog => (run, Cutoff::RunDeadline),
-        _ => (watchdog, Cutoff::Timeout),
+    let (mut pending, completing) = match finish {
+        Finish::Complete { by } => (set.complete(by), true),
+        Finish::Abort => (set.abort(), false),
     };
-    let (tx, rx) = mpsc::channel();
-    let work = move || {
-        let r = if committed {
-            set.complete(deadline)
-        } else {
-            set.abort()
-        };
-        _ = tx.send(r);
-    };
-    if let Err(e) = std::thread::Builder::new()
-        .name("vss-release".into())
-        .spawn(work)
-    {
-        // Dropping the closure drops the set, signalling abort without waiting for it.
-        return Release::SpawnFailed(e);
-    }
-    let received = loop {
-        let now = Instant::now();
+    loop {
         // The configured deadline wins a tie, so a close seen at the same moment does not
         // relabel a wait the timeout already ended.
-        if now >= deadline {
-            break Err(expiry);
-        }
-        let mut slice = deadline - now;
-        if let Some(c) = close() {
-            if now >= c {
-                break Err(Cutoff::ConsoleClose);
-            }
-            slice = slice.min(c - now);
-        }
-        match rx.recv_timeout(slice.min(CLOSE_POLL)) {
-            Ok(f) => break Ok(Some(f)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(None),
-        }
-    };
-    match received {
-        Ok(Some(f)) if committed => Release::Completed(f),
-        Ok(Some(f)) => Release::Aborted(f),
-        Err(cutoff) => Release::Unfinished {
-            completing: committed,
-            cutoff,
-        },
-        Ok(None) => {
-            let f = Finished {
-                ok: false,
-                writers: Vec::new(),
-                messages: vec!["VSS release thread panicked".into()],
-            };
-            if committed {
+        let slice = match wait.with_close(close()).remaining(Instant::now()) {
+            Ok(left) => left.min(CLOSE_POLL),
+            Err(cutoff) => return Release::Unfinished { completing, cutoff },
+        };
+        if let Some(f) = pending.wait(slice) {
+            return if completing {
                 Release::Completed(f)
             } else {
                 Release::Aborted(f)
-            }
+            };
         }
     }
 }
@@ -341,14 +321,16 @@ mod win {
     //! Unproven until run on Windows.
 
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use hodd_vss::{
-        ComSecurity, Completion, DeletionOutcome, SnapshotOptions, SnapshotSet, StatusReport,
+        ComSecurity, Completion, DeletionOutcome, Finishing, SnapshotOptions, SnapshotSet,
+        StatusReport,
     };
 
     use super::{
-        Created, Failure, Finished, Options, Provider, ShadowSet, phase_is_creation, writer_status,
+        CLOSE_POLL, Created, Failure, Finished, Options, Pending, Provider, ShadowSet,
+        phase_is_creation, writer_status,
     };
     use crate::protocol::ResolverSpec;
 
@@ -356,10 +338,30 @@ mod win {
 
     impl Provider for System {
         fn create(&self, roots: &[PathBuf], opts: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
-            // The library caps the per-operation limit by the create budget itself.
-            let o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone())
-                .with_timeout_cap(opts.timeout);
-            let set = SnapshotSet::for_paths(roots, &o).map_err(|e| Failure::from_error(&e))?;
+            // The library ends the create at the earlier of this deadline and its own
+            // default budget; this wait also ends at a console close.
+            let o = SnapshotOptions::new(ComSecurity::LocalRequester, opts.writers.clone());
+            let mut creating = SnapshotSet::start(roots, &o, opts.deadline.instant())
+                .map_err(|e| Failure::from_error(&e))?;
+            let set = loop {
+                let deadline = opts.deadline.live();
+                let slice = match deadline.remaining(Instant::now()) {
+                    Ok(left) => left.min(CLOSE_POLL),
+                    // Dropping `creating` abandons the create; the worker tears it down.
+                    Err(cutoff) => return Err(Failure::cut(cutoff)),
+                };
+                match creating.wait(slice) {
+                    Ok(Ok(set)) => break set,
+                    Ok(Err(e)) => {
+                        // The library's own timeout at our deadline is our cutoff.
+                        return Err(match deadline.remaining(Instant::now()) {
+                            Err(cutoff) => Failure::cut(cutoff),
+                            Ok(_) => Failure::from_error(&e),
+                        });
+                    }
+                    Err(still) => creating = still,
+                }
+            };
             let mut warnings: Vec<String> = set.warnings().to_vec();
             // The requester logs retries at debug level only; these warnings are where
             // their causes are reported.
@@ -414,21 +416,60 @@ mod win {
             &self.created
         }
 
-        fn complete(self: Box<Self>, deadline: Instant) -> Finished {
-            finished(&self.set.complete(deadline))
+        fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending> {
+            Box::new(Waiting {
+                finishing: Some(self.set.complete(deadline)),
+                done: |c: Result<Completion, hodd_vss::Error>| match c {
+                    Ok(c) => finished(&c),
+                    Err(e) => lost("complete", &e),
+                },
+            })
         }
 
-        fn abort(self: Box<Self>) -> Finished {
-            match self.set.abort() {
-                Ok(()) => Finished {
-                    ok: true,
-                    ..Finished::default()
+        fn abort(self: Box<Self>) -> Box<dyn Pending> {
+            Box::new(Waiting {
+                finishing: Some(self.set.abort()),
+                done: |r: Result<Result<(), hodd_vss::Error>, hodd_vss::Error>| match r {
+                    Ok(Ok(())) => Finished {
+                        ok: true,
+                        ..Finished::default()
+                    },
+                    Ok(Err(e)) => Finished {
+                        messages: vec![format!("abort: {e}")],
+                        ..Finished::default()
+                    },
+                    Err(e) => lost("abort", &e),
                 },
-                Err(e) => Finished {
-                    ok: false,
-                    writers: Vec::new(),
-                    messages: vec![format!("abort: {e}")],
-                },
+            })
+        }
+
+        fn leave(self: Box<Self>) {
+            self.set.leave();
+        }
+    }
+
+    fn lost(op: &str, e: &hodd_vss::Error) -> Finished {
+        Finished {
+            messages: vec![format!("{op}: {e}")],
+            ..Finished::default()
+        }
+    }
+
+    /// A library release in flight and how its outcome maps to [`Finished`].
+    struct Waiting<T, F> {
+        finishing: Option<Finishing<T>>,
+        done: F,
+    }
+
+    impl<T: Send, F: Fn(Result<T, hodd_vss::Error>) -> Finished + Send> Pending for Waiting<T, F> {
+        fn wait(&mut self, timeout: Duration) -> Option<Finished> {
+            let finishing = self.finishing.take()?;
+            match finishing.wait(timeout) {
+                Ok(outcome) => Some((self.done)(outcome)),
+                Err(still) => {
+                    self.finishing = Some(still);
+                    None
+                }
             }
         }
     }
@@ -459,6 +500,7 @@ mod win {
         messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
         Finished {
             ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
+            notified: c.notify.is_ok(),
             writers,
             messages,
         }
@@ -471,7 +513,7 @@ mod fake {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    use super::{Created, Failure, Finished, Options, Provider, ShadowSet};
+    use super::{Created, Done, Failure, Finished, Hung, Options, Pending, Provider, ShadowSet};
     use crate::protocol::ResolverSpec;
     use crate::status::WriterStatus;
 
@@ -533,6 +575,7 @@ mod fake {
                     return Err(Failure {
                         message: "fake VSS failure (HODD_FAKE_VSS=fail)".into(),
                         findings: vec!["writer `Fake Writer` failed-at-freeze at snapshot".into()],
+                        cutoff: None,
                     });
                 }
                 Mode::Unavailable => return Err(Failure::new("VSS is only available on Windows")),
@@ -573,17 +616,16 @@ mod fake {
     }
 
     impl Fake {
-        fn finish(&self, event: &str) -> Finished {
+        fn finish(&self, event: &str, notified: bool) -> Box<dyn Pending> {
             note(self.log.as_deref(), event);
             if self.hang {
-                loop {
-                    std::thread::park();
-                }
+                return Box::new(Hung);
             }
-            Finished {
+            Box::new(Done(Some(Finished {
                 ok: true,
+                notified,
                 ..Finished::default()
-            }
+            })))
         }
     }
 
@@ -591,12 +633,13 @@ mod fake {
         fn created(&self) -> &Created {
             &self.created
         }
-        fn complete(self: Box<Self>, _deadline: std::time::Instant) -> Finished {
-            self.finish("complete")
+        fn complete(self: Box<Self>, _deadline: std::time::Instant) -> Box<dyn Pending> {
+            self.finish("complete", true)
         }
-        fn abort(self: Box<Self>) -> Finished {
-            self.finish("abort")
+        fn abort(self: Box<Self>) -> Box<dyn Pending> {
+            self.finish("abort", false)
         }
+        fn leave(self: Box<Self>) {}
     }
 }
 
@@ -637,34 +680,38 @@ mod tests {
         created: Created,
     }
 
+    impl TestSet {
+        fn finish(&self, notified: bool) -> Box<dyn Pending> {
+            if self.hang {
+                return Box::new(Hung);
+            }
+            Box::new(Done(Some(Finished {
+                ok: true,
+                notified,
+                ..Finished::default()
+            })))
+        }
+    }
+
     impl ShadowSet for TestSet {
         fn created(&self) -> &Created {
             &self.created
         }
-        fn complete(self: Box<Self>, deadline: Instant) -> Finished {
+        fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending> {
             self.log.push("complete");
             self.log
                 .1
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(deadline);
-            if self.hang {
-                std::thread::sleep(Duration::from_secs(30));
-            }
-            Finished {
-                ok: true,
-                ..Finished::default()
-            }
+            self.finish(true)
         }
-        fn abort(self: Box<Self>) -> Finished {
+        fn abort(self: Box<Self>) -> Box<dyn Pending> {
             self.log.push("abort");
-            if self.hang {
-                std::thread::sleep(Duration::from_secs(30));
-            }
-            Finished {
-                ok: true,
-                ..Finished::default()
-            }
+            self.finish(false)
+        }
+        fn leave(self: Box<Self>) {
+            self.log.push("leave");
         }
     }
 
@@ -700,7 +747,7 @@ mod tests {
     fn opts() -> Options {
         Options {
             writers: writer_policy(&VssWriters::default()),
-            timeout: Duration::from_secs(1),
+            deadline: Deadline::never(),
         }
     }
 
@@ -735,6 +782,10 @@ mod tests {
         ));
     }
 
+    fn wait(t: Instant, bound: Duration) -> Deadline {
+        Deadline::after(t, bound)
+    }
+
     #[test]
     fn release_completes_only_after_commit() {
         let log = Log::default();
@@ -745,29 +796,30 @@ mod tests {
                 created: created(),
             })
         };
-        // The completion's own budget is the release deadline, not anything from the create.
-        let before = Instant::now();
+        // The completion's own budget is the caller's, not anything from the create.
+        let t = Instant::now();
+        let by = t + Duration::from_secs(5);
         assert!(matches!(
-            release(set(false), true, Duration::from_secs(5), None),
-            Release::Completed(f) if f.ok
+            release(set(false), Finish::Complete { by }, wait(t, Duration::from_secs(5))),
+            Release::Completed(f) if f.ok && f.notified
         ));
-        let after = Instant::now();
-        let deadlines = log.deadlines();
-        assert_eq!(deadlines.len(), 1);
-        assert!(deadlines[0] >= before + Duration::from_secs(5));
-        assert!(deadlines[0] <= after + Duration::from_secs(5));
+        assert_eq!(log.deadlines(), vec![by]);
         assert!(matches!(
-            release(set(false), false, Duration::from_secs(5), None),
-            Release::Aborted(f) if f.ok
+            release(set(false), Finish::Abort, wait(t, Duration::from_secs(5))),
+            Release::Aborted(f) if f.ok && !f.notified
         ));
         assert_eq!(log.get(), vec!["complete", "abort"]);
 
         let t = Instant::now();
         assert!(matches!(
-            release(set(true), false, Duration::from_millis(200), None),
+            release(
+                set(true),
+                Finish::Abort,
+                wait(t, Duration::from_millis(200))
+            ),
             Release::Unfinished {
                 completing: false,
-                cutoff: Cutoff::Timeout
+                cutoff: Cutoff::Own
             }
         ));
         assert!(t.elapsed() < Duration::from_secs(5), "bounded");
@@ -783,51 +835,39 @@ mod tests {
                 created: created(),
             })
         };
-        // A run deadline before the watchdog is the completion's budget and ends the wait.
+        // A run deadline before the configured timeout ends the wait and names it.
         let t = Instant::now();
-        let run = t + Duration::from_millis(200);
+        let run = Deadline::at(t + Duration::from_millis(200), Cutoff::Run);
+        let bound = wait(t, Duration::from_secs(60)).min(run);
         assert!(matches!(
-            release(set(true), true, Duration::from_secs(60), Some(run)),
+            release(set(true), Finish::Complete { by: t }, bound),
             Release::Unfinished {
                 completing: true,
-                cutoff: Cutoff::RunDeadline
+                cutoff: Cutoff::Run
             }
         ));
         assert!(
             t.elapsed() < Duration::from_secs(5),
             "ended at the run deadline"
         );
-        let waited = Instant::now();
-        while log.deadlines().is_empty() && waited.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(log.deadlines(), vec![run]);
-        // An already expired run deadline still dispatches the release.
+        // An already expired deadline still dispatches the release, and the wait ends at once.
+        let expired = Deadline::at(t, Cutoff::Run);
         assert!(matches!(
-            release(set(false), true, Duration::from_secs(60), Some(t)),
-            Release::Completed(_)
-                | Release::Unfinished {
-                    cutoff: Cutoff::RunDeadline,
-                    ..
-                }
-        ));
-        // The wait may end before the helper runs; give it time to record its deadline.
-        let waited = Instant::now();
-        while log.deadlines().len() < 2 && waited.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(log.deadlines(), vec![run, t]);
-        // A later run deadline leaves the watchdog in charge.
-        let t = Instant::now();
-        assert!(matches!(
-            release(
-                set(true),
-                false,
-                Duration::from_millis(200),
-                Some(t + Duration::from_secs(60))
-            ),
+            release(set(true), Finish::Complete { by: t }, expired),
             Release::Unfinished {
-                cutoff: Cutoff::Timeout,
+                cutoff: Cutoff::Run,
+                ..
+            }
+        ));
+        assert_eq!(log.get(), vec!["complete", "complete"]);
+        // A later run deadline leaves the configured timeout in charge.
+        let t = Instant::now();
+        let bound = wait(t, Duration::from_millis(200))
+            .min(Deadline::at(t + Duration::from_secs(60), Cutoff::Run));
+        assert!(matches!(
+            release(set(true), Finish::Abort, bound),
+            Release::Unfinished {
+                cutoff: Cutoff::Own,
                 ..
             }
         ));
@@ -846,13 +886,29 @@ mod tests {
             (t.elapsed() >= Duration::from_millis(300)).then(|| t + Duration::from_millis(500))
         };
         assert!(matches!(
-            release_until(set, true, Duration::from_secs(60), None, close),
+            release_until(
+                set,
+                Finish::Complete { by: t },
+                wait(t, Duration::from_secs(60)),
+                close
+            ),
             Release::Unfinished {
                 completing: true,
-                cutoff: Cutoff::ConsoleClose
+                cutoff: Cutoff::Close
             }
         ));
         assert!(t.elapsed() < Duration::from_secs(5), "ended at the close");
+    }
+
+    #[test]
+    fn release_bound_names_the_configured_timeout() {
+        let five = Duration::from_secs(5);
+        assert_eq!(release_bound(Cutoff::Own, five), "5s (vss-cleanup-timeout)");
+        assert_eq!(release_bound(Cutoff::Run, five), "the run's max-runtime");
+        assert_eq!(
+            release_bound(Cutoff::Close, five),
+            "the console close grace"
+        );
     }
 
     #[test]

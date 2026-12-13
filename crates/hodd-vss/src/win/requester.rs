@@ -36,13 +36,14 @@ pub(crate) struct Created {
 }
 
 /// Discovers roots once, then runs fresh requester attempts under the same soft budget
-/// using [`retry::run`]. The budget starts here, after worker and COM setup.
+/// using [`retry::run`]. The budget was fixed by the caller before the worker thread
+/// started, so worker and COM setup count against it.
 pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
+    budget: Budget,
     mut warnings: Vec<String>,
 ) -> Result<(Session, Created), Error> {
-    let budget = Budget::new(opts.timeout(), opts.phase_timeout());
     let sources = roots
         .iter()
         .map(|root| {

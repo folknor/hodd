@@ -24,20 +24,21 @@ use hodd_repo::repofile::SnapshotFile;
 use hodd_source::ValidatedExcludes;
 
 use crate::config::{Config, HookWhen, OnFailure, VssMode};
+use crate::deadline::{Cutoff, Deadline};
 use crate::exit::Exit;
 use crate::hooks;
 use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
-use crate::platform::{ChildGone, ChildOutcome, ChildStop, Unconfirmed, Wake};
+use crate::platform::{ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed, Wake};
 use crate::protocol::tags::{HODD_TAG, run_id_of, run_tag};
 use crate::protocol::{self, Artifact, Job, Msg, ResolverSpec, WorkerResult};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
-use crate::vss::{self, Cutoff, Release, ShadowSet, Start};
+use crate::vss::{self, Finish, Release, ShadowSet, Start};
 
 use diagnostics::{Diagnostics, RepositoryWarnings};
 
-/// How long a killed worker may take to actually exit. Not made
+/// How long a killed worker may take to actually exit, never past `max-runtime`. Not made
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
 /// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -141,9 +142,10 @@ pub struct Args {
 /// minutes rounded up. `check-config --task-time-limit` prints it for register-task.ps1,
 /// which puts it both in the task's `ExecutionTimeLimit` and on its command line, and a
 /// run started with a smaller value refuses before any work. The margin is outer slack:
-/// every configured wait of the run ends by `max-runtime`; the margin absorbs only the
-/// fixed bounds (such as worker and hook reap) and synchronous work that cannot be
-/// cut, including final journal and status publication.
+/// every wait of the run, the worker's reap and the reading of its last output included,
+/// ends by `max-runtime`; the margin absorbs only the reap of an after hook stopped at
+/// `max-runtime` (a few seconds) and synchronous work that cannot be cut: COM calls,
+/// a REST request already in flight, and final journal and status publication.
 pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
     max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
@@ -321,6 +323,17 @@ fn release_action(
     } else {
         ReleaseAction::Abort
     }
+}
+
+/// How the before-snapshot hooks ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hooks {
+    Done,
+    /// An `on-failure = "abort"` hook failed: exit 21.
+    Abort,
+    /// An `on-failure = "abort"` hook was stopped by, or had no time left before, the
+    /// run's deadline (named): exit 20.
+    Deadline(String),
 }
 
 /// Why the supervisor stopped the worker.
@@ -522,6 +535,24 @@ impl Run<'_> {
         self.deadline() - self.cfg.cleanup_budget
     }
 
+    /// `max-runtime`, as a bound on a wait.
+    fn run_bound(&self) -> Deadline {
+        Deadline::at(self.deadline(), Cutoff::Run)
+    }
+
+    /// The soft deadline, as a bound on a wait.
+    fn soft_bound(&self) -> Deadline {
+        Deadline::at(self.soft_deadline(), Cutoff::Soft)
+    }
+
+    /// The worker's reap: [`REAP_TIMEOUT`], never past `max-runtime`.
+    fn worker_reap(&self) -> Reap {
+        Reap {
+            bound: REAP_TIMEOUT,
+            ceiling: self.run_bound(),
+        }
+    }
+
     fn deadline_before(&mut self, step: &str) -> Exit {
         self.diagnostics.stopped(format!(
             "run {}: worker deadline expired before {step} ({}s max-runtime with {}s reserved for cleanup)",
@@ -711,12 +742,22 @@ impl Run<'_> {
 
         // Before-snapshot hooks must publish their artifacts before creating VSS.
         // Keep HODD_RESULT set to an empty string for before-snapshot hook scripts.
-        let hook_abort = self.run_hooks(HookWhen::BeforeSnapshot, "");
+        let hooks = self.run_hooks(HookWhen::BeforeSnapshot, "");
         if interrupt::requested() {
             return self.interrupted();
         }
-        if hook_abort {
-            return Exit::HookAbort;
+        match hooks {
+            Hooks::Done => {}
+            Hooks::Abort => return Exit::HookAbort,
+            Hooks::Deadline(name) => {
+                self.diagnostics.stopped(format!(
+                    "run {}: worker deadline expired during before-snapshot hook {name} ({}s max-runtime with {}s reserved for cleanup)",
+                    self.run_id,
+                    self.cfg.max_runtime.as_secs(),
+                    self.cfg.cleanup_budget.as_secs()
+                ));
+                return Exit::Timeout;
+            }
         }
 
         let resolver = match self.start_vss() {
@@ -844,17 +885,24 @@ impl Run<'_> {
         };
         let provider = vss::system();
         let writers = vss::writer_policy(&cfg.vss_writers);
-        let timeout = self
-            .soft_deadline()
-            .saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
+        let deadline = self.soft_bound();
+        if deadline.remaining(Instant::now()).is_err() {
             return Err(self.deadline_before("VSS"));
         }
-        let opts = vss::Options { writers, timeout };
+        let opts = vss::Options { writers, deadline };
         match vss::start(mode, &*provider, &self.roots, &opts) {
             Start::Off => {
                 self.vss = Vss::Off;
                 Ok(ResolverSpec::Live)
+            }
+            // The run's own bounds cut the create, whatever the VSS mode.
+            Start::Fallback(f) | Start::Failed(f) if f.cutoff == Some(Cutoff::Close) => {
+                self.writer_findings.extend(f.findings);
+                Err(self.interrupted())
+            }
+            Start::Fallback(f) | Start::Failed(f) if f.cutoff.is_some() => {
+                self.writer_findings.extend(f.findings);
+                Err(self.deadline_before("the end of the VSS create"))
             }
             Start::Fallback(f) => {
                 self.vss = Vss::Fallback;
@@ -892,8 +940,11 @@ impl Run<'_> {
     }
 
     /// Calls `complete()` if the worker reported a committed snapshot, else `abort()`,
-    /// bounded by `vss-cleanup-timeout` and the run deadline. Release requires proof
-    /// that any worker that could read the set has exited.
+    /// waiting at most `vss-cleanup-timeout` and never past `max-runtime`. Release requires
+    /// proof that any worker that could read the set has exited. `completed` is recorded
+    /// only when BackupComplete was confirmed delivered: a completion that could not
+    /// deliver it (an expired deadline, a failed or ambiguous notification) is
+    /// `complete-unconfirmed`, since the writers may have been told the backup aborted.
     fn release_vss(&mut self) {
         let Some(set) = self.vss_set.take() else {
             return;
@@ -906,12 +957,12 @@ impl Run<'_> {
             self.commit,
         ) {
             ReleaseAction::Leave(why) => {
-                // Keep the shadow alive until process exit if the worker may still be
-                // reading it or the console is closing. SnapshotSet::drop would signal
-                // AbortBackup, the wrong operation after a repository commit. On Windows,
-                // closing the worker job handle requests termination, and process exit
-                // releases the auto-release snapshot set.
-                std::mem::forget(set);
+                // Keep the shadow alive until process exit: a worker that may still be
+                // reading must not have it deleted under it (abort and drop both tear the
+                // set down), and a closing console leaves no time to wait for either. On
+                // Windows, closing the worker job handle requests termination, and process
+                // exit releases the auto-release snapshot set.
+                set.leave();
                 self.vss_release = Some(VssRelease::Left);
                 self.diagnostics.warn(format!(
                     "{label} not released: {}",
@@ -925,18 +976,24 @@ impl Run<'_> {
             ReleaseAction::Complete => true,
             ReleaseAction::Abort => false,
         };
-        // Never past max-runtime: the task's margin beyond it is outer slack.
-        match vss::release(
-            set,
-            committed,
-            self.cfg.vss_cleanup_timeout,
-            Some(self.deadline()),
-        ) {
+        // Never past max-runtime: the task's margin beyond it is outer slack. The
+        // configured timeout comes first, so it names a wait both bounds end at once.
+        let wait =
+            Deadline::after(Instant::now(), self.cfg.vss_cleanup_timeout).min(self.run_bound());
+        let finish = if committed {
+            // Bounded: the run bound is.
+            Finish::Complete {
+                by: wait.instant().unwrap_or_else(|| self.deadline()),
+            }
+        } else {
+            Finish::Abort
+        };
+        match vss::release(set, finish, wait) {
             Release::Completed(f) | Release::Aborted(f) => {
-                self.vss_release = Some(if committed {
-                    VssRelease::Completed
-                } else {
-                    VssRelease::Aborted
+                self.vss_release = Some(match (committed, f.notified) {
+                    (true, true) => VssRelease::Completed,
+                    (true, false) => VssRelease::CompleteUnconfirmed,
+                    (false, _) => VssRelease::Aborted,
                 });
                 self.writers.extend(f.writers);
                 if !f.ok {
@@ -946,28 +1003,13 @@ impl Run<'_> {
                     }
                 }
             }
-            Release::SpawnFailed(err) => {
-                // Use the existing status value for an unconfirmed release. Dropping the
-                // set signals abort, but we could not confirm that it finished.
-                self.vss_release = Some(VssRelease::Unfinished);
-                self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
-                self.diagnostics.warn(format!(
-                    "{label}: could not start the release thread; abort was signalled without waiting: {err}"
-                ));
-            }
             Release::Unfinished { completing, cutoff } => {
                 self.vss_release = Some(VssRelease::Unfinished);
                 self.cleanup = self.cleanup.max(Cleanup::VssUnfinished);
-                let bound = match cutoff {
-                    Cutoff::ConsoleClose => "the console close grace".to_string(),
-                    Cutoff::Timeout => format!("{}s", self.cfg.vss_cleanup_timeout.as_secs()),
-                    Cutoff::RunDeadline => {
-                        format!("the run's {}s max-runtime", self.cfg.max_runtime.as_secs())
-                    }
-                };
                 self.diagnostics.warn(format!(
-                    "{label}: {} did not return within {bound}; process exit releases the set",
+                    "{label}: {} did not return within {}; process exit releases the set",
                     if completing { "complete" } else { "abort" },
+                    vss::release_bound(cutoff, self.cfg.vss_cleanup_timeout),
                 ));
             }
         }
@@ -1100,8 +1142,11 @@ impl Run<'_> {
             .map(|s| s.id.to_hex().as_str().to_string())
     }
 
-    /// Runs the hooks of one phase. Returns true if an `abort` hook failed.
-    fn run_hooks(&mut self, when: HookWhen, result: &str) -> bool {
+    /// Runs the hooks of one phase. Before-snapshot hooks are stopped at the soft
+    /// deadline and reaped by `max-runtime`; after hooks are stopped at `max-runtime` and
+    /// reaped within the hook reap bound alone (outer slack, see
+    /// [`task_time_limit_minutes`]).
+    fn run_hooks(&mut self, when: HookWhen, result: &str) -> Hooks {
         let cfg = self.cfg;
         let run_dir = cfg.run_dir(&self.run_id);
         for h in cfg.hooks.iter().filter(|h| h.when == when) {
@@ -1121,13 +1166,18 @@ impl Run<'_> {
                 skipped(self);
                 continue;
             }
-            let limit = match when {
-                HookWhen::BeforeSnapshot => self.soft_deadline(),
-                _ => self.deadline(),
+            let limits = match when {
+                HookWhen::BeforeSnapshot => hooks::Limits {
+                    by: self.soft_bound(),
+                    reap_ceiling: self.run_bound(),
+                },
+                _ => hooks::Limits {
+                    by: self.run_bound(),
+                    reap_ceiling: Deadline::never(),
+                },
             };
-            let budget = limit.saturating_duration_since(Instant::now());
             log::info!("hook {} ({})", h.name, hooks::phase(when));
-            let Some(o) = hooks::run(h, &self.run_id, &run_dir, result, budget, &self.roots) else {
+            let Some(o) = hooks::run(h, &self.run_id, &run_dir, result, limits, &self.roots) else {
                 skipped(self);
                 continue;
             };
@@ -1148,11 +1198,16 @@ impl Run<'_> {
                 if when != HookWhen::BeforeSnapshot {
                     self.cleanup = self.cleanup.max(Cleanup::Warnings);
                 } else if h.on_failure == OnFailure::Abort {
-                    return true;
+                    // The run's deadline, not the hook, ended it: that is exit 20.
+                    return if o.cut_by_run.is_some() {
+                        Hooks::Deadline(h.name.clone())
+                    } else {
+                        Hooks::Abort
+                    };
                 }
             }
         }
-        false
+        Hooks::Done
     }
 
     fn run_worker(&mut self, job: Job) -> Exit {
@@ -1170,16 +1225,17 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
+        let reap = self.worker_reap();
         let spawn = || {
             let encoded = encoded.map_err(|e| (io::Error::other(e), Worker::NotSpawned))?;
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
-            let mut child = crate::platform::spawn_worker(&exe, REAP_TIMEOUT)
+            let mut child = crate::platform::spawn_worker(&exe, &reap)
                 .map_err(|e| (e.error, Worker::from(e.gone)))?;
             let Some(stdin) = child.take_stdin() else {
                 drop(encoded);
                 return Err((
                     io::Error::other("worker stdin was not piped"),
-                    Worker::from(child.stop(REAP_TIMEOUT)),
+                    Worker::from(child.stop(&reap)),
                 ));
             };
             let (tx, rx) = mpsc::channel();
@@ -1192,7 +1248,7 @@ impl Run<'_> {
                 _ = tx.send(result);
                 wake.notify();
             }) {
-                return Err((e, Worker::from(child.stop(REAP_TIMEOUT))));
+                return Err((e, Worker::from(child.stop(&reap))));
             }
             Ok((child, rx))
         };
@@ -1237,11 +1293,10 @@ impl Run<'_> {
 
         let mut started = false;
         let mut fatal: Option<String> = None;
-        let now = Instant::now();
-        let limit = self.soft_deadline().saturating_duration_since(now);
         // Supervision kills the worker's process group (anything left in it) before it
         // returns, whether the worker exited or was stopped.
-        let outcome = child.supervise_with_output(now, limit, REAP_TIMEOUT, Some(&output), || {
+        let stop_at = self.soft_bound();
+        let outcome = child.supervise_with_output(stop_at, &reap, Some(&output), || {
             self.drain(&rx, &mut started, &mut fatal);
             if let Ok(Err(err)) = handoff.try_recv() {
                 return Err(io::Error::new(
@@ -1260,40 +1315,27 @@ impl Run<'_> {
             }
             ChildOutcome::Stopped { reason, gone } => {
                 match reason {
-                    ChildStop::Deadline => stop = Some(Stop::Deadline),
+                    ChildStop::Deadline(_) => stop = Some(Stop::Deadline),
                     ChildStop::Interrupt => stop = Some(Stop::Interrupt),
                     ChildStop::WaitFailed(e) => {
                         self.diagnostics
                             .error(format!("run {}: waiting for worker: {e}", self.run_id));
                     }
                 }
-                match &gone {
-                    Ok(_) => {}
-                    Err(Unconfirmed::TimedOut) => {
-                        let bound = if interrupt::close_deadline().is_some() {
-                            "within the console close grace".to_string()
-                        } else {
-                            format!("after {}s", REAP_TIMEOUT.as_secs())
-                        };
-                        self.diagnostics.error(format!(
-                            "run {}: worker exit unconfirmed {bound}",
-                            self.run_id
-                        ));
-                    }
-                    Err(Unconfirmed::Failed(e)) => {
-                        self.diagnostics.error(format!(
-                            "run {}: could not confirm worker exit: {e}",
-                            self.run_id
-                        ));
-                    }
+                if let Err(unconfirmed) = &gone {
+                    self.diagnostics
+                        .error(format!("run {}: worker {unconfirmed}", self.run_id));
                 }
                 gone
             }
         };
         // Joining the reader waits for the worker's stdout to close, so only after a
-        // confirmed exit, and never past a console close's grace.
+        // confirmed exit, and never past `max-runtime` or a console close's grace: a
+        // direct child's exit does not prove end of file. Without it the report stays
+        // incomplete, and what was already queued is still drained below.
         // The wait drains too: a reader blocked on a full queue would never finish.
         let mut report_complete = false;
+        let join_by = self.run_bound();
         if gone.is_ok() {
             loop {
                 self.drain(&rx, &mut started, &mut fatal);
@@ -1305,12 +1347,13 @@ impl Run<'_> {
                     Err(mpsc::TryRecvError::Disconnected) => break,
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
-                let remaining = interrupt::close_deadline().map_or(Duration::MAX, |close| {
-                    close.saturating_duration_since(Instant::now())
-                });
-                if remaining.is_zero() {
+                let Ok(remaining) = join_by.live().remaining(Instant::now()) else {
+                    self.diagnostics.warn(format!(
+                        "run {}: the worker's output did not end by its deadline; its report is incomplete",
+                        self.run_id
+                    ));
                     break;
-                }
+                };
                 if let Err(err) = crate::platform::wait_for_output(&output, remaining) {
                     self.diagnostics
                         .error(format!("waiting for worker output: {err}"));

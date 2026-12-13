@@ -217,7 +217,12 @@ fn vss_test(path: &Path) -> Result<Exit> {
 fn vss_test_inner(cfg: &Config) -> Result<Exit> {
     let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     let writers = crate::vss::writer_policy(&cfg.vss_writers);
-    let opts = crate::vss::Options::with_default_timeout(writers);
+    // No run deadline: hodd-vss's own default budget bounds the create, and a console
+    // close ends the wait.
+    let opts = crate::vss::Options {
+        writers,
+        deadline: crate::deadline::Deadline::never(),
+    };
     let provider = crate::vss::system();
     let set = match provider.create(&roots, &opts) {
         Ok(s) => s,
@@ -229,16 +234,18 @@ fn vss_test_inner(cfg: &Config) -> Result<Exit> {
     let label = set.created().label();
     if crate::interrupt::requested() {
         // Skip the report; the set is still released.
-        return report::vss_release(
-            crate::vss::release(set, false, cfg.vss_cleanup_timeout, None),
-            &label,
-            cfg.vss_cleanup_timeout,
-        );
+        return report::vss_release(abort(set, cfg), &label, cfg.vss_cleanup_timeout);
     }
     let output = report::vss_created(set.created());
-    let release = crate::vss::release(set, false, cfg.vss_cleanup_timeout, None);
+    let release = abort(set, cfg);
     output?;
     report::vss_release(release, &label, cfg.vss_cleanup_timeout)
+}
+
+/// Aborts `set`, waiting at most `vss-cleanup-timeout`.
+fn abort(set: Box<dyn crate::vss::ShadowSet>, cfg: &Config) -> crate::vss::Release {
+    let wait = crate::deadline::Deadline::after(std::time::Instant::now(), cfg.vss_cleanup_timeout);
+    crate::vss::release(set, crate::vss::Finish::Abort, wait)
 }
 
 /// What `check-config` prints after validating.

@@ -13,7 +13,7 @@ use crate::exit::Exit;
 use crate::protocol::ResolverSpec;
 use crate::status::Status;
 use crate::supervisor::task_time_limit_minutes;
-use crate::vss::{Created, Cutoff, Failure, Release};
+use crate::vss::{Created, Failure, Release};
 
 fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
@@ -257,23 +257,11 @@ pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> R
             }
             Ok(Exit::Fatal)
         }
-        Release::SpawnFailed(err) => {
-            writeln!(
-                out,
-                "cleanup     {label}: could not start the release thread; abort was \
-                 signalled without waiting: {err}"
-            )?;
-            Ok(Exit::Fatal)
-        }
         Release::Unfinished { cutoff, .. } => {
-            let bound = match cutoff {
-                Cutoff::ConsoleClose => "the console close grace".to_string(),
-                // `vss-test` passes no run deadline.
-                Cutoff::Timeout | Cutoff::RunDeadline => format!("{}s", timeout.as_secs()),
-            };
             writeln!(
                 out,
-                "cleanup     {label}: abort did not return within {bound}"
+                "cleanup     {label}: abort did not return within {}",
+                crate::vss::release_bound(cutoff, timeout)
             )?;
             Ok(Exit::Fatal)
         }

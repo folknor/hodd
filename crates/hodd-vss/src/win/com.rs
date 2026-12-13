@@ -106,23 +106,19 @@ pub(crate) struct Budget {
 const MAX_WAIT_MS: u32 = u32::MAX - 1;
 
 impl Budget {
-    pub fn new(total: Duration, phase: Duration) -> Self {
+    /// A budget ending at `deadline`, each operation limited to `phase`.
+    pub fn by(deadline: Instant, phase: Duration) -> Self {
+        let started = Instant::now();
         Self {
-            started: Instant::now(),
-            total,
+            started,
+            total: deadline.saturating_duration_since(started),
             phase,
         }
     }
 
     /// A budget owned by the caller's deadline alone: each wait may use all that is left.
     pub fn until(deadline: Instant) -> Self {
-        let started = Instant::now();
-        let total = deadline.saturating_duration_since(started);
-        Self {
-            started,
-            total,
-            phase: total,
-        }
+        Self::by(deadline, Duration::MAX)
     }
 
     pub fn remaining(&self) -> Duration {

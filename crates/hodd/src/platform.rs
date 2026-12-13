@@ -22,13 +22,16 @@ use std::process::ExitStatus;
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::time::{Duration, Instant};
 
+use crate::deadline::{Cutoff, Deadline};
+
 #[cfg(windows)]
 use self::win::{Child, Group};
 #[cfg(windows)]
 use std::io::{PipeReader as ChildStdout, PipeWriter as ChildStdin};
 
 pub enum ChildStop {
-    Deadline,
+    /// The supervision deadline passed; the bound that set it.
+    Deadline(Cutoff),
     Interrupt,
     WaitFailed(io::Error),
 }
@@ -41,11 +44,45 @@ pub enum ChildStop {
 #[derive(Debug)]
 pub struct ChildGone(());
 
-/// Why a stopped child's exit could not be confirmed.
+/// Why a stopped child's exit could not be confirmed. Its `Display` is the one rendering
+/// for every caller, worker and hook alike: "<who> <this>".
 pub enum Unconfirmed {
-    /// The reap bound (or the console close grace) ran out.
-    TimedOut,
+    /// The reap deadline passed after `waited`; `cutoff` names the bound that set it.
+    TimedOut {
+        waited: Duration,
+        cutoff: Cutoff,
+    },
     Failed(io::Error),
+}
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut { waited, cutoff } => write!(
+                f,
+                "exit unconfirmed after {:.1}s, cut by {cutoff}",
+                waited.as_secs_f64()
+            ),
+            Self::Failed(e) => write!(f, "exit could not be confirmed: {e}"),
+        }
+    }
+}
+
+/// How long a killed child may take to exit: its own fixed `bound` from the kill, never
+/// past `ceiling`, and never past a console close. The worker's ceiling is the run's
+/// `max-runtime`, since VSS release and the after hooks wait on its exit; so is a
+/// before-snapshot hook's. An after hook has none: it is stopped at `max-runtime` itself,
+/// and its short reap is the fixed tail the task's backstop margin absorbs.
+#[derive(Debug, Clone, Copy)]
+pub struct Reap {
+    pub bound: Duration,
+    pub ceiling: Deadline,
+}
+
+impl Reap {
+    fn deadline(&self, killed: Instant) -> Deadline {
+        Deadline::after(killed, self.bound).min(self.ceiling)
+    }
 }
 
 pub enum ChildOutcome {
@@ -74,10 +111,7 @@ pub struct ContainedChild {
 
 /// Spawns `cmd` with the child and its descendants contained (module docs).
 #[cfg(not(windows))]
-pub fn spawn_contained(
-    cmd: &mut Command,
-    reap_timeout: Duration,
-) -> Result<ContainedChild, SpawnError> {
+pub fn spawn_contained(cmd: &mut Command, reap: &Reap) -> Result<ContainedChild, SpawnError> {
     prepare(cmd);
     let spawn = cmd.spawn();
     let child = spawn.map_err(|error| SpawnError {
@@ -89,16 +123,16 @@ pub fn spawn_contained(
     match group {
         Ok(group) => Ok(ContainedChild { child, group }),
         Err(error) => {
-            let gone = terminate_and_reap(&mut child, reap_timeout, None);
+            let gone = terminate_and_reap(&mut child, reap, None);
             Err(SpawnError { error, gone })
         }
     }
 }
 
-pub fn spawn_worker(exe: &Path, reap_timeout: Duration) -> Result<ContainedChild, SpawnError> {
+pub fn spawn_worker(exe: &Path, reap: &Reap) -> Result<ContainedChild, SpawnError> {
     #[cfg(windows)]
     {
-        _ = reap_timeout;
+        _ = reap;
         win::spawn_worker(exe).map_err(|error| SpawnError {
             error,
             gone: Ok(ChildGone(())),
@@ -112,7 +146,7 @@ pub fn spawn_worker(exe: &Path, reap_timeout: Duration) -> Result<ContainedChild
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        spawn_contained(&mut cmd, reap_timeout)
+        spawn_contained(&mut cmd, reap)
     }
 }
 
@@ -137,28 +171,22 @@ impl ContainedChild {
         self.child.stdout.take()
     }
 
-    /// Kills the group, then the direct child, and waits up to `reap_timeout` for its exit.
-    pub fn stop(self, reap_timeout: Duration) -> Result<ChildGone, Unconfirmed> {
-        self.stop_with_wait(reap_timeout, None)
+    /// Kills the group, then the direct child, and waits for its exit within `reap`.
+    pub fn stop(self, reap: &Reap) -> Result<ChildGone, Unconfirmed> {
+        self.stop_with_wait(reap, None)
     }
 
     fn stop_with_wait(
         mut self,
-        reap_timeout: Duration,
+        reap: &Reap,
         watch: Option<&ProcessWait>,
     ) -> Result<ChildGone, Unconfirmed> {
         self.group.kill();
-        terminate_and_reap(&mut self.child, reap_timeout, watch)
+        terminate_and_reap(&mut self.child, reap, watch)
     }
 
-    pub fn supervise(
-        self,
-        start: Instant,
-        limit: Duration,
-        reap_timeout: Duration,
-        mut drain: impl FnMut(),
-    ) -> ChildOutcome {
-        self.supervise_with_output(start, limit, reap_timeout, None, || {
+    pub fn supervise(self, stop: Deadline, reap: &Reap, mut drain: impl FnMut()) -> ChildOutcome {
+        self.supervise_with_output(stop, reap, None, || {
             drain();
             Ok(())
         })
@@ -168,9 +196,8 @@ impl ContainedChild {
     /// before the exit status is collected, so its Unix group id is still pinned.
     pub fn supervise_with_output(
         mut self,
-        start: Instant,
-        limit: Duration,
-        reap_timeout: Duration,
+        stop: Deadline,
+        reap: &Reap,
         output: Option<&Wake>,
         mut drain: impl FnMut() -> io::Result<()>,
     ) -> ChildOutcome {
@@ -179,7 +206,7 @@ impl ContainedChild {
             Err(error) => {
                 return ChildOutcome::Stopped {
                     reason: ChildStop::WaitFailed(error),
-                    gone: self.stop(reap_timeout),
+                    gone: self.stop(reap),
                 };
             }
         };
@@ -206,10 +233,10 @@ impl ContainedChild {
                     break ChildStop::WaitFailed(e);
                 }
             }
-            let remaining = limit.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                break ChildStop::Deadline;
-            }
+            let remaining = match stop.remaining(Instant::now()) {
+                Ok(remaining) => remaining,
+                Err(cutoff) => break ChildStop::Deadline(cutoff),
+            };
             if interrupt_requested() {
                 break ChildStop::Interrupt;
             }
@@ -219,19 +246,21 @@ impl ContainedChild {
         };
         ChildOutcome::Stopped {
             reason,
-            gone: self.stop_with_wait(reap_timeout, Some(&watch)),
+            gone: self.stop_with_wait(reap, Some(&watch)),
         }
     }
 }
 
-/// Kills the direct child and waits up to `timeout` for its exit, or less once a console
-/// close leaves less time ([`interrupt_close_deadline`]); every stop path reaps here.
+/// Kills the direct child and waits for its exit within `reap`, cut by a console close
+/// recorded before or during the wait; every stop path reaps here. The exit is checked at
+/// least once, even when the deadline has already passed.
 fn terminate_and_reap(
     child: &mut Child,
-    timeout: Duration,
+    reap: &Reap,
     watch: Option<&ProcessWait>,
 ) -> Result<ChildGone, Unconfirmed> {
     let start = Instant::now();
+    let deadline = reap.deadline(start);
     // A concurrent exit can make kill fail. Confirm exit through try_wait.
     _ = child.kill();
     let owned_watch;
@@ -246,13 +275,14 @@ fn terminate_and_reap(
         if child.try_wait().map_err(Unconfirmed::Failed)?.is_some() {
             return Ok(ChildGone(()));
         }
-        let mut remaining = timeout.saturating_sub(start.elapsed());
-        if let Some(close) = interrupt_close_deadline() {
-            remaining = remaining.min(close.saturating_duration_since(Instant::now()));
-        }
-        if remaining.is_zero() {
-            return Err(Unconfirmed::TimedOut);
-        }
+        let now = Instant::now();
+        let remaining = deadline
+            .live()
+            .remaining(now)
+            .map_err(|cutoff| Unconfirmed::TimedOut {
+                waited: now - start,
+                cutoff,
+            })?;
         let watch = watch.as_ref().map_err(|error| {
             Unconfirmed::Failed(io::Error::new(error.kind(), error.to_string()))
         })?;

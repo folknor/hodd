@@ -22,6 +22,16 @@ fn opts() -> SnapshotOptions {
     )
 }
 
+/// Waits for a `complete` or `abort` to finish.
+fn finish<T>(mut pending: hodd_vss::Finishing<T>) -> Result<T, hodd_vss::Error> {
+    loop {
+        match pending.wait(std::time::Duration::from_secs(600)) {
+            Ok(result) => return result,
+            Err(still) => pending = still,
+        }
+    }
+}
+
 fn temp_root() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vss-fixture");
     std::fs::create_dir_all(&dir).expect("create the fixture directory");
@@ -41,7 +51,7 @@ fn exclusive_file_reads_frozen_content() {
         .share_mode(0)
         .open(&file)
         .expect("hold the file open exclusively");
-    let set = SnapshotSet::for_paths(&[&root], &opts()).expect("create");
+    let set = SnapshotSet::for_paths(&[&root], &opts(), None).expect("create");
     held.write_all(b"-changed-after")
         .expect("write through the held handle");
     let ResolvedPath::Shadow(shadow) = set.map().resolve_path(&file).expect("the file resolves")
@@ -53,7 +63,9 @@ fn exclusive_file_reads_frozen_content() {
         b"frozen"
     );
     let n = i32::try_from(set.snapshots().len()).expect("snapshot count fits i32");
-    let done = set.complete(std::time::Instant::now() + std::time::Duration::from_secs(300));
+    let done =
+        finish(set.complete(std::time::Instant::now() + std::time::Duration::from_secs(300)))
+            .expect("the worker replies");
     done.notify.expect("BackupComplete");
     assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
 }
@@ -61,7 +73,7 @@ fn exclusive_file_reads_frozen_content() {
 #[test]
 #[ignore = "needs an elevated Windows VM"]
 fn drop_without_finish_cleans_up() {
-    let set = SnapshotSet::for_paths(&[temp_root()], &opts()).expect("create");
+    let set = SnapshotSet::for_paths(&[temp_root()], &opts(), None).expect("create");
     let device = set.snapshots()[0].device.clone();
     drop(set);
     // The worker cleans up on its own; give it time, then the device must be gone.
@@ -78,9 +90,9 @@ fn drop_without_finish_cleans_up() {
 #[ignore = "needs an elevated Windows VM"]
 fn inventory_contains_system_writer() -> anyhow::Result<()> {
     // Fixture assertion for the configured VM, not a general truth.
-    let set = SnapshotSet::for_paths(&[temp_root()], &opts())?;
+    let set = SnapshotSet::for_paths(&[temp_root()], &opts(), None)?;
     assert!(set.inventory().iter().any(|w| w.name == "System Writer"));
-    set.abort()?;
+    finish(set.abort())??;
     Ok(())
 }
 
@@ -90,7 +102,7 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
     const VSS_E_NESTED_VOLUME_LIMIT: hodd_vss::HResult =
         hodd_vss::HResult(0x8004_232C_u32.cast_signed());
     let dir = PathBuf::from(std::env::var("HODD_VSS_MOUNT_FIXTURE")?);
-    let set = match SnapshotSet::for_paths(&[&dir], &opts()) {
+    let set = match SnapshotSet::for_paths(&[&dir], &opts(), None) {
         Err(e)
             if e.cleanup.is_empty()
                 && matches!(
@@ -117,7 +129,7 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
         }
         other => panic!("{other:?}"),
     }
-    set.abort()?;
+    finish(set.abort())??;
     Ok(())
 }
 
@@ -128,7 +140,7 @@ fn failure_after_prepare_aborts() {
     let options = opts().with_fault_injection(hodd_vss::fault::FaultInjection {
         fail_after_prepare: true,
     });
-    let err = SnapshotSet::for_paths(&[temp_root()], &options).expect_err("injected");
+    let err = SnapshotSet::for_paths(&[temp_root()], &options, None).expect_err("injected");
     assert!(
         matches!(
             &err.kind,

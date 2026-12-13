@@ -1219,7 +1219,7 @@ registration is cfg'd), `password` with its own `os` submodule (DPAPI, ACL'd wri
 with its own writer, and `host` (host name, privileges, FNTB, host paths), each with its own
 narrowly scoped `unsafe` allowance. Also unify the spawn API: `hooks.rs` branches on cfg between
 `platform::spawn_hook(&cmd, &stdout, &log)` on Windows and `platform::spawn_contained(&mut cmd,
-HOOK_REAP_TIMEOUT)` elsewhere, with different signatures, and `spawn_worker` hides the same split
+&reap)` elsewhere, with different signatures, and `spawn_worker` hides the same split
 internally; one `spawn_contained(cmd, stdio)` should cover both. (The interrupt re-export and the
 two supervise functions are also in the platform-code entry in `hygiene.md`.) (binary-control)
 
@@ -1328,18 +1328,14 @@ Shape now. `rest.rs` (about 2000 lines, most of them hardening against hostile r
 implements `hodd_repo::ReadBackend`/`WriteBackend` and uses hodd-repo internals such as
 `check_at_most`, `check_existing`, `FILE_TOO_LARGE` and `RepositoryWarning::RestRetry`, while the
 local backend, the other implementation of the same traits, lives in `hodd_repo::backends`.
-`retry` and `backoff` call `crate::interrupt::requested()` directly whenever a `Budget` is
-present, so "budget present" doubles as "interruptible". `Budget` is a supervisor concept (the
+`retry` and `backoff` call `crate::interrupt::requested()` directly. `Budget` is a supervisor concept (the
 soft deadline before the worker) defined in the transport module, and the supervisor imports
 `crate::rest::Budget` for its own preflight logic (`preflight_stopped`).
 
 Cost. The repository crate's backend contract (what `write_new` must prove, bounded reads, the
 `FileSink::restart` semantics) is implemented and tested across a crate boundary; the tests
 pinning it for REST live in the binary, away from the trait they test. The transport cannot be
-reused or tested without the binary's global interrupt state. Interruptibility is tied to having
-a deadline: right for the supervisor, accidental elsewhere, since `snapshots` runs with no budget
-and so with uninterruptible backoff sleeps of up to 60 s, tolerable only because Ctrl-C kills the
-process.
+reused or tested without the binary's global interrupt state.
 
 Right shape. Move the REST backend into `hodd-repo::backends::rest`, or a `hodd-rest` crate if
 reqwest and rustls should stay out of hodd-repo. Replace the global read with a `Cancel` handle

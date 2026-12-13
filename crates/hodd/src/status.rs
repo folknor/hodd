@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::deadline::Deadline;
 use crate::protocol::{ArtifactCheck, Summary};
 use hodd_repo::durable::{ReplaceError, replace_file};
 
@@ -70,6 +71,10 @@ impl std::fmt::Display for Cleanup {
 #[serde(rename_all = "kebab-case")]
 pub enum VssRelease {
     Completed,
+    /// `complete()` returned without confirming that `BackupComplete` reached the writers
+    /// (an expired deadline, a failed or ambiguous notification); they may have been told
+    /// the backup aborted. The repository commit stands.
+    CompleteUnconfirmed,
     Aborted,
     Unfinished,
     Left,
@@ -127,7 +132,8 @@ pub struct Status {
     pub snapshot_id: Option<String>,
     pub parent_id: Option<String>,
     pub vss: Vss,
-    /// How the snapshot set ended: `completed` | `aborted` | `unfinished` (release could
+    /// How the snapshot set ended: `completed` | `complete-unconfirmed` (released, but
+    /// `BackupComplete` not confirmed delivered) | `aborted` | `unfinished` (release could
     /// not be confirmed) | `left` (worker stuck, set not
     /// released) | `failed` (`required` and creation failed); absent without a set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,7 +227,7 @@ fn lock_status_dir(dir: &Path) -> Result<File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("opening status lock {}", path.display()))?;
-    let give_up = Instant::now() + LOCK_WAIT;
+    let give_up = Deadline::after(Instant::now(), LOCK_WAIT);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -230,8 +236,13 @@ fn lock_status_dir(dir: &Path) -> Result<File> {
                 return Err(e).with_context(|| format!("locking {}", path.display()));
             }
         }
-        let end = crate::interrupt::close_deadline().map_or(give_up, |c| c.min(give_up));
-        if Instant::now() + LOCK_RETRY >= end {
+        // The first try above runs even past the cutoff, so an uncontended write still
+        // uses the close grace's reserve.
+        if !give_up
+            .live()
+            .remaining(Instant::now())
+            .is_ok_and(|left| left > LOCK_RETRY)
+        {
             anyhow::bail!("status lock {} is held by another writer", path.display());
         }
         std::thread::sleep(LOCK_RETRY);

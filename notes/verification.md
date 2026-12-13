@@ -1009,7 +1009,8 @@ The interrupt tests poll at 50 ms. Together that is well over 30 s of sleeping p
 each spawning the release binary. The lifecycle harness waits out 14 s worker deadlines and 10 s
 hook timeouts plus `Assert-Exit` waits of up to 25 s, in about eight sequential cases. Every hodd
 invocation also reruns the repository KDF on open, and `full_cycle` makes about 13 invocations.
-The deadline arithmetic is already unit-tested in pure form (`settle`, `release_action`); the e2e
+The deadline arithmetic is already unit-tested in pure form (`settle`, `release_action`, the
+`Deadline` tests in `deadline.rs`); the e2e
 only needs to see a deadline fire, and their reporting assertions (`commit`, `cleanup`,
 `vss_release`, journal state) are what matters at this level. Durations parse with sub-second
 units, so `max-runtime` around 1500 ms with `cleanup-budget` around 500 ms would remove most of

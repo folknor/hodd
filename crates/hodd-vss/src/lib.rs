@@ -50,5 +50,6 @@ pub use path::BlockReason;
 pub use types::*;
 pub use writer::{OtherWriters, Verdict, WriterFinding, WriterPolicy, WriterSelector, decide};
 
+// The requester and its in-flight create and release handles.
 #[cfg(windows)]
-pub use win::SnapshotSet;
+pub use win::{Creating, Finishing, SnapshotSet};

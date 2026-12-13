@@ -17,7 +17,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
-use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, Unconfirmed};
+use crate::deadline::{Cutoff, Deadline};
+use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, Reap, Unconfirmed};
 use crate::protocol::Artifact;
 use crate::status::HookStatus;
 
@@ -127,6 +128,18 @@ impl HookCommand {
 pub struct Outcome {
     pub status: HookStatus,
     pub artifacts: Vec<Artifact>,
+    /// The run bound that stopped the hook, or left it no time to start; `None` when the
+    /// hook ended on its own, failed otherwise, or hit its own `timeout`. Separate from
+    /// how its reap went.
+    pub cut_by_run: Option<Cutoff>,
+}
+
+/// The run's bounds on one hook: it is stopped by `by` (the run bound of its phase), and
+/// once killed, reaped within [`HOOK_REAP_TIMEOUT`] but never past `reap_ceiling`.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub by: Deadline,
+    pub reap_ceiling: Deadline,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,7 +279,7 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
     }
 }
 
-/// Runs one hook within its timeout and the remaining run budget, plus a bounded wait
+/// Runs one hook within its timeout and the run bound in `limits`, plus a bounded wait
 /// for its exit after a kill. `roots` are the configured backup roots, which bound the
 /// manifest's artifact paths. `None` when an interrupt came before the hook's process
 /// started: the hook was skipped, not failed.
@@ -275,15 +288,27 @@ pub fn run(
     run_id: &str,
     run_dir: &Path,
     result: &str,
-    budget: Duration,
+    limits: Limits,
     roots: &[PathBuf],
 ) -> Option<Outcome> {
     let start = Instant::now();
-    let limit = hook.timeout.min(budget);
+    // The hook's own timeout first, so it names a wait that both bounds end at once.
+    let stop = Deadline::after(start, hook.timeout).min(limits.by);
+    let reap = Reap {
+        bound: HOOK_REAP_TIMEOUT,
+        ceiling: limits.reap_ceiling,
+    };
     let mut log_path = run_dir.join(format!("{}.log", hook.name));
+    let mut cut_by_run = None;
+    let no_time = |cutoff: Cutoff, cut_by_run: &mut Option<Cutoff>| {
+        if cutoff != Cutoff::Own {
+            *cut_by_run = Some(cutoff);
+        }
+        anyhow!("no time left to start hook ({cutoff} has passed)")
+    };
     let r = (|| -> Result<Vec<Artifact>> {
-        if limit.is_zero() {
-            bail!("no time left to start hook");
+        if let Err(cutoff) = stop.remaining(start) {
+            return Err(no_time(cutoff, &mut cut_by_run));
         }
         let (program, args) = (hook.command.program(), hook.command.args());
         let run_dir = std::path::absolute(run_dir)
@@ -334,15 +359,15 @@ pub fn run(
         if crate::interrupt::requested() {
             return Err(anyhow::Error::new(NotStarted));
         }
-        if start.elapsed() >= limit {
-            bail!("no time left to start hook");
+        if let Err(cutoff) = stop.remaining(Instant::now()) {
+            return Err(no_time(cutoff, &mut cut_by_run));
         }
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
         // a service, such as a SQL Server BACKUP, is not cancelled.
         #[cfg(windows)]
         let child = platform::spawn_hook(&cmd, &stdout, &log);
         #[cfg(not(windows))]
-        let child = platform::spawn_contained(&mut cmd, HOOK_REAP_TIMEOUT);
+        let child = platform::spawn_contained(&mut cmd, &reap);
         let child = match child {
             Ok(child) => child,
             Err(e) => {
@@ -350,13 +375,21 @@ pub fn run(
                 return Err(stop_error(error, e.gone));
             }
         };
-        // A console close stops the hook here. The shared reap path clamps
-        // HOOK_REAP_TIMEOUT to the close deadline, just as it does for the worker.
-        let status = match child.supervise(start, limit, HOOK_REAP_TIMEOUT, || {}) {
+        // A console close stops the hook here. The shared reap path cuts the reap at the
+        // close deadline, just as it does for the worker.
+        let status = match child.supervise(stop, &reap, || {}) {
             ChildOutcome::Exited(status, _) => status,
             ChildOutcome::Stopped { reason, gone } => {
                 let error = match reason {
-                    ChildStop::Deadline => anyhow!("timed out after {limit:?}"),
+                    ChildStop::Deadline(cutoff) => {
+                        if cutoff != Cutoff::Own {
+                            cut_by_run = Some(cutoff);
+                        }
+                        anyhow!(
+                            "timed out at {cutoff} after {:.1}s",
+                            start.elapsed().as_secs_f64()
+                        )
+                    }
                     ChildStop::Interrupt => anyhow!("interrupted"),
                     ChildStop::WaitFailed(e) => anyhow!(e).context("waiting for hook process"),
                 };
@@ -383,6 +416,7 @@ pub fn run(
                 error: None,
             },
             artifacts,
+            cut_by_run,
         },
         // Not logged here: the caller logs it at the severity the phase and policy give.
         Err(e) => Outcome {
@@ -397,6 +431,7 @@ pub fn run(
                 )),
             },
             artifacts: Vec::new(),
+            cut_by_run,
         },
     })
 }
@@ -416,10 +451,7 @@ impl std::error::Error for NotStarted {}
 fn stop_error(error: anyhow::Error, gone: Result<ChildGone, Unconfirmed>) -> anyhow::Error {
     match gone {
         Ok(_) => error,
-        Err(Unconfirmed::TimedOut) => {
-            error.context(format!("hook exit unconfirmed after {HOOK_REAP_TIMEOUT:?}"))
-        }
-        Err(Unconfirmed::Failed(e)) => error.context(format!("could not confirm hook exit ({e})")),
+        Err(unconfirmed) => error.context(format!("hook {unconfirmed}")),
     }
 }
 
@@ -432,6 +464,15 @@ mod tests {
     /// Roots for test manifests: artifacts must lie under `/s`.
     fn roots() -> Vec<PathBuf> {
         vec![PathBuf::from("/s")]
+    }
+
+    /// A run bound `left` from now, as before-snapshot hooks get it, reaped within the hook
+    /// bound alone.
+    fn limits(left: Duration) -> Limits {
+        Limits {
+            by: Deadline::at(Instant::now() + left, Cutoff::Soft),
+            reap_ceiling: Deadline::never(),
+        }
     }
 
     fn hook(name: &str, script: &str, manifest: bool, timeout: u64) -> Hook {
@@ -500,7 +541,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r1",
             d.path(),
             "committed",
-            Duration::from_secs(10),
+            limits(Duration::from_secs(10)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -524,7 +565,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 "r1",
                 d.path(),
                 "",
-                Duration::from_secs(10),
+                limits(Duration::from_secs(10)),
                 &roots()
             )
             .context("hook was interrupted")?
@@ -538,7 +579,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 "r1",
                 d.path(),
                 "",
-                Duration::from_secs(10),
+                limits(Duration::from_secs(10)),
                 &roots()
             )
             .context("hook was interrupted")?
@@ -556,7 +597,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r1",
             d.path(),
             "",
-            Duration::from_secs(10),
+            limits(Duration::from_secs(10)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -610,7 +651,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r",
             d.path(),
             "",
-            Duration::from_millis(500),
+            limits(Duration::from_millis(500)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -628,7 +669,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r",
             d.path(),
             "",
-            Duration::from_secs(10),
+            limits(Duration::from_secs(10)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -646,7 +687,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
                 "r",
                 d.path(),
                 "",
-                Duration::from_secs(10),
+                limits(Duration::from_secs(10)),
                 &roots(),
             )
             .context("hook was interrupted")?
@@ -658,7 +699,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r",
             d.path(),
             "",
-            Duration::from_millis(300),
+            limits(Duration::from_millis(300)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -667,8 +708,21 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             t.status
                 .error
                 .context("hook has an error")?
-                .contains("timed out")
+                .contains("timed out at the run's soft deadline")
         );
+        assert_eq!(t.cut_by_run, Some(Cutoff::Soft));
+        // No time left at all: not started, and the run bound says why.
+        let n = run(
+            &hook("n", "true", false, 10),
+            "r",
+            d.path(),
+            "",
+            limits(Duration::ZERO),
+            &roots(),
+        )
+        .context("hook was interrupted")?;
+        assert!(!n.status.ok);
+        assert_eq!(n.cut_by_run, Some(Cutoff::Soft));
         let env = run(
             &hook(
                 "e",
@@ -679,7 +733,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r",
             d.path(),
             "",
-            Duration::from_secs(10),
+            limits(Duration::from_secs(10)),
             &roots(),
         )
         .context("hook was interrupted")?;
@@ -700,7 +754,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3,"kind":"sql","db":"x
             "r1",
             d.path(),
             "success",
-            Duration::from_secs(10),
+            limits(Duration::from_secs(10)),
             &roots(),
         )
         .context("hook was interrupted")?;

@@ -293,13 +293,8 @@ impl SnapshotOptions {
         }
     }
 
-    /// Shortens the whole-create budget, including retries.
-    pub fn with_timeout_cap(mut self, cap: Duration) -> Self {
-        self.timeout = self.timeout.min(cap);
-        self
-    }
-
-    /// Sets the whole-create budget, including retries.
+    /// Sets the whole-create budget, including retries. A caller with its own deadline
+    /// passes it to `SnapshotSet::start`, which ends the create at the earlier of the two.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -479,19 +474,19 @@ mod tests {
         };
         let short = Duration::from_secs(30);
         let phase = Duration::from_secs(90);
-        let opts = options().with_timeout_cap(short).with_phase_timeout(phase);
+        let opts = options().with_timeout(short).with_phase_timeout(phase);
         assert_eq!(opts.timeout(), short);
         assert_eq!(opts.phase_timeout(), short);
         assert_eq!(
             options()
                 .with_phase_timeout(phase)
-                .with_timeout_cap(short)
+                .with_timeout(short)
                 .phase_timeout(),
             short
         );
         assert_eq!(options().with_phase_timeout(phase).phase_timeout(), phase);
         assert_eq!(
-            options().with_timeout_cap(Duration::ZERO).phase_timeout(),
+            options().with_timeout(Duration::ZERO).phase_timeout(),
             Duration::ZERO
         );
     }

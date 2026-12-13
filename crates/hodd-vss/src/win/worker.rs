@@ -1,11 +1,11 @@
 //! The worker thread: COM setup, command loop, cleanup state and the abort path.
 
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::Instant;
 
 use windows_core::GUID;
 
-use super::com::{Budget, ComGuard, WaitOutcome, hres, run_async, security};
+use super::com::{Budget, ComGuard, WaitOutcome, check, com_err, hres, security, wait};
 use super::requester::{self, Created};
 use super::status::{check_status, guid};
 use super::sys::*;
@@ -148,36 +148,53 @@ fn delete_set(
     )
 }
 
-/// A confirmed BackupComplete permits diagnostic writer-status collection. An expired
-/// deadline before initiation or a definite notification failure takes the abort path.
-/// A timeout or ambiguous wait leaves delivery uncertain, so skip further writer calls.
-/// Every returned outcome still attempts deletion and releases the requester. The caller's
-/// repository commit already happened and stands regardless of notification outcome.
+/// A confirmed BackupComplete permits diagnostic writer-status collection. The session's
+/// implicit abort (its `Drop`) is disarmed before BackupComplete can start, so a panic
+/// after delivery never reaches AbortBackup; from then on abort is decided here, once:
+/// BackupComplete that was never initiated (an expired deadline, a failed initiating call)
+/// or that failed definitely takes the abort path, as VSS requires for a backup that ends
+/// before BackupComplete returns. A timeout, an ambiguous wait, or a successful initiating
+/// call without an async interface leaves delivery uncertain: no abort, and no further
+/// writer calls. Deletion stays armed and every outcome releases the requester. The
+/// caller's repository commit already happened and stands regardless of notification.
 fn complete(mut session: Session, budget: Budget) -> Completion {
+    const OP: &str = "BackupComplete";
     let c = session.components();
     let mut cleanup = Vec::new();
-    // SAFETY: live interface, valid out pointer.
-    let outcome = run_async(&budget, "BackupComplete", |p| unsafe {
-        c.BackupComplete(p)
-    });
-    let (notify, writers) = match outcome {
-        Ok(WaitOutcome::Finished) => (Ok(()), check_status(&c, &budget, Phase::Complete)),
-        Ok(o @ (WaitOutcome::Failed(_) | WaitOutcome::Cancelled)) => {
-            cleanup.extend(abort_backup(&c));
-            (o.into_result("BackupComplete"), StatusReport::NotCollected)
-        }
-        Ok(o @ (WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. })) => {
-            (o.into_result("BackupComplete"), StatusReport::NotCollected)
-        }
+    session.prepare_attempted = false;
+    let abort = |cleanup: &mut Vec<CleanupIssue>| cleanup.extend(abort_backup(&c));
+    let (notify, writers) = match budget.phase_deadline(OP) {
         Err(e) => {
-            cleanup.extend(abort_backup(&c));
+            abort(&mut cleanup);
             (Err(e), StatusReport::NotCollected)
+        }
+        Ok(phase_deadline) => {
+            let mut async_op: Option<IVssAsync> = None;
+            // SAFETY: live interface, valid out pointer.
+            let hr = unsafe { c.BackupComplete(&mut async_op) };
+            log::debug!("{OP}: initiating call returned {}", hres(hr));
+            match (check(OP, hr), async_op) {
+                (Err(e), _) => {
+                    abort(&mut cleanup);
+                    (Err(e), StatusReport::NotCollected)
+                }
+                (Ok(()), None) => (Err(com_err(OP, E_POINTER)), StatusReport::NotCollected),
+                (Ok(()), Some(a)) => match wait(&a, OP, phase_deadline) {
+                    WaitOutcome::Finished => (Ok(()), check_status(&c, &budget, Phase::Complete)),
+                    o @ (WaitOutcome::Failed(_) | WaitOutcome::Cancelled) => {
+                        abort(&mut cleanup);
+                        (o.into_result(OP), StatusReport::NotCollected)
+                    }
+                    o @ (WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. }) => {
+                        (o.into_result(OP), StatusReport::NotCollected)
+                    }
+                },
+            }
         }
     };
     let (deletion, issue) = delete_set(&c, &session);
     cleanup.extend(issue);
-    // Disarm: deletion already ran; never AbortBackup after a confirmed BackupComplete.
-    session.prepare_attempted = false;
+    // Deletion already ran.
     session.creation = Creation::Failed;
     drop(c);
     cleanup.extend(session.teardown()); // releases the requester
@@ -189,15 +206,15 @@ fn complete(mut session: Session, budget: Budget) -> Completion {
     }
 }
 
+/// A command from the handle, with the channel its outcome goes back on.
 pub(crate) enum Command {
-    Complete { deadline: Instant },
-    Abort,
-}
-
-pub(crate) enum Exit {
-    Completed(Completion),
-    Aborted(Result<(), Error>),
-    Failed,
+    Complete {
+        deadline: Instant,
+        reply: Sender<Completion>,
+    },
+    Abort {
+        reply: Sender<Result<(), Error>>,
+    },
 }
 
 // Reject all emulation, including x64 on ARM64. The project requires a native
@@ -233,9 +250,10 @@ fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
 pub(crate) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
+    budget: Budget,
     ready: &SyncSender<Result<Created, Error>>,
     commands: &Receiver<Command>,
-) -> Exit {
+) {
     let mut warnings = Vec::new();
     let setup = (|| {
         native_only()?;
@@ -250,35 +268,53 @@ pub(crate) fn run(
         Ok(com) => com,
         Err(e) => {
             let _ = ready.send(Err(e));
-            return Exit::Failed;
+            return;
         }
     };
-    let (mut session, created) = match requester::create(roots, opts, warnings) {
+    let (mut session, created) = match requester::create(roots, opts, budget, warnings) {
         Ok(ok) => ok,
         Err(e) => {
             let _ = ready.send(Err(e));
-            return Exit::Failed;
+            return;
         }
     };
     if ready.send(Ok(created)).is_err() {
         for issue in session.teardown() {
             log::warn!("VSS cleanup: {issue}");
         }
-        return Exit::Aborted(Ok(()));
+        return;
     }
+    // Nobody may be listening by the time an outcome is ready: what is not received is
+    // logged here.
     match commands.recv() {
         // The finish budget is the caller's deadline alone, never the create options: the
         // create's time-left cap says nothing about how long the finish may take.
-        Ok(Command::Complete { deadline }) => {
-            Exit::Completed(complete(session, Budget::until(deadline)))
+        Ok(Command::Complete { deadline, reply }) => {
+            if let Err(unread) = reply.send(complete(session, Budget::until(deadline))) {
+                let c = unread.0;
+                if let Err(e) = &c.notify {
+                    log::warn!("VSS completion nobody waited for: {e}");
+                }
+                for issue in &c.cleanup {
+                    log::warn!("VSS cleanup nobody waited for: {issue}");
+                }
+            }
         }
-        Ok(Command::Abort) => Exit::Aborted(abort_result(session.teardown())),
+        Ok(Command::Abort { reply }) => {
+            if let Err(unread) = reply.send(abort_result(session.teardown()))
+                && let Err(e) = unread.0
+            {
+                log::warn!("VSS abort nobody waited for: {e}");
+                for issue in &e.cleanup {
+                    log::warn!("VSS cleanup: {issue}");
+                }
+            }
+        }
         Err(_) => {
             // Handle dropped: nobody is left to receive the issues.
             for issue in session.teardown() {
                 log::warn!("VSS cleanup after drop: {issue}");
             }
-            Exit::Aborted(Ok(()))
         }
     }
 }

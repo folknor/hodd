@@ -925,9 +925,11 @@ fn read_body(reply: &mut Response, length: u32, timeout: Duration) -> Result<Byt
 /// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
 /// file back and accepts matching bytes.
 ///
-/// With a [`Budget`], it gives up at once (returning the last error) on an interrupt, or
+/// It gives up at once (returning the last error) on an interrupt, and with a [`Budget`]
 /// when the next attempt could not start before the deadline, which marks the budget
-/// exhausted. The backoff sleep watches for an interrupt. A request already in flight is
+/// exhausted. The backoff sleep watches for an interrupt with or without a budget; a
+/// process that installed no handler (the worker, which the supervisor kills instead)
+/// never sees one. A request already in flight is
 /// bounded only by its (clamped) timeout.
 fn retry<T, E: Transient + std::fmt::Display>(
     retries: usize,
@@ -944,21 +946,21 @@ fn retry<T, E: Transient + std::fmt::Display>(
                 if e.permanent() || attempt >= retries {
                     return Err(e);
                 }
-                if let Some(budget) = budget {
-                    if crate::interrupt::requested() {
-                        return Err(e);
-                    }
-                    if Instant::now() + delay >= budget.deadline {
-                        budget.exhausted.store(true, Ordering::SeqCst);
-                        warn!("REST error {e}; no time left before the deadline to retry");
-                        return Err(e);
-                    }
+                if crate::interrupt::requested() {
+                    return Err(e);
+                }
+                if let Some(budget) = budget
+                    && Instant::now() + delay >= budget.deadline
+                {
+                    budget.exhausted.store(true, Ordering::SeqCst);
+                    warn!("REST error {e}; no time left before the deadline to retry");
+                    return Err(e);
                 }
                 warn!("REST error {e}, retrying in {delay:?}");
                 if let Some(read_warnings) = read_warnings {
                     read_warnings(RepositoryWarning::RestRetry);
                 }
-                if !backoff(delay, budget.is_some()) {
+                if !backoff(delay) {
                     return Err(e);
                 }
                 delay = (delay * 2).min(Duration::from_secs(60));
@@ -968,13 +970,9 @@ fn retry<T, E: Transient + std::fmt::Display>(
     }
 }
 
-/// Sleeps `delay`; when `interruptible`, in slices, returning false on an interrupt.
-fn backoff(delay: Duration, interruptible: bool) -> bool {
+/// Sleeps `delay` in slices, returning false on an interrupt.
+fn backoff(delay: Duration) -> bool {
     const SLICE: Duration = Duration::from_millis(100);
-    if !interruptible {
-        sleep(delay);
-        return true;
-    }
     let end = Instant::now() + delay;
     loop {
         if crate::interrupt::requested() {

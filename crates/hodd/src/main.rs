@@ -12,6 +12,7 @@
 mod cli;
 mod commands;
 mod config;
+mod deadline;
 mod eventlog;
 mod exit;
 mod hooks;
