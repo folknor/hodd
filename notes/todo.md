@@ -128,10 +128,6 @@ Open laterals:
     restic until then.
   Whatever hodd covers, stock restic stays the disaster-recovery path: an independent
   implementation reading the repository is the proof the backups are good.
-- Distinct `hodd status` exit codes. Today a missing file, an unparsable file, a config
-  error, and "too old" all exit 1, so a check script cannot tell "never ran" from "stale"
-  from an unreadable report. Invalid CLI arguments already exit 2 through clap
-  (see `exit::Exit`).
 - hodd owns event-source registration (in `init`, or a subcommand) instead of
   `register-task.ps1`. While the script owns it, `check-config` could check the
   `EventLog\Application\hodd` registry key, because an unregistered source fails silently

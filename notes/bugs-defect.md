@@ -339,22 +339,6 @@ reads (`vss = off`, the `preferred` fallback, `--no-vss`) or Linux. Proposed fix
 an entry error like the other unread-root cases, or, if following a root link is wanted, resolve
 it explicitly and document it. (source)
 
-## DEF-030 - Windows-shaped roots are accepted on Linux and walked as relative paths
-
-In `roots.rs` `parse_one`, under `RootGrammar::WindowsOrUnix` any string not starting with `/`
-goes through `hodd_vss::path::parse`, which yields `PathBuf::from("C:\\data")`, on Linux a
-relative single-component path. `ShadowWalk::root` validates the drive prefix only under
-`#[cfg(windows)]`, and `LiveResolver` returns the path unchanged off Windows. On Linux,
-`C:\data` is then either stat'ed relative to the worker's cwd (backing up whatever is there under
-a relative snapshot path) or fails as NotFound; either way it is not rejected at config time.
-`original.parent()` of `C:\` on Linux is `Some("")`, so the volume-root branch is not taken
-either.
-
-Claim broken: the `roots.rs` doc ("Off Windows, absolute Unix paths are also accepted so the
-walker can be tested on Linux") and `parse_roots` presenting its result as validated roots.
-Proposed fix: on a non-Windows host, reject Windows-shaped roots in `parse_roots`, or convert
-nothing and require `/`. (source)
-
 ## DEF-032 - An exclude glob with a trailing separator silently never matches
 
 `D:\Timpex\Temp\` normalises to `d:/timpex/temp/`, whose final literal is `/`, and no walked path
@@ -397,29 +381,6 @@ an x64 hodd on ARM64 Windows passes and runs the VSS requester emulated. Propose
 `native` against the machine the binary was built for (AMD64 for x86_64, ARM64 for aarch64) and
 fail with `NotNative` on mismatch; or, if emulation is acceptable, drop the claim. The hunter
 judges the code the likelier wrong side, since the comment states a project requirement. (vss)
-
-## DEF-038 - A mount below a directory whose name parse rejects is never crossed
-
-Claims broken: `MountPolicy::Include` (the default, which hodd uses) promises that volumes
-mounted below a source root are snapshotted and read through the shadow; the comment on
-`RESERVED` in `crates/hodd-vss/src/path.rs` says source opens use `\\?\` and shadow results use
-GLOBALROOT, which bypass Win32's DOS-device path parsing, implying such names are harmless.
-
-The walker (`crates/hodd-source/src/source.rs`) calls the resolver at every mount point with the
-original path built from enumerated names. `ShadowMap::resolve` starts with `parse()`, which
-rejects components that are legal on NTFS and occur on disk: `aux.c`, `con.txt`, `com1.log`,
-`nul` stems, and names with a trailing dot or space (creatable through `\\?\`). For a mount point
-at or below such a directory, `resolve` returns `PathError`, the `ShadowMap` resolver in
-`crates/hodd-source/src/resolve.rs` maps it to `Blocked { at_entry: false }`, and the walker
-records the mount folder as a link. The mounted volume, though planned, added to the set,
-snapshotted and verified by `verify_edges`, is not read; the only trace is the "path not
-resolvable" reason on that entry.
-
-Failing a whole configured root whose path contains such a component is a reasonable refusal at
-config time; for walker paths it is not, since the resolver only needs to split on `\` and
-compare components and never hands the string to Win32 parsing. Proposed fix: a lenient split for
-the walker-path entry into `resolve` (drive prefix, `\`-separated non-empty components, no `.` or
-`..`), keeping strict `parse` for configured roots only. (vss)
 
 ## DEF-039 - The writer inventory silently skips a writer whose metadata pointer is null
 
@@ -509,7 +470,7 @@ this entry's fix is also what makes `after-success` safe for manifest hooks unde
 
 Claims broken: `StatusConfig::event_log` in `config.rs` ("Windows event log entry per run") and
 the README ("Details of each run are in status.json and the Application event log"). A run refused
-by the held run lock (exit 11), by the maintenance window (exit 1), or by a lock or run-id failure
+by the held run lock (exit 11), by the maintenance window (exit 23), or by a lock or run-id failure
 writes neither status nor an event, deliberately per the comment in `backup_inner`. On a
 scheduled box the only trace that tonight's backup refused to start because the window check
 fired is Task Scheduler's last-result code. The control hunter calls the code's intent clear and
@@ -626,13 +587,6 @@ the first k and the last entry) or always append an explicit "... K errors trimm
 log" entry; never drop the supervisor's own trailing lines. The hunter's remark on the fallback
 notice is recorded with the overflow notice entry in `bugs.md`. (binary-reporting)
 
-## DEF-057 - The --max-age boundary contradicts its help text
-
-`cli.rs` says "Exit 1 unless the last complete backup is younger than this", and the README says
-it fails unless a complete backup is under 24h old. `commands::status` returns `Exit::Ok` for `age
-<= max`, so a backup exactly `max` old passes. Trivial, but a stated contract. Proposed fix: use
-`<`, or reword to "at most". (binary-reporting)
-
 ## DEF-058 - rest.rs contradicts itself on what the reqwest timeout covers
 
 `bounded` says the per-request timeout in reqwest also covers reading the body; `read_body` says
@@ -676,12 +630,6 @@ not in the listing, so `last_success` can name a snapshot stock restic has prune
 counts a backup that no longer exists as fresh. Nothing claims otherwise explicitly, but
 `LastSuccess`'s "Discovery of an old snapshot must not make it look fresh" is in the same spirit.
 Flagged as not clearly a defect. (binary-reporting)
-
-## DEF-062 - status without --max-age exits 0 whatever the last run did
-
-`status` without `--max-age` exits 0 whatever the last run's `exit_code` was. This is documented in
-`commands::status`, but the README's `status --config $c  # last run` beside the `--max-age` line
-invites using it as a check. Flagged as not clearly a defect. (binary-reporting)
 
 ## DEF-063 - last_success.time may not be the newest good time
 
@@ -943,3 +891,13 @@ say) can publish `quality = complete` beside the warning that its report is inco
 whether a valid result stays authoritative for quality when the stream around it was damaged;
 if it does, say so at `settle` and keep report integrity as a separate status fact, otherwise
 make an incomplete report partial. (found while routing the reader's discards into status)
+
+## DEF-198 - A job's roots and its shadow map are never checked against each other
+
+The worker now accepts `Job.roots` only in `Roots` form, and the `ShadowMap` validates its own
+structure on deserialisation, but nothing checks that the map's registered root labels are the
+job's roots. A map built for a different list, with a broader matching root, makes
+`ShadowMap::resolve` select another volume or relative path for a job root instead of
+answering `Outside`. For shadow jobs, compare the map's root originals (skipped roots
+included) with the job's roots before walking. A cross-field check on the job, separate from
+either type's own invariant. (found in the HYG-046 spar)

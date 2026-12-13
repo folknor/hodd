@@ -814,43 +814,6 @@ fact. A real `openat`/`fstatat`/`O_NOFOLLOW` implementation (rustix) would make 
 swap-safe as Windows is meant to be and let the identity tests mean the same thing on both.
 Reach: `sys/unix.rs` only. (source)
 
-## DES-035 - The Windows path grammar lives in the VSS crate
-
-Both the source and the VSS hunter report this.
-
-Shape now. `hodd_vss::path` holds the path grammar (`parse`, `ParsedPath`, `PathError`,
-`has_drive_prefix`, `is_drive_absolute`, `verbatim_disk_path`), the reparse-buffer decoder
-(`parse_reparse_link`, `IO_REPARSE_TAG_*`) and the `ShadowMap`; `types.rs` holds
-`filetime_to_system_time`. hodd-source imports these for reasons unrelated to VSS: `fntb.rs` and
-`excludes.rs` use the drive-prefix helpers, `reparse.rs` decodes every reparse point the walker
-meets with `parse_reparse_link`, `sys/windows.rs` converts every file time with
-`filetime_to_system_time` and verbatim-prefixes every open with `verbatim_disk_path`, and
-`roots.rs` validates config roots with `parse`. `config.rs` and the excludes reach the same
-grammar through hodd-source. `hodd-repo/src/durable.rs` carries a comment admitting it lacks
-the long-path prefix helper because "the path-prefix helpers live in `hodd_vss::path`, which
-this crate does not depend on", a known long-path limitation that exists only because the
-helper is in the wrong crate.
-
-Cost. The walker's notion of a valid Windows path and of reading a reparse buffer is owned by
-the snapshot requester. On Windows, hodd-source pulls `windows-core` and the generated COM
-bindings to get a UTF-16 drive-letter check. Anyone changing the grammar for the walker (it is
-used for walker paths, not only roots: `parse`'s doc says "source root or walker path") edits
-the VSS crate, and the VSS crate's root grammar (`VolumeGuid` refused "in v1", `GlobalRoot`
-refused) is silently also the walker's and the exclude compiler's grammar. hodd-repo cannot
-share it at all. The source hunter adds that the dependency of the source walker on the VSS
-requester is incidental, not semantic, and that the reparse buffer parser is split between
-`hodd_vss::path` and `reparse.rs`.
-
-Right shape. A small portable crate (`hodd-winpath`) with no Windows dependencies:
-`ParsedPath`/`parse`/`PathError`, verbatim prefixing, drive-prefix predicates, reparse buffer
-decoding (in one place), FILETIME conversion, the ASCII-case helpers, `split_volume_path`.
-hodd-vss, hodd-source and hodd-repo all depend on it; hodd-vss keeps the requester, planning,
-writer policy and the `ShadowMap`, and hodd-source depends on hodd-vss only for the `ShadowMap`
-type (DES-031 asks whether even that should stay). Reach: mechanical moves across three crates,
-import churn, no behaviour change; `durable.rs` gets its long-path fix for free. (The spelling
-of the grammar in several places is the path-grammar entry in `hygiene.md`; the long-path
-durability defect is in `bugs.md`.) (source, vss)
-
 ## DES-036 - restic's Windows node encoding sits in the source, not the repository crate
 
 `winattrs.rs` encodes restic's `generic_attributes` (key names, Go JSON shapes, base64 SD) and
@@ -901,8 +864,8 @@ Right shape. One root-discovery step, run once in the supervisor before the VSS 
 decided, producing a `DiscoveredRoot { original: ParsedPath, volume, rel, file_id }` list. The
 alias check, the reparse and remote checks, and the VSS planner all consume it;
 `SnapshotSet::for_paths` takes `&[DiscoveredRoot]` (or the planner's `SourceRoot`) instead of
-raw paths. The discovery code is Win32, not COM, so it belongs with the path crate of DES-035 or
-in hodd-source, not in the requester. Caveat to keep: hodd-vss re-discovers inside the worker
+raw paths. The discovery code is Win32, not COM, so it belongs beside `hodd_vss::path` or in
+hodd-source, not in the requester. Caveat to keep: hodd-vss re-discovers inside the worker
 after COM setup, immediately before planning, which narrows the window for a namespace change;
 a single discovery plus the existing post-snapshot edge verification (`verify_edges`) and the
 root-at-mount check in `resolve` keeps that safety. If this is not taken, `for_paths` should at
@@ -1265,9 +1228,11 @@ collapses everything except 404 into an error. The local probe in `repo.rs` buil
 `LocalBackend` and lists `Config`. `supervisor::main` probes, then calls `repo::open`, which builds
 a new `RestBackend`: two more clients, the TLS provider check, the URL parse and the endpoint.
 `repo::probe` converts `Probe` into `(Exit, String)`, and `repo::open` returns `Err((Exit,
-String))`, so the repository adapter picks process exit codes (RepoMissing, WrongPassword) and
-flattens the error to a string; exit-code mapping is split between `repo::probe`'s arms and
-`repo::classify` (wrong password).
+String))`, so the repository adapter picks process exit codes and flattens the error to a
+string. Open itself now classifies a missing config (hodd-repo's C011 code, mapped in
+`repo::classify`) and both config HEADs take only 200 as existence, so `snapshots` and
+`backup` agree; the probe remains a second request with its own client, kept for its 401/403
+message and the preflight budget.
 
 Cost. Two definitions of "config exists" with different classification, so a change to one (for
 example treating 410 as missing) misses the other. The REST stack is built twice per run.

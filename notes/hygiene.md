@@ -86,7 +86,7 @@ flaky CI run. The backup bench writes `max-runtime = "15m"` and `benches.toml` s
 variables at the top of each script with relations as expressions; pass max-runtime into
 `prepare` derived from the deadline minus a margin. (tooling)
 
-**Rec:** fix the bench deadline race; the rest when the scripts get a shared module (HYG-046).
+**Rec:** fix the bench deadline race; the rest when the scripts get a shared module (HYG-048).
 
 ## HYG-009 - The 100 ms poll fallback has four owners
 
@@ -99,26 +99,13 @@ could go and one named constant in `platform` would remain. Enforce: textlint ag
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
-`Exit::classification` owns the table, but the Unix second-signal path hard-codes
-`libc::_exit(130)`; `windows-lifecycle.ps1` asserts 20, 21, 130 and 0 as literals;
-`server-smoke.ps1` and `windows-e2e.ps1` restate Task Scheduler's `0x41301`/`0x41303`. No
-operator-facing table exists (README or `docs/`), although the task's `LastTaskResult` is
-this number. `backup` maps a definitive 404 to exit 10 and 401/403 to a named message,
-`snapshots` knows only `WrongPassword` (a missing repository is exit 1), `init` maps
-everything to exit 1. `status --max-age` exits 1 for stale, unreadable, unparsable config,
-no success yet, future timestamp and unsupported version alike. A `no-start-after` refusal
-exits 1 (Fatal) like a real failure. The hook unit tests pass result values (`committed`,
-`success`) that `Outcome::hook_result` never produces, and the `HODD_RESULT` vocabulary is not
-exported to PowerShell the way the `ENV_HODD_*` names are. Proposed:
-`Exit::code` as `const fn` used by `_exit`; one `classify_open(err) -> Exit` used wherever a
-repository is opened or created; a `check-config --exit-codes` export the scripts read by
-name; distinct codes for stale and for policy refusals. (supervisor, operator, tooling)
-
-**Rec:** fix. Distinct status exit codes are already on `todo.md`; this widens it.
-
-The 2026-12-13 design hunt adds: `Exit::Fatal` covers both "error" and "monitoring check failed",
-since `status --max-age` returns it for a stale backup, so monitoring cannot tell "status
-unreadable" from "too old". (binary-control)
+Residue, scripts only (the binary side is done: one declared table in `exit.rs`, the README
+table held to it by a test, `check-config --json` exporting `exit_codes` by name, stale 30 and
+maintenance window 23). `windows-lifecycle.ps1` still asserts 20, 21, 130 and 0 as literals;
+it should read `exit_codes.timeout` and the rest from `check-config --json` (the facts helper
+already reads that document). `server-smoke.ps1` and `windows-e2e.ps1` each restate Task
+Scheduler's `0x41301`/`0x41303`, Windows constants that belong in one shared script helper.
+(supervisor, operator, tooling)
 
 ## HYG-012 - Version strings, and a release check that guards nothing
 
@@ -301,26 +288,13 @@ constructor), `config.rs`, `protocol.rs`, the worker and supervisor call sites.
 ## HYG-025 - Every subcommand needs a fully valid config
 
 `status`, `snapshots` and `password set` call `Config::load`, which validates roots, compiles
-excludes and resolves hooks. A config edit that breaks an exclude makes the monitoring check
-`hodd status --max-age 24h` fail with exit 1, indistinguishable from stale. Proposed: a
-lighter `Config::locate` for commands that need only the status path or repository and
-password. Enforce: a test that `status` succeeds with an invalid `[exclude]`. (operator)
-
-The 2026-12-13 design hunt adds: `commands::status` validates the whole configuration (URL
-parse, backend options, hooks, excludes, reserved names) only to learn `status_file`. The
-freshness policy (missing `last_success`, a future timestamp, the age comparison) is a block
-inline in `commands.rs`; the missing-`last_success` branch returns exit 1 with no message while
-the future-time branch logs one, and a `last_success.time` that fails to parse is an `anyhow`
-error, exit 1 after the report has already printed. The freshness rule cannot be unit-tested
-without a config file and the wall clock. Proposed: a pure `status::freshness(&Status, now, max)
--> Freshness { Fresh, Stale(age), Never, Future }` in `status.rs`, rendered by `report`, with each
-non-fresh case logged; locate the status file with a minimal config read (only `[status]`) or a
-`--status-file` path; typed timestamps remove the parse failure. The README says only "Details of
-each run are in `status.json` and the Application event log" and does not state the `--max-age`
-semantics, which the doc comment on `commands::status` defines precisely ("exit 1 if the status
-file is unreadable or if `--max-age` is set and the last complete backup is missing, too old, or
-dated in the future"); the code is right, and the README should carry that contract, since
-monitoring integrators rely on it. (binary-reporting)
+excludes and resolves hooks, so a config edit that breaks an exclude makes the monitoring check
+`hodd status --max-age 24h` exit 1 (cannot judge; now distinct from stale, 30) until the config
+is fixed. `commands::status` validates the whole configuration only to learn `status_file`.
+Proposed: a lighter `Config::locate` (only `[status]` and the state directory) for commands
+that need only the status path or repository and password, or a `--status-file` path. Enforce:
+a test that `status` succeeds with an invalid `[exclude]`. A typed `last_success.time` would
+remove the remaining malformed-time error. (operator, binary-reporting)
 
 ## HYG-027 - Repository ids in operator messages are the eight-character short form
 
@@ -622,48 +596,27 @@ symlinks works on Windows. (storage)
 
 ## HYG-046 - Windows path grammar spelled in several places
 
-The volume GUID validator exists in `reparse.rs` (after a lossy `String::from_utf16`, so a lone
-surrogate reports "not a volume mount") and in `hodd_vss::path::split_volume_path`; the NT
-`\??\` prefix is built in `nt_volume_name`, `parse_link` and `is_volume_root`, and the
-`verbatim-prefix-owner` rule's pattern catches only the Win32 spelling. "Is this a
-drive-absolute root" is decided by `parse_roots` (hodd-vss grammar), `ShadowWalk::root` (std
-`Prefix`) and `LiveResolver::resolve`, which disagree on ADS colons, DOS device names and
-trailing dots; `ShadowSource::new` documents that roots come from `parse_roots` but takes a
-`Vec<PathBuf>` from `canonical_roots`, and the worker never rechecks. `local_directory`
-restates part of `parse`, and only profile image paths get the full rule. Drive offsets are
-integer literals after the helper says yes (`[2..]`, `[..2]`, `len() > 3`).
-`check_shadow_ancestors` assumes shadow paths look like `\\?\GLOBALROOT\Device\<name>\...`
-and treats anything else as live, a shape hodd-vss owns. Win32 and NT error conversion is
-respelled (`i32::try_from(code).unwrap_or(i32::MAX)` three times, `RtlNtStatusToDosError`
-twice, inline `raw_os_error() ==`), and an unmapped NTSTATUS becomes error 317 with the
-original value lost. Proposed: `is_volume_name`, `strip_nt_prefix`, `split_drive` and
-`is_shadow_device_path` in `hodd_vss::path`; a `Roots` newtype (sorted, non-overlapping,
-validating `Deserialize`) consumed by `ShadowSource::new`; `nt_error`/`win32_error` helpers
-keeping the NTSTATUS in hex. Enforce: widen the textlint rules to `\??\` and the offsets.
-(source)
+`hodd_vss::path` is the one grammar (volume and NT names, drive splits, component joins, DOS
+device stems, the shadow device shape, the lenient walker split), and `hodd_source::Roots`
+carries the roots invariant through config, the worker, `ShadowSource` and hodd-repo
+(`ReadSource::roots`). What is left (spar 01a26f15-1ec4-7473-822d-23dd51304683):
 
-The 2026-12-13 design hunt adds, from two scopes. Source: roots are validated by convention at
-four hops. `config.rs` calls `parse_roots` (lexical, sorted, non-overlapping) at load;
-`validated_roots` calls `canonical_roots` (on-disk casing, re-sort) and `check_aliases` (lexical
-overlap again, then id chains) at run time; the result goes over the protocol in `Job.roots`; the
-worker passes it both to `ShadowSource::new` and separately to `archive_with_parent_outcome(...,
-&job.roots)`; `ShadowWalk::root` re-validates the drive-absolute shape on Windows.
-`canonical_roots` on Windows silently returns the input unchanged when `parse` fails, relying on
-the earlier hop; it sorts after re-casing, and `check_aliases` is the only overlap check after it,
-correct but dependent on call order in `config.rs`. The sorted, non-overlapping invariant
-hodd-repo's tree builder needs is held by a comment; two lists that must be identical (source
-roots and snapshot paths) are passed separately; the Windows-only check in `root()` is dead on
-every valid path and is the only defence against a skipped hop. Proposed: the `Roots` newtype
-constructed only by `parse_roots`, consumed and re-emitted by `canonical`/`check_aliases`, with
-serde for the protocol (deserialisation revalidates, like `ValidatedExcludes`); `ShadowSource::new`
-takes `Roots`; hodd-repo takes the snapshot paths from the source (`ReadSource::roots()`), so they
-cannot diverge; the check in `root()` becomes a debug assertion. Reach: `roots.rs`, `source.rs`,
-`config.rs`, `protocol.rs`, `worker.rs`, hodd-repo `ReadSource`/`archive_with_parent_outcome`.
-Binary-control: `Config.roots` holds the lexical form and each consumer (supervisor `main`,
-`check_config`, `vss_test`) must remember to call `validated_roots`; that step touches the
-filesystem and cannot happen at parse time, which argues for a separate `ValidatedRoots` type that
-VSS, the job and the hooks' `within_roots` accept, not for passing `Vec<PathBuf>` and trusting
-callers. (source, binary-control)
+- The supervisor boundary is untyped. `Config::validated_roots` returns `Vec<PathBuf>` because
+  `Run.roots`, `protocol::Job.roots`, `vss::start` and `hooks::run` hold plain paths
+  (`supervisor.rs`, `commands.rs`); the worker re-checks the labels with `Roots::from_labels`
+  instead. The binary-control shape stands: a `ValidatedRoots` (canonical and alias-checked)
+  that the run, the job (validating deserialisation) and VSS accept; hooks keep a slice, since
+  some calls pass none.
+- Enforcement lives in `brokkr.toml`: widen `verbatim-prefix-owner` (or add a rule) to the NT
+  spelling `\??\` and the drive offsets (`[..2]`, `[2..]`, `len() > 3`) outside
+  `hodd-vss/src/path.rs`; its `except` for the `HarddiskVolumeShadowCopy1\dir|C:\dir` test
+  literals in `source.rs` now matches nothing and can go.
+- `LiveResolver::resolve` still blocks a non-drive-absolute path with its own message; with
+  `Roots` that only fires for a mount target, and `windows_artifact_key` drops a root that
+  fails `parse` with `filter_map`, unreachable for `Roots` but silent.
+- Win32 error conversion outside hodd-source keeps its own idioms (`cast_signed` in
+  hodd-vss `win/volume.rs` and `platform.rs`, `i32::try_from(..).ok()` in hodd-repo
+  `durable.rs`). (source, binary-control)
 
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 

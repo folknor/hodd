@@ -63,17 +63,18 @@ or creating directories under a staging name and publishing them with a write-th
 no-replace rename top-down from a durable ancestor (leaves pre-existing directories of unknown
 provenance). Separately, the write-through rename passes an absolute path without the
 long-path prefix, so a target past `MAX_PATH` relies on system long-path support. None of it
-has run on Windows. (spar of the status write)
+has run on Windows. The Windows workflow's NTFS atomic-write tests pass, but power-loss
+durability is still untested. (spar of the status write, storage)
 
-The 2026-12-12 hunt adds: the `\\?\` helpers in `hodd_vss::path` are unreachable from
-hodd-repo because of the dependency direction, so fixing the long-path half here means a
-small shared path crate both depend on. The Windows workflow's NTFS atomic-write tests pass,
-but power-loss durability is still untested. (storage)
-
-The 2026-12-13 design hunt adds: both the VSS and the source hunter propose a portable
-`hodd-winpath` crate holding the path grammar, verbatim prefixing, reparse decoding and FILETIME
-conversion, which hodd-vss, hodd-source and hodd-repo would all depend on; `durable.rs` would get
-its long-path prefix from it for free (filed in `design.md`). (vss, source)
+Long-path half, decided (HYG-046 spar 01a26f15-1ec4-7473-822d-23dd51304683): the fix is a
+lexical long-path conversion of the whole destination, disk and UNC forms both, keeping the
+caller's namespace (mapped drive, the named share), so the rename and the `AlreadyExists`
+verification that follows name the same place. Not `canonicalize` of the parent (a second
+spelling, a normalized-name query that can fail on SMB). Not a shared `hodd-winpath` crate built
+from `hodd_vss::path`: that grammar refuses UNC by design, and hodd-source keeps needing hodd-vss
+for `ShadowMap` anyway. Blocked only on where the conversion may spell the verbatim prefix: the
+`verbatim-prefix-owner` textlint in `brokkr.toml` allows it in `hodd-vss/src/path.rs` alone, so
+the conversion needs either a rule exception for `durable.rs` or a home hodd-repo can reach.
 
 ## BUG-057 - A rename between planning and the snapshot misses a planned mount
 
@@ -101,14 +102,12 @@ it needs shadow-path validation in hodd-vss (open `device + rel` in the shadow a
 it is not a reparse point and has the discovered file id), not more resolver logic.
 (vss-tooling)
 
-The 2026-12-12 hunt adds: hodd-source now walks a root's ancestors on the shadow top down,
-opening each without following its final component and refusing a reparse point
-(`check_shadow_ancestors`). That check treats any path not shaped like
-`\\?\GLOBALROOT\Device\<name>\...` as live and skips itself, a shape hodd-vss owns and
-hodd-source restates (see the Windows path grammar entry in `hygiene.md`). (source)
-
-**Rec:** likely resolved by 563df71 except for the file-id half; verify on Windows, then
-close or narrow this entry to the file-id comparison.
+hodd-source walks a root's ancestors on the shadow top down, opening each without following its
+final component and refusing a reparse point (`check_shadow_ancestors`). Which read paths are
+shadow paths is now hodd-vss's one predicate (`classify_shadow_path`): the requester refuses a
+device outside that shape at ingestion, map deserialisation refuses it too, and a malformed
+`GLOBALROOT` path fails the check instead of passing as live. What remains is the file-id half
+(the discovered root id compared on the shadow), and running all of it on Windows.
 
 ## BUG-203 - README shows a check-config form that does not exist
 

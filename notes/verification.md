@@ -906,25 +906,16 @@ what the step actually proves is the Linux "VSS is only available on Windows" st
 split into independent tests over a shared "initialised repository plus one good backup" fixture,
 built once and copied (the repository is local). (binary-control, binary-reporting)
 
-## VER-059 - status --max-age is tested only on its passing branch
+## VER-059 - status reporting: wiring gaps and untested formatters
 
-`commands.rs::status` has several outcomes: unreadable status (exit 1), no `last_success`
-(exit 1), unparsable time (exit 1), future time (exit 1), too old (exit 1), fresh (exit 0). The
-README says it "fails unless a complete backup is under 24h old" and the CLI doc says "Exit 1".
-`full_cycle` runs only `status --max-age 1h` right after a successful backup (expecting 0) and
-`status --json` (expecting 0). Untested: `last_success` null (after `hook_abort_and_partial` it is
-null, an obvious place to assert exit 1); an old `last_success` (a status with a two-day-old time,
-or `--max-age 0s` if the parser allows); a future time; a missing or version-mismatched status
-file; and the "complete" qualifier, that a recent partial run must still fail. An inverted
-comparison (`age >= max`) would fail `full_cycle`, but a `max_age` ignored when `last_success` is
-null would pass every test; this is the monitoring contract operators rely on, so the reporting
-hunter calls it the most important reporting behaviour to pin. The checks need not be e2e:
-`status()` takes a path and a duration, so a unit test over a written status file with an
-injected `now` covers every branch in milliseconds, which needs the clock passed in instead of
-`Timestamp::now()` inside the function, the right refactor anyway. Also, `status --json` is
-asserted only for its exit code and its stdout is never parsed, and the text formatters
-`report::status` and `report::snapshots` (text mode) have no test; every e2e check reads
-`status.json` directly or uses `snapshots --json`. (binary-reporting, binary-control)
+The `--max-age` decision is a pure `freshness` with a unit test over every branch, and
+`full_cycle` checks a missing status file (1), a status with no complete backup (30) and a fresh
+one (0). Untested at the command level: a version-mismatched status file and a malformed
+`last_success.time` (both 1), and a recent partial run after an older complete one (0, the
+"complete" qualifier). `status --json` is asserted only for its exit code and its stdout is never
+parsed, and the text formatters `report::status` and `report::snapshots` (text mode) have no
+test; every e2e check reads `status.json` directly or uses `snapshots --json`.
+(binary-reporting, binary-control)
 
 ## VER-060 - Weak or misdescribed assertions in e2e.rs
 
@@ -936,11 +927,9 @@ asserted only for its exit code and its stdout is never parsed, and the text for
   and mechanism. It does not prove two real `hodd` processes exclude each other, and there is no
   Windows check at all. Starting a hook-blocked `hodd backup` and then a second one would test the
   real thing for free.
-- `HODD_RESULT` vocabulary: `manifest_checked` and `hook_environment_is_allowlisted` pass
-  `"committed"` and `"success"`, while production passes `Outcome::hook_result` values. The e2e
-  tests check `partial` and `interrupted` as a real `always-after` hook sees them; `failed`,
-  `timeout` and `ok` on a plain run are checked by no test, and no Windows case runs an after
-  hook.
+- `HODD_RESULT` vocabulary: the e2e tests check `partial` and `interrupted` as a real
+  `always-after` hook sees them; `failed`, `timeout` and `ok` on a plain run are checked by no
+  test, and no Windows case runs an after hook.
 - Coupling to log text: `worker_can_finish_without_pidfd` and `stalled_worker_stdin_is_supervised`
   assert `"polling for exit"` appears exactly once in stderr, and `worker_inherits_verbosity`
   matches `"debug: worker: running job for run"`. Acceptable as an observable, but rewording a log
@@ -1189,3 +1178,13 @@ before-snapshot hook is stopped by hodd; that a console close cuts the cleanup h
 cutoff with status still written; or that a Ctrl-C followed by a close shortens a cleanup hook
 already waiting. The Linux e2e tests `interrupt_exits_130_with_status` and
 `interrupt_does_not_stop_a_running_cleanup_hook` prove the supervisor side only.
+
+## VER-202 - Exit 10 and 23 have untested edges
+
+Exit 10 now comes from both the REST probe and the open path (an empty config listing). Unpinned:
+a REST `HEAD 200` on the probe followed by `HEAD 404` on open (10) and by `GET 404` on the config
+read (1); a terminal `302` without `Location` in the backend listing (an error, not missing; the
+probe's table covers it); and on Windows, a regular file in the local repository's path prefix,
+where `metadata(root/config)` may report `NotFound` and turn a malformed path into 10 instead of
+1. The `no-start-after` refusal's 23 has no e2e case (a window containing the test's wall-clock
+time is needed). (HYG-011 landing)
