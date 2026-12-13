@@ -8,6 +8,9 @@ there: VSS backup with a locked file, DPAPI, stock restic check and restore with
 DACL, SACL, attributes, times and EAs, junction encoding, the scheduled task as SYSTEM,
 the Application event rendering the status JSON, cache link refusal, the NTFS atomic
 write tests, and every worker and hook lifecycle case (hard kill, deadline, interrupt).
+The scripts have since moved to `check-config --json` for state paths, render every e2e
+config from its inputs, and run the five hook lifecycle cases on the release `hodd.exe`
+(the `hodd-test` driver only for the worker-hang cases); that has not been dispatched yet.
 The SQL job (`-f sql=true`) passes too: on SQL Server 2022 Express the hook's
 `COPY_ONLY` backup lands verified in the snapshot, restores through stock restic and
 passes `DBCC CHECKDB`. SQL Server writes no msdb history for hodd's non-component
@@ -135,9 +138,6 @@ Open laterals:
   `EventLog\Application\hodd` registry key, because an unregistered source fails silently
   ("description cannot be found").
 
-- `check-config` prints neither the durations nor `vss`, `vss-writers`, `tags`,
-  `no-start-after`, `event-log` or the URL. A `check-config --json` dumping the validated
-  `Config` via `Serialize` would show them.
 - Move the worker protocol off stdout onto a dedicated pipe (an inherited handle or fd 3), so
   that no linked crate's output can reach the channel.
 

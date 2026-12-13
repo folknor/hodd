@@ -750,38 +750,26 @@ seconds each, three more real VSS sets) plus the nested-VHDX skip. Proposed: run
 fault-injection binary with a name filter; if the point is that the default build has no fault
 seam, a separate compile-only check gives that more cheaply. (vss, windows-scripts)
 
-## VER-047 - The Linux VSS end-to-end tests run a resolver and a fake Windows never uses
+## VER-047 - The Linux VSS end-to-end tests never run the production resolver
 
-`hodd::vss::fake` hands the worker `ResolverSpec::Prefix`, a wire variant that exists only for the
-fake (as `protocol.rs` says); the real provider sends `ResolverSpec::Shadow { map: ShadowMap }`.
-So `vss_modes_and_release`, `vss_release_is_bounded`, `worker_deadline_stop`,
-`stalled_worker_stdin_is_supervised`, `expired_hook_budget_skips_vss_and_worker` and the
-worker-hang tests prove the worker reads from a prefix-substituted directory, not the production
-path: `ShadowMap` serde through the job, `validate` on decode, `Resolution::Blocked` handling,
-"never fall back to the live path", and mount-edge classification in hodd-source. Their claims
-(complete only after commit, abort otherwise, a bounded release, `required` giving 22,
-`preferred` falling back) have been observed against real VSS only on the happy path: one `vss =
-required` backup with a completed release, one dry run with abort, and `vss-test`. Never against
-real VSS: `required` failure exiting 22, `preferred` falling back to live files, a hung release
-producing `vss-unfinished`, a deadline stop releasing with abort. The Windows e2e uses `Shadow`
-but with one root on C:, no mounts, no blocked edges, and the `MountPolicy::Include` and
-`UnsupportedVolume::Fail` defaults, so blocked-mount and skipped-volume resolution is proven only
-by `path.rs` unit tests on hand-built plans, never through the worker. The e2e module comment and
-test names give no hint of the split.
+The `hodd-test` driver's fake VSS set hands the worker `ResolverSpec::Live` (the remapping
+`Prefix` kind and the public `PrefixResolver` are gone), so `vss_modes_and_release`,
+`vss_release_is_bounded`, `worker_deadline_stop`, `stalled_worker_stdin_is_supervised` and
+`expired_hook_budget_skips_vss_and_worker` prove the supervisor's side only (modes, complete
+after commit, abort otherwise, bounded release). The production path, `ShadowMap` serde through
+the job, `validate` on decode, `Resolution::Blocked` handling, "never fall back to the live path"
+and mount-edge classification, is observed only on the Windows happy path: one root on C:, no
+mounts, no blocked edges, default `MountPolicy::Include` and `UnsupportedVolume::Fail`. Never
+against real VSS: `required` failure exiting 22, `preferred` falling back, a hung release giving
+`vss-unfinished`, a deadline stop releasing with abort. A real `ShadowMap` cannot stand in on
+Linux: its roots carry a drive letter, the read path it builds is backslash-spelled, and a Unix
+walker follows an ordinary stand-in directory without consulting the mount map. The `walk.rs`
+tests use a local prefix resolver whose `at_entry` is equality, not `ShadowMap`'s depth rule.
 
-`PrefixResolver` adds to it: a public, test-only resolver in the production API
-(`hodd_source::PrefixResolver`) whose `block` semantics (subtree prefix, `at_entry` by equality)
-re-implement what `ShadowMap` does without its depth-based `at_entry` (which tolerates only a drive-letter case difference), so tests
-built on it (all of `walk.rs`) cannot catch a `ShadowMap` `at_entry` bug.
-
-Proposed: a fake that builds a real `ShadowMap` (mapping a volume to a directory standing in for
-`\\?\GLOBALROOT\Device\...`, or a map carrying a test-only device prefix), covering the
-production resolver end to end on Linux and letting `ResolverSpec::Prefix` and `PrefixResolver`
-leave the production protocol and source crate; drive `walk.rs` with a real `ShadowMap` built
-through hodd-vss's constructors (not JSON), with `PrefixResolver` behind a `test-support` feature
-or in the test crate. Alternatively name the tests `fake_vss_*`, or add Windows cases; a
-deadline stop with `vss = required` and the worker-hang seam would be cheap to add to the
-lifecycle harness. (vss, binary-control, source)
+Proposed: Windows cases in the lifecycle harness with a `ShadowMap` whose device base is a
+stand-in directory (distinct live and stand-in contents, assert the restored bytes), a fixture
+reparse point the Windows walker classifies as a mount for the blocked edge, and a deadline stop
+with `vss = required` and the worker-hang seam. (vss, binary-control, source)
 
 ## VER-048 - hodd::vss::win's status mapping is untested anywhere
 
@@ -867,26 +855,6 @@ attempt has fully torn down its requester before returning), and `Error.attempts
 `prior_failures` surfacing as hodd warnings. The second could be checked with an injected
 retryable fault (`VSS_E_SNAPSHOT_SET_IN_PROGRESS`) and a status assertion. (vss)
 
-## VER-055 - The lifecycle cases prove a debug, seam-enabled build, not the shipped binary
-
-The workflow step "Build worker lifecycle test executable" builds `target/debug/hodd.exe` with
-`--features windows-test-worker`, and `windows-e2e.ps1` sends the lifecycle cases
-(`scripts/windows-lifecycle.ps1`) to it as `-LifecycleExe`; everything else uses the release exe.
-`notes/todo.md` says every worker and hook lifecycle case (hard kill, deadline, interrupt) is
-proven. But it is debug, not release, and `crates/hodd/src/worker.rs` compiles different code
-under `cfg(any(not(windows), feature = "windows-test-worker"))`. The worker-hang cases need the
-seam; the five hook cases (argv, normal, hard-kill, timeout, interrupt) never use
-`HODD_FAKE_WORKER_HANG`, yet also run only against the seam build. So the release `hodd.exe`
-uploaded as the artifact has no proven job-object reaping of hook descendants, argv quoting or
-Ctrl-C handling, except incidentally through the happy-path backup and the scheduled run. The
-build step may also be redundant: "Native workspace tests" (`--all-features`) already builds
-`target/debug/hodd.exe` with `windows-test-worker` on, and the separate step recompiles with
-different feature unification and overwrites the same path. Proposed: run the hook-lifecycle
-cases against the release exe the workflow already builds and keep the debug build only for the
-worker-hang cases, pick one build step, or better drop the feature split entirely (one seam
-mechanism on every OS, recorded with the test-seams entry in `hygiene.md`).
-(binary-control, windows-scripts)
-
 ## VER-056 - The hook environment test derives its expectation from the code under test
 
 `hooks::tests::hook_environment_is_allowlisted` builds `expected` by filtering the test process's
@@ -969,17 +937,18 @@ asserted only for its exit code and its stdout is never parsed, and the text for
   Windows check at all. Starting a hook-blocked `hodd backup` and then a second one would test the
   real thing for free.
 - `HODD_RESULT` vocabulary: `manifest_checked` and `hook_environment_is_allowlisted` pass
-  `"committed"` and `"success"`, while production passes `Outcome::hook_result` values (`ok`,
-  `partial`, `failed`, `timeout`). Not wrong, but no test checks the value a real `always-after`
-  hook sees end to end.
+  `"committed"` and `"success"`, while production passes `Outcome::hook_result` values. The e2e
+  tests check `partial` and `interrupted` as a real `always-after` hook sees them; `failed`,
+  `timeout` and `ok` on a plain run are checked by no test, and no Windows case runs an after
+  hook.
 - Coupling to log text: `worker_can_finish_without_pidfd` and `stalled_worker_stdin_is_supervised`
   assert `"polling for exit"` appears exactly once in stderr, and `worker_inherits_verbosity`
   matches `"debug: worker: running job for run"`. Acceptable as an observable, but rewording a log
   line breaks three tests; a structured signal (a status field or exit) would be sturdier.
-- `logging.rs` keeps verbosity in a process-wide static (`set_verbosity`) with no unit test;
-  propagation is covered only end to end through that exactly matched debug line, and any
-  in-process test calling `set_verbosity` would leak into others in the same binary (none does
-  today).
+- `logging.rs` keeps verbosity in a process-wide static (`set_verbosity`); the level table
+  (`floor`) and the relay are unit-tested as pure functions, but propagation to the worker is
+  covered only end to end through that exactly matched debug line, and any in-process test
+  calling `set_verbosity` would leak into others in the same binary (none does today).
 
 (binary-control, binary-reporting)
 
@@ -1167,10 +1136,10 @@ exact path the lost-reply case depends on. (binary-reporting)
 
 ## VER-076 - The status.json field set is pinned nowhere as a contract
 
-`status.rs::write_read_roundtrip` writes twice to check overwrite, then asserts equality and some
-JSON spellings. It never checks that `vss_release` appears when `Some`, or the `writer_findings`
-and `warnings` defaults on read. Fine as a smoke test, but the field set monitoring reads is not
-pinned anywhere; a golden JSON fixture would make field renames deliberate. (binary-reporting)
+`status.rs::every_status_field_is_strict` proves every key is written and required and unknown
+keys are refused, but the key names and value spellings themselves are pinned only where
+`write_read_roundtrip` and e2e assert a few of them. A rename on both writer and reader passes;
+a golden JSON fixture would make field renames deliberate. (binary-reporting)
 
 ## VER-077 - The journal compaction test counts unrelated files
 
@@ -1190,12 +1159,17 @@ The `units.rs` tests are adequate. `parse_duration` feeds `--max-age` through
 `SignedDuration::try_from`, and the overflow branch in `cli.rs::parse_max_age` has no test.
 (binary-reporting)
 
-## VER-080 - server-smoke's production-endpoint guard compares URLs literally
+## VER-080 - The smoke's production guard is endpoint equality, not repository identity
 
-`server-smoke.ps1` `Get-TestProfile` compares host, port and path literally, so an IP-versus-
-hostname alias of the production rest-server passes the guard, and a non-`rest:` production URL
-(a local path) is not compared at all. It is a safety guard, not a test, but it is the only thing
-between the smoke backup steps and the production repository. (windows-scripts)
+`hodd derive-test-config` (`config::derive_test_config`, `RepoLocation::same_endpoint`) refuses
+a test repository at the production endpoint for every backend type, but a different endpoint
+reaching the same storage (an IP-versus-hostname alias, a proxy, a local directory also served
+over REST) passes. The guarantee that would close it is identity at the write boundary: open
+both repositories read-only and refuse equal repository ids before the smoke backup writes,
+which needs the production password and a connection, or a test-only admission input on
+`backup`. Until then a dedicated test repository is the caller's precondition, and server
+permissions denying the smoke credentials production writes are the only hard stop.
+(windows-scripts)
 
 ## VER-081 - server-smoke's Restore step proves less than CI on host-specific metadata
 
@@ -1203,3 +1177,15 @@ between the smoke backup steps and the production repository. (windows-scripts)
 of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, which the CI e2e
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
+
+## VER-178 - Windows hook console isolation and cleanup on interrupt are unproven
+
+Windows hooks now start with `CREATE_NO_WINDOW` (`platform::win::spawn_hook`), so a Ctrl-C or
+console close on hodd's console is meant not to reach a console hook, and `always-after` hooks
+run on after an interrupt (`hooks::runs_on_interrupt`, `OnInterrupt::RunOn`). Both are
+lint-checked only. No Windows case shows: that `pwsh -File` and `cmd /c` hooks still write their
+log under the flag; that a first Ctrl-C leaves a running `always-after` hook alive while a
+before-snapshot hook is stopped by hodd; that a console close cuts the cleanup hook at the close
+cutoff with status still written; or that a Ctrl-C followed by a close shortens a cleanup hook
+already waiting. The Linux e2e tests `interrupt_exits_130_with_status` and
+`interrupt_does_not_stop_a_running_cleanup_hook` prove the supervisor side only.

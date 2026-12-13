@@ -355,12 +355,6 @@ walker can be tested on Linux") and `parse_roots` presenting its result as valid
 Proposed fix: on a non-Windows host, reject Windows-shaped roots in `parse_roots`, or convert
 nothing and require `/`. (source)
 
-## DEF-031 - PrefixResolver::block is a trap for tools that ask the resolver directly
-
-`PrefixResolver::block`'s doc says a block on an ordinary directory has no effect there. That is
-true of the walker, but `check-config`-style tooling asking the resolver directly would see a
-block the walk ignores. Not a defect today, just a trap. (source)
-
 ## DEF-032 - An exclude glob with a trailing separator silently never matches
 
 `D:\Timpex\Temp\` normalises to `d:/timpex/temp/`, whose final literal is `/`, and no walked path
@@ -473,20 +467,6 @@ presenting `no-start-after` as the prune guard. The hunter thinks the code shoul
 the window is configured for this purpose and the config holds everything needed to enforce it.
 (binary-control)
 
-## DEF-043 - always-after hooks do not always run
-
-The phase name `always-after` (`HookWhen::AlwaysAfter`, `hooks::phase`) is the user-facing
-contract, but the hooks are skipped when the run is interrupted (`finish` skips all after hooks on
-`Exit::Interrupted`, and `run_hooks` skips any not yet started once `interrupt::requested()`), on
-the task time-limit refusal (`run.publish` bypasses `finish`), and when the journal `started`
-append fails (`publish_status` directly). The interrupt case matters most: the README's SQL hook
-stages `COPY_ONLY` backups in a before-snapshot hook, and an operator would clean the stage in an
-`always-after` hook, so a Ctrl-C or console close after the before-snapshot hook leaves the stage
-behind. `interrupt.rs` documents "stops further hooks", so code and module doc agree; the phase
-name is the wrong side. Proposed fix: rename the phase (for example `after`) and document the skip
-cases, or run it on interrupt within the existing close grace. A refused run having run no
-before hooks is a defensible skip; the interrupted one is not. (binary-control)
-
 ## DEF-045 - --dry-run runs hooks and creates VSS for real
 
 README: "`backup --dry-run`   # read everything, write nothing"; `cli.rs`: "Read and chunk
@@ -505,17 +485,6 @@ The 2026-12-13 design hunt adds: on a SQL host `backup --dry-run` takes real COP
 every database and rewrites the stage; either the hook phase should be skipped or the README should
 say hooks run. (windows-scripts)
 
-## DEF-046 - after-success runs on runs that did not succeed
-
-`finish` runs `AfterSuccess` whenever `self.commit == Commit::Committed`, which includes
-`Exit::Partial` (source errors, missing manifest artifacts), `Exit::Timeout` (worker committed,
-then was stopped before its result) and a worker `fatal` after commit (exit 3); `HODD_RESULT` then
-says `partial` or `timeout`. Hooks that act on success (truncating SQL logs, deleting the stage)
-act after a snapshot whose artifact check failed: with `manifest = true` the snapshot may be
-missing exactly the SQL backups the hook then deletes. Claim broken: the phase name
-`after-success`. Proposed fix: rename it (`after-commit`) or gate on `Exit::Ok`.
-(binary-control)
-
 ## DEF-047 - manifest = true with on-failure = warn yields a complete run without any artifact check
 
 `HookConfig::manifest` in `config.rs` says it requires a manifest for this run at
@@ -531,6 +500,10 @@ Since manifest paths are resolved against the filesystem at manifest read, two m
 fail the manifest this way rather than reaching the worker as a `partial`: a prefix spelled in a
 case that names no entry (under a case-sensitive directory) and an identity lookup that errors
 (access denied). The fix must cover them too.
+
+`after-success` hooks run only on exit 0 with a committed snapshot, so on such a run they act
+(delete the stage, truncate logs) after a snapshot that was never checked for the artifacts:
+this entry's fix is also what makes `after-success` safe for manifest hooks under `warn`.
 
 ## DEF-048 - Refusals before status reach neither status.json nor the event log
 
@@ -597,7 +570,7 @@ a hard-coded constant with no check. (binary-control)
 The earlier hygiene account of the same mechanism, moved here: `REAP_TIMEOUT` 120 s,
 `HOOK_REAP_TIMEOUT` 5 s, `BACKSTOP_MARGIN_MINUTES` 30 (function-local), `CLOSE_GRACE` 4 s and
 `CLOSE_RESERVE` 1 s (nested module in `platform.rs`), `CLOSE_POLL`, `status::LOCK_WAIT` 5 s,
-`LOCK_RETRY`, `FRAME_MAX`, `QUEUE`, `ECHO` (function-local), `MAX_STORED_PARENT_SNAPSHOT`, the
+`LOCK_RETRY`, `FRAME_MAX`, `QUEUE`, `ECHO` (function-local), the
 64 KiB and 16 MiB registry buffers, `KEPT_RUN_DIRS`, `COMPACT_SLACK`, `eventlog::MAX_MESSAGE` and
 the REST backoff (1 s doubling to 60 s) sit across five or more files. The margin's doc says it
 absorbs the reap bounds, but nothing derives it: the hook reap is paid per timed-out hook, the
@@ -608,9 +581,9 @@ config plus the fixed values, held by `Run`, with a `validate()` carrying the cr
 the task margin computed from it; enforce with a test on `validate()` and textlint against `const
 .*: Duration` outside the module. It added that the README and `docs/` list none of the
 configurable defaults (`cleanup-budget`, `vss-cleanup-timeout`, REST options, hook timeout and
-`on-failure` defaults, `password-format`, `event-log`), and `check-config` prints neither budgets
-nor REST options. Its recommendation was to fix the derivation and the reserve, with the
-documentation half going with the `check-config --json` item in `todo.md`. (binary-control;
+`on-failure` defaults, `password-format`, `event-log`); `check-config --json` now reports every
+effective value, but nothing documents the defaults. Its recommendation was to fix the
+derivation and the reserve, and to document the defaults. (binary-control;
 earlier hygiene: supervisor, operator)
 
 ## DEF-054 - Windows child handle inheritance is not limited to the three stdio handles
@@ -628,6 +601,9 @@ list. `lock_spawn` serialises hodd's own spawns, but std's `Command::spawn` (in 
 has its own lock, so any other inheritable handle at that moment leaks into the worker and hooks.
 A hook that starts a long-lived service holding the worker's stdout write end would make the
 supervisor's reader join wait on it. Latent while the supervisor serialises worker and hooks.
+The worker's stderr is now a pipe too, relayed into the run log; a leaked write end holds the
+relay open, which the supervisor bounds (a short wait after a confirmed exit, then the relay
+is switched off with a status warning), so that half costs log lines, not time.
 Proposed there: add `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with exactly the three handles (the
 attribute list is already built for the job list), after which the lock becomes unnecessary. Its
 recommendation was to fix, since it is one more attribute on an existing list and hooks are
@@ -787,64 +763,20 @@ BACKUP "succeeds" into nothing and VERIFYONLY fails; that one at least fails lou
 silently. Claims broken: the README ("writes COPY_ONLY backups of every online user database") and
 the manifest's meaning of one verified artifact per database. (windows-scripts)
 
-## DEF-071 - The task's time limit may not end hodd when registered with -LogDirectory
+## DEF-071 - Nothing proves the task's time limit ends hodd and its worker
 
-The register-task.ps1 header says Task Scheduler ends hodd without notice, the job object takes
-the worker with it and the next run reconciles the journal; the README says the job object takes
-the worker with it. With `-LogDirectory`, the task action is `pwsh.exe -EncodedCommand ...`, which
-runs `Start-Process hodd.exe -Wait`. At `ExecutionTimeLimit` Task Scheduler terminates the task's
-process, which is pwsh. As far as the hunter knows, Task Scheduler does not reliably terminate
-descendants of the action process, and ending a task commonly leaves a wrapper's children running.
-hodd.exe would then run past the backstop holding its VSS set and worker, and because the task is
-now "not running", `MultipleInstances IgnoreNew` no longer protects the next day's start.
-
-This is the only variant CI exercises (`windows-e2e.ps1` registers with `-LogDirectory`); the
-production form (a direct `hodd.exe` action) is never run in CI, and the CI test never reaches the
-time limit (max-runtime 5m, so the limit is 35 min), so neither variant's backstop is proven. The
-hunter marks it unverified on a box: if Task Scheduler does kill the tree, the finding drops.
-Otherwise the wrapper should place hodd in a kill-on-close job, or the diagnostic mode should go,
-so the documented backstop holds for both forms. (windows-scripts)
-
-The earlier hygiene account of the same mechanism, moved here: `register-task.ps1 -LogDirectory`
-replaces the action with a pwsh wrapper running `Start-Process hodd.exe -Wait` with redirection.
-CI uses it, so the shipped action is the one never registered and run. Whether
-`ExecutionTimeLimit` termination reaches `hodd.exe` through the wrapper's separate process tree is
-unproven; if not, the next run finds the lock held (exit 11) until the orphan finishes. The
-wrapper's log files are fixed names truncated each run. `register-task.ps1` registers the task
-before the event source, so a refusal at source creation leaves a half-configured host. Proposed
-there: a CI case registering the production action, and registering the event source first. Its
-recommendation was to add the production-action case to the workflow, and to drop the wrapper
-entirely once the per-run log file exists. (windows-scripts; earlier hygiene: supervisor, tooling)
-
-The 2026-12-13 design hunt adds: because `windows-e2e.ps1` always passes `-LogDirectory`, CI's
-"register and run scheduled backup as SYSTEM" proves a task whose action is pwsh, whose
-`LastTaskResult` is pwsh's exit code, and whose process tree has an extra parent between Task
-Scheduler's job and hodd; the production shape (hodd.exe as the action, quoting, hodd as the
-task's direct process, Task Scheduler ending hodd at the limit) is exactly what the test bypasses.
-The wrapper exists for a real reason: a production scheduled run's supervisor log (stderr) is
-discarded, leaving operators only status.json, the journal and one event. Proposed shape: hodd
-writes its own supervisor log to a file (for example `<state>/runs/<run_id>/supervisor.log`,
-pruned with the hook directories by `prune_run_dirs`, or a rolling `<state>/hodd.log`); the task
-action is then always `hodd.exe`, CI tests the production shape, and `-LogDirectory` goes from
-`register-task.ps1`, which can copy the log from the state directory afterwards as it already does
-for `runs`. Reach: `logging.rs`, `supervisor.rs` run-directory handling, `register-task.ps1`,
-`windows-e2e.ps1`. (windows-scripts)
-
-The 2026-12-13 verification hunt adds: CI's "register and run scheduled backup as SYSTEM" proves
-SYSTEM, DPAPI, the event source and the backup through a pwsh intermediary. What ships differs in
-four ways: the process tree (Task Scheduler's `ExecutionTimeLimit` kill would hit pwsh, and the
-register-task comment's "the job object takes the worker with it" assumes hodd is the task process,
-never exercised); command-line handling (the direct action's argument string goes through Task
-Scheduler's own CreateProcess, not .NET `Start-Process`); the exit code (the direct path's is what
-Task Scheduler shows as `LastTaskResult`); and quoting (`Quote-WindowsCommandLineArgument` is
-reached in both shapes, but the test config path `C:\hodd-e2e-<guid>\hodd.toml` has no space,
-quote or trailing backslash, so the edge cases it was written for are never hit). Proposed: let
-register-task always register the production action and capture output another way (hodd already
-writes `status.json` and `runs/`), or register both shapes in e2e, or put the config under a path
-with a space; a production script that grows a CI-only branch is itself a smell. Nothing tests
-`ExecutionTimeLimit` or the `--task-time-limit-minutes` refusal on Windows either:
-`task_time_limit_refuses_an_outgrown_registration` lives in `e2e.rs`, which is `#![cfg(unix)]`.
-(windows-scripts)
+The `-LogDirectory` wrapper is gone: the task action is always `hodd.exe`, whose log is the
+run's `hodd.log`, and CI's scheduled case registers and runs that production action. What
+stays unproven is the backstop itself. The register-task.ps1 header and the README say Task
+Scheduler ends hodd at `ExecutionTimeLimit`, the job object takes the worker with it and the
+next run reconciles the journal; no CI case reaches the limit (max-runtime 5m, so the limit
+is 35 min), and the `--task-time-limit-minutes` refusal is tested only in `e2e.rs`, which is
+`#![cfg(unix)]` (`task_time_limit_refuses_an_outgrown_registration`). The test config path
+`C:\hodd-e2e-<guid>\hodd.toml` has no space, quote or trailing backslash, so the edge cases
+`Quote-WindowsCommandLineArgument` was written for are never hit. `register-task.ps1` registers
+the task before the event source, so a refusal at source creation leaves a half-configured
+host. Proposed: a Windows case with a tiny registered limit that the run outlives, a config
+path with a space, and registering the event source first. (windows-scripts)
 
 ## DEF-072 - #Requires -Version 7.1 is lower than the scripts need
 
@@ -890,12 +822,6 @@ The `sql-backup.ps1` parameter comment "Default: every online user database exce
 suggests system databases are included, but the query `database_id > 4` also excludes master,
 model and msdb. The README ("every online user database") matches the code; the parameter comment
 is the misleading one. (windows-scripts)
-
-## DEF-076 - server-smoke's Get-TestProfile rejects valid configs with nested arrays
-
-`server-smoke.ps1` `Get-TestProfile` finds table headers with `(?m)^\s*\[+`, which also matches a
-continuation line of a multi-line array that starts with `[` (a nested array) and then throws
-"Unsupported TOML table". It fails closed, but rejects valid configs. (windows-scripts)
 
 ## DEF-077 - The msdb history measurement in windows-sql.ps1 asserts nothing
 
@@ -1006,3 +932,14 @@ with overflow checks on, and silently wrong index offsets in a release build, wh
 `checked_add` returning the same error `add_raw` already maps, or refuse a blob that cannot fit
 the pack before writing it. Unlikely in practice, but the failure is a corrupt pack index rather
 than an error. (found in the review of the pack target ceiling)
+
+## DEF-162 - A damaged worker report can still settle as a complete backup
+
+`read_worker_output` now sends a status warning for every worker stdout line it discards (over
+`FRAME_MAX`, or not a protocol message) and returns `clean = false`, so `report_complete` is
+false. But `settle` accepts a received `Result` whatever `report_complete` says, and quality is
+then derived from the result's fields, so a run whose report lost a line (a `RepositoryWarning`,
+say) can publish `quality = complete` beside the warning that its report is incomplete. Decide
+whether a valid result stays authoritative for quality when the stream around it was damaged;
+if it does, say so at `settle` and keep report integrity as a separate status fact, otherwise
+make an incomplete report partial. (found while routing the reader's discards into status)

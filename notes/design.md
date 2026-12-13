@@ -87,8 +87,8 @@ takes an `Id` for it that means nothing. `LocalBackend::list_with_size_inner` an
 config", which no backend can produce. `init` writes the config with
 `write_new(FileType::Config, &hash(&config_data), ...)`; both backends' path functions ignore
 the hash. Special cases follow the sentinel: `verify_file_id` and `verify_file_id_list` exempt
-`Config`; `stored_file_limit` gives it its own ceiling; `stream_all` substitutes
-`MAX_STORED_CONFIG` because the REST config listing reports existence without a size;
+`Config`; `stream_all` passes no listed size for it (bounded by `FileType::max_stored` alone)
+because the REST config listing reports existence without a size;
 `RepoLayout::type_dir` and `filename` special-case Local plus Config; `LocalBackend` creates no
 type directory for it; `RestBackend::url` and `write_new` special-case it (`Ok(()) if tpe ==
 FileType::Config`). `ConfigFile` implements `RepoFile` with a `ConfigId` through
@@ -746,8 +746,6 @@ better, invert ownership: define the resolver result type in hodd-source (it is 
 contract: read here, do not descend, outside) and have `ShadowMap` produce it directly, so there
 is one type. Reach: `path.rs` resolve, `resolve.rs`, `tests/windows.rs`.
 
-(The source hunter's related point, that `ResolverSpec::Prefix` puts a test fake into the
-production worker protocol, is recorded with the test-seams entry in `hygiene.md`.)
 (source, vss)
 
 ## DES-032 - Exclude rules: one file holds three concerns, and the rule set is assembled in several places
@@ -1029,8 +1027,8 @@ story, replacing the four fields `vss_set`, `vss_release`, `vss` and `writers`; 
 diagnostics accumulator plus what is truly cross-cutting. Every decision function (`settle`,
 `release_action`, binding, parent selection) is already pure; with typed inputs the wiring is
 too, and the clock, VSS provider, spawner and interrupt source can be passed as a small `Env`
-struct, which also removes the environment-variable test fakes (the test-seams entry in
-`hygiene.md`). Reach: `supervisor.rs` rewritten, plus journal and status signatures.
+struct, which would also let the end-to-end tests drop the `hodd-test` driver's
+environment-selected seams. Reach: `supervisor.rs` rewritten, plus journal and status signatures.
 (binary-control)
 
 ## DES-047 - One run's outcome is spread over several overlapping types, and status admits invalid combinations
@@ -1128,8 +1126,8 @@ beside `protocol.rs`. (binary-control)
   lineage, not the supervisor-worker wire; `config.rs` imports them from `protocol` to validate
   user tags. They belong in a lineage module (DES-050).
 
-(The hunter's two further bullets, the double version gate and the compatibility leftovers, are
-recorded with the version-string and wire-type entries in `hygiene.md`.) (binary-control)
+(The hunter's further bullet on the double version gate is with the version-string entry in
+`hygiene.md`; its compatibility leftovers are gone.) (binary-control)
 
 ## DES-050 - Lineage and run-history semantics live in the supervisor, not the journal
 
@@ -1204,39 +1202,22 @@ narrowly scoped `unsafe` allowance. Also unify the spawn API: `hooks.rs` branche
 internally; one `spawn_contained(cmd, stdio)` should cover both. (The interrupt re-export and the
 two supervise functions are also in the platform-code entry in `hygiene.md`.) (binary-control)
 
-## DES-052 - Machine-readable facts are exposed through check-config mode flags, and the rest is scraped
+## DES-052 - Single-value check-config flags beside the JSON document
 
-Both the binary-control and the windows-scripts hunter report this.
-
-Shape now. `--task-time-limit` and `--event-source` are booleans with `conflicts_with`/
-`requires`, mapped by hand to `enum Report`, each printing one bare value. Both modes run the
-full check (config load, host lookup, the root alias check against the filesystem, a password
-file read, an exclude compile) to print a pure function of `max_runtime` or a constant event
-source name (`eventlog::SOURCE = "hodd"`). Scripts need more facts than the flags give:
-`server-smoke.ps1` regex-scrapes the status file path out of the human `check-config` report
-(`^status\s+(.+)$`) and regex-parses the TOML itself for roots and repository URL (the
-smoke-profile entry in `hygiene.md`). `task_time_limit_minutes` belongs to scheduling but lives in
-`supervisor.rs`.
-
-Cost. Flags that emulate subcommands, invalid flag combinations rejected by hand, and every new
-script need adds a flag and a `Report` variant. `register-task.ps1` depends on the host being
-fully provisioned before it can register, so task registration fails for reasons unrelated to
-the task. The human report's layout (`CONFIG_LABEL_WIDTH` alignment) is an unacknowledged
-machine interface: change the label and the smoke script silently stops collecting production
-status. Because `--event-source` loads and fully validates the config, in `server-smoke.ps1`'s
-diagnostics `finally` block a broken config also loses the event export, exactly when the events
-matter.
-
-Right shape. The binary-control hunter: hidden subcommands (`hodd task-time-limit`, `hodd
-event-source`) or one `--print <what>` value enum, each doing only the work its answer needs;
-move `task_time_limit_minutes` and the admission check into a small scheduling module shared by
-both ends of that round trip. The windows-scripts hunter: one `check-config --json` emitting the
-validated, resolved facts in one document (host, roots in on-disk casing, state dir, status
-file, required task limit, event source, repository URL, hook names, compiled excludes), which
-scripts read by field; the event source name, a constant, needs no config at all, and if
-scheduling moves into hodd (DES-059) the scripts stop needing it. Reach: `commands.rs`,
-`commands/report.rs`, `cli.rs`; `register-task.ps1`, `server-smoke.ps1`, `windows-e2e.ps1`.
-(binary-control, windows-scripts)
+`check-config --json` now emits the validated facts in one document (host, roots, repository,
+every state path, durations, excludes, hooks, event source and log, task limit), and
+`server-smoke.ps1` reads it by field. What remains: `--task-time-limit` and `--event-source`
+are still booleans with `conflicts_with`/`requires`, mapped by hand to `enum Report`, and both
+run the full check to print a pure function of `max_runtime` or a constant. `register-task.ps1`
+therefore depends on the host being fully provisioned before it can register, and because
+`--event-source` loads and validates the config, `server-smoke.ps1`'s diagnostics `finally`
+block loses the event export on a broken config, exactly when the events matter.
+`task_time_limit_minutes` belongs to scheduling but lives in `supervisor.rs`. Right shape: the
+event source answered without a config; the task limit with its `--task-max-runtime` override
+moved into a scheduling module (or into `hodd schedule install`, DES-059), and the single-value
+flags retired once `register-task.ps1` and `windows-e2e.ps1` read the JSON. Reach: `commands.rs`,
+`cli.rs`, `register-task.ps1`, `server-smoke.ps1`, `windows-e2e.ps1`. (binary-control,
+windows-scripts)
 
 ## DES-053 - Smaller supervisor shape issues
 
@@ -1402,8 +1383,8 @@ depends on the PowerShell install's message file (the script itself warns a Powe
 can break rendering, and `eventlog.rs` documents the dependency on the script), so the Rust event
 writer and the registration deciding how its messages render are in different languages and
 processes. None of it is testable off Windows, and the quoting function has no test at all.
-`-LogDirectory` changes the production action shape (recorded with the `-LogDirectory` task
-action defect in `bugs-defect.md`).
+(The `-LogDirectory` wrapper action is gone: the task action is always `hodd.exe`, whose log
+is the run's `hodd.log`.)
 
 Right shape. `hodd schedule install --at 22:00 [--config ...]` and `hodd schedule remove`,
 implemented in Rust through the Task Scheduler COM API (the project already generates COM
@@ -1443,9 +1424,9 @@ README example's `larger-than = "50GiB"`, which a large `.bak` can exceed, or an
 the stage) is admitted, backed up as absent, and found missing only after the snapshot is
 committed, although the supervisor has the compiled rules and could refuse before VSS.
 `Artifact.path` is a `String` whose meaning (original Windows path, to be mapped into a snapshot
-path by `node_from_path`'s component handling) is implicit. (The discarded `kind` and `db`
-fields and the missing `deny_unknown_fields` are with the wire-type entry in `hygiene.md`; the
-Windows-to-restic path mapping re-derived in the scripts is with the PowerShell entry there.)
+path by `node_from_path`'s component handling) is implicit. (The manifest is now strictly
+`{run_id, files: [{path, size}]}`, unknown fields refused; the Windows-to-restic path mapping
+re-derived in the scripts is with the PowerShell entry in `hygiene.md`.)
 
 Right shape. At manifest read, after the archive key is resolved (refusing reparse points on the
 way is not done yet: a link below the root resolves through and fails only at the tree check),
@@ -1535,5 +1516,16 @@ if it does not already. (windows-scripts)
 ## DES-066 - register-task.ps1 does not check the start time against no-start-after
 
 `register-task.ps1` does not check `-At` against `no-start-after`, so a task registered to start
-inside the maintenance window refuses every night. hodd knows the window; with DES-059 (or
-`check-config --json`) the registration can refuse it. (windows-scripts)
+inside the maintenance window refuses every night. hodd knows the window, and `check-config
+--json` now reports it as `backup.no_start_after` (`HH:MM-HH:MM`), so the registration can read
+it and refuse; or DES-059 moves registration into hodd. (windows-scripts)
+
+## DES-232 - status.json cannot tell "no worker report" from a report of zeros
+
+Publication fills `Status.summary` with `self.result.take().unwrap_or_default()` and
+`artifacts` with an empty list, so a run whose worker never reported shows the same counters
+as one that reported nothing done, and an empty artifact list means either "none requested" or
+"never checked". `status.json` records the worker's `Summary` and `ArtifactCheck`s as reported
+(one type for wire and status, by design), so the fix is to make the report's presence explicit
+(`null` without one), not a second type. Reach: `supervisor.rs` publish, `status.rs`.
+(supervisor)

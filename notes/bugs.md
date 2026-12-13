@@ -45,9 +45,10 @@ blocks its next trigger. (hodd-operator)
 **Rec:** likely superseded. Workers (b9e3789) and hooks (9d957bd) are now created inside the
 job with `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there is no suspended window, and the Windows
 workflow's lifecycle cases (hard kill right after creation, deadline, interrupt, for worker
-and hooks) pass. What the runs did not prove is the Task Scheduler side: they used the
-`-LogDirectory` wrapper, not the production action (see the CI task action entry in
-`bugs-defect.md`). Verify and close.
+and hooks) pass. What the runs did not prove is the Task Scheduler side: the `-LogDirectory`
+wrapper is gone and CI's scheduled case now registers the production action, but no case
+reaches `ExecutionTimeLimit` (see the task time limit entry in `bugs-defect.md`). Verify and
+close.
 
 ## BUG-058 - Local repository writes are not made durable on Windows
 
@@ -108,21 +109,6 @@ hodd-source restates (see the Windows path grammar entry in `hygiene.md`). (sour
 
 **Rec:** likely resolved by 563df71 except for the file-id half; verify on Windows, then
 close or narrow this entry to the file-id comparison.
-
-## BUG-200 - The parent snapshot ceiling disagrees between supervisor and worker
-
-`MAX_STORED_METADATA` (256 MiB, `backend/decrypt.rs`) bounds snapshot writes and the
-supervisor's listing (`SnapshotFile::list_all` reads with `u32::MAX`, clamped by
-`stored_file_limit`). The worker loads the parent with its own `MAX_STORED_PARENT_SNAPSHOT`
-(64 MiB, `crates/hodd/src/worker.rs`). So hodd writes a snapshot between 64 and 256 MiB that
-the supervisor then picks as parent, and the worker refuses the same file and runs without a
-parent: a full re-read with only a warning. `list_all` also ignores the listed size that
-`stream_all` uses. Fix: one per-type ceiling in hodd-repo, no `limit` parameter on
-`get_snapshot`, `list_all` bounded by the listed size; a test that anything the listing
-accepts `get_snapshot` also reads. (storage, repocore)
-
-**Rec:** fix. On a large file server a 64 MiB snapshot file is reachable, and a silent full
-re-read every night is exactly the failure benchmarking would not show.
 
 ## BUG-203 - README shows a check-config form that does not exist
 
@@ -274,14 +260,6 @@ handles the error. A panic there unwinds out of `backup_inner` after the worker 
 committed: no status, no journal end entry, and the VSS set dropped, which signals abort.
 Fix: `Ending` variants carrying the values, `spawn_worker` returning the split stdio, and
 `thread::spawn` in `disallowed-methods`. (supervisor)
-
-## BUG-219 - A bench report write failure turns a committed backup fatal
-
-With `bench-harness` on Linux, a failure writing `HODD_BENCH_WORKER_REPORT` after the snapshot
-is committed returns `fatal(...)`, so status reports a fatal outcome for a run whose snapshot
-exists; an empty variable value enables counting and then fails the write. Bench only, but a
-measurement seam changes result semantics. Fix: log and continue, or report from the
-supervisor. (supervisor, tooling)
 
 ## BUG-220 - Indexer::finalize does not reset
 
