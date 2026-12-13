@@ -104,6 +104,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
 - Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
   definitions there and import the constant matching the byte count's integer type.
+- Fixed limits live beside the code that enforces them, not in a crate-wide limits or
+  tunables module: buffer sizes, decode ceilings, the decode budget, the stale-temp age
+  and pack and index flush thresholds each have their own reason. Equal values with
+  independent reasons stay separate; paths that enforce one invariant share one check.
+  The stored-size ceiling of whole repository files is one such invariant, so it has one
+  owner, `FileType::max_stored`.
 - `ConfigFile` drops the `append_only`, `min_packsize_tolerate_percent` and
   `max_packsize_tolerate_percent` fields: hodd never rewrites a config it read, so they
   are ignored on read and never written.
@@ -174,12 +180,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   verification. Backends now implement `WriteBackend::create` explicitly.
 - `init` takes a password only (no master-key-only init, which wrote no key file) and
   writes like restic: everything is built and checked first, the repository must hold
-  no config, key or snapshot files, and the config is published before the key. Both go
+  no config, key or snapshot files, and the key is published before the config. Both go
   through `WriteBackend::write_new`, which creates a file only under a free name and
   accepts a taken one only if it holds identical bytes (C008 otherwise), so a losing
   concurrent init leaves no stray key and a lost reply is recognised on retry. The local
   backend uses a no-replace rename; the hodd REST backend reads back. A crash between the
-  two writes leaves a config without a key, which init refuses to reuse.
+  two writes leaves a key without a config, which a retry with the same password resumes.
 - `open` reads the config once and tries every key file the password opens until one
   holds the master key the config authenticates under, instead of the first key the
   password opens. Key files that cannot be used whatever the password (misnamed, not
@@ -215,12 +221,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
   through its hash into a temporary cache file via `ReadBackend::read_full_into`, keeping
   only the requested range in memory with the local and REST backends. The file is
   published only if the pack hashes to its id. Buffered full reads require a stored-size
-  ceiling. Opening the config uses a 1 MiB ceiling, exact snapshot reads take their
-  ceiling from the caller, and index and snapshot enumeration applies a 256 MiB ceiling
-  per stored file; metadata saves enforce the applicable ceiling before publishing. The
-  password key search uses each key file's listed size, capped by a fixed key-file
-  ceiling, and reports keys over either through the same path as other unusable keys.
-  The default `read_full_into` buffers at most 64 MiB; local and REST stream directly.
+  ceiling. Each file type has one stored-size ceiling, `FileType::max_stored`, and every
+  whole-file read of a typed file is bounded by it: opening the config, exact snapshot
+  reads (`get_snapshot` takes no ceiling from its caller), index and snapshot
+  enumeration and the password key search. A listed size can only tighten it.
+  Enumeration lists sizes and bounds each read by them; a file over its bound is
+  reported as unreadable rather than ending a snapshot listing. Metadata saves and
+  `init`'s key and config enforce the same ceiling before publishing, so whatever hodd
+  writes it also reads back. The key search reports keys over either bound through
+  the same path as other unusable keys. The default `read_full_into` buffers a bounded
+  amount; local and REST stream directly.
 - The local backend and the cache write through a uniquely named, synced temporary file
   (`tempfile`), so concurrent writers of one file no longer share a temporary name.
 - Centralized local repository and cache paths (`backend::layout::RepoLayout`) while

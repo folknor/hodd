@@ -314,6 +314,9 @@ impl Config {
         // Not canonicalize: on Windows that yields a `\\?\` verbatim path, under which
         // config-relative paths joined with `/` stop being separated. `parse` makes the
         // path absolute.
+        // Read whole and uncapped on purpose: hodd bounds what the repository server sends,
+        // not files the local administrator provisions. Whoever can make this file huge can
+        // already rewrite it.
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         Self::parse(&text, path)

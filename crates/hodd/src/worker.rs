@@ -23,11 +23,6 @@ use crate::protocol::{
 const MAX_FILE_ERRORS: usize = 20;
 const MAX_CHANGED_FILE_SAMPLES: usize = 5;
 
-/// Ceiling on the stored size of the parent snapshot file. A snapshot holds settings,
-/// paths, tags and a summary; even a restic snapshot with many thousands of paths stays
-/// far below this. A larger file is refused and the backup runs without a parent.
-const MAX_STORED_PARENT_SNAPSHOT: u32 = 64 << 20;
-
 #[derive(Debug, Clone, Default)]
 struct ErrorSample {
     messages: Vec<String>,
@@ -257,7 +252,9 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     };
     snap.program_version = program_version;
     // Read the supervisor's chosen snapshot once.
-    // An unreadable parent snapshot triggers a warning and a full source read.
+    // An unreadable parent snapshot triggers a warning and a full source read. The read
+    // is bounded by the repository's one snapshot ceiling, the same one the supervisor's
+    // listing applied, so a parent it chose is never refused here for its size.
     let mut parent_warning = None;
     let parent = match &job.parent {
         None => None,
@@ -266,7 +263,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
                 Ok(id) => SnapshotId::from(id),
                 Err(e) => return fatal(e.display_log()),
             };
-            match repo.get_snapshot(&id, MAX_STORED_PARENT_SNAPSHOT) {
+            match repo.get_snapshot(&id) {
                 Ok(parent) => Some(parent),
                 Err(e) => {
                     let warning = format!(

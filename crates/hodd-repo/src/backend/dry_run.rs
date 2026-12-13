@@ -43,16 +43,6 @@ impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
     fn decrypt(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         self.be.decrypt(data)
     }
-
-    /// Reads encrypted data of the given file through the wrapped backend, so reads in a
-    /// dry run are verified the same way as in a real one.
-    ///
-    /// # Errors
-    ///
-    /// * See the wrapped backend's `read_encrypted_full`.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        self.be.read_encrypted_full(tpe, id, limit)
-    }
 }
 
 impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {

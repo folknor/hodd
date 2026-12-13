@@ -49,6 +49,8 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
     Ok(password)
 }
 
+/// Reads the whole file, uncapped: it is provisioned by the administrator, and hodd
+/// bounds only what the repository server sends.
 fn read_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut file = std::fs::File::open(path)?;
     let mut chunk = Zeroizing::new([0u8; 4096]);
@@ -207,7 +209,9 @@ pub fn read_new() -> Result<Zeroizing<String>> {
 }
 
 /// Reads up to and including the first newline. Growth copies into a new zeroizing
-/// buffer and drops the old one, so no unwiped copy is left behind.
+/// buffer and drops the old one, so no unwiped copy is left behind. Uncapped on purpose,
+/// as is the password file read: hodd bounds what the repository server sends, not what
+/// the administrator invoking it supplies.
 fn read_line_zeroizing(input: &mut impl std::io::BufRead) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut line = Zeroizing::new(Vec::with_capacity(256));
     loop {

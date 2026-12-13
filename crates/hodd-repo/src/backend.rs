@@ -23,6 +23,7 @@ use crate::{
     crypto::hasher::{Hasher, hash},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
+    units::{KIB_U32, MIB_U32},
 };
 
 /// Error code of a repository file whose stored bytes do not hash to its id.
@@ -36,10 +37,6 @@ pub const FILE_EXISTS: ErrorCode = ErrorCode::FileExists;
 pub const FILE_UNDECODABLE: ErrorCode = ErrorCode::FileUndecodable;
 /// Error code of a repository file that exceeds its read ceiling.
 pub const FILE_TOO_LARGE: ErrorCode = ErrorCode::FileTooLarge;
-
-/// Maximum stored size of the repository config, including encryption overhead.
-/// Config holds settings and no variable-sized collections.
-pub(crate) const MAX_STORED_CONFIG: u32 = 1 << 20;
 
 /// Memory ceiling for backends that implement full reads through a buffer only.
 const MAX_BUFFERED_STREAM_FALLBACK: u32 = 64 << 20;
@@ -339,6 +336,29 @@ impl FileType {
             Self::Index => "index",
             Self::Key => "keys",
             Self::Pack => "data",
+        }
+    }
+
+    /// The most stored bytes, encryption overhead included, a file of this type may
+    /// have. The one per-type ceiling: every whole-file read of a typed repository file
+    /// is bounded by it (a listed size can only tighten it), and hodd refuses to write a
+    /// metadata file, key or config over it, so whatever hodd writes it also reads back.
+    ///
+    /// - Config holds settings and no variable-sized collections.
+    /// - A key file is a small JSON document (well under a KiB from restic or rustic);
+    ///   the margin covers other writers' extra fields.
+    /// - Index and snapshot files are read whole into memory, several at once during
+    ///   enumeration. Stock restic sets no ceiling on them; this one only refuses a
+    ///   file no real repository writes.
+    /// - Pack offsets and listed sizes are `u32`, so no addressable pack is longer.
+    ///   Pack size itself is bounded by the pack target ceiling in the packer.
+    #[must_use]
+    pub const fn max_stored(self) -> u32 {
+        match self {
+            Self::Config => MIB_U32,
+            Self::Key => 64 * KIB_U32,
+            Self::Index | Self::Snapshot => 256 * MIB_U32,
+            Self::Pack => u32::MAX,
         }
     }
 

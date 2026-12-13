@@ -14,7 +14,7 @@ use log::{debug, warn};
 use crate::{
     Id, ReadSource, RepositoryBackends, RusticError,
     backend::{
-        FileType, MAX_STORED_CONFIG, ReadBackend, WriteBackend,
+        FileType, ReadBackend, WriteBackend,
         cache::{Cache, CachedBackend},
         decrypt::{DecryptBackend, DecryptWriteBackend, decrypt_file},
         node::Node,
@@ -261,9 +261,11 @@ impl<S> Repository<S> {
             .attach_context("name", self.name.clone())
         })?;
         // Read once: every key is tried against these same bytes.
-        let stored = self
-            .be
-            .read_full_at_most(FileType::Config, &config_id, MAX_STORED_CONFIG)?;
+        let stored = self.be.read_full_at_most(
+            FileType::Config,
+            &config_id,
+            FileType::Config.max_stored(),
+        )?;
         check_config_framing(&stored)?;
         let (key, passed_over) = match credentials {
             Credentials::Password(password) => {
@@ -407,13 +409,17 @@ impl<S: Open> Repository<S> {
         self.dbe().key().clone()
     }
 
-    /// Reads the snapshot with exactly this id and a ceiling on its stored size.
+    /// Reads the snapshot with exactly this id.
+    ///
+    /// It is bounded by the same stored-size ceiling ([`FileType::max_stored`]) as the
+    /// listing and the write, so a snapshot [`Self::get_all_snapshots`] returns is one
+    /// this reads.
     ///
     /// # Errors
     ///
-    /// * If the snapshot cannot be read or decoded, or exceeds `limit`.
-    pub fn get_snapshot(&self, id: &SnapshotId, limit: u32) -> RusticResult<SnapshotFile> {
-        SnapshotFile::from_backend(self.dbe(), id, limit)
+    /// * If the snapshot cannot be read or decoded, or exceeds the ceiling.
+    pub fn get_snapshot(&self, id: &SnapshotId) -> RusticResult<SnapshotFile> {
+        SnapshotFile::from_backend(self.dbe(), id)
     }
 
     /// Reads every snapshot file in the repository.

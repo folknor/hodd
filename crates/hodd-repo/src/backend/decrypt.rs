@@ -21,8 +21,8 @@ use mzstd::{
 use crate::{
     BackendFile, BytesList, ReadWarningSink,
     backend::{
-        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_UNDECODABLE, FileSink, FileType,
-        MAX_STORED_CONFIG, ReadBackend, WriteBackend, check_at_most,
+        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_TOO_LARGE, FILE_UNDECODABLE, FileSink, FileType,
+        ReadBackend, WriteBackend, check_at_most,
     },
     blob::BlobLocation,
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
@@ -61,17 +61,6 @@ fn zstd_encode_into(
 /// than an allocation until the process dies; it does not keep a reader with less memory
 /// than this from running out first. hodd refuses to write a compressed file over it.
 pub(crate) const MAX_DECODED_FILE: u64 = 16 << 30;
-
-/// Per-file ceiling for stored metadata read during repository enumeration.
-const MAX_STORED_METADATA: u32 = 256 << 20;
-
-fn stored_file_limit(tpe: FileType) -> u32 {
-    match tpe {
-        FileType::Config => MAX_STORED_CONFIG,
-        FileType::Pack => u32::MAX,
-        FileType::Index | FileType::Key | FileType::Snapshot => MAX_STORED_METADATA,
-    }
-}
 
 /// Decodes zstd `data` that may inflate to at most `limit` bytes.
 ///
@@ -230,19 +219,35 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// * If the data could not be decrypted.
     fn decrypt(&self, data: &[u8]) -> RusticResult<Vec<u8>>;
 
-    /// Reads the given file.
+    /// Reads the stored bytes of a whole repository file, checked against its id.
     ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    /// * `limit` - The most stored bytes the file may have (see
-    ///   [`ReadBackend::read_full_at_most`]).
+    /// The one bounded read of a typed file: `listed` (the size a listing gave, or
+    /// `u32::MAX` when none did) can only tighten [`FileType::max_stored`].
     ///
     /// # Errors
     ///
-    /// * If the file could not be read or is longer than `limit`.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes>;
+    /// * If the file could not be read, fails its id check, or is longer than the
+    ///   tighter of the two bounds (code `FILE_TOO_LARGE`).
+    fn read_stored(&self, tpe: FileType, id: &Id, listed: u32) -> RusticResult<Bytes> {
+        self.read_full_verified_at_most(tpe, id, listed.min(tpe.max_stored()))
+    }
+
+    /// Reads the given file through [`Self::read_stored`], then decrypts and
+    /// decompresses it. A compressed file decodes to at most [`MAX_DECODED_FILE`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// * See [`Self::read_stored`].
+    /// * If it cannot be decrypted or decompressed (code [`FILE_UNDECODABLE`]).
+    fn read_encrypted_full(&self, tpe: FileType, id: &Id, listed: u32) -> RusticResult<Bytes> {
+        let stored = self.read_stored(tpe, id, listed)?;
+        self.decrypt(&stored)
+            .and_then(|decrypted| {
+                decode_file(decrypted, |frame| decode_at_most(frame, MAX_DECODED_FILE))
+            })
+            .map_err(undecodable_file(tpe, id))
+            .map(Into::into)
+    }
 
     /// Reads the given file from partial data.
     ///
@@ -356,35 +361,36 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
         self.read_partial_checked(file, id, location.offset, location.length, &check)
     }
 
-    /// Gets the given file with a ceiling on its stored size.
+    /// Gets the given file, bounded as [`Self::read_stored`] bounds it.
     ///
     /// # Errors
     ///
-    /// * If the file could not be read or exceeds the ceiling.
+    /// * See [`Self::read_stored`].
     /// * If it could not be decrypted, decompressed or parsed (code [`FILE_UNDECODABLE`]).
-    fn get_file_at_most<F: RepoFile>(&self, id: &F::Id, limit: u32) -> RusticResult<F> {
+    fn get_file_at_most<F: RepoFile>(&self, id: &F::Id, listed: u32) -> RusticResult<F> {
         let data = if F::ENCRYPTED {
-            self.read_encrypted_full(F::TYPE, id, limit)?
+            self.read_encrypted_full(F::TYPE, id, listed)?
         } else {
-            self.read_full_at_most(F::TYPE, id, limit)?
+            self.read_stored(F::TYPE, id, listed)?
         };
         parse_file::<F>(&data, id)
     }
 
-    /// Reads a listed file, separating bad bytes from failures to obtain bytes.
+    /// Reads a listed file, separating refused or bad bytes from failures to obtain
+    /// bytes.
     ///
     /// # Errors
     ///
     /// A failed read returns an error without making a claim about the stored file.
-    /// Bytes that fail the id check or decoding become an unreadable entry. A caching
-    /// backend already retries a cached id mismatch from the store.
+    /// A file over its bound, or whose bytes fail the id check or decoding, becomes an
+    /// unreadable entry. A caching backend already retries a cached id mismatch from the
+    /// store.
     fn read_listed<F: RepoFile>(
         &self,
         id: F::Id,
-        limit: u32,
+        listed: u32,
     ) -> RusticResult<ListedFile<F::Id, F>> {
-        let limit = limit.min(stored_file_limit(F::TYPE));
-        listed_result(id, self.get_file_at_most::<F>(&id, limit))
+        listed_result(id, self.get_file_at_most::<F>(&id, listed))
     }
 
     /// Streams all files.
@@ -401,9 +407,9 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// through the receiver.
     ///
     /// Each file is read with the size its listing gave as a ceiling, so a reply that
-    /// claims more than the listing did is refused before it is buffered. Metadata also
-    /// has a fixed stored-size ceiling independent of the listing. Config listings can
-    /// omit the size, so config uses only the repository config ceiling.
+    /// claims more than the listing did is refused before it is buffered. Every file is
+    /// also bounded by [`FileType::max_stored`]. Config listings can omit the size, so
+    /// config is bounded by its type alone.
     fn stream_all<F: RepoFile>(
         &self,
         p: &Progress,
@@ -414,7 +420,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             // The REST config listing reports existence without a size.
             .map(|(id, size)| {
                 let limit = if F::TYPE == FileType::Config {
-                    MAX_STORED_CONFIG
+                    u32::MAX
                 } else {
                     size
                 };
@@ -537,7 +543,11 @@ fn parse_file<F: RepoFile>(data: &[u8], id: &F::Id) -> RusticResult<F> {
 fn listed_result<I, F>(id: I, result: RusticResult<F>) -> RusticResult<ListedFile<I, F>> {
     match result {
         Ok(file) => Ok(ListedFile::Read(id, file)),
-        Err(err) if err.is_code(FILE_ID_MISMATCH) || err.is_code(FILE_UNDECODABLE) => {
+        Err(err)
+            if err.is_code(FILE_ID_MISMATCH)
+                || err.is_code(FILE_UNDECODABLE)
+                || err.is_code(FILE_TOO_LARGE) =>
+        {
             Ok(ListedFile::Unreadable(id, err))
         }
         Err(err) => Err(err),
@@ -573,13 +583,12 @@ impl MetadataBudget<'_> {
         &self,
         be: &impl DecryptReadBackend,
         id: &F::Id,
-        limit: u32,
+        listed: u32,
     ) -> RusticResult<Option<F>> {
-        let limit = limit.min(stored_file_limit(F::TYPE));
         if !F::ENCRYPTED {
-            return be.get_file_at_most::<F>(id, limit).map(Some);
+            return be.get_file_at_most::<F>(id, listed).map(Some);
         }
-        let stored = be.read_full_verified_at_most(F::TYPE, id, limit)?;
+        let stored = be.read_stored(F::TYPE, id, listed)?;
         let decrypted = be.decrypt(&stored).map_err(undecodable_file(F::TYPE, id))?;
         drop(stored);
         self.decode_and_parse(
@@ -685,7 +694,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
             self.hash_write_full(F::TYPE, &data)
         } else {
             let id = hash(&data);
-            check_at_most(F::TYPE, &id, data.len() as u64, stored_file_limit(F::TYPE))?;
+            check_at_most(F::TYPE, &id, data.len() as u64, F::TYPE.max_stored())?;
             self.write_bytes(F::TYPE.into(), &id, data.into())?;
             Ok(id)
         }
@@ -887,12 +896,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
         let data_encrypted = self.encrypt_file(data)?;
 
         let id = hash(&data_encrypted);
-        check_at_most(
-            tpe,
-            &id,
-            data_encrypted.len() as u64,
-            stored_file_limit(tpe),
-        )?;
+        check_at_most(tpe, &id, data_encrypted.len() as u64, tpe.max_stored())?;
         self.very_file(&data_encrypted, data)?;
 
         self.write_bytes(tpe.into(), &id, data_encrypted.into())?;
@@ -924,27 +928,6 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
     /// A vector containing the decrypted data.
     fn decrypt(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         self.key.decrypt_data(data)
-    }
-
-    /// Reads encrypted data from the backend.
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the file.
-    /// * `id` - The id of the file.
-    ///
-    /// # Errors
-    ///
-    /// * If the stored data does not hash to `id` (except for the config).
-    /// * If the backend does not support decryption.
-    /// * If the data could not be decoded.
-    fn read_encrypted_full(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        decrypt_file(
-            &self.key,
-            &self.be.read_full_verified_at_most(tpe, id, limit)?,
-        )
-        .map_err(undecodable_file(tpe, id))
-        .map(Into::into)
     }
 }
 
@@ -1064,23 +1047,23 @@ mod tests {
 
     #[test]
     fn listed_index_reads_clamp_the_advertised_size() -> Result<()> {
-        use crate::{FILE_TOO_LARGE, repofile::indexfile::IndexFile};
+        use crate::repofile::indexfile::IndexFile;
 
-        let mock = ScriptedBackend::new(|call| match *call {
-            Call::Read(FileType::Index, id, MAX_STORED_METADATA) => {
-                check_at_most(
-                    FileType::Index,
-                    &id,
-                    u64::from(MAX_STORED_METADATA) + 1,
-                    MAX_STORED_METADATA,
-                )?;
+        let ceiling = FileType::Index.max_stored();
+        let mock = ScriptedBackend::new(move |call| match *call {
+            Call::Read(FileType::Index, id, limit) if limit == ceiling => {
+                check_at_most(FileType::Index, &id, u64::from(ceiling) + 1, ceiling)?;
                 Ok(Reply::Bytes(Bytes::new()))
             }
             _ => panic!("unexpected backend call: {call:?}"),
         })
         .with_call_count(1);
         let be = DecryptBackend::with_write_settings(Arc::new(mock), Key::new()?, None, false);
-        let Err(err) = be.read_listed::<IndexFile>(Id::random()?.into(), u32::MAX) else {
+        // Refused, not failed: one oversized file leaves the listing incomplete
+        // rather than ending it.
+        let ListedFile::Unreadable(_, err) =
+            be.read_listed::<IndexFile>(Id::random()?.into(), u32::MAX)?
+        else {
             anyhow::bail!("an oversized listed index was accepted");
         };
         assert!(err.is_code(FILE_TOO_LARGE));

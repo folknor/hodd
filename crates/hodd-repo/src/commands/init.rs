@@ -3,7 +3,7 @@
 use log::debug;
 
 use crate::{
-    backend::{FileType, WriteBackend},
+    backend::{FileType, WriteBackend, check_at_most},
     chunker::rabin::random_poly,
     commands::{
         config::ConfigOptions,
@@ -98,6 +98,20 @@ pub(crate) fn init<S>(
         _ => return Err(invalid_keys()),
     };
     let config_data = key.encrypt_data(&config_json)?;
+    // Refuse before publishing either: a key or config over its stored ceiling would be
+    // published and then refused by the next open.
+    check_at_most(
+        FileType::Key,
+        &key_id,
+        key_data.len() as u64,
+        FileType::Key.max_stored(),
+    )?;
+    check_at_most(
+        FileType::Config,
+        &hash(&config_data),
+        config_data.len() as u64,
+        FileType::Config.max_stored(),
+    )?;
 
     // Re-publish identical bytes on resume so the local backend repeats any failed
     // directory sync before we make the config visible.
@@ -214,6 +228,19 @@ mod tests {
     }
 
     #[test]
+    fn init_refuses_a_key_open_would_refuse_before_publishing() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let r = repo(dir.path());
+        let ceiling = FileType::Key.max_stored() as usize;
+        let opts = KeyOptions::cheap_kdf().hostname("h".repeat(ceiling));
+        let err = init(&r, b"pw", &opts, &ConfigOptions::default()).unwrap_err();
+        assert!(err.is_code(crate::FILE_TOO_LARGE), "{err}");
+        assert_eq!(r.be.list(FileType::Key)?, Vec::<Id>::new());
+        assert_eq!(r.be.list(FileType::Config)?, Vec::<Id>::new());
+        Ok(())
+    }
+
+    #[test]
     fn init_then_open_with_the_password() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let (_, config) = init(
@@ -244,7 +271,7 @@ mod tests {
         assert!(err.is_code(FILE_EXISTS), "{err}");
         assert_eq!(
             &r.be
-                .read_full_at_most(FileType::Config, &id, 1 << 20)
+                .read_full_at_most(FileType::Config, &id, FileType::Config.max_stored())
                 .unwrap()[..],
             b"one"
         );

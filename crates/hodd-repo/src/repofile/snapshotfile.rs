@@ -38,9 +38,11 @@ pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
 
 /// Every snapshot file in a repository, read.
 ///
-/// A file whose bytes were read but are bad (they do not hash to the id, or cannot be
-/// decrypted, decompressed or parsed) is listed in `unreadable` instead of failing the
-/// listing, so one damaged file does not hide the others. A file that could not be read
+/// A file whose bytes are bad (they do not hash to the id, or cannot be decrypted,
+/// decompressed or parsed) or that is refused for its size (longer than its listed size
+/// or the snapshot stored-size ceiling, possibly before any byte was read) is listed in
+/// `unreadable` instead of failing the listing, so one such file does not hide the
+/// others. A file that could not be read
 /// at all fails the listing: a failing backend says nothing about the file, and reading
 /// on through it would only spend the time of every remaining read.
 ///
@@ -50,7 +52,7 @@ pub(crate) type SnapshotFileResult<T> = Result<T, SnapshotFileErrorKind>;
 pub struct SnapshotListing {
     /// The snapshots read, in no particular order.
     pub snapshots: Vec<SnapshotFile>,
-    /// The files read and found bad, with the reason.
+    /// The files found bad or refused for their size, with the reason.
     pub unreadable: Vec<(SnapshotId, Box<RusticError>)>,
 }
 
@@ -557,13 +559,11 @@ impl SnapshotFile {
     ///
     /// * `be` - The backend to use
     /// * `id` - The id of the snapshot
-    /// * `limit` - The most stored bytes the snapshot file may have
     pub(crate) fn from_backend<B: DecryptReadBackend>(
         be: &B,
         id: &SnapshotId,
-        limit: u32,
     ) -> RusticResult<Self> {
-        Ok(Self::set_id((*id, be.get_file_at_most(id, limit)?)))
+        Ok(Self::set_id((*id, be.get_file_at_most(id, u32::MAX)?)))
     }
 
     /// Reads every snapshot file in the repository. See [`SnapshotListing`].
@@ -571,13 +571,15 @@ impl SnapshotFile {
     /// # Errors
     ///
     /// * If the snapshot files could not be listed.
-    /// * If a snapshot file could not be read (as opposed to read and found bad). Reads
+    /// * If a snapshot file could not be read (as opposed to found bad or refused for its
+    ///   size). Reads
     ///   not yet started are then skipped.
     pub(crate) fn list_all<B: DecryptReadBackend>(
         be: &B,
         p: &Progress,
     ) -> RusticResult<SnapshotListing> {
-        let ids = be.list(FileType::Snapshot)?;
+        // Each read is bounded by its listed size, as in `stream_all`.
+        let ids = be.list_with_size(FileType::Snapshot)?;
         p.set_length(ids.len() as u64);
         // Synchronous, so every listed id has an outcome (a panic in a read propagates).
         // Its own workers rather than a shared pool, so a paused stream elsewhere cannot
@@ -598,9 +600,9 @@ impl SnapshotFile {
                     }
                     work.0.next()
                 };
-                let Some((pos, id)) = next else { break };
+                let Some((pos, (id, size))) = next else { break };
                 let id = SnapshotId::from(id);
-                let res = be.read_listed::<Self>(id, u32::MAX);
+                let res = be.read_listed::<Self>(id, size);
                 p.inc(1);
                 match res {
                     Ok(file) => done.push((pos, file)),
@@ -988,19 +990,38 @@ mod tests {
         (res, ids)
     }
 
-    /// A backend holding `files` (listed in map order); reading `unreachable` fails.
+    /// A backend holding `files` (listed in map order, at their length or at one byte
+    /// less for `understated`); reading `unreachable` fails.
     fn listing_backend(
         key: Key,
         files: HashMap<Id, Bytes>,
         unreachable: Option<Id>,
+        understated: Option<Id>,
     ) -> DecryptBackend<Key> {
-        let ids: Vec<_> = files.keys().map(|id| (*id, 0)).collect();
+        #[allow(clippy::cast_possible_truncation)] // test files are small
+        let ids: Vec<_> = files
+            .iter()
+            .map(|(id, data)| {
+                let len = data.len() as u32;
+                (
+                    *id,
+                    if Some(*id) == understated {
+                        len - 1
+                    } else {
+                        len
+                    },
+                )
+            })
+            .collect();
         let back = ScriptedBackend::new(move |call| match call {
             Call::List(FileType::Snapshot) => Ok(Reply::List(ids.clone())),
             Call::Read(FileType::Snapshot, id, _) if Some(*id) == unreachable => {
                 Err(RusticError::new(ErrorKind::Backend, "unreachable"))
             }
-            Call::Read(FileType::Snapshot, id, _) => Ok(Reply::Bytes(files[id].clone())),
+            Call::Read(FileType::Snapshot, id, limit) => {
+                crate::check_at_most(FileType::Snapshot, id, files[id].len() as u64, *limit)?;
+                Ok(Reply::Bytes(files[id].clone()))
+            }
             _ => panic!("unexpected backend call: {call:?}"),
         });
         DecryptBackend::with_write_settings(Arc::new(back), key, None, false)
@@ -1024,8 +1045,11 @@ mod tests {
         let not_json = Bytes::from(key.encrypt_data(b"{\"x\": ").unwrap());
         let unparsable = hash(&not_json);
         let _ = files.insert(unparsable, not_json);
+        // A readable snapshot the listing says is shorter than it is.
+        let understated = Id::random()?;
+        let _ = files.insert(understated, files[&ids[0]].clone());
 
-        let be = listing_backend(key, files, None);
+        let be = listing_backend(key, files, None, Some(understated));
         let listing = SnapshotFile::list_all(&be, &Progress::new(NoProgress)).unwrap();
 
         let mut read: Vec<_> = listing.snapshots.iter().map(|s| *s.id).collect();
@@ -1036,12 +1060,14 @@ mod tests {
         assert!(!listing.is_complete());
         let mut bad: Vec<_> = listing.unreadable.iter().map(|(id, _)| **id).collect();
         bad.sort();
-        let mut expected = vec![misplaced, undecodable, unparsable];
+        let mut expected = vec![misplaced, undecodable, unparsable, understated];
         expected.sort();
         assert_eq!(bad, expected);
         for (id, err) in &listing.unreadable {
             let code = if **id == misplaced {
                 crate::backend::FILE_ID_MISMATCH
+            } else if **id == understated {
+                crate::backend::FILE_TOO_LARGE
             } else {
                 crate::backend::FILE_UNDECODABLE
             };
@@ -1067,7 +1093,7 @@ mod tests {
             .unwrap()
             .to_zoned_datetime(TimeZone::UTC);
         let (files, ids) = fake_snapshot_files_with_time(vec![time.clone(), time], &key);
-        let be = listing_backend(key, files, Some(ids[0]));
+        let be = listing_backend(key, files, Some(ids[0]), None);
         assert!(SnapshotFile::list_all(&be, &Progress::new(NoProgress)).is_err());
         Ok(())
     }

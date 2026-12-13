@@ -44,11 +44,6 @@ pub(super) mod constants {
 
     /// Salt length restic requires (and writes).
     pub(super) const SALT_LEN: usize = 64;
-
-    /// Ceiling on a key file read, independent of the size the backend lists. A key file
-    /// is a small JSON document (well under a KiB from restic or rustic); the margin covers
-    /// other writers' extra fields.
-    pub(super) const MAX_KEY_FILE_SIZE: u32 = 64 << 10;
 }
 
 /// Whether scrypt with `N = n` and `r`, `p` would exceed hodd's reader limits: memory
@@ -603,10 +598,10 @@ pub(crate) fn read_key_file<B: ReadBackend>(
     size: u32,
 ) -> RusticResult<Result<(KeyFile, Bytes), String>> {
     // The listed size comes from the server; it bounds the read only below our own ceiling.
-    if size > constants::MAX_KEY_FILE_SIZE {
+    let ceiling = FileType::Key.max_stored();
+    if size > ceiling {
         return Ok(Err(format!(
-            "it is listed at {size} bytes, over the {} byte ceiling for key files",
-            constants::MAX_KEY_FILE_SIZE
+            "it is listed at {size} bytes, over the {ceiling} byte ceiling for key files"
         )));
     }
     let data = match be.read_full_verified_at_most(FileType::Key, id, size) {

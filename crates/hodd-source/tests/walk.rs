@@ -305,7 +305,7 @@ fn archive_records_original_paths() -> anyhow::Result<()> {
 
     // Incremental run with the first snapshot, read back by its exact id as the worker
     // does, as the parent reuses content.
-    let parent = ok(repo.get_snapshot(&snap.id, 1 << 20))?;
+    let parent = ok(repo.get_snapshot(&snap.id))?;
     let snap2 = ok(SnapshotOptions::default().to_snapshot())?;
     let snap2 = ok(repo.archive(&opts, Some(&parent), &src, snap2, &roots, &diagnostics))?;
     assert_eq!(diagnostics.lines(), Vec::<String>::new());
