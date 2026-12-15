@@ -248,6 +248,10 @@ operator. SYSTEM has only demonstrated repository access.
 - [ ] For a later scheduled trial, use the [task setup](../README.md#schedule)
   with explicit `-Exe`, `-Config` and a unique `-TaskName`. Check SYSTEM
   backup and restore separately. Registration creates a recurring task.
+  A run that reaches the task's time limit is stopped by Task Scheduler.
+  Status then shows that run with `commit = not`, or still shows the
+  previous run if the stop came first. The next run reconciles the
+  journal either way.
 - [ ] For SQL, separately exercise the [SQL hook](../hooks/sql-backup.ps1)
   with a dedicated stage, manifest checks and the intended task account.
   Restore the recovered `.bak` to an isolated instance and run

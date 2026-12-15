@@ -169,14 +169,12 @@ in `exit.rs`. Either make the Windows hard stop exit with the table's interrupte
 Unix path does with `_exit(130)` in `platform.rs`, or state in the README table what a Windows
 hard stop reports. Windows behaviour here is unproven (lint-checked only). (operator)
 
-## DEF-071 - The task time limit backstop and its registration are unrun on Windows
+## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 
-`register-task.ps1` now creates the event source before the task, and `windows-e2e.ps1` gained a
-config path with a space, an outgrown-registration refusal case and a scheduled backstop case (a
-one-minute `ExecutionTimeLimit` the run outlives, then reconciliation on the next trigger). None
-of it has run on Windows yet. The quote and trailing-backslash branches of
-`Quote-WindowsCommandLineArgument` stay unexercised, because registration resolves the config
-argument to a Windows file path first. (windows-scripts)
+The scheduled backstop and outgrown-registration refusal cases in `windows-e2e.ps1` now pass on
+Windows CI. The quote and trailing-backslash branches of `Quote-WindowsCommandLineArgument` stay
+unexercised, because registration resolves the config argument to a Windows file path first.
+(windows-scripts)
 
 ## DEF-072 - The PowerShell 7.2 floor is declared but unproven
 
