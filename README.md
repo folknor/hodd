@@ -246,6 +246,9 @@ There is no service. Replace `hodd.exe` while no backup is running, then run
 
 ## Testing on Windows
 
+For a first live trial, follow the [Windows deployment and test checklist](docs/windows-pilot.md).
+It verifies a small restore before backing up real shares.
+
 Once the workflow is on the default branch, start it with
 `gh workflow run windows.yml`. The Windows end-to-end job backs up to an append-only
 rest-server, checks the repository data with stock restic, and restores a fixture with
@@ -274,6 +277,9 @@ Use `-StartAt` and `-Through` to opt into a range of steps. The order is
 `Restore`. The script stops at the first failure unless you pass
 `-ContinueOnFailure`. Run VSS off-hours when possible since writers briefly
 freeze I/O.
+
+The following range includes a **full backup of the configured roots** before
+restoring the small fixture.
 
 ```powershell
 .\ps\server-smoke.ps1 -Exe $h -Config $c -StartAt SmallBackup -Through Restore `
