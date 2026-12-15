@@ -253,12 +253,16 @@ function Compare-StockResticTree {
 }
 
 # A demand start can verify the action, but it bypasses the scheduler's execution limit.
-function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline) {
+# LastRunTime is not always advanced by a demand start that ends quickly: a CI run kept the
+# previous second while LastTaskResult already held the new run's code. -NewRun replaces the
+# LastRunTime test with evidence of the new run, such as its status.json run id.
+function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline, [scriptblock]$NewRun) {
     do {
         $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
         $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+        $started = if ($NewRun) { & $NewRun } else { $info.LastRunTime -gt $Previous }
         # Ready can be visible while LastTaskResult still says running or not yet run.
-        if ($info.LastRunTime -gt $Previous -and $task.State -eq 'Ready' -and
+        if ($started -and $task.State -eq 'Ready' -and
             $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
             return $info
         }
@@ -720,7 +724,11 @@ timeout = "15s"
                 # The scheduler reports LastRunTime at whole-second resolution.
                 if ((Get-Date) -lt $before.AddSeconds(1)) { Start-Sleep -Seconds 1 }
                 Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-                $info = Wait-ScheduledTaskRun $before ((Get-Date).AddSeconds(45))
+                # The refusal publishes status under a run id of its own.
+                $info = Wait-ScheduledTaskRun $before ((Get-Date).AddSeconds(45)) {
+                    (Test-Path -LiteralPath $facts.state.status_file) -and
+                        (Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json).run_id -ne $scheduled.run_id
+                }
                 $status = Read-Status
                 $status | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $logs 'scheduled-refusal.json')
                 $needed = [regex]::Escape("at least $($grown.task_time_limit_minutes) min")
