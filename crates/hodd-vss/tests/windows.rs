@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use hodd_vss::path::{PathError, Resolution, ShadowMap};
 use hodd_vss::{DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_SUCH_DEVICE, ERROR_PATH_NOT_FOUND,
+};
 
 fn opts() -> SnapshotOptions {
     SnapshotOptions::new(WriterPolicy {
@@ -133,8 +135,13 @@ fn drop_without_finish_cleans_up() {
         match std::fs::read(&shadow) {
             Err(e) => {
                 let code = e.raw_os_error().map(i32::cast_unsigned);
+                // Once the shadow device itself is torn down, the path names a device that
+                // no longer exists; before that, the file or path is simply gone.
                 assert!(
-                    matches!(code, Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)),
+                    matches!(
+                        code,
+                        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_SUCH_DEVICE)
+                    ),
                     "unexpected error reading {shadow:?} after drop: {e}"
                 );
                 break;
