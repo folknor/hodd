@@ -68,6 +68,8 @@ public static class HoddTestConsole {
     public static extern bool AttachConsole(uint processId);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AllocConsole();
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -137,6 +139,8 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
         foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         if ($supervisor) { $supervisor.Dispose() }
+        # A close case detaches the harness; the next case needs a console of its own.
+        if ([HoddTestConsole]::GetConsoleWindow() -eq [IntPtr]::Zero) { $null = [HoddTestConsole]::AllocConsole() }
         $null = [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
         Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
         if ($facts) {
@@ -361,9 +365,17 @@ timeout = "20s"
 "@
         $supervisor = Start-Supervisor $Exe -NewConsole:$close
         if ($close) {
-            if (-not [HoddTestConsole]::FreeConsole() -or
-                -not [HoddTestConsole]::AttachConsole($supervisor.Id)) {
-                throw "Could not attach to the supervisor's console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            if (-not [HoddTestConsole]::FreeConsole()) {
+                throw "Could not leave the harness console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            }
+            # The new console may not accept clients the moment the process exists.
+            $attachTimer = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [HoddTestConsole]::AttachConsole($supervisor.Id)) {
+                $attachError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                if ($supervisor.HasExited -or $attachTimer.Elapsed.TotalSeconds -ge 10) {
+                    throw "Could not attach to the supervisor's console - $attachError (exited: $($supervisor.HasExited))"
+                }
+                Start-Sleep -Milliseconds 50
             }
         }
 

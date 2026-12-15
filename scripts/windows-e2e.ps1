@@ -81,7 +81,7 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
         default { throw "No interop pins are defined for $Name" }
     }
     $pinLines = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'interop-versions.env') |
-        Where-Object { $_ -match '^[A-Z_]+=' }
+        Where-Object { $_ -match '^[A-Z0-9_]+=' }
     $pins = ConvertFrom-StringData ($pinLines -join "`n")
     if ($Version -cne $pins[$versionKey]) {
         throw "$Name version $Version does not match the interop pin $($pins[$versionKey])"
@@ -446,7 +446,7 @@ try {
 
     Test-Case 'download and verify pinned restic and rest-server' {
         $lines = Get-Content (Join-Path $PSScriptRoot 'interop-versions.env') |
-            Where-Object { $_ -match '^[A-Z_]+=' }
+            Where-Object { $_ -match '^[A-Z0-9_]+=' }
         $versions = ConvertFrom-StringData ($lines -join "`n")
         $script:restic = Get-ReleaseTool 'restic' $versions.RESTIC_VERSION
         $script:restServer = Get-ReleaseTool 'rest-server' $versions.REST_SERVER_VERSION

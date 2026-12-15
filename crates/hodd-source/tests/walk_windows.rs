@@ -25,7 +25,7 @@ use windows_sys::Wdk::Storage::FileSystem::NtSetEaFile;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_EA, FileAttributeTagInfo,
-    GetFileInformationByHandleEx, GetShortPathNameW,
+    GetCompressedFileSizeW, GetFileInformationByHandleEx, GetShortPathNameW, INVALID_FILE_SIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_WOF;
@@ -161,6 +161,25 @@ fn reparse_tag(file: &File) -> anyhow::Result<u32> {
     Ok(info.ReparseTag)
 }
 
+/// The bytes the file system stores for `path`: less than its length once compressed.
+fn stored_size(path: &Path) -> anyhow::Result<u64> {
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut high = 0u32;
+    // SAFETY: wide is NUL-terminated and high is writable for the call.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &raw mut high) };
+    if low == INVALID_FILE_SIZE {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(0) {
+            return Err(err.into());
+        }
+    }
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
 #[test]
 fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     let fixture = TestDir::new()?;
@@ -191,12 +210,19 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
         .current_dir(&root)
         .output()?;
     ensure!(output.status.success(), "compact failed: {output:?}");
+    // The WOF filter may hide its own reparse point from user mode, so the tag is not proof
+    // either way. The allocation is: a WOF-backed file stores fewer bytes than it serves.
     let wof_handle = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&wof)?;
-    assert_eq!(reparse_tag(&wof_handle)?, IO_REPARSE_TAG_WOF);
+    let tag = reparse_tag(&wof_handle)?;
     drop(wof_handle);
+    let stored = stored_size(&wof)?;
+    ensure!(
+        tag == IO_REPARSE_TAG_WOF || stored < u64::try_from(logical.len())?,
+        "compact left no WOF backing: tag {tag:#x}, {stored} bytes stored: {output:?}"
+    );
 
     let configured = roots(&[fixture.path().join("walkroot")])?;
     let roots = canonical_roots(&configured)?;
@@ -351,7 +377,7 @@ fn live_link_roots_are_error_entries_and_junction_aliases_are_rejected() -> anyh
         assert!(walk.next().is_none());
     }
 
-    let roots = roots(&[root.join("Target"), root.join("Junction/Payload")])?;
+    let roots = roots(&[root.join("Target"), root.join(r"Junction\Payload")])?;
     assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
     Ok(())
 }

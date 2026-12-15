@@ -759,8 +759,8 @@ fn unreadable_file_is_partial() -> Result<()> {
     let e = Env::initialized()?;
     let _unreadable = unreadable_file(&e.path("data/secret.txt"))?;
     let (code, err) = e.hodd(&["backup"])?;
-    assert_eq!(code, 3, "{err}");
     let s = e.status()?;
+    assert_eq!(code, 3, "{err}\n{s}");
     assert_eq!(s["quality"], "partial");
     assert_eq!(s["summary"]["error_count"], 1);
     assert!(
@@ -786,7 +786,7 @@ fn missing_artifact_survives_file_error_cap() -> Result<()> {
     let s = e.status()?;
     assert_eq!(s["commit"], "committed");
     assert_eq!(s["quality"], "partial");
-    assert_eq!(s["summary"]["error_count"], 22);
+    assert_eq!(s["summary"]["error_count"], 22, "{err}\n{s}");
     let errors = s["errors"].as_array().context("expected an array")?;
     assert_eq!(errors.len(), 22, "{s}");
     assert!(
