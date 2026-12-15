@@ -5,7 +5,11 @@ param(
     # The hodd-test driver (test-seams build): only the worker-hang cases need it.
     [Parameter(Mandatory)][string]$DriverExe,
     [Parameter(Mandatory)][string]$Root,
-    [Parameter(Mandatory)][string]$Logs
+    [Parameter(Mandatory)][string]$Logs,
+    # A close case detaches this harness from its console for good, so each runs in a
+    # harness of its own: Normal runs every other case, Close and InterruptClose one each.
+    # Not named Mode: PowerShell names are case-insensitive and the case loops use $mode.
+    [ValidateSet('Normal', 'Close', 'InterruptClose')][string]$Harness = 'Normal'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,8 +72,6 @@ public static class HoddTestConsole {
     public static extern bool AttachConsole(uint processId);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool FreeConsole();
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool AllocConsole();
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -123,6 +125,16 @@ function Assert-Reaped([int[]]$Ids) {
 }
 
 function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
+    $selected = switch ($Harness) {
+        'Close' { 'cleanup-close' }
+        'InterruptClose' { 'cleanup-interrupt-close' }
+        default { $null }
+    }
+    if ($selected) {
+        if ($Name -cne $selected) { return }
+    } elseif ($Name -cin 'cleanup-close', 'cleanup-interrupt-close') {
+        return
+    }
     $dir = (New-Item -ItemType Directory (Join-Path $fixture $Name)).FullName
     $cfg = Join-Path $dir 'hodd.toml'
     $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
@@ -139,8 +151,6 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
         foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         if ($supervisor) { $supervisor.Dispose() }
-        # A close case detaches the harness; the next case needs a console of its own.
-        if ([HoddTestConsole]::GetConsoleWindow() -eq [IntPtr]::Zero) { $null = [HoddTestConsole]::AllocConsole() }
         $null = [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
         Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
         if ($facts) {
@@ -335,8 +345,9 @@ timeout = "15s"
     }
 }
 
-# Put the close cases last. The harness detaches before closing the target window
-# so Windows can terminate the supervisor without terminating the verifier.
+# A close case detaches the harness before closing the target window so Windows can
+# terminate the supervisor without terminating the verifier. The harness cannot get a
+# usable console back, so each close case runs alone in its own harness (-Harness).
 foreach ($mode in 'interrupt', 'close', 'interrupt-close') {
     Invoke-LifecycleCase "cleanup-$mode" {
         $close = $mode -ne 'interrupt'

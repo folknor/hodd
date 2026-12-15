@@ -49,7 +49,8 @@ try {
             if ($reader.HasExited -or $timer.Elapsed.TotalSeconds -gt 10) { throw 'Cache reader never opened the file' }
             Start-Sleep -Milliseconds 50
         }
-        Invoke-Hodd 'snapshots' @('--json')
+        # snapshots opens with no cache; a dry-run backup lists snapshots through it.
+        Invoke-Hodd 'backup' @('--dry-run')
         if ((Get-FileHash -LiteralPath $cachedSnapshot).Hash -ne $knownGood) { throw 'Snapshot cache was not repaired' }
         Set-Content -LiteralPath $release -Value 'read now'
         if (-not $reader.WaitForExit(10000) -or $reader.ExitCode -ne 0) { throw 'Cache reader failed' }
@@ -60,7 +61,7 @@ try {
         if (-not $reader.HasExited) { $reader.Kill() }
         $reader.Dispose()
         # The first repair was asserted above; restore the fixture for subsequent cases.
-        Invoke-Hodd 'snapshots' @('--json') | Out-Null
+        Invoke-Hodd 'backup' @('--dry-run') | Out-Null
     }
 }
 
@@ -78,7 +79,7 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
             # Rendered from its inputs like every e2e config, same repository and password
             # file, its own state directory; hodd names where that directory's cache is.
             $cfg = Join-Path $dir 'config.toml'
-            Write-E2eConfig $cfg @($source) $aliasState
+            Write-E2eConfig $cfg @($source) $aliasState -Vss 'off'
             $aliasFacts = Get-E2eFacts $cfg @($source) $aliasState
             $repoCache = Join-Path $aliasFacts.state.cache (Split-Path $cacheRoot -Leaf)
             $left = $repoCache
@@ -107,7 +108,8 @@ foreach ($kind in 'Junction', 'SymbolicLink') {
                 Set-Content -LiteralPath $control -Value 'must be removed by cache cleanup'
                 [IO.File]::SetLastWriteTimeUtc($control, [datetime]::UtcNow.AddDays(-2))
             }
-            Invoke-LoggedHodd "cache-$kind-$level" @('snapshots', '--config', $cfg)
+            # A dry-run backup opens the cache, which runs the stale-temp cleanup.
+            Invoke-LoggedHodd "cache-$kind-$level" @('backup', '--dry-run', '--config', $cfg)
             if ($sentinel -and -not (Test-Path -LiteralPath $sentinel -PathType Leaf)) {
                 throw "Cleanup followed the $kind"
             }

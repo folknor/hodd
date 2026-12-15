@@ -264,7 +264,8 @@ function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline) {
         }
         Start-Sleep -Seconds 1
     } while ((Get-Date) -lt $Deadline)
-    throw "Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult))"
+    throw ("Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult), " +
+        "last run $($info.LastRunTime.ToString('o')), previous $($Previous.ToString('o')))")
 }
 
 function Test-ScheduledBackstop {
@@ -380,9 +381,7 @@ timeout = "15s"
         $worker = Get-Process -Id $children[0].ProcessId
         Write-Host "Observed scheduled supervisor $($supervisor.Id) and stalled worker $($worker.Id)"
         $ended = Wait-ScheduledTaskRun $before ($second.AddSeconds(-35))
-        if ($ended.LastTaskResult -eq 0 -or (Test-Path -LiteralPath $backstopFacts.state.status_file)) {
-            throw 'Expected scheduler termination before hodd could publish final status'
-        }
+        if ($ended.LastTaskResult -eq 0) { throw 'Expected the scheduler to stop the stalled run' }
         $timeoutEvents = @(Get-WinEvent -FilterHashtable @{ LogName = $channel; Id = 329; StartTime = $first.AddSeconds(-1) } |
             Where-Object { $_.Properties.Value -contains "$taskPath$taskName" })
         if ($timeoutEvents.Count -ne 1) { throw 'Expected one scheduler execution-timeout event for this task' }
@@ -390,10 +389,25 @@ timeout = "15s"
         if (-not $supervisor.WaitForExit(5000) -or -not $worker.WaitForExit(5000)) {
             throw 'Supervisor or worker survived the scheduler timeout'
         }
+        # The scheduler first tries a graceful stop, so hodd may or may not publish the
+        # stalled run's outcome before it ends. Either way that run never committed.
         $journal = $backstopFacts.state.journal
-        $unfinished = @(Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json } |
-            Where-Object state -eq 'started')
-        if ($unfinished.Count -ne 1) { throw 'Expected a single unfinished journal entry' }
+        $entries = @(Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json })
+        $stalledIds = @($entries | Where-Object state -eq 'started' | ForEach-Object run_id | Sort-Object -Unique)
+        if ($stalledIds.Count -ne 1) { throw "Expected one stalled run in the journal, got $($stalledIds.Count)" }
+        $stalledId = $stalledIds[0]
+        $stalledLast = $entries | Where-Object run_id -eq $stalledId | Select-Object -Last 1
+        if (Test-Path -LiteralPath $backstopFacts.state.status_file) {
+            Copy-Item -LiteralPath $backstopFacts.state.status_file -Destination (Join-Path $fixtureLogs 'stalled-status.json')
+            $stalled = Get-Content -LiteralPath $backstopFacts.state.status_file -Raw | ConvertFrom-Json
+            $published = $backstopFacts.exit_codes.fatal, $backstopFacts.exit_codes.interrupted
+            if ($stalled.run_id -ne $stalledId -or $stalled.commit -ne 'not' -or $stalled.snapshot_id -or
+                $stalled.cleanup -ne 'ok' -or $stalled.exit_code -notin $published -or $stalledLast.state -ne 'not') {
+                throw "Unexpected status for the stopped run - $($stalled | ConvertTo-Json -Depth 10 -Compress)"
+            }
+        } elseif ($stalledLast.state -ne 'started') {
+            throw "Stopped before publishing, yet the journal says $($stalledLast.state)"
+        }
 
         Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off'
         Remove-Item -LiteralPath $gate
@@ -405,10 +419,12 @@ timeout = "15s"
             throw 'Expected a complete backup on the next timed trigger'
         }
         $previousRun = Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json } |
-            Where-Object run_id -eq $unfinished[0].run_id | Select-Object -Last 1
-        if ($status.run_id -eq $unfinished[0].run_id -or $previousRun.state -ne 'not' -or
-            -not $previousRun.reconciled) {
-            throw 'Next timed trigger did not reconcile the interrupted run as not committed'
+            Where-Object run_id -eq $stalledId | Select-Object -Last 1
+        # A run stopped before publishing is left for the next run to reconcile.
+        $needsReconcile = $stalledLast.state -eq 'started'
+        if ($status.run_id -eq $stalledId -or $previousRun.state -ne 'not' -or
+            ($needsReconcile -and -not $previousRun.reconciled)) {
+            throw 'Next timed trigger left the stopped run other than not committed'
         }
     } finally {
         if (-not $relay.HasExited) { $relay.Kill() }
@@ -716,24 +732,30 @@ timeout = "15s"
             }
         }
 
-        Test-Case 'worker and hook process lifecycle' {
-            # The hook cases run the release exe; only the worker-hang cases need the driver.
-            if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
-            $driver = (Resolve-Path -LiteralPath $DriverExe).Path
-            $ps = Join-Path $PSHOME 'pwsh.exe'
-            $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
-            $arguments = "-NoProfile -NonInteractive -File `"$scriptFile`" -Exe `"$hodd`" -DriverExe `"$driver`" " +
-                "-Root `"$root`" -Logs `"$logs`""
-            $harness = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru `
-                -RedirectStandardOutput (Join-Path $logs 'lifecycle.txt') `
-                -RedirectStandardError (Join-Path $logs 'lifecycle.stderr.txt')
-            try {
-                if (-not $harness.WaitForExit(240000)) { throw 'Lifecycle harness timed out' }
-                Get-Content -LiteralPath (Join-Path $logs 'lifecycle.txt')
-                if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
-            } finally {
-                if (-not $harness.HasExited) { $harness.Kill($true) }
-                $harness.Dispose()
+        # A close case leaves its harness without a console, so each runs in a harness of
+        # its own, with its own fixture root.
+        foreach ($harnessMode in 'Normal', 'Close', 'InterruptClose') {
+            Test-Case "worker and hook process lifecycle ($harnessMode)" {
+                # The hook cases run the release exe; only the worker-hang cases need the driver.
+                if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
+                $driver = (Resolve-Path -LiteralPath $DriverExe).Path
+                $ps = Join-Path $PSHOME 'pwsh.exe'
+                $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
+                $harnessRoot = (New-Item -ItemType Directory -Force (Join-Path $root "lifecycle-$harnessMode")).FullName
+                $arguments = "-NoProfile -NonInteractive -File `"$scriptFile`" -Exe `"$hodd`" -DriverExe `"$driver`" " +
+                    "-Root `"$harnessRoot`" -Logs `"$logs`" -Harness $harnessMode"
+                $output = Join-Path $logs "lifecycle-$harnessMode.txt"
+                $harness = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru `
+                    -RedirectStandardOutput $output `
+                    -RedirectStandardError (Join-Path $logs "lifecycle-$harnessMode.stderr.txt")
+                try {
+                    if (-not $harness.WaitForExit(240000)) { throw 'Lifecycle harness timed out' }
+                    Get-Content -LiteralPath $output
+                    if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
+                } finally {
+                    if (-not $harness.HasExited) { $harness.Kill($true) }
+                    $harness.Dispose()
+                }
             }
         }
 

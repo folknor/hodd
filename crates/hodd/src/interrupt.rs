@@ -11,9 +11,12 @@
 //! process when the handler returns (or after a few seconds), so the handler waits a bounded
 //! time for the supervisor to report completion, and [`close_deadline`] tells cleanup waits
 //! (worker reap, VSS release) when to give up so status still gets written. Task
-//! Scheduler's "End" and the task's `ExecutionTimeLimit` terminate the process without any
-//! notification: that is a hard kill (journal entry left `started`, reconciled by the next
-//! run; the job object takes the worker; process exit releases the VSS set).
+//! Scheduler's "End" and the task's `ExecutionTimeLimit` first try a graceful stop, then
+//! may terminate the process. Either outcome is possible and neither is promised: the
+//! graceful stop can reach only the worker (which then ends without a report and the
+//! supervisor publishes that loss), and a termination before status is written leaves the
+//! journal entry `started`, reconciled by the next run. The job object takes the worker
+//! and process exit releases the VSS set.
 //!
 //! The worker installs nothing: it dies with the default handling and the supervisor treats
 //! that like any other worker loss.

@@ -13,9 +13,10 @@
 # - MultipleInstancesPolicy IgnoreNew: a run still going is never doubled;
 # - StartWhenAvailable off: a missed start is not caught up later, where it could land in
 #   the maintenance window;
-# - ExecutionTimeLimit from hodd check-config: the outer backstop. Task Scheduler then ends
-#   hodd without notice; the job object takes the worker with it and the next run
-#   reconciles the journal. The limit is fixed at registration and also passed to `backup`
+# - ExecutionTimeLimit from hodd check-config: the outer backstop. Task Scheduler then
+#   tries a graceful stop and may terminate hodd. hodd can still publish the run's outcome,
+#   or the stop can come before it does; the job object takes the worker either way and
+#   the next run reconciles any unfinished journal entry. The limit is fixed at registration and also passed to `backup`
 #   as --task-time-limit-minutes; a run whose config needs more refuses to start (fatal
 #   status, no hooks) until this script is re-run (`hodd check-config` shows the limit
 #   needed). Lowering max-runtime leaves the old, looser backstop in place;

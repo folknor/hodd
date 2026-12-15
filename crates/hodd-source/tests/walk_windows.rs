@@ -337,10 +337,20 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The `.nobackup` marker drops Omit with one note; SaclDropped is the only other kind.
+    let markers = notes
+        .iter()
+        .filter(|(kind, _, _)| *kind == WalkNoteKind::ExcludedByMarker)
+        .collect::<Vec<_>>();
     assert!(
-        notes
-            .iter()
-            .all(|(kind, _, _)| *kind == WalkNoteKind::SaclDropped),
+        matches!(markers.as_slice(), [(_, Some(path), _)] if *path == label.join("Omit")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().all(|(kind, _, _)| matches!(
+            kind,
+            WalkNoteKind::SaclDropped | WalkNoteKind::ExcludedByMarker
+        )),
         "{notes:?}"
     );
     Ok(())

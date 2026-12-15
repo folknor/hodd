@@ -736,20 +736,47 @@ fn unreadable_file(path: &Path) -> Result<Option<fs::File>> {
             err.kind() == std::io::ErrorKind::PermissionDenied
         })
     };
+    // Share mode zero does not stop the worker: it reads with SeBackupPrivilege and backup
+    // intent. An exclusive byte-range lock fails its reads all the same.
     #[cfg(windows)]
     let (guard, denied) = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
 
-        let file = fs::OpenOptions::new().read(true).share_mode(0).open(path)?;
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: file is live and overlapped is writable for the call.
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &raw mut overlapped,
+            )
+        };
+        anyhow::ensure!(
+            locked != 0,
+            "locking {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
         (Some(file), |err: &std::io::Error| {
             err.raw_os_error()
-                .is_some_and(|code| code.cast_unsigned() == ERROR_SHARING_VIOLATION)
+                .is_some_and(|code| code.cast_unsigned() == ERROR_LOCK_VIOLATION)
         })
     };
-    match fs::File::open(path) {
+    // Another handle must fail to read it, not merely to open it.
+    let probe = fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_to_end(&mut file, &mut Vec::new()));
+    match probe {
         Err(err) if denied(&err) => Ok(guard),
-        Err(err) => Err(err).with_context(|| format!("opening {}", path.display())),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
         Ok(_) => anyhow::bail!("fixture {} is still readable", path.display()),
     }
 }
