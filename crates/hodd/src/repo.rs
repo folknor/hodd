@@ -378,14 +378,17 @@ mod tests {
         let root = hodd_test_fixture::TestDir::new()?;
         let path = root.path().join("repo");
         std::fs::write(&path, b"not a directory")?;
-        let location = RepoTarget::Local(path);
-
-        let Err((exit, _)) = location.probe(None, None) else {
-            anyhow::bail!(
-                "a file in the repository path prefix was treated as a missing repository"
-            );
-        };
-        assert_eq!(exit, Exit::Fatal);
+        // The file as the repository itself, and as an ancestor deeper up the path.
+        for repo in [path.clone(), path.join("nested").join("repo")] {
+            let location = RepoTarget::Local(repo.clone());
+            let Err((exit, _)) = location.probe(None, None) else {
+                anyhow::bail!(
+                    "a file in the repository path prefix of {} was treated as a missing repository",
+                    repo.display()
+                );
+            };
+            assert_eq!(exit, Exit::Fatal, "{}", repo.display());
+        }
         Ok(())
     }
 

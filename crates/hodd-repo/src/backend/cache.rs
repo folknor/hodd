@@ -1300,6 +1300,8 @@ mod tests {
         let powershell = |script: &str| -> anyhow::Result<()> {
             let output = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                // A PSModulePath inherited from PowerShell 7 breaks 5.1's module autoload.
+                .env_remove("PSModulePath")
                 .env("HODD_TEST_ACL_SHARD", &shard)
                 .env("HODD_TEST_ACL_CACHED", &cached)
                 .env("HODD_TEST_ACL_PLAIN", &plain)

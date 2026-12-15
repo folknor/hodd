@@ -936,9 +936,11 @@ mod tests {
     fn remove_leftovers_takes_exact_names_only() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let hex = "0123456789abcdef0123456789abcdef";
+        // Other digits than `hex`, so both names coexist on a case-insensitive volume.
+        let upper = "FEDCBA9876543210FEDCBA9876543210";
         for name in [
             format!(".t.tmp-{hex}"),
-            format!(".t.tmp-{}", hex.to_uppercase()),
+            format!(".t.tmp-{upper}"),
             format!(".t.tmp-{hex}0"),
             format!(".u.tmp-{hex}"),
         ] {
@@ -949,8 +951,8 @@ mod tests {
         assert_eq!(
             names(dir.path())?,
             [
-                format!(".t.tmp-{}", hex.to_uppercase()),
                 format!(".t.tmp-{hex}0"),
+                format!(".t.tmp-{upper}"),
                 format!(".t.tmp-{}", "f".repeat(32)),
                 format!(".u.tmp-{hex}"),
             ]

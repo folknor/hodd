@@ -53,7 +53,17 @@ impl LocalBackend {
         let path = self.path(FileType::Config, &Id::default());
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                absent_config(&path).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to query the repository config `{path}`.",
+                        err,
+                    )
+                    .attach_context("path", path.display().to_string())
+                })?;
+                return Ok(Vec::new());
+            }
             Err(err) => {
                 return Err(RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -82,6 +92,35 @@ impl LocalBackend {
         })?;
         Ok(vec![(Id::default(), size)])
     }
+}
+
+/// Decides whether a config that `metadata` reported as not found is truly absent.
+/// Windows reports a path under a regular file as not found (`ERROR_PATH_NOT_FOUND`), so a
+/// file anywhere in the repository path would otherwise pass for a missing repository. An
+/// entry at the config path itself (a dangling link) is absent. Otherwise the nearest
+/// existing ancestor decides: a directory means absent, anything else is an error.
+fn absent_config(config: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(config).is_ok() {
+        return Ok(());
+    }
+    for ancestor in config.ancestors().skip(1) {
+        // A relative path ends in the empty path: the current directory, which exists.
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::metadata(ancestor) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("`{}` is not a directory", ancestor.display()),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Compares an existing file to the proposed content without buffering a second copy.

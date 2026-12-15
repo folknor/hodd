@@ -27,7 +27,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+        # rustfmt: vss-bindgen's bindings_are_current formats the generated bindings.
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt
       - name: Build release executable
         id: build_release
         run: |
@@ -41,6 +42,9 @@ jobs:
           if-no-files-found: error
       - name: Native workspace tests
         if: ${{ !cancelled() }}
+        env:
+          # The runner's D: volume refuses WOF compression, which walk_windows needs.
+          HODD_TEST_SCRATCH: C:\hodd-test-scratch
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
       - name: Elevated VSS integration tests

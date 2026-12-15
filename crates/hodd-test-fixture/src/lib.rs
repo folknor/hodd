@@ -32,7 +32,8 @@ fn root() -> io::Result<PathBuf> {
         None => Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
-            .map(|workspace| workspace.join("data/test-scratch"))
+            // One component per join: Windows paths must not mix separators.
+            .map(|workspace| workspace.join("data").join("test-scratch"))
             .ok_or_else(|| io::Error::other("the fixture crate is not inside a workspace")),
     }
 }

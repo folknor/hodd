@@ -84,6 +84,7 @@ except = [
     '^\s*\.args\(\["cat", "config"\]\)$', # Stock restic subcommand, not a path.
     '^\s*std::fs::write\(&config, b"config"\)\?;$',
     '^\s*let data = d\.path\(\)\.join\("data"\);$',
+    '^\s*\.map\(\|workspace\| workspace\.join\("data"\)\.join\("test-scratch"\)\)$', # Scratch root.
     '^\s*let (?:path|dir|shard) = tmp\.path\(\)\.join\("index"\)(?:\.join\("aa"\))?;$',
     '^\s*let shard = (?:root|repo)\.join\("index"\)\.join\("aa"\);$',
     '^\s*let dir = root\.join\("data"\)\.join\("shard"\);$',

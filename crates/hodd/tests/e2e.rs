@@ -966,13 +966,17 @@ on-failure = "warn"
         );
     fs::write(e.config(), cfg)?;
 
-    let (code, log) = e.hodd_env(
-        &["backup"],
+    // Windows has no fake provider; the hook expires the budget before VSS either way.
+    let vss_log = e.path("vss.log");
+    let fake_vss: &[(&str, &Path)] = if cfg!(windows) {
+        &[]
+    } else {
         &[
             ("HODD_FAKE_VSS", Path::new("ok")),
-            ("HODD_FAKE_VSS_LOG", &e.path("vss.log")),
-        ],
-    )?;
+            ("HODD_FAKE_VSS_LOG", &vss_log),
+        ]
+    };
+    let (code, log) = e.hodd_env(&["backup"], fake_vss)?;
     assert_eq!(code, 20, "{log}");
     assert_eq!(fs::read_to_string(result)?, "timeout");
     let s = e.status()?;
@@ -993,8 +997,8 @@ on-failure = "warn"
 }
 
 /// With the fake VSS provider: `complete` only after commit, `abort` otherwise,
-/// required/preferred. The fake's worker reads live files.
-#[cfg(feature = "test-seams")]
+/// required/preferred. The fake's worker reads live files. Windows has no fake provider.
+#[cfg(all(not(windows), feature = "test-seams"))]
 #[test]
 fn vss_modes_and_release() -> Result<()> {
     let e = Env::new()?;
@@ -1078,7 +1082,7 @@ fn vss_modes_and_release() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "test-seams")]
+#[cfg(all(not(windows), feature = "test-seams"))]
 #[test]
 fn vss_release_is_bounded() -> Result<()> {
     let e = Env::initialized()?;
@@ -1109,18 +1113,26 @@ fn vss_release_is_bounded() -> Result<()> {
 #[test]
 fn vss_test_command() -> Result<()> {
     let e = Env::new()?;
-    let log = e.path("vss.log");
-    let (code, out) = e.hodd_env(
-        &["vss-test"],
-        &[
-            ("HODD_FAKE_VSS", Path::new("ok")),
-            ("HODD_FAKE_VSS_LOG", &log),
-        ],
-    )?;
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Fake Writer"), "{out}");
-    assert!(out.contains("aborted     ok"), "{out}");
-    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    // Windows has no fake provider; the bad-seam refusals below still hold there.
+    let expected_log: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &["create", "abort"]
+    };
+    if !cfg!(windows) {
+        let log = e.path("vss.log");
+        let (code, out) = e.hodd_env(
+            &["vss-test"],
+            &[
+                ("HODD_FAKE_VSS", Path::new("ok")),
+                ("HODD_FAKE_VSS_LOG", &log),
+            ],
+        )?;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Fake Writer"), "{out}");
+        assert!(out.contains("aborted     ok"), "{out}");
+        assert_eq!(e.vss_log(), expected_log);
+    }
 
     // A bad seam refuses the invocation before any work, whatever the command and VSS
     // mode: no create, and a backup under `vss = "off"` takes no lock and writes no status.
@@ -1132,7 +1144,7 @@ fn vss_test_command() -> Result<()> {
             assert!(out.contains("invalid HODD_FAKE_VSS"), "{args:?}: {out}");
         }
     }
-    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    assert_eq!(e.vss_log(), expected_log);
     assert!(e.status().is_err(), "a refused invocation wrote status");
     Ok(())
 }
@@ -1470,7 +1482,7 @@ fn stalled_worker_stdin_is_supervised() -> Result<()> {
 
 /// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
-#[cfg(feature = "test-seams")]
+#[cfg(all(not(windows), feature = "test-seams"))]
 #[test]
 fn worker_deadline_stop() -> Result<()> {
     let e = Env::initialized()?;

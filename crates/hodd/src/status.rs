@@ -610,8 +610,9 @@ mod tests {
         let p = d.path().join("status.json");
         let leftover = format!("{TEMP_PREFIX}0123456789abcdef0123456789abcdef");
         let kept = [
-            // Not the spelling `write` makes.
-            format!("{TEMP_PREFIX}0123456789ABCDEF0123456789ABCDEF"),
+            // Not the spelling `write` makes. Other digits than `leftover`, so both
+            // names coexist on a case-insensitive volume.
+            format!("{TEMP_PREFIX}FEDCBA9876543210FEDCBA9876543210"),
             format!("{TEMP_PREFIX}00000000-0000-0000-0000-000000000000"),
             format!("{TEMP_PREFIX}x"),
             ".hodd-journal.tmp-0123456789abcdef0123456789abcdef".to_string(),
