@@ -382,10 +382,14 @@ timeout = "15s"
         Write-Host "Observed scheduled supervisor $($supervisor.Id) and stalled worker $($worker.Id)"
         $ended = Wait-ScheduledTaskRun $before ($second.AddSeconds(-35))
         if ($ended.LastTaskResult -eq 0) { throw 'Expected the scheduler to stop the stalled run' }
-        $timeoutEvents = @(Get-WinEvent -FilterHashtable @{ LogName = $channel; Id = 329; StartTime = $first.AddSeconds(-1) } |
+        # Every scheduler event for this task, kept for diagnosis. Event 329 (timeout stop)
+        # appears when the scheduler has to end the task; a run that exits on the graceful
+        # stop can leave none.
+        $taskEvents = @(Get-WinEvent -FilterHashtable @{ LogName = $channel; StartTime = $first.AddSeconds(-1) } -ErrorAction SilentlyContinue |
             Where-Object { $_.Properties.Value -contains "$taskPath$taskName" })
-        if ($timeoutEvents.Count -ne 1) { throw 'Expected one scheduler execution-timeout event for this task' }
-        $timeoutEvents[0].ToXml() | Set-Content -LiteralPath (Join-Path $fixtureLogs 'timeout-event.xml')
+        $taskEvents | ForEach-Object { "$($_.TimeCreated.ToString('o')) $($_.Id) $($_.Message)" } |
+            Set-Content -LiteralPath (Join-Path $fixtureLogs 'task-events.txt')
+        $timedOut = @($taskEvents | Where-Object Id -eq 329).Count -gt 0
         if (-not $supervisor.WaitForExit(5000) -or -not $worker.WaitForExit(5000)) {
             throw 'Supervisor or worker survived the scheduler timeout'
         }
@@ -405,8 +409,16 @@ timeout = "15s"
                 $stalled.cleanup -ne 'ok' -or $stalled.exit_code -notin $published -or $stalledLast.state -ne 'not') {
                 throw "Unexpected status for the stopped run - $($stalled | ConvertTo-Json -Depth 10 -Compress)"
             }
+            # Without a timeout event, the timing shows who stopped it: the one-minute task
+            # limit, far short of hodd's own five-minute max-runtime.
+            $elapsed = ([datetimeoffset]$stalled.finished - [datetimeoffset]$stalled.started).TotalSeconds
+            if (-not $timedOut -and ($elapsed -lt 50 -or $elapsed -gt 120)) {
+                throw "No timeout event, and the run ended after $elapsed s, not at the task limit"
+            }
         } elseif ($stalledLast.state -ne 'started') {
             throw "Stopped before publishing, yet the journal says $($stalledLast.state)"
+        } elseif (-not $timedOut) {
+            throw 'Stopped before publishing, yet the scheduler logged no timeout event'
         }
 
         Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off'
