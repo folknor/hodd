@@ -274,7 +274,7 @@ message = "read the package version through crate::worker::package_version"
 [[textlint]]
 name = "source-identity-owner"
 paths = ["crates/**/*.rs", "tools/**/*.rs"]
-# worker.rs is part of the executable rooted at main.rs. Only its greeting
+# worker.rs is part of the hodd library both executables run. Only its greeting
 # reads the compiled stamp. The build script owns the handoff from brokkr.
 exclude = ["crates/hodd/build.rs", "crates/hodd/src/worker.rs"]
 pattern = 'BUILD_HODD_SOURCE_IDENTITY|HODD_GREETING_IDENTITY'

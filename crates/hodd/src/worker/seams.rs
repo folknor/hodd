@@ -1,11 +1,12 @@
 //! Test seams: the only reader of the `HODD_FAKE_*` and `HODD_BENCH_*` variables.
 //!
 //! They are honoured only by the `hodd-test` driver binary (built with the `test-seams`
-//! feature from the same `main.rs`). The switch is the binary's name, not a `cfg`: Cargo
-//! features are package-wide, so a feature would also reach `hodd` whenever a workspace
-//! build enables it, and a `cfg` would make the shipped code path depend on features. In
-//! `hodd`, [`DRIVER`] is false and every reader below returns "no seams" without looking
-//! at the environment, so a stray variable on a production host does nothing.
+//! feature), whose entry point passes [`Binary::Driver`]. The switch is that entry point,
+//! not a `cfg`: Cargo features are package-wide, so a feature would also reach `hodd`
+//! whenever a workspace build enables it, and a `cfg` would make the shipped code path
+//! depend on features. `hodd` passes [`Binary::Shipped`], and [`read`] then returns "no
+//! seams" without looking at the environment, so a stray variable on a production host
+//! does nothing.
 //!
 //! [`read`] parses every variable once, at process start, and the result is handed to
 //! whatever needs it. Unset means off; an empty or unknown value is refused with an
@@ -14,23 +15,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Whether this binary is the `hodd-test` driver.
-pub const DRIVER: bool = is_driver(env!("CARGO_BIN_NAME").as_bytes());
-
-const fn is_driver(name: &[u8]) -> bool {
-    const DRIVER_NAME: &[u8] = b"hodd-test";
-    if name.len() != DRIVER_NAME.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < name.len() {
-        if name[i] != DRIVER_NAME[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+use crate::Binary;
 
 /// Fake VSS outcome (`ok`, `fail`, `hang`).
 pub const FAKE_VSS: &str = "HODD_FAKE_VSS";
@@ -100,6 +85,9 @@ impl WorkerSeams {
 /// Every seam of the process: the supervisor's and the worker's.
 #[derive(Debug, Clone, Default)]
 pub struct Seams {
+    /// The binary that read them. Kept even when every seam is unset: the driver's worker
+    /// child inherits the worker seam variables (`hooks::worker_environment`).
+    pub binary: Binary,
     pub vss: VssSeams,
     pub worker: WorkerSeams,
 }
@@ -109,9 +97,13 @@ pub struct Seams {
 /// so a seam a run never consults (fake VSS under `vss = "off"`, say) is still reported.
 /// The worker child is the same driver binary but inherits only the worker seams
 /// (`hooks::worker_environment`), so it reads those again for itself and sees no VSS seams.
-pub fn read() -> Result<Seams, String> {
-    if !DRIVER {
-        return Ok(Seams::default());
+pub fn read(binary: Binary) -> Result<Seams, String> {
+    if binary == Binary::Shipped {
+        return Ok(Seams {
+            binary,
+            vss: VssSeams::default(),
+            worker: WorkerSeams::default(),
+        });
     }
     let get = |name: &str| std::env::var_os(name);
     let vss = vss_from(&get)?;
@@ -123,6 +115,7 @@ pub fn read() -> Result<Seams, String> {
         ));
     }
     Ok(Seams {
+        binary,
         vss,
         worker: worker_from(&get)?,
     })
@@ -206,13 +199,6 @@ mod tests {
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| OsString::from(v))
         }
-    }
-
-    #[test]
-    fn only_the_driver_binary_reads_seams() {
-        assert!(is_driver(b"hodd-test"));
-        assert!(!is_driver(env!("CARGO_PKG_NAME").as_bytes()));
-        assert!(!is_driver(b"hodd-test2"));
     }
 
     #[test]

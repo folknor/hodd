@@ -1578,8 +1578,10 @@ mod tests {
                 .args(["--exact", &test])
                 .env(CHILD, "1")
                 .output()?;
+            // A filter that matched nothing would also exit 0, having proved nothing.
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test\n"),
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)

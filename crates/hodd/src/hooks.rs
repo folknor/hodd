@@ -148,10 +148,11 @@ impl HookEnv {
 
 /// Captures the environment for a worker spawn: the hook runtime allowlist, the
 /// proxy inputs, Unix `TMPDIR`, the TLS root overrides where supported, and in
-/// hodd-test builds the worker seam controls.
-pub(crate) fn worker_environment() -> Vec<(OsString, OsString)> {
+/// the hodd-test driver the worker seam controls.
+pub(crate) fn worker_environment(binary: crate::Binary) -> Vec<(OsString, OsString)> {
+    let driver = binary == crate::Binary::Driver;
     std::env::vars_os()
-        .filter(|(name, _)| inherited_worker_env_name(name, seams::DRIVER))
+        .filter(|(name, _)| inherited_worker_env_name(name, driver))
         .collect()
 }
 

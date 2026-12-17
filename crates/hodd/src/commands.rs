@@ -38,6 +38,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
                         task_time_limit_minutes,
                         verbosity,
                         vss_seams: seams.vss,
+                        binary: seams.binary,
                     },
                 ),
                 Err(e) => {

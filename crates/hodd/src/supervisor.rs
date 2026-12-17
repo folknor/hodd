@@ -157,7 +157,7 @@ fn read_worker_output(mut r: impl BufRead, mut send: impl FnMut(Msg) -> bool) ->
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Args {
     pub dry_run: bool,
     pub no_vss: bool,
@@ -168,6 +168,9 @@ pub struct Args {
     pub verbosity: u8,
     /// Read and checked at process start, so a bad seam refused the run before its lock.
     pub vss_seams: crate::worker::seams::VssSeams,
+    /// The running binary, which decides what environment the worker child inherits.
+    /// No default: a driver run that lost it would start workers without their seams.
+    pub binary: crate::Binary,
 }
 
 /// Task Scheduler's outer backstop for a run of `max_runtime`, in whole
@@ -1455,12 +1458,13 @@ impl Run<'_> {
             }
         };
         let reap = self.worker_reap();
+        let binary = self.args.binary;
         let spawn = || {
             let encoded = encoded.map_err(|e| (io::Error::other(e), Worker::NotSpawned))?;
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
             let mut child = crate::platform::spawn_worker(
                 &exe,
-                &crate::hooks::worker_environment(),
+                &crate::hooks::worker_environment(binary),
                 #[cfg(not(windows))]
                 &reap,
             )
