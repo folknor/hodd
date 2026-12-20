@@ -70,11 +70,17 @@ apply below the configured backup paths, never to a path itself. Each excluded e
 a line in the run log, and the status warnings count them per kind (glob, `if-present`,
 `larger-than`) with a few sample paths.
 
-The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. By default it
-selects the online user databases, excluding database snapshots and the four system
-databases. It fails before any backup if the selected names collide as Windows file names
-or are reserved device names. SYSTEM must be sysadmin on the instance, and the SQL Server
-service account must be able to write to the stage folder. Keep the stage under a configured backup root
+The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. Its coverage set
+is every user database in any state, excluding database snapshots and the four system
+databases, as found when the hook starts; `-Databases` replaces that set (each name must
+exist) and `-Exclude` leaves databases out deliberately. It backs up every covered database
+it can, then fails without writing a manifest if any covered database is offline, restoring,
+missing, denied or otherwise has no verified `.bak` this run. It fails before any backup if
+the selected names collide as Windows file names or are reserved device names. System
+databases and database snapshots cannot be selected. SYSTEM needs no sysadmin: its login
+needs `CREATE DATABASE` in `master`, which `CREATE ANY DATABASE` grants (`RESTORE
+VERIFYONLY` requires it, and without it offline databases are invisible to the hook), and
+`BACKUP DATABASE` in each covered database, which `db_backupoperator` grants. The SQL Server service account must be able to write to the stage folder. Keep the stage under a configured backup root
 and make sure the backup excludes and size limit allow its artifacts.
 
 With `manifest = true`, hodd requires a valid manifest within the run's artifact report

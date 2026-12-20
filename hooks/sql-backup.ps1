@@ -14,9 +14,11 @@
 #   on-failure = "abort"
 #   manifest = true
 #
-# Runs as SYSTEM (NT AUTHORITY\SYSTEM must be sysadmin on the instance), and the SQL Server
-# service account must be able to write -Stage. The optional SQL job in the Windows
-# testing workflow exercises this hook against SQL Server Express.
+# Runs as SYSTEM. Its login needs no sysadmin: server CREATE ANY DATABASE (or CREATE DATABASE
+# in master) plus db_backupoperator in each covered database. The SQL Server service account
+# must be able to write -Stage. The hook fails, writing no manifest, when any database in its
+# coverage set has no verified .bak this run. The optional SQL job in the Windows testing
+# workflow exercises this hook against SQL Server Express.
 
 # System.Data.SqlClient remains the provider used by this PowerShell 7 deployment. Moving to
 # Microsoft.Data.SqlClient requires packaging its assembly with the hook.
@@ -34,8 +36,11 @@
 param(
     [string]$Instance = '.',
     [Parameter(Mandatory = $true)][string]$Stage,
-    # Default: online user databases, excluding database snapshots and the four system databases.
-    [string[]]$Databases = @()
+    # Default: every user database in any state, excluding database snapshots and the four
+    # system databases. Given, it replaces the default set, and each name must exist.
+    [string[]]$Databases = @(),
+    # Databases deliberately left out of the coverage set.
+    [string[]]$Exclude = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,17 +81,71 @@ function Get-Column([string]$sql) {
     return , $out
 }
 
-$login = (Get-Column "SELECT SUSER_SNAME()")[0]
-$isSysadmin = (Get-Column "SELECT IS_SRVROLEMEMBER(N'sysadmin')")[0]
-if ($isSysadmin -ne 1) {
-    throw "SQL login '$login' is not a sysadmin on instance '$Instance'"
+# Resolves one name the way SQL Server compares it (catalog collation). Returns the canonical
+# sys.databases name and whether the hook can cover it (a user database, not a snapshot), or
+# $null when no database has that name. A name over sysname's 128 characters names nothing;
+# binding it would truncate it into a match on another database.
+function Resolve-Database([string]$name) {
+    if ($name.Length -gt 128) { return $null }
+    $cmd = $conn.CreateCommand()
+    $cmd.CommandText = 'SELECT name, CASE WHEN database_id > 4 AND source_database_id IS NULL THEN 1 ELSE 0 END FROM sys.databases WHERE name = @n'
+    [void]$cmd.Parameters.Add('@n', [System.Data.SqlDbType]::NVarChar, 128)
+    $cmd.Parameters['@n'].Value = $name
+    $r = $cmd.ExecuteReader()
+    $found = $null
+    if ($r.Read()) { $found = [pscustomobject]@{ Name = $r.GetString(0); Eligible = ($r.GetInt32(1) -eq 1) } }
+    $r.Close()
+    return $found
 }
 
-if ($Databases.Count -eq 0) {
-    # This includes all online user databases, including distribution and SSISDB-style
-    # databases. Use -Databases when a host needs a narrower selection.
-    $Databases = Get-Column "SELECT name FROM sys.databases WHERE database_id > 4 AND state = 0 AND source_database_id IS NULL ORDER BY name"
+# No sysadmin. The one permission checked up front is effective CREATE DATABASE in master
+# (server CREATE ANY DATABASE grants it): RESTORE VERIFYONLY requires it, and without it (or
+# ALTER ANY DATABASE) sys.databases hides OFFLINE databases, so coverage would silently
+# shrink; VIEW ANY DATABASE alone does not show them. BACKUP DATABASE in each database (for
+# example through db_backupoperator) is left to the BACKUP statement, whose error names it.
+$login = (Get-Column "SELECT SUSER_SNAME()")[0]
+$canCreate = (Get-Column "SELECT HAS_PERMS_BY_NAME(N'master', N'DATABASE', N'CREATE DATABASE')")[0]
+if ($canCreate -ne 1) {
+    throw "SQL login '$login' lacks CREATE DATABASE in master on instance '$Instance' (grant CREATE ANY DATABASE): RESTORE VERIFYONLY needs it, and without it offline databases are invisible"
 }
+
+# The coverage set, fixed at this point: every user database (any state, not a snapshot), or
+# the -Databases list, minus -Exclude. A covered database without a verified, published .bak
+# at the end fails the hook. Names resolve through SQL Server, so case follows its collation.
+# Failures are records, not hashtable keys: names may differ only by case, or be 'Count'.
+$Databases = @($Databases | Where-Object { $null -ne $_ })
+$Exclude = @($Exclude | Where-Object { $null -ne $_ })
+$uncovered = [System.Collections.Generic.List[object]]::new()
+function Add-Uncovered([string]$db, [string]$reason) {
+    $uncovered.Add([pscustomobject]@{ Name = $db; Reason = $reason })
+}
+if (-not $PSBoundParameters.ContainsKey('Databases')) {
+    $Databases = Get-Column "SELECT name FROM sys.databases WHERE database_id > 4 AND source_database_id IS NULL ORDER BY name"
+} elseif ($Databases.Count -eq 0) {
+    throw '-Databases was given an empty list; omit it to cover every user database'
+} else {
+    $Databases = @(foreach ($name in $Databases) {
+        $found = Resolve-Database $name
+        if ($null -eq $found) { Add-Uncovered $name 'not found on the instance' }
+        elseif (-not $found.Eligible) { Add-Uncovered $name 'is a system database or a database snapshot, which this hook does not back up' }
+        else { $found.Name }
+    })
+}
+if ($Exclude.Count -gt 0) {
+    $excluded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($name in $Exclude) {
+        $found = Resolve-Database $name
+        if ($null -ne $found) { [void]$excluded.Add($found.Name) }
+    }
+    $Databases = @($Databases | Where-Object { -not $excluded.Contains($_) })
+}
+$Databases = @($Databases | Select-Object -Unique)
+$states = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$cmd = $conn.CreateCommand()
+$cmd.CommandText = 'SELECT name, state_desc FROM sys.databases WHERE database_id > 4'
+$r = $cmd.ExecuteReader()
+while ($r.Read()) { $states[$r.GetString(0)] = $r.GetString(1) }
+$r.Close()
 
 # Validate the whole selection before any BACKUP can overwrite an artifact. Windows device
 # names are reserved even with extensions, including the run suffix on the partial path.
@@ -176,25 +235,51 @@ function Remove-OwnPartial([string]$path) {
 
 $files = @()
 foreach ($db in $Databases) {
+    if ($conn.State -ne [System.Data.ConnectionState]::Open) {
+        Add-Uncovered $db 'not attempted: the SQL connection was lost'
+        continue
+    }
+    $state = $null
+    if (-not $states.TryGetValue($db, [ref]$state)) {
+        Add-Uncovered $db 'no longer on the instance'
+        continue
+    }
+    if ($state -ne 'ONLINE') {
+        Add-Uncovered $db "database is $state"
+        continue
+    }
     $final = Join-Path $Stage "$db.bak"
     $partial = Join-Path $Stage "$db.$runId.bak.partial"
     $q = $db.Replace(']', ']]')
     $p = $partial.Replace("'", "''")
     Write-Output "backing up [$db] to $partial"
     try {
-        Invoke-Sql "BACKUP DATABASE [$q] TO DISK = N'$p' WITH COPY_ONLY, CHECKSUM, INIT$compression"
-        Invoke-Sql "RESTORE VERIFYONLY FROM DISK = N'$p' WITH CHECKSUM"
+        try {
+            Invoke-Sql "BACKUP DATABASE [$q] TO DISK = N'$p' WITH COPY_ONLY, CHECKSUM, INIT$compression"
+            Invoke-Sql "RESTORE VERIFYONLY FROM DISK = N'$p' WITH CHECKSUM, STOP_ON_ERROR"
+        } catch {
+            if (Test-StatementEnded $_) { Remove-OwnPartial $partial }
+            throw
+        }
+        # VERIFYONLY succeeded, so the server has finished with the file. File.Move fails when
+        # the destination is a directory, where Move-Item would move into it.
+        try { [System.IO.File]::Move($partial, $final, $true) }
+        catch { Remove-OwnPartial $partial; throw }
+        # hodd refuses any manifest field beyond path and size.
+        $files += [ordered]@{ path = $final; size = [System.IO.FileInfo]::new($final).Length }
     } catch {
-        if (Test-StatementEnded $_) { Remove-OwnPartial $partial }
-        throw
+        Write-Warning "[$db] not backed up: $_"
+        Add-Uncovered $db "$_"
     }
-    # VERIFYONLY succeeded, so the server has finished with the file.
-    try { Move-Item -Force -LiteralPath $partial -Destination $final }
-    catch { Remove-OwnPartial $partial; throw }
-    # hodd refuses any manifest field beyond path and size.
-    $files += [ordered]@{ path = $final; size = (Get-Item -LiteralPath $final).Length }
 }
 $conn.Close()
+
+# Never report success while a covered database lacks a verified .bak this run. Without a
+# manifest hodd records the hook as failed; the .bak files published above stay in the stage.
+if ($uncovered.Count -gt 0) {
+    $list = ($uncovered | ForEach-Object { "[$($_.Name)]: $($_.Reason)" }) -join '; '
+    throw "$($uncovered.Count) database(s) in the coverage set not backed up: $list"
+}
 
 # Do not remove final <db>.bak files of databases not backed up this run. A dropped,
 # renamed or offline database's last verified .bak may be the newest copy of it, and

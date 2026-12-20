@@ -133,6 +133,37 @@ DBCC CHECKDB ([$db]) WITH NO_INFOMSGS;
     if ((Invoke-Sql "SELECT id FROM [$db].dbo.probe") -ne 42) { throw 'SQL row was not restored' }
 }
 
+Test-Case 'SQL hook fails on an offline covered database but refreshes the others' {
+    $offline = 'HoddOffline'
+    Invoke-Sql "CREATE DATABASE [$offline];"
+    # Dropping an OFFLINE database leaves its files on disk, so bring it back online first.
+    try {
+        Invoke-Sql "ALTER DATABASE [$offline] SET OFFLINE;"
+        $hookStage = Join-Path $root 'sql-offline-stage'
+        $null = New-Item -ItemType Directory $hookStage
+        Invoke-Native 'icacls.exe' @($hookStage, '/grant', 'NT SERVICE\MSSQL$SQLEXPRESS:(OI)(CI)M')
+        $seeded = Join-Path $hookStage "$db.bak"
+        Set-Content -LiteralPath $seeded -Value 'stale'
+        $hookManifest = Join-Path $root 'sql-offline-manifest.json'
+        $env:HODD_RUN_ID = 'offline-case'
+        $env:HODD_MANIFEST = $hookManifest
+        try {
+            $out = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File (Join-Path $repoRoot 'hooks/sql-backup.ps1') `
+                -Instance '.\SQLEXPRESS' -Stage $hookStage 2>&1
+            $code = $LASTEXITCODE
+        } finally {
+            Remove-Item Env:HODD_RUN_ID, Env:HODD_MANIFEST
+        }
+    } finally {
+        Invoke-Sql "ALTER DATABASE [$offline] SET ONLINE; DROP DATABASE [$offline];"
+    }
+    $out | Out-Host
+    if ($code -eq 0) { throw 'hook succeeded with an offline database in its coverage set' }
+    if (-not (($out -join "`n") -match "\[$offline\]: database is OFFLINE")) { throw "hook failure does not name $offline" }
+    if (Test-Path -LiteralPath $hookManifest) { throw 'hook wrote a manifest despite failing' }
+    if ((Get-Item -LiteralPath $seeded).Length -lt 1024) { throw "$db.bak was not refreshed" }
+}
+
 Test-Case 'collect SQL installer and database logs' {
     $sqlRoot = Join-Path $env:ProgramFiles 'Microsoft SQL Server'
     Get-ChildItem -LiteralPath $sqlRoot -Recurse -File -ErrorAction SilentlyContinue |
