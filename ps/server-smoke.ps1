@@ -132,6 +132,26 @@ function Assert-TestRepository {
     }
 }
 
+function Resolve-SmokePath([IO.FileSystemInfo]$Item) {
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $target = $Item.ResolveLinkTarget($true)
+        if ($target) { return Resolve-SmokePath $target }
+    }
+    $parent = if ($Item -is [IO.DirectoryInfo]) { $Item.Parent } else { $Item.Directory }
+    if ($parent) { return [IO.Path]::Join((Resolve-SmokePath $parent), $Item.Name) }
+    $Item.FullName
+}
+
+function Assert-SmokePasswordOutsideFixture([IO.DirectoryInfo]$Folder, [IO.FileInfo]$PasswordFile) {
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $prefix = [IO.Path]::GetFullPath($Folder.FullName).TrimEnd($separator) + $separator
+    $resolvedPrefix = [IO.Path]::GetFullPath((Resolve-SmokePath $Folder)).TrimEnd($separator) + $separator
+    if ($PasswordFile.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        (Resolve-SmokePath $PasswordFile).StartsWith($resolvedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Move -ResticPasswordFile outside -TestFolder before running the smoke test'
+    }
+}
+
 function Get-FixturePath {
     if ($TestFolder) {
         $item = Get-Item -LiteralPath $TestFolder -Force
@@ -141,7 +161,9 @@ function Get-FixturePath {
         if ($item.FullName -notmatch '^[A-Za-z]:\\.+' -or $item.FullName -match '[\[\]*?\r\n]') {
             throw 'Use a test folder on a local drive with no restic glob characters in its path'
         }
-        return $item.FullName
+        $passwordFile = Get-Item -LiteralPath $ResticPasswordFile -Force
+        Assert-SmokePasswordOutsideFixture $item $passwordFile
+        return $item.FullName.TrimEnd('\')
     }
     $folder = Join-Path $work 'fixture'
     if (-not (Test-Path -LiteralPath $folder)) {

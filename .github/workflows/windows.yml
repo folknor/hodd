@@ -47,6 +47,9 @@ jobs:
           HODD_TEST_SCRATCH: C:\hodd-test-scratch
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
+      - name: Smoke fixture password separation
+        if: ${{ !cancelled() }}
+        run: ./scripts/test-smoke-password.ps1
       - name: Image pipeline with simulated disk and deployment tools
         if: ${{ !cancelled() }}
         run: ./scripts/test-image.ps1
