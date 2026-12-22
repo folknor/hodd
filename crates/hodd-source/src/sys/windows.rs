@@ -844,13 +844,15 @@ fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
 /// without `FILE_FLAG_OPEN_REPARSE_POINT`, so the filter serves the logical bytes, and
 /// checks the reopened handle again. `ReOpenFile` does no name lookup, so it cannot land on
 /// another object. A missing filter fails the reopen: a counted error, never a raw read.
-/// Whether Data Deduplication and WOF engage on this reopen is unproven until run on
-/// Windows.
 fn content(f: File, expect: FileId, filter: Option<u32>) -> io::Result<File> {
     check_file(&f, expect, filter)?;
     if filter.is_none() {
         return Ok(f);
     }
+    reopen_content(&f, expect, filter)
+}
+
+fn reopen_content(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<File> {
     // SAFETY: `f` is a live handle for the call; the result is checked before use.
     let handle = unsafe {
         ReOpenFile(
@@ -965,6 +967,53 @@ pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The WOF driver can hide the tag on both handles. Exercise the same reopen
+    // and post-open checks directly even when the walk would see a plain file.
+    #[test]
+    fn reopen_wof_content_checks_identity_and_class() -> anyhow::Result<()> {
+        use crate::reparse::{IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
+        use std::io::Read;
+        use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let path = fixture.path().join("payload");
+        let logical = b"Windows Overlay Filter payload\n".repeat(8192);
+        std::fs::write(&path, &logical)?;
+        let output = std::process::Command::new("compact.exe")
+            .args(["/c", "/exe:xpress4k", "payload"])
+            .current_dir(fixture.path())
+            .output()?;
+        anyhow::ensure!(output.status.success(), "compact failed: {output:?}");
+
+        let original = path_open(&path, FILE_GENERIC_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
+        let stat = stat_handle(&original)?;
+        let tag = match stat.kind {
+            Kind::File => None,
+            Kind::FilterFile(IO_REPARSE_TAG_WOF) => Some(IO_REPARSE_TAG_WOF),
+            other => anyhow::bail!("unexpected WOF file class: {other:?}"),
+        };
+        if tag.is_none() {
+            let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: wide is NUL terminated. This small fixture fits in a DWORD.
+            let stored = unsafe { GetCompressedFileSizeW(wide.as_ptr(), std::ptr::null_mut()) };
+            anyhow::ensure!(
+                u64::from(stored) < stat.size,
+                "expected WOF compression, got {stored} bytes stored: {output:?}"
+            );
+        }
+        let mut reopened = reopen_content(&original, stat.id, tag)?;
+        assert_ne!(reopened.as_raw_handle(), original.as_raw_handle());
+        let mut bytes = Vec::new();
+        reopened.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, logical);
+
+        let mut wrong = stat.id;
+        wrong.index ^= 1;
+        assert!(reopen_content(&original, wrong, tag).is_err());
+        assert!(reopen_content(&original, stat.id, Some(IO_REPARSE_TAG_DEDUP)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn read_dir_collects_multiple_batches() -> anyhow::Result<()> {
