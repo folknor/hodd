@@ -71,14 +71,16 @@ apply below the configured backup paths, never to a path itself. Each excluded e
 a line in the run log, and the status warnings count them per kind (glob, `if-present`,
 `larger-than`) with a few sample paths.
 
-With `vss = "off"`, hodd reads live files. On Windows Server 2022 CI the elevated
-worker read a file held open with share mode zero. The worker tries to enable
+With `vss = "off"`, hodd attempts to read live files even when another process
+has them open. On Windows the worker tries to enable
 [`SeBackupPrivilege`](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)
 and opens files with [backup intent](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile).
 Microsoft documents how these affect ACL checks. It gives no general guarantee
 that they override [sharing restrictions](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
+In the Windows Server 2022 test, a read/write handle with share mode zero
+prevented the worker from opening the file (sharing violation 32).
 An exclusive [byte-range lock](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
-blocks a live read of the locked bytes. Hodd counts that read error in
+blocks a live read of the locked bytes. Hodd counts either failure in
 `summary.error_count` and reports `partial` (exit 3). Use `vss = "required"`
 when you need a consistent point-in-time view.
 

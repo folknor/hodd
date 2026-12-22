@@ -735,8 +735,8 @@ fn unreadable_file(path: &Path) -> Result<Option<fs::File>> {
             err.kind() == std::io::ErrorKind::PermissionDenied
         })
     };
-    // Lock the bytes themselves. The elevated Windows worker has been observed
-    // reading a file held with share mode zero (windows-lifecycle.ps1).
+    // Lock the bytes to test a read failure after a successful open.
+    // windows-lifecycle.ps1 tests sharing violations separately.
     #[cfg(windows)]
     let (guard, denied) = {
         use std::os::windows::io::AsRawHandle;

@@ -210,29 +210,46 @@ $initOk = Get-ExitCode $initFacts 'ok'
 & $Exe init --config $init
 if ($LASTEXITCODE -ne $initOk) { throw "Could not initialize lifecycle repository ($LASTEXITCODE)" }
 
-Invoke-LifecycleCase 'worker-share-none' {
-    $facts = Write-FixtureConfig $cfg '30s'
-    $path = Join-Path $data 'probe'
-    $held = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
-    try {
-        # Allow all sharing on the second handle so only the first can deny the open.
+# The earlier Rust fixture held a read-only handle. Exercise both access
+# modes, with no parent snapshot that could let the worker skip the read.
+foreach ($access in 'Read', 'ReadWrite') {
+    Invoke-LifecycleCase "worker-share-none-$access" {
+        $facts = Write-FixtureConfig $cfg '30s'
+        $path = Join-Path $data 'probe'
+        $held = [IO.File]::Open($path, 'Open', $access, 'None')
         try {
-            [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose()
-            throw 'An ordinary reader opened the exclusive file'
-        } catch [IO.IOException] {
-            # HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
-            if ($_.Exception.HResult -ne 0x80070020) { throw }
+            # Allow all sharing on the second handle so only the first can deny the open.
+            try {
+                [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose()
+                throw 'An ordinary reader opened the exclusive file'
+            } catch [IO.IOException] {
+                # HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+                if ($_.Exception.HResult -ne 0x80070020) { throw }
+            }
+            $supervisor = Start-Supervisor $Exe
+            if (-not $supervisor.WaitForExit(25000)) { throw 'Live backup timed out' }
+            $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+            $summary = $status.summary
+            if ($status.vss -ne 'off' -or $status.parent_id -or $status.warnings -match 'SeBackupPrivilege' -or
+                $held.Length -eq 0) { throw 'Expected a nonempty live fixture without parent reuse' }
+            if ($access -eq 'Read' -and $supervisor.ExitCode -eq (Get-ExitCode $facts 'ok')) {
+                Assert-Exit 'ok'
+                if ($summary.error_count -ne 0 -or $summary.files_new -ne 1 -or
+                    $summary.total_bytes_processed -ne $held.Length) {
+                    throw 'Successful live backup skipped the exclusively held file'
+                }
+                Write-Host "Share mode zero ($access) - read $($held.Length) bytes"
+            } else {
+                Assert-Exit 'partial'
+                if ($summary.error_count -ne 1 -or $summary.total_files_processed -ne 0 -or
+                    $summary.total_bytes_processed -ne 0 -or !($status.errors -match 'os error 32\)')) {
+                    throw "Expected one sharing violation - $($status | ConvertTo-Json -Depth 10 -Compress)"
+                }
+                Write-Host "Share mode zero ($access) - sharing violation counted"
+            }
+        } finally {
+            $held.Dispose()
         }
-        $supervisor = Start-Supervisor $Exe
-        Assert-Exit 'ok'
-        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
-        if ($status.vss -ne 'off' -or $status.parent_id -or $status.warnings -match 'SeBackupPrivilege' -or
-            $status.summary.error_count -ne 0 -or $status.summary.files_new -ne 1 -or
-            $held.Length -eq 0 -or $status.summary.total_bytes_processed -ne $held.Length) {
-            throw "Expected a live read of the exclusive file - $($status | ConvertTo-Json -Depth 10 -Compress)"
-        }
-    } finally {
-        $held.Dispose()
     }
 }
 
