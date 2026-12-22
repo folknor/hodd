@@ -16,11 +16,13 @@ debug = true
 # Lint the Windows-only code of every workspace member from Linux (clippy/rustdoc, no
 # linking). Needs `rustup target add x86_64-pc-windows-msvc`.
 #
+# Both Windows sweeps lint test targets. Enable the driver in the workspace
+# sweep too, so it checks the Windows tests gated on test-seams.
 # The workspace sweep includes vss-bindgen and picks up new members automatically.
 [[lint_sweep]]
 name = "windows-msvc"
 target = "x86_64-pc-windows-msvc"
-features = ["hodd-vss/fault-injection"]
+features = ["hodd-vss/fault-injection", "hodd/test-seams"]
 
 # Resolve each package on its own: this checks bare hodd-vss and hodd's shipped serde edge.
 # The list is a policy, the shipped binary and its libraries, not a restatement of the
