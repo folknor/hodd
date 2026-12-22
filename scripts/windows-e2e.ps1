@@ -254,22 +254,28 @@ function Compare-StockResticTree {
 
 # A demand start can verify the action, but it bypasses the scheduler's execution limit.
 # LastRunTime is not always advanced by a demand start that ends quickly: a CI run kept the
-# previous second while LastTaskResult already held the new run's code. -NewRun replaces the
-# LastRunTime test with evidence of the new run, such as its status.json run id.
+# previous second while LastTaskResult already held the new run's code. For demand starts,
+# -NewRun correlates the scheduler result with the new run's status.
 function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline, [scriptblock]$NewRun) {
     do {
         $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
         $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-        $started = if ($NewRun) { & $NewRun } else { $info.LastRunTime -gt $Previous }
         # Ready can be visible while LastTaskResult still says running or not yet run.
-        if ($started -and $task.State -eq 'Ready' -and
+        if ($task.State -eq 'Ready' -and
             $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
-            return $info
+            $finished = if ($NewRun) { & $NewRun $info } else { $info.LastRunTime -gt $Previous }
+            if ($finished) { return $info }
         }
         Start-Sleep -Seconds 1
     } while ((Get-Date) -lt $Deadline)
-    throw ("Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult), " +
-        "last run $($info.LastRunTime.ToString('o')), previous $($Previous.ToString('o')))")
+    $evidence = if ($NewRun) { 'no fresh status matching the task result' }
+        else { "last run $($info.LastRunTime.ToString('o')), previous $($Previous.ToString('o'))" }
+    throw "Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult), $evidence)"
+}
+
+function Test-ScheduledRunStatus($TaskInfo, [string]$PreviousRunId) {
+    $status = Read-Status
+    $status.run_id -and $status.run_id -ne $PreviousRunId -and $status.exit_code -eq $TaskInfo.LastTaskResult
 }
 
 function Test-FixtureSmoke {
@@ -712,15 +718,17 @@ try {
         }
 
         Test-Case 'register and run scheduled backup as SYSTEM' {
-            $previous = (Read-Status).run_id
+            $previousRunId = (Read-Status).run_id
             & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
                 -Exe $hodd -Config $config -TaskName $taskName -TaskPath $taskPath
-            $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
             Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-            $info = Wait-ScheduledTaskRun $before ((Get-Date).AddMinutes(6))
+            $info = Wait-ScheduledTaskRun -Deadline ((Get-Date).AddMinutes(6)) -NewRun {
+                param($taskInfo)
+                Test-ScheduledRunStatus $taskInfo $previousRunId
+            }
             if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
             $status = Read-Status
-            if (-not $status.run_id -or $status.run_id -eq $previous) { throw 'Expected fresh scheduled status' }
+            if (-not $status.run_id -or $status.run_id -eq $previousRunId) { throw 'Expected fresh scheduled status' }
             $script:scheduled = Assert-Backup $status
             # The production action records its finish in the run log.
             $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
@@ -762,14 +770,11 @@ command = $argv
 timeout = "15s"
 "@
                 $grown = Get-E2eFacts $config @($source) $state
-                $before = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath).LastRunTime
-                # The scheduler reports LastRunTime at whole-second resolution.
-                if ((Get-Date) -lt $before.AddSeconds(1)) { Start-Sleep -Seconds 1 }
                 Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
                 # The refusal publishes status under a run id of its own.
-                $info = Wait-ScheduledTaskRun $before ((Get-Date).AddSeconds(45)) {
-                    (Test-Path -LiteralPath $facts.state.status_file) -and
-                        (Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json).run_id -ne $scheduled.run_id
+                $info = Wait-ScheduledTaskRun -Deadline ((Get-Date).AddSeconds(45)) -NewRun {
+                    param($taskInfo)
+                    Test-ScheduledRunStatus $taskInfo $scheduled.run_id
                 }
                 $status = Read-Status
                 $status | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $logs 'scheduled-refusal.json')

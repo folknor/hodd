@@ -79,7 +79,9 @@ function Save-ConfigReport {
 function Invoke-SystemCheck {
     $worker = Join-Path $work 'check-system.ps1'
     $argumentsFile = Join-Path $work 'system-arguments.json'
-    @{ exe = $Exe; config = $Config; output = (Join-Path $logs 'check-system.txt') } |
+    $outputPath = Join-Path $logs 'check-system.txt'
+    $resultPath = Join-Path $work 'system-result.txt'
+    @{ exe = $Exe; config = $Config; output = $outputPath; result = $resultPath } |
         ConvertTo-Json | Set-Content -LiteralPath $argumentsFile
     @'
 $ErrorActionPreference = 'Stop'
@@ -87,12 +89,14 @@ $PSNativeCommandUseErrorActionPreference = $false
 $job = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'system-arguments.json') -Raw | ConvertFrom-Json
 [Security.Principal.WindowsIdentity]::GetCurrent().User.Value | Set-Content -LiteralPath $job.output
 & $job.exe check-config --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# check-config only proves the password file is readable. Listing snapshots also proves
-# SYSTEM can decrypt it and reach the repository. It reads the repository and writes no
-# cache.
-& $job.exe snapshots --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+if ($code -eq 0) {
+    # Listing snapshots proves SYSTEM can decrypt the repository and reach it.
+    & $job.exe snapshots --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
+    $code = $LASTEXITCODE
+}
+$code | Set-Content -LiteralPath $job.result
+exit $code
 '@ | Set-Content -LiteralPath $worker
 
     $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') `
@@ -101,28 +105,34 @@ exit $LASTEXITCODE
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
     $null = Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings
     try {
-        $before = (Get-ScheduledTaskInfo -TaskName $taskName).LastRunTime
+        $previousResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
         Start-ScheduledTask -TaskName $taskName
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
-            Start-Sleep -Seconds 1
             $info = Get-ScheduledTaskInfo -TaskName $taskName
+            $task = Get-ScheduledTask -TaskName $taskName
             # Ready can be visible while LastTaskResult still says running or not yet run.
-            if ($info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready' -and
+            if ($task.State -eq 'Ready' -and
                 $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
-                $outputPath = Join-Path $logs 'check-system.txt'
-                if (-not (Test-Path -LiteralPath $outputPath)) {
-                    throw "SYSTEM check produced no output, task result $($info.LastTaskResult)"
+                # A demand start can finish without advancing LastRunTime. The worker
+                # publishes its exit code after writing all output under this run's directory.
+                if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
+                    $code = Get-Content -LiteralPath $resultPath -Raw
+                    if ($code -and [int]$code -eq $info.LastTaskResult) {
+                        $output = @(Get-Content -LiteralPath $outputPath)
+                        $output | Out-Host
+                        if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {
+                            throw "SYSTEM check failed, task result $($info.LastTaskResult)"
+                        }
+                        return
+                    }
+                } elseif ($info.LastTaskResult -ne 0 -and $info.LastTaskResult -ne $previousResult) {
+                    throw "SYSTEM check exited before publishing its result, task result $($info.LastTaskResult)"
                 }
-                $output = @(Get-Content -LiteralPath $outputPath)
-                $output | Out-Host
-                if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {
-                    throw "SYSTEM check failed, task result $($info.LastTaskResult)"
-                }
-                return
             }
+            Start-Sleep -Seconds 1
         } while ($timer.Elapsed.TotalSeconds -lt 135)
-        throw 'SYSTEM check timed out'
+        throw "SYSTEM check timed out (state $($task.State), last result $($info.LastTaskResult))"
     } finally {
         if ((Get-ScheduledTask -TaskName $taskName).State -in 'Running', 'Queued') {
             Stop-ScheduledTask -TaskName $taskName

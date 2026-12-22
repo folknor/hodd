@@ -47,6 +47,9 @@ jobs:
           HODD_TEST_SCRATCH: C:\hodd-test-scratch
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
+      - name: Scheduled task completion with unchanged LastRunTime
+        if: ${{ !cancelled() }}
+        run: ./scripts/test-scheduled-completion.ps1
       - name: Smoke fixture password separation
         if: ${{ !cancelled() }}
         run: ./scripts/test-smoke-password.ps1
