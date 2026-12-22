@@ -77,8 +77,9 @@ has them open. On Windows the worker tries to enable
 and opens files with [backup intent](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile).
 Microsoft documents how these affect ACL checks. It gives no general guarantee
 that they override [sharing restrictions](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
-In the Windows Server 2022 test, a read/write handle with share mode zero
-prevented the worker from opening the file (sharing violation 32).
+In the Windows Server 2022 test with share mode zero, an ordinary reader
+failed in both cases. The worker read the entire file while the other handle
+was read-only. A read/write handle blocked the worker (sharing violation 32).
 An exclusive [byte-range lock](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
 blocks a live read of the locked bytes. Hodd counts either failure in
 `summary.error_count` and reports `partial` (exit 3). Use `vss = "required"`
