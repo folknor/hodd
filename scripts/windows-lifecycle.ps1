@@ -210,6 +210,32 @@ $initOk = Get-ExitCode $initFacts 'ok'
 & $Exe init --config $init
 if ($LASTEXITCODE -ne $initOk) { throw "Could not initialize lifecycle repository ($LASTEXITCODE)" }
 
+Invoke-LifecycleCase 'worker-share-none' {
+    $facts = Write-FixtureConfig $cfg '30s'
+    $path = Join-Path $data 'probe'
+    $held = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+    try {
+        # Allow all sharing on the second handle so only the first can deny the open.
+        try {
+            [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose()
+            throw 'An ordinary reader opened the exclusive file'
+        } catch [IO.IOException] {
+            # HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+            if ($_.Exception.HResult -ne 0x80070020) { throw }
+        }
+        $supervisor = Start-Supervisor $Exe
+        Assert-Exit 'ok'
+        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+        if ($status.vss -ne 'off' -or $status.parent_id -or $status.warnings -match 'SeBackupPrivilege' -or
+            $status.summary.error_count -ne 0 -or $status.summary.files_new -ne 1 -or
+            $held.Length -eq 0 -or $status.summary.total_bytes_processed -ne $held.Length) {
+            throw "Expected a live read of the exclusive file - $($status | ConvertTo-Json -Depth 10 -Compress)"
+        }
+    } finally {
+        $held.Dispose()
+    }
+}
+
 foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
     Invoke-LifecycleCase "worker-$mode" {
         if ($mode -eq 'interrupt') { Assert-PrivateConsole }

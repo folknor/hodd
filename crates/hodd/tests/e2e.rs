@@ -724,8 +724,7 @@ command = {}
     Ok(())
 }
 
-// Hold the returned handle through the backup. On Windows a sharing violation
-// denies content reads while leaving the directory entry visible to the walker.
+// Hold the returned handle through the backup to keep the file visible but unreadable.
 fn unreadable_file(path: &Path) -> Result<Option<fs::File>> {
     fs::write(path, b"x")?;
     #[cfg(unix)]
@@ -736,8 +735,8 @@ fn unreadable_file(path: &Path) -> Result<Option<fs::File>> {
             err.kind() == std::io::ErrorKind::PermissionDenied
         })
     };
-    // Share mode zero does not stop the worker: it reads with SeBackupPrivilege and backup
-    // intent. An exclusive byte-range lock fails its reads all the same.
+    // Lock the bytes themselves. The elevated Windows worker has been observed
+    // reading a file held with share mode zero (windows-lifecycle.ps1).
     #[cfg(windows)]
     let (guard, denied) = {
         use std::os::windows::io::AsRawHandle;
