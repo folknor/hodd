@@ -300,11 +300,13 @@ Use `-StartAt` and `-Through` to opt into a range of steps. The order is
 `-ContinueOnFailure`. Run VSS off-hours when possible since writers briefly
 freeze I/O.
 
-The following range includes a **full backup of the configured roots** before
-restoring the small fixture.
+Use `-FixtureOnly` to back up a temporary fixture and restore that exact snapshot
+with stock restic. The script compares file contents, owner, group and DACL. This
+mode runs only `SmallBackup` and `Restore`. The inclusive range
+`-StartAt SmallBackup -Through Restore` also runs a **full backup of the configured roots**.
 
 ```powershell
-.\ps\server-smoke.ps1 -Exe $h -Config $c -StartAt SmallBackup -Through Restore `
+.\ps\server-smoke.ps1 -Exe $h -Config $c -FixtureOnly `
     -TestRepositoryUrl 'rest:https://nas.example.net/hodd-smoke/' `
     -ResticPasswordFile 'C:\Secure\hodd-smoke-password.txt' -ResticExe 'C:\Tools\restic.exe'
 ```

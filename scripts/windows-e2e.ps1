@@ -272,6 +272,47 @@ function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline, [script
         "last run $($info.LastRunTime.ToString('o')), previous $($Previous.ToString('o')))")
 }
 
+function Test-FixtureSmoke {
+    $outside = (New-Item -ItemType Directory (Join-Path $root 'configured-root')).FullName
+    Set-Content -LiteralPath (Join-Path $outside 'sentinel.txt') -Value 'must stay outside the smoke snapshot'
+    $cfg = Join-Path $root 'fixture-smoke.toml'
+    Write-E2eConfig $cfg @($outside) (Join-Path $root 'fixture-smoke-state')
+    $repo = $url -replace '/smoke/$', '/fixture-only/'
+    $options = @('--repo', $repo, '--password-file', $resticPasswordFile)
+    Invoke-Native $restic ($options + 'init') | Out-Host
+
+    $smoke = Join-Path $repoRoot 'ps/server-smoke.ps1'
+    $lines = @(Invoke-Native (Join-Path $PSHOME 'pwsh.exe') @(
+        '-NoProfile', '-NonInteractive', '-File', $smoke, '-Exe', $hodd, '-Config', $cfg,
+        '-FixtureOnly', '-ResticExe', $restic, '-ResticPasswordFile', $resticPasswordFile,
+        '-TestRepositoryUrl', $repo
+    ) | Tee-Object -FilePath (Join-Path $logs 'fixture-smoke.txt'))
+    if (($lines -match '^PASS ' -join ',') -ne 'PASS SmallBackup,PASS Restore' -or
+        !($lines -match '^Compared 2 entries from ')) {
+        throw 'Expected only SmallBackup and a successful fixture comparison'
+    }
+    $zip = ($lines -match '^Diagnostic zip ')[0] -replace '^Diagnostic zip ', ''
+    $work = Split-Path $zip
+    if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or @(Get-ChildItem -LiteralPath $work -Force).Count -ne 1) {
+        throw 'Expected cleanup to leave only the diagnostic zip'
+    }
+    $unpacked = Join-Path $root 'fixture-diagnostics'
+    Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+    $status = Get-Content -LiteralPath (Join-Path $unpacked 'logs/SmallBackup-status.json') -Raw | ConvertFrom-Json
+    Assert-Backup $status | Out-Null
+    $json = Invoke-Native $restic ($options + @('snapshots', '--json'))
+    $snapshots = ConvertFrom-Json -InputObject ($json -join "`n") -NoEnumerate
+    if ($snapshots.Count -ne 1 -or $snapshots[0].id -ne $status.snapshot_id) {
+        throw 'Expected exactly the small snapshot in the smoke repository'
+    }
+    $nodes = Invoke-Native $restic ($options + @('ls', '--json', $status.snapshot_id)) |
+        ForEach-Object { $_ | ConvertFrom-Json }
+    $files = @($nodes | Where-Object type -eq 'file')
+    if ($files.Count -ne 1 -or $files[0].name -ne 'probe.txt' -or $nodes.name -contains 'sentinel.txt') {
+        throw 'Expected the default probe alone, without the configured root sentinel'
+    }
+}
+
 function Test-ScheduledBackstop {
     $fixture = (New-Item -ItemType Directory (Join-Path $root 'scheduled-backstop')).FullName
     $fixtureLogs = (New-Item -ItemType Directory (Join-Path $logs 'scheduled-backstop')).FullName
@@ -613,6 +654,7 @@ try {
         $resticPasswordFile = Join-Path $root 'restic-password.txt'
         try {
             Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
+            Test-Case 'fixture-only smoke backs up and restores just the probe' { Test-FixtureSmoke }
             Test-Case 'stock restic check --read-data' {
                 Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'check', '--read-data')
             }

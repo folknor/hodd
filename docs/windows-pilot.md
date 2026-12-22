@@ -131,10 +131,27 @@ vssadmin list writers
 vssadmin list shadows
 ```
 
-Use direct backups below because this config already points at the trial
-repository. The smoke script's backup steps require **another** endpoint.
-Its ranges are inclusive. `-StartAt SmallBackup -Through Restore` also
-runs `FullBackup`. Its Restore step compares the small snapshot.
+### Optional fixture-only restore
+
+If you have **another initialized test repository**, run this single command
+to exercise the backup and restore path before reading any configured roots.
+Supply a protected single-line password file for that separate repository.
+
+```powershell
+& $smoke -Exe $h -Config $c -FixtureOnly -ResticExe $restic `
+    -TestRepositoryUrl 'rest:https://nas.example.net/hodd-smoke/' `
+    -ResticPasswordFile 'C:\Secure\hodd-smoke-password.txt'
+if ($LASTEXITCODE -ne 0) { throw 'Fixture smoke test failed' }
+```
+
+Require `PASS SmallBackup` and `PASS Restore`. The script backs up only a
+temporary fixture with VSS, restores that exact snapshot with stock restic
+and compares contents, owner, group and DACL. It prints the diagnostic zip
+path and removes the other scratch files on success. Keep the zip private.
+
+Avoid `-StartAt SmallBackup -Through Restore` for this check. That inclusive
+range runs `FullBackup` on all configured roots. The remaining pilot steps
+use direct backups to the original trial repository.
 
 ## 4. Prove a small restore first
 

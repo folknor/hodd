@@ -1,18 +1,22 @@
 #Requires -Version 7.2
 #Requires -RunAsAdministrator
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Range')]
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Config,
     [string]$TestRepositoryUrl,
+    [Parameter(ParameterSetName = 'Range')]
     [ValidateSet('CheckConfig', 'CheckSystem', 'VssTest', 'DryRun', 'SmallBackup', 'FullBackup', 'Restore')]
     [string]$StartAt = 'CheckConfig',
+    [Parameter(ParameterSetName = 'Range')]
     [ValidateSet('CheckConfig', 'CheckSystem', 'VssTest', 'DryRun', 'SmallBackup', 'FullBackup', 'Restore')]
     [string]$Through,
-    [switch]$ContinueOnFailure,
-    [string]$TestFolder,
+    [Parameter(ParameterSetName = 'Range')][switch]$ContinueOnFailure,
+    [Parameter(ParameterSetName = 'Range')][string]$TestFolder,
+    [Parameter(ParameterSetName = 'Fixture', Mandatory)][switch]$FixtureOnly,
     [string]$ResticExe = 'restic.exe',
     [string]$ResticPasswordFile,
+    [Parameter(ParameterSetName = 'Range')]
     [ValidatePattern('^[a-fA-F0-9]{8,64}$')][string]$Snapshot
 )
 
@@ -20,11 +24,16 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'smoke-compare.ps1')
 
-$steps = @('CheckConfig', 'CheckSystem', 'VssTest', 'DryRun', 'SmallBackup', 'FullBackup', 'Restore')
-$first = [array]::IndexOf($steps, ($steps -eq $StartAt)[0])
-if (-not $Through) { $Through = $steps[[Math]::Max($first, 1)] }
-$last = [array]::IndexOf($steps, ($steps -eq $Through)[0])
-if ($last -lt $first) { throw '-Through must be at or after -StartAt' }
+if ($PSCmdlet.ParameterSetName -eq 'Fixture') {
+    $selected = @('SmallBackup', 'Restore')
+} else {
+    $steps = @('CheckConfig', 'CheckSystem', 'VssTest', 'DryRun', 'SmallBackup', 'FullBackup', 'Restore')
+    $first = [array]::IndexOf($steps, ($steps -eq $StartAt)[0])
+    if (-not $Through) { $Through = $steps[[Math]::Max($first, 1)] }
+    $last = [array]::IndexOf($steps, ($steps -eq $Through)[0])
+    if ($last -lt $first) { throw '-Through must be at or after -StartAt' }
+    $selected = $steps[$first..$last]
+}
 
 $begin = Get-Date
 $work = Join-Path $env:ProgramData "hodd-smoke-$([guid]::NewGuid())"
@@ -207,7 +216,12 @@ function New-BackupConfig([string]$Step) {
 function Invoke-TestBackup([string]$Step) {
     Assert-TestRepository
     $cfg = New-BackupConfig $Step
-    $path = (Get-ConfigFacts $cfg).state.status_file
+    $derived = Get-ConfigFacts $cfg
+    if ($Step -eq 'SmallBackup' -and
+        (@($derived.roots).Count -ne 1 -or $derived.roots[0] -ne (Get-FixturePath))) {
+        throw 'SmallBackup must have only the fixture as its root'
+    }
+    $path = $derived.state.status_file
     try {
         $extra = if ($Step -eq 'DryRun') { @('--dry-run') } else { @() }
         Invoke-SmokeHodd 'backup' $cfg $extra | Out-Host
@@ -266,8 +280,7 @@ try {
     }
     $Exe = $exeItem.FullName
     $Config = $configItem.FullName
-    foreach ($index in $first..$last) {
-        $step = $steps[$index]
+    foreach ($step in $selected) {
         try {
             switch ($step) {
                 'CheckConfig' { Save-ConfigReport }
