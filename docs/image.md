@@ -95,6 +95,35 @@ logon, C: and required applications in isolation before planning recovery.
 Hardware-specific drivers, TPM-bound keys and services requiring other disks
 can affect recovery.
 
+## Isolated KVM boot trial
+
+For a source already running on KVM, record its disk controller and bus before
+capture. VirtIO SCSI and VirtIO block need different Windows drivers. Match the
+source configuration for the first trial. Converting a disk does not install
+or enable drivers. A working KVM guest may lack a boot-enabled Hyper-V storage
+driver.
+
+With the VHDX detached and protected from changes, create a disposable copy
+on a trusted Linux host. Use a fresh private directory. Check the exit status
+of [qemu-img](https://www.qemu.org/docs/master/tools/qemu-img.html) before
+continuing.
+
+```sh
+mkdir -m 700 boot-test &&
+  qemu-img convert -p -f vhdx -O qcow2 server.vhdx boot-test/server.qcow2 &&
+  qemu-img compare -f vhdx -F qcow2 server.vhdx boot-test/server.qcow2
+```
+
+1. Create a new x86-64 guest with UEFI (OVMF), a fresh variable store and
+   no network adapters. Attach only the qcow2 copy, using the recorded
+   controller and bus. Allow the VM account access only to the test copy.
+2. Boot from the new EFI partition. Record firmware settings, disk controller
+   and any startup errors. If Windows cannot access its boot device, check the
+   controller and boot driver before changing anything in the guest.
+3. Verify console logon, Windows on C:, required applications and the markers
+   below. Record the results and keep the guest isolated through shutdown.
+   A successful disk comparison alone does not demonstrate bootability.
+
 ## Disposable VM smoke test
 
 The backend has mock tests in `pwsh -NoProfile -File scripts/test-image.ps1`.
