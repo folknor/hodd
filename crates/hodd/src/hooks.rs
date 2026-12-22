@@ -110,7 +110,7 @@ fn inherited_windows_env_name(name: &str) -> bool {
         .any(|allowed| name.eq_ignore_ascii_case(allowed))
 }
 
-fn inherited_hook_env_name(name: &OsStr) -> bool {
+pub(crate) fn inherited_hook_env_name(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };

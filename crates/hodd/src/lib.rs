@@ -19,6 +19,8 @@ mod deadline;
 mod eventlog;
 mod exit;
 mod hooks;
+#[cfg(any(windows, test))]
+mod image;
 mod interrupt;
 mod journal;
 mod lock;

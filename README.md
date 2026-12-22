@@ -186,7 +186,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 12 | `wrong_password` | No key matches the password |
 | 20 | `timeout` | `max-runtime` cut the run; `commit` in status says whether a snapshot landed |
 | 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
-| 22 | `vss_failed` | `vss = "required"` and the snapshot set failed |
+| 22 | `vss_failed` | The required VSS snapshot set failed for `backup` or `image` |
 | 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (reported by `check-config --task-time-limit`), or the system time zone could not be determined (checked after the run lock) |
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
@@ -236,6 +236,16 @@ restic restore latest --target /restore --include '/C/Users/x/Documents'
 ```
 
 restic shows Windows paths as `/C/...`.
+
+## Bootable Windows image
+
+For a standalone copy of the Windows OS volume, run
+`hodd image --output 'E:\Images\server.vhdx'` in an elevated console.
+This separate backup mode requires VSS and creates a disk for a Generation 2
+Hyper-V VM. It skips OneDrive folders under standard user profiles, PST and
+OST files. Use `--exclude` for other locations. The disk stays outside the
+restic repository. See the [image guide](docs/image.md) for requirements,
+exclusions and an isolated boot test.
 
 ## Maintenance
 

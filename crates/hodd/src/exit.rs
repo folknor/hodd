@@ -69,7 +69,7 @@ exits! {
     Timeout = 20, "timeout", Timeout;
     /// A hook with `on-failure = "abort"` failed.
     HookAbort = 21, "hook_abort", Failed;
-    /// `vss = "required"` and the snapshot set failed.
+    /// Required snapshot set creation failed during backup or imaging.
     VssFailed = 22, "vss_failed", Failed;
     /// The run could reach `no-start-after` within its runtime allowance (`max-runtime`
     /// rounded up to minutes plus the task margin), or the system time zone needed to

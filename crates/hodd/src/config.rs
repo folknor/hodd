@@ -271,7 +271,7 @@ fn d_max_runtime() -> Duration {
 fn d_cleanup_budget() -> Duration {
     Duration::from_secs(15 * 60)
 }
-fn d_vss_cleanup() -> Duration {
+pub(crate) fn d_vss_cleanup() -> Duration {
     Duration::from_secs(5 * 60)
 }
 
@@ -355,7 +355,7 @@ pub struct Hook {
     pub manifest: bool,
 }
 
-/// The configured roots after [`Config::validated_roots`], its only constructor: in
+/// The roots after [`ValidatedRoots::new`]: in
 /// on-disk spelling where it could be read, in `Roots` form, and with no overlap among
 /// the identities the alias check could inspect (incomplete checks were warned about).
 /// VSS, parent selection, the worker job and before-snapshot hook manifests take this,
@@ -365,6 +365,14 @@ pub struct Hook {
 pub struct ValidatedRoots(Roots);
 
 impl ValidatedRoots {
+    pub fn new(roots: &Roots, mut warn: impl FnMut(String)) -> Result<Self> {
+        let roots = hodd_source::canonical_roots(roots)?;
+        for skipped in hodd_source::check_aliases(&roots)? {
+            warn(skipped.to_string());
+        }
+        Ok(Self(roots))
+    }
+
     /// Unit tests whose providers never look at the roots.
     #[cfg(test)]
     pub(crate) fn unchecked(roots: Roots) -> Self {
@@ -672,12 +680,8 @@ impl Config {
 
     /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
     /// Report incomplete identity checks as warnings, as some roots may be unavailable.
-    pub fn validated_roots(&self, mut warn: impl FnMut(String)) -> Result<ValidatedRoots> {
-        let roots = hodd_source::canonical_roots(&self.roots)?;
-        for skipped in hodd_source::check_aliases(&roots)? {
-            warn(skipped.to_string());
-        }
-        Ok(ValidatedRoots(roots))
+    pub fn validated_roots(&self, warn: impl FnMut(String)) -> Result<ValidatedRoots> {
+        ValidatedRoots::new(&self.roots, warn)
     }
 
     /// The snapshot host: `[repository] host`, else the machine's host name, lower-case.

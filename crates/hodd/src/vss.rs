@@ -880,6 +880,45 @@ mod tests {
     }
 
     #[test]
+    fn image_requires_a_shadow_and_only_completes_after_publication() -> anyhow::Result<()> {
+        let log = Log::default();
+        let set = |resolver| -> Box<dyn ShadowSet> {
+            Box::new(TestSet {
+                log: log.clone(),
+                hang: None,
+                created: Created {
+                    resolver,
+                    ..created()
+                },
+            })
+        };
+        let device = format!(
+            "{}HarddiskVolumeShadowCopy7\\",
+            hodd_vss::path::SHADOW_DEVICE_NAMESPACE
+        );
+        let shadow = ResolverSpec::Shadow {
+            map: serde_json::from_value(serde_json::json!({
+                "roots": [{"drive": 67, "original": [], "volume": 0, "rel": []}],
+                "volumes": [{"name": [86], "device": device.encode_utf16().collect::<Vec<_>>(), "mounts": []}]
+            }))?,
+        };
+        assert!(crate::image::export(set(ResolverSpec::Live), |_| panic!("live capture")).is_err());
+        assert!(
+            crate::image::export(set(shadow.clone()), |_| anyhow::bail!("capture failed")).is_err()
+        );
+        assert_eq!(
+            crate::image::export(set(shadow), |actual| {
+                assert_eq!(actual, device);
+                log.push("published");
+                Ok(())
+            })?,
+            crate::exit::Exit::Ok
+        );
+        assert_eq!(log.get(), ["abort", "abort", "published", "complete"]);
+        Ok(())
+    }
+
+    #[test]
     fn release_completes_only_after_commit() {
         let log = Log::default();
         let set = |hang| -> Box<dyn ShadowSet> {
