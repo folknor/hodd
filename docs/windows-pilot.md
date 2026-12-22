@@ -266,9 +266,14 @@ operator. SYSTEM has only demonstrated repository access.
   with explicit `-Exe`, `-Config` and a unique `-TaskName`. Check SYSTEM
   backup and restore separately. Registration creates a recurring task.
   A run that reaches the task's time limit is stopped by Task Scheduler.
-  Status then shows that run with `commit = not`, or still shows the
-  previous run if the stop came first. The next run reconciles the
-  journal either way.
+  Check the run ID, commit state and Task Scheduler history together.
+  In the [Windows Server 2022 time-limit test](https://github.com/folknor/hodd/actions/runs/51038105858),
+  the worker received a console close first. The supervisor classified
+  the missing report as a failure (exit 1) before observing its own close.
+  An earlier interrupt can give exit 130. These are hodd status codes.
+  Windows can terminate the process with a different code or stop it
+  before status publication, leaving the previous run in the status file.
+  The next run reconciles unfinished journal entries.
 - [ ] For SQL, separately exercise the [SQL hook](../hooks/sql-backup.ps1)
   with a dedicated stage, manifest checks and the intended task account.
   Restore the recovered `.bak` to an isolated instance and run

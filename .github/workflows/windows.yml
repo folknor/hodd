@@ -59,18 +59,18 @@ jobs:
       - name: Elevated VSS integration tests
         if: ${{ !cancelled() }}
         run: ./scripts/windows-vss.ps1 -LogDirectory windows-logs
-      - name: Build the release driver for lifecycle and scheduler diagnostics
+      - name: Build the hodd-test driver for the worker-hang lifecycle cases
         id: build_lifecycle_driver
         if: ${{ !cancelled() }}
         run: |
-          cargo build --locked --release --target x86_64-pc-windows-msvc -p hodd --bin hodd-test --features test-seams 2>&1 |
+          cargo build --locked -p hodd --bin hodd-test --features test-seams 2>&1 |
             Tee-Object windows-logs/lifecycle-build.txt
       - name: Windows end-to-end checks
         # Run despite unrelated test failures, but only when both executables exist.
         if: ${{ !cancelled() && steps.build_release.outcome == 'success' && steps.build_lifecycle_driver.outcome == 'success' }}
         run: |
           ./scripts/windows-e2e.ps1 -Exe target/x86_64-pc-windows-msvc/release/hodd.exe `
-            -DriverExe target/x86_64-pc-windows-msvc/release/hodd-test.exe -LogDirectory windows-logs
+            -DriverExe target/debug/hodd-test.exe -LogDirectory windows-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -302,8 +302,9 @@ fn settle<'a>(o: &WorkerOutcome<'a>) -> Settled<'a> {
         Commit::Unknown
     };
     let committed = commit == Commit::Committed;
-    // A worker killed by the same Ctrl-C (it shares the console) exits before supervision
-    // sees the flag; without a final report that is an interrupt too.
+    // The worker can receive a console close first. Only classify a missing report
+    // as an interrupt if our own handler has observed one by now. A worker exit
+    // code alone cannot distinguish a scheduler stop from an unrelated loss.
     let stop = o
         .stop
         .or((o.interrupted && o.result.is_none()).then_some(Stop::Interrupt));
@@ -1669,12 +1670,9 @@ impl Run<'_> {
         }
         self.worker = Worker::from(gone);
 
-        let interrupted = interrupt::requested();
-        #[cfg(windows)]
-        interrupt::trace("settle", u32::from(interrupted));
         let settled = settle(&WorkerOutcome {
             stop,
-            interrupted,
+            interrupted: interrupt::requested(),
             dry_run,
             started,
             committed: self.commit == Commit::Committed,

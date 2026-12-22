@@ -12,13 +12,15 @@
 //! time for the supervisor to report completion, and [`close_deadline`] tells cleanup waits
 //! (worker reap, VSS release) when to give up so status still gets written. Task
 //! Scheduler's "End" and the task's `ExecutionTimeLimit` first try a graceful stop, then
-//! may terminate the process. Either outcome is possible and neither is promised: the
-//! graceful stop can reach only the worker (which then ends without a report and the
-//! supervisor publishes that loss), and a termination before status is written leaves the
-//! journal entry `started`, reconciled by the next run. The job object takes the worker
+//! may terminate the process. In the Windows Server 2022 time-limit test, both processes
+//! received CTRL_CLOSE_EVENT. The worker died before the supervisor observed its own
+//! close. A missing report before any commit then gives exit 1 in status. If the
+//! supervisor sees its interrupt before settling the worker outcome, it reports 130.
+//! A later close cannot revise that decision. Termination before publication can leave
+//! a started journal entry for the next run to reconcile. The job object takes the worker
 //! and process exit releases the VSS set.
 //!
-//! The shipped worker installs nothing: it dies with the default handling and the supervisor treats
+//! The worker installs nothing: it dies with the default handling and the supervisor treats
 //! that like any other worker loss.
 
 #![allow(unsafe_code)]
@@ -114,8 +116,6 @@ pub fn take() -> bool {
         drop(completion);
     }
     drop(registration.take());
-    #[cfg(windows)]
-    trace("take", u32::from(previous >= REQUESTED));
     // The state is idle, so no handler signals the retry wake after this reset.
     if let Err(err) = platform::reset_retry_wake() {
         log::warn!("could not reset the interrupt retry wake: {err}");
@@ -210,56 +210,6 @@ impl Drop for Registration {
     }
 }
 
-// Only a private copy of hodd-test with a sibling console-trace directory opts
-// in. Task Scheduler starts it directly as SYSTEM, without an environment
-// override or wrapper. Pre-open one file per process: the worker's stderr
-// relay can already be gone when the console thread runs.
-#[cfg(windows)]
-static TRACE: OnceLock<std::fs::File> = OnceLock::new();
-
-#[cfg(windows)]
-pub fn trace_driver(worker: bool) {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
-    unsafe extern "system" fn observe(kind: u32) -> windows_sys::core::BOOL {
-        trace("default", kind);
-        0 // Fall through to the normal system handler.
-    }
-
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let path = exe
-        .with_file_name("console-trace")
-        .join(format!("{}.txt", std::process::id()));
-    if let Ok(file) = std::fs::File::create_new(path) {
-        let _ = TRACE.set(file);
-        // SAFETY: observe is a static callback with the required signature.
-        // The supervisor registers its own handler later, so it runs first.
-        if unsafe { SetConsoleCtrlHandler(Some(observe), 1) } != 0 {
-            trace(if worker { "worker" } else { "supervisor" }, 0);
-        }
-    }
-}
-
-#[cfg(windows)]
-pub fn trace(label: &str, value: u32) {
-    use std::io::Write;
-    use std::time::SystemTime;
-
-    if let Some(mut file) = TRACE.get() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "correlate console events across the two processes with Task Scheduler timestamps"
-        )]
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros();
-        let _ = file.write_all(format!("{now} {label} {value}\n").as_bytes());
-    }
-}
-
 #[cfg(windows)]
 unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
     use windows_sys::Win32::System::Console::{
@@ -273,15 +223,13 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
         // Ctrl-C/Break: the first is handled; a repeat falls through to the system's
         // default handler, which ends the process (best effort: the exit code is the
         // system's, not 130). Closing the job at exit takes the worker.
-        let handled = match request() {
+        return match request() {
             Request::First => {
                 platform::notify_interrupt();
                 1
             }
             Request::Repeat | Request::Inactive => 0,
         };
-        trace("interrupt", kind);
-        return handled;
     }
     // Serialize with take() and other close callbacks. Deadline readers need only
     // the atomic word, while the condition variable uses this lock to avoid a
@@ -305,7 +253,6 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
         closing
     };
     platform::notify_interrupt();
-    trace("close", kind);
     // Windows ends the process when the handler returns or its own deadline expires.
     let at = epoch + Duration::from_nanos(published - CLOSING);
     let remaining = (at + CLOSE_GRACE).saturating_duration_since(Instant::now());
@@ -327,7 +274,6 @@ impl Registration {
         if unsafe { SetConsoleCtrlHandler(Some(on_console), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        trace("installed", 1);
         Ok(Self)
     }
 }
