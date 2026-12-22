@@ -254,8 +254,9 @@ restic shows Windows paths as `/C/...`.
 
 For a standalone copy of the Windows OS volume, run
 `hodd image --output 'E:\Images\server.vhdx'` in an elevated console.
-This separate backup mode requires VSS and creates a disk for a Generation 2
-Hyper-V VM. It skips OneDrive folders under standard user profiles, PST and
+When space is tight, use `hodd image capture` to write a WIM directly to a
+share and `hodd image build` on a Windows helper to assemble the UEFI disk.
+Capture requires VSS and skips OneDrive folders under standard user profiles, PST and
 OST files. Use `--exclude` for other locations. The disk stays outside the
 restic repository. See the [image guide](docs/image.md) for requirements,
 exclusions and an isolated boot test.

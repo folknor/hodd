@@ -56,6 +56,9 @@ jobs:
       - name: Image pipeline with simulated disk and deployment tools
         if: ${{ !cancelled() }}
         run: ./scripts/test-image.ps1
+      - name: Capture and apply a disposable file tree with DISM
+        if: ${{ !cancelled() }}
+        run: ./scripts/windows-image.ps1
       - name: Elevated VSS integration tests
         if: ${{ !cancelled() }}
         run: ./scripts/windows-vss.ps1 -LogDirectory windows-logs

@@ -1,6 +1,7 @@
-# Boot a copy of a Windows server in Hyper-V
+# Image the Windows OS volume
 
-Run once from an elevated console on the source server. Give each image a new
+For one-shot capture and disk assembly, run once from an elevated console on
+the source server. Give each image a new
 name in an existing private local NTFS directory, preferably on another disk.
 Use ASCII directory names for DiskPart and avoid square brackets in the path.
 
@@ -8,26 +9,55 @@ Use ASCII directory names for DiskPart and avoid square brackets in the path.
 hodd image --output 'E:\Images\server.vhdx' --exclude '\Custom\Nested\OneDrive*' --exclude '*.bak'
 ```
 
-The output is a standalone dynamic GPT disk for a Generation 2 VM. It contains
+The output is a standalone dynamic GPT disk for a UEFI VM. It contains
 Windows and files from C: only. Other volumes, the source EFI and recovery
 partitions and the VM configuration are outside this operation. Keep separate
 backups of application data and excluded files. The command uses its own
 exclusions, independent of scheduled backups and the restic repository.
 
+## Capture on a server with limited space
+
+Use two elevated sessions. On the source, write a compressed WIM directly to
+a private SMB share outside the restic repository. Use a unique filename.
+
+```powershell
+hodd image capture --output '\\nas\images\server.wim' --exclude '*.bak'
+```
+
+The source still needs space for VSS changes and DISM scratch files. Neither
+the WIM nor the virtual disk is staged on C:. The account needs permission to
+create, rename and delete files in the destination directory. An interruption
+can leave a `.hodd-<guid>.wim` on the share and a `.hodd-<guid>` directory in
+`%ProgramData%` containing a link to the shadow. Never follow that link during
+cleanup. Check the capture exit code before using the published file.
+
+On a separate Windows helper with read access to the trusted WIM, build the
+disk on local NTFS. This step uses index 1 and takes no snapshot. It also
+accepts a local WIM if you have already transferred the file.
+
+```powershell
+hodd image build --input '\\nas\images\server.wim' --output 'E:\Images\server.vhdx' --size-gib 256
+```
+
+Choose the virtual capacity for the expanded files, boot partitions and free
+space for Windows. The example uses 256 GiB. The compressed size cannot tell
+you how much space Windows needs. The helper leaves the WIM intact. Protect
+completed images from changes by the source account before using them.
+
 ## Requirements and space
 
-- Use x64 Windows Server with Windows installed at `C:\Windows`, VSS writers
-  healthy, and the Hyper-V guest storage drivers available in Windows.
-- Install x64 PowerShell 7.2 or later at `%ProgramFiles%\PowerShell\7\pwsh.exe`.
-  The source needs the Windows Storage module, DISM with extended attribute
-  support, DiskPart, reg and BCDBoot. Leave two drive letters free.
-- Allow space for a temporary compressed WIM and the populated VHDX together,
-  plus VSS changes while the source stays online. The virtual disk capacity
-  is the C: volume size rounded up to MiB plus 1 GiB. Previous images stored
-  on C: can become part of the next capture. Exclude their directory explicitly.
-- Protect the destination and its parent directories against untrusted access.
-  Both the staging files and disk can contain credentials and private data.
-  Source BitLocker protection does not transfer to the image.
+- Use x64 Windows Server and x64 PowerShell 7.2 or later installed at
+  `%ProgramFiles%\PowerShell\7\pwsh.exe`. Use a DISM version supporting the
+  captured Windows version and extended attributes on both machines.
+- Capture needs healthy VSS writers and Windows at `C:\Windows`. Disk assembly
+  needs the Windows Storage module, DiskPart, reg, BCDBoot and two free drive
+  letters. Use an existing private ASCII directory for the VHDX.
+- For one-shot imaging, allow space for the compressed WIM and populated VHDX
+  together, plus VSS changes. The virtual capacity is the C: volume size
+  rounded up to MiB plus 1 GiB. Exclude previous images stored on C:.
+- Protect the share, staging files and disks against unauthorized reads and
+  writes. Use separate access from the append-only backup service. These
+  images can contain credentials. Source BitLocker protection does not transfer.
 
 ## What gets left out
 
@@ -56,7 +86,9 @@ directory beside the output. Check for a loaded `HKLM\Hodd_<id>` hive and
 an attached staging disk before cleaning up. Remove only resources identified
 as belonging to the interrupted run.
 
-Boot a **copy** of the VHDX as the first and only disk on a new Hyper-V
+The storage driver for the target controller must start at boot. Hodd does
+not change which drivers start. For Hyper-V, boot a **copy** of the VHDX
+as the first and only disk on a new Hyper-V
 Generation 2 VM. Disconnect its network adapters before power-on. The guest
 retains the server's identity, services and scheduled jobs. Verify startup,
 logon, C: and required applications in isolation before planning recovery.

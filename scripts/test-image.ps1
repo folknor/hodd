@@ -19,6 +19,16 @@ foreach ($bad in @('', ' ', '\', '[ExclusionException]', "a`n*.exe", '..\users',
 }
 Assert-Throws { New-Layout "disk`nselect disk 0" 100 } 'Unsupported character'
 
+foreach ($bad in @($null, '', '0', '12.1', '65537', '10000MB')) {
+    Assert-Throws { Get-BuildSizeMiB $bad } 'Expected a VHDX size'
+}
+Assert ((Get-BuildSizeMiB '65536') -eq 67108864) 'bad VHDX size'
+
+# Exercise path handling on the host filesystem without requiring Windows ACLs.
+if (!$IsWindows) {
+    function New-CaptureScratch($Path) { New-Item -Type Directory $Path | Out-Null }
+}
+
 $root = Join-Path (Resolve-Path "$PSScriptRoot/..") ".image-test-$([guid]::NewGuid())"
 $source = Join-Path $root 'shadow'
 $stage = Join-Path $root 'staging'
@@ -47,7 +57,16 @@ function Invoke-Tool($Tool, $Arguments) {
         }
         Assert ($config -notcontains 'OneDrive*') 'would omit OneDriveSetup.exe'
         Assert ($Arguments -contains "/CaptureDir:$(Join-Path $stage 'source')\") 'wrong capture root'
-        [IO.File]::WriteAllText((Join-Path $stage 'capture.wim'), 'temporary')
+        $target = ($Arguments -match '^/ImageFile:')[0].Substring('/ImageFile:'.Length)
+        if ($Mode -eq 'capture') {
+            Assert ([IO.Path]::GetDirectoryName($target) -eq $share) 'WIM written on source'
+            Assert ($target -ne $remote) 'capture wrote final path directly'
+            Assert (!(Test-Path (Join-Path $stage 'layout.txt'))) 'unexpected disk layout'
+            if ($failure -eq 'race') { [IO.File]::WriteAllText($remote, 'original') }
+        } else {
+            Assert ($target -eq (Join-Path $stage 'capture.wim')) 'wrong local WIM'
+        }
+        [IO.File]::WriteAllText($target, 'temporary')
     } elseif ($Tool -eq 'diskpart') {
         $commands = [IO.File]::ReadAllLines($Arguments[1])
         Assert ($commands[0] -eq "create vdisk file=`"$(Join-Path $stage 'image.vhdx')`" maximum=10240 type=expandable") 'wrong target'
@@ -92,14 +111,17 @@ Assert-Throws { Install-Image $stagedDisk wim } 'failed bcdboot'
 Assert (($calls -join ' ') -eq 'dism reg load reg delete reg unload bcdboot') 'bad boot setup sequence'
 try {
     New-Item -Type Directory -Path "$source/Users/Pat Doe", "$source/Users/Lee" | Out-Null
+    $patterns = @('*.bak', '\Custom\Nested\OneDrive*')
+    $expectedWim = Join-Path $stage 'capture.wim'
     foreach ($failure in 'dism', 'diskpart', 'install', 'race', 'success') {
         $calls.Clear()
-        function Install-Image {
+        function Install-Image($Path, $Wim) {
             $calls.Add('install')
+            Assert ($Wim -eq $expectedWim) 'wrong WIM passed to install'
             if ($failure -eq 'install') { throw 'failed install' }
             if ($failure -eq 'race') { [IO.File]::WriteAllText($outputFile, 'original') }
         }
-        $run = { Write-Image $source $outputFile @('*.bak', '\Custom\Nested\OneDrive*') 10240 $stage }
+        $run = { Write-Image image $source $outputFile $patterns 10240 $stage $null }
         if ($failure -eq 'success') {
             & $run
             Assert ([IO.File]::ReadAllText($outputFile) -eq 'disk') 'publish failed'
@@ -113,6 +135,42 @@ try {
         }
         Assert ((Test-Path "$source/Users/Lee") -and !(Test-Path $stage)) 'bad cleanup'
         Assert (($calls -contains 'detach') -eq ($failure -ne 'dism')) 'bad detach'
+    }
+
+    $share = (New-Item -Type Directory (Join-Path $root 'protected share')).FullName
+    $remote = Join-Path $share 'server.wim'
+    foreach ($failure in 'dism', 'race', 'success') {
+        $calls.Clear()
+        $run = { Write-Image capture $source $remote $patterns $null $stage $null }
+        if ($failure -eq 'success') {
+            & $run
+            Assert ([IO.File]::ReadAllText($remote) -eq 'temporary') 'WIM not published'
+        } elseif ($failure -eq 'race') {
+            Assert-Throws $run 'Move'
+            Assert ([IO.File]::ReadAllText($remote) -eq 'original') 'WIM overwritten'
+            [IO.File]::Delete($remote)
+        } else {
+            Assert-Throws $run 'failed dism'
+            Assert (!(Test-Path $remote)) 'partial WIM published'
+        }
+        Assert (($calls -join ' ') -eq 'dism') 'unexpected disk work on source'
+        Assert (!(Test-Path $stage) -and !(Get-ChildItem -Force $share -Filter '.hodd-*')) 'capture cleanup'
+    }
+
+    $expectedWim = $remote
+    $built = Join-Path $root 'built.vhdx'
+    foreach ($failure in 'diskpart', 'install', 'success') {
+        $calls.Clear()
+        $run = { Write-Image build $null $built $null (Get-BuildSizeMiB '10') $stage $remote }
+        if ($failure -eq 'success') {
+            & $run
+            Assert ([IO.File]::ReadAllText($built) -eq 'disk') 'helper publish failed'
+        } else {
+            Assert-Throws $run "failed $failure"
+            Assert (!(Test-Path $built)) 'partial helper disk published'
+        }
+        Assert (($calls -notcontains 'dism') -and ($calls -contains 'detach')) 'helper recaptured or did not detach'
+        Assert (!(Test-Path $stage) -and [IO.File]::ReadAllText($remote) -eq 'temporary') 'helper damaged input'
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

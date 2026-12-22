@@ -25,7 +25,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
         #[cfg(target_os = "linux")]
         Command::Maintenance(args) => crate::maintenance::run(&args),
         #[cfg(any(windows, test))]
-        Command::Image { output, excludes } => crate::image::run(&output, &excludes, &seams.vss),
+        Command::Image(args) => crate::image::run(&args, &seams.vss),
         Command::Worker => return crate::worker::run(&seams.worker),
         Command::Backup {
             config,

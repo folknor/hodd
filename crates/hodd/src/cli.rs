@@ -29,16 +29,9 @@ pub enum Command {
     /// Check a local repository, preview retention and prune, or apply them offline.
     #[cfg(target_os = "linux")]
     Maintenance(crate::maintenance::Args),
-    /// Build a bootable Gen 2 VHDX from a strict VSS snapshot of C:.
+    /// Image C: locally, capture a WIM to a share or build a VHDX from a WIM.
     #[cfg(any(windows, test))]
-    Image {
-        /// New absolute local VHDX path. The parent directory must exist.
-        #[arg(long)]
-        output: String,
-        /// Extra DISM exclusion pattern. Repeat for multiple exclusions.
-        #[arg(long = "exclude")]
-        excludes: Vec<String>,
-    },
+    Image(crate::image::Args),
     /// The scheduled run (supervisor).
     Backup {
         #[command(flatten)]
