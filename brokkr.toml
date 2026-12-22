@@ -120,6 +120,7 @@ exclude = ["crates/hodd/src/protocol.rs"]
 except = [
     '^#\[command\(name = "hodd", version, about = "Backup to a restic-format repository"\)\]$',
     '^pub const SOURCE: &str = "hodd";$',
+    '^const MAINTENANCE_TAG: &str = "hodd";$',
     '^\s*assert!\(tags\.contains\(&"hodd"\)\);$',
     '^\s*let (?:expected_run_tag|run_tag) = format!\("hodd-run=\{run_id\}"\);$',
     '^\s*"hodd",$', # argv[0] in CLI parse tests.

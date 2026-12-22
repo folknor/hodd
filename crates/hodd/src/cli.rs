@@ -26,6 +26,9 @@ pub struct ConfigArg {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Check a local repository, preview retention and prune, or apply them offline.
+    #[cfg(target_os = "linux")]
+    Maintenance(crate::maintenance::Args),
     /// The scheduled run (supervisor).
     Backup {
         #[command(flatten)]

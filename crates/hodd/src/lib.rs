@@ -23,6 +23,8 @@ mod interrupt;
 mod journal;
 mod lock;
 mod logging;
+#[cfg(target_os = "linux")]
+mod maintenance;
 mod password;
 mod platform;
 mod protocol;

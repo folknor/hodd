@@ -1,0 +1,16 @@
+[Unit]
+Description=Maintain the hodd restic repository
+Conflicts=rest-server.service
+After=rest-server.service
+OnSuccess=rest-server.service
+OnFailure=rest-server.service
+RequiresMountsFor=/srv/restic/repo
+
+[Service]
+Type=oneshot
+User=rest-server
+Group=rest-server
+LoadCredential=repository-password:/etc/hodd/repository-password
+ExecStartPre=:/bin/sh -ec 'test "$(/usr/bin/systemctl show --property=LoadState --value rest-server.service)" = loaded && test "$(/usr/bin/systemctl show --property=ActiveState --value rest-server.service)" = inactive'
+ExecStart=/usr/local/bin/hodd maintenance --restic /usr/local/bin/restic --repository /srv/restic/repo --password-file %d/repository-password
+TimeoutStartSec=infinity

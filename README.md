@@ -1,12 +1,13 @@
 # hodd
 
-Backs up servers to a restic repository on a rest-server. hodd only writes backups;
-listing, checking, restoring and pruning are done with stock `restic` (for now).
+Backs up servers to a restic repository on a rest-server. hodd writes and lists backups.
+On a Linux NAS it drives stock `restic` for repository maintenance. Use stock `restic`
+for restore.
 
 It is built for Windows: VSS shadow copies and writers, Windows ACLs and extended
 attributes, a SQL Server hook, a scheduled task. It also runs on Linux, which is where it
 is developed and tested, but there it reads live files (no snapshots), records mode,
-owner and times but not extended attributes or ACLs, and has no scheduling of its own.
+owner and times but not extended attributes or ACLs, and relies on the host for scheduling.
 
 Not ready for production use.
 
@@ -238,7 +239,12 @@ restic shows Windows paths as `/C/...`.
 
 ## Maintenance
 
-hodd does not take repository locks yet, so `restic forget --prune` must never run while a
+On the Linux NAS, use [hodd maintenance](docs/maintenance.md) for integrity checks,
+snapshot retention and pruning. Preview the policy before enabling the systemd timer.
+Keep the repository password and delete access on the NAS. The Windows clients can
+continue to use an append-only rest-server.
+
+A hodd backup does not take repository locks yet, so `restic forget --prune` must never run while a
 backup does. Prune only inside the maintenance window, with rest-server stopped, after
 confirming no backup is still running. With `no-start-after` configured, hodd refuses to
 start when the allowance reported by `check-config --task-time-limit` would reach the
@@ -247,7 +253,7 @@ window. Synchronous work in flight when `max-runtime` expires can outlast the al
 
 ## Upgrade
 
-There is no service. Replace `hodd.exe` while no backup is running, then run
+On Windows, replace `hodd.exe` while no backup is running, then run
 `check-config`.
 
 ## Testing on Windows

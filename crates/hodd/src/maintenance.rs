@@ -1,0 +1,134 @@
+//! Offline repository maintenance using stock restic on the NAS.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, ensure};
+use clap::Args as ClapArgs;
+
+use crate::{exit::Exit, protocol::tags::HODD_TAG};
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    /// Absolute path to the local restic repository on the NAS.
+    #[arg(long)]
+    repository: PathBuf,
+    /// File containing the repository password.
+    #[arg(long)]
+    password_file: PathBuf,
+    /// Stock restic executable.
+    #[arg(long, default_value = "restic")]
+    restic: PathBuf,
+    /// Minimum number of recent snapshots to keep per host and path group.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+    keep_last: u32,
+    /// Daily snapshots to keep per group.
+    #[arg(long, default_value_t = 14)]
+    keep_daily: u32,
+    /// Weekly snapshots to keep per group.
+    #[arg(long, default_value_t = 8)]
+    keep_weekly: u32,
+    /// Monthly snapshots to keep per group.
+    #[arg(long, default_value_t = 12)]
+    keep_monthly: u32,
+    /// Yearly snapshots to keep per group.
+    #[arg(long, default_value_t = 0)]
+    keep_yearly: u32,
+    /// Read and verify all pack data during integrity checks.
+    #[arg(long)]
+    read_data: bool,
+    /// Apply retention and prune. By default, preview both operations.
+    #[arg(long)]
+    apply: bool,
+}
+
+pub fn run(args: &Args) -> Result<Exit> {
+    ensure!(
+        args.repository.is_absolute() && args.repository.is_dir(),
+        "--repository must name an existing absolute local directory"
+    );
+    ensure!(
+        args.password_file.is_file(),
+        "--password-file must name an existing file"
+    );
+
+    // Serialize hodd maintenance on the directory across all steps, even when invoked
+    // through different paths. Each restic command also takes its usual repository lock.
+    let directory = File::open(&args.repository).context("open repository directory")?;
+    directory
+        .try_lock()
+        .context("lock repository directory for hodd maintenance")?;
+
+    let check = || {
+        restic(
+            args,
+            "check",
+            args.read_data.then_some("--read-data"),
+            false,
+        )
+    };
+    check().context("pre-maintenance integrity check")?;
+
+    let keep_last = args.keep_last.to_string();
+    let keep_daily = args.keep_daily.to_string();
+    let keep_weekly = args.keep_weekly.to_string();
+    let keep_monthly = args.keep_monthly.to_string();
+    let keep_yearly = args.keep_yearly.to_string();
+    restic(
+        args,
+        "forget",
+        [
+            "--tag",
+            HODD_TAG,
+            "--group-by",
+            "host,paths",
+            "--keep-last",
+            &keep_last,
+            "--keep-daily",
+            &keep_daily,
+            "--keep-weekly",
+            &keep_weekly,
+            "--keep-monthly",
+            &keep_monthly,
+            "--keep-yearly",
+            &keep_yearly,
+        ],
+        !args.apply,
+    )
+    .context("snapshot retention")?;
+
+    restic(args, "prune", [], !args.apply).context("repository prune")?;
+    if args.apply {
+        check().context("post-maintenance integrity check")?;
+    }
+
+    Ok(Exit::Ok)
+}
+
+fn restic<'a>(
+    args: &Args,
+    action: &str,
+    options: impl IntoIterator<Item = &'a str>,
+    dry_run: bool,
+) -> Result<()> {
+    let mut repository = OsString::from("local:");
+    repository.push(&args.repository);
+    let status = Command::new(&args.restic)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .arg("--no-cache")
+        .arg("--repo")
+        .arg(repository)
+        .arg("--password-file")
+        .arg(&args.password_file)
+        .arg(action)
+        .args(options)
+        .args(dry_run.then_some("--dry-run"))
+        .stdin(Stdio::null())
+        .status()
+        .with_context(|| format!("run restic {action} ({})", Path::display(&args.restic)))?;
+    ensure!(status.success(), "restic {action} exited with {status}");
+    Ok(())
+}

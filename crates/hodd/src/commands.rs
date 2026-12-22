@@ -22,6 +22,8 @@ use crate::exit::Exit;
 pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
     let verbosity = cli.verbose;
     let r = match cli.command {
+        #[cfg(target_os = "linux")]
+        Command::Maintenance(args) => crate::maintenance::run(&args),
         Command::Worker => return crate::worker::run(&seams.worker),
         Command::Backup {
             config,

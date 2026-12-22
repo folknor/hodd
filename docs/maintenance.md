@@ -1,0 +1,86 @@
+# Repository maintenance on a Linux NAS
+
+Run `hodd maintenance` on the machine that stores the repository directory. The
+command uses stock restic for retention, prune and integrity checks. Install
+restic 0.20.0, the release used by hodd's interoperability tests. Supply the
+absolute path to one repository directory, which contains restic's `config`
+file. Maintenance needs write access, including to the repository's lock
+directory, and the repository password in a file.
+
+Stop rest-server and suspend any other access to that repository for the entire
+run, including previews. Wait for all in-flight backups to exit and prevent new
+backup starts until maintenance finishes. A hodd backup that survives the
+outage can hold an index from before prune and resume with missing data. Clients
+using rest-server will lose access to all repositories it serves until the
+server restarts. Schedule the service outside backup and restore windows.
+
+## Preview and apply
+
+Stop the server with `sudo systemctl stop rest-server.service`. Run the
+following as the account with repository access. That account must also be able
+to read the supplied password file.
+
+```sh
+hodd maintenance --repository /srv/restic/repo --password-file /path/to/password
+```
+
+The command checks integrity first. If the check succeeds, it previews snapshot
+retention and shows what a prune could reclaim from the current repository, with
+all snapshots still present. Pass `--apply` to forget snapshots, prune
+unreferenced data and check integrity again. A failed step exits nonzero and
+prevents subsequent steps. If a step fails after retention or prune has begun,
+earlier changes can already be on disk. Start the server again with
+`sudo systemctl start rest-server.service` once maintenance exits.
+
+Retention considers snapshots tagged `hodd`, grouped by hostname and paths.
+The defaults keep the union of the latest 7 snapshots, 14 daily, 8 weekly and
+12 monthly snapshots in each group. Use `--keep-last`, `--keep-daily`,
+`--keep-weekly`, `--keep-monthly` and `--keep-yearly` to set counts. Zero disables
+a period, except `--keep-last` must be at least one. A partial snapshot counts
+toward retention like any other snapshot tagged `hodd`. Untagged snapshots and
+snapshots tagged only by other tools are outside the retention policy. Prune
+reclaims unused storage across the repository and accounts for all remaining
+snapshots.
+
+By default, the checks validate repository structure and pack presence.
+`--read-data` also reads and verifies every data pack during each check, which
+lengthens the maintenance window. `--restic` selects an executable when restic
+is outside the account's PATH.
+
+## Install the systemd timer
+
+The units in `systemd/` require systemd 249 or later and assume the NAS uses
+`rest-server.service` with the `rest-server` user and group. Edit the unit before
+installing if the rest-server unit name, account, repository path or binary
+paths differ. Update all references to `rest-server.service` if its name differs.
+Update both the command and `RequiresMountsFor` for a different repository path.
+Set the calendar in the timer to your usual maintenance window in the NAS time
+zone. The sample runs a preview at 04:00 on Sundays.
+
+Install the repository password as a root-owned file with mode 0600 at
+`/etc/hodd/repository-password`. systemd supplies it to the maintenance service
+as a credential. Preview manually first, then install and enable the timer.
+
+```sh
+sudo install -m 0644 systemd/hodd-maintenance.service systemd/hodd-maintenance.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hodd-maintenance.timer
+```
+
+The maintenance service stops the configured rest-server unit before starting
+restic and requests that systemd start it again on completion or failure.
+Keep other rest-server instances and direct repository access out of the window.
+Starting rest-server manually during maintenance interrupts the maintenance
+service. The service is for a rest-server instance that should be running
+between maintenance windows.
+
+To apply maintenance on the timer, first arrange for all backup clients to
+finish prior runs and bar new starts for the whole window. After reviewing the
+preview, append `--apply` to `ExecStart` in the installed service file and run
+`sudo systemctl daemon-reload`.
+
+Run the installed policy immediately with
+`sudo systemctl start hodd-maintenance.service`. Check upcoming runs with
+`systemctl list-timers hodd-maintenance.timer` and view results with
+`journalctl -u hodd-maintenance.service`. If systemd cannot bring rest-server
+back, inspect `systemctl status rest-server.service` and its journal.
