@@ -78,28 +78,63 @@ zone. The sample runs a preview at 04:00 on Sundays.
 
 Install the repository password as a root-owned file with mode 0600 at
 `/etc/hodd/repository-password`. systemd supplies it to the maintenance service
-as a credential. Preview manually first, then install and enable the timer.
+as a credential. Install the units before enabling the timer.
 
 ```sh
 sudo install -m 0644 systemd/hodd-maintenance.service systemd/hodd-maintenance.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now hodd-maintenance.timer
 ```
+
+### Several repositories in one offline window
+
+Use one service and one timer for all repositories on the same rest-server.
+The optional [drop-in](../systemd/extra-repositories.conf) extends the main
+service's `/srv/restic/repo` with `/srv/restic/repo-2` through `/srv/restic/repo-5`.
+Install a separate root-owned password file with mode 0600 for each additional
+repository, from `/etc/hodd/repo-2-password` through `/etc/hodd/repo-5-password`.
+To add more, include each path in `RequiresMountsFor` and repeat the
+`LoadCredential` and `ExecStart` pair with a unique credential name. Match the
+name after `%d/` to the name before the colon in `LoadCredential`. Each command
+uses its own password file. All commands in the unit can access all loaded
+credentials, so group only repositories under the same administration.
+
+```sh
+sudo install -Dm 0644 systemd/extra-repositories.conf /etc/systemd/system/hodd-maintenance.service.d/extra-repositories.conf
+```
+
+The `Type=oneshot` service runs the commands in order, with rest-server
+stopped throughout. The first failed command fails the unit and skips the
+remaining repositories. Changes already made persist. Separate timers for
+the same server could restart it while another repository is still pruning.
+Allow time for the combined run.
+
+### Preview and schedule
 
 The maintenance service stops the configured rest-server unit before starting
 restic and requests that systemd start it again on completion or failure.
 Keep other rest-server instances and direct repository access out of the window.
 Starting rest-server manually during maintenance interrupts the maintenance
 service. The service is for a rest-server instance that should be running
-between maintenance windows.
+between maintenance windows. After all clients have stopped, preview the
+installed configuration and review the output for each repository.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start hodd-maintenance.service
+sudo journalctl -u hodd-maintenance.service
+```
 
 To apply maintenance on the timer, first arrange for all backup clients to
 finish prior runs and bar new starts for the whole window. After reviewing the
-preview, append `--apply` to `ExecStart` in the installed service file and run
-`sudo systemctl daemon-reload`.
+preview, append `--apply` to each desired `ExecStart` in the installed service
+and drop-in. Commands without it continue to preview. Each can have its own
+retention and verification options.
 
-Run the installed policy immediately with
-`sudo systemctl start hodd-maintenance.service`. Check upcoming runs with
-`systemctl list-timers hodd-maintenance.timer` and view results with
-`journalctl -u hodd-maintenance.service`. If systemd cannot bring rest-server
-back, inspect `systemctl status rest-server.service` and its journal.
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now hodd-maintenance.timer
+```
+
+Check upcoming runs with `systemctl list-timers hodd-maintenance.timer`.
+Each hodd invocation prints its repository path in the journal before checks
+begin. If systemd cannot bring rest-server back, inspect
+`systemctl status rest-server.service` and its journal.
