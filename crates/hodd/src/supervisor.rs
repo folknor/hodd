@@ -1669,9 +1669,12 @@ impl Run<'_> {
         }
         self.worker = Worker::from(gone);
 
+        let interrupted = interrupt::requested();
+        #[cfg(windows)]
+        interrupt::trace("settle", u32::from(interrupted));
         let settled = settle(&WorkerOutcome {
             stop,
-            interrupted: interrupt::requested(),
+            interrupted,
             dry_run,
             started,
             committed: self.commit == Commit::Committed,

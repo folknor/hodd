@@ -62,6 +62,15 @@ pub fn main(binary: Binary) -> std::process::ExitCode {
         logging::Role::Owner
     };
     logging::init(cli.verbose, role);
+    #[cfg(windows)]
+    if binary == Binary::Driver
+        && matches!(
+            cli.command,
+            cli::Command::Worker | cli::Command::Backup { .. }
+        )
+    {
+        interrupt::trace_driver(role == logging::Role::Relayed);
+    }
     // Before any command does work; `hodd` itself has none and always gets the defaults.
     let code = match worker::seams::read(binary) {
         Ok(seams) => commands::dispatch(cli, seams),

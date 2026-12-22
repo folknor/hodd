@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 param(
     [Parameter(Mandatory)][string]$Exe,
-    # The hodd-test driver (test-seams build), for the worker-hang lifecycle cases only.
+    # The hodd-test driver for worker hangs and the scheduled console trace.
     [string]$DriverExe,
     [Parameter(Mandatory)][string]$LogDirectory,
     [switch]$Sql
@@ -322,6 +322,11 @@ function Test-FixtureSmoke {
 function Test-ScheduledBackstop {
     $fixture = (New-Item -ItemType Directory (Join-Path $root 'scheduled-backstop')).FullName
     $fixtureLogs = (New-Item -ItemType Directory (Join-Path $logs 'scheduled-backstop')).FullName
+    # No wrapper between Task Scheduler and the backup. A private copy of
+    # the driver opts into console event tracing in both processes.
+    $driver = Join-Path $fixture 'hodd-test.exe'
+    Copy-Item -LiteralPath $DriverExe -Destination $driver
+    $trace = (New-Item -ItemType Directory (Join-Path $fixture 'console-trace')).FullName
     $cfg = Join-Path $fixture 'backstop config.toml'
     $gate = Join-Path $fixture 'stall'
     $blocked = Join-Path $fixture 'blocked'
@@ -397,7 +402,7 @@ timeout = "15s"
 "@
         $backstopFacts = Get-E2eFacts $cfg @($source) $backstopState
         & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-            -Exe $hodd -Config $cfg -TaskName $taskName -TaskPath $taskPath
+            -Exe $driver -Config $cfg -TaskName $taskName -TaskPath $taskPath
         $registered = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
         $registered.Settings.ExecutionTimeLimit = 'PT1M'
         $eventLog = Get-WinEvent -ListLog $channel
@@ -422,14 +427,20 @@ timeout = "15s"
             Start-Sleep -Milliseconds 250
         } while ((Get-Date) -lt $first.AddSeconds(50))
         if (-not (Test-Path -LiteralPath $blocked)) { throw 'Worker did not reach the stalled REST request' }
-        $parents = @(Get-CimInstance Win32_Process -Filter "Name = 'hodd.exe'" |
-            Where-Object { $_.ExecutablePath -eq $hodd -and $_.CommandLine -like "*$cfg*" })
+        $parents = @(Get-CimInstance Win32_Process -Filter "Name = 'hodd-test.exe'" |
+            Where-Object { $_.ExecutablePath -eq $driver -and $_.CommandLine -like "*$cfg*" })
         if ($parents.Count -ne 1) { throw 'Expected one scheduled hodd supervisor' }
         $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($parents[0].ProcessId)" |
-            Where-Object { $_.ExecutablePath -eq $hodd -and $_.CommandLine -match '\sworker$' })
+            Where-Object { $_.ExecutablePath -eq $driver -and $_.CommandLine -match '\sworker$' })
         if ($children.Count -ne 1) { throw 'Expected one worker under the scheduled supervisor' }
         $supervisor = Get-Process -Id $parents[0].ProcessId
         $worker = Get-Process -Id $children[0].ProcessId
+        # Retain process handles so Windows keeps the exit codes available.
+        foreach ($process in $supervisor, $worker) {
+            $null = $process.Handle
+            $file = Join-Path $trace "$($process.Id).txt"
+            if (!(Get-Content -LiteralPath $file)) { throw "No console observer for $($process.Id)" }
+        }
         Write-Host "Observed scheduled supervisor $($supervisor.Id) and stalled worker $($worker.Id)"
         $ended = Wait-ScheduledTaskRun $before ($second.AddSeconds(-35))
         if ($ended.LastTaskResult -eq 0) { throw 'Expected the scheduler to stop the stalled run' }
@@ -443,6 +454,13 @@ timeout = "15s"
         $timedOut = @($taskEvents | Where-Object Id -eq 329).Count -gt 0
         if (-not $supervisor.WaitForExit(5000) -or -not $worker.WaitForExit(5000)) {
             throw 'Supervisor or worker survived the scheduler timeout'
+        }
+        foreach ($process in $supervisor, $worker) {
+            $file = Join-Path $trace "$($process.Id).txt"
+            $exit = '0x{0:x8}' -f $process.ExitCode
+            $time = $process.ExitTime.ToUniversalTime().ToString('o')
+            Add-Content -LiteralPath $file -Value "$time exit $exit"
+            Get-Content -LiteralPath $file | ForEach-Object { Write-Host "PID $($process.Id) $_" }
         }
         # The scheduler first tries a graceful stop, so hodd may or may not publish the
         # stalled run's outcome before it ends. Either way that run never committed.
@@ -498,6 +516,7 @@ timeout = "15s"
             $eventLog.IsEnabled = $false
             $eventLog.SaveChanges()
         }
+        Copy-Item -LiteralPath $trace -Destination $fixtureLogs -Recurse
         if ($backstopFacts) {
             foreach ($path in $backstopFacts.state.status_file, $backstopFacts.state.runs, $backstopFacts.state.journal) {
                 if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $fixtureLogs -Recurse }
