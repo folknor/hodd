@@ -79,26 +79,36 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
 
     for (time, tag, host, contents) in [
         (
-            "2026-01-01 00:00:00",
+            "2025-11-01 00:00:00",
             MAINTENANCE_TAG,
             "primary",
-            "old backup",
+            Some("old backup"),
         ),
         (
             "2026-01-02 00:00:00",
             MAINTENANCE_TAG,
             "primary",
-            "new backup",
+            Some("new backup"),
         ),
-        ("2026-01-03 00:00:00", "manual", "primary", "manual backup"),
+        ("2026-01-03 00:00:00", MAINTENANCE_TAG, "primary", None),
+        (
+            "2026-01-03 00:00:00",
+            "manual",
+            "primary",
+            Some("manual backup"),
+        ),
         (
             "2026-01-01 00:00:00",
             MAINTENANCE_TAG,
             "secondary",
-            "secondary backup",
+            Some("secondary backup"),
         ),
     ] {
-        fs::write(&file, contents)?;
+        if let Some(contents) = contents {
+            fs::write(&file, contents)?;
+        } else {
+            fs::remove_file(&file)?;
+        }
         restic.run(&[
             "backup",
             "--host",
@@ -111,9 +121,24 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
         ])?;
     }
     let all = snapshot_ids(&restic)?;
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 5);
+    let count_only = restic.run(&[
+        "forget",
+        "--dry-run",
+        "--tag",
+        MAINTENANCE_TAG,
+        "--keep-last",
+        "1",
+    ])?;
+    let count_only = String::from_utf8(count_only.stdout)?;
+    assert!(count_only.contains("remove 2 snapshots"), "{count_only}");
+
     let report = require_success(maintain(&repo, &password, &[])?)?;
+    assert!(report.contains("all snapshots within 30d"), "{report}");
     assert!(report.contains("remove 1 snapshots"), "{report}");
+    let report = require_success(maintain(&repo, &password, &["--keep-within", "3m7d"])?)?;
+    assert!(report.contains("all snapshots within 3m7d"), "{report}");
+    assert!(!report.contains("remove "), "{report}");
     assert_eq!(snapshot_ids(&restic)?, all);
 
     let mut pack = None;
@@ -139,7 +164,7 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
     require_success(maintain(&repo, &password, &["--apply", "--read-data"])?)?;
     let snapshots: Vec<Value> =
         serde_json::from_slice(&restic.run(&["snapshots", "--json"])?.stdout)?;
-    assert_eq!(snapshots.len(), 3);
+    assert_eq!(snapshots.len(), 4);
     assert!(
         snapshots
             .iter()
@@ -150,22 +175,56 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
             .iter()
             .any(|snapshot| snapshot["hostname"] == "secondary")
     );
-    let newest = snapshots
+    let recent = snapshots
         .iter()
         .find(|snapshot| {
-            snapshot["hostname"] == "primary" && snapshot["tags"][0] == MAINTENANCE_TAG
+            snapshot["hostname"] == "primary"
+                && snapshot["tags"][0] == MAINTENANCE_TAG
+                && snapshot["time"]
+                    .as_str()
+                    .is_some_and(|time| time.starts_with("2026-01-02"))
         })
-        .context("newest hodd snapshot")?;
+        .context("genuine recent snapshot retained alongside the newer empty snapshot")?;
     let target = dir.path().join("restore");
     restic.run(&[
         "restore",
-        newest["id"].as_str().context("snapshot ID")?,
+        recent["id"].as_str().context("snapshot ID")?,
         "--target",
         target.to_str().context("UTF-8 restore target")?,
     ])?;
     let absolute_file = file.canonicalize()?;
     let restored = target.join(absolute_file.strip_prefix("/")?);
     assert_eq!(fs::read_to_string(restored)?, "new backup");
+    Ok(())
+}
+
+#[test]
+fn maintenance_rejects_invalid_keep_within() -> Result<()> {
+    let dir = TestDir::new()?;
+    let password = dir.path().join("password");
+    for invalid in [
+        "",
+        "0d",
+        "-1d",
+        "1d-1h",
+        "30",
+        "1w",
+        "1d2d",
+        "1d0h",
+        "65536h",
+        "2147483647d",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .args(["maintenance", "--repository"])
+            .arg(dir.path())
+            .arg("--password-file")
+            .arg(&password)
+            .arg(format!("--keep-within={invalid}"))
+            .arg("--apply")
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "accepted {invalid:?}");
+        assert!(String::from_utf8(output.stderr)?.contains("--keep-within"));
+    }
     Ok(())
 }
 

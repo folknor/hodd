@@ -21,6 +21,9 @@ pub struct Args {
     /// Stock restic executable.
     #[arg(long, default_value = "restic")]
     restic: PathBuf,
+    /// Keep snapshots within this duration of the newest non-future snapshot per group (e.g. 1m7d).
+    #[arg(long, default_value = "30d", value_parser = parse_keep_within)]
+    keep_within: String,
     /// Minimum number of recent snapshots to keep per host and path group.
     #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
     keep_last: u32,
@@ -44,7 +47,38 @@ pub struct Args {
     apply: bool,
 }
 
+fn parse_keep_within(value: &str) -> Result<String, &'static str> {
+    const INVALID: &str =
+        "use a positive duration with distinct y, m, d or h units and counts of 1 to 65535";
+    let mut seen = [false; 4];
+    if value.is_empty() {
+        return Err(INVALID);
+    }
+    for component in value
+        .as_bytes()
+        .split_inclusive(|byte| !byte.is_ascii_digit())
+    {
+        let (&unit, count) = component.split_last().ok_or(INVALID)?;
+        let index = match unit {
+            b'y' => 0,
+            b'm' => 1,
+            b'd' => 2,
+            b'h' => 3,
+            _ => return Err(INVALID),
+        };
+        let count = std::str::from_utf8(count)
+            .ok()
+            .and_then(|count| count.parse::<u16>().ok());
+        if seen[index] || !matches!(count, Some(1..)) {
+            return Err(INVALID);
+        }
+        seen[index] = true;
+    }
+    Ok(value.to_owned())
+}
+
 pub fn run(args: &Args) -> Result<Exit> {
+    log::info!("Starting maintenance of {}", args.repository.display());
     ensure!(
         args.repository.is_absolute() && args.repository.is_dir(),
         "--repository must name an existing absolute local directory"
@@ -84,6 +118,8 @@ pub fn run(args: &Args) -> Result<Exit> {
             HODD_TAG,
             "--group-by",
             "host,paths",
+            "--keep-within",
+            &args.keep_within,
             "--keep-last",
             &keep_last,
             "--keep-daily",

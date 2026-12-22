@@ -32,15 +32,34 @@ prevents subsequent steps. If a step fails after retention or prune has begun,
 earlier changes can already be on disk. Start the server again with
 `sudo systemctl start rest-server.service` once maintenance exits.
 
+## Retention on an append-only server
+
 Retention considers snapshots tagged `hodd`, grouped by hostname and paths.
-The defaults keep the union of the latest 7 snapshots, 14 daily, 8 weekly and
-12 monthly snapshots in each group. Use `--keep-last`, `--keep-daily`,
+By default, hodd keeps every snapshot within 30 days of the newest non-future
+snapshot in each group. Restic keeps future-dated snapshots outside this
+calculation. The defaults also keep the latest 7 snapshots, 14 daily, 8 weekly
+and 12 monthly snapshots. A snapshot matching any rule survives. Use
+`--keep-last`, `--keep-daily`,
 `--keep-weekly`, `--keep-monthly` and `--keep-yearly` to set counts. Zero disables
 a period, except `--keep-last` must be at least one. A partial snapshot counts
 toward retention like any other snapshot tagged `hodd`. Untagged snapshots and
 snapshots tagged only by other tools are outside the retention policy. Prune
 reclaims unused storage across the repository and accounts for all remaining
 snapshots.
+
+The time window is mandatory. Set `--keep-within` to a positive restic duration
+such as `30d` (default) or `1m7d` (one month and seven days). Units are years
+(`y`), months (`m`), days (`d`) and hours (`h`).
+
+An append-only client can still add bogus snapshots that displace good ones
+under count or calendar rules. Keeping every snapshot in the window gives
+you time to detect that before maintenance deletes the good copies. Older
+snapshots remain at risk. Restic measures the window from snapshot timestamps.
+Check the NAS clock, investigate unexpected timestamps or spikes in snapshot
+counts and suspend automatic deletion if a client may be compromised. See
+[restic's guidance for append-only mode](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode).
+
+## Integrity checks
 
 By default, the checks validate repository structure and pack presence.
 `--read-data` also reads and verifies every data pack during each check, which
