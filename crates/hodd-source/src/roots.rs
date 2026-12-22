@@ -1,6 +1,6 @@
 //! Source roots: parsing, on-disk casing and overlap rejection.
 //!
-//! Windows-shaped roots (`C:\`, `D:\Shares\Timpex`) go through hodd-vss's `path::parse`
+//! Windows-shaped roots (`C:\`, `D:\Shares\Data`) go through hodd-vss's `path::parse`
 //! (rejects relative, UNC, ADS, DOS device names; drive letter upper-cased, other
 //! components exact) on Windows. Off Windows only absolute Unix paths are accepted, so the
 //! walker can be tested on Linux; a Windows-shaped root there would be a relative file
@@ -523,8 +523,8 @@ mod tests {
 
     #[test]
     fn windows_grammar_normalizes_drive_letter() -> anyhow::Result<()> {
-        let roots = win(&[r"d:\Shares\Timpex"])?;
-        assert_eq!(roots.as_paths(), [PathBuf::from(r"D:\Shares\Timpex")]);
+        let roots = win(&[r"d:\Shares\Data"])?;
+        assert_eq!(roots.as_paths(), [PathBuf::from(r"D:\Shares\Data")]);
         Ok(())
     }
 
@@ -817,7 +817,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn unix_hosts_refuse_windows_shaped_roots() {
-        for windows in [r"C:\", r"C:\data", r"D:\Shares\Timpex"] {
+        for windows in [r"C:\", r"C:\data", r"D:\Shares\Data"] {
             assert!(
                 matches!(
                     parse_roots(&[windows]),

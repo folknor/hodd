@@ -1236,9 +1236,9 @@ mod tests {
         let s = set(&["pst", "sql-data"], &[])?;
         assert!(hit(&s, r"C:\a.pst"));
         assert!(hit(&s, r"C:\Users\x\Documents\Outlook\Mail.PST"));
-        assert!(hit(&s, r"D:\SQL\Data\Timpex.mdf"));
-        assert!(hit(&s, r"D:\SQL\Log\Timpex_log.LDF"));
-        assert!(!hit(&s, r"D:\HoddStage\sql\Timpex.bak"));
+        assert!(hit(&s, r"D:\SQL\Data\Data.mdf"));
+        assert!(hit(&s, r"D:\SQL\Log\Data_log.LDF"));
+        assert!(!hit(&s, r"D:\HoddStage\sql\Data.bak"));
         Ok(())
     }
 
@@ -1281,11 +1281,11 @@ mod tests {
 
     #[test]
     fn user_globs_absolute_and_relative() -> anyhow::Result<()> {
-        let s = set(&[], &[r"D:\Timpex\Temp\**", r"D:\Timpex\Temp", "*.tmp"])?;
-        assert!(hit(&s, r"D:\Timpex\Temp"));
-        assert!(hit(&s, r"d:\timpex\temp\a\b"));
+        let s = set(&[], &[r"D:\Data\Temp\**", r"D:\Data\Temp", "*.tmp"])?;
+        assert!(hit(&s, r"D:\Data\Temp"));
+        assert!(hit(&s, r"d:\data\temp\a\b"));
         assert!(hit(&s, r"C:\x\y.TMP"));
-        assert!(!hit(&s, r"C:\Timpex\Temp"));
+        assert!(!hit(&s, r"C:\Data\Temp"));
         Ok(())
     }
 
@@ -1335,7 +1335,7 @@ mod tests {
 
     #[test]
     fn user_globs_reject_a_literal_trailing_separator() -> anyhow::Result<()> {
-        for pattern in [r"D:\Timpex\Temp\", "D:/Timpex/Temp/", "Temp/"] {
+        for pattern in [r"D:\Data\Temp\", "D:/Data/Temp/", "Temp/"] {
             let Err(error) = set(&[], &[pattern]) else {
                 anyhow::bail!("accepted trailing separator in {pattern:?}");
             };
@@ -1345,8 +1345,8 @@ mod tests {
                     .contains("remove the trailing path separator")
             );
         }
-        assert!(hit(&set(&[], &[r"D:\Timpex\Temp"])?, r"D:\Timpex\Temp"));
-        assert!(hit(&set(&[], &["**/"])?, r"D:\Timpex\Temp"));
+        assert!(hit(&set(&[], &[r"D:\Data\Temp"])?, r"D:\Data\Temp"));
+        assert!(hit(&set(&[], &["**/"])?, r"D:\Data\Temp"));
         Ok(())
     }
 

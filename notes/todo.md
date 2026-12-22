@@ -36,10 +36,9 @@ history or log chain.
 
 ## Linux-side, can be done now
 
-- Freshness check for speilegg: read each host's newest snapshot raw
-  (`restic cat snapshot`), require `summary` present with `error_count` absent or 0, the
-  `hodd-run` tag, and the expected artifacts in the tree (`restic ls`). For
-  `scripts/check.sh` in mgmt.
+- Check backup freshness on the NAS. Read each host's newest snapshot with
+  `restic cat snapshot`. Require a `summary` with `error_count` absent or zero,
+  the `hodd-run` tag and the expected artifacts in the tree (`restic ls`).
 
 ## Dependency removal queue
 
@@ -141,6 +140,6 @@ Open laterals:
 - Alternate data streams: restic's format has no place for them.
 - Daily full `COPY_ONLY` SQL backups vs. differentials, given the uplink.
 - wbadmin target volume on each DC.
-- Maintenance window times on speilegg.
-- Whether `hodd init` should exist, or repositories are created with restic from
-  plantasjen only.
+- When should the NAS maintenance window run?
+- Should we keep `hodd init` or create repositories only with restic from a
+  dedicated administration host?

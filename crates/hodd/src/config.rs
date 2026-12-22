@@ -966,7 +966,7 @@ mod tests {
             r"C:\"
         };
         (b) => {
-            r"D:\Shares\Timpex"
+            r"D:\Shares\Data"
         };
         (under_a) => {
             r"C:\Users"
@@ -981,7 +981,7 @@ mod tests {
             "/data"
         };
         (b) => {
-            "/srv/timpex"
+            "/srv/data"
         };
         (under_a) => {
             "/data/users"
@@ -1000,7 +1000,7 @@ mod tests {
 version = 1
 
 [repository]
-url = "rest:https://speilegg.example.ts.net:8000/db/"
+url = "rest:https://nas.example.ts.net:8000/db/"
 password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
 password-format = "dpapi"
 host = "db"
@@ -1022,7 +1022,7 @@ tags = ["site"]
 
 [exclude]
 presets = ["windows-system", "user-caches", "onedrive", "pst", "sql-data"]
-globs = ['D:\Timpex\Temp\**']
+globs = ['D:\Shares\Data\Temp\**']
 if-present = [".nobackup"]
 larger-than = "50GiB"
 
@@ -1031,7 +1031,7 @@ name = "sql-copy-only"
 when = "before-snapshot"
 command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
            '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1',
-           '-Instance', '.', '-Stage', 'D:\Shares\Timpex\HoddStage\sql']
+           '-Instance', '.', '-Stage', 'D:\Shares\Data\HoddStage\sql']
 timeout = "1h"
 on-failure = "abort"
 manifest = true
@@ -1125,7 +1125,7 @@ event-log = true
             "rest:ftp://example.test/db",
             "rest:https://%FF:password-marker@example.test/db",
         ] {
-            let text = EXAMPLE.replace("rest:https://speilegg.example.ts.net:8000/db/", url);
+            let text = EXAMPLE.replace("rest:https://nas.example.ts.net:8000/db/", url);
             std::fs::write(&path, &text)?;
             let full = Config::parse(&text, &path).expect_err("invalid config URL");
             let snapshot =
@@ -1167,10 +1167,7 @@ event-log = true
         assert_eq!(http_connect_timeout, Some(Duration::from_secs(2)));
         assert_eq!(retry, 0);
 
-        let local = EXAMPLE.replace(
-            "rest:https://speilegg.example.ts.net:8000/db/",
-            "local:repo",
-        );
+        let local = EXAMPLE.replace("rest:https://nas.example.ts.net:8000/db/", "local:repo");
         for (config, key) in [(EXAMPLE, "timout"), (&local, "timeout")] {
             let text = format!("{config}\n[repository.options]\n{key} = '10s'\n");
             let Err(error) = Config::parse(&text, path) else {
@@ -1522,7 +1519,7 @@ password-file = "PASSWORD"
             &production,
             source,
             output,
-            &profile("rest:https://speilegg.example.ts.net:8000/smoke/"),
+            &profile("rest:https://nas.example.ts.net:8000/smoke/"),
         )?;
         let derived = Config::parse(&text, output)?;
         let original = Config::parse(&production, source)?;
@@ -1564,7 +1561,7 @@ password-file = "PASSWORD"
             &TestProfile {
                 paths: vec![root!(fixture).into()],
                 vss: Some(VssMode::Off),
-                ..profile("rest:https://speilegg.example.ts.net:8000/smoke/")
+                ..profile("rest:https://nas.example.ts.net:8000/smoke/")
             },
         )?;
         let small = Config::parse(&small, output)?;
@@ -1580,9 +1577,9 @@ password-file = "PASSWORD"
         let source = Path::new("prod/hodd.toml");
         let output = Path::new("smoke/run/smoke.toml");
         for url in [
-            "rest:https://speilegg.example.ts.net:8000/db/",
-            "rest:https://SPEILEGG.example.ts.net:8000/db",
-            "rest:https://user:pw@speilegg.example.ts.net:8000/db/?x=1",
+            "rest:https://nas.example.ts.net:8000/db/",
+            "rest:https://NAS.example.ts.net:8000/db",
+            "rest:https://user:pw@nas.example.ts.net:8000/db/?x=1",
         ] {
             let Err(error) = derive_test_config(EXAMPLE, source, output, &profile(url)) else {
                 panic!("derived a test config for the production endpoint {url}");
@@ -1591,18 +1588,15 @@ password-file = "PASSWORD"
         }
         // Another port or path is another endpoint.
         for url in [
-            "rest:https://speilegg.example.ts.net:8001/db/",
-            "rest:https://speilegg.example.ts.net:8000/db//",
+            "rest:https://nas.example.ts.net:8001/db/",
+            "rest:https://nas.example.ts.net:8000/db//",
         ] {
             assert!(
                 derive_test_config(EXAMPLE, source, output, &profile(url)).is_ok(),
                 "{url}"
             );
         }
-        let local = EXAMPLE.replace(
-            "rest:https://speilegg.example.ts.net:8000/db/",
-            "local:repo",
-        );
+        let local = EXAMPLE.replace("rest:https://nas.example.ts.net:8000/db/", "local:repo");
         assert!(
             derive_test_config(&local, source, output, &profile("local:../../prod/repo")).is_err()
         );

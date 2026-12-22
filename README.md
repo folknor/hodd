@@ -27,13 +27,13 @@ On each server (PowerShell 7.2 or later):
 version = 1                      # config format; a hodd that changes it refuses old files
 
 [repository]
-url = "rest:https://speilegg.example.ts.net:8000/db/"   # one repository per server
+url = "rest:https://nas.example.ts.net:8000/db/"   # one repository per server
 password-file = 'C:\ProgramData\hodd\repo-password.dpapi'
 password-format = "dpapi"
 host = "db"                      # snapshot host name; pick one and never change it
 
 [backup]
-paths = ['C:\', 'D:\Shares\Timpex']
+paths = ['C:\', 'D:\Shares\Data']
 vss = "required"                 # required | preferred | off
 vss-writers = "strict"           # strict | lenient | ["SqlServerWriter", ...]
 max-runtime = "6h"
@@ -41,7 +41,7 @@ no-start-after = "04:00-07:00"   # the prune window; see Maintenance
 
 [exclude]
 presets = ["windows-system", "user-caches", "onedrive", "pst", "sql-data"]
-globs = ['D:\Timpex\Temp\**']
+globs = ['D:\Shares\Data\Temp\**']
 if-present = [".nobackup"]
 larger-than = "50GiB"
 
@@ -50,7 +50,7 @@ name = "sql-copy-only"
 when = "before-snapshot"
 command = ['C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-NonInteractive',
            '-File', 'C:\ProgramData\hodd\hooks\sql-backup.ps1',
-           '-Instance', '.', '-Stage', 'D:\Shares\Timpex\HoddStage\sql']
+           '-Instance', '.', '-Stage', 'D:\Shares\Data\HoddStage\sql']
 timeout = "1h"
 on-failure = "abort"
 manifest = true
@@ -63,7 +63,7 @@ event-log = true
 A backup path that is itself a symlink, junction or volume mount is not followed: the run
 records it as an error, so configure the target path instead. A user glob may not end in a
 path separator: to exclude a directory and everything under it, write the TOML string
-`'D:\Timpex\Temp'`, without the final backslash of `'D:\Timpex\Temp\'`. Glob wildcards
+`'D:\Shares\Data\Temp'`, without the final backslash of `'D:\Shares\Data\Temp\'`. Glob wildcards
 count encoded bytes, not characters. A Windows filename holding a lone surrogate keeps
 its WTF-8 bytes during matching. `larger-than` excludes files strictly larger than the
 limit, so `larger-than = 0` excludes every non-empty file below a backup path. Excludes
@@ -228,7 +228,7 @@ send the refusal event described above when `event-log` is enabled.
 With stock restic, from any machine that can reach the repository:
 
 ```bash
-export RESTIC_REPOSITORY=rest:https://speilegg.example.ts.net:8000/db/
+export RESTIC_REPOSITORY=rest:https://nas.example.ts.net:8000/db/
 export RESTIC_PASSWORD_FILE=~/db.pw
 restic snapshots
 restic ls latest
