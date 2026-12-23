@@ -9,6 +9,19 @@ if_exists = "scripts/source-identity.sh"
 [test]
 debug = true
 
+# Every feature of the workspace: brokkr has no "all", so a new feature must be added here.
+# nextest runs each test in its own process, many at a time.
+[[check]]
+name = "default"
+features = [
+    "hodd/test-seams",
+    "hodd-vss/fault-injection",
+    "hodd-vss/serde",
+    "hodd-repo/bench-harness",
+    "hodd-repo/verify-pipelines",
+]
+harness = "nextest"
+
 [bin]
 # Dev profile for `brokkr run`, so it builds quickly.
 debug = true

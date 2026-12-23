@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
@@ -65,8 +65,19 @@ fn snapshot_ids(restic: &Restic) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-#[test]
-fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
+/// A stock restic repository with five snapshots of `file`. The tests that use it are apart
+/// so they run side by side: together they come close to the limit for one test.
+struct Fixture {
+    dir: TestDir,
+    repo: PathBuf,
+    password: PathBuf,
+    file: PathBuf,
+    restic: Restic,
+    /// Every snapshot ID, sorted.
+    all: Vec<String>,
+}
+
+fn five_snapshots() -> Result<Fixture> {
     let dir = TestDir::new()?;
     let repo = dir.path().join("repo");
     let password = dir.path().join("password");
@@ -122,6 +133,26 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
     }
     let all = snapshot_ids(&restic)?;
     assert_eq!(all.len(), 5);
+    Ok(Fixture {
+        dir,
+        repo,
+        password,
+        file,
+        restic,
+        all,
+    })
+}
+
+#[test]
+fn maintenance_reports_retention_without_applying_it() -> Result<()> {
+    let Fixture {
+        dir: _dir,
+        repo,
+        password,
+        restic,
+        all,
+        ..
+    } = five_snapshots()?;
     let count_only = restic.run(&[
         "forget",
         "--dry-run",
@@ -140,7 +171,19 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
     assert!(report.contains("all snapshots within 3m7d"), "{report}");
     assert!(!report.contains("remove "), "{report}");
     assert_eq!(snapshot_ids(&restic)?, all);
+    Ok(())
+}
 
+#[test]
+fn maintenance_stops_at_a_missing_pack() -> Result<()> {
+    let Fixture {
+        dir,
+        repo,
+        password,
+        restic,
+        all,
+        ..
+    } = five_snapshots()?;
     let mut pack = None;
     for shard in fs::read_dir(repo.join(FileType::Pack.dirname()))? {
         if let Some(entry) = fs::read_dir(shard?.path())?.next() {
@@ -159,8 +202,22 @@ fn maintenance_checks_retention_and_prune_with_stock_restic() -> Result<()> {
         "{stderr}"
     );
     assert_eq!(snapshot_ids(&restic)?, all);
+    // With the pack back, the same repository passes.
     fs::rename(&parked, &pack)?;
+    let _ = require_success(maintain(&repo, &password, &["--apply"])?)?;
+    Ok(())
+}
 
+#[test]
+fn maintenance_applies_retention_and_stock_restic_restores() -> Result<()> {
+    let Fixture {
+        dir,
+        repo,
+        password,
+        file,
+        restic,
+        ..
+    } = five_snapshots()?;
     require_success(maintain(&repo, &password, &["--apply", "--read-data"])?)?;
     let snapshots: Vec<Value> =
         serde_json::from_slice(&restic.run(&["snapshots", "--json"])?.stdout)?;
