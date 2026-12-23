@@ -22,6 +22,8 @@ mod hooks;
 #[cfg(any(windows, test))]
 mod image;
 mod interrupt;
+#[cfg(target_os = "linux")]
+mod iso;
 mod journal;
 mod lock;
 mod logging;

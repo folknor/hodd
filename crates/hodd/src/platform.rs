@@ -447,8 +447,138 @@ pub(crate) fn reset_retry_wake() -> io::Result<()> {
     Ok(())
 }
 
+/// The child of [`run_graceful`], or 0. Whoever swaps the pid out owns its one SIGTERM.
+#[cfg(target_os = "linux")]
+static GRACEFUL_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn terminate_graceful_child() {
+    let pid = GRACEFUL_CHILD.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: plain syscall. The pid is withdrawn before its process is reaped.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+}
+
+/// Blocks or unblocks SIGINT and SIGTERM on this thread. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn mask_interrupts(how: libc::c_int) -> io::Result<()> {
+    // SAFETY: the set is initialized before use, and the old mask is not requested.
+    let error = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGINT);
+        libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::pthread_sigmask(how, &raw const set, std::ptr::null_mut())
+    };
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(error))
+    }
+}
+
+/// Runs a program that cleans up after itself on SIGTERM, and waits for it without limit.
+/// An interrupt sends its leader exactly one SIGTERM: a second can cut a shell's exit
+/// trap short. The child leads its own process group so a terminal's Ctrl-C reaches only
+/// hodd, and has no stdin because a background group cannot read the terminal.
+///
+/// The signal handler does the forwarding, so a repeated interrupt that hard-stops hodd
+/// still leaves the child told to finish. Cleanup of the child's descendants is its own
+/// job. Requires the interrupt handler and a process whose only thread is the caller:
+/// another thread could take a signal while this one has them blocked.
+#[cfg(target_os = "linux")]
+pub fn run_graceful(cmd: &mut Command) -> io::Result<ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+
+    cmd.process_group(0).stdin(std::process::Stdio::null());
+    // The child inherits the blocked mask. Drop hodd's handler before unblocking, so a
+    // signal in between ends the child instead of running that handler in it.
+    // SAFETY: the closure only makes async-signal-safe calls and does not allocate.
+    unsafe {
+        cmd.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            mask_interrupts(libc::SIG_UNBLOCK)
+        });
+    }
+    // An inherited SIG_IGN would let the kernel reap the child by itself, which loses its
+    // status and frees the published pid for reuse.
+    // SAFETY: plain syscall installing the default disposition.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    // An interrupt from here on is delivered once the pid is published.
+    mask_interrupts(libc::SIG_BLOCK)?;
+    let spawned = if interrupt::requested() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        cmd.spawn()
+    };
+    if let Ok(child) = &spawned {
+        GRACEFUL_CHILD.store(child.id().cast_signed(), Ordering::SeqCst);
+    }
+    let unmasked = mask_interrupts(libc::SIG_UNBLOCK);
+    if unmasked.is_err() {
+        terminate_graceful_child();
+    }
+    let mut child = spawned?;
+    let observed = wait_unreaped(&child);
+    // Without a confirmed exit the child may still run, and the pid cannot stay published
+    // through the reaping wait. Stop it now. ECHILD means the pid is no longer ours.
+    if observed
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error() != Some(libc::ECHILD))
+    {
+        terminate_graceful_child();
+    }
+    // Withdraw the pid while it still names this child.
+    _ = GRACEFUL_CHILD.compare_exchange(
+        child.id().cast_signed(),
+        0,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    let status = child.wait()?;
+    observed?;
+    unmasked?;
+    Ok(status)
+}
+
+/// Blocks until the child exits, leaving it unreaped.
+#[cfg(target_os = "linux")]
+fn wait_unreaped(child: &Child) -> io::Result<()> {
+    loop {
+        // SAFETY: zeroed siginfo is a valid out-buffer.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: valid pointer; WNOWAIT leaves the child waitable for std.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                libc::id_t::from(child.id()),
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// The Linux signal handler may call this after the wakes have been initialized.
 pub(crate) fn notify_interrupt() {
+    #[cfg(target_os = "linux")]
+    terminate_graceful_child();
     if let Some(wake) = INTERRUPT_WAKE.get() {
         wake.notify();
     }

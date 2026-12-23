@@ -29,6 +29,9 @@ pub enum Command {
     /// Check a local repository, preview retention and prune, or apply them offline.
     #[cfg(target_os = "linux")]
     Maintenance(crate::maintenance::Args),
+    /// Build a bootable Linux recovery ISO with an embedded full backup.
+    #[cfg(target_os = "linux")]
+    Iso(crate::iso::Args),
     /// Image C: locally, capture a WIM to a share or build a VHDX from a WIM.
     #[cfg(any(windows, test))]
     Image(crate::image::Args),

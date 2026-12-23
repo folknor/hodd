@@ -251,6 +251,14 @@ restic restore latest --target /restore --include '/C/Users/x/Documents'
 
 restic shows Windows paths as `/C/...`.
 
+## Bootable Linux recovery ISO
+
+On Linux, run `sudo hodd iso --output /mnt/backup/server.iso` for a standalone
+recovery system and full file backup on one disc image. This uses ReaR and
+xorriso independently of the restic repository. Read the
+[Linux recovery guide](docs/linux-iso.md) before capture and test recovery on
+an isolated machine.
+
 ## Bootable Windows image
 
 For a standalone copy of the Windows OS volume, run

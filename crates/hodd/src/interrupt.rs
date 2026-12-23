@@ -76,12 +76,13 @@ pub fn close_deadline() -> Option<Instant> {
 }
 
 // Command dispatch owns one interruptible operation at a time.
-pub fn install() {
+/// Returns whether the handler is in place. A failure is logged here.
+pub fn install() -> bool {
     let mut registration = REGISTRATION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if registration.is_some() {
-        return;
+        return true;
     }
     match platform::init_interrupt_wake().and_then(|()| {
         #[cfg(windows)]
@@ -98,6 +99,7 @@ pub fn install() {
             log::warn!("could not install the interrupt handler: {err}");
         }
     }
+    registration.is_some()
 }
 
 /// Ends the interruptible operation and returns whether an interrupt was recorded.
@@ -180,7 +182,12 @@ impl Registration {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = handler as libc::sighandler_t;
             action.sa_flags = libc::SA_RESTART;
-            if libc::sigemptyset(&raw mut action.sa_mask) != 0 {
+            // Block both signals during either handler. The first request must finish
+            // notifying a graceful child before a repeat can end the process.
+            if libc::sigemptyset(&raw mut action.sa_mask) != 0
+                || libc::sigaddset(&raw mut action.sa_mask, libc::SIGINT) != 0
+                || libc::sigaddset(&raw mut action.sa_mask, libc::SIGTERM) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             for sig in [libc::SIGINT, libc::SIGTERM] {

@@ -24,6 +24,8 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
     let r = match cli.command {
         #[cfg(target_os = "linux")]
         Command::Maintenance(args) => crate::maintenance::run(&args),
+        #[cfg(target_os = "linux")]
+        Command::Iso(args) => crate::iso::run(&args.output),
         #[cfg(any(windows, test))]
         Command::Image(args) => crate::image::run(&args, &seams.vss),
         Command::Worker => return crate::worker::run(&seams.worker),
