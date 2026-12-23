@@ -40,11 +40,12 @@ serde_json = { version = "1.0.149", features = ["raw_value"] }
 toml = "1.0.3"
 base64 = "0.23.1"
 anyhow = "1.0.101"
-# `rustls-no-provider` + an explicitly installed graviola provider: reqwest's `rustls` feature
-# means aws-lc-rs, whose build script needs a C toolchain with Windows headers for the target
-# and breaks the windows-msvc lint sweep. Graviola compiles no C.
-reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "rustls-no-provider"] }
-rustls-graviola = "0.4.6"
+# No default features: `gzip` would decode bodies behind hodd's back, and TLS comes from
+# straumr-tls, which compiles no C (a C toolchain with Windows headers would break the
+# windows-msvc lint sweep) and needs no particular CPU features, which VM hosts can hide.
+ureq = { version = "3.6", default-features = false }
+straumr-tls = { version = "0.0.1", default-features = false, features = ["ureq", "system-trust"] }
+url = "2"
 bytes = "1"
 hodd-test-fixture = { path = "crates/hodd-test-fixture" }
 libc = "0.2"

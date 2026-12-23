@@ -31,6 +31,8 @@ mod linux {
     };
     use hodd_test_fixture::interop::{self, Restic};
     use serde_json::Value;
+    use ureq::Agent;
+    use ureq::http::StatusCode;
 
     struct Server {
         child: Child,
@@ -45,11 +47,25 @@ mod linux {
     }
 
     fn start_server(data: &Path) -> Result<(Server, String)> {
+        start_server_with("http", data, &[])
+    }
+
+    /// A file of the loopback TLS server: `ca.pem`, the `server.pem` and `server-key.pem` it
+    /// issued for 127.0.0.1, and an unrelated `other-ca.pem`. The CA keys were discarded.
+    fn tls_fixture(name: &str) -> String {
+        format!(
+            "{}/tests/fixtures/rest-tls/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn start_server_with(scheme: &str, data: &Path, args: &[&str]) -> Result<(Server, String)> {
         let log_dir = hodd_test_fixture::TestDir::new()?;
         let log = log_dir.path().join("rest-server.log");
         let child = Command::new(interop::rest_server()?)
             .env_clear()
             .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
+            .args(args)
             .arg("--path")
             .arg(data)
             .stderr(Stdio::from(fs::File::create_new(&log)?))
@@ -70,7 +86,7 @@ mod linux {
                 .find_map(|line| line.strip_prefix("start server on "))
                 .and_then(|addr| addr.parse::<SocketAddrV4>().ok())
             {
-                return Ok((server, format!("rest:http://{addr}/repo/")));
+                return Ok((server, format!("rest:{scheme}://{addr}/repo/")));
             }
             assert!(
                 t.elapsed() < Duration::from_secs(10),
@@ -682,24 +698,97 @@ vss = "off"
         Ok(())
     }
 
+    /// A backup over TLS to a server whose CA the system trusts, checked by stock restic;
+    /// without that trust nothing is sent.
+    #[test]
+    fn tls_backup_needs_a_trusted_server() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        for name in ["server", "data", "state"] {
+            fs::create_dir_all(d.join(name))?;
+        }
+        fs::write(d.join("data/a.txt"), b"alpha")?;
+        fs::write(d.join("pw"), b"secret\n")?;
+        let (ca, cert, key) = (
+            tls_fixture("ca.pem"),
+            tls_fixture("server.pem"),
+            tls_fixture("server-key.pem"),
+        );
+        let (_server, url) = start_server_with(
+            "https",
+            &d.join("server"),
+            &["--tls", "--tls-cert", &cert, "--tls-key", &key],
+        )?;
+        restic(&url, &d.join("pw"), &["--cacert", &ca, "init"]);
+        let config = d.join("state/hodd.toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
+version = 1
+
+[repository]
+url = "{url}"
+password-file = "{pw}"
+password-format = "plain"
+host = "interop"
+
+[repository.options]
+retry = "off"
+
+[backup]
+paths = ["{data}"]
+vss = "off"
+"#,
+                pw = d.join("pw").display(),
+                data = d.join("data").display()
+            ),
+        )?;
+        let backup = |trusted: &str| {
+            Command::new(env!("CARGO_BIN_EXE_hodd"))
+                .env_clear()
+                .env("SSL_CERT_FILE", trusted)
+                .args(["backup", "--config"])
+                .arg(&config)
+                .output()
+        };
+
+        let out = backup(&tls_fixture("other-ca.pem"))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("the issuer is unknown"), "{err}");
+
+        let out = backup(&ca)?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        let snaps = restic(
+            &url,
+            &d.join("pw"),
+            &["--cacert", &ca, "snapshots", "--json"],
+        );
+        let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
+        assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
+        let _ = restic(
+            &url,
+            &d.join("pw"),
+            &["--cacert", &ca, "check", "--no-lock", "--read-data"],
+        );
+        Ok(())
+    }
+
     #[test]
     fn append_only_index_reupload_preserves_original_bytes() -> Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let (_server, url) = start_server(dir.path())?;
         fs::create_dir_all(dir.path().join("repo/index"))?;
         let object = index_upload_url(&url)?;
-        let client = upload_client()?;
-        let response = client
-            .post(&object)
-            .body(INDEX_UPLOAD)
-            .send()?
-            .error_for_status()?;
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let client = upload_client();
+        let response = client.post(&object).send(INDEX_UPLOAD)?;
+        assert_eq!(response.status(), StatusCode::OK);
         for payload in [INDEX_UPLOAD, "attempted replacement"] {
-            let response = client.post(&object).body(payload).send()?;
-            assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
-            let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
-            assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+            let response = client.post(&object).send(payload)?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(download(&client, &object)?, INDEX_UPLOAD.as_bytes());
         }
         Ok(())
     }
@@ -711,7 +800,7 @@ vss = "off"
         fs::create_dir_all(&indexes)?;
         let (_server, url) = start_server(dir.path())?;
         let object = index_upload_url(&url)?;
-        let client = upload_client()?;
+        let client = upload_client();
 
         // Write and search permissions allow the temporary file and rename. The server's
         // subsequent open of the directory for syncing requires read permission.
@@ -721,9 +810,8 @@ vss = "off"
             match File::open(&indexes) {
                 Ok(_) => Ok(None),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    let status = client.post(&object).body(INDEX_UPLOAD).send()?.status();
-                    let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
-                    Ok(Some((status, stored)))
+                    let status = client.post(&object).send(INDEX_UPLOAD)?.status();
+                    Ok(Some((status, download(&client, &object)?)))
                 }
                 Err(err) => Err(err.into()),
             }
@@ -735,14 +823,13 @@ vss = "off"
             );
             return Ok(());
         };
-        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(stored, INDEX_UPLOAD.as_bytes());
         assert_eq!(
-            client.post(&object).body(INDEX_UPLOAD).send()?.status(),
-            reqwest::StatusCode::FORBIDDEN
+            client.post(&object).send(INDEX_UPLOAD)?.status(),
+            StatusCode::FORBIDDEN
         );
-        let stored = client.get(&object).send()?.error_for_status()?.bytes()?;
-        assert_eq!(&stored[..], INDEX_UPLOAD.as_bytes());
+        assert_eq!(download(&client, &object)?, INDEX_UPLOAD.as_bytes());
         Ok(())
     }
 
@@ -755,11 +842,18 @@ vss = "off"
         Ok(format!("{url}index/{ID}"))
     }
 
-    fn upload_client() -> Result<reqwest::blocking::Client> {
-        let _ = rustls_graviola::default_provider().install_default();
-        Ok(reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()?)
+    fn upload_client() -> Agent {
+        Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .new_agent()
+    }
+
+    fn download(client: &Agent, url: &str) -> Result<Vec<u8>> {
+        let mut response = client.get(url).call()?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(response.body_mut().read_to_vec()?)
     }
 }

@@ -25,10 +25,10 @@ orchestrator's recommendation from the session's context, not a ruling.
 
 The supervisor's REST work before the worker is now bounded by the soft deadline and
 checks the interrupt flag between retries, and a second Ctrl-C is a hard stop. A request
-already in flight is not cancellable, though: blocking reqwest runs it to its timeout (cut to
-the remaining budget, at most the configured `timeout`). A first Ctrl-C therefore waits up
+already in flight is not cancelled, though: ureq runs it to its timeout (cut to the
+remaining budget, at most the configured `timeout`). A first Ctrl-C therefore waits up
 to that long, and a console close during it loses status. Fixing it needs cancellable HTTP
-waits (async reqwest with a cancellation signal). The close path (reap, report, VSS
+waits; whether ureq's `Agent::shutdown` can serve is unchecked. The close path (reap, report, VSS
 release, the 4 s grace and the repeat-Ctrl-C fallthrough) has not run on Windows.
 (hodd-run)
 

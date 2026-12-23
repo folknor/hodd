@@ -1262,7 +1262,7 @@ pinning it for REST live in the binary, away from the trait they test. The trans
 reused or tested without the binary's global interrupt state.
 
 Right shape. Move the REST backend into `hodd-repo::backends::rest`, or a `hodd-rest` crate if
-reqwest and rustls should stay out of hodd-repo. Replace the global read with a `Cancel` handle
+ureq and straumr-tls should stay out of hodd-repo. Replace the global read with a `Cancel` handle
 (deadline plus cancel flag) passed into the backend; today's `Budget` is half of that already.
 The binary supplies a `Cancel` wired to `interrupt`. `RestOptions` stays a plain config struct.
 Reach: a file move, `Budget` becoming a `Cancel` type in the backend crate, and the call sites in

@@ -30,8 +30,8 @@ pub enum Role {
     Relayed,
 }
 
-/// Crates whose log output follows `-v`. Every other target (reqwest, jiff, the
-/// platform verifier) stays at warn at every verbosity: their debug and trace output is
+/// Crates whose log output follows `-v`. Every other target (ureq, jiff and the
+/// rest) stays at warn at every verbosity: their debug and trace output is
 /// not audited for what it would persist into the run log.
 const OWN: [&str; 4] = [
     env!("CARGO_CRATE_NAME"),
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(floor("hodd::supervisor", 1), LevelFilter::Debug);
         assert_eq!(floor("hodd_repo::backend", 2), LevelFilter::Trace);
         assert_eq!(floor("hodd_vss", 5), LevelFilter::Trace);
-        assert_eq!(floor("reqwest::connect", 2), LevelFilter::Warn);
+        assert_eq!(floor("ureq::run", 2), LevelFilter::Warn);
         assert_eq!(floor("hoddish", 2), LevelFilter::Warn);
         assert_eq!(floor("jiff", 0), LevelFilter::Warn);
     }

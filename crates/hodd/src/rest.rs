@@ -1,9 +1,10 @@
 //! Blocking REST backend for restic's rest-server protocol.
 //!
 //! Adapted from rustic_backend 0.8.0 `src/rest.rs` and `src/reqwest.rs` (Copyright the
-//! rustic-rs team, Apache-2.0 OR MIT). Changes: blocking reqwest instead of a tokio runtime,
-//! a hand-written retry loop instead of `backon`, and TLS through rustls with graviola.
-//! The platform verifier checks TLS trust in the context of the account running hodd.
+//! rustic-rs team, Apache-2.0 OR MIT). Changes: blocking ureq instead of reqwest on a tokio
+//! runtime, a hand-written retry loop instead of `backon`, redirects followed here, and TLS
+//! through straumr-tls. Trust is the system's, in the context of the account running hodd:
+//! CryptoAPI on Windows, the installed root bundle on Linux. Requests never use a proxy.
 //! Also [`probe_config`], which keeps the HTTP status that rustic_backend's config probe
 //! throws away. For per-host isolation, configure separate authenticated users and
 //! private repositories on rest-server. A repository URL only chooses a path.
@@ -31,36 +32,51 @@ use hodd_repo::{
 };
 use log::{trace, warn};
 use percent_encoding::percent_decode;
-use reqwest::blocking::{Body, Client, RequestBuilder, Response};
-use reqwest::header::{
-    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, RANGE,
-    TRANSFER_ENCODING,
-};
-use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use straumr_tls::tls::{ClientConfig, ClientPolicy};
+use straumr_tls::{SystemTrust, TlsConnector};
+use ureq::http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName,
+    HeaderValue, LOCATION, RANGE, TRANSFER_ENCODING,
+};
+use ureq::http::{Method, Request, Response, StatusCode, Uri};
+use ureq::{Agent, AsSendBody, Body, BodyReader};
+use url::Url;
 use zeroize::Zeroizing;
 
 const DEFAULT_RETRY: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 // A zero timeout would not enforce the remaining request budget.
 const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(1);
+/// The most redirects followed for one request.
+const MAX_REDIRECTS: usize = 10;
+/// Idle connections kept for reuse. All requests go to one server, so the limit per host is
+/// the same; it is above the number of threads that read or write at once.
+const MAX_IDLE_CONNECTIONS: usize = 32;
+/// How long an idle connection is kept, so a pause between packs costs no new handshake.
+const MAX_IDLE_AGE: Duration = Duration::from_secs(90);
 
-/// Installs graviola as the process-wide rustls provider (reqwest's `rustls-no-provider`).
-/// An earlier installation has unknown provenance, so only accept our own installation.
-fn install_tls_provider() -> RusticResult<()> {
-    static INSTALLED: OnceLock<bool> = OnceLock::new();
-    if *INSTALLED.get_or_init(|| {
-        rustls_graviola::default_provider()
-            .install_default()
-            .is_ok()
-    }) {
-        Ok(())
-    } else {
-        Err(RusticError::new(
-            ErrorKind::Backend,
-            "Cannot install graviola for REST TLS: a process-wide rustls provider is already installed.",
-        ))
-    }
+/// TLS that trusts what this machine trusts. Built once per process, since on Linux it reads
+/// and parses the installed root bundle.
+fn tls_connector() -> RusticResult<TlsConnector> {
+    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let trust = SystemTrust::new().map_err(|e| e.to_string())?;
+            let config = ClientConfig::builder(ClientPolicy::public())
+                .system_trust(&trust)
+                .build()
+                .map_err(|e| e.to_string())?;
+            TlsConnector::new(&config).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|reason| {
+            RusticError::new(
+                ErrorKind::Backend,
+                "Cannot set up TLS with the system's trusted roots: {reason}.",
+            )
+            .attach_context("reason", reason)
+        })
 }
 
 /// Resolved REST settings shared by the probe, clients, and body readers.
@@ -84,25 +100,23 @@ impl Default for RestOptions {
     }
 }
 
-fn client(options: &RestOptions) -> RusticResult<Client> {
-    client_with(options, reqwest::redirect::Policy::default())
-}
-
-fn client_with(
-    options: &RestOptions,
-    redirects: reqwest::redirect::Policy,
-) -> RusticResult<Client> {
-    install_tls_provider()?;
-    let mut b = Client::builder()
+/// The HTTP client. It hands every reply over as it came, whatever its status:
+/// [`Endpoint::send`] follows redirects and sets each request's timeout.
+fn agent(options: &RestOptions) -> RusticResult<Agent> {
+    let config = Agent::config_builder()
         .user_agent(format!("hodd/{}", crate::worker::package_version()))
-        .timeout(options.timeout)
-        .redirect(redirects);
-    if let Some(timeout) = options.http_connect_timeout {
-        b = b.connect_timeout(timeout);
-    }
-    b.build().map_err(|e| {
-        RusticError::with_source(ErrorKind::Backend, "building the HTTP client failed", e)
-    })
+        .accept_encoding("identity")
+        .proxy(None)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_resolve(options.http_connect_timeout)
+        .timeout_connect(options.http_connect_timeout)
+        .max_idle_connections(MAX_IDLE_CONNECTIONS)
+        .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS)
+        .max_idle_age(MAX_IDLE_AGE)
+        .build();
+    Ok(tls_connector()?.agent(config))
 }
 
 /// A validated REST base URL, with routing and authentication kept separate.
@@ -271,12 +285,11 @@ pub(crate) fn redacted_url(url: &Url) -> String {
     url.to_string()
 }
 
-/// The supervisor's deadline for REST work before the worker starts. Request timeouts and
-/// hodd's whole-body checks are cut to the time left, but a blocking reqwest body read uses
-/// its timeout per read and cannot be interrupted when the deadline passes; the current
-/// read can return after it. The caller checks the deadline after the REST step. This is
-/// caller-owned, never configured or sent to the worker (which the supervisor kills
-/// instead); clones share [`Budget::exhausted`].
+/// The supervisor's deadline for REST work before the worker starts. Each request's timeout,
+/// which covers its body too, is cut to the time left. Only the system's certificate check
+/// on Windows can overrun it: no timeout interrupts that call. The caller checks the
+/// deadline after the REST step. This is caller-owned, never configured or sent to the
+/// worker (which the supervisor kills instead); clones share [`Budget::exhausted`].
 #[derive(Clone, Debug)]
 pub struct Budget {
     deadline: Instant,
@@ -307,11 +320,87 @@ impl Budget {
     }
 }
 
-/// Clamps a request timeout or hodd's whole-body check to the budget, if any. In reqwest's
-/// blocking API, `Response::read` uses the request timeout for each read; it does not
-/// enforce a cumulative timeout for the body. Hodd's body readers check that separately.
+/// Clamps a request timeout or hodd's whole-body check to the budget, if any.
 fn bounded(budget: Option<&Budget>, timeout: Duration) -> Duration {
     budget.map_or(timeout, |b| b.clamp(timeout))
+}
+
+/// Whether [`Endpoint::send`] follows redirects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Redirects {
+    Follow,
+    /// The redirect itself is the reply.
+    Refuse,
+}
+
+/// The server's reply to a request, after any redirects.
+struct Reply {
+    response: Response<Body>,
+    /// The URL that answered.
+    url: Url,
+}
+
+impl Reply {
+    fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    fn body(&mut self) -> BodyReader<'_> {
+        self.response.body_mut().as_reader()
+    }
+
+    fn status_error(&self) -> RequestError {
+        RequestError::new(&self.url, Failure::Status(self.status()))
+    }
+
+    /// A 4xx or 5xx reply as an error; a terminal 3xx passes.
+    fn error_for_status(self) -> Result<Self, RequestError> {
+        if self.status().is_client_error() || self.status().is_server_error() {
+            return Err(self.status_error());
+        }
+        Ok(self)
+    }
+
+    /// Whether the server did what a write asked: only a 2xx says so. A redirect that was
+    /// not followed stored nothing.
+    fn acknowledged(&self) -> Result<(), RequestError> {
+        if self.status().is_success() {
+            Ok(())
+        } else {
+            Err(self.status_error())
+        }
+    }
+}
+
+/// Where a redirect leads, or `None` if `response` is not one hodd follows: another status,
+/// no usable `Location`, or a write that would have to become a GET. Clients turn a POST
+/// into a GET on 301, 302 and 303, whose 200 would then acknowledge an upload nobody
+/// stored; only 307 and 308 repeat the write itself.
+fn redirect_target(method: &Method, url: &Url, response: &Response<Body>) -> Option<Url> {
+    let follow = match response.status() {
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
+            method == Method::GET || method == Method::HEAD
+        }
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => true,
+        _ => false,
+    };
+    if !follow {
+        return None;
+    }
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    let mut next = url.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") || !next.has_host() {
+        return None;
+    }
+    // The server does not choose the credentials.
+    _ = next.set_password(None);
+    _ = next.set_username("");
+    next.set_fragment(None);
+    Some(next)
 }
 
 /// Request context shared by the probe and the backend.
@@ -319,33 +408,101 @@ fn bounded(budget: Option<&Budget>, timeout: Duration) -> Duration {
 struct Endpoint {
     target: RestTarget,
     budget: Option<Budget>,
+    agent: Agent,
 }
 
 impl Endpoint {
-    fn new(target: &RestTarget, budget: Option<Budget>) -> Self {
-        Self {
+    fn new(target: &RestTarget, budget: Option<Budget>) -> RusticResult<Self> {
+        Ok(Self {
             target: target.clone(),
             budget,
-        }
+            agent: agent(target.options())?,
+        })
     }
 
-    /// The request timeout, cut to the budget. Reqwest uses it for the send and each
-    /// blocking body read; hodd's body readers separately use a current clamp as their
-    /// cumulative body timeout.
+    /// The request timeout, cut to the budget. It covers the whole exchange: redirects,
+    /// connecting, sending, and reading the reply's body. Hodd's body readers also check a
+    /// current clamp, for a body that arrives in time but is consumed too slowly.
     fn timeout(&self) -> Duration {
         bounded(self.budget.as_ref(), self.target.options.timeout)
     }
 
-    fn request(&self, client: &Client, method: Method, url: Url) -> RequestBuilder {
-        let mut request = client.request(method, url);
-        if self.budget.is_some() {
-            request = request.timeout(self.timeout());
-        }
-        match &self.target.authorization {
-            Some(value) => request.header(AUTHORIZATION, value.0.clone()),
-            None => request,
+    /// Sends a request, with the credentials as long as redirects stay on the server they
+    /// are for (same scheme, host and port). `body` is `Some` for a POST, even if empty.
+    fn send(
+        &self,
+        method: &Method,
+        url: &Url,
+        header: Option<&(HeaderName, HeaderValue)>,
+        body: Option<&[u8]>,
+        redirects: Redirects,
+    ) -> Result<Reply, RequestError> {
+        let start = Instant::now();
+        let timeout = self.timeout();
+        let mut url = url.clone();
+        let mut authorized = true;
+        let mut followed = 0;
+        loop {
+            // Parsed here: an error of ureq's would quote the URL.
+            let uri: Uri = url
+                .as_str()
+                .parse()
+                .map_err(|_| RequestError::new(&url, Failure::InvalidUrl))?;
+            let left = timeout
+                .saturating_sub(start.elapsed())
+                .max(MIN_REQUEST_TIMEOUT);
+            let response = match body {
+                Some(body) => self.run(request(method, uri, header, body), authorized, left),
+                None => self.run(request(method, uri, header, ()), authorized, left),
+            }
+            .map_err(|e| RequestError::new(&url, Failure::Transport(e)))?;
+            let next = match redirects {
+                Redirects::Follow => redirect_target(method, &url, &response),
+                Redirects::Refuse => None,
+            };
+            let Some(next) = next else {
+                return Ok(Reply { response, url });
+            };
+            if followed == MAX_REDIRECTS {
+                return Err(RequestError::new(&url, Failure::TooManyRedirects));
+            }
+            followed += 1;
+            authorized &= next.origin() == url.origin();
+            url = next;
         }
     }
+
+    fn run<B: AsSendBody>(
+        &self,
+        mut request: Request<B>,
+        authorized: bool,
+        timeout: Duration,
+    ) -> Result<Response<Body>, ureq::Error> {
+        if authorized && let Some(value) = &self.target.authorization {
+            _ = request.headers_mut().insert(AUTHORIZATION, value.0.clone());
+        }
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(timeout))
+            .build();
+        self.agent.run(request)
+    }
+}
+
+fn request<B>(
+    method: &Method,
+    uri: Uri,
+    header: Option<&(HeaderName, HeaderValue)>,
+    body: B,
+) -> Request<B> {
+    let mut request = Request::new(body);
+    *request.method_mut() = method.clone();
+    *request.uri_mut() = uri;
+    if let Some((name, value)) = header {
+        _ = request.headers_mut().insert(name, value.clone());
+    }
+    request
 }
 
 /// Result of `HEAD <url>/config`.
@@ -375,8 +532,7 @@ fn probe_config_backing_off(
 ) -> Probe {
     let probe = || -> RusticResult<Probe> {
         let options = target.options();
-        let client = client(options)?;
-        let endpoint = Endpoint::new(target, budget.cloned());
+        let endpoint = Endpoint::new(target, budget.cloned())?;
         let url = endpoint
             .target
             .base
@@ -386,8 +542,7 @@ fn probe_config_backing_off(
             })?;
         let result = retry(options.retry, first, read_warnings, budget, || {
             endpoint
-                .request(&client, Method::HEAD, url.clone())
-                .send()?
+                .send(&Method::HEAD, &url, None, None, Redirects::Follow)?
                 .error_for_status()
         });
         Ok(match result {
@@ -401,7 +556,7 @@ fn probe_config_backing_off(
                     Probe::Denied(status.as_u16())
                 }
                 Some(status) => Probe::Other(format!("HTTP {status}")),
-                None => Probe::Other(e.without_url().to_string()),
+                None => Probe::Other(e.reason()),
             },
         })
     };
@@ -411,22 +566,79 @@ fn probe_config_backing_off(
 #[derive(Clone)]
 pub struct RestBackend {
     endpoint: Endpoint,
-    client: Client,
-    /// Follows no redirects: `write_new` takes only a direct 2xx as an acknowledgement.
-    publish_client: Client,
     /// [`FIRST_BACKOFF`] outside tests.
     first_backoff: Duration,
     read_warnings: Option<ReadWarningSink>,
 }
 
-fn backoff_error(mut err: reqwest::Error) -> Box<RusticError> {
-    err.redact_diagnostic();
-    // Nested transport errors may carry their own URLs.
+#[allow(clippy::needless_pass_by_value)] // used as `map_err(backoff_error)`
+fn backoff_error(err: RequestError) -> Box<RusticError> {
     RusticError::new(
         ErrorKind::Backend,
         "REST request failed after retries: {request}.",
     )
-    .attach_context("request", err.diagnostic())
+    .attach_context("request", err.to_string())
+}
+
+/// A request that got no reply, or one whose status is an error.
+#[derive(Debug)]
+struct RequestError {
+    /// The URL that failed, already redacted: errors reach logs and status files.
+    url: String,
+    failure: Failure,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Status(StatusCode),
+    Transport(ureq::Error),
+    TooManyRedirects,
+    InvalidUrl,
+}
+
+impl RequestError {
+    fn new(url: &Url, failure: Failure) -> Self {
+        Self {
+            url: redacted_url(url),
+            failure,
+        }
+    }
+
+    fn status(&self) -> Option<StatusCode> {
+        match self.failure {
+            Failure::Status(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// What went wrong, without the URL.
+    fn reason(&self) -> String {
+        match &self.failure {
+            // A server can supply its own reason phrase; this is the status code's.
+            Failure::Status(status) => format!("HTTP {status}"),
+            Failure::Transport(err) => {
+                let mut text = err.to_string();
+                let mut source = std::error::Error::source(err);
+                while let Some(err) = source {
+                    let cause = err.to_string();
+                    // Wrappers often repeat what they wrap.
+                    if !text.contains(&cause) {
+                        text = format!("{text}: {cause}");
+                    }
+                    source = err.source();
+                }
+                text
+            }
+            Failure::TooManyRedirects => format!("more than {MAX_REDIRECTS} redirects"),
+            Failure::InvalidUrl => "the URL cannot be requested".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} for url ({})", self.reason(), self.url)
+    }
 }
 
 /// What reading back a published file found.
@@ -441,36 +653,18 @@ enum ReadBack {
     Unknown(Box<RusticError>),
 }
 
-/// A failed request attempt, as [`retry`] classifies it.
+/// A failed request attempt, as [`retry`] classifies it. Its text goes into diagnostics.
 trait Transient: std::fmt::Display {
     /// Whether retrying cannot help.
     fn permanent(&self) -> bool;
-
-    /// Removes sensitive URL components before the error can reach diagnostics.
-    fn redact_diagnostic(&mut self) {}
-
-    fn diagnostic(&self) -> String {
-        self.to_string()
-    }
 }
 
-impl Transient for reqwest::Error {
+impl Transient for RequestError {
     fn permanent(&self) -> bool {
-        self.status().is_some_and(permanent_status)
-    }
-
-    fn redact_diagnostic(&mut self) {
-        if let Some(url) = self.url_mut() {
-            redact_url(url);
-        }
-    }
-
-    fn diagnostic(&self) -> String {
-        // A server can supply its own reason phrase. Use the status code instead.
-        match (self.status(), self.url()) {
-            (Some(status), Some(url)) => format!("HTTP {status} for url ({})", redacted_url(url)),
-            (Some(status), None) => format!("HTTP {status}"),
-            (None, _) => self.to_string(),
+        match self.failure {
+            Failure::Status(status) => permanent_status(status),
+            Failure::Transport(_) => false,
+            Failure::TooManyRedirects | Failure::InvalidUrl => true,
         }
     }
 }
@@ -479,22 +673,23 @@ fn permanent_status(status: StatusCode) -> bool {
     match status {
         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => false,
         StatusCode::INSUFFICIENT_STORAGE => true,
-        _ => status.is_client_error(),
+        // A redirect is an error only for a write that does not follow it.
+        _ => status.is_client_error() || status.is_redirection(),
     }
 }
 
 /// A failed attempt of a read whose body hodd reads itself.
 enum Attempt {
     /// Sending, or an error status; retried as any request.
-    Http(reqwest::Error),
+    Http(RequestError),
     /// The body broke off or stalled; retried.
     Body(std::io::Error),
     /// A complete reply that is not what was requested; not retried.
     Refused(Box<RusticError>),
 }
 
-impl From<reqwest::Error> for Attempt {
-    fn from(err: reqwest::Error) -> Self {
+impl From<RequestError> for Attempt {
+    fn from(err: RequestError) -> Self {
         Self::Http(err)
     }
 }
@@ -507,18 +702,12 @@ impl Transient for Attempt {
             Self::Refused(_) => true,
         }
     }
-
-    fn redact_diagnostic(&mut self) {
-        if let Self::Http(err) = self {
-            err.redact_diagnostic();
-        }
-    }
 }
 
 impl std::fmt::Display for Attempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(err) => f.write_str(&err.diagnostic()),
+            Self::Http(err) => err.fmt(f),
             Self::Body(err) => write!(f, "reading the body failed: {err}"),
             Self::Refused(err) => f.write_str(&err.display_log()),
         }
@@ -616,14 +805,14 @@ const MAX_FILE: u64 = u32::MAX as u64;
 /// Checks a whole-file reply and returns its declared length, if any: it must be a `200`
 /// (a `206` would satisfy its own Content-Length with part of the file), in no coding,
 /// with one consistent Content-Length of at most [`MAX_FILE`].
-fn check_file_reply(reply: &Response) -> Result<Option<u64>, Box<RusticError>> {
+fn check_file_reply(reply: &Reply) -> Result<Option<u64>, Box<RusticError>> {
     check_whole_reply(reply, refused_file)
 }
 
 /// [`check_file_reply`] with its refusal worded by `refused_file`, for any reply that must
 /// be one whole resource (a file or a listing).
 fn check_whole_reply(
-    reply: &Response,
+    reply: &Reply,
     refused_file: fn(&str) -> Box<RusticError>,
 ) -> Result<Option<u64>, Box<RusticError>> {
     if reply.status() != StatusCode::OK {
@@ -708,7 +897,7 @@ impl<R: Read> BoundedBody<R> {
 /// Content-Length, or `limit` without one. A Content-Length above `limit` is refused
 /// before any of the body is read.
 fn check_file_limit(
-    reply: &Response,
+    reply: &Reply,
     tpe: FileType,
     id: &Id,
     limit: u32,
@@ -724,19 +913,19 @@ fn check_file_limit(
 /// longer body. The limit is checked before a chunk is handed on, so an overrun passes
 /// nothing on. With `exact` (`max` is the Content-Length) a body that ends short of it
 /// broke off and is retried. The whole body must arrive within `timeout`, a cumulative
-/// check starting at the first body read: reqwest's blocking `Response::read` applies
-/// the request timeout to each read, so one read can return after this deadline. A body proven too long is refused (worded by `refuse`) even when
-/// that proof came late. A failing `sink` ends the read without a retry. Ranged reads use
-/// it in exact mode with the range length.
+/// check starting at the first body read, on top of the request's own timeout, which ends a
+/// read that waits too long. A body proven too long is refused (worded by `refuse`) even
+/// when that proof came late. A failing `sink` ends the read without a retry. Ranged reads
+/// use it in exact mode with the range length.
 fn read_file_body(
-    reply: &mut Response,
+    reply: &mut Reply,
     max: u64,
     exact: bool,
     timeout: Duration,
     refuse: fn(&str) -> Box<RusticError>,
     sink: &mut dyn FnMut(&[u8]) -> RusticResult<()>,
 ) -> Result<(), Attempt> {
-    let mut body = BoundedBody::new(reply, max, timeout);
+    let mut body = BoundedBody::new(reply.body(), max, timeout);
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
@@ -802,11 +991,9 @@ impl std::error::Error for ListingRefused {}
 /// ahead of it and refuses a string longer than [`MAX_LISTING_TOKEN`] or nesting deeper
 /// than [`MAX_LISTING_DEPTH`]. The body is at most its Content-Length (or [`MAX_LISTING`]
 /// without one, a body seen one byte past that is refused, and one ending short of it
-/// broke off. The whole body must arrive within `timeout`, as in [`read_file_body`]. Reqwest's
-/// blocking read timeout is per read, however, so an in-progress read can return after the
-/// cumulative body deadline before this reader detects it.
+/// broke off. The whole body must arrive within `timeout`, as in [`read_file_body`].
 struct ListingBody<'a> {
-    body: BoundedBody<&'a mut Response>,
+    body: BoundedBody<BodyReader<'a>>,
     pos: usize,
     len: usize,
     declared: Option<u64>,
@@ -817,9 +1004,9 @@ struct ListingBody<'a> {
 }
 
 impl<'a> ListingBody<'a> {
-    fn new(reply: &'a mut Response, declared: Option<u64>, timeout: Duration) -> Self {
+    fn new(reply: &'a mut Reply, declared: Option<u64>, timeout: Duration) -> Self {
         Self {
-            body: BoundedBody::new(reply, declared.unwrap_or(MAX_LISTING), timeout),
+            body: BoundedBody::new(reply.body(), declared.unwrap_or(MAX_LISTING), timeout),
             pos: 0,
             len: 0,
             declared,
@@ -958,7 +1145,7 @@ impl<'de> serde::de::Visitor<'de> for Listing {
 /// Reads and parses a listing body through [`ListingBody`]. A body that broke off, stalled
 /// or ended mid-value is retried; one refused by its bounds, or that is not a listing, is not.
 fn read_listing(
-    reply: &mut Response,
+    reply: &mut Reply,
     declared: Option<u64>,
     timeout: Duration,
     tpe: FileType,
@@ -991,8 +1178,8 @@ fn read_listing(
 /// Compares a read-back body with `content` as it arrives, keeping at most one chunk:
 /// `true` if it differs (a differing chunk, one running past `content`'s end, or a clean
 /// end short of it). A body that breaks off or stalls is an error, since it proves nothing.
-fn body_differs(reply: &mut Response, content: &[u8], timeout: Duration) -> Result<bool, Attempt> {
-    let mut body = BoundedBody::new(reply, content.len() as u64, timeout);
+fn body_differs(reply: &mut Reply, content: &[u8], timeout: Duration) -> Result<bool, Attempt> {
+    let mut body = BoundedBody::new(reply.body(), content.len() as u64, timeout);
     let mut pos = 0;
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
@@ -1010,7 +1197,7 @@ fn body_differs(reply: &mut Response, content: &[u8], timeout: Duration) -> Resu
 
 /// Checks that `reply` claims to carry exactly the stored bytes `first..=last`.
 fn check_range_reply(
-    reply: &Response,
+    reply: &Reply,
     first: u64,
     last: u64,
     length: u32,
@@ -1065,10 +1252,7 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// when the next attempt could not start before the deadline, which marks the budget
 /// exhausted. The backoff sleep watches for an interrupt with or without a budget; a
 /// process that installed no handler (the worker, which the supervisor kills instead)
-/// never sees one. The send/headers wait for an in-flight request uses its clamped timeout.
-/// For a blocking response body, reqwest applies that request timeout per read, while hodd
-/// checks cumulative body time after each read against a fresh clamp captured when body
-/// reading begins; a read already in progress can therefore return after the budget deadline.
+/// never sees one. A request in flight, its body included, ends with its clamped timeout.
 ///
 /// `first` is the first backoff: [`FIRST_BACKOFF`] from every production caller, zero in
 /// tests that only count attempts.
@@ -1084,8 +1268,7 @@ fn retry<T, E: Transient>(
     loop {
         match op() {
             Ok(v) => return Ok(v),
-            Err(mut e) => {
-                e.redact_diagnostic();
+            Err(e) => {
                 if e.permanent() || attempt >= retries {
                     return Err(e);
                 }
@@ -1096,13 +1279,10 @@ fn retry<T, E: Transient>(
                     && Instant::now() + delay >= budget.deadline
                 {
                     budget.exhausted.store(true, Ordering::SeqCst);
-                    warn!(
-                        "REST error {}; no time left before the deadline to retry",
-                        e.diagnostic()
-                    );
+                    warn!("REST error {e}; no time left before the deadline to retry");
                     return Err(e);
                 }
-                let message = format!("REST error {}, retrying in {delay:?}", e.diagnostic());
+                let message = format!("REST error {e}, retrying in {delay:?}");
                 match read_warnings {
                     Some(read_warnings) => read_warnings(RepositoryWarning::RestRetry { message }),
                     None => warn!("{message}"),
@@ -1137,12 +1317,8 @@ fn backoff(delay: Duration) -> bool {
 
 impl RestBackend {
     pub fn new(target: &RestTarget, budget: Option<Budget>) -> RusticResult<Self> {
-        let options = target.options();
-        let client = client(options)?;
         Ok(Self {
-            endpoint: Endpoint::new(target, budget),
-            client,
-            publish_client: client_with(options, reqwest::redirect::Policy::none())?,
+            endpoint: Endpoint::new(target, budget)?,
             first_backoff: FIRST_BACKOFF,
             read_warnings: None,
         })
@@ -1155,10 +1331,20 @@ impl RestBackend {
         self
     }
 
-    /// The current timeout, cut to the budget, for hodd's whole-body checks. Reqwest's
-    /// timeout on the response remains the value chosen when its request was sent.
+    /// The current timeout, cut to the budget, for hodd's whole-body checks.
     fn timeout(&self) -> Duration {
         self.endpoint.timeout()
+    }
+
+    /// GETs `url`, following redirects, and refuses an error status.
+    fn get(
+        &self,
+        url: &Url,
+        header: Option<&(HeaderName, HeaderValue)>,
+    ) -> Result<Reply, RequestError> {
+        self.endpoint
+            .send(&Method::GET, url, header, None, Redirects::Follow)?
+            .error_for_status()
     }
 
     pub fn with_read_warnings(mut self, read_warnings: Option<ReadWarningSink>) -> Self {
@@ -1185,8 +1371,7 @@ impl RestBackend {
         let stored = self.retry(|| {
             let mut reply = self
                 .endpoint
-                .request(&self.publish_client, Method::GET, url.clone())
-                .send()?;
+                .send(&Method::GET, url, None, None, Redirects::Refuse)?;
             let status = reply.status();
             if status == StatusCode::NOT_FOUND {
                 return Ok(Err(status));
@@ -1236,10 +1421,9 @@ impl ReadBackend for RestBackend {
             let url = self.url(tpe, &Id::default())?;
             let exists = self
                 .retry(|| {
-                    let r = self
-                        .endpoint
-                        .request(&self.client, Method::HEAD, url.clone())
-                        .send()?;
+                    let r =
+                        self.endpoint
+                            .send(&Method::HEAD, &url, None, None, Redirects::Follow)?;
                     if r.status() == StatusCode::NOT_FOUND {
                         return Ok(None);
                     }
@@ -1265,13 +1449,12 @@ impl ReadBackend for RestBackend {
             .base
             .join(&format!("{}/", tpe.dirname()))
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
+        let accept = (
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.x.restic.rest.v2"),
+        );
         self.retry(|| {
-            let mut reply = self
-                .endpoint
-                .request(&self.client, Method::GET, url.clone())
-                .header("Accept", "application/vnd.x.restic.rest.v2")
-                .send()?
-                .error_for_status()?;
+            let mut reply = self.get(&url, Some(&accept))?;
             let declared = check_whole_reply(&reply, refused_listing).map_err(Attempt::Refused)?;
             read_listing(&mut reply, declared, self.timeout(), tpe)
         })
@@ -1287,11 +1470,7 @@ impl ReadBackend for RestBackend {
         trace!("reading {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         self.retry(|| -> Result<Bytes, Attempt> {
-            let mut reply = self
-                .endpoint
-                .request(&self.client, Method::GET, url.clone())
-                .send()?
-                .error_for_status()?;
+            let mut reply = self.get(&url, None)?;
             let (max, exact) = check_file_limit(&reply, tpe, id, limit)?;
             let mut body = Vec::with_capacity(initial_capacity(max));
             read_file_body(
@@ -1322,11 +1501,7 @@ impl ReadBackend for RestBackend {
         trace!("reading {tpe:?} {id} into a sink");
         let url = self.url(tpe, id)?;
         self.retry(|| {
-            let mut reply = self
-                .endpoint
-                .request(&self.client, Method::GET, url.clone())
-                .send()?
-                .error_for_status()?;
+            let mut reply = self.get(&url, None)?;
             let (max, exact) = check_file_limit(&reply, tpe, id, u32::MAX)?;
             sink.restart().map_err(Attempt::Refused)?;
             read_file_body(
@@ -1370,13 +1545,12 @@ impl ReadBackend for RestBackend {
         let url = self.url(tpe, id)?;
         let end = u64::from(offset) + u64::from(length) - 1;
         let range = format!("bytes={offset}-{end}");
+        let value = HeaderValue::from_str(&range).map_err(|e| {
+            RusticError::with_source(ErrorKind::Internal, "building the Range header failed", e)
+        })?;
+        let header = (RANGE, value);
         self.retry(|| -> Result<Bytes, Attempt> {
-            let mut reply = self
-                .endpoint
-                .request(&self.client, Method::GET, url.clone())
-                .header(RANGE, range.clone())
-                .send()?
-                .error_for_status()?;
+            let mut reply = self.get(&url, Some(&header))?;
             check_range_reply(&reply, u64::from(offset), end, length).map_err(Attempt::Refused)?;
             let mut body = Vec::with_capacity(initial_capacity(u64::from(length)));
             read_file_body(
@@ -1411,12 +1585,9 @@ impl WriteBackend for RestBackend {
             .join("?create=true")
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
         self.retry(|| {
-            _ = self
-                .endpoint
-                .request(&self.client, Method::POST, url.clone())
-                .send()?
-                .error_for_status()?;
-            Ok(())
+            self.endpoint
+                .send(&Method::POST, &url, None, Some(&[]), Redirects::Follow)?
+                .acknowledged()
         })
         .map_err(backoff_error)
     }
@@ -1425,22 +1596,15 @@ impl WriteBackend for RestBackend {
         let tpe = file.file_type();
         trace!("writing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        let length = content.size();
-        // Reqwest needs a replayable body to follow 307 and 308 redirects.
-        let mut body = Vec::with_capacity(length);
+        // In one piece, so a retry or a 307 or 308 redirect can send it again.
+        let mut body = Vec::with_capacity(content.size());
         for b in content.slice() {
             body.extend_from_slice(b);
         }
-        let body = Bytes::from(body);
         self.retry(|| {
-            _ = self
-                .endpoint
-                .request(&self.client, Method::POST, url.clone())
-                .header(CONTENT_LENGTH, length)
-                .body(Body::from(body.clone()))
-                .send()?
-                .error_for_status()?;
-            Ok(())
+            self.endpoint
+                .send(&Method::POST, &url, None, Some(&body), Redirects::Follow)?
+                .acknowledged()
         })
         .map_err(backoff_error)
     }
@@ -1465,17 +1629,12 @@ impl WriteBackend for RestBackend {
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
         trace!("publishing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
-        let length = content.len();
         let mut server_error: Option<String> = None;
-        // Redirects are not followed (a 303 would turn the POST into a GET whose 200
-        // acknowledges something else); only a direct 2xx acknowledges the upload.
+        // Redirects are not followed; only a direct 2xx acknowledges the upload.
         let posted = self.retry(|| {
-            let reply = self
-                .endpoint
-                .request(&self.publish_client, Method::POST, url.clone())
-                .header(CONTENT_LENGTH, length)
-                .body(Body::from(content.clone()))
-                .send()?;
+            let reply =
+                self.endpoint
+                    .send(&Method::POST, &url, None, Some(&content), Redirects::Refuse)?;
             if reply.status().is_server_error() {
                 server_error = Some(reply.status().to_string());
             }
@@ -1545,12 +1704,9 @@ impl WriteBackend for RestBackend {
         trace!("removing {tpe:?} {id}");
         let url = self.url(tpe, id)?;
         self.retry(|| {
-            _ = self
-                .endpoint
-                .request(&self.client, Method::DELETE, url.clone())
-                .send()?
-                .error_for_status()?;
-            Ok(())
+            self.endpoint
+                .send(&Method::DELETE, &url, None, None, Redirects::Follow)?
+                .acknowledged()
         })
         .map_err(backoff_error)
     }
@@ -1564,44 +1720,6 @@ mod tests {
     use std::thread;
 
     use super::*;
-
-    #[test]
-    fn rest_client_rejects_an_existing_tls_provider() -> anyhow::Result<()> {
-        // Use a fresh process because the provider is global and cannot be reset.
-        const CHILD: &str = "HODD_TEST_EXISTING_TLS_PROVIDER";
-        if std::env::var_os(CHILD).is_none() {
-            let test = format!(
-                "{}::rest_client_rejects_an_existing_tls_provider",
-                module_path!().trim_start_matches("hodd::")
-            );
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", &test])
-                .env(CHILD, "1")
-                .output()?;
-            // A filter that matched nothing would also exit 0, having proved nothing.
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test\n"),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return Ok(());
-        }
-
-        let mut provider = rustls_graviola::default_provider();
-        provider.cipher_suites.reverse();
-        assert!(provider.install_default().is_ok());
-        let Err(error) = client(&RestOptions::default()) else {
-            panic!("REST client accepted an existing TLS provider");
-        };
-        assert!(
-            error
-                .display_log()
-                .contains("a process-wide rustls provider is already installed")
-        );
-        Ok(())
-    }
 
     struct Flaky;
 
@@ -2282,26 +2400,134 @@ mod tests {
 
     #[test]
     fn endpoint_moves_decoded_userinfo_into_a_sensitive_header() -> anyhow::Result<()> {
-        let options = RestOptions::default();
-        let client = client(&options)?;
+        let (url, requests) = server("200 OK");
+        let url = url.replace("http://", "http://u%73er:p%61ss@");
         let target = RestTarget::new(
-            "https://u%73er:p%61ss@example.test/db?token=secret#anchor",
-            options,
+            &format!("{url}?token=secret#anchor"),
+            RestOptions::default(),
         )?;
         let encoded = Zeroizing::new(serde_json::to_vec(&target)?);
-        let decoded = serde_json::from_slice(&encoded)?;
-        let endpoint = Endpoint::new(&decoded, None);
-        let request = endpoint
-            .request(
-                &client,
-                Method::HEAD,
-                endpoint.target.base.join(FileType::CONFIG_NAME)?,
-            )
-            .build()?;
-        assert_eq!(request.url().as_str(), "https://example.test/db/config");
-        let authorization = &request.headers()[AUTHORIZATION];
-        assert_eq!(authorization.to_str()?, "Basic dXNlcjpwYXNz");
-        assert!(authorization.is_sensitive());
+        let decoded: RestTarget = serde_json::from_slice(&encoded)?;
+        let authorization = decoded.authorization.as_ref().expect("credentials");
+        assert!(authorization.0.is_sensitive());
+        assert_eq!(probe_config(&decoded, None, None), Probe::Exists);
+        let request = requests.try_recv()?;
+        assert_eq!(request[0], "head /repo/config http/1.1");
+        // The test server lowercases what it records.
+        assert!(
+            request
+                .iter()
+                .any(|h| h == "authorization: basic dxnlcjpwyxnz"),
+            "{request:?}"
+        );
+        Ok(())
+    }
+
+    fn redirect(status: &str, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        )
+    }
+
+    fn authorized(request: &[String]) -> bool {
+        request.iter().any(|h| h.starts_with("authorization: "))
+    }
+
+    #[test]
+    fn credentials_stay_on_the_server_they_are_for() -> anyhow::Result<()> {
+        let (other, other_requests) = server("200 OK");
+        let (url, requests) = serve_with(move |line| {
+            Some(if line.contains("/moved") {
+                redirect("302 Found", &format!("{other}config"))
+            } else {
+                redirect("302 Found", "/moved")
+            })
+        });
+        let url = url.replace("http://", "http://user:pass@");
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        assert_eq!(probe_config(&target, None, None), Probe::Exists);
+        let own: Vec<_> = requests.try_iter().collect();
+        assert_eq!(own.len(), 2);
+        assert!(own.iter().all(|request| authorized(request)));
+        let other = other_requests.try_recv()?;
+        assert!(other[0].starts_with("head "), "{other:?}");
+        assert!(!authorized(&other), "{other:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn redirects_end() -> anyhow::Result<()> {
+        let (url, requests) = serve(redirect("302 Found", "/again"));
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        assert_eq!(
+            probe_config(&target, None, None),
+            Probe::Other(format!("more than {MAX_REDIRECTS} redirects"))
+        );
+        assert_eq!(requests.try_iter().count(), MAX_REDIRECTS + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_upload_follows_only_redirects_that_repeat_it() -> anyhow::Result<()> {
+        for (status, follows) in [
+            ("301 Moved Permanently", false),
+            ("302 Found", false),
+            ("303 See Other", false),
+            ("307 Temporary Redirect", true),
+            ("308 Permanent Redirect", true),
+        ] {
+            let (url, requests) = serve_with(move |line| {
+                Some(if line.contains("/moved") {
+                    response("200 OK", "")
+                } else {
+                    redirect(status, "/moved")
+                })
+            });
+            let be = RestBackend::new(&RestTarget::new(&url, RestOptions::default())?, None)?
+                .without_backoff();
+            let content = BytesList::from(vec![1u8; 1000]);
+            let written = be.write_bytes(BackendFile::Snapshot, &Id::default(), content);
+            assert_eq!(written.is_ok(), follows, "{status}");
+            let requests: Vec<_> = requests.try_iter().collect();
+            assert_eq!(requests.len(), if follows { 2 } else { 1 }, "{status}");
+            for request in &requests {
+                assert!(request[0].starts_with("post "), "{request:?}");
+                assert!(request.iter().any(|h| h == "content-length: 1000"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server thread: a thread that cannot start fails the test"
+    )]
+    fn a_stalled_body_ends_with_the_request_timeout() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/repo/", listener.local_addr()?);
+        let (done, stalled) = mpsc::channel::<()>();
+        let server = thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab")?;
+            // Holds the connection open until the client has given up.
+            _ = stalled.recv();
+            Ok(())
+        });
+        let options = RestOptions {
+            retry: 0,
+            timeout: Duration::from_millis(300),
+            ..RestOptions::default()
+        };
+        let be = RestBackend::new(&RestTarget::new(&url, options)?, None)?;
+        let started = Instant::now();
+        let read = be.read_full_at_most(FileType::Pack, &Id::default(), u32::MAX);
+        let elapsed = started.elapsed();
+        drop(done);
+        assert!(read.is_err());
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(matches!(server.join(), Ok(Ok(()))));
         Ok(())
     }
 
@@ -2347,27 +2573,139 @@ mod tests {
         log::set_logger(&Capture).map_err(|err| anyhow::anyhow!("{err}"))?;
         log::set_max_level(log::LevelFilter::Warn);
 
-        let (local_url, requests) = server("500 reason-marker");
-        let client = client(&RestOptions::default())?;
-        let sensitive = Url::parse("https://user:pw@host/?token=secret#private")?;
-        let result = retry(1, Duration::ZERO, None, None, || {
-            let response = client.head(local_url.as_str()).send()?;
-            let mut error = unwrap_error(response.error_for_status());
-            // Inject the kind of URL a redirect can put on a response error.
-            *error.url_mut().expect("a status error has a URL") = sensitive.clone();
-            Err::<(), Attempt>(error.into())
-        });
+        // A redirect can put anything into the URL that then fails.
+        let (failing, requests) = server("500 reason-marker");
+        let sensitive = format!(
+            "{}?token=secret#private",
+            failing.replace("http://", "http://user:pw@")
+        );
+        let (url, _) = serve(redirect("302 Found", &sensitive));
+        let options = RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        };
+        let be = RestBackend::new(&RestTarget::new(&url, options)?, None)?.without_backoff();
+        let result = be.read_full_at_most(FileType::Pack, &Id::default(), u32::MAX);
         assert_eq!(requests.try_iter().count(), 2);
         let warnings = WARNINGS.with(|lines| std::mem::take(&mut *lines.borrow_mut()));
         let [warning] = warnings.as_slice() else {
             anyhow::bail!("expected one REST warning, got {warnings:?}");
         };
-        let error = unwrap_error(result).into_error().display_log();
+        let error = unwrap_error(result).display_log();
         for message in [warning.as_str(), &error] {
-            assert!(message.contains("https://host/"), "{message}");
+            assert!(message.contains(&failing), "{message}");
             for private in ["user", "pw", "token", "secret", "private", "reason-marker"] {
                 assert!(!message.contains(private), "{message}");
             }
+        }
+        Ok(())
+    }
+
+    /// Uploads packs to the pinned rest-server and reads them back, over HTTP and over TLS,
+    /// and prints the rates. Run it with a release build; it asserts only that it works.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn rest_transfer_speed() -> anyhow::Result<()> {
+        use std::process::{Child, Command, Stdio};
+
+        const URL: &str = "HODD_TEST_REST_SPEED_URL";
+        const PACK: usize = 16 << 20;
+        const PACKS: u8 = 48;
+        const SMALL_READS: u32 = 2000;
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                _ = self.0.kill();
+                _ = self.0.wait();
+            }
+        }
+
+        if let Ok(url) = std::env::var(URL) {
+            let be = RestBackend::new(&RestTarget::new(&url, RestOptions::default())?, None)?;
+            be.create()?;
+            let id = |n: u8| format!("{n:02x}").repeat(32).parse::<Id>();
+            let pack = Bytes::from(vec![0x5a; PACK]);
+            #[allow(clippy::cast_precision_loss)]
+            let total = (PACK * usize::from(PACKS)) as f64 / f64::from(1 << 20);
+
+            let start = Instant::now();
+            for n in 0..PACKS {
+                let mut content = BytesList::from(Vec::new());
+                content.add(pack.clone());
+                be.write_bytes(BackendFile::Snapshot, &id(n)?, content)?;
+            }
+            let up = start.elapsed().as_secs_f64();
+
+            let start = Instant::now();
+            for n in 0..PACKS {
+                let read = be.read_full_at_most(FileType::Snapshot, &id(n)?, u32::MAX)?;
+                assert!(read == pack);
+            }
+            let down = start.elapsed().as_secs_f64();
+
+            let start = Instant::now();
+            for n in 0..SMALL_READS {
+                let read = be.read_partial(FileType::Snapshot, &id(0)?, n, 512)?;
+                assert_eq!(read.len(), 512);
+            }
+            let small = start.elapsed().as_secs_f64();
+            eprintln!(
+                "SPEED {}: up {:.0} MiB/s, down {:.0} MiB/s, {:.0} us per 512-byte range",
+                url.split(':').next().unwrap_or_default(),
+                total / up,
+                total / down,
+                small * 1e6 / f64::from(SMALL_READS)
+            );
+            return Ok(());
+        }
+
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rest-tls");
+        for tls in [false, true] {
+            let dir = hodd_test_fixture::TestDir::new()?;
+            let log = dir.path().join("server.log");
+            let mut command = Command::new(hodd_test_fixture::interop::rest_server()?);
+            command
+                .env_clear()
+                .args(["--no-auth", "--no-verify-upload", "--listen", "127.0.0.1:0"])
+                .arg("--path")
+                .arg(dir.path())
+                .stderr(Stdio::from(std::fs::File::create_new(&log)?));
+            if tls {
+                command
+                    .arg("--tls")
+                    .arg("--tls-cert")
+                    .arg(fixtures.join("server.pem"))
+                    .arg("--tls-key")
+                    .arg(fixtures.join("server-key.pem"));
+            }
+            let _server = Server(command.spawn()?);
+            let started = Instant::now();
+            let addr = loop {
+                let output = std::fs::read_to_string(&log)?;
+                if let Some(addr) = output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("start server on "))
+                {
+                    break addr.trim().to_string();
+                }
+                anyhow::ensure!(started.elapsed() < Duration::from_secs(10), "{output}");
+                thread::sleep(Duration::from_millis(50));
+            };
+            let scheme = if tls { "https" } else { "http" };
+            let test = format!(
+                "{}::rest_transfer_speed",
+                module_path!().trim_start_matches("hodd::")
+            );
+            // Fresh process: the trusted roots come from the environment.
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", &test, "--include-ignored", "--nocapture"])
+                .env(URL, format!("{scheme}://{addr}/repo/"))
+                .env("SSL_CERT_FILE", fixtures.join("ca.pem"))
+                .status()?;
+            anyhow::ensure!(status.success(), "the {scheme} run failed");
         }
         Ok(())
     }

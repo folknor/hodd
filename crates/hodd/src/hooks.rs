@@ -146,9 +146,9 @@ impl HookEnv {
     }
 }
 
-/// Captures the environment for a worker spawn: the hook runtime allowlist, the
-/// proxy inputs, Unix `TMPDIR`, the TLS root overrides where supported, and in
-/// the hodd-test driver the worker seam controls.
+/// Captures the environment for a worker spawn: the hook runtime allowlist, Unix
+/// `TMPDIR`, the TLS root overrides where supported, and in the hodd-test driver the
+/// worker seam controls.
 pub(crate) fn worker_environment(binary: crate::Binary) -> Vec<(OsString, OsString)> {
     let driver = binary == crate::Binary::Driver;
     std::env::vars_os()
@@ -156,25 +156,8 @@ pub(crate) fn worker_environment(binary: crate::Binary) -> Vec<(OsString, OsStri
         .collect()
 }
 
-/// The proxy variables the HTTP client reads. The supervisor and the worker both talk
-/// to the REST repository, so the worker inherits them to take the same route. They can
-/// carry proxy credentials; the worker is hodd itself under the same account, and hooks
-/// never receive them.
-const WORKER_PROXY_ENV: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    // The HTTP client disables environment proxies when the CGI marker is present.
-    "REQUEST_METHOD",
-];
-
-// On Linux reqwest's platform verifier loads roots through rustls-native-certs, which
-// honours these overrides. The Windows verifier uses the platform trust store instead.
+// On Linux the REST client's system trust reads the installed root bundle and honours
+// these overrides. On Windows it asks the platform trust store instead.
 // hodd builds only for Windows and Linux (the guard in platform.rs).
 const WORKER_USES_NATIVE_CERT_OVERRIDES: bool = cfg!(target_os = "linux");
 
@@ -194,9 +177,6 @@ fn inherited_worker_env_name(name: &OsStr, driver: bool) -> bool {
             }
         })
     };
-    if listed(WORKER_PROXY_ENV) {
-        return true;
-    }
     // The child runs the same binary. Only hodd-test reads these worker controls.
     // Fake VSS is configured in the supervisor.
     driver
@@ -1152,13 +1132,9 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         assert_eq!(inherits("path", false), cfg!(windows));
         assert_eq!(inherits("SystemRoot", false), cfg!(windows));
         assert_eq!(inherits("TMPDIR", false), cfg!(unix));
-        assert!(inherits("HTTPS_PROXY", false));
-        assert!(inherits("no_proxy", false));
-        assert_eq!(inherits("Https_Proxy", false), cfg!(windows));
-        assert!(!inherited_hook_env_name(OsStr::new("HTTPS_PROXY")));
-        assert!(inherits("REQUEST_METHOD", false));
-        assert_eq!(inherits("request_method", false), cfg!(windows));
-        assert!(!inherited_hook_env_name(OsStr::new("REQUEST_METHOD")));
+        // REST requests never use a proxy, and these can carry credentials.
+        assert!(!inherits("HTTPS_PROXY", true));
+        assert!(!inherits("https_proxy", true));
         for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
             assert_eq!(inherits(name, false), WORKER_USES_NATIVE_CERT_OVERRIDES);
             assert!(!inherited_hook_env_name(OsStr::new(name)));

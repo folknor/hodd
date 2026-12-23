@@ -58,26 +58,14 @@ Steps 1 to 3 are done.
    stay: time-zone and offset handling is where a replacement would go subtly wrong,
    and config parsing runs once per process. At most, check whether `jiff`'s bundled
    tz database can give way to the system's. `clap` is undecided.
-5. REST transport, agreed but not scheduled. `reqwest` alone brings 73 exclusive crates,
-   a tokio runtime among them, for blocking HTTP/1.1 to one rest-server, and pack
-   upload to the NAS is the real bottleneck: streaming packs without flattening,
-   connection reuse, retry and timeout behaviour under hodd's control, lower worker
-   memory. Before writing a client, look for a lighter blocking HTTP/1.1 crate that
-   works with rustls and graviola and does not pull in tokio or hyper; adopting one may
-   beat owning the code. Either way the order is: a `write-l2` REST bench first (a
-   loopback rest-server from `interop-bin/`, unshaped and with a bandwidth and RTT
-   cap), then a `write-l2` parity tool against today's reqwest client (the existing
-   hostile-response REST tests are its base), then the client or the swap, on
-   `write-l4` if written in-tree. Preserve redirect credential scope, framing,
-   deadlines, retry rules, ranges, streaming and append-only behaviour. Evaluate
-   `bytes` with it. Proxies and HTTP/2 are not needed.
-   Open option, undecided: support only rest-servers inside the tailnet and speak plain
-   `http://` there. WireGuard already encrypts and authenticates the hosts, Tailscale
-   ACLs decide who reaches the NAS, and restic data is end-to-end encrypted anyway, so
-   TLS (rustls, graviola, certificate handling) could go entirely and the client gets
-   much simpler. hodd could refuse URLs whose host is not a `*.ts.net` name or in
-   `100.64.0.0/10`. rest-server's own login and append-only mode stay as a second layer.
-   The cost: transport security rests wholly on Tailscale being up and configured right.
+5. REST transport runs on ureq and straumr-tls. Left to do:
+   - Run it on Windows: a backup over TLS as SYSTEM, trusted through the machine's
+     certificate store, and the same on a VM whose host hides AVX2, BMI2 and ADX.
+   - Stream packs without flattening them into one buffer first. A retry or a 307 or 308
+     redirect sends the body again, so it needs a reader that can start over. Evaluate
+     `bytes` with it.
+   - Measure with a bandwidth and RTT cap. `rest_transfer_speed` in `rest.rs` (ignored,
+     run by hand with `--release`) covers unshaped loopback only.
 
 6. Compression and crypto: keep the codec and the primitives. `mzstd` is already a safe
    Rust port with no C, its state reuse is done, a compatible rewrite is tens of
@@ -92,7 +80,7 @@ Steps 1 to 3 are done.
    - Profile the per-chunk hash, compress, encrypt and MAC passes on the pipeline bench
      and see whether fusing or batching them at hodd's call sites pays; no new
      primitives.
-   Worth checking first: whether graviola, already the TLS provider, exposes raw AES and
+   Worth checking first: whether straumr-tls, already the TLS stack, exposes raw AES and
    SHA-256 in a form restic's format can use, which would let RustCrypto crates go
    without hodd owning any primitive.
 

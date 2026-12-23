@@ -170,7 +170,7 @@ shape AGENTS.md warns about. (binary-reporting)
 
 ## VER-074 - Smaller test cost items in rest.rs and rest_server.rs
 
-- `rest.rs` tests build a fresh `RestBackend` (a reqwest client with TLS setup) and a
+- `rest.rs` tests build a fresh `RestBackend` (a ureq agent) and a
   thread-per-server for each reply variant, about 40 in total: cheap enough, but
   `read_full_takes_only_the_file` and `read_full_into_streams...` cover the broken-body retry
   twice with identical replies.
