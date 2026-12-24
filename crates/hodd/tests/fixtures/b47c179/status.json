@@ -1,0 +1,41 @@
+{
+  "version": 5,
+  "host": "server",
+  "run_id": "4d8d1455-b354-4a8a-9a87-602567bb33e5",
+  "log": "/srv/hodd/state/runs/4d8d1455-b354-4a8a-9a87-602567bb33e5/hodd.log",
+  "started": "2026-12-24T23:19:05.132589992Z",
+  "finished": "2026-12-24T23:19:05.386342712Z",
+  "exit_code": 0,
+  "commit": "committed",
+  "quality": "complete",
+  "cleanup": "ok",
+  "snapshot_id": "3c0a113719291a1d8cef769a9d7d0bad412f17c3882d767658aa059ee238d6b1",
+  "parent_id": null,
+  "vss": "off",
+  "vss_release": null,
+  "writers": [],
+  "writer_findings": [],
+  "summary": {
+    "files_new": 0,
+    "files_changed": 0,
+    "files_unmodified": 0,
+    "dirs_new": 2,
+    "data_added": 330,
+    "data_added_packed": 237,
+    "total_files_processed": 0,
+    "total_bytes_processed": 0,
+    "error_count": 0,
+    "unrepaired_trees": 0
+  },
+  "errors": [],
+  "warnings": [],
+  "hooks": [],
+  "artifacts": [],
+  "unresolved_runs": [],
+  "omitted_unresolved_runs": 0,
+  "last_success": {
+    "time": "2026-12-24T23:19:05.381311934Z",
+    "snapshot_id": "3c0a113719291a1d8cef769a9d7d0bad412f17c3882d767658aa059ee238d6b1"
+  },
+  "repository_id": "0e2ccea75c710e3862cf4a663ee9e9f8363606cdf12a17905201aec3f4592059"
+}

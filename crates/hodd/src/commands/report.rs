@@ -104,7 +104,14 @@ pub(super) fn snapshots(snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
 
 fn write_snapshots<W: Write>(out: &mut W, snaps: &[SnapshotFile], as_json: bool) -> Result<()> {
     if as_json {
-        return json(out, snaps);
+        // Scripts read `original` as an id that survives a rewrite, so every snapshot has one
+        // here: its own, unless restic rewrote it. In hodd itself its absence means that the
+        // snapshot is as its backup wrote it.
+        let mut snaps = snaps.to_vec();
+        for s in &mut snaps {
+            _ = s.original.get_or_insert(s.id);
+        }
+        return json(out, &snaps);
     }
     for s in snaps {
         // A rewrite by restic drops the count, so its absence there is not a zero.
@@ -384,6 +391,23 @@ mod tests {
                 "unresolved 2 more run(s)\n",
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_json_gives_every_snapshot_an_original() -> Result<()> {
+        let [own, earlier] = ["a", "b"].map(|digit| digit.repeat(64));
+        let mut untouched = SnapshotFile::from_options(&hodd_repo::SnapshotOptions::default())?;
+        untouched.id = own.parse()?;
+        let mut rewritten = untouched.clone();
+        rewritten.original = Some(earlier.parse()?);
+
+        let mut output = Vec::new();
+        write_snapshots(&mut output, &[untouched, rewritten], true)?;
+        let shown: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(shown[0]["original"], own.as_str());
+        assert_eq!(shown[1]["original"], earlier.as_str());
+        assert_eq!(shown[1]["id"], own.as_str());
         Ok(())
     }
 

@@ -360,9 +360,16 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
         .extended_attributes
         .iter()
         .map(|ea| ea.name.as_str())
+        // The host labels files by itself where SELinux is on.
+        .filter(|name| *name != "security.selinux")
         .collect();
-    assert!(names.is_sorted(), "{names:?}");
-    assert!(names.iter().all(|name| !name.starts_with("user.raw")));
+    // An ordinary user's restore stops at the first attribute it may not set.
+    let expected = [
+        "user.empty",
+        "system.posix_acl_access",
+        "security.capability",
+    ];
+    assert_eq!(names, expected[..if capable { 3 } else { 2 }]);
     assert_eq!(
         file_entry.node.generic_attributes[hodd_source::EXTENDED_ATTRIBUTES].get(),
         r#"{"attributes":[{"name":"dXNlci5yYXct/w==","value":"cmF3IHZhbHVl"}]}"#

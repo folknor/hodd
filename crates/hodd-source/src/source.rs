@@ -53,6 +53,7 @@ pub enum WalkNoteKind {
     SaclDropped,
     AlternateDataStreams,
     AlternateDataStreamsUnchecked,
+    ZoneIdentifier,
     Timestamp,
     OwnerNames,
     ExcludedByGlob,
@@ -79,6 +80,7 @@ impl WalkNoteKind {
             Self::SaclDropped => "SACLs not backed up",
             Self::AlternateDataStreams => "alternate data streams not backed up",
             Self::AlternateDataStreamsUnchecked => "alternate data streams not checked",
+            Self::ZoneIdentifier => "download marks not backed up",
             Self::Timestamp => "timestamps omitted",
             Self::OwnerNames => "user or group names not recorded",
             Self::ExcludedByGlob => "entries excluded by glob",
@@ -86,6 +88,14 @@ impl WalkNoteKind {
             Self::ExcludedBySize => "files excluded by larger-than",
             Self::MarkerNameNotUnicode => "non-Unicode names skipped by if-present",
         }
+    }
+
+    /// Whether the note is only worth a line in the log. A mark that Windows puts on every
+    /// download would otherwise raise a warning on each run of most file servers, and teach
+    /// their operators to skip warnings.
+    #[must_use]
+    pub const fn log_only(self) -> bool {
+        matches!(self, Self::ZoneIdentifier)
     }
 }
 
@@ -128,6 +138,9 @@ impl Notes {
                 None,
                 &format!("{error}. Its entries are recorded with the numeric id only"),
             ),
+            MetadataNote::OwnerNamesStopped(why) => {
+                self.warn(WalkNoteKind::OwnerNames, None, why);
+            }
             MetadataNote::SaclDropped => self.warn(
                 WalkNoteKind::SaclDropped,
                 None,
@@ -157,6 +170,9 @@ impl Notes {
             ),
             MetadataNote::Streams(streams) => {
                 self.warn(WalkNoteKind::AlternateDataStreams, Some(path), streams);
+            }
+            MetadataNote::ZoneIdentifier(stream) => {
+                self.warn(WalkNoteKind::ZoneIdentifier, Some(path), stream);
             }
             MetadataNote::StreamsUnchecked(error) => self.warn(
                 WalkNoteKind::AlternateDataStreamsUnchecked,
@@ -379,6 +395,7 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
                 MetadataNote::AccessDenied
                     | MetadataNote::Timestamp(_)
                     | MetadataNote::Streams(_)
+                    | MetadataNote::ZoneIdentifier(_)
                     | MetadataNote::StreamsUnchecked(_)
             )
         {

@@ -8,6 +8,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::attributes::MetadataNote;
 
@@ -15,55 +18,135 @@ const INITIAL_BUFFER_BYTES: usize = 1 << 10;
 const MAX_BUFFER_BYTES: usize = 1 << 20;
 /// Attempts at one lookup that signals keep interrupting.
 const INTERRUPTED_ATTEMPTS: usize = 8;
+/// How long one walk waits for the account databases, all its lookups together. They can ask
+/// a directory service that hangs, and a file server can have thousands of owners, so a limit
+/// per lookup would not bound the walk.
+const WAIT_BUDGET: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Owner {
+    User(u32),
+    Group(u32),
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User(id) => write!(f, "user id {id}"),
+            Self::Group(id) => write!(f, "group id {id}"),
+        }
+    }
+}
+
+type Answer = io::Result<Option<Vec<u8>>>;
+type Lookup = fn(Owner) -> Answer;
+
+fn system(owner: Owner) -> Answer {
+    match owner {
+        Owner::User(id) => user(id),
+        Owner::Group(id) => group(id),
+    }
+}
 
 /// One walk's lookups. Each id is asked for once, failures included, so an account service
 /// that is down costs one attempt and one note per id, not one per entry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OwnerNames(RefCell<Lookups>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Lookups {
-    users: HashMap<u32, Option<String>>,
-    groups: HashMap<u32, Option<String>>,
+    names: HashMap<Owner, Option<String>>,
+    service: Service,
     /// Problems the walk has not taken yet. Kept here and not on the entry that met them,
     /// which may be dropped while its cached result stays.
     unreported: Vec<MetadataNote>,
 }
 
+/// Where answers come from. The calls cannot be cancelled, so a thread of its own makes them
+/// and the walk only waits for it.
+#[derive(Debug)]
+enum Service {
+    Idle(Lookup, Duration),
+    Running(Helper),
+    /// Given up for the rest of the walk. A thread still in a call is left behind: it holds
+    /// nothing of the walk's, and ends with the process.
+    Stopped,
+}
+
+#[derive(Debug)]
+struct Helper {
+    questions: Sender<Owner>,
+    answers: Receiver<Answer>,
+    /// What is left of the walk's budget.
+    left: Duration,
+}
+
+impl Helper {
+    fn start(lookup: Lookup, left: Duration) -> io::Result<Self> {
+        let (questions, asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        _ = thread::Builder::new()
+            .name("owner-names".into())
+            .spawn(move || {
+                for owner in asked {
+                    if answer.send(lookup(owner)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            questions,
+            answers,
+            left,
+        })
+    }
+
+    /// `Err` is the reason to ask nothing more.
+    fn ask(&mut self, owner: Owner) -> Result<Answer, &'static str> {
+        let asked = Instant::now();
+        // A failed send means the thread is gone, which the receive reports.
+        _ = self.questions.send(owner);
+        let answer = self.answers.recv_timeout(self.left);
+        self.left = self.left.saturating_sub(asked.elapsed());
+        answer.map_err(|e| match e {
+            RecvTimeoutError::Timeout => {
+                "this backup's time for user and group name lookups is used up"
+            }
+            RecvTimeoutError::Disconnected => "the lookup thread ended",
+        })
+    }
+}
+
+impl Default for OwnerNames {
+    fn default() -> Self {
+        Self::new(system, WAIT_BUDGET)
+    }
+}
+
 impl OwnerNames {
+    fn new(lookup: Lookup, budget: Duration) -> Self {
+        Self(RefCell::new(Lookups {
+            names: HashMap::new(),
+            service: Service::Idle(lookup, budget),
+            unreported: Vec::new(),
+        }))
+    }
+
     /// The names of a user and a group id. `None` where the id has no name, or none that
     /// could be recorded.
     pub fn of(&self, uid: u32, gid: u32) -> (Option<String>, Option<String>) {
         let lookups = &mut *self.0.borrow_mut();
         (
-            resolve(
-                &mut lookups.users,
-                &mut lookups.unreported,
-                "user",
-                uid,
-                user,
-            ),
-            resolve(
-                &mut lookups.groups,
-                &mut lookups.unreported,
-                "group",
-                gid,
-                group,
-            ),
+            lookups.name(Owner::User(uid)),
+            lookups.name(Owner::Group(gid)),
         )
     }
 
     /// A lookup that failed for a user id.
     #[cfg(test)]
     pub fn fail(&self, uid: u32) {
-        let lookups = &mut *self.0.borrow_mut();
-        _ = resolve(
-            &mut lookups.users,
-            &mut lookups.unreported,
-            "user",
-            uid,
-            |_| Err(io::Error::from_raw_os_error(libc::EIO)),
-        );
+        let answer = Err(io::Error::from_raw_os_error(libc::EIO));
+        _ = self.0.borrow_mut().record(Owner::User(uid), answer);
     }
 
     /// The problems met since the last call.
@@ -72,32 +155,60 @@ impl OwnerNames {
     }
 }
 
-fn resolve(
-    cache: &mut HashMap<u32, Option<String>>,
-    unreported: &mut Vec<MetadataNote>,
-    what: &str,
-    id: u32,
-    lookup: impl FnOnce(u32) -> io::Result<Option<Vec<u8>>>,
-) -> Option<String> {
-    if let Some(name) = cache.get(&id) {
-        return name.clone();
+impl Lookups {
+    fn name(&mut self, owner: Owner) -> Option<String> {
+        if let Some(name) = self.names.get(&owner) {
+            return name.clone();
+        }
+        let answer = self.ask(owner)?;
+        self.record(owner, answer)
     }
-    // A name that is not UTF-8 is left out: the node's JSON could only hold another name.
-    let name = lookup(id).and_then(|name| {
-        name.filter(|name| !name.is_empty())
-            .map(|name| {
-                String::from_utf8(name).map_err(|e| {
-                    io::Error::other(format!("`{}` is not UTF-8", e.as_bytes().escape_ascii()))
-                })
-            })
-            .transpose()
-    });
-    let name = name.unwrap_or_else(|e| {
-        unreported.push(MetadataNote::OwnerName(format!("{what} id {id}: {e}")));
+
+    /// `None` once the service has been given up.
+    fn ask(&mut self, owner: Owner) -> Option<Answer> {
+        if let Service::Idle(lookup, budget) = self.service {
+            match Helper::start(lookup, budget) {
+                Ok(helper) => self.service = Service::Running(helper),
+                Err(e) => return self.stop(&format!("the lookup thread did not start: {e}")),
+            }
+        }
+        let Service::Running(helper) = &mut self.service else {
+            return None;
+        };
+        match helper.ask(owner) {
+            Ok(answer) => Some(answer),
+            Err(why) => self.stop(&format!("{why}, last asked for {owner}")),
+        }
+    }
+
+    fn stop(&mut self, why: &str) -> Option<Answer> {
+        self.service = Service::Stopped;
+        self.unreported
+            .push(MetadataNote::OwnerNamesStopped(format!(
+                "{why}. Owners not looked up before are recorded with the numeric id only"
+            )));
         None
-    });
-    _ = cache.insert(id, name.clone());
-    name
+    }
+
+    fn record(&mut self, owner: Owner, answer: Answer) -> Option<String> {
+        // A name that is not UTF-8 is left out: the node's JSON could only hold another name.
+        let name = answer.and_then(|name| {
+            name.filter(|name| !name.is_empty())
+                .map(|name| {
+                    String::from_utf8(name).map_err(|e| {
+                        io::Error::other(format!("`{}` is not UTF-8", e.as_bytes().escape_ascii()))
+                    })
+                })
+                .transpose()
+        });
+        let name = name.unwrap_or_else(|e| {
+            self.unreported
+                .push(MetadataNote::OwnerName(format!("{owner}: {e}")));
+            None
+        });
+        _ = self.names.insert(owner, name.clone());
+        name
+    }
 }
 
 fn user(uid: u32) -> io::Result<Option<Vec<u8>>> {
@@ -186,34 +297,62 @@ mod tests {
 
     #[test]
     fn each_id_is_looked_up_and_reported_once() {
-        type Case = (
-            fn() -> io::Result<Option<Vec<u8>>>,
-            Option<&'static str>,
-            usize,
-        );
-        let cases: [Case; 5] = [
-            (|| Ok(Some(b"alex".to_vec())), Some("alex"), 0),
-            (|| Ok(None), None, 0),
-            (|| Ok(Some(Vec::new())), None, 0),
-            (|| Ok(Some(b"al\xffx".to_vec())), None, 1),
-            (|| Err(io::Error::from_raw_os_error(libc::EIO)), None, 1),
-        ];
-        for (answer, name, notes) in cases {
-            let (mut cache, mut unreported) = (HashMap::new(), Vec::new());
-            let calls = std::cell::Cell::new(0);
-            for _ in 0..2 {
-                let found = resolve(&mut cache, &mut unreported, "user", 7, |_| {
-                    calls.set(calls.get() + 1);
-                    answer()
-                });
-                assert_eq!(found.as_deref(), name);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn answer(owner: Owner) -> Answer {
+            _ = CALLS.fetch_add(1, Ordering::Relaxed);
+            match owner {
+                Owner::User(1) => Ok(Some(b"alex".to_vec())),
+                Owner::User(2) => Ok(None),
+                Owner::User(3) => Ok(Some(Vec::new())),
+                Owner::User(4) => Ok(Some(b"al\xffx".to_vec())),
+                Owner::User(_) => Err(io::Error::from_raw_os_error(libc::EIO)),
+                Owner::Group(_) => Ok(Some(b"staff".to_vec())),
             }
-            assert_eq!(
-                (calls.get(), unreported.len()),
-                (1, notes),
-                "{unreported:?}"
-            );
         }
+        let names = OwnerNames::new(answer, WAIT_BUDGET);
+        for (uid, name, notes) in [
+            (1, Some("alex"), 0),
+            (2, None, 0),
+            (3, None, 0),
+            (4, None, 1),
+            (5, None, 1),
+        ] {
+            for notes in [notes, 0] {
+                let (user, group) = names.of(uid, 1);
+                assert_eq!((user.as_deref(), group.as_deref()), (name, Some("staff")));
+                assert_eq!(names.take_notes().len(), notes, "{uid}");
+            }
+        }
+        // Five users and one group.
+        assert_eq!(CALLS.load(Ordering::Relaxed), 6);
+    }
+
+    /// A service that hangs costs the walk its budget once, whatever number of ids follows.
+    #[test]
+    fn a_hanging_service_is_given_up_once() {
+        fn hang(owner: Owner) -> Answer {
+            match owner {
+                Owner::User(1) => Ok(Some(b"known".to_vec())),
+                Owner::Group(1) => Ok(None),
+                _ => loop {
+                    thread::park();
+                },
+            }
+        }
+        let names = OwnerNames::new(hang, Duration::from_millis(200));
+        assert_eq!(names.of(1, 1).0.as_deref(), Some("known"));
+        assert_eq!(names.take_notes(), []);
+        let started = Instant::now();
+        for id in 2..1000 {
+            assert_eq!(names.of(id, id), (None, None));
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(names.of(1, 1).0.as_deref(), Some("known"));
+        assert!(matches!(
+            names.take_notes().as_slice(),
+            [MetadataNote::OwnerNamesStopped(why)] if why.contains("user id 2")
+        ));
     }
 
     #[test]

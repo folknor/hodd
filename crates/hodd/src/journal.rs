@@ -85,7 +85,10 @@ pub struct Entry {
     pub snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
-    /// Set when a later run looked this one up in the repository.
+    /// Set when a later run looked this one up in the repository. On a run that is still
+    /// `started`, `unknown`, or committed without a quality, it means that the lookup could
+    /// not settle it and that the later run has made a newer backup: the run is closed as it
+    /// is ([`Entry::closed`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconciled: bool,
     /// The last complete listing that looked did not hold this run's snapshot. For a good run
@@ -118,11 +121,25 @@ impl Entry {
 
     /// Whether a later run has to look this one up in the repository: it may have committed,
     /// or it did but ended before anything showed whether the backup was complete.
+    ///
+    /// Builds from before [`Self::closed`] judge `started` and `unknown` by the state alone,
+    /// so they take up a closed run again under their own rules.
     pub fn is_unresolved(&self) -> bool {
-        match self.state {
-            State::Started | State::Unknown => true,
-            State::Committed => self.quality.is_none() && !self.snapshot_missing,
-            State::Not => false,
+        !self.reconciled
+            && match self.state {
+                State::Started | State::Unknown => true,
+                State::Committed => self.quality.is_none(),
+                State::Not => false,
+            }
+    }
+
+    /// This unresolved run, closed without a verdict. What the repository holds can leave a
+    /// run undecided for good: only copies that restic rewrote, a renamed host, a snapshot
+    /// file that stays unreadable. Its state is kept, so nothing is claimed about it.
+    pub fn closed(&self) -> Self {
+        Self {
+            reconciled: true,
+            ..self.clone()
         }
     }
 
@@ -137,21 +154,26 @@ impl Entry {
     }
 }
 
-/// The runs an earlier listing showed as not committed that the next listing looks up again:
-/// the newest [`RECHECKED_RUNS`] of them, in journal order.
+/// The runs without a final verdict that the next listing looks up again although they are
+/// not unresolved: the newest [`RECHECKED_RUNS`] that an earlier listing showed as not
+/// committed, and as many of the [closed](Entry::closed) ones, in journal order.
 ///
-/// Such a verdict only says what that listing held. The snapshot's upload can outlive the
+/// `not` then only says what that listing held. The snapshot's upload can outlive the
 /// run that sent it, while the server finishes a body it has received or the kernel resends
 /// one after a network outage, and so appear after the listing. A `not` that is not
-/// `reconciled` is proof that the run published nothing.
+/// `reconciled` is proof that the run published nothing. A closed run gets its verdict if
+/// what stood in its way is gone.
 pub fn rechecked_runs(entries: &[Entry]) -> BTreeSet<&str> {
-    entries
-        .iter()
-        .rev()
-        .filter(|e| e.state == State::Not && e.reconciled)
-        .take(RECHECKED_RUNS)
-        .map(|e| e.run_id.as_str())
-        .collect()
+    let newest = |absent: bool| {
+        entries
+            .iter()
+            .rev()
+            .filter(|e| e.reconciled && e.quality.is_none() && !e.snapshot_missing)
+            .filter(move |e| (e.state == State::Not) == absent)
+            .take(RECHECKED_RUNS)
+            .map(|e| e.run_id.as_str())
+    };
+    newest(true).chain(newest(false)).collect()
 }
 
 /// The newest good run whose snapshot is not known to be gone.
@@ -476,8 +498,8 @@ impl<'a> Journal<'a> {
     /// Rewrites the journal with only what a later run reads: the binding first, then
     /// the latest entry of every unresolved run, of every good run and of the
     /// [`rechecked_runs`], in first-appearance order (which `last_success` depends on).
-    /// Superseded lines, other runs resolved as `not`, partial or without a quality, and
-    /// unreadable lines are dropped.
+    /// Superseded lines, other runs resolved as `not`, partial or without a quality, older
+    /// closed runs and unreadable lines are dropped.
     /// Reads the file afresh, so an append whose sync failed after it reached the file is not
     /// overwritten by stale memory. Rewrites only once the dropped lines outnumber both
     /// [`COMPACT_SLACK`] and the kept entries, so the rewrite cost stays linear in
@@ -589,9 +611,9 @@ impl<'a> Journal<'a> {
 /// threshold, so it stays fixed rather than a parameter no caller varies.
 pub const COMPACT_SLACK: usize = 64;
 
-/// How many runs recorded as not committed are looked up again. Bounds the work of a
-/// listing and what compaction keeps: a snapshot that appears once this many newer runs
-/// got the same verdict is never attributed to its run.
+/// How many runs recorded as not committed, and how many closed ones, are looked up again.
+/// Bounds the work of a listing and what compaction keeps: a snapshot that appears once this
+/// many newer runs ended the same way is never attributed to its run.
 const RECHECKED_RUNS: usize = 16;
 
 /// In the namespace `state::RESERVED_PREFIX` reserves.
@@ -788,6 +810,38 @@ mod tests {
         assert_eq!(rechecked_runs(&entries).len(), RECHECKED_RUNS);
         assert!(entries.iter().all(|e| !e.is_unresolved()));
         Ok(())
+    }
+
+    /// A closed run is no longer unresolved, whatever its state, and is looked up again within
+    /// a limit of its own. A run with a verdict never is.
+    #[test]
+    fn closed_runs_are_rechecked_beside_the_absent_ones() {
+        let entry = |id: String, state| Entry::at(&id, state, Timestamp::UNIX_EPOCH);
+        let mut entries = Vec::new();
+        for state in [State::Started, State::Unknown, State::Committed] {
+            let open = entry(format!("open-{state}"), state);
+            assert!(open.is_unresolved());
+            assert!(!open.closed().is_unresolved());
+            assert_eq!(open.closed().state, state);
+            entries.push(open);
+        }
+        let mut judged = entry("judged".into(), State::Committed).closed();
+        judged.quality = Some(Quality::Partial);
+        let mut gone = entry("gone".into(), State::Committed).closed();
+        gone.snapshot_missing = true;
+        entries.extend([judged, gone, entry("absent".into(), State::Not).closed()]);
+        for n in 0..=RECHECKED_RUNS {
+            entries.push(entry(format!("closed-{n:02}"), State::Started).closed());
+        }
+        let mut expected: BTreeSet<String> = (1..=RECHECKED_RUNS)
+            .map(|n| format!("closed-{n:02}"))
+            .collect();
+        assert!(expected.insert("absent".into()));
+        let rechecked: BTreeSet<String> = rechecked_runs(&entries)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(rechecked, expected);
     }
 
     /// With a complete listing, a good run whose snapshot is gone is dropped unless it is

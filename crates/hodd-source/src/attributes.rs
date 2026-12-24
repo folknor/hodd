@@ -69,8 +69,12 @@ pub enum MetadataNote {
     Timestamp(&'static str),
     /// The user or group name of an id that is not recorded, and why.
     OwnerName(String),
+    /// No more owner names are looked up in this walk, and why.
+    OwnerNamesStopped(String),
     /// Alternate data streams that are not backed up.
     Streams(String),
+    /// The entry's only stream that is not backed up is the mark Windows puts on downloads.
+    ZoneIdentifier(String),
     /// The entry may have alternate data streams, but they could not all be listed.
     StreamsUnchecked(String),
 }

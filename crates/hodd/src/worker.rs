@@ -90,6 +90,15 @@ struct EntryDiagnostics {
 
 impl EntryDiagnostics {
     fn note(&self, key: NoteKey, path: Option<&Path>, detail: &str) {
+        if let NoteKey::Walk(kind) = key
+            && kind.log_only()
+        {
+            match path {
+                Some(path) => log::info!("{}: {}: {detail}", headline(key), path.display()),
+                None => log::info!("{}: {detail}", headline(key)),
+            }
+            return;
+        }
         // Counted before it is logged: a log call can wait for the supervisor to read.
         self.notes
             .lock()
@@ -927,6 +936,13 @@ mod tests {
                 "denied",
             );
         }
+        // In the run log only.
+        NoteSink::note(
+            &diagnostics,
+            WalkNoteKind::ZoneIdentifier,
+            Some(path),
+            "`Zone.Identifier` (26 bytes)",
+        );
         diagnostics.file_size_changed(path, 10, 3);
         let id = "ab".repeat(32);
         diagnostics.parent_tree_undecodable(path, id.parse()?, "not a tree");

@@ -223,6 +223,8 @@ struct Run<'a> {
     artifacts: Vec<Artifact>,
     manifest_failed: bool,
     entries: Vec<Entry>,
+    /// The unresolved runs this run's listing could not settle, each with the reason.
+    undecided: Vec<(String, &'static str)>,
     /// The history read and every append of this run succeeded, so compaction may run.
     journal_intact: bool,
     /// The journal's repository bindings, as read with `entries` (normally none or one).
@@ -782,6 +784,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         artifacts: Vec::new(),
         manifest_failed: false,
         entries: history.entries,
+        undecided: Vec::new(),
         journal_intact: start_error.is_none(),
         repositories: history.repositories,
         history_clean,
@@ -1538,7 +1541,9 @@ impl Run<'_> {
     /// unresolved, and a later run tries again. A run no snapshot claims is recorded as
     /// `not` with `reconciled` set, which says what this listing held and no more. An upload
     /// can still finish after it, so later listings look such a run up again (see
-    /// [`journal::rechecked_runs`]) and it stays `not` until one settles it as committed. If
+    /// [`journal::rechecked_runs`]) and it stays `not` until one settles it as committed.
+    /// A run left unresolved is closed once this one has made a backup of its own (see
+    /// [`Self::close_undecided`]), and looked up again the same way. If
     /// the snapshot was forgotten, or lost its run tag, before the lookup, nothing in the
     /// repository shows that the run committed. `record_outcome` keeps that rare by
     /// recording an outcome as soon as the snapshot set is released. A match supplies
@@ -1568,6 +1573,7 @@ impl Run<'_> {
                 Err(reason) => {
                     if run.is_unresolved() {
                         log::info!("run {id} left unresolved: {reason}");
+                        self.undecided.push((id.clone(), reason));
                     }
                     continue;
                 }
@@ -1586,6 +1592,43 @@ impl Run<'_> {
             if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == *id) {
                 *slot = e;
             }
+        }
+    }
+
+    /// Closes the runs this run's listing could not settle, now that this run has committed a
+    /// snapshot of its own. What stood in the way can stay for good, and `unresolved_runs`
+    /// must be able to empty without anyone editing the journal. While no newer backup exists
+    /// the older one may still be the last there is, so its run stays unresolved.
+    ///
+    /// Each run is closed by itself: the first journal failure, or a closing console, leaves
+    /// the rest to the next run. The status warns once, and an ending before the status leaves
+    /// that to the run log.
+    fn close_undecided(&mut self) {
+        let Some(newer) = self
+            .snapshot_id
+            .clone()
+            .filter(|_| self.commit == Commit::Committed)
+        else {
+            return;
+        };
+        for (id, reason) in std::mem::take(&mut self.undecided) {
+            if !self.journal_intact || interrupt::close_deadline().is_some() {
+                return;
+            }
+            let Some(slot) = self.entries.iter_mut().find(|e| e.run_id == id) else {
+                continue;
+            };
+            let closed = slot.closed();
+            if let Err(err) = self.journal.append(&closed) {
+                self.journal_intact = false;
+                self.diagnostics
+                    .warn(format!("closing the unresolved run {id}: {err:#}"));
+                return;
+            }
+            *slot = closed;
+            self.diagnostics.warn(format!(
+                "run {id} ended without a recorded result, and the repository does not show whether it left a complete backup ({reason}). It is no longer listed as unresolved, since snapshot {newer} is newer"
+            ));
         }
     }
 
@@ -2169,6 +2212,7 @@ impl Run<'_> {
                 ));
             }
         }
+        self.close_undecided();
         self.publish_status(exit, late.as_ref())
     }
 

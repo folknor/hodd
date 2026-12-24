@@ -11,7 +11,8 @@ owner (ids and names), times and extended attributes (ACLs and file capabilities
 the host for scheduling.
 
 Alternate data streams on NTFS are not backed up. A run warns about each entry that has
-them, and about each one it could not check.
+them, and about each one it could not check. An entry whose only such stream is
+`Zone.Identifier`, the mark Windows puts on downloads, is listed in the run log alone.
 
 Not ready for production use.
 
@@ -146,7 +147,10 @@ tag. If the listing
 is incomplete, several snapshots carry the tag, or only copies rewritten by restic
 (`tag`, `rewrite`, `repair snapshots`) are left, the run stays under `unresolved_runs`:
 those commands drop hodd's error counts, so a copy cannot show whether the backup was
-complete. For the same reason `hodd snapshots` prints `errors=?` for such a copy. A
+complete. The run leaves that list once a later run has looked, could not tell either, and
+committed a backup of its own. That later run warns about it once. The next backups still look
+the latest such runs up again, in case the repository can answer after all. For the same reason
+`hodd snapshots` prints `errors=?` for such a copy. A
 backup builds only on the exact snapshot the journal recorded, so after such a rewrite the
 next backup may read every file again.
 If a complete listing holds no snapshot with the tag, the run is recorded as not committed.
@@ -364,7 +368,16 @@ precautions:
   contents match. Reapply security metadata from a trusted source.
 - Restic restores owners by numeric id. With `--ownership-by-name` it uses the
   recorded names, and the ids where a snapshot has no name: older versions of
-  hodd recorded none, and a run warns about names it could not record.
+  hodd recorded none, and a run warns about names it could not record. One backup waits
+  at most a minute in total for name lookups, so a directory service that hangs costs names,
+  not the backup.
+- Restoring as an ordinary user can lose extended attributes without a message, and restic
+  still reports success. Only root can set file capabilities, SELinux labels and other `security.*` or `trusted.*`
+  attributes. At the first attribute the system refuses, restic skips the rest of that
+  file's list, ACLs included. Hodd lists the privileged ones last, so only those are lost,
+  but in snapshots from other versions or tools they can come first. Pass
+  `--exclude-xattr 'security.*'` and, if needed, `--exclude-xattr 'trusted.*'` to keep the
+  others, or restore as root to get all of them.
 - A warning that names `hodd.extended_attributes` means that restic cannot
   restore some extended attributes as they were: a name is not UTF-8, a Windows
   attribute has flags, or hodd could not read them all. The backup's run log
@@ -427,8 +440,14 @@ schedule for each host, including seasonal clock changes. Synchronous work in fl
 
 ## Upgrade
 
-On Windows, replace `hodd.exe` while no backup is running, then run
-`check-config`.
+Replace the executable while no backup is running, on Linux too: a backup starts its worker
+from the same file, sometimes hours in, and fails if that has changed. Then run
+`check-config`. Keep the old executable. On Windows, replace the whole `ps` directory along
+with `hodd.exe`, since the scripts and the executable belong together. The scheduled task needs
+no new registration unless you raise `max-runtime`.
+
+Take `hodd.exe` only from a green run of the Windows workflow. Try a new version on one server
+for a few days first. Servers and the NAS can be upgraded in either order.
 
 An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
 version only if the format changed. A hodd that does not know that version refuses to back
@@ -437,6 +456,59 @@ up, with exit 1, and leaves the journal and `status.json` as they are.
 `status.json` names its version too. If you go back to an older hodd that does not know the
 version, its `status`, with or without `--max-age`, exits 1 until one of its own backups
 writes the file again. A backup refused because of the journal does not.
+
+### From a version without `http-user`
+
+The rest of this section is for servers whose hodd does not know `http-user` in
+`[repository]` yet.
+
+Before the upgrade:
+
+- If restic's `tag`, `rewrite` or `repair snapshots` replaced snapshots of a server, take one
+  complete backup with the old hodd after that, and leave its snapshot as it is. The new one
+  does not build on a rewritten snapshot. If no older complete one is left untouched either, it
+  reads every file again, on each run until one is complete.
+- Look for servers with OneDrive or Azure File Sync folders in or above a backup path. Signs
+  are `cloud placeholder (not hydrated)` in the last run log, exit code 22, or `vss` showing
+  `fallback` in the status. Hodd now backs up what is stored locally in such folders, so the
+  first run can read and upload far more than before. Check the excludes, and raise
+  `max-runtime` if needed and register the task again. With `vss = "preferred"`, run
+  `backup --dry-run` after the upgrade: if a folder above a backup path is only partly
+  downloaded, that path can now fail with "shadow ancestor is not a directory that can be
+  passed through", and the backup is then partial on every run. `vss = "off"` avoids that,
+  without a point-in-time view.
+- On the NAS, suspend the maintenance timer and follow
+  [Before the first timer run after an upgrade](docs/maintenance.md#before-the-first-timer-run-after-an-upgrade).
+  With `--apply`, every maintenance run now reads the whole repository while rest-server is
+  stopped. Do the timed preview outside the backup hours, for the same reason. Restic must be
+  0.20.0. Installed systemd units are not replaced.
+
+The first backup uploads every directory's metadata once more. Unchanged files are not read
+again, unless one of the cases above applies. Do not upgrade all servers in one night if the
+link is slow. `restic diff` across the upgrade can list nearly everything as changed.
+
+In monitoring, alert on the exit code or the event id, and on `status --max-age`. These have
+changed:
+
+- `quality` can be null with exit code 3, where it was `partial`.
+- `last_success` can move back to an older backup, or become null, when the newest one is no
+  longer in the repository. `status --max-age` can then exit 30 without a failed backup.
+- `warnings` is filled more often, for example by files with alternate data streams.
+- A server that is shut down during the first seconds of a backup now usually reports that run,
+  with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
+  also exits 130 on Windows.
+- If the repository does not answer before the backup starts, the run now gives up when its
+  time is over, with exit code 20. It could hang until the task's time limit.
+- `hodd snapshots` prints `errors=?` for snapshots that restic rewrote or made.
+- `hodd maintenance` reports its retention decisions on stderr. Restic's table is gone.
+
+Going back works by putting the old executable back, as long as the config does not use
+`http-user` and `http-password-file`, which the old one refuses. Adopt them only when you are
+sure to stay. The old hodd reads the repository, the journal and the status as they are now and
+continues from the newest complete backup. It uploads the directory metadata once more. It can
+list a run under `unresolved_runs` again that the new one had closed. Its
+snapshots again lack local cloud files, and on Linux owner names and extended attributes.
+Backup paths in cloud folders fail again with `vss = "required"`.
 
 ## Testing on Windows
 

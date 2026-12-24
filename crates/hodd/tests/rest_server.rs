@@ -733,6 +733,8 @@ vss = "off"
         }
         xattr::set(&data.join("acl"), b"system.posix_acl_access", &acl)?;
         xattr::set(&data.join("acl"), b"user.note", b"kept \0 bytes")?;
+        xattr::set(&data.join("capable"), b"system.posix_acl_access", &acl)?;
+        xattr::set(&data.join("capable"), b"user.note", b"beside")?;
         let raw = data.join("raw");
         xattr::set(&raw, b"user.\xfe", b"first")?;
         xattr::set(&raw, GENUINE.as_bytes(), b"genuine")?;
@@ -788,7 +790,19 @@ vss = "off"
             );
         }
 
-        // Setting a capability or a security label takes privileges this test lacks.
+        // Setting a capability or a security label takes privileges an ordinary user lacks.
+        // Restic then says nothing, succeeds and skips the attributes the node lists after it,
+        // so hodd lists the others first.
+        if capable.is_ok() && fs::metadata("/proc/self")?.uid() != 0 {
+            let target = d.join("unprivileged");
+            restic.run(&["restore", &id, "--target", utf8_path(&target)?])?;
+            let restored = target.join(data.strip_prefix("/")?).join("capable");
+            assert_eq!(xattr::all(&restored)?, xattr::all(&data.join("capable"))?);
+            assert_eq!(xattr::all(&restored)?.len(), 2);
+            assert!(xattr::has(&data.join("capable"), c"security.capability")?);
+            assert!(!xattr::has(&restored, c"security.capability")?);
+        }
+
         let target = d.join("restore");
         let restored = restic.run(&[
             "restore",

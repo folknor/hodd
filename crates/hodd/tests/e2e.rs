@@ -523,15 +523,40 @@ fn rewritten_partial_snapshot_never_reconciles_as_complete() -> Result<()> {
     assert_eq!(entry["quality"], "partial", "{entry}");
     assert_eq!(entry["snapshot_id"], snapshot_id, "{entry}");
 
-    // With only the copy left the quality is unknown, so the run stays open.
+    // With only the copy left the quality stays unknown. The run is open as long as nothing
+    // newer is committed, and then closed as it is, with one warning.
     restic.run(&["forget", snapshot_id])?;
     e.append_started(run_id)?;
-    let (code, err) = e.hodd(&["backup"])?;
-    assert_eq!(code, 3, "{err}");
-    assert_eq!(last(&e)?["state"], "started");
+    let closing = format!("run {run_id} ended without a recorded result");
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 3);
     let status = e.status()?;
     assert_eq!(status["unresolved_runs"][0], run_id, "{status}");
-    assert!(status["last_success"].is_null(), "{status}");
+    assert!(!status["warnings"].to_string().contains(&closing));
+    for warned in [true, false] {
+        let (code, err) = e.hodd(&["backup"])?;
+        assert_eq!(code, 3, "{err}");
+        let entry = last(&e)?;
+        assert_eq!(entry["state"], "started", "{entry}");
+        assert_eq!(entry["reconciled"], true, "{entry}");
+        let status = e.status()?;
+        assert_eq!(status["unresolved_runs"], serde_json::json!([]), "{status}");
+        assert_eq!(
+            status["warnings"].to_string().contains(&closing),
+            warned,
+            "{status}"
+        );
+        assert!(status["last_success"].is_null(), "{status}");
+    }
+
+    // Looked up again: without the copy nothing in the repository carries the run's tag.
+    let run_tag = format!("hodd-run={run_id}");
+    let copies = restic.run(&["snapshots", "--json", "--tag", &run_tag])?;
+    let copies: Value = serde_json::from_slice(&copies.stdout)?;
+    for copy in copies.as_array().context("snapshot list")? {
+        restic.run(&["forget", copy["id"].as_str().context("id")?])?;
+    }
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 3);
+    assert_eq!(last(&e)?["state"], "not");
     Ok(())
 }
 

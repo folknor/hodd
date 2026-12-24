@@ -231,8 +231,23 @@ mod xattrs {
             )));
         }
         // The kernel promises no order. Sorted, an unchanged entry gives an unchanged node.
-        xattrs.list.sort_by(|a, b| a.name.cmp(&b.name));
+        xattrs
+            .list
+            .sort_by(|a, b| (rank(&a.name), &a.name).cmp(&(rank(&b.name), &b.name)));
         (xattrs, notes)
+    }
+
+    /// Attributes only a privileged user may set go last. Restic 0.20.0 sets them in the
+    /// node's order and, for an ordinary user, skips the rest of the entry's attributes at the
+    /// first one the system refuses, without a word: an ACL after a file capability is lost.
+    fn rank(name: &[u8]) -> u8 {
+        if name.starts_with(b"user.") {
+            0
+        } else if name.starts_with(b"security.") || name.starts_with(b"trusted.") {
+            2
+        } else {
+            1
+        }
     }
 
     fn split(names: &[u8]) -> impl Iterator<Item = &CStr> {
@@ -302,6 +317,27 @@ mod xattrs {
                 matches!(notes.as_slice(), [MetadataNote::ExtendedAttributes(e)]
                     if e.starts_with("`system.posix_acl_access`: ")),
                 "{notes:?}"
+            );
+        }
+
+        #[test]
+        fn attributes_an_ordinary_user_may_set_come_first() {
+            let (xattrs, _) = collect_with(
+                || {
+                    Ok(b"trusted.t\0security.selinux\0system.posix_acl_access\0user.b\0security.capability\0user.a\0".to_vec())
+                },
+                |_| Ok(Vec::new()),
+            );
+            assert_eq!(
+                names(&xattrs),
+                [
+                    &b"user.a"[..],
+                    b"user.b",
+                    b"system.posix_acl_access",
+                    b"security.capability",
+                    b"security.selinux",
+                    b"trusted.t",
+                ]
             );
         }
 

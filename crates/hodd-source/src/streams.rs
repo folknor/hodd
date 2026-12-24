@@ -15,6 +15,8 @@ pub const STREAM_NAME: usize = 24;
 const DEFAULT_DATA: &str = "::$DATA";
 /// Where the Windows Overlay Filter keeps the compressed form of a file's ordinary content.
 const WOF_BACKING: &str = ":WofCompressedData:$DATA";
+/// Where Windows marks a downloaded file with the zone it came from.
+const ZONE_IDENTIFIER: &str = ":Zone.Identifier:$DATA";
 
 const MAX_NAMED: usize = 8;
 const MAX_NAME_CHARS: usize = 64;
@@ -28,6 +30,18 @@ struct Stream {
 impl Stream {
     fn is(&self, name: &str) -> bool {
         self.name.iter().copied().eq(name.encode_utf16())
+    }
+
+    /// Stream names ignore case.
+    fn is_zone_identifier(&self) -> bool {
+        self.name.len() == ZONE_IDENTIFIER.len()
+            && self
+                .name
+                .iter()
+                .zip(ZONE_IDENTIFIER.bytes())
+                .all(|(&unit, byte)| {
+                    u8::try_from(unit).is_ok_and(|u| u.eq_ignore_ascii_case(&byte))
+                })
     }
 
     /// The name without its `:` and `:$DATA` decoration, escaped and shortened.
@@ -84,6 +98,9 @@ fn parse_record(cursor: &mut LeCursor<'_>) -> Option<(usize, Stream)> {
 /// the answer was unreadable in part. `wof` is set where the entry was seen to be backed by
 /// the Windows Overlay Filter. Without that a stream with the backing's name is reported: a
 /// needless note is better than a stream nobody hears about.
+///
+/// A `Zone.Identifier` alone has a note of its own, because most file servers hold downloads
+/// and would otherwise warn on every run. That takes a list known to be whole.
 pub fn notes(info: &[u8], wof: bool, object: &str) -> Vec<MetadataNote> {
     let (streams, complete) = parse(info);
     let mut dropped: Vec<_> = streams
@@ -102,7 +119,12 @@ pub fn notes(info: &[u8], wof: bool, object: &str) -> Vec<MetadataNote> {
         if dropped.len() > MAX_NAMED {
             _ = write!(detail, " and {} more", dropped.len() - MAX_NAMED);
         }
-        notes.push(MetadataNote::Streams(detail));
+        let only_zone = complete && dropped.len() == 1 && dropped[0].is_zone_identifier();
+        notes.push(if only_zone {
+            MetadataNote::ZoneIdentifier(detail)
+        } else {
+            MetadataNote::Streams(detail)
+        });
     }
     if !complete {
         notes.push(MetadataNote::StreamsUnchecked(format!(
@@ -155,14 +177,55 @@ mod tests {
         directory.resize(1024, 0);
         assert_eq!(
             notes(&directory, false, "volume root: "),
-            [MetadataNote::Streams(
+            [MetadataNote::ZoneIdentifier(
                 "volume root: `Zone.Identifier` (26 bytes)".into()
             )]
         );
+        let user = wide(":user:$DATA");
         assert_eq!(
-            notes(&chain(&[(&main, 5), (&zone, 26)]), false, ""),
-            [MetadataNote::Streams("`Zone.Identifier` (26 bytes)".into())]
+            notes(&chain(&[(&main, 5), (&user, 1)]), false, ""),
+            [MetadataNote::Streams("`user` (1 bytes)".into())]
         );
+    }
+
+    #[test]
+    fn a_zone_identifier_is_set_apart_only_when_it_is_alone() {
+        let main = wide("::$DATA");
+        let zone = wide(":zone.IDENTIFIER:$DATA");
+        let backing = wide(WOF_BACKING);
+        let alone = [MetadataNote::ZoneIdentifier(
+            "`zone.IDENTIFIER` (26 bytes)".into(),
+        )];
+        let info = chain(&[(&main, 5), (&zone, 26)]);
+        assert_eq!(notes(&info, false, ""), alone);
+        let info = chain(&[(&zone, 26), (&backing, 9)]);
+        assert_eq!(notes(&info, true, ""), alone);
+
+        for other in [
+            ":user:$DATA",
+            ":Zone.Identifier2:$DATA",
+            ":Zone.Identifier:$OTHER",
+        ] {
+            let other = wide(other);
+            for streams in [
+                vec![(&other[..], 1)],
+                vec![(&zone[..], 26), (&other[..], 1)],
+            ] {
+                let notes = notes(&chain(&streams), false, "");
+                assert!(
+                    matches!(notes.as_slice(), [MetadataNote::Streams(detail)]
+                        if streams.len() == 1 || detail.contains("zone.IDENTIFIER")),
+                    "{notes:?}"
+                );
+            }
+        }
+        // Another stream may be behind the fault.
+        let mut cut = chain(&[(&zone, 26), (&main, 5)]);
+        cut.truncate(cut.len() - 1);
+        assert!(matches!(
+            notes(&cut, false, "").as_slice(),
+            [MetadataNote::Streams(_), MetadataNote::StreamsUnchecked(_)]
+        ));
     }
 
     #[test]

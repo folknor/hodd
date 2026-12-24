@@ -5,3 +5,5 @@ crates/hodd-repo/src/archiver/snapshots/*.txt text eol=lf
 crates/hodd-repo/src/chunker/snapshots/*.txt text eol=lf
 crates/hodd-source/tests/fixtures/restic_windows_tree.json text eol=lf
 crates/hodd/src/status.golden.json text eol=lf
+# State from older builds, repositories included, stays byte for byte as they wrote it.
+crates/hodd/tests/fixtures/b47c179/** -text

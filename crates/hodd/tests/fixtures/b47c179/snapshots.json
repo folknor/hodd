@@ -1,0 +1,235 @@
+[
+  {
+    "time": "2026-12-24T23:19:04.339106936+00:00",
+    "program_version": "hodd 0.1.0",
+    "tree": "e2b38efa570b2e9c4198c973949b582c20eab58e4d8c39daa10351ede538fd96",
+    "paths": [
+      "/srv/hodd/data"
+    ],
+    "hostname": "server",
+    "username": "",
+    "uid": 0,
+    "gid": 0,
+    "tags": [
+      "hodd",
+      "hodd-run=939438df-e86e-409b-aca9-6704515905c8",
+      "site"
+    ],
+    "original": "dae2af3c4148f1a5fb34bd41e78cdbbe38a613e76de4f76d9ee66b48cad2c5ae",
+    "summary": {
+      "files_new": 6,
+      "files_changed": 0,
+      "files_unmodified": 0,
+      "total_files_processed": 6,
+      "total_bytes_processed": 2420017,
+      "dirs_new": 6,
+      "dirs_changed": 0,
+      "dirs_unmodified": 0,
+      "total_dirs_processed": 6,
+      "total_dirsize_processed": 3238,
+      "data_blobs": 4,
+      "tree_blobs": 6,
+      "data_added": 2423249,
+      "data_added_packed": 22407,
+      "data_added_files": 2420011,
+      "data_added_files_packed": 20922,
+      "data_added_trees": 3238,
+      "data_added_trees_packed": 1485,
+      "command": "hodd 0.1.0",
+      "backup_start": "2026-12-24T23:19:04.339182796+00:00",
+      "backup_end": "2026-12-24T23:19:04.507856756+00:00",
+      "backup_duration": 0.1686721,
+      "total_duration": 0.16868252
+    },
+    "id": "dae2af3c4148f1a5fb34bd41e78cdbbe38a613e76de4f76d9ee66b48cad2c5ae"
+  },
+  {
+    "time": "2026-12-24T23:19:04.757379376+00:00",
+    "program_version": "hodd 0.1.0",
+    "parent": "dae2af3c4148f1a5fb34bd41e78cdbbe38a613e76de4f76d9ee66b48cad2c5ae",
+    "parents": [
+      "dae2af3c4148f1a5fb34bd41e78cdbbe38a613e76de4f76d9ee66b48cad2c5ae"
+    ],
+    "tree": "9074fe240e6340f180b03405cb0a699988f2510cd39ba83cf146c0420ac6031e",
+    "paths": [
+      "/srv/hodd/data"
+    ],
+    "hostname": "server",
+    "username": "",
+    "uid": 0,
+    "gid": 0,
+    "tags": [
+      "hodd",
+      "hodd-run=4ed4610d-e675-48e3-81b7-98c43877e599",
+      "site"
+    ],
+    "original": "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6",
+    "summary": {
+      "files_new": 1,
+      "files_changed": 0,
+      "files_unmodified": 6,
+      "total_files_processed": 7,
+      "total_bytes_processed": 2420023,
+      "dirs_new": 0,
+      "dirs_changed": 5,
+      "dirs_unmodified": 1,
+      "total_dirs_processed": 6,
+      "total_dirsize_processed": 3557,
+      "data_blobs": 1,
+      "tree_blobs": 5,
+      "data_added": 3550,
+      "data_added_packed": 1559,
+      "data_added_files": 6,
+      "data_added_files_packed": 47,
+      "data_added_trees": 3544,
+      "data_added_trees_packed": 1512,
+      "command": "hodd 0.1.0",
+      "backup_start": "2026-12-24T23:19:04.759197498+00:00",
+      "backup_end": "2026-12-24T23:19:04.806228142+00:00",
+      "backup_duration": 0.047028564,
+      "total_duration": 0.047217723
+    },
+    "id": "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6"
+  },
+  {
+    "time": "2026-12-24T23:19:05.051108373+00:00",
+    "program_version": "hodd 0.1.0",
+    "parent": "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6",
+    "parents": [
+      "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6"
+    ],
+    "tree": "1fbd4051e8d5482c1e08879c4536d11853616eb3612682598685bbc4f2807433",
+    "paths": [
+      "/srv/hodd/data"
+    ],
+    "hostname": "server",
+    "username": "",
+    "uid": 0,
+    "gid": 0,
+    "tags": [
+      "hodd",
+      "hodd-run=6f40f772-ca0e-4f7c-b490-03e5f7a94db0",
+      "site"
+    ],
+    "original": "e9c38acfb666e2ba4a3535f31d306cf8887a6ebb94652fe2959599979668b67c",
+    "summary": {
+      "files_new": 0,
+      "files_changed": 0,
+      "files_unmodified": 7,
+      "total_files_processed": 7,
+      "total_bytes_processed": 2420023,
+      "dirs_new": 0,
+      "dirs_changed": 4,
+      "dirs_unmodified": 2,
+      "total_dirs_processed": 6,
+      "total_dirsize_processed": 3554,
+      "data_blobs": 0,
+      "tree_blobs": 3,
+      "data_added": 668,
+      "data_added_packed": 594,
+      "data_added_files": 0,
+      "data_added_files_packed": 0,
+      "data_added_trees": 668,
+      "data_added_trees_packed": 594,
+      "command": "hodd 0.1.0",
+      "backup_start": "2026-12-24T23:19:05.052775726+00:00",
+      "backup_end": "2026-12-24T23:19:05.087695996+00:00",
+      "backup_duration": 0.03491826,
+      "total_duration": 0.035102979,
+      "error_count": 1
+    },
+    "id": "e9c38acfb666e2ba4a3535f31d306cf8887a6ebb94652fe2959599979668b67c"
+  },
+  {
+    "time": "2026-12-24T23:19:05.332894877+00:00",
+    "program_version": "hodd 0.1.0",
+    "tree": "c82addcf69d10a0cc1bacae39fa06d76a1f5df244eaef33e1b6497aba3026b1e",
+    "paths": [
+      "/etc"
+    ],
+    "hostname": "server",
+    "username": "",
+    "uid": 0,
+    "gid": 0,
+    "tags": [
+      "hodd",
+      "hodd-run=4d8d1455-b354-4a8a-9a87-602567bb33e5",
+      "site"
+    ],
+    "original": "3c0a113719291a1d8cef769a9d7d0bad412f17c3882d767658aa059ee238d6b1",
+    "summary": {
+      "files_new": 0,
+      "files_changed": 0,
+      "files_unmodified": 0,
+      "total_files_processed": 0,
+      "total_bytes_processed": 0,
+      "dirs_new": 2,
+      "dirs_changed": 0,
+      "dirs_unmodified": 0,
+      "total_dirs_processed": 2,
+      "total_dirsize_processed": 343,
+      "data_blobs": 0,
+      "tree_blobs": 1,
+      "data_added": 330,
+      "data_added_packed": 237,
+      "data_added_files": 0,
+      "data_added_files_packed": 0,
+      "data_added_trees": 330,
+      "data_added_trees_packed": 237,
+      "command": "hodd 0.1.0",
+      "backup_start": "2026-12-24T23:19:05.332961016+00:00",
+      "backup_end": "2026-12-24T23:19:05.36528085+00:00",
+      "backup_duration": 0.032318844,
+      "total_duration": 0.032328954
+    },
+    "id": "3c0a113719291a1d8cef769a9d7d0bad412f17c3882d767658aa059ee238d6b1"
+  },
+  {
+    "time": "2026-12-24T23:19:05.820666237+00:00",
+    "program_version": "hodd 0.1.0",
+    "parent": "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6",
+    "parents": [
+      "927db3e599f17309162ac5ab61f79ce4cb7e18b8bca5e8d08dc82dd140cde6c6"
+    ],
+    "tree": "a25a5d3710f3f83c5da2ffb93d90090682c199c2c812ce884fff6f455bbc788c",
+    "paths": [
+      "/srv/hodd/data"
+    ],
+    "hostname": "server",
+    "username": "",
+    "uid": 0,
+    "gid": 0,
+    "tags": [
+      "hodd",
+      "hodd-run=f3f5881a-3df2-4204-b104-d7b158453bf4",
+      "site"
+    ],
+    "original": "91a20db5d2f84b69040e1d5b6ef902931c3ca3ae1bf84428fb5179a93dde80b2",
+    "summary": {
+      "files_new": 0,
+      "files_changed": 0,
+      "files_unmodified": 7,
+      "total_files_processed": 7,
+      "total_bytes_processed": 2420023,
+      "dirs_new": 0,
+      "dirs_changed": 4,
+      "dirs_unmodified": 2,
+      "total_dirs_processed": 6,
+      "total_dirsize_processed": 3557,
+      "data_blobs": 0,
+      "tree_blobs": 3,
+      "data_added": 671,
+      "data_added_packed": 594,
+      "data_added_files": 0,
+      "data_added_files_packed": 0,
+      "data_added_trees": 671,
+      "data_added_trees_packed": 594,
+      "command": "hodd 0.1.0",
+      "backup_start": "2026-12-24T23:19:05.822538549+00:00",
+      "backup_end": "2026-12-24T23:19:05.85735247+00:00",
+      "backup_duration": 0.034811881,
+      "total_duration": 0.03497995
+    },
+    "id": "91a20db5d2f84b69040e1d5b6ef902931c3ca3ae1bf84428fb5179a93dde80b2"
+  }
+]

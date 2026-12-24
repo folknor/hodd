@@ -408,6 +408,8 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
     fs::write(target.join("Probe"), b"content")?;
     fs::write(target.join("Probe:first"), b"1")?;
     fs::write(target.join("Probe:second"), b"22")?;
+    fs::write(target.join("Marked"), b"content")?;
+    fs::write(target.join("Marked:Zone.Identifier"), b"[ZoneTransfer]")?;
     volume_mount(root)?;
     for (path, name, bytes) in [
         (&target, "of-target", &b"333"[..]),
@@ -450,6 +452,15 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
             (&target, of_target.into()),
             (&target.join("Probe"), of_probe.into()),
         ])
+    );
+    let marked = notes
+        .iter()
+        .filter(|(kind, _, _)| *kind == WalkNoteKind::ZoneIdentifier)
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(marked.as_slice(), [(_, Some(path), detail)]
+            if *path == target.join("Marked") && detail == "`Zone.Identifier` (14 bytes)"),
+        "{notes:?}"
     );
 
     let (_, notes) = collect(roots.clone(), Mounted(live(&target)?), &rules)?;

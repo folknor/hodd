@@ -56,6 +56,26 @@ pub fn set(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
     set_raw(&c_path(path)?, &CString::new(name)?, value)
 }
 
+/// Whether `path` has the attribute `name`, whatever its namespace.
+///
+/// # Errors
+///
+/// Returns the system's error.
+pub fn has(path: &Path, name: &CStr) -> io::Result<bool> {
+    let path = c_path(path)?;
+    // SAFETY: both strings are NUL-terminated, and a length of zero asks for the size only.
+    let len = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if len >= 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ENODATA) {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
 /// Every attribute of `path` but the `security.*` ones, which the host may add by itself.
 ///
 /// # Errors

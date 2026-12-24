@@ -1,0 +1,16 @@
+version = 1
+
+[repository]
+url = "/srv/hodd/repo"
+password-file = "/srv/hodd/password"
+password-format = "plain"
+host = "server"
+
+[backup]
+paths = ["/etc"]
+vss = "off"
+state-dir = "/srv/hodd/state"
+tags = ["site"]
+
+[exclude]
+globs = ["/etc/**"]
