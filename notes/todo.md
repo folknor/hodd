@@ -1,8 +1,8 @@
 # TODO
 
 The VSS requester's contracts are documented in the code (`hodd_vss::SnapshotSet` and
-the `win` requester modules). `.github/workflows/windows.yml` (manual, `gh workflow run
-windows.yml`) builds `hodd.exe` and runs the native tests, the elevated VSS tests and
+the `win` requester modules). `.github/workflows/windows.yml` (on pushes to
+`main`, and by hand) builds `hodd.exe` and runs the native tests, the elevated VSS tests and
 `scripts/windows-e2e.ps1` on a GitHub Windows Server 2022 runner; it passes. Proven
 there: VSS backup with a locked file, DPAPI, stock restic check and restore with owner,
 DACL, SACL, attributes, times and EAs, junction encoding, the scheduled task as SYSTEM,
@@ -22,6 +22,7 @@ history or log chain.
 
 - Two-hop VHDX mounts: the runner's VSS refuses the fixture with
   `VSS_E_NESTED_VOLUME_LIMIT`, so mount crossing into a child shadow is still untested.
+  Nothing tracks providing a host whose VSS can run it.
 - A real server: `ps/server-smoke.ps1`, least invasive steps first.
 - Abrupt power-loss durability of the write-through publication.
 - The event source after a PowerShell upgrade (the message file lives in the
@@ -93,15 +94,24 @@ Open laterals:
   --hotpath` refuses it.
 - hodd#13 (move to straumr) is still open although f9bd555 landed the move. What
   remains may only be the Windows runs under item 5, which is a guess.
+- Stale statements in the notes files, found by swarm work. `CLOSE_GRACE`,
+  `CLOSE_RESERVE` and the Unix `_exit(130)` are in `crates/hodd/src/interrupt.rs`, not
+  `platform.rs` as BUG-204 (`bugs.md`), DEF-053 and DEF-214 (`bugs-defect.md`) say.
+  DES-006 (`design.md`) counts `ErrorKind` variants that include `ExternalCommand` and
+  `Other`, which no longer exist, and omits that `listed_result` also matches
+  `FILE_TOO_LARGE`. DES-062 (`design.md`) says `windows-vss.ps1` runs the hodd-vss
+  `windows` test binary twice; it runs it once and then the ignored library tests.
+  VER-031 and VER-044 (`verification.md`) record largely the same unproven mount
+  crossing.
+- The swarm's session ledger (`data/replace-restic/ledger.md`, the orchestrator's file)
+  still queues VER-066 although it landed, and names
+  `notes/replace-restic/items.md`, which does not exist.
 
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
   only runs in the maintenance window with rest-server stopped. `no-start-after` exists
   only to keep hodd out of that window; with M4 it can go.
-- Version the run journal so upgrades can read or migrate existing files. Upgrades
-  must preserve repositories, configs, scheduled tasks, status and snapshot lineage.
-  The worker protocol can change with the binary and the cache can be rebuilt.
 - SQL through VSS component mode, as the built-in alternative to `hooks/sql-backup.ps1`:
   a component-mode backup of SQL Server's writer, the way Windows Server Backup does it.
   Large, Windows-only, and restoring it needs VSS restore support. Not chosen: the hook

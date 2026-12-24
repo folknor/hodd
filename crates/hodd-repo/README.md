@@ -53,8 +53,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
   stock restic can restore them where UID and GID 0 are unmapped.
 
 - `Node::generic_attributes` carries restic's generic attributes, including Windows
-  security descriptors and file attributes. The node serializer places the field
-  between `meta` and `content`, and node comparisons include it in field order.
+  security descriptors and file attributes. Node comparisons include it between `meta`
+  and `content`.
+
+- Trees are written with the bytes stock restic would write for the same nodes:
+  restic's field order and defaults, its zero time for a missing timestamp (which reads
+  back as missing), dates before the year 0 moved into it, and Go's quoting of names and
+  JSON strings. `restic rewrite` refuses a snapshot otherwise, and `restic repair
+  snapshots` replaces it. Which characters Go quotes depends on its Unicode version, so
+  `scripts/go-printable.py` reads them from the pinned restic. The `restic_rewrite` test
+  checks all of this against that release.
 
 - Restic JSON uses serde attributes and in-tree adapters for time strings and base64.
   The base64 adapter writes padding and accepts input with or without padding.
@@ -368,8 +376,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   first backend read failure is recorded.
 - Blob storage uses two indexed slots in tree-then-data order.
 - `IndexedIdsStatus` holds tree locations, and data blob IDs with plaintext lengths. Tree
-  lookup uses the locations, data deduplication needs only the IDs, and parent reuse adds
-  up the lengths.
+  lookup uses the locations, and parent reuse adds up the lengths. Data deduplication
+  decides by ID alone. A chunk whose length the index has wrong is still not stored again,
+  since a reader may take the wrong entry first. `BackupDiagnostics::index_length_mismatch`
+  reports each file with such chunks.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
@@ -413,11 +423,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
   count is omitted when zero.
 - `Repository::archive_with_parent_outcome` returns the snapshot and the result of
   loading its comparison parent. Snapshot summaries count parent tree lookups that could
-  not use a live copy (including lookups recovered from a marked pack) and parent nodes
-  that could not be used: entries rejected in each parent tree loaded, directories without
-  a subtree, and files whose content list is absent, names a blob the index lacks or does
-  not add up to the file size. hodd reports these as recovery warnings. Unrepaired tree
-  references are the separate count above and keep the `hodd-unrepaired-trees` tag.
+  not read and decode a live copy (including lookups recovered from a marked pack) and
+  parent nodes that could not be used: entries rejected in each parent tree loaded,
+  directories without a subtree, and files whose content list is absent, names a blob the
+  index lacks or does not add up to the file size. hodd reports these as recovery warnings.
+  A tree below the root that was read but does not decode is also reported by directory
+  through `BackupDiagnostics::parent_tree_undecodable`. Unrepaired tree references are
+  the separate count above and keep the `hodd-unrepaired-trees` tag.
 - `Repository::archive` requires at least one backup root; the `as_path` and `no_scan`
   options and the backup size pre-scan were removed, as was `ReadSource::size`, which
   only the scan used.
@@ -537,10 +549,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   being read) is reported through the backup diagnostics; the node records the bytes
   read, as before.
 - Per-entry backup diagnostics have their own sink, `BackupDiagnostics`, a required
-  argument of every archive entry point with no default method bodies: a skipped entry
-  (scan or archival stage, under the file's own path rather than its directory) and a
-  changed file length. The progress layer that used to carry them is gone entirely
-  (`Progress`, `RusticProgress`, `ProgressBars`, `NoProgressBars`,
+  argument of every archive entry point: a skipped entry (scan or archival stage, under
+  the file's own path rather than its directory), a changed file length, a wrong chunk
+  length in the index and a parent tree that does not decode. Only the last two have
+  default bodies, which write a `debug!` line. The progress layer that used to carry the
+  others is gone entirely (`Progress`, `RusticProgress`, `ProgressBars`, `NoProgressBars`,
   `Repository::new_with_progress`); hodd showed no progress, and `Repository::new`
   cannot fail. A file
   entry without a reader, or whose path does not end in its node's name, stops the

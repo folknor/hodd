@@ -197,6 +197,11 @@ even if a later attempt failed. It exits 0 when that record is within the limit 
 (stale) when the record is absent or older. A missing, unreadable or invalid status file,
 a config error affecting status, or a future success time yields exit 1.
 
+When a backup gets a complete snapshot listing, hodd checks the newest complete backups in
+its journal against it. If the last one was forgotten, the run warns, and the status names
+the newest one it finds. Until such a run, `status` still counts a backup that was
+forgotten. A copy rewritten by restic does not count as the original.
+
 `status` uses the config to locate the status file and works offline. The
 `repository_id` in JSON identifies the journal binding for the recorded history.
 The configured repository's identity is unverified by `status`. If the repository
@@ -228,8 +233,9 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
 
-A run refused before the journal admits it (11, 23, a run directory that already exists)
-leaves the previous `status.json` in place. When `event-log` is enabled, hodd still
+A run refused before the journal admits it (11, 23, a run directory that already exists,
+a journal written by a newer hodd in a format this one does not know) leaves the previous
+`status.json` in place. When `event-log` is enabled, hodd still
 records such a refusal as an event with its exit code and reason, as it does for every
 refusal after the configuration loads. A configuration that does not load goes to stderr
 only, since the event-log setting is not known yet. Every other backup publishes one event and gives after hooks its result as
@@ -359,15 +365,19 @@ schedule for each host, including seasonal clock changes. Synchronous work in fl
 On Windows, replace `hodd.exe` while no backup is running, then run
 `check-config`.
 
+An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
+version only if the format changed. A hodd that does not know that version refuses to back
+up, with exit 1, and leaves the journal and `status.json` as they are.
+
 ## Testing on Windows
 
 For a first live trial, follow the [Windows deployment and test checklist](docs/windows-pilot.md).
 It verifies a small restore before backing up real shares.
 
-Once the workflow is on the default branch, start it with
-`gh workflow run windows.yml`. The Windows end-to-end job backs up to an append-only
+The Windows workflow runs on pushes to `main`, and `gh workflow run windows.yml` starts
+it by hand. The Windows end-to-end job backs up to an append-only
 rest-server, checks the repository data with stock restic, and restores a fixture with
-long Unicode paths, links and NTFS metadata. Use `-f sql=true` to also install SQL Server
+long Unicode paths, links and NTFS metadata. Start it by hand with `-f sql=true` to also install SQL Server
 2022 Express: that job verifies that the required SqlServerWriter completes a VSS backup,
 checks the SQL repository with stock restic, and restores the hook's native `COPY_ONLY`
 backup for `DBCC CHECKDB`. The workflow pins `windows-2022`

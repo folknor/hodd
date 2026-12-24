@@ -104,7 +104,7 @@ drifting. (windows-scripts)
 
 ## HYG-050 - VSS diagnostics are strings, unlogged or without their subject
 
-`Created.warnings` is `Vec<String>` assembled at the site (COM security, mount-edge text),
+`Created.warnings` is `Vec<String>` assembled at the site (COM security),
 while writer findings and cleanup issues are typed, and the crate also `log::warn!`s directly.
 In `com::wait` the post-Cancel `QueryStatus` is `warn!` though "logged only, never changes the
 outcome", so a timeout produces a warn line with no set or volume id plus the caller's
@@ -215,16 +215,6 @@ stalls the ordered head and the pack writers and records payload bytes per stage
 assembly, queue and write, retained skipped-tree bytes, pending index entries and peak RSS would
 validate it. The packer and index five-minute age checks are admission-driven, so idle time and
 slow I/O can push index publication past ten minutes. (pipeline, tooling)
-
-## HYG-012 - CI's Windows build has no source identity
-
-Builds through brokkr now embed a content-exact source identity (`scripts/source-identity.sh`
-through `[cargo_env]` and a `crates/hodd` build script), and the worker gate compares it, so a
-same-version source change is refused. CI's Windows job builds with plain `cargo`, so the
-`hodd.exe` that real hosts run greets with the package version only and a same-version rebuild
-still passes there. Either move that build through brokkr (and check the script runs on the
-runner) or accept it. The identity deliberately covers source, not compiler or features.
-(supervisor)
 
 ## HYG-043 - Archiver state grows with the backup
 

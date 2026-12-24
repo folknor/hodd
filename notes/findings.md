@@ -200,21 +200,6 @@ narrows the race without closing it.
 which removes the race. Filing note: until then, record the reason for hodd's order at the code.
 **Footprint:** `repo/commands/init.rs`, `crates/hodd-repo/README.md`.
 
-## LAT-074 - Stock restic refuses to rewrite the tree of a hodd snapshot
-
-**Sources:** swarm work on parent choice. **Evidence:** reproduced once with restic 0.20.0 on a snapshot hodd
-wrote on Linux; which field differs is not known.
-**When:** now.
-
-`restic rewrite --exclude a.txt <id>` fails with `cannot encode tree at "/" without losing information`.
-restic decodes a tree, encodes it again and stops if the result differs (`internal/data/walker/rewriter.go`),
-so hodd's tree JSON is not byte for byte what restic would write, already at the root. A rewrite of metadata
-only (`--new-host`) works, and check and restore are not affected. `repair snapshots` was not tried. An
-operator who wants to remove a file from existing snapshots, such as a secret backed up by mistake, cannot.
-
-**Fix:** none proposed. Find the differing field or spelling first.
-**Footprint:** `repo/blob/tree.rs`, `repo/backend/node.rs`, `crates/hodd/tests/e2e.rs`.
-
 ## LAT-075 - A configured tag `hodd-unrepaired-trees` is accepted and then silently dropped
 
 **Sources:** swarm work on parent choice. **Evidence:** read in source, not run.
@@ -226,24 +211,6 @@ snapshot without unrepaired trees, so a `[backup] tags` entry with that name nev
 
 **Fix:** none proposed. Filing note: reserve it too.
 **Footprint:** `src/protocol.rs`, `src/config.rs`, `README.md`.
-
-## LAT-077 - Backups deduplicate against a blob whose indexed length is wrong
-
-**Sources:** swarm work on tree decoding and parent reuse. **Evidence:** read in source, not reproduced.
-**When:** now for a warning. Repairing the index is a check's job.
-
-`FileArchiver::backup_reader` skips writing a chunk when `has_data(id)` is true and never compares
-`ReadIndex::data_len` with the length of the chunk it just read. It takes an index that decrypts correctly but
-states a wrong length, or two entries that disagree: a faulty or hostile writer with the key, not bit rot.
-Stock restic's restore advances the file offset by the length of the first listed copy
-(`fileRestorer.forEachBlob`), so later chunks land wrong. hodd says nothing on a first backup or a changed
-file. An unchanged file is refused as a parent and read again each time, which shows only as the parent node
-warning.
-
-**Fix:** a warning that names index damage. Writing another copy of the chunk does not help, because restore
-may still take the wrong entry first.
-**Footprint:** `repo/archiver/file_archiver.rs`, `src/worker.rs`.
-**Existing entries:** LAT-046 covers damaged stored data.
 
 ## LAT-079 - Retention counts a partial snapshot like a complete one
 
@@ -285,18 +252,134 @@ that overruns it. `--apply` now reads all pack data, so runs are longer.
 **Footprint:** `systemd/hodd-maintenance.service`, `docs/maintenance.md`, `README.md`.
 **Existing entries:** DEF-042 covers a backup that outlasts its allowance, the other direction.
 
-## LAT-085 - A parent tree that does not decode is reported as having no live copy
+## LAT-085 - Two backup diagnostics have default bodies
 
-**Sources:** swarm work on tree decoding and parent reuse. **Evidence:** read in source.
+**Sources:** the warnings for wrong index lengths and undecodable parent trees. **Evidence:** read in source.
+**When:** now, once nobody else is editing `rest_server.rs`.
+
+`BackupDiagnostics::index_length_mismatch` and `parent_tree_undecodable` write a `debug!` line where an
+implementation leaves them out, so a new implementation can miss both events without noticing. They have
+defaults only because the test sink `NoDiagnostics` could not be edited when they were added. The worker's
+sink implements both.
+
+**Fix:** implement both in `NoDiagnostics`, remove the default bodies, and correct the trait's doc and "Per-entry
+backup diagnostics" in the crate README.
+**Footprint:** `repo/diagnostics.rs`, `crates/hodd/tests/rest_server.rs`, `crates/hodd-repo/README.md`.
+
+## LAT-087 - A log write that fails partway glues the next line onto it
+
+**Sources:** swarm work on log delivery. **Evidence:** read in source, not reproduced.
 **When:** now.
 
-Bad entries are now rejected one by one and counted with their own warning. A tree that reads correctly but
-fails to decode as a whole still only adds to "parent tree lookups could not use a live copy", and for a
-subtree `Parent::set_dir` logs just the error kind at `debug!`. Nothing above debug level says the tree was
-read but not understood.
+The log writer writes each line with `write_all`. If part of a line reaches the file before the error (a full disk
+that is then freed), the next line starts on the same text line, so its timestamp and run tag sit in the middle of
+it. Status already reports the first failed write.
 
 **Fix:** none proposed.
-**Footprint:** `repo/archiver/parent.rs`, `src/worker.rs`.
+**Footprint:** `src/logging/delivery.rs`.
+
+## LAT-088 - A blob that fails to decrypt is not classed as damage and loses its error code
+
+**Sources:** swarm work on damaged reads. **Evidence:** read in source.
+**When:** now.
+
+`read_encrypted_partial` wraps a decrypt or decompress failure in "error processing {tpe}:{id} at {location}",
+keeping the inner kind and dropping the code. A blob whose MAC fails is `ErrorKind::Cryptography` with no code on
+the outer error (the code survives only in the cause chain), while a whole file with the same fault is
+`RepositoryDamage` with a code, and a blob with the wrong id is `RepositoryDamage` with one too. No decision in
+the code depends on it today. It is wrong in the operator's text and for any later check that sorts read failures
+by kind or code.
+
+**Fix:** none proposed.
+**Footprint:** `repo/backend/decrypt.rs`.
+**Existing entries:** DES-006.
+
+## LAT-089 - Indexes hodd already wrote hold a null length that restic's development tree refuses
+
+**Sources:** swarm work on damaged reads (scout and implementer). **Evidence:** read in restic's source, not
+reproduced.
+**When:** before the restic on any host is upgraded past the pinned version. With the next entry, on the
+index size limit, it decides when that can happen.
+
+hodd wrote `"uncompressed_length":null` for uncompressed blobs (compression off, version 1 repositories, empty
+blobs) until it began omitting the field. restic's `decodeJSONUint` in
+`internal/repository/index/index_decode_go127.go` (commit 1f76eb6a2, used when built with go1.27) accepts only a
+number. No tag in the local restic clone contains that commit, and the pinned 0.20.0 reads these indexes. Index
+files are immutable, so existing ones stay as they are. If a release ships that decoder, a repository holding one
+fails to load in it. rustic writes `null` too.
+
+**Fix:** none decided. Possible: report it to restic before a release, or rebuild the affected indexes with a
+restic that still reads them (not tried). Keep restic at the pinned version until this is settled.
+**Footprint:** `scripts/interop-versions.env`, `docs/maintenance.md`; perhaps `repo/repofile/indexfile.rs`.
+
+## LAT-090 - hodd accepts indexes of twice the size restic's development tree will read
+
+**Sources:** check L11, swarm work on the small items. **Evidence:** read in source.
+**When:** before the restic on any host is upgraded past the pinned version, with the entry above.
+
+`FileType::max_stored` allows 256 MiB for an index. restic 0.20.0 has no limit. Development commit 00b2f19c3 caps
+indexes at 128 MiB (keys, locks and config at 1 MiB, snapshots uncapped). The comment at `max_stored` says so
+already; the ceiling itself was left alone and is an open question.
+
+Filing note: the indexer saves at `INDEX_BATCH_BLOB_THRESHOLD` (50,000 blobs), so by reading, the indexes hodd
+writes stay far below 128 MiB. Check first whether this limit can affect any real repository at all, and so
+whether it has any say in the upgrade.
+
+**Fix:** none proposed. Filing note: lower the index ceiling, or record why it stays.
+**Footprint:** `repo/backend.rs`, `repo/index/indexer.rs`.
+
+## LAT-091 - A mount folder's name can be taken from another directory if a parent becomes a junction
+
+**Sources:** swarm work on VSS mounts (the implementer's partner). **Evidence:** read in source, not run.
+**When:** now. The rewrite of mount crossing (BUG-057) left this path as it was.
+
+`normalized_mount_folder` opens the enumerated mount folder by its whole path, and only the last component is
+opened without following a reparse point. If a directory above it is replaced by a junction to elsewhere on the
+same volume between enumeration and open, the open can succeed on another directory, and the planner takes that
+directory's name for the mount folder. It needs a namespace change inside the planning window and a matching
+entry at the junction's target. The walk crosses mounts by the target it meets in the shadow, so no wrong volume is crossed,
+but the real mount can be filtered out of the scope and not shadowed. The handling of folders that cannot be
+opened goes top-down and stops at reparse points; the path that succeeds does not.
+
+**Fix:** none proposed.
+**Footprint:** `crates/hodd-vss/src/win/volume.rs`.
+**Existing entries:** BUG-057.
+
+## LAT-092 - A file marked offline but without recall bits is opened and read
+
+**Sources:** swarm work on uncaptured content. **Evidence:** read in source, not run. Whether it is intended was
+not established.
+**When:** now.
+
+`reparse::classify` decides on recall bits and reparse tags. `FILE_ATTRIBUTE_OFFLINE` alone on a file that is not
+a reparse point is not treated as a placeholder, so the file is opened and read.
+
+**Fix:** none proposed.
+**Footprint:** `source/reparse.rs`.
+
+## LAT-093 - Unix nodes record no user or group names
+
+**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 item 2. **Evidence:** read in source.
+**When:** now.
+
+A node carries uid and gid but no user or group name. The report asked for the names together with the Linux
+extended attributes; the attributes are recorded now and the names are not.
+
+**Fix:** record them. Filing note: cover them in the interop comparison with a stock restic backup.
+**Footprint:** `source/source.rs`, `source/sys/unix.rs`, `crates/hodd/tests/rest_server.rs`.
+
+## LAT-094 - A snapshot records neither its source's naming rules nor full file ids
+
+**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 items 7 and 8. **Evidence:** read in
+the report and this file.
+**When:** now for capture. A reader needs it with hodd's own restore.
+
+The source platform and its naming rules are not recorded, so a reader has to guess them from path shapes. File
+ids of 128 bits are folded to 64. The report calls the full id useful but not a gate for restore.
+
+**Fix:** record both. Filing note: stock restic warns about each unknown generic attribute, so weigh where they
+go.
+**Footprint:** `source/source.rs`, `source/sys/windows.rs`, `repo/repofile/snapshotfile.rs`.
 
 # Part 2: waits on, or resolved by, new work
 
@@ -341,28 +424,30 @@ discard old history.
 is that record: a published snapshot without a file raises an alarm and stops destruction (contract 3.1
 and 5.1).
 **Footprint:** hodd's server (new).
-**Existing entries:** DEF-061.
+**Existing entries:** LAT-048.
 
-## LAT-048 - The last success can be a backup that no longer exists
+## LAT-048 - A forgotten backup counts as fresh until the next run lists the repository
 
-**Sources:** prune L11. **Evidence:** the report names DEF-061 and gives no mark of its own.
+**Sources:** prune L11. **Evidence:** read in source.
 **When:** resolved by hodd's own server. Matters more once hodd prunes.
 
-`last_success` in the status can name a snapshot that has been pruned, so `status --max-age` counts a
-backup that is gone as fresh.
+A run with a complete snapshot listing passes over a complete backup whose snapshot is gone, and the
+journal remembers it. `status` itself works offline. So if the last complete backup is forgotten after the
+last such run, `status --max-age` counts it as fresh until a run lists the repository again.
 
 **Fix:** answer the freshness question from the server's receipts. The contract's run query says whether
 a run's snapshot is live, in the trash or absent (6.1). It does not say whether the backup was complete.
-**Footprint:** `src/status.rs`, `src/supervisor.rs`, `src/journal.rs`; hodd's server (new).
-**Existing entries:** DEF-061 describes the mechanism. Work the two together.
+**Footprint:** `src/status.rs`, `src/commands.rs`; hodd's server (new).
 
-## LAT-049 - A backup whose snapshot was forgotten can be recorded as failed
+## LAT-049 - A forgotten backup is recorded as not committed if its run never recorded the outcome
 
 **Sources:** contract L5. **Evidence:** the code is verified; the effect is inferred.
 **When:** resolved by hodd's own server.
 
-If a run is still unresolved when its snapshot is forgotten, `reconciled_entry` finds nothing in a
-complete listing and records that the run committed nothing. In fact it did.
+The outcome is journaled once the snapshot set is released, before the after hooks. If the run is killed
+between the snapshot's upload and that point, or the journal cannot be written, and the snapshot is
+forgotten before the next run, `reconciled_entry` finds nothing in a complete listing and records `not`
+with `reconciled`. In fact the run committed.
 
 **Fix:** use the run query, which still finds the snapshot while it is in the trash (contract 6.1).
 **Footprint:** `src/supervisor.rs`; hodd's server (new). Do it with the second half of LAT-004.

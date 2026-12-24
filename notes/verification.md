@@ -24,10 +24,17 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
-## VER-205 - Some Windows tests are never run by the workflow
+## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
 
-`short_name_root_alias_is_rejected` (hodd-source) is ignored. `shadow_walk_crosses_two_volume_mounts` skips for lack of a mount fixture, which VER-031 already
-records. (swarm work on Windows links)
+The worker thread in `hodd_vss::win` logs teardown issues itself when the handle goes away before handoff or
+before sending a command. The drop test covers only the second case; the doc comment on `run` says the first is
+untested. (swarm work on VSS mounts)
+
+## VER-211 - Restoring Linux file capabilities is never tested
+
+The interop test compares `security.capability` with a stock restic backup at capture only, because restoring it
+needs privileges. That stock restic restores the capability from a hodd snapshot is unproven. User attributes and
+ACLs are restored in the test. (swarm work on Linux extended attributes)
 
 ## VER-207 - The Windows tree fixture is not a tree restic would write
 
@@ -35,40 +42,6 @@ records. (swarm work on Windows links)
 is not strictly increasing byte order; restic 0.20.0 restore rejects such a tree. The test decodes node by
 node, so nothing notices. VER-034 covers that the fixture is transcribed, not this. (swarm work on tree
 decoding and parent reuse)
-
-## VER-001 - The Windows workflow runs only on manual dispatch, so it gates nothing
-
-`.github/workflows/windows.yml` has only a `workflow_dispatch` trigger; no push or PR runs it.
-It is the only runtime proof of every `#[cfg(windows)]` path: job objects with kill-on-close,
-the console control handler, the Windows hook environment allowlist, hook command-line quoting,
-DPAPI, Task Scheduler, the event log, the Windows run lock, and all of hodd-vss's `src/win/`.
-Every "proven on Windows" claim (the README's "Testing on Windows" section, the "Proven there"
-list in `notes/todo.md`) dates from the last time someone dispatched it by hand, carries no
-commit, and goes stale on the next commit that touches `cfg(windows)` code. There is no badge,
-schedule or gate recording when it last ran. The AGENTS.md invariant says Windows code is
-unproven until run on a Windows box; a regression in `src/win/` goes unseen until someone
-remembers to dispatch. The vss hunter calls this the largest gap in its scope; the
-binary-control hunter puts it first by false confidence. The windows-scripts hunter finds the
-README section accurate and the todo claim acceptable for a notes file.
-
-Proposed: run the workflow on push to `main` or nightly, or at least on pushes touching
-`crates/hodd-vss`, `crates/hodd/src/vss.rs`, `crates/hodd-source`, `crates/*/src/**/win*`,
-`ps/`, `hooks/` or `scripts/windows-*`; treat the recorded run as part of the definition of done
-for any `cfg(windows)` change. (vss, binary-control, windows-scripts)
-
-## VER-002 - No CI runs the Linux interop test
-
-AGENTS.md says that on Linux x86_64 the interop test proves restorability against the binaries
-in `interop-bin/`. The only workflow is the dispatch-only Windows one, and
-`crates/hodd/tests/rest_server.rs` is `cfg(all(target_os = "linux", target_arch = "x86_64"))`,
-so the Windows job's `cargo test --workspace` compiles it out. The invariant is checked only
-when a developer runs `brokkr check` on a host with `interop-bin/` filled; nothing enforces it on
-a commit. The Windows e2e runs stock restic `check --read-data` and `restore`, but only on
-manual dispatch. Doc and setup agree with each other, but "proves" overstates a check that runs
-only when someone remembers; the hunter thinks the document is the wrong side until the test
-grows (see the interop entries below). Proposed: a Linux workflow that fetches the pinned
-binaries and runs `rest_server.rs`, or reword the invariant as a local check.
-(binary-reporting)
 
 ## VER-018 - Bench contract tests echo their stubs
 
@@ -100,18 +73,16 @@ The `hodd-test` driver's fake VSS set hands the worker `ResolverSpec::Live` (the
 `vss_release_is_bounded`, `worker_deadline_stop`, `stalled_worker_stdin_is_supervised` and
 `expired_hook_budget_skips_vss_and_worker` prove the supervisor's side only (modes, complete
 after commit, abort otherwise, bounded release). The production path, `ShadowMap` serde through
-the job, `validate` on decode, `Resolution::Blocked` handling, "never fall back to the live path"
-and mount-edge classification, is observed only on the Windows happy path: one root on C:, no
-mounts, no blocked edges, default `MountPolicy::Include` and `UnsupportedVolume::Fail`. Never
+the job, `validate` on decode, "never fall back to the live path" and mount crossing by target, is observed only on the Windows happy path: one root on C:, no
+mounts, default `MountPolicy::Include` and `UnsupportedVolume::Fail`. Never
 against real VSS: `required` failure exiting 22, `preferred` falling back, a hung release giving
 `vss-unfinished`, a deadline stop releasing with abort. A real `ShadowMap` cannot stand in on
 Linux: its roots carry a drive letter, the read path it builds is backslash-spelled, and a Unix
-walker follows an ordinary stand-in directory without consulting the mount map. The `walk.rs`
-tests use a local prefix resolver whose `at_entry` is equality, not `ShadowMap`'s depth rule.
+walker never meets a volume mount. The `walk.rs` tests use a local prefix resolver.
 
 Proposed: Windows cases in the lifecycle harness with a `ShadowMap` whose device base is a
 stand-in directory (distinct live and stand-in contents, assert the restored bytes), a fixture
-reparse point the Windows walker classifies as a mount for the blocked edge, and a deadline stop
+reparse point the Windows walker classifies as a mount of an uncaptured volume, and a deadline stop
 with `vss = required` and the worker-hang seam. (vss, binary-control, source)
 
 ## VER-051 - The locked-file e2e case proves the read succeeds, not that it is frozen
@@ -221,8 +192,8 @@ Windows e2e has a single root. (source)
 ## VER-044 - Mount crossing through a real shadow is unproven
 
 The two-hop VSS test is now opt-in (`HODD_VSS_MOUNT_FIXTURE`), fails on VSS errors when enabled,
-and the default run no longer builds the VHDX fixture. Real mount discovery, `verify_edges` and
-`resolve_path` crossing into a child shadow remain unproven: run the opt-in case on a host whose
+and the default run no longer builds the VHDX fixture. Real mount discovery and
+crossing into a child shadow by the mount's target remain unproven: run the opt-in case on a host whose
 provider takes all three volumes in one set, or add a one-hop case to hosted CI once a fixture is
 shown to work there. (vss, windows-scripts)
 
@@ -263,8 +234,8 @@ node-field parity and atime and ctime are not compared. (repo-pipeline, source)
 ## VER-030 - Windows walker coverage gaps
 
 `crates/hodd-source/tests/walk_windows.rs` now walks real NTFS trees (links, junctions, hard
-links, WOF, EAs, 8.3 alias, a replaced entry, mapped and blocked junctions). Run 51465912829 passed the
-non-ignored cases at b47c179. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
+links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). Run 51465912829 passed the
+non-ignored cases at b47c179, before the volume mount cases existed. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
 volume mount traversal and alias detection, and legacy FAT ids. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers

@@ -80,6 +80,38 @@ Check the NAS clock, investigate unexpected timestamps or spikes in snapshot
 counts and suspend automatic deletion if a client may be compromised. See
 [restic's guidance for append-only mode](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode).
 
+## Remove a file from existing snapshots
+
+To take a file out of the history, such as a secret backed up by mistake, first
+exclude it in the backup host's config, or the next backup stores it again. Then
+rewrite the snapshots with restic on the NAS, with the server stopped and all
+backups finished as for maintenance:
+
+```sh
+restic -r /srv/restic/repo rewrite --dry-run --exclude '/C/Users/x/secret.txt'
+restic -r /srv/restic/repo rewrite --forget --exclude '/C/Users/x/secret.txt'
+restic -r /srv/restic/repo prune
+```
+
+This covers every snapshot in the repository. Append snapshot IDs to limit it. With
+`--forget`, restic deletes each original once its replacement is saved. The data
+goes with the prune, unless another file has the same content. A secret that was
+in a backup should be changed all the same.
+
+Restic refuses snapshots from older versions of hodd with `cannot encode tree at
+"/" without losing information`. Those need a conversion first:
+
+```sh
+restic -r /srv/restic/repo repair snapshots --forget ID
+```
+
+Convert only snapshots that pass a check, since the command also removes what it
+cannot read. It prints the ID of the converted snapshot, which `rewrite` accepts.
+Without `--forget` the original stays, and the file with it.
+
+Hodd treats a rewritten or converted snapshot as described under
+[A snapshot fails the initial check](#a-snapshot-fails-the-initial-check).
+
 ## Integrity checks
 
 Schedule regular previews with `--read-data`. Backups trust the index and can
@@ -175,6 +207,36 @@ read failure. Keep the original for recovery and review any lost paths and
 snapshots before accepting a repair. Run `restic check --read-data` against
 the recovered repository, test restores and review a fresh maintenance
 preview before resuming automatic deletion.
+
+### A backup warns about chunk lengths in the index
+
+The warning "files that restic may restore wrongly" means that the repository index
+has a wrong or conflicting length for data those files use. Restic places the rest of
+a file by these lengths, so a restored file can have data at the wrong offset. Other
+snapshots that share the data are affected too. The run log names every such
+file the backup read, with its first affected blob.
+
+Keep the source files and suspend the maintenance timer. On the working copy, rebuild
+the index from the pack headers:
+
+```sh
+restic -r /path/to/working-copy repair index --read-all-packs
+```
+
+This helps if only the index is wrong. If a pack header has the same wrong length,
+the rebuilt index has it too. A check that passes does not rule that out. Restore
+the named files and compare them with the originals before resuming deletion. If they
+still differ, recover the data from a known good backup or back up the source to a
+new repository.
+
+### A backup warns about a parent tree that could not be decoded
+
+Hodd read the directory's tree from the previous snapshot and its content matched its
+ID, but it was not a tree hodd understands. The backup read that directory from the
+source instead. The older snapshot can be unusable at that directory: restore it from
+there with restic to find out. Another copy of the tree has the same content, so
+repairing the index or the packs does not help. Keep the tree ID and the error from the
+run log if restic can restore it, since hodd should then have read it too.
 
 ## Install the systemd timer
 
