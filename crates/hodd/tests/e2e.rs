@@ -606,11 +606,72 @@ fn reconciles_ghost_run_as_not_committed() -> Result<()> {
     Ok(())
 }
 
+/// A snapshot that appears after a listing recorded its run as not committed is found by
+/// the next one, and a run whose snapshot stays absent gets no further line.
+#[test]
+fn snapshot_that_appears_late_is_attributed_to_its_run() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let late = e.backup()?;
+    let run_id = late["run_id"].as_str().context("run_id")?;
+    let id = late["snapshot_id"].as_str().context("snapshot_id")?;
+    let file = e.path("repo/snapshots").join(id);
+    let kept = fs::read(&file)?;
+    fs::remove_file(&file)?;
+    e.append_started(run_id)?;
+    e.append_started("ghost")?;
+    let entries = |run: &str| -> Result<Vec<Value>> {
+        let mut entries = e.journal()?;
+        entries.retain(|entry| entry["run_id"] == run);
+        Ok(entries)
+    };
+
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 0);
+    let absent = entries(run_id)?.pop().context("no entry")?;
+    assert_eq!(absent["state"], "not", "{absent}");
+    assert_eq!(absent["reconciled"], true, "{absent}");
+
+    fs::write(&file, kept)?;
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 0);
+    let found = entries(run_id)?.pop().context("no entry")?;
+    assert_eq!(found["state"], "committed", "{found}");
+    assert_eq!(found["quality"], "complete", "{found}");
+    assert_eq!(found["snapshot_id"], id, "{found}");
+    assert_eq!(e.status()?["last_success"]["snapshot_id"], id);
+    assert_eq!(entries("ghost")?.len(), 2);
+    Ok(())
+}
+
 #[test]
 fn status_reports_a_fresh_complete_backup() -> Result<()> {
     let e = Env::with_complete_backup()?;
     assert_eq!(e.hodd(&["status", "--max-age", "1h"])?.0, 0);
     assert_eq!(e.hodd(&["status", "--json"])?.0, 0);
+    Ok(())
+}
+
+/// Reports of every version that live servers may hold, frozen as they were written. An
+/// upgrade must not make `status` fail until the next backup, so a version bump adds a file
+/// here and never edits one.
+#[test]
+fn status_reads_reports_from_before_an_upgrade() -> Result<()> {
+    for frozen in [include_str!("../src/status.v5.json")] {
+        let reports: Vec<Value> = serde_json::from_str(frozen)?;
+        for (report, exit) in reports.iter().zip([0, 30]) {
+            let e = Env::new()?;
+            fs::write(e.path("state/status.json"), report.to_string())?;
+            let out = hodd_command()
+                .args(["status", "--json", "--max-age", "876000h", "--config"])
+                .arg(e.config())
+                .output()?;
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(exit), "{log}");
+            let shown: Value = serde_json::from_slice(&out.stdout)?;
+            for key in ["run_id", "exit_code", "commit", "quality", "last_success"] {
+                assert_eq!(shown[key], report[key], "{key}");
+            }
+        }
+        assert_eq!(reports.len(), 2);
+    }
     Ok(())
 }
 
@@ -964,6 +1025,59 @@ fn initial_journal_append_failure_publishes_status() -> Result<()> {
                 || error.contains("cannot write the run journal")),
         "{status}"
     );
+    Ok(())
+}
+
+/// A backup whose outcome cannot be journaled is still a good backup: it exits 0, says so
+/// in its status, and the next run finds it in the repository.
+#[cfg(unix)]
+#[test]
+fn unrecorded_outcome_keeps_the_exit_and_is_reconciled() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = Env::initialized()?;
+    let journal = e.path("state/runs.jsonl");
+    e.write_config(
+        "off",
+        &format!(
+            "[[hook]]\nname = \"freeze\"\nwhen = \"before-snapshot\"\ncommand = {}\n",
+            hook_command(&format!("chmod 0444 {}", shell_path(&journal)), ""),
+        ),
+    )?;
+    let status = e.backup()?;
+    anyhow::ensure!(
+        fs::OpenOptions::new().append(true).open(&journal).is_err(),
+        "a read-only journal can still be opened for appending (running as root?)"
+    );
+    assert_eq!(status["exit_code"], 0, "{status}");
+    assert_eq!(status["quality"], "complete", "{status}");
+    assert_eq!(
+        status["last_success"]["snapshot_id"], status["snapshot_id"],
+        "{status}"
+    );
+    assert!(
+        status["errors"]
+            .to_string()
+            .contains("cannot confirm this run's outcome in the journal"),
+        "{status}"
+    );
+    let run_id = &status["run_id"];
+    let last = |e: &Env| -> Result<Value> {
+        e.journal()?
+            .into_iter()
+            .rfind(|entry| entry["run_id"] == *run_id)
+            .context("no entry of the run")
+    };
+    assert_eq!(last(&e)?["state"], "started");
+
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600))?;
+    e.write_config("off", "")?;
+    e.backup()?;
+    let entry = last(&e)?;
+    assert_eq!(entry["state"], "committed", "{entry}");
+    assert_eq!(entry["quality"], "complete", "{entry}");
+    assert_eq!(entry["reconciled"], true, "{entry}");
+    assert_eq!(entry["snapshot_id"], status["snapshot_id"], "{entry}");
     Ok(())
 }
 
@@ -1522,6 +1636,38 @@ fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
     assert_eq!(s["hooks"][0]["ok"], true);
     // Freshness dates from the commit, not from the end of the hooks.
     assert_eq!(s["last_success"]["time"], recorded["time"]);
+    Ok(())
+}
+
+/// A parent root that cannot be read makes the backup read every file, so status names it
+/// even if the run is then stopped before the worker's result.
+#[cfg(feature = "test-seams")]
+#[test]
+fn stopped_run_still_reports_an_unreadable_parent_root() -> Result<()> {
+    let e = Env::initialized()?;
+    e.backup()?;
+    for entry in fs::read_dir(e.path("repo/data"))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    fs::remove_dir_all(e.path("state/cache"))?;
+    let cfg = fs::read_to_string(e.config())?
+        .replace(r#"max-runtime = "10m""#, r#"max-runtime = "12s""#)
+        .replace(r#"cleanup-budget = "1m""#, r#"cleanup-budget = "2s""#);
+    fs::write(e.config(), cfg)?;
+    let (code, log) = e.hodd_env(
+        &["backup"],
+        &[("HODD_FAKE_WORKER_HANG", Path::new("after-started"))],
+    )?;
+    assert_eq!(code, 20, "{log}");
+    let s = e.status()?;
+    let warnings = s["warnings"].to_string();
+    assert!(
+        warnings.contains("the tree of parent") && warnings.contains("backing up without a parent"),
+        "{s}"
+    );
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::archive_with_parent_outcome`.
+//! [`ShadowSource`]: the `ReadSource` hodd hands to `Repository::prepare_archive`.
 //!
 //! Iterator contract (hodd-repo `ReadSource::entries`): depth-first, each subtree
 //! contiguous, a directory before its descendants, logical paths unique. The contract

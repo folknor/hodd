@@ -137,6 +137,23 @@ impl Entry {
     }
 }
 
+/// The runs an earlier listing showed as not committed that the next listing looks up again:
+/// the newest [`RECHECKED_RUNS`] of them, in journal order.
+///
+/// Such a verdict only says what that listing held. The snapshot's upload can outlive the
+/// run that sent it, while the server finishes a body it has received or the kernel resends
+/// one after a network outage, and so appear after the listing. A `not` that is not
+/// `reconciled` is proof that the run published nothing.
+pub fn rechecked_runs(entries: &[Entry]) -> BTreeSet<&str> {
+    entries
+        .iter()
+        .rev()
+        .filter(|e| e.state == State::Not && e.reconciled)
+        .take(RECHECKED_RUNS)
+        .map(|e| e.run_id.as_str())
+        .collect()
+}
+
 /// The newest good run whose snapshot is not known to be gone.
 pub fn last_success(entries: &[Entry]) -> Option<&Entry> {
     entries
@@ -457,9 +474,10 @@ impl<'a> Journal<'a> {
     }
 
     /// Rewrites the journal with only what a later run reads: the binding first, then
-    /// the latest entry of every unresolved run and of every good run, in
-    /// first-appearance order (which `last_success` depends on). Superseded lines, runs
-    /// resolved as `not`, partial or without a quality, and unreadable lines are dropped.
+    /// the latest entry of every unresolved run, of every good run and of the
+    /// [`rechecked_runs`], in first-appearance order (which `last_success` depends on).
+    /// Superseded lines, other runs resolved as `not`, partial or without a quality, and
+    /// unreadable lines are dropped.
     /// Reads the file afresh, so an append whose sync failed after it reached the file is not
     /// overwritten by stale memory. Rewrites only once the dropped lines outnumber both
     /// [`COMPACT_SLACK`] and the kept entries, so the rewrite cost stays linear in
@@ -485,6 +503,7 @@ impl<'a> Journal<'a> {
                 .iter()
                 .rposition(|e| e.is_good() && e.is_listed(l))
         });
+        let rechecked = rechecked_runs(&read.entries);
         // Keep all unresolved entries: dropping one loses the ability to reconcile its run.
         let kept: Vec<&Entry> = read
             .entries
@@ -492,6 +511,7 @@ impl<'a> Journal<'a> {
             .enumerate()
             .filter(|(n, e)| {
                 e.is_unresolved()
+                    || rechecked.contains(e.run_id.as_str())
                     || e.is_good()
                         && (listed.is_none_or(|l| e.is_listed(l))
                             || e.run_id == current
@@ -568,6 +588,11 @@ impl<'a> Journal<'a> {
 /// not a wait: the compaction tests append this many cheap lines to cross the real
 /// threshold, so it stays fixed rather than a parameter no caller varies.
 pub const COMPACT_SLACK: usize = 64;
+
+/// How many runs recorded as not committed are looked up again. Bounds the work of a
+/// listing and what compaction keeps: a snapshot that appears once this many newer runs
+/// got the same verdict is never attributed to its run.
+const RECHECKED_RUNS: usize = 16;
 
 /// In the namespace `state::RESERVED_PREFIX` reserves.
 const TEMP_PREFIX: &str = ".hodd-journal.tmp-";
@@ -733,6 +758,35 @@ mod tests {
             directory_names(d.path())?,
             state_names(d.path(), &["operator-note.txt"])
         );
+        Ok(())
+    }
+
+    /// The newest runs a listing showed as not committed stay to be looked up again. Those
+    /// that proved it themselves, and older ones, go.
+    #[test]
+    fn compaction_keeps_the_runs_that_are_looked_up_again() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
+        let mut j = Journal::new(&mut lock);
+        j.bind("repo-a")?;
+        for n in 0..=RECHECKED_RUNS {
+            let mut e = Entry::new(&format!("absent-{n:02}"), State::Not);
+            e.reconciled = true;
+            j.append(&e)?;
+        }
+        for n in 0..COMPACT_SLACK {
+            j.append(&Entry::new(&format!("not-{n}"), State::Not))?;
+        }
+        assert!(j.compact(None, "current")?);
+        let entries = j.latest()?.entries;
+        let ids: Vec<_> = entries.iter().map(|e| e.run_id.as_str()).collect();
+        let expected: Vec<_> = (1..=RECHECKED_RUNS)
+            .map(|n| format!("absent-{n:02}"))
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(rechecked_runs(&entries).len(), RECHECKED_RUNS);
+        assert!(entries.iter().all(|e| !e.is_unresolved()));
         Ok(())
     }
 

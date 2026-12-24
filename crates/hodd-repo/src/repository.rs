@@ -541,8 +541,9 @@ impl Repository<IndexedIdsStatus> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        self.archive_with_parent_outcome(opts, parent, src, snap, diagnostics)
-            .map(|(snapshot, _)| snapshot)
+        self.prepare_archive(opts, parent)?
+            .run(src, snap, diagnostics)
+            .0
     }
 }
 

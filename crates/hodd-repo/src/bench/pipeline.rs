@@ -435,7 +435,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     let config = repository_config(nested)?;
     let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}));
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
-    let parent = Parent::new(&backend, &index, None);
+    let mut parent = Parent::new(&backend, &index, None);
     let mut snapshot = SnapshotOptions::default().to_snapshot()?;
     snapshot.paths.set_paths(&ROOT[..])?;
     let workers = Parallelism::host();
@@ -444,7 +444,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         backend,
         &index,
         &config,
-        parent,
+        &mut parent,
         snapshot,
         start,
         Some(observer.clone()),

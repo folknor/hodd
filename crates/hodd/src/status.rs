@@ -229,6 +229,11 @@ pub struct Status {
     pub repository_id: Option<String>,
 }
 
+/// The version this build writes. Monitoring reads the status between an upgrade and the
+/// next backup, so [`read`] must accept every version that live servers may still hold, 5
+/// being the oldest. A bump therefore comes with a reader that converts the version before
+/// it, and with frozen reports of that version beside `status.v5.json`, which an
+/// end-to-end test shows with the `status` command.
 pub const STATUS_VERSION: u32 = 5;
 
 impl Status {
@@ -382,10 +387,14 @@ pub fn read(path: &Path) -> Result<Status> {
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     anyhow::ensure!(
         header.version == STATUS_VERSION,
-        "unsupported status version {} in {} (expected {})",
+        "unsupported status version {} in {} (expected {STATUS_VERSION}): {} hodd wrote it, and the next backup that publishes a status replaces it",
         header.version,
         path.display(),
-        STATUS_VERSION
+        if header.version > STATUS_VERSION {
+            "a newer"
+        } else {
+            "an older"
+        },
     );
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }

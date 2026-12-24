@@ -1407,8 +1407,10 @@ impl Run<'_> {
     /// recorded or else by its run tag (see [`published_snapshot`]). A run whose snapshot
     /// cannot be told for certain stays
     /// unresolved, and a later run tries again. A run no snapshot claims is recorded as
-    /// `not` with `reconciled` set, which says what this listing held and no more: if the
-    /// snapshot was forgotten, or lost its run tag, before this lookup, nothing in the
+    /// `not` with `reconciled` set, which says what this listing held and no more. An upload
+    /// can still finish after it, so later listings look such a run up again (see
+    /// [`journal::rechecked_runs`]) and it stays `not` until one settles it as committed. If
+    /// the snapshot was forgotten, or lost its run tag, before the lookup, nothing in the
     /// repository shows that the run committed. `record_outcome` keeps that rare by
     /// recording an outcome as soon as the snapshot set is released. A match supplies
     /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
@@ -1420,18 +1422,24 @@ impl Run<'_> {
             log::info!("open runs left unresolved: the backup host name is unknown");
             return;
         };
+        let rechecked = journal::rechecked_runs(&self.entries);
         let open: Vec<Entry> = self
             .entries
             .iter()
-            .filter(|e| e.is_unresolved() && e.run_id != self.run_id)
+            .filter(|e| e.is_unresolved() || rechecked.contains(e.run_id.as_str()))
+            .filter(|e| e.run_id != self.run_id)
             .cloned()
             .collect();
         for run in open {
             let id = &run.run_id;
             let e = match reconciled_entry(listing, host, &run) {
+                // Still absent, as recorded.
+                Ok(e) if e.state == State::Not && run.state == State::Not => continue,
                 Ok(e) => e,
                 Err(reason) => {
-                    log::info!("run {id} left unresolved: {reason}");
+                    if run.is_unresolved() {
+                        log::info!("run {id} left unresolved: {reason}");
+                    }
                     continue;
                 }
             };
@@ -2012,6 +2020,12 @@ impl Run<'_> {
     /// only the sync failed and the entry is there after all, the journal then disagrees
     /// until a later run looks the snapshot up by its run tag, and that may find it partial
     /// (artifact checks cannot be replayed) or gone.
+    ///
+    /// It does not change the exit either. The exit says how the backup ended, the after
+    /// hooks have already been told, and 1 would claim that nothing is known to be
+    /// committed. The error is in the report. A journal that stays unwritable fails the
+    /// next run at its `started` line. A status write that fails does change the exit,
+    /// because then the exit is the only report left.
     fn publish(mut self, exit: Exit, unrecorded: Option<Entry>) -> Exit {
         if let Some(e) = unrecorded
             && let Err(err) = self.journal.append(&e)

@@ -88,7 +88,7 @@ pub use crate::{
     },
     blob::{BlobType, DataId, packer::ArchiveCancellation, tree::TreeId},
     commands::{
-        backup::{BackupOptions, ParentOutcome},
+        backup::{BackupOptions, ParentOutcome, PreparedArchive},
         config::ConfigOptions,
         key::KeyOptions,
     },

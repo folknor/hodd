@@ -122,6 +122,9 @@ those commands drop hodd's error counts, so a copy cannot show whether the backu
 complete. For the same reason `hodd snapshots` prints `errors=?` for such a copy. A
 backup builds only on the exact snapshot the journal recorded, so after such a rewrite the
 next backup may read every file again.
+If a complete listing holds no snapshot with the tag, the run is recorded as not committed.
+Later backups look the latest such runs up again, since an upload can finish after its run
+ended.
 Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
 your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
 and any `hodd-run=` tag there. hodd itself sets `hodd-unrepaired-trees` on a snapshot with
@@ -270,6 +273,12 @@ status write that fails after the hooks ran exits 1 with the event 1002 while th
 | `timeout` | 1003 | 20 |
 | `interrupted` | 1002 | 130 |
 
+A backup whose outcome cannot be written to the run journal keeps its exit code, 0 for a
+complete one, and the status and the event list the failure under `errors`. If the journal
+then still shows the run as unfinished, the next backup looks it up in the repository. It
+may record it as `partial`, as not committed if its snapshot was forgotten, or leave it
+unresolved. If the journal stays unwritable, the next backup exits 1.
+
 Details of each run go to the configured status file (`status.json` by default) and, when
 `event-log` is enabled, the Windows event log named by `event_log.log` in
 `check-config --json`. An event too large for the log keeps the earliest diagnostic
@@ -396,6 +405,10 @@ On Windows, replace `hodd.exe` while no backup is running, then run
 An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
 version only if the format changed. A hodd that does not know that version refuses to back
 up, with exit 1, and leaves the journal and `status.json` as they are.
+
+`status.json` names its version too. If you go back to an older hodd that does not know the
+version, its `status`, with or without `--max-age`, exits 1 until one of its own backups
+writes the file again. A backup refused because of the journal does not.
 
 ## Testing on Windows
 

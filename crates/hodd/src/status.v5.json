@@ -1,0 +1,97 @@
+[
+  {
+    "version": 5,
+    "host": "db",
+    "run_id": "r",
+    "log": "runs/r/hodd.log",
+    "started": "2026-01-02T00:00:00Z",
+    "finished": "2026-01-02T01:00:00Z",
+    "exit_code": 3,
+    "commit": "committed",
+    "quality": "partial",
+    "cleanup": "warnings",
+    "snapshot_id": "s",
+    "parent_id": "p",
+    "vss": "used",
+    "vss_release": "completed",
+    "writers": [
+      {
+        "name": "SqlServerWriter",
+        "state": "stable",
+        "phase": "complete",
+        "failure": null,
+        "consistency_unverified": true
+      }
+    ],
+    "writer_findings": ["f"],
+    "summary": {
+      "files_new": 1,
+      "files_changed": 2,
+      "files_unmodified": 3,
+      "dirs_new": 4,
+      "data_added": 5,
+      "data_added_packed": 6,
+      "total_files_processed": 7,
+      "total_bytes_processed": 8,
+      "error_count": 9,
+      "unrepaired_trees": 0
+    },
+    "errors": ["e"],
+    "warnings": ["w"],
+    "hooks": [
+      {
+        "name": "sql",
+        "ok": false,
+        "secs": 1,
+        "error": "exited with 1",
+        "log": "runs/r/sql.log"
+      }
+    ],
+    "artifacts": [
+      { "path": "a", "in_snapshot": true, "problem": null },
+      { "path": "b", "in_snapshot": false, "problem": "missing" }
+    ],
+    "unresolved_runs": ["u"],
+    "omitted_unresolved_runs": 3,
+    "last_success": { "time": "2026-01-01T00:00:00Z", "snapshot_id": "last" },
+    "repository_id": "id"
+  },
+  {
+    "version": 5,
+    "host": null,
+    "run_id": "r",
+    "log": null,
+    "started": "2026-01-02T00:00:00Z",
+    "finished": "2026-01-02T00:00:01Z",
+    "exit_code": 1,
+    "commit": "not",
+    "quality": null,
+    "cleanup": "ok",
+    "snapshot_id": null,
+    "parent_id": null,
+    "vss": "off",
+    "vss_release": null,
+    "writers": [],
+    "writer_findings": [],
+    "summary": {
+      "files_new": 0,
+      "files_changed": 0,
+      "files_unmodified": 0,
+      "dirs_new": 0,
+      "data_added": 0,
+      "data_added_packed": 0,
+      "total_files_processed": 0,
+      "total_bytes_processed": 0,
+      "error_count": 0,
+      "unrepaired_trees": 0
+    },
+    "errors": ["e"],
+    "warnings": [],
+    "hooks": [],
+    "artifacts": [],
+    "unresolved_runs": [],
+    "omitted_unresolved_runs": 0,
+    "last_success": null,
+    "repository_id": null
+  }
+]

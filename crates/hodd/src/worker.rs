@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use hodd_repo::{
     ArchiveCancellation, BackupDiagnostics, BackupOptions, Id, IndexLengthMismatch,
-    IndexedIdsStatus, Repository, SnapshotOptions, SourceStage, TreeId,
+    IndexedIdsStatus, ParentOutcome, Repository, SnapshotOptions, SourceStage, TreeId,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
 use hodd_source::{LiveResolver, NoteSink, Resolver, ShadowSource, WalkNoteKind};
@@ -448,10 +448,11 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     };
     snap.program_version = program_version;
     // Read the supervisor's chosen snapshot once.
-    // An unreadable parent snapshot triggers a warning and a full source read. The read
+    // An unreadable parent snapshot triggers a warning and a full source read. The warning
+    // goes out at once, here and for the parent's root tree below: reading every file makes
+    // the run likelier to fail or be stopped, and status should then say why. The read
     // is bounded by the repository's one snapshot ceiling, the same one the supervisor's
     // listing applied, so a parent it chose is never refused here for its size.
-    let mut parent_warning = None;
     let parent = match &job.parent {
         None => None,
         Some(id) => {
@@ -462,12 +463,11 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             match repo.get_snapshot(&id) {
                 Ok(parent) => Some(parent),
                 Err(e) => {
-                    let warning = format!(
-                        "parent {} could not be read ({}); the backup ran without a parent",
+                    send_warning(format!(
+                        "parent {} could not be read ({}); backing up without a parent",
                         id.to_hex().as_str(),
                         e.display_log()
-                    );
-                    parent_warning = Some(warning);
+                    ));
                     None
                 }
             }
@@ -483,6 +483,16 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     } else {
         opts
     };
+    let prepared = match repo.prepare_archive(&opts, parent.as_ref()) {
+        Ok(prepared) => prepared,
+        Err(e) => return report_fatal(e.display_log()),
+    };
+    if let Some((id, error)) = prepared.parent_outcome().unreadable_root {
+        send_warning(format!(
+            "the tree of parent {} could not be read ({error}); backing up without a parent",
+            id.to_hex().as_str()
+        ));
+    }
 
     if let Err(e) = seams.hang(seams::HangPoint::BeforeStarted) {
         return report_fatal(e);
@@ -505,26 +515,19 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // The supervisor records and logs warnings from the result. If archiving
     // fails, send the warnings already known to the worker before the fatal message,
     // so they reach status without a result.
-    let (snap, parent_outcome) =
-        match repo.archive_with_parent_outcome(&opts, parent.as_ref(), &src, snap, &*diagnostics) {
-            Ok(result) => result,
-            Err(e) => {
-                for message in parent_warning
-                    .into_iter()
-                    .chain(diagnostics.note_warnings())
-                {
-                    send_warning(message);
-                }
-                return report_fatal(e.display_log());
+    let (archived, parent_outcome) = prepared.run(&src, snap, &*diagnostics);
+    // Parent diagnostics precede the walk notes, which have one line per kind.
+    let mut warnings = parent_warnings(&parent_outcome);
+    warnings.extend(diagnostics.note_warnings());
+    let snap = match archived {
+        Ok(snap) => snap,
+        Err(e) => {
+            for message in warnings {
+                send_warning(message);
             }
-        };
-    let unreadable_root = parent_outcome.unreadable_root();
-    if let Some((id, error)) = unreadable_root {
-        parent_warning = Some(format!(
-            "the tree of parent {} could not be read ({error}); the backup ran without a parent",
-            id.to_hex().as_str()
-        ));
-    }
+            return report_fatal(e.display_log());
+        }
+    };
     let snapshot_id = (!job.dry_run).then(|| snap.id.to_hex().as_str().to_string());
     // Report publication before the artifact check so the supervisor has the ID even
     // if the worker dies during verification.
@@ -555,24 +558,6 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     };
 
     let s = snap.summary.clone().unwrap_or_default();
-    // Parent diagnostics precede the walk notes, which have one line per kind.
-    let mut warnings: Vec<String> = parent_warning.into_iter().collect();
-    // The unreadable root already has an individual warning above.
-    let other_tree_failures = s
-        .parent_tree_read_failures
-        .saturating_sub(u64::from(unreadable_root.is_some()));
-    if other_tree_failures > 0 {
-        warnings.push(format!(
-            "{other_tree_failures} parent tree lookups could not read and decode a live copy"
-        ));
-    }
-    if s.parent_nodes_rejected > 0 {
-        warnings.push(format!(
-            "{} parent nodes could not be used because the entry was damaged, duplicated or of an unknown type, or because subtree or file content references were missing or did not match the file size",
-            s.parent_nodes_rejected
-        ));
-    }
-    warnings.extend(diagnostics.note_warnings());
     let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
     // A measurement never changes the run's outcome: the snapshot may already be committed,
     // and the benchmark harness fails on its own when the report is missing.
@@ -594,6 +579,27 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         Err(ReportError::Frame(e)) => report_fatal(format!("reporting the worker result: {e}")),
         Err(ReportError::Write) => Exit::Fatal,
     }
+}
+
+/// The counts of what the archive could not use of its parent, one warning each. An
+/// unreadable root has had its own warning.
+fn parent_warnings(parent: &ParentOutcome) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let other_tree_failures = parent
+        .tree_read_failures
+        .saturating_sub(u64::from(parent.unreadable_root.is_some()));
+    if other_tree_failures > 0 {
+        warnings.push(format!(
+            "{other_tree_failures} parent tree lookups could not read and decode a live copy"
+        ));
+    }
+    if parent.nodes_rejected > 0 {
+        warnings.push(format!(
+            "{} parent nodes could not be used because the entry was damaged, duplicated or of an unknown type, or because subtree or file content references were missing or did not match the file size",
+            parent.nodes_rejected
+        ));
+    }
+    warnings
 }
 
 fn build_result(
@@ -783,6 +789,25 @@ mod tests {
         assert!(matches!(result, Err(ReportError::Write)));
         assert!(output.failed());
         assert!(cancel.is_cancelled());
+    }
+
+    /// Only the root that was reported by itself is left out of the count: one read from a
+    /// marked pack is counted as a failure too, but was used.
+    #[test]
+    fn parent_counts_leave_out_only_a_reported_root() -> anyhow::Result<()> {
+        let mut outcome = ParentOutcome {
+            unreadable_root: Some((SnapshotId::from("ab".repeat(32).parse::<Id>()?), "x".into())),
+            tree_read_failures: 1,
+            nodes_rejected: 0,
+        };
+        assert_eq!(parent_warnings(&outcome), Vec::<String>::new());
+        outcome.unreadable_root = None;
+        outcome.nodes_rejected = 2;
+        let warnings = parent_warnings(&outcome);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("1 parent tree lookups"));
+        assert!(warnings[1].starts_with("2 parent nodes"));
+        Ok(())
     }
 
     struct ChangedFiles;

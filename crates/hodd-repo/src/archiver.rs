@@ -128,8 +128,8 @@ pub(crate) struct Archiver<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
     /// The `TreeArchiver` is responsible for archiving trees.
     tree_archiver: TreeArchiver<'a, I>,
 
-    /// The parent snapshot to use.
-    parent: Parent,
+    /// The parent snapshot to use. Borrowed, so its counts outlive a failed archive.
+    parent: &'a mut Parent,
 
     /// The `SharedIndexer` is used to index the data.
     indexer: SharedIndexer<BE>,
@@ -165,7 +165,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         be: BE,
         index: &'a I,
         config: &RepoConfig,
-        parent: Parent,
+        parent: &'a mut Parent,
         snap: SnapshotFile,
         started: Instant,
         observer: Option<std::sync::Arc<dyn crate::observe::Observer>>,
@@ -206,7 +206,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         be: BE,
         index: &'a I,
         config: &RepoConfig,
-        parent: Parent,
+        parent: &'a mut Parent,
         mut snap: SnapshotFile,
         started: Instant,
         cancel: Cancel,
@@ -367,7 +367,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // The ordered map preserves marker order, and FileArchiver only errors
             // on file entries, so dropping those errors preserves marker balance.
             let parent_cancel = cancel.clone();
-            let (parent, be, index) = (&mut self.parent, &self.be, self.index);
+            let (parent, be, index) = (&mut *self.parent, &self.be, self.index);
             let iter = iter.map_while(move |item| {
                 let item = parent.process(be, index, item, diagnostics);
                 item.map_err(|err| {
@@ -770,20 +770,19 @@ mod tests {
         let snap = SnapshotOptions::default().to_snapshot().unwrap();
         let opts = BackupOptions::default();
         let diagnostics = crate::diagnostics::Recorded::default();
-        let err = crate::commands::backup::archive_with_parent_outcome(
+        let err = crate::commands::backup::prepare_archive(
             &repo,
             &opts,
             None,
-            &src,
-            snap,
-            &diagnostics,
             Some(Arc::new(SignalCancellation {
                 signal,
                 pulled: pulled.clone(),
                 at_failure: at_failure.clone(),
             })),
             widths,
-        )
+        )?
+        .run(&src, snap, &diagnostics)
+        .0
         .unwrap_err();
 
         assert!(err.to_string().contains("pack write failed"), "{err}");
@@ -1277,16 +1276,26 @@ mod tests {
         ))
         .unwrap();
 
-        let (second, outcome) = repo
-            .archive_with_parent_outcome(
-                &opts,
-                Some(&first),
-                &source(),
-                SnapshotOptions::default().to_snapshot().unwrap(),
-                &crate::diagnostics::Recorded::default(),
-            )
-            .unwrap();
-        assert_eq!(outcome.unreadable_root().unwrap().0, first.id);
+        // A backup that fails says so too, and saves nothing that would repair the root.
+        let (failed, outcome) = repo.prepare_archive(&opts, Some(&first))?.run(
+            &ScriptedSource(vec![None]),
+            SnapshotOptions::default().to_snapshot()?,
+            &crate::diagnostics::Recorded::default(),
+        );
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::Internal);
+        assert_eq!(outcome.unreadable_root.unwrap().0, first.id);
+        assert_eq!(outcome.tree_read_failures, 1);
+
+        let prepared = repo.prepare_archive(&opts, Some(&first))?;
+        let early = prepared.parent_outcome();
+        assert_eq!(early.unreadable_root.unwrap().0, first.id);
+        let (second, outcome) = prepared.run(
+            &source(),
+            SnapshotOptions::default().to_snapshot()?,
+            &crate::diagnostics::Recorded::default(),
+        );
+        let second = second?;
+        assert_eq!(outcome.unreadable_root.unwrap().0, first.id);
         assert_eq!(
             second.summary.as_ref().unwrap().parent_tree_read_failures,
             1

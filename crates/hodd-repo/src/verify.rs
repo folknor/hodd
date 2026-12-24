@@ -36,7 +36,7 @@ use crate::{
     archiver::{tree::TreeType, tree_archiver::TreeItem},
     backend::decrypt::DecryptBackend,
     blob::packer::{Cancel, PACK_WRITER_QUEUE, PackSizer, Packer},
-    commands::backup::archive_with_parent_outcome,
+    commands::backup::prepare_archive,
     crypto::{aespoly1305::Key, hasher::hash},
     diagnostics::{Recorded, SourceStage},
     index::indexer::Indexer,
@@ -491,21 +491,20 @@ impl Harness {
         let observer: Arc<dyn Observer> = source.probe.clone();
         let diagnostics = Recorded::default();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            archive_with_parent_outcome(
+            prepare_archive(
                 &repo,
                 &BackupOptions::default(),
                 parent,
-                source,
-                snapshot,
-                &diagnostics,
                 Some(observer),
                 widths(),
-            )
+            )?
+            .run(source, snapshot, &diagnostics)
+            .0
         }));
         // Disarm before inspecting the outcome, so no path leaves the store armed.
         self.store.disarm();
         match outcome {
-            Ok(Ok((snapshot, _))) => {
+            Ok(Ok(snapshot)) => {
                 check_diagnostics(source, &snapshot, &diagnostics)?;
                 Ok((Ok(snapshot), Vec::new()))
             }
