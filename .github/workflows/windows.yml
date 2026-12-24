@@ -1,6 +1,10 @@
 name: Windows testing
 
 on:
+  # No path filter: code conditional on Windows is spread over every crate, and tests embed
+  # files from outside them. A push never runs the sql job, which needs the input below.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       sql:
@@ -17,8 +21,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     outputs:
-      # Read by the sql job, which needs the uploaded release executable.
-      release_built: ${{ steps.build_release.outcome == 'success' }}
+      # Read by the sql job, which downloads the release executable.
+      release_uploaded: ${{ steps.upload_release.outcome == 'success' }}
     env:
       RUST_BACKTRACE: '1'
       RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
@@ -29,13 +33,30 @@ jobs:
       - name: Install pinned Rust toolchain
         # rustfmt: vss-bindgen's bindings_are_current formats the generated bindings.
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt
+      - name: Compute the source identity
+        # brokkr does this for local builds and does not run on Windows. Without it the
+        # executable greets its worker with the package version, which a rebuild from other
+        # source also has. Every later build in this job inherits it.
+        shell: bash
+        run: |
+          identity=$(bash scripts/source-identity.sh)
+          echo "BUILD_HODD_SOURCE_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Build release executable
         id: build_release
         run: |
           New-Item -ItemType Directory -Force windows-logs | Out-Null
           cargo build --locked --release --target x86_64-pc-windows-msvc -p hodd --bin hodd 2>&1 |
             Tee-Object windows-logs/build.txt
+      - name: Check that the release executable greets with the source identity
+        shell: bash
+        run: |
+          # The worker greets first, then exits with an error because there is no job.
+          output=$(target/x86_64-pc-windows-msvc/release/hodd.exe worker < /dev/null) || true
+          greeting=${output%%$'\n'*}
+          echo "greeting: $greeting"
+          [[ $greeting == "source:$BUILD_HODD_SOURCE_IDENTITY" ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload_release
         with:
           name: hodd-x86_64-pc-windows-msvc
           path: target/x86_64-pc-windows-msvc/release/hodd.exe
@@ -47,6 +68,18 @@ jobs:
           HODD_TEST_SCRATCH: C:\hodd-test-scratch
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
+      - name: Ignored walker tests, which need 8.3 names
+        if: ${{ !cancelled() }}
+        env:
+          HODD_TEST_SCRATCH: C:\hodd-test-scratch
+        # Mode 2 leaves 8.3 names to each volume. The short-name test fails if C: still makes
+        # none. windows-vss.ps1 runs the skipped test when it is given a mount fixture.
+        run: |
+          fsutil 8dot3name set 2
+          fsutil 8dot3name set C: 0
+          fsutil 8dot3name query C:
+          cargo test --locked --workspace --all-features --test walk_windows -- --ignored --skip shadow_walk_crosses_two_volume_mounts 2>&1 |
+            Tee-Object windows-logs/walk-ignored.txt
       - name: Scheduled task completion with unchanged LastRunTime
         if: ${{ !cancelled() }}
         run: ./scripts/test-scheduled-completion.ps1
@@ -81,9 +114,9 @@ jobs:
           path: windows-logs/
 
   sql:
-    # Run despite test failures in the windows job, but skip when the release build
-    # failed: there is no executable to download.
-    if: ${{ !cancelled() && inputs.sql && needs.windows.outputs.release_built == 'true' }}
+    # Run despite test failures in the windows job, but skip when the release executable
+    # was not built or was rejected: there is nothing to download.
+    if: ${{ !cancelled() && inputs.sql && needs.windows.outputs.release_uploaded == 'true' }}
     needs: windows
     runs-on: windows-2022
     timeout-minutes: 45

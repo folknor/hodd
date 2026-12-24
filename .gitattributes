@@ -1,3 +1,5 @@
+# Bash cannot run these from a CRLF checkout, the Git for Windows default.
+*.sh text eol=lf
 # Tests compare these fixtures as exact text or bytes.
 crates/hodd-repo/src/archiver/snapshots/*.txt text eol=lf
 crates/hodd-repo/src/chunker/snapshots/*.txt text eol=lf

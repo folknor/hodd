@@ -33,12 +33,12 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 
 ## Invariants
 
-- Repositories must stay restorable by stock restic. On Linux x86_64, the interop test proves it against the binaries in `interop-bin/`.
+- Repositories must stay restorable by stock restic. On Linux x86_64 the interop tests check it against the binaries in `interop-bin/`, in `brokkr check` and in the Linux workflow on pushes to `main`.
 - hodd runs on live servers. An upgrade must keep existing repositories, configs, scheduled tasks, `status.json`, the journal and snapshot lineage working. The worker protocol needs no compatibility, since supervisor and worker are the same build, and neither does the cache, which can be rebuilt.
 - The supervisor sends the worker job only after their greetings match exactly. Brokkr
-  stamps tracked source content into the executable. Builds that do not go through brokkr
-  greet with the package version.
-- The `windows-msvc` lint sweeps clippy-check Windows code from Linux; they do not run it. Anything under `#[cfg(windows)]` is unproven until run on a Windows box.
+  and the Windows workflow stamp a digest of selected working-tree files into the executable.
+  Without a stamp it greets with the package version.
+- The `windows-msvc` lint sweeps clippy-check Windows code from Linux; they do not run it. Anything under `#[cfg(windows)]` is unproven until run on a Windows box. The Windows workflow runs on pushes to `main`: a change to Windows code is done only once a run on a commit containing it is green.
 - `windows-core` and `windows-bindgen` are pinned to the same release. Never bump one without the other.
 
 ## Rules
