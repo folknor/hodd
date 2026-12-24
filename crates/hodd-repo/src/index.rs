@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 
@@ -59,8 +59,8 @@ pub trait ReadIndex {
     /// The index keeps duplicates (a blob written again into a second pack
     /// keeps both entries). A reader that must survive one unreadable copy
     /// tries them all, as restic does. Only tree blobs have locations: data
-    /// blobs are indexed by id alone (see [`has`](Self::has)), since a backup
-    /// never reads file content back.
+    /// blobs are indexed by id and length (see [`has`](Self::has) and
+    /// [`data_len`](Self::data_len)), since a backup never reads file content back.
     fn get_ids(&self, tpe: BlobType, id: &BlobId) -> Vec<IndexEntry>;
 
     /// Get the total size of all blobs of the given type
@@ -116,6 +116,12 @@ pub trait ReadIndex {
     fn has_data(&self, id: &DataId) -> bool {
         self.has(BlobType::Data, &BlobId::from(**id))
     }
+
+    /// The plaintext length the index states for a data blob, or `None` if it lacks
+    /// the blob, states an impossible length, or its entries for the blob disagree.
+    ///
+    /// This is what the index says, not proof that the blob reads or is that long.
+    fn data_len(&self, id: &DataId) -> Option<NonZeroU32>;
 }
 
 /// Read `id` from the first of `entries` whose copy passes its id check.
@@ -186,6 +192,10 @@ impl ReadIndex for GlobalIndex {
         self.index.has(tpe, id)
     }
 
+    fn data_len(&self, id: &DataId) -> Option<NonZeroU32> {
+        self.index.data_len(id)
+    }
+
     fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {
         self.index.get_marked_trees(id)
     }
@@ -198,7 +208,7 @@ impl GlobalIndex {
         }
     }
 
-    /// Load the index with full tree entries and data IDs. Remove every pack named
+    /// Load the index with full tree entries, and data IDs with lengths. Remove every pack named
     /// by an index file from `unreferenced`.
     pub(crate) fn load(
         be: &impl DecryptReadBackend,

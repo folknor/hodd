@@ -12,7 +12,10 @@ use log::debug;
 use crate::{
     archiver::{TreeStackEmptyError, tree::TreeType},
     backend::{decrypt::DecryptReadBackend, node::Node},
-    blob::tree::{LiveRead, Tree, TreeId},
+    blob::{
+        DataId,
+        tree::{LiveRead, StoredTree, TreeId},
+    },
     error::RusticResult,
     index::ReadGlobalIndex,
 };
@@ -30,17 +33,18 @@ pub(crate) type ItemWithParent<O> = TreeType<(O, ParentResult<()>), ParentResult
 pub struct Parent {
     /// The id of the parent's root tree, if it was read.
     root: Option<TreeId>,
-    /// The current parent directory, sorted by native name for lookup.
-    current: Option<Tree>,
+    /// The current parent directory.
+    current: Option<StoredTree>,
     /// The frames of the enclosing directories, one per directory entered.
-    stack: Vec<Option<Tree>>,
+    stack: Vec<Option<StoredTree>>,
     /// Parent trees no live copy of which could be read.
     failures: LiveReadFailures,
     /// Why the requested snapshot's root could not supply a baseline.
     pub(crate) root_error: Option<String>,
     /// Lookups that could not use a readable, decoded live tree.
     pub(crate) tree_read_failures: u64,
-    /// Matched entries whose parent node could not supply reusable data.
+    /// Entries of the parent that could not be used: those rejected in each loaded
+    /// tree, and matched ones that could not supply reusable data.
     pub(crate) nodes_rejected: u64,
 }
 
@@ -95,38 +99,45 @@ fn load_parent_tree(
     index: &impl ReadGlobalIndex,
     failures: &LiveReadFailures,
     tree_id: TreeId,
-) -> (RusticResult<Tree>, bool) {
-    let (tree, live) = Tree::parent_from_backend(be, index, tree_id);
+) -> (RusticResult<StoredTree>, bool) {
+    let (tree, live) = StoredTree::parent_from_backend(be, index, tree_id);
     let degraded = tree.is_err() || !matches!(&live, LiveRead::Ok);
     if let LiveRead::Failed { marked } = live {
         failures.record(tree_id, marked);
     }
-    // Search by native name so matching is independent of the source walk order.
-    // Loaded trees can arrive in restic decoded-name-byte order or another order.
-    let tree = tree.map(|mut tree| {
-        if !tree.nodes.is_sorted_by(|a, b| a.name() <= b.name()) {
-            tree.nodes.sort_unstable_by(|a, b| a.name().cmp(&b.name()));
-        }
-        tree
-    });
+    if let Ok(tree) = &tree
+        && let Some(first) = tree.rejected().first()
+    {
+        debug!(
+            "parent tree {} has {} unusable entries, one of them: {}",
+            tree_id.to_hex().as_str(),
+            tree.rejected().len(),
+            first.reason()
+        );
+    }
     (tree, degraded)
 }
 
-/// Check the references needed to reuse a parent node. Metadata matching and
-/// live-copy repair are separate: a type change is ordinary, and tree repair
-/// must also cover copies the writer skipped before the failed read was known.
-/// File references are checked against the index. Reading every reused blob
-/// would turn incremental backup into a repository data check.
-fn reusable_node(node: &Node, index: &impl ReadGlobalIndex) -> bool {
-    if node.is_dir() {
-        node.subtree.is_some()
-    } else if node.is_file() {
-        node.content.as_ref().map_or(node.meta.size == 0, |ids| {
-            (node.meta.size == 0 || !ids.is_empty()) && ids.iter().all(|id| index.has_data(id))
-        })
-    } else {
-        true
-    }
+/// The content of a parent's file node, if a new snapshot can take it over: the
+/// index holds every blob and their lengths add up to the node's size. Anything
+/// else would be copied from snapshot to snapshot for as long as the source file
+/// does not change. That includes an absent list, which stock restic's check reports;
+/// hodd writes an empty one for an empty file.
+///
+/// The index is taken at its word. Reading every reused blob would turn an
+/// incremental backup into a repository data check. Where the index itself is wrong
+/// about a length, the file is read again by every backup and the refusal counted
+/// each time, until the index is repaired.
+fn reusable_content<'n>(node: &'n Node, index: &impl ReadGlobalIndex) -> Option<&'n [DataId]> {
+    let ids = node.content.as_deref()?;
+    let total = ids.iter().try_fold(0u64, |sum, id| {
+        sum.checked_add(index.data_len(id)?.get().into())
+    })?;
+    (total == node.meta.size).then_some(ids)
+}
+
+fn count(entries: usize) -> u64 {
+    u64::try_from(entries).unwrap_or(u64::MAX)
 }
 
 /// The result of a parent search.
@@ -182,11 +193,15 @@ impl Parent {
         let failures = LiveReadFailures::default();
         let mut root_error = None;
         let mut parent_tree_read_failures = 0;
+        let mut nodes_rejected = 0;
         let loaded = root.and_then(|id| {
             let (tree, degraded) = load_parent_tree(be, index, &failures, id);
             parent_tree_read_failures += u64::from(degraded);
             match tree {
-                Ok(tree) => Some((id, tree)),
+                Ok(tree) => {
+                    nodes_rejected += count(tree.rejected().len());
+                    Some((id, tree))
+                }
                 Err(err) => {
                     root_error = Some(err.display_log());
                     None
@@ -201,7 +216,7 @@ impl Parent {
             failures,
             root_error,
             tree_read_failures: parent_tree_read_failures,
-            nodes_rejected: 0,
+            nodes_rejected,
         }
     }
 
@@ -219,11 +234,7 @@ impl Parent {
 
     /// The node named `name` in the current parent directory, if any.
     fn p_node(&self, name: &OsStr) -> Option<&Node> {
-        let nodes = &self.current.as_ref()?.nodes;
-        let idx = nodes
-            .binary_search_by(|node| (*node.name()).cmp(name))
-            .ok()?;
-        nodes.get(idx)
+        self.current.as_ref()?.get(name)
     }
 
     /// Whether the parent node named `name` matches `node` (type, size, mtime,
@@ -271,8 +282,7 @@ impl Parent {
     ) -> Option<TreeId> {
         let mut loaded = None;
         if let Some(node) = self.p_node(name).filter(|node| node.is_dir()) {
-            if reusable_node(node, index) {
-                let id = node.subtree.expect("reusable directory has a subtree");
+            if let Some(id) = node.subtree {
                 let (tree, degraded) = load_parent_tree(be, index, &self.failures, id);
                 self.tree_read_failures += u64::from(degraded);
                 match tree {
@@ -284,6 +294,7 @@ impl Parent {
                                 path.display()
                             );
                         }
+                        self.nodes_rejected += count(tree.rejected().len());
                         loaded = Some((id, tree));
                     }
                     Err(err) => debug!(
@@ -315,7 +326,7 @@ impl Parent {
     }
 
     /// Pairs a walk item with its parent: the matched parent subtree for a directory,
-    /// whether a file matched (taking the parent's content if its blobs are indexed).
+    /// whether a file matched (taking the parent's content if [`reusable_content`] allows it).
     ///
     /// # Type Parameters
     ///
@@ -356,9 +367,10 @@ impl Parent {
             TreeType::Other((path, mut node, open)) => {
                 let parent = self.is_parent(&node, &node.name());
                 let parent = match parent {
-                    ParentResult::Matched(p_node) => {
-                        if reusable_node(p_node, index) {
-                            node.content.clone_from(&p_node.content);
+                    // Only a file has anything to take over.
+                    ParentResult::Matched(p_node) if p_node.is_file() => {
+                        if let Some(content) = reusable_content(p_node, index) {
+                            node.content = Some(content.to_vec());
                             ParentResult::Matched(())
                         } else {
                             self.nodes_rejected += 1;
@@ -384,7 +396,56 @@ impl Parent {
 mod tests {
 
     use super::*;
-    use crate::backend::node::{Metadata, NodeType};
+    use crate::{
+        backend::node::{Metadata, NodeType},
+        blob::{BlobId, BlobType, tree::Tree},
+        index::{GlobalIndex, ReadIndex, binarysorted::IndexCollector},
+        repofile::indexfile::IndexPack,
+    };
+
+    /// The content list must be there and add up to the size, occurrence by occurrence.
+    #[test]
+    fn content_is_reused_only_if_it_adds_up_to_the_size() -> anyhow::Result<()> {
+        let hex = |c: char| c.to_string().repeat(64);
+        // Stored lengths carry 32 bytes of encryption overhead: `a` holds 10, `b` 5.
+        let pack: IndexPack = serde_json::from_value(serde_json::json!({
+            "id": hex('1'),
+            "blobs": [
+                { "id": hex('a'), "type": BlobType::Data, "offset": 0, "length": 42 },
+                { "id": hex('b'), "type": BlobType::Data, "offset": 42, "length": 37 },
+            ],
+        }))?;
+        let mut collector = IndexCollector::new();
+        collector.extend([pack]);
+        let index = GlobalIndex::new_from_index(collector.into_index());
+        let blob: BlobId = hex('a').parse()?;
+        assert!(index.has(BlobType::Data, &blob));
+
+        for (size, content, reusable) in [
+            (0, None, false),
+            (0, Some(""), true),
+            (0, Some("a"), false),
+            (15, Some("ab"), true),
+            (25, Some("aba"), true),
+            (15, Some("a"), false),
+            (14, Some("ab"), false),
+            (10, Some(""), false),
+            (10, None, false),
+            (10, Some("ac"), false),
+        ] {
+            let mut node = file_with_inode(1);
+            node.meta.size = size;
+            node.content = content
+                .map(|ids| ids.chars().map(|c| hex(c).parse()).collect())
+                .transpose()?;
+            assert_eq!(
+                reusable_content(&node, &index).is_some(),
+                reusable,
+                "{size} {content:?}"
+            );
+        }
+        Ok(())
+    }
 
     fn file_with_inode(inode: u64) -> Node {
         let meta = Metadata {
@@ -503,6 +564,7 @@ mod tests {
     }
 
     fn parent_over(tree: Tree) -> Parent {
+        let tree = StoredTree::new(tree.nodes, Vec::new());
         Parent {
             root: None,
             current: Some(tree),

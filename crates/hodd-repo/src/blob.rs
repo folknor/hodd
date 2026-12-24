@@ -111,6 +111,15 @@ pub struct BlobLocation {
     pub uncompressed_length: Option<NonZeroU32>,
 }
 
+impl BlobLocation {
+    /// The length of the blob's plaintext as this entry states it, or `None` if the
+    /// stored length leaves no room for any.
+    pub(crate) fn plaintext_length(&self) -> Option<NonZeroU32> {
+        let payload = NonZeroU32::new(self.length.checked_sub(crate::crypto::OVERHEAD)?)?;
+        Some(self.uncompressed_length.unwrap_or(payload))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

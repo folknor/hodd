@@ -443,7 +443,7 @@ mod tests {
             .open(&creds)?
             .to_indexed_ids()?;
         assert!(repo.index().has_tree(&root));
-        assert_eq!(repo.get_tree(&root)?.nodes.len(), 0);
+        assert_eq!(repo.get_tree(&root)?.nodes().len(), 0);
         Ok(())
     }
 
@@ -524,7 +524,7 @@ mod tests {
         let repo = reopen(&backend)?;
         assert_eq!(tree_ids_packs(&repo, &root).len(), 2);
         // Whichever copy the index tries first, the read succeeds.
-        assert_eq!(repo.get_tree(&root)?.nodes.len(), 0);
+        assert_eq!(repo.get_tree(&root)?.nodes().len(), 0);
         let parent = Parent::new(repo.dbe(), repo.index(), Some(root));
         assert_eq!(parent.loaded_root(), Some(root));
         assert!(!parent.live_read_failures().contains(&root));
@@ -706,7 +706,7 @@ mod tests {
         assert_eq!(repaired.as_ref(), expected.as_slice());
         let root = repo.get_tree(&new_root)?;
         let sub = root
-            .nodes
+            .nodes()
             .iter()
             .find(|node| &*node.name() == OsStr::new("sub"))
             .unwrap();

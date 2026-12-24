@@ -20,7 +20,7 @@ use crate::{
         decrypt::DecryptReadBackend,
         node::{Metadata, Node, NodeType},
     },
-    blob::tree::Tree,
+    blob::tree::{StoredTree, Tree},
     chunker::ChunkIter,
     crypto::hasher::hash,
     index::{GlobalIndex, read_first},
@@ -532,10 +532,16 @@ fn check_tree(
     nodes.sort_by_cached_key(|node| node.name_bytes().into_owned());
     let expected = Tree { nodes };
     let (_, id) = expected.serialize()?;
-    let actual = Tree::from_backend(&harness.backend, index, id)
+    // The id is the hash of the expected bytes, so loading it proves the stored order.
+    let actual = StoredTree::from_backend(&harness.backend, index, id)
         .with_context(|| format!("expected tree at {}", path.display()))?;
     ensure!(
-        actual.nodes == expected.nodes,
+        actual.rejected().is_empty()
+            && actual.nodes().len() == expected.nodes.len()
+            && expected
+                .nodes
+                .iter()
+                .all(|node| actual.get(&node.name()) == Some(node)),
         "tree nodes differ at {}",
         path.display()
     );

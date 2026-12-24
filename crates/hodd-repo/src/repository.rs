@@ -28,7 +28,7 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
     repofile::{
-        ConfigFile, RepoConfig, SnapshotFile, Tree,
+        ConfigFile, RepoConfig, SnapshotFile, StoredTree,
         configfile::ConfigId,
         keyfile::{check_config_framing, find_key},
         snapshotfile::{SnapshotId, SnapshotListing},
@@ -467,18 +467,18 @@ impl<S: Open> Repository<S> {
 }
 
 impl Repository<IndexedIdsStatus> {
-    /// Get a [`Tree`] by its id from the repository.
+    /// Get a [`StoredTree`] by its id from the repository.
     ///
     /// The backup path does not need it; it is kept on purpose as the one-tree
     /// read that tests and a future restore or browse start from, and it costs
-    /// nothing beyond `Tree::from_backend`.
+    /// nothing beyond `StoredTree::from_backend`.
     ///
     /// # Errors
     ///
     /// * If the tree ID is not found in the backend.
     /// * If deserialization fails.
-    pub fn get_tree(&self, id: &TreeId) -> RusticResult<Tree> {
-        Tree::from_backend(self.dbe(), self.index(), *id)
+    pub fn get_tree(&self, id: &TreeId) -> RusticResult<StoredTree> {
+        StoredTree::from_backend(self.dbe(), self.index(), *id)
     }
 
     pub(crate) fn index(&self) -> &impl ReadGlobalIndex {
@@ -496,13 +496,15 @@ impl Repository<IndexedIdsStatus> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is absent or a tree cannot be read or decoded.
+    /// Returns an error if the path is absent, if a tree cannot be read or decoded, or
+    /// if the path meets an entry that cannot be used. Damage is
+    /// [`ErrorKind::RepositoryDamage`], an absent path [`ErrorKind::InvalidInput`].
     pub fn node_from_snapshot_and_path(
         &self,
         snap: &SnapshotFile,
         path: &str,
     ) -> RusticResult<Node> {
-        Tree::node_from_path(self.dbe(), self.index(), snap.tree, Path::new(path))
+        StoredTree::node_from_path(self.dbe(), self.index(), snap.tree, Path::new(path))
     }
 }
 

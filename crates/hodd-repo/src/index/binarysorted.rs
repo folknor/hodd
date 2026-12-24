@@ -1,6 +1,8 @@
+use std::num::NonZeroU32;
+
 use crate::{
     blob::tree::TreeId,
-    blob::{BlobId, BlobLocation, BlobType, BlobTypeMap},
+    blob::{BlobId, BlobLocation, BlobType, BlobTypeMap, DataId},
     index::{IndexEntry, ReadIndex},
     repofile::{
         indexfile::IndexPack,
@@ -19,13 +21,22 @@ pub(crate) struct SortedEntry {
     location: BlobLocation,
 }
 
+/// A data blob in the index.
+#[derive(Debug)]
+pub(crate) struct DataEntry {
+    id: BlobId,
+    /// The plaintext length, `None` if the index file states an impossible one.
+    len: Option<NonZeroU32>,
+}
+
 /// What the index keeps for one blob type: full entries (locations) for trees,
-/// which a backup reads back as parents, and ids alone for data blobs, which a
-/// backup only needs to dedupe against. Restic-format repositories keep full
+/// which a backup reads back as parents, and ids with plaintext lengths for data
+/// blobs, which a backup dedupes against and adds up to check a parent's file
+/// sizes. Restic-format repositories keep full
 /// locations in their index files either way; this is only what is held in memory.
 #[derive(Debug)]
 pub(crate) enum EntriesVariants {
-    Ids(Vec<BlobId>),
+    Data(Vec<DataEntry>),
     FullEntries(Vec<SortedEntry>),
 }
 
@@ -121,7 +132,7 @@ impl IndexCollector {
                 packs: Vec::new(),
                 entries: match blob_type {
                     BlobType::Tree => EntriesVariants::FullEntries(Vec::new()),
-                    BlobType::Data => EntriesVariants::Ids(Vec::new()),
+                    BlobType::Data => EntriesVariants::Data(Vec::new()),
                 },
                 total_size: 0,
             }),
@@ -137,7 +148,7 @@ impl IndexCollector {
         Index {
             types: self.types.map(|_, mut tc| {
                 match &mut tc.entries {
-                    EntriesVariants::Ids(ids) => ids.sort_unstable(),
+                    EntriesVariants::Data(entries) => entries.sort_unstable_by_key(|e| e.id),
                     EntriesVariants::FullEntries(entries) => {
                         entries.sort_unstable_by_key(|e| e.id);
                     }
@@ -186,7 +197,10 @@ impl Extend<IndexPack> for IndexCollector {
                 let tc = &mut self.types[blob.tpe];
                 bytes[blob.tpe] = bytes[blob.tpe].saturating_add(blob_pack_bytes(blob));
                 match &mut tc.entries {
-                    EntriesVariants::Ids(idents) => idents.push(blob.id),
+                    EntriesVariants::Data(entries) => entries.push(DataEntry {
+                        id: blob.id,
+                        len: blob.location.plaintext_length(),
+                    }),
                     EntriesVariants::FullEntries(entries) => {
                         let pack_idx = *slot[blob.tpe].get_or_insert_with(|| {
                             tc.packs.push(p.id);
@@ -238,8 +252,22 @@ impl ReadIndex for Index {
             EntriesVariants::FullEntries(entries) => {
                 entries.binary_search_by_key(id, |e| e.id).is_ok()
             }
-            EntriesVariants::Ids(ids) => ids.binary_search(id).is_ok(),
+            EntriesVariants::Data(entries) => entries.binary_search_by_key(id, |e| e.id).is_ok(),
         }
+    }
+
+    fn data_len(&self, id: &DataId) -> Option<NonZeroU32> {
+        let EntriesVariants::Data(entries) = &self.types[BlobType::Data].entries else {
+            return None;
+        };
+        let id = BlobId::from(**id);
+        let start = entries.partition_point(|e| e.id < id);
+        let mut lens = entries[start..]
+            .iter()
+            .take_while(|e| e.id == id)
+            .map(|e| e.len);
+        let first = lens.next()??;
+        lens.all(|len| len == Some(first)).then_some(first)
     }
 
     fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {
@@ -249,8 +277,6 @@ impl ReadIndex for Index {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use super::*;
     use crate::{RusticResult, repofile::indexfile::IndexFile};
 
@@ -514,7 +540,7 @@ mod tests {
                 index.get_ids(BlobType::Tree, &shared),
                 vec![entry(BlobType::Tree, tree_loc)]
             );
-            // Data blobs are held by id only.
+            // Data blobs have no location.
             assert_eq!(index.get_ids(BlobType::Data, &shared), []);
             sizes.push((
                 index.total_size(BlobType::Data),
@@ -532,6 +558,55 @@ mod tests {
         // Data: 100 + 37 + 36 fixed (mixed pack); tree: 50 + 41 + 30 + 37.
         assert!(sizes.iter().all(|s| *s == (173, 158)));
         Ok(())
+    }
+
+    #[test]
+    fn data_lengths_need_agreeing_possible_entries() {
+        let pack = |id: char, blobs: &[(char, u32, Option<u32>)]| -> IndexPack {
+            let hex = |c: char| c.to_string().repeat(64);
+            let blobs: Vec<_> = blobs
+                .iter()
+                .map(|(blob, length, uncompressed)| {
+                    let mut json = serde_json::json!({
+                        "id": hex(*blob), "type": BlobType::Data, "offset": 0, "length": length,
+                    });
+                    if let Some(len) = uncompressed {
+                        json["uncompressed_length"] = (*len).into();
+                    }
+                    json
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({ "id": hex(id), "blobs": blobs })).unwrap()
+        };
+        let mut collector = IndexCollector::new();
+        collector.extend([
+            pack(
+                '1',
+                &[
+                    ('a', 42, None),
+                    ('b', 60, Some(500)),
+                    ('c', 32, None),
+                    ('d', 32, Some(500)),
+                    ('e', 42, None),
+                ],
+            ),
+            // `a` again, compressed; `e` with another plaintext length.
+            pack('2', &[('a', 40, Some(10)), ('e', 43, None)]),
+        ]);
+        // Marked packs have no say.
+        collector.extend_marked([pack('3', &[('a', 99, None), ('f', 42, None)])]);
+        let index = collector.into_index();
+        for (blob, expected) in [
+            ('a', Some(10)),
+            ('b', Some(500)),
+            ('c', None),
+            ('d', None),
+            ('e', None),
+            ('f', None),
+        ] {
+            let id: DataId = blob.to_string().repeat(64).parse().unwrap();
+            assert_eq!(index.data_len(&id).map(NonZeroU32::get), expected, "{blob}");
+        }
     }
 
     #[test]

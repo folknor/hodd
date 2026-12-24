@@ -1,16 +1,18 @@
 use std::{
     borrow::Cow,
-    ffi::OsStr,
+    collections::HashSet,
+    ffi::{OsStr, OsString},
     path::{Component, Path, Prefix},
 };
 
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{
     backend::{
         decrypt::DecryptReadBackend,
-        node::{Metadata, Node, NodeType},
+        node::{Metadata, Node, NodeType, stored_name},
     },
     blob::{BlobId, BlobType},
     crypto::hasher::hash,
@@ -32,18 +34,155 @@ pub(crate) type TreeResult<T> = Result<T, TreeErrorKind>;
 
 impl_blobid!(TreeId, BlobType::Tree);
 
-#[derive(Default, Serialize, Deserialize, Clone, Debug)]
-/// A [`Tree`] is a list of [`Node`]s
+#[derive(Default, Serialize, Clone, Debug)]
+/// A [`Tree`] is a list of [`Node`]s to write.
+///
+/// Trees read from a repository are [`StoredTree`]s. The two are separate types
+/// because reading leaves out entries and fields hodd does not understand, so
+/// writing back what was read would discard them.
 pub struct Tree {
-    #[serde(deserialize_with = "deserialize_null_default")]
     /// The nodes contained in the tree.
     ///
     /// New backups write these in restic order, by decoded name bytes.
     pub nodes: Vec<Node>,
 }
 
+/// A tree read from a repository.
+///
+/// Each entry is decoded on its own, so one that cannot be used (a type hodd does
+/// not know, such as the `irregular` restic 0.17.1 wrote, a name this host cannot
+/// represent, a missing field) does not lose the rest of the directory.
+///
+/// Names are unique: no entry is picked over another of the same name, all of them
+/// are rejected. Stored order is not kept or judged. Every reader looks entries up
+/// by name, where the order says nothing, and trees by other writers may use another.
+/// A reader that restores in stored order must check it, as stock restic does.
+#[derive(Default, Clone, Debug)]
+pub struct StoredTree {
+    /// The usable nodes, strictly increasing by native name.
+    nodes: Vec<Node>,
+    rejected: Vec<RejectedNode>,
+}
+
+/// An entry of a [`StoredTree`] that cannot be used.
+#[derive(Clone, Debug)]
+pub struct RejectedNode {
+    /// The entry's native name, if it could be read.
+    name: Option<OsString>,
+    reason: String,
+}
+
+impl RejectedNode {
+    /// Why the entry cannot be used.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// The result of [`StoredTree::lookup`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lookup<'a> {
+    Found(&'a Node),
+    /// The tree has an entry of this name, but it cannot be used.
+    Rejected(&'a RejectedNode),
+    Absent,
+}
+
+impl StoredTree {
+    /// Sorts `nodes` for lookup and rejects every one that shares its name with
+    /// another entry. Names are compared as native names: on Windows a character
+    /// spelled as two encoded surrogates and in plain UTF-8 is one name.
+    pub(crate) fn new(mut nodes: Vec<Node>, mut rejected: Vec<RejectedNode>) -> Self {
+        if !nodes.is_sorted_by(|a, b| a.name() <= b.name()) {
+            nodes.sort_unstable_by(|a, b| a.name().cmp(&b.name()));
+        }
+        let mut taken: HashSet<OsString> = rejected.iter().filter_map(|r| r.name.clone()).collect();
+        taken.extend(
+            nodes
+                .windows(2)
+                .filter(|pair| pair[0].name() == pair[1].name())
+                .map(|pair| pair[0].name().into_owned()),
+        );
+        if !taken.is_empty() {
+            nodes.retain(|node| {
+                let name = node.name();
+                let unique = !taken.contains(&*name);
+                if !unique {
+                    rejected.push(RejectedNode {
+                        reason: format!("several entries are named {}", name.display()),
+                        name: Some(name.into_owned()),
+                    });
+                }
+                unique
+            });
+        }
+        Self { nodes, rejected }
+    }
+
+    fn from_json(data: &[u8]) -> RusticResult<Self> {
+        #[derive(Deserialize)]
+        struct RawTree<'a> {
+            #[serde(borrow, deserialize_with = "deserialize_null_default")]
+            nodes: Vec<&'a RawValue>,
+        }
+
+        let raw: RawTree<'_> = serde_json::from_slice(data).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::RepositoryDamage,
+                "Failed to deserialize tree from JSON.",
+                err,
+            )
+        })?;
+        let mut nodes = Vec::with_capacity(raw.nodes.len());
+        let mut rejected = Vec::new();
+        for entry in raw.nodes {
+            match serde_json::from_str(entry.get()) {
+                Ok(node) => nodes.push(node),
+                Err(err) => rejected.push(RejectedNode {
+                    name: stored_name(entry),
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        Ok(Self::new(nodes, rejected))
+    }
+
+    /// The usable nodes, sorted by native name.
+    #[must_use]
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// The entries that cannot be used, in no particular order.
+    #[must_use]
+    pub fn rejected(&self) -> &[RejectedNode] {
+        &self.rejected
+    }
+
+    /// The usable node named `name`, if any.
+    pub(crate) fn get(&self, name: &OsStr) -> Option<&Node> {
+        let idx = self
+            .nodes
+            .binary_search_by(|node| (*node.name()).cmp(name))
+            .ok()?;
+        self.nodes.get(idx)
+    }
+
+    /// Like [`get`](Self::get), but tells an unusable entry from a missing one.
+    pub(crate) fn lookup(&self, name: &OsStr) -> Lookup<'_> {
+        if let Some(node) = self.get(name) {
+            return Lookup::Found(node);
+        }
+        self.rejected
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some(name))
+            .map_or(Lookup::Absent, Lookup::Rejected)
+    }
+}
+
 /// Whether the live index could serve a tree read by
-/// [`Tree::parent_from_backend`].
+/// [`StoredTree::parent_from_backend`].
 #[derive(Debug)]
 pub(crate) enum LiveRead {
     /// A live copy passed its id check.
@@ -118,7 +257,9 @@ impl Tree {
 
         Ok((chunk, id))
     }
+}
 
+impl StoredTree {
     /// Deserializes a tree from the backend.
     ///
     /// # Arguments
@@ -176,16 +317,6 @@ impl Tree {
         (data.and_then(|data| Self::from_json(&data)), live)
     }
 
-    fn from_json(data: &[u8]) -> RusticResult<Self> {
-        serde_json::from_slice(data).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::RepositoryDamage,
-                "Failed to deserialize tree from JSON.",
-                err,
-            )
-        })
-    }
-
     /// Creates a new node from a path.
     ///
     /// Live, not leftover restore code: `Repository::node_from_snapshot_and_path`
@@ -201,6 +332,7 @@ impl Tree {
     ///
     /// * If the path is not a directory.
     /// * If the path is not found.
+    /// * If the path leads through or to an entry that cannot be used.
     /// * If the path is not UTF-8 conform.
     pub(crate) fn node_from_path(
         be: &impl DecryptReadBackend,
@@ -220,22 +352,40 @@ impl Tree {
                 )
                 .attach_context("path", path.display().to_string())
             })? {
+                let parent = || node.name().to_string_lossy().into_owned();
+                if !node.is_dir() {
+                    return Err(RusticError::new(
+                        ErrorKind::InvalidInput,
+                        "Node `{node}` is not a directory.",
+                    )
+                    .attach_context("node", parent()));
+                }
                 let id = node.subtree.ok_or_else(|| {
-                    RusticError::new(ErrorKind::InvalidInput, "Node `{node}` is not a directory.")
-                        .attach_context("node", p.to_string_lossy())
+                    RusticError::new(
+                        ErrorKind::RepositoryDamage,
+                        "Directory node `{node}` has no subtree.",
+                    )
+                    .attach_context("node", parent())
                 })?;
                 let tree = Self::from_backend(be, index, id)?;
-                node = tree
-                    .nodes
-                    .into_iter()
-                    .find(|node| node.name() == p)
-                    .ok_or_else(|| {
-                        RusticError::new(
+                node = match tree.lookup(&p) {
+                    Lookup::Found(node) => node.clone(),
+                    Lookup::Rejected(entry) => {
+                        return Err(RusticError::new(
+                            ErrorKind::RepositoryDamage,
+                            "Tree entry `{node}` cannot be used: {reason}",
+                        )
+                        .attach_context("node", p.to_string_lossy())
+                        .attach_context("reason", entry.reason()));
+                    }
+                    Lookup::Absent => {
+                        return Err(RusticError::new(
                             ErrorKind::InvalidInput,
                             "Node `{node}` not found in tree.",
                         )
-                        .attach_context("node", p.to_string_lossy())
-                    })?;
+                        .attach_context("node", p.to_string_lossy()));
+                    }
+                };
             }
         }
 
@@ -268,11 +418,157 @@ pub(crate) fn comp_to_osstr(p: Component<'_>) -> TreeResult<Option<Cow<'_, OsStr
     Ok(s)
 }
 
-impl IntoIterator for Tree {
-    type Item = Node;
-    type IntoIter = std::vec::IntoIter<Node>;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.nodes.into_iter()
+    const EMPTY_BLOB: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn tree(nodes: &str) -> StoredTree {
+        StoredTree::from_json(format!(r#"{{"nodes":[{nodes}]}}"#).as_bytes()).unwrap()
+    }
+
+    fn names(tree: &StoredTree) -> Vec<&str> {
+        tree.nodes().iter().map(|node| node.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_unusable_entry_keeps_its_siblings() {
+        for (bad, name) in [
+            (r#"{"name":"m","type":"irregular"}"#, Some("m")),
+            (r#"{"name":"m","type":""}"#, Some("m")),
+            (r#"{"name":"m"}"#, Some("m")),
+            (r#"{"name":"m","type":"file","mtime":"never"}"#, Some("m")),
+            (r#"{"type":"file"}"#, None),
+            (r#"{"name":"bad\\q","type":"file"}"#, None),
+            (r#"{"name":"","type":"file"}"#, None),
+            (r#"{"name":"..","type":"dir"}"#, None),
+            (r#"{"name":"a/b","type":"file"}"#, None),
+            (r#"{"name":"a\\x00b","type":"file"}"#, None),
+            ("7", None),
+        ] {
+            let tree = tree(&format!(
+                r#"{{"name":"a","type":"file"}},{bad},{{"name":"z","type":"dir"}}"#
+            ));
+            assert_eq!(names(&tree), ["a", "z"], "{bad}");
+            assert_eq!(tree.rejected().len(), 1, "{bad}");
+            assert_eq!(
+                tree.rejected()[0].name.as_deref(),
+                name.map(OsStr::new),
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_windows_cannot_represent_keeps_its_siblings() {
+        let tree = tree(r#"{"name":"a","type":"file"},{"name":"b\\xff","type":"file"}"#);
+        assert_eq!(names(&tree), ["a"]);
+        assert_eq!(tree.rejected().len(), 1);
+    }
+
+    /// An encoded surrogate pair and the character in UTF-8 differ in bytes only.
+    #[cfg(windows)]
+    #[test]
+    fn two_spellings_of_one_windows_name_are_duplicates() {
+        let tree = tree(
+            r#"{"name":"\\xed\\xa0\\xbd\\xed\\xb8\\x80","type":"file"},{"name":"\\U0001f600","type":"file"}"#,
+        );
+        assert_eq!(names(&tree), [""; 0]);
+        assert_eq!(tree.rejected().len(), 2);
+    }
+
+    #[test]
+    fn no_entry_is_picked_among_duplicates() {
+        // The two spellings of `b` decode to the same name.
+        let tree = tree(
+            r#"{"name":"b","type":"file"},{"name":"c","type":"irregular"},{"name":"a","type":"file"},
+               {"name":"\\x62","type":"dir"},{"name":"c","type":"file"}"#,
+        );
+        assert_eq!(names(&tree), ["a"]);
+        assert_eq!(tree.rejected().len(), 4);
+        for name in ["b", "c"] {
+            assert!(tree.get(OsStr::new(name)).is_none());
+            assert!(matches!(tree.lookup(OsStr::new(name)), Lookup::Rejected(_)));
+        }
+        assert!(matches!(tree.lookup(OsStr::new("d")), Lookup::Absent));
+    }
+
+    #[test]
+    fn unique_names_in_any_order_are_found() {
+        let tree = tree(
+            r#"{"name":"c","type":"file"},{"name":"a","type":"file"},{"name":"b","type":"file"}"#,
+        );
+        assert!(tree.rejected().is_empty());
+        for name in ["a", "b", "c"] {
+            assert_eq!(tree.get(OsStr::new(name)).unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn a_tree_that_is_not_json_or_has_no_node_list_is_damaged() {
+        for data in ["", "{}", r#"{"nodes":[{]}"#, r#"{"nodes":7}"#] {
+            let err = StoredTree::from_json(data.as_bytes()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::RepositoryDamage, "{data}");
+        }
+        let empty = StoredTree::from_json(br#"{"nodes":null}"#).unwrap();
+        assert!(empty.nodes().is_empty() && empty.rejected().is_empty());
+    }
+
+    #[test]
+    fn a_stored_tree_with_an_unusable_entry_serves_lookups_and_parents() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use crate::{
+            blob::packer::{Cancel, PackSizer, Packer},
+            index::indexer::Indexer,
+        };
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = Arc::new(crate::backends::LocalBackend::new(
+            dir.path().to_str().unwrap(),
+        ));
+        let options = crate::RepositoryOptions::default();
+        let repo = crate::Repository::new(&options, backend).init(
+            "test",
+            &crate::KeyOptions::cheap_kdf(),
+            &crate::ConfigOptions::default(),
+        )?;
+        let data = format!(
+            r#"{{"nodes":[{{"name":"bare","type":"dir"}},{{"name":"file","type":"file","subtree":"{EMPTY_BLOB}"}},{{"name":"odd","type":"irregular"}}]}}"#
+        );
+        let id = TreeId::from(hash(data.as_bytes()));
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+        let packer = Packer::try_new(
+            repo.dbe().clone(),
+            BlobType::Tree,
+            indexer.clone(),
+            PackSizer::new(repo.config().packs(BlobType::Tree), 0),
+            Cancel::default(),
+            std::num::NonZeroUsize::MIN,
+        )?;
+        assert!(packer.add(data.into_bytes().into(), id.into()).is_ok());
+        _ = packer.finalize()?;
+        indexer.finalize()?;
+
+        let repo = repo.to_indexed_ids()?;
+        let find =
+            |path: &str| StoredTree::node_from_path(repo.dbe(), repo.index(), id, Path::new(path));
+        assert!(find("file")?.is_file());
+        for (path, kind) in [
+            ("odd", ErrorKind::RepositoryDamage),
+            ("bare/x", ErrorKind::RepositoryDamage),
+            ("file/x", ErrorKind::InvalidInput),
+            ("none", ErrorKind::InvalidInput),
+        ] {
+            assert_eq!(find(path).unwrap_err().kind(), kind, "{path}");
+        }
+
+        // As a backup's parent the same tree is a baseline, and the entry is counted.
+        let parent = crate::archiver::parent::Parent::new(repo.dbe(), repo.index(), Some(id));
+        assert_eq!(parent.loaded_root(), Some(id));
+        assert_eq!((parent.tree_read_failures, parent.nodes_rejected), (0, 1));
+        Ok(())
     }
 }

@@ -532,7 +532,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     }
     if s.parent_nodes_rejected > 0 {
         warnings.push(format!(
-            "{} parent nodes could not be reused because subtree or file content references were missing or unusable",
+            "{} parent nodes could not be used because the entry was damaged, duplicated or of an unknown type, or because subtree or file content references were missing or did not match the file size",
             s.parent_nodes_rejected
         ));
     }
@@ -673,7 +673,13 @@ fn check_artifacts(
         .iter()
         .map(|a| {
             let problem = match repo.node_from_snapshot_and_path(snap, &a.path) {
-                Err(e) => Some(format!("not in snapshot: {}", e.display_log())),
+                Err(e) if e.kind() == hodd_repo::ErrorKind::InvalidInput => {
+                    Some(format!("not in snapshot: {}", e.display_log()))
+                }
+                Err(e) => Some(format!(
+                    "could not be looked up in the snapshot: {}",
+                    e.display_log()
+                )),
                 Ok(n) if !n.is_file() => Some("not a regular file".to_string()),
                 Ok(n) if n.meta.size != a.size => Some(format!(
                     "size {} in snapshot, {} in manifest",

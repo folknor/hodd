@@ -1216,7 +1216,7 @@ mod tests {
         let saved = repo.get_snapshot(&second.id).unwrap();
         assert_eq!(saved.parent, None);
         // the root (holding `src`) was written again and reads
-        assert_eq!(repo.get_tree(&first.tree).unwrap().nodes.len(), 1);
+        assert_eq!(repo.get_tree(&first.tree).unwrap().nodes().len(), 1);
         Ok(())
     }
 }

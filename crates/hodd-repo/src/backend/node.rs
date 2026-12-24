@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::BTreeMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::{self, Debug, Write},
     num::ParseIntError,
     path::Path,
@@ -410,6 +410,14 @@ where
 {
     let name = String::deserialize(deserializer)?;
     let decoded = unescape_filename_bytes(&name).map_err(serde::de::Error::custom)?;
+    // No directory can hold such an entry. Other names one host allows and another
+    // does not (a backslash, a drive prefix) are legal in a tree: they are only
+    // compared here, never joined to a path.
+    if matches!(&*decoded, b"" | b"." | b"..") || decoded.iter().any(|b| matches!(b, b'/' | 0)) {
+        return Err(serde::de::Error::custom(format_args!(
+            "Node name {name:?} cannot name a directory entry"
+        )));
+    }
     #[cfg(windows)]
     if let Cow::Owned(bytes) = decoded
         && windows_wide_from_bytes(&bytes).is_none()
@@ -421,6 +429,23 @@ where
     #[cfg(not(windows))]
     drop(decoded);
     Ok(name)
+}
+
+/// The native name of a stored tree entry, read on its own for an entry that does
+/// not decode as a [`Node`]. `None` if the name is missing or unusable itself.
+pub(crate) fn stored_name(entry: &RawValue) -> Option<OsString> {
+    #[derive(Deserialize)]
+    struct Named {
+        #[serde(deserialize_with = "deserialize_node_name")]
+        name: String,
+    }
+
+    let Named { name } = serde_json::from_str(entry.get()).ok()?;
+    let node = Node {
+        name,
+        ..Node::default()
+    };
+    Some(node.name().into_owned())
 }
 
 #[cfg(test)]
@@ -475,8 +500,8 @@ fn windows_path_bytes(wide: impl Iterator<Item = u16>) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn windows_path_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
-    windows_wide_from_bytes(bytes).map(|wide| std::ffi::OsString::from_wide(&wide))
+fn windows_path_from_bytes(bytes: &[u8]) -> Option<OsString> {
+    windows_wide_from_bytes(bytes).map(|wide| OsString::from_wide(&wide))
 }
 
 #[cfg(any(windows, test))]
