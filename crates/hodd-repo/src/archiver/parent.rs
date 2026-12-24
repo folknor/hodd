@@ -16,7 +16,8 @@ use crate::{
         DataId,
         tree::{LiveRead, StoredTree, TreeId},
     },
-    error::RusticResult,
+    diagnostics::BackupDiagnostics,
+    error::{RusticError, RusticResult},
     index::ReadGlobalIndex,
 };
 
@@ -118,6 +119,12 @@ fn load_parent_tree(
     (tree, degraded)
 }
 
+/// Whether loading a tree failed on its content, after a copy was read and passed its id
+/// check. Reading a blob parses no JSON, so only the decoding fails with a JSON error.
+fn is_undecodable(err: &RusticError) -> bool {
+    std::error::Error::source(err).is_some_and(<dyn std::error::Error>::is::<serde_json::Error>)
+}
+
 /// The content of a parent's file node, if a new snapshot can take it over: the
 /// index holds every blob and their lengths add up to the node's size. Anything
 /// else would be copied from snapshot to snapshot for as long as the source file
@@ -126,8 +133,8 @@ fn load_parent_tree(
 ///
 /// The index is taken at its word. Reading every reused blob would turn an
 /// incremental backup into a repository data check. Where the index itself is wrong
-/// about a length, the file is read again by every backup and the refusal counted
-/// each time, until the index is repaired.
+/// about a length, the sum is off, so the file is read again and the refusal counted by
+/// every backup until the index is repaired. Wrong lengths that cancel out are not seen.
 fn reusable_content<'n>(node: &'n Node, index: &impl ReadGlobalIndex) -> Option<&'n [DataId]> {
     let ids = node.content.as_deref()?;
     let total = ids.iter().try_fold(0u64, |sum, id| {
@@ -279,6 +286,7 @@ impl Parent {
         index: &impl ReadGlobalIndex,
         name: &OsStr,
         path: &Path,
+        diagnostics: &dyn BackupDiagnostics,
     ) -> Option<TreeId> {
         let mut loaded = None;
         if let Some(node) = self.p_node(name).filter(|node| node.is_dir()) {
@@ -296,6 +304,9 @@ impl Parent {
                         }
                         self.nodes_rejected += count(tree.rejected().len());
                         loaded = Some((id, tree));
+                    }
+                    Err(err) if is_undecodable(&err) => {
+                        diagnostics.parent_tree_undecodable(path, id, &err.display_log());
                     }
                     Err(err) => debug!(
                         "could not load parent tree {} at {}: {:?}",
@@ -337,6 +348,7 @@ impl Parent {
     ///
     /// * `be` - The backend to read from.
     /// * `item` - The item to process.
+    /// * `diagnostics` - Receives a parent tree that was read but does not decode.
     ///
     /// # Errors
     ///
@@ -346,11 +358,12 @@ impl Parent {
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         item: TreeType<O, OsString>,
+        diagnostics: &dyn BackupDiagnostics,
     ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
                 let matched = self.is_parent(&node, &tree).map(|_| ());
-                let subtree = self.set_dir(be, index, &tree, &path);
+                let subtree = self.set_dir(be, index, &tree, &path, diagnostics);
                 let parent_result = match matched {
                     ParentResult::Matched(()) => {
                         subtree.map_or(ParentResult::NotFound, ParentResult::Matched)
@@ -626,21 +639,104 @@ mod tests {
             ))
         };
 
+        let diagnostics = crate::diagnostics::Recorded::default();
         // `a` matches but has no subtree; `nested` has no parent node at all
         for name in ["a", "nested"] {
-            let _ = parent.process::<()>(be, index, item(name)).unwrap();
+            let _ = parent
+                .process::<()>(be, index, item(name), &diagnostics)
+                .unwrap();
         }
         assert!(parent.current.is_none());
         assert_eq!(parent.nodes_rejected, 1);
         assert_eq!(parent.tree_read_failures, 0);
         for _ in 0..2 {
-            let _ = parent.process::<()>(be, index, TreeType::EndTree).unwrap();
+            let _ = parent
+                .process::<()>(be, index, TreeType::EndTree, &diagnostics)
+                .unwrap();
         }
         assert!(matches!(
             parent.is_parent(&file, OsStr::new("b")),
             ParentResult::Matched(_)
         ));
-        assert!(parent.process::<()>(be, index, TreeType::EndTree).is_err());
+        assert!(
+            parent
+                .process::<()>(be, index, TreeType::EndTree, &diagnostics)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A parent subtree with verified bytes that are not a tree is reported by directory,
+    /// whether they came from a live copy or from a pack marked for deletion. A tree no
+    /// copy of which exists is only counted.
+    #[test]
+    fn a_parent_tree_that_does_not_decode_is_reported() -> anyhow::Result<()> {
+        use crate::{
+            backend::decrypt::ListedFile,
+            blob::packer::{Cancel, PackSizer, Packer},
+            crypto::hasher::hash,
+            index::indexer::Indexer,
+            repofile::indexfile::IndexFile,
+        };
+
+        let tmp = hodd_test_fixture::TestDir::new()?;
+        let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap());
+        let repo = crate::Repository::new(&crate::RepositoryOptions::default(), Arc::new(backend))
+            .init(
+                "test",
+                &crate::KeyOptions::cheap_kdf(),
+                &crate::ConfigOptions::default(),
+            )?;
+        let data = br#"{"nodes":7}"#;
+        let id = TreeId::from(hash(data));
+        let indexer = Indexer::new(repo.dbe().clone()).into_shared();
+        let packer = Packer::try_new(
+            repo.dbe().clone(),
+            BlobType::Tree,
+            indexer.clone(),
+            PackSizer::new(repo.config().packs(BlobType::Tree), 0),
+            Cancel::default(),
+            std::num::NonZeroUsize::MIN,
+        )?;
+        assert!(packer.add(data.to_vec().into(), id.into()).is_ok());
+        _ = packer.finalize()?;
+        indexer.finalize()?;
+        let mut packs = Vec::new();
+        for file in repo.dbe().stream_all::<IndexFile>()? {
+            let ListedFile::Read(_, file) = file? else {
+                anyhow::bail!("expected a readable index");
+            };
+            packs.extend(file.packs);
+        }
+
+        let mut live = IndexCollector::new();
+        live.extend(packs.clone());
+        let mut marked = IndexCollector::new();
+        marked.extend_marked(packs);
+        for (collector, reported) in [(live, true), (marked, true), (IndexCollector::new(), false)]
+        {
+            let index = GlobalIndex::new_from_index(collector.into_index());
+            let mut dir = Node::new_node(OsStr::new("a"), NodeType::Dir, Metadata::default());
+            dir.subtree = Some(id);
+            let mut parent = parent_over(Tree {
+                nodes: vec![dir.clone()],
+            });
+            let diagnostics = crate::diagnostics::Recorded::default();
+            let path = std::path::PathBuf::from("/src/a");
+            let item = TreeType::NewTree((path.clone(), dir, OsString::from("a")));
+            let found = parent.process::<()>(repo.dbe(), &index, item, &diagnostics)?;
+            assert!(matches!(
+                found,
+                TreeType::NewTree((_, _, ParentResult::NotFound))
+            ));
+            assert_eq!(parent.tree_read_failures, 1);
+            let trees = diagnostics.undecodable_trees.lock().unwrap();
+            assert_eq!(trees.len(), usize::from(reported));
+            for (at, tree, message) in &*trees {
+                assert_eq!((at, tree), (&path, &id));
+                assert!(message.contains("deserialize tree"), "{message}");
+            }
+        }
         Ok(())
     }
 }

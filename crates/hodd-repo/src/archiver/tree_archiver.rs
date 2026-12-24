@@ -680,6 +680,7 @@ mod tests {
                 baseline,
                 baseline_name.to_owned(),
             )),
+            &crate::diagnostics::Recorded::default(),
         )?;
         assert!(match found {
             TreeType::NewTree((_, _, ParentResult::Matched(id))) => use_marked && id == tree_id,

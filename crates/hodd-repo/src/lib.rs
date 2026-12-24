@@ -93,7 +93,7 @@ pub use crate::{
         key::KeyOptions,
     },
     crypto::{MASTER_KEY_LEN, MasterKeyBytes, Secret},
-    diagnostics::{BackupDiagnostics, SourceStage},
+    diagnostics::{BackupDiagnostics, IndexLengthMismatch, SourceStage},
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
     observe::SourceWork,

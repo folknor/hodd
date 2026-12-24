@@ -86,9 +86,10 @@ impl Repository<IndexedIdsStatus> {
     /// Archive a source and return the snapshot and the outcome of loading its parent.
     ///
     /// The caller chooses the parent as in [`Self::archive`]. Every skipped entry and
-    /// every file whose read length differed from its stat goes to `diagnostics`, as it
-    /// happens and whether or not the archive succeeds. Check the summary for the source
-    /// error count, parent degradation and unrepaired trees.
+    /// every file whose read length differed from its stat goes to `diagnostics`, as does
+    /// repository damage met below the parent's root, as it happens and whether
+    /// or not the archive succeeds. Check the summary for the source error count, parent
+    /// degradation and unrepaired trees.
     ///
     /// # Errors
     ///

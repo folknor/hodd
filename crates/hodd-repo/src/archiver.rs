@@ -270,7 +270,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// # Arguments
     ///
     /// * `src` - The source to archive.
-    /// * `diagnostics` - Receives each skipped entry and each changed file length.
+    /// * `diagnostics` - Receives each skipped entry, each changed file length and the
+    ///   repository damage met on the way.
     ///
     /// # Errors
     ///
@@ -367,16 +368,16 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             // on file entries, so dropping those errors preserves marker balance.
             let parent_cancel = cancel.clone();
             let (parent, be, index) = (&mut self.parent, &self.be, self.index);
-            let iter = iter.map_while(move |item| match parent.process(be, index, item) {
-                Ok(item) => Some(item),
-                Err(err) => {
+            let iter = iter.map_while(move |item| {
+                let item = parent.process(be, index, item, diagnostics);
+                item.map_err(|err| {
                     parent_cancel.fail(RusticError::with_source(
                         ErrorKind::Internal,
                         "The backup walk closed a directory it had not opened.",
                         err,
                     ));
-                    None
-                }
+                })
+                .ok()
             });
             let observer = cancel.observer();
             let iter = iter.map(move |item| Work::track(observer, Stage::Files, item, 0));
@@ -564,7 +565,7 @@ mod tests {
         ArchiveCancellation, BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id,
         KeyOptions, ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
         backend::{
-            decrypt::{DecryptReadBackend, ListedFile},
+            decrypt::{DecryptReadBackend, DecryptWriteBackend, ListedFile},
             node::{Metadata, Node, NodeType},
         },
         backends::LocalBackend,
@@ -983,6 +984,92 @@ mod tests {
             assert_eq!(node.meta.size, len, "f{i}");
         }
         assert_eq!(snap.summary.unwrap().total_bytes_processed, 118);
+        Ok(())
+    }
+
+    /// Chunks the index lists with a wrong length, or with two lengths, are not stored
+    /// again, and each file that uses them is reported once.
+    #[test]
+    fn deduplicating_against_a_wrong_index_length_is_reported() -> anyhow::Result<()> {
+        const CHUNK: usize = 16 * 1024;
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        let config = ConfigOptions {
+            set_chunker: Some(Chunker::FixedSize),
+            set_chunk_size: Some(ByteSize::kib(16)),
+            ..ConfigOptions::default()
+        };
+        let options = RepositoryOptions::default();
+        let repo = Repository::new(&options, backend.clone())
+            .init("test", &KeyOptions::cheap_kdf(), &config)?
+            .to_indexed_ids()?;
+        // Every byte is `x`: `f0` repeats one chunk, `f1` and `f2` are one chunk each.
+        let src = MisstatedSource(vec![(2 * CHUNK as u64, 2 * CHUNK), (5, 5), (6, 6)]);
+        let archive = |repo: &Repository<crate::IndexedIdsStatus>| {
+            let diagnostics = crate::diagnostics::Recorded::default();
+            let snap = repo.archive(
+                &BackupOptions::default(),
+                None,
+                &src,
+                SnapshotOptions::default().to_snapshot()?,
+                &diagnostics,
+            )?;
+            let mut found = std::mem::take(&mut *diagnostics.length_mismatches.lock().unwrap());
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            anyhow::Ok((snap, found))
+        };
+        let (first, found) = archive(&repo)?;
+        assert_eq!(found, []);
+
+        for listed in repo.dbe().stream_all::<IndexFile>()? {
+            let ListedFile::Read(index_id, mut index) = listed? else {
+                anyhow::bail!("expected a readable index");
+            };
+            for pack in &mut index.packs {
+                let mut conflicting = Vec::new();
+                for blob in pack.blobs.iter_mut().filter(|b| b.tpe == BlobType::Data) {
+                    match blob.location.plaintext_length().unwrap().get() {
+                        5 => {
+                            let mut other = *blob;
+                            other.location.uncompressed_length = std::num::NonZeroU32::new(9);
+                            conflicting.push(other);
+                        }
+                        6 => {}
+                        _ => blob.location.uncompressed_length = std::num::NonZeroU32::new(7),
+                    }
+                }
+                pack.blobs.extend(conflicting);
+            }
+            _ = repo.dbe().save_file(&index)?;
+            repo.dbe().remove(FileType::Index, &index_id)?;
+        }
+
+        let repo = Repository::new(&options, backend)
+            .open(&crate::Credentials::password("test"))?
+            .to_indexed_ids()?;
+        let (second, found) = archive(&repo)?;
+        let found: Vec<_> = found
+            .iter()
+            .map(|(path, m)| {
+                let indexed = m.indexed.map(std::num::NonZeroU32::get);
+                (
+                    path.to_str().unwrap(),
+                    m.chunks,
+                    m.offset,
+                    m.length,
+                    indexed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("/src/f0", 2, 0, CHUNK as u64, Some(7)),
+                ("/src/f1", 1, 0, 5, None),
+            ]
+        );
+        assert_eq!(second.tree, first.tree);
+        assert_eq!(second.summary.unwrap().data_blobs, 0);
         Ok(())
     }
 

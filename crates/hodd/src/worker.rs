@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use hodd_repo::{
-    ArchiveCancellation, BackupDiagnostics, BackupOptions, Id, IndexedIdsStatus, Repository,
-    SnapshotOptions, SourceStage,
+    ArchiveCancellation, BackupDiagnostics, BackupOptions, Id, IndexLengthMismatch,
+    IndexedIdsStatus, Repository, SnapshotOptions, SourceStage, TreeId,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
 use hodd_source::{LiveResolver, NoteSink, Resolver, ShadowSource, WalkNoteKind};
@@ -39,12 +39,14 @@ impl ErrorSample {
     }
 }
 
-/// A kind of note status summarises in one warning line: the walk's notes, then files
-/// that changed while being read.
+/// A kind of note status summarises in one warning line: the walk's notes, files that
+/// changed while being read, then repository damage the backup met.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NoteKey {
     Walk(WalkNoteKind),
     ChangedFile,
+    IndexLength,
+    ParentTree,
 }
 
 /// The full count and the first few examples of a note kind.
@@ -60,7 +62,16 @@ impl NoteGroup {
         self.count += 1;
         if self.samples.len() < MAX_NOTE_SAMPLES {
             let sample = match path {
-                Some(path) => format!("{}: {detail}", path.display()),
+                // A long path is cut to half the sample, so that it leaves the detail room.
+                Some(path) => format!(
+                    "{}: {detail}",
+                    bounded(
+                        path.display().to_string(),
+                        NOTE_SAMPLE_BYTES
+                            .saturating_sub(detail.len() + 2)
+                            .max(NOTE_SAMPLE_BYTES / 2)
+                    )
+                ),
                 None => detail.to_owned(),
             };
             self.samples.push(bounded(sample, NOTE_SAMPLE_BYTES));
@@ -122,6 +133,18 @@ impl BackupDiagnostics for EntryDiagnostics {
             NoteKey::ChangedFile,
             Some(path),
             &format!("stat size {stat_size} bytes, read {read_size} bytes"),
+        );
+    }
+
+    fn index_length_mismatch(&self, path: &Path, mismatch: &IndexLengthMismatch) {
+        self.note(NoteKey::IndexLength, Some(path), &mismatch.to_string());
+    }
+
+    fn parent_tree_undecodable(&self, path: &Path, id: TreeId, message: &str) {
+        self.note(
+            NoteKey::ParentTree,
+            Some(path),
+            &format!("tree {id}: {message}"),
         );
     }
 }
@@ -536,7 +559,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         .saturating_sub(u64::from(unreadable_root.is_some()));
     if other_tree_failures > 0 {
         warnings.push(format!(
-            "{other_tree_failures} parent tree lookups could not use a live copy"
+            "{other_tree_failures} parent tree lookups could not read and decode a live copy"
         ));
     }
     if s.parent_nodes_rejected > 0 {
@@ -634,6 +657,12 @@ fn headline(key: NoteKey) -> &'static str {
     match key {
         NoteKey::Walk(kind) => kind.headline(),
         NoteKey::ChangedFile => "files changed while being read",
+        NoteKey::IndexLength => {
+            "files that restic may restore wrongly because the repository index has wrong lengths for their chunks"
+        }
+        NoteKey::ParentTree => {
+            "directories read without their parent because its tree could not be decoded"
+        }
     }
 }
 
@@ -841,15 +870,12 @@ mod tests {
         let mut group = NoteGroup::default();
         let path = "\u{1f600}".repeat(NOTE_SAMPLE_BYTES);
         for _ in 0..MAX_NOTE_SAMPLES + 1 {
-            group.record(Some(Path::new(&path)), "detail");
+            group.record(Some(Path::new(&path)), "the detail");
         }
         assert_eq!(group.samples.len(), MAX_NOTE_SAMPLES);
-        assert!(
-            group
-                .samples
-                .iter()
-                .all(|sample| { sample.len() <= NOTE_SAMPLE_BYTES && sample.ends_with("...") })
-        );
+        assert!(group.samples.iter().all(|sample| {
+            sample.len() <= NOTE_SAMPLE_BYTES && sample.ends_with("...: the detail")
+        }));
         let warning = render_warning("walk notes", &group);
         assert!(warning.starts_with(&format!("walk notes: {} (e.g. ", MAX_NOTE_SAMPLES + 1)));
         assert!(warning.len() <= MESSAGE_BYTES);
@@ -858,7 +884,7 @@ mod tests {
     /// A noisy kind is counted in full but sampled to its limit, without crowding out
     /// other kinds or a run-level note; kinds are reported in a fixed order.
     #[test]
-    fn noisy_notes_keep_other_kinds_and_the_run_level_note() {
+    fn noisy_notes_keep_other_kinds_and_the_run_level_note() -> anyhow::Result<()> {
         let diagnostics = EntryDiagnostics::default();
         let path = Path::new("/original/file");
         for _ in 0..101 {
@@ -870,6 +896,18 @@ mod tests {
             );
         }
         diagnostics.file_size_changed(path, 10, 3);
+        let id = "ab".repeat(32);
+        diagnostics.parent_tree_undecodable(path, id.parse()?, "not a tree");
+        diagnostics.index_length_mismatch(
+            path,
+            &IndexLengthMismatch {
+                chunks: 2,
+                offset: 10,
+                id: id.parse()?,
+                length: 5,
+                indexed: std::num::NonZeroU32::new(6),
+            },
+        );
         NoteSink::note(
             &diagnostics,
             WalkNoteKind::SaclDropped,
@@ -895,7 +933,14 @@ mod tests {
                 "SACLs not backed up: 1 (no privilege)".to_owned(),
                 "files changed while being read: 1 (/original/file: stat size 10 bytes, read 3 bytes)"
                     .to_owned(),
+                format!(
+                    "files that restic may restore wrongly because the repository index has wrong lengths for their chunks: 1 (/original/file: 2 chunks, the first at offset 10: blob {id} is 5 bytes, the index says 6)"
+                ),
+                format!(
+                    "directories read without their parent because its tree could not be decoded: 1 (/original/file: tree {id}: not a tree)"
+                ),
             ]
         );
+        Ok(())
     }
 }

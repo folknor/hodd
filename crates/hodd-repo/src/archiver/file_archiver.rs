@@ -14,7 +14,7 @@ use crate::{
     },
     chunker::{ChunkIter, ChunkerParams},
     crypto::hasher::hash,
-    diagnostics::BackupDiagnostics,
+    diagnostics::{BackupDiagnostics, IndexLengthMismatch},
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
     repofile::RepoConfig,
@@ -133,7 +133,8 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// # Arguments
     ///
     /// * `item` - The item to process.
-    /// * `diagnostics` - Receives a file whose read length differed from its stat.
+    /// * `diagnostics` - Receives a file whose read length differed from its stat, or whose
+    ///   chunks the index lists with a wrong length.
     ///
     /// # Errors
     ///
@@ -193,7 +194,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                         observer.file_opened();
                     }
                     let stat_size = node.meta.size;
-                    let (node, filesize) = match self.backup_reader(r, node) {
+                    let (node, filesize, mismatch) = match self.backup_reader(r, node) {
                         Ok(read) => read,
                         Err(ReadError::Cancelled) => return Err(FileError::Cancelled),
                         Err(ReadError::Source(err)) => {
@@ -206,6 +207,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                     if filesize != stat_size {
                         diagnostics.file_size_changed(&path, stat_size, filesize);
                     }
+                    if let Some(mismatch) = mismatch {
+                        diagnostics.index_length_mismatch(&path, &mismatch);
+                    }
                     (node, filesize)
                 };
                 TreeType::Other((dir, node, (parent, filesize)))
@@ -214,17 +218,23 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     }
 
     /// Reads, chunks and packs one file. The node's size becomes the number of bytes read.
+    ///
+    /// A chunk the index lists is not stored again, even if the index is wrong about its
+    /// length: a reader may still take the wrong entry first, so another copy does not
+    /// help. Such chunks are returned for a warning.
     fn backup_reader(
         &self,
         r: impl Read + Send + 'static,
         node: Node,
-    ) -> Result<(Node, u64), ReadError> {
+    ) -> Result<(Node, u64, Option<IndexLengthMismatch>), ReadError> {
         let iter = ChunkIter::new(
             self.chunker,
             r,
             usize::try_from(node.meta.size).unwrap_or(usize::MAX),
         );
         let mut chunks = Vec::new();
+        let mut offset = 0;
+        let mut mismatch: Option<IndexLengthMismatch> = None;
         for chunk in until_cancelled(&self.cancel, iter) {
             let chunk = chunk.map_err(ReadError::Source)?;
             // Checking for zeros is much faster than hashing, which speeds up sparse files and
@@ -239,9 +249,23 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
                 observer.chunk_read(size);
             }
 
-            if !self.index.has_data(&id) {
+            if self.index.has_data(&id) {
+                let indexed = self.index.data_len(&id);
+                if indexed.is_none_or(|len| u64::from(len.get()) != size) {
+                    mismatch
+                        .get_or_insert(IndexLengthMismatch {
+                            chunks: 0,
+                            offset,
+                            id,
+                            length: size,
+                            indexed,
+                        })
+                        .chunks += 1;
+                }
+            } else {
                 self.data_packer.add(chunk.into(), BlobId::from(id))?;
             }
+            offset += size;
             chunks.push((id, size));
         }
         if self.cancel.is_set() {
@@ -256,7 +280,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         let mut node = node;
         node.meta.size = filesize;
         node.content = Some(content);
-        Ok((node, filesize))
+        Ok((node, filesize, mismatch))
     }
 
     /// Finalizes the archiver.
