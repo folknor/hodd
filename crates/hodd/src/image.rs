@@ -247,10 +247,7 @@ fn invoke(pwsh: &Path, args: &Args, shadow: Option<&str>) -> Result<()> {
         .write_all(SCRIPT);
     let status = child.wait().context("waiting for imaging")?;
     sent.context("sending image script")?;
-    ensure!(
-        status.success(),
-        "PowerShell imaging failed with {status}"
-    );
+    ensure!(status.success(), "PowerShell imaging failed with {status}");
     ensure!(
         Path::new(output).is_file(),
         "image backend did not publish {output}"

@@ -261,9 +261,7 @@ fn finish(child: ContainedChild, name: &str, limit: Deadline) -> Result<()> {
             match reason {
                 ChildStop::Interrupt => bail!("{name} stopped by interrupt"),
                 ChildStop::Deadline(cutoff) => bail!("{name} stopped by {cutoff}"),
-                ChildStop::WaitFailed(e) => {
-                    Err(e).with_context(|| format!("waiting for {name}"))
-                }
+                ChildStop::WaitFailed(e) => Err(e).with_context(|| format!("waiting for {name}")),
             }
         }
     }
@@ -281,8 +279,7 @@ fn verify(iso: &Path, stage: &Path, firmware: Firmware) -> Result<()> {
         "xorriso",
     )?;
     finish(report, "xorriso", Deadline::never()).context("reading ISO boot catalog")?;
-    let report =
-        fs::read(&catalog).with_context(|| format!("reading {}", catalog.display()))?;
+    let report = fs::read(&catalog).with_context(|| format!("reading {}", catalog.display()))?;
     let platform = firmware.platform();
     ensure!(
         String::from_utf8_lossy(&report).lines().any(|line| {
@@ -411,7 +408,9 @@ mod tests {
             let output = backend(script).arg(dir.path()).arg(workflow).output()?;
             assert!(output.status.success(), "{workflow}: {output:?}");
             assert_eq!(
-                String::from_utf8(output.stdout)?.lines().collect::<Vec<_>>(),
+                String::from_utf8(output.stdout)?
+                    .lines()
+                    .collect::<Vec<_>>(),
                 [
                     "--anchored",
                     "--xattrs",
@@ -458,11 +457,17 @@ mod tests {
                 unbootable) boot=() ;;
                 label) ISO_VOLID=OTHER ;;
                 race) echo keep >"$TARGET" ;;
-                uefi) boot+=("${efi[@]}") ;;
-                uefi-off) boot+=("${efi[@]}" -no-boot) ;;
+                uefi|uefi-off) boot+=("${efi[@]}") ;;
             esac
             "$ISO_MKISOFS_BIN" -quiet -V "$ISO_VOLID" -o "$ISO_PREFIX.iso" "${boot[@]}" -R -iso-level 3 tree
             if [[ $CASE = uefi-off ]]; then
+                # xorrisofs 1.5.6 lacks -no-boot. The El Torito catalog starts with
+                # three 32-byte records (validation, BIOS, section header), then
+                # the UEFI entry. Clear its boot indicator from 0x88 to 0x00.
+                catalog=$(xorriso -no_rc -indev "$ISO_PREFIX.iso" -report_el_torito plain |
+                    awk '/^El Torito catalog/ {print $5}')
+                [[ $catalog =~ ^[0-9]+$ ]]
+                printf '\000' | dd of="$ISO_PREFIX.iso" bs=1 seek=$((catalog * 2048 + 96)) conv=notrunc status=none
                 xorriso -no_rc -indev "$ISO_PREFIX.iso" -report_el_torito plain | grep -Eq 'UEFI +n '
             fi
         "#;
