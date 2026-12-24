@@ -94,9 +94,7 @@ Open laterals:
   --hotpath` refuses it.
 - hodd#13 (move to straumr) is still open although f9bd555 landed the move. What
   remains may only be the Windows runs under item 5, which is a guess.
-- Stale statements in the notes files, found by swarm work. `CLOSE_GRACE`,
-  `CLOSE_RESERVE` and the Unix `_exit(130)` are in `crates/hodd/src/interrupt.rs`, not
-  `platform.rs` as BUG-204 (`bugs.md`), DEF-053 and DEF-214 (`bugs-defect.md`) say.
+- Stale statements in the notes files, found by swarm work.
   DES-006 (`design.md`) counts `ErrorKind` variants that include `ExternalCommand` and
   `Other`, which no longer exist, and omits that `listed_result` also matches
   `FILE_TOO_LARGE`.
@@ -112,8 +110,7 @@ Open laterals:
   `compact` keeps good runs newer than the newest listed one), DES-018 names
   `EntriesVariants::Ids` (now `Data`, with a length per blob that parent reuse needs, which
   the proposed shape drops), DES-012 names `Tree::parent_from_backend` (now on
-  `StoredTree`). BUG-204 (`bugs.md`) lists the final journal append among the writes after
-  the after hooks; it now happens before them, and again at the end only if it failed.
+  `StoredTree`).
   Section 8.3 of `replace-restic/research-check.md` cites `reusable_node` (now
   `reusable_content`, which also checks lengths). HYG-048 (`hygiene.md`) says a pinned
   `actionlint` is in `interop-bin/`; only restic and rest-server are, and the fetch script
@@ -149,6 +146,11 @@ Open laterals:
   `brokkr.toml` that runs `reporters/windows/test/compat.ps1` calls
   `/opt/microsoft/powershell/7/pwsh`, which does not exist on this host, so its
   `brokkr check` would be expected to fail here. Read, not run.
+- For the swarm's orchestrator: agents started from a session that began before the commit stating that hodd runs on
+  live servers are still handed the old `AGENTS.md` text ("no live hosts and no deployments", "break things") in their
+  context. The file at HEAD is right.
+- For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
+  `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
 
 ## Later
 

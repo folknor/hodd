@@ -32,6 +32,8 @@ mod maintenance;
 mod password;
 mod platform;
 mod protocol;
+#[cfg(test)]
+mod readme_defaults;
 mod repo;
 mod rest;
 mod run_id;

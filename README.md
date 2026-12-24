@@ -75,6 +75,33 @@ apply below the configured backup paths, never to a path itself. Each excluded e
 a line in the run log, and the status warnings count them per kind (glob, `if-present`,
 `larger-than`) with a few sample paths.
 
+Leaving one of these keys out is the same as setting its default:
+
+| Key | Default |
+|---|---|
+| `repository.password-format` | `"dpapi"` |
+| `repository.options.timeout` | `"10m"` |
+| `repository.options.retry` | `"5"` |
+| `backup.vss` | `"required"` |
+| `backup.vss-writers` | `"strict"` |
+| `backup.max-runtime` | `"6h"` |
+| `backup.cleanup-budget` | `"15m"` |
+| `backup.vss-cleanup-timeout` | `"5m"` |
+| `hook.timeout` | `"1h"` |
+| `hook.on-failure` | `"abort"` |
+| `hook.manifest` | `false` |
+| `status.event-log` | `false` |
+
+A backup still running `cleanup-budget` before the end of `max-runtime` is stopped, to
+leave time for cleanup. `vss-cleanup-timeout` limits the wait for the shadow copy's
+release. The options are for a REST repository and are written as strings: `timeout` limits
+one request including its body, and `retry` counts the repeats after a failed one. A third,
+`http-connect-timeout`, limits name resolution and connecting separately, and by default
+only `timeout` does. Without `repository.host` hodd uses the machine's name in lower case.
+Without `backup.state-dir` the state files go in the config file's directory, and without
+`status.file` the status goes to `status.json` in the state directory. There is no
+maintenance window, size limit, exclude or extra tag unless you set one.
+
 With `vss = "off"`, hodd attempts to read live files even when another process
 has them open. On Windows the worker tries to enable
 [`SeBackupPrivilege`](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)
@@ -263,7 +290,8 @@ refusal after the configuration loads. A configuration that does not load goes t
 only, since the event-log setting is not known yet. Every other backup publishes one event and gives after hooks its result as
 `HODD_RESULT`; both are fixed by how the backup settled, before status is written, so a
 status write that fails after the hooks ran exits 1 with the event 1002 while the hooks saw
-`ok`. A second interrupt ends the process at once with 130 on Unix and publishes nothing.
+`ok`. A repeated Ctrl-C, SIGINT or SIGTERM ends the process at once with 130. It abandons
+cleanup and whatever was not yet published, usually the status and the event.
 
 | `HODD_RESULT` | Event | Exits |
 |---|---|---|
@@ -463,12 +491,18 @@ parser and keeps its roots, excludes, host, repository options and durations. It
 swaps in the test repository, a fresh state directory and the test password, and drops
 hooks, the maintenance window and the event log. It refuses a test URL that names the
 production endpoint. Another name for the same server is not caught, so the test
-repository must be a dedicated one. DryRun and FullBackup add the smoke scratch files and
-the test password file to the excludes. SmallBackup replaces the roots with the fixture,
+repository must be a dedicated one. It also refuses an output where the two configs'
+files would be in each other's way, such as in production's cache or run directories.
+If the test server needs an HTTP login, pass `-TestHttpUser` and `-TestHttpPasswordFile`,
+a file with the password on a single line. The script and `derive-test-config` refuse a
+login in the test URL, which process listings would show. The production login and any
+`RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD` in the session stay away from the test
+server. DryRun and FullBackup add the smoke scratch files and
+the test password files to the excludes. SmallBackup replaces the roots with the fixture,
 drops the production excludes and requires VSS. Scripts read config facts and state paths
 from `hodd check-config --json`, never from the TOML or the human report. The small
 backup creates a fixture in the scratch directory by default. Keep
-`-ResticPasswordFile` outside a custom `-TestFolder`. The script rejects a password
+both password files outside a custom `-TestFolder`. The script rejects a password
 file inside the fixture before backup so that every fixture file can be compared.
 To resume at Restore in a later invocation, use a
 persistent `-TestFolder` for the backup and restore, and pass its snapshot ID with

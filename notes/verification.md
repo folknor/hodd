@@ -24,24 +24,36 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-219 - The journal retry and a failed status write are untested
+
+No test was found in which the append of a run's outcome fails and the retry in `publish` succeeds, or in which a
+failed status write turns exit 0 into 1. `unrecorded_outcome_keeps_the_exit_and_is_reconciled` covers only the case
+where both appends fail. (swarm work on the run journal)
+
+## VER-220 - Some tests skip part of their coverage and still pass
+
+`crates/hodd-source/tests/walk.rs` and `crates/hodd/tests/rest_server.rs` print "file capability fixture skipped"
+and go on without it when the capability cannot be set, as for an ordinary user. A directory sync test in
+`rest_server.rs` skips when the process can read mode 0300 directories, and the two-hop mount test in
+`crates/hodd-vss/tests/windows.rs` returns success with a SKIP line without its fixture. The harness hides the output
+of a passing test, so neither `brokkr check` nor a workflow shows it. Which of these happen on the GitHub runners is
+unknown. (swarm work on CI)
+
+## VER-221 - The frozen status report test does not check the printed version
+
+`status_reads_reports_from_before_an_upgrade` in `crates/hodd/tests/e2e.rs` compares several keys of
+`status --json` with the frozen report but not `version`, so a later build could print a converted report under the
+wrong version number and pass. (swarm work on status versions)
+
 ## VER-216 - Nothing about cloud files has been run on Windows
 
 Unproven: that a downloaded file has no recall attribute as hodd sees it, that a read from the no-follow handle
 returns the whole content, and that both hold on a shadow copy, with and without the cloud filter attached. No test
 fixture creates a cloud file. The rule rests on Microsoft's "Handling placeholders" page and on attribute values
-reported by others. (swarm work on cloud files)
-
-## VER-217 - Nothing runs hodd against a rest-server that requires a login
-
-Every test and script that starts rest-server passes `--no-auth`; the login header is covered only by unit tests
-with a scripted server. That goes for credentials in the URL and for `http-user` with `http-password-file`. (swarm
-work on the HTTP password)
-
-## VER-218 - No test covers the unrepaired-trees tag
-
-No test was found that the archiver adds or removes `hodd-unrepaired-trees`, or that
-`supervisor::reconciled_entry` keeps a run partial because of it. Config relies on the archiver owning that tag
-when it ignores a configured one. (swarm work on the HTTP password and tags)
+reported by others. Also unproven: that a backup root in or below a cloud directory is captured with VSS. hodd
+accepts the tag, but if Windows does not open names through such a directory on a shadow copy, `verify_root` fails
+the whole snapshot set. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file`
+takes from Microsoft's documentation. (swarm work on cloud files)
 
 ## VER-214 - The Linux workflow and the new Windows workflow steps have never run
 

@@ -106,19 +106,6 @@ ask for an upgrade on every restore, and restic recreates both kinds as symlinks
 The reason is stated at `parse_link`, and the README's restore section tells the operator.
 **Footprint:** `source/reparse.rs`, `source/source.rs`, `source/winattrs.rs`.
 
-## LAT-036 - Two snapshots with the same time compare as equal
-
-**Sources:** prune L1. **Evidence:** verified; confirmed.
-**When:** now. Needed before hodd's own retention.
-
-`SnapshotFile` compares only `time` for equality and order. Two different snapshots with the same
-timestamp are equal, and clients choose their timestamps. Retention code using this could mix up
-snapshots and forget the wrong one.
-
-**Fix:** use snapshot ids in all retention code. Filing note: removing the equality impl makes the
-mistake impossible.
-**Footprint:** `repo/repofile/snapshotfile.rs`, and callers that sort or compare snapshots.
-
 ## LAT-038 - Index parsing may be slower than it needs to be
 
 **Sources:** check L14. **Evidence:** inferred. Measure it before changing anything.
@@ -158,21 +145,6 @@ packs would not (4.6). Filing note: a timer in the indexer would reduce the lost
 **Footprint:** `repo/index/indexer.rs`, perhaps `repo/blob/packer.rs`.
 **Existing entries:** HYG-006 notes the same age check.
 
-## LAT-043 - `hodd init` writes the key first, restic now writes the config first
-
-**Sources:** restore L14, check L21. **Evidence:** verified and corrected in the restore report,
-confirmed in the check report, which calls it "a difference to know about, not a bug".
-**When:** now. hodd's own server resolves it.
-
-Restic changed its order because two inits at the same time over REST could leave a stray key (issue
-5717, commit 299171839). hodd writes the key first, and its resume of an interrupted init relies on
-that. It documents that callers must run one init at a time, and lists the keys again afterwards. That
-narrows the race without closing it.
-
-**Fix:** none proposed. With hodd's server, repositories are created locally on the NAS (contract 6.3),
-which removes the race. Filing note: until then, record the reason for hodd's order at the code.
-**Footprint:** `repo/commands/init.rs`, `crates/hodd-repo/README.md`.
-
 ## LAT-087 - A log write that fails partway glues the next line onto it
 
 **Sources:** swarm work on log delivery. **Evidence:** read in source, not reproduced.
@@ -184,22 +156,6 @@ it. Status already reports the first failed write.
 
 **Fix:** none proposed.
 **Footprint:** `src/logging/delivery.rs`.
-
-## LAT-088 - A blob that fails to decrypt is not classed as damage and loses its error code
-
-**Sources:** swarm work on damaged reads. **Evidence:** read in source.
-**When:** now.
-
-`read_encrypted_partial` wraps a decrypt or decompress failure in "error processing {tpe}:{id} at {location}",
-keeping the inner kind and dropping the code. A blob whose MAC fails is `ErrorKind::Cryptography` with no code on
-the outer error (the code survives only in the cause chain), while a whole file with the same fault is
-`RepositoryDamage` with a code, and a blob with the wrong id is `RepositoryDamage` with one too. No decision in
-the code depends on it today. It is wrong in the operator's text and for any later check that sorts read failures
-by kind or code.
-
-**Fix:** none proposed.
-**Footprint:** `repo/backend/decrypt.rs`.
-**Existing entries:** DES-006.
 
 ## LAT-089 - Indexes hodd already wrote hold a null length that restic's development tree refuses
 
@@ -321,34 +277,6 @@ name that is not the first. Planned-folder matching, which mount crossing used b
 **Footprint:** `crates/hodd-vss/src/win/volume.rs`, `crates/hodd-vss/src/path.rs`.
 **Existing entries:** BUG-057.
 
-## LAT-102 - A backup root inside a cloud-tagged folder is refused
-
-**Sources:** swarm work on cloud files (implementer). **Evidence:** read in source, not run.
-**When:** now.
-
-A root that is, or lies under, a directory with a cloud reparse tag is refused, although a cloud tag redirects no
-names. `is_reparse_point` and its callers in `crates/hodd-vss/src/win/volume.rs` and `check_shadow_ancestors` in
-`source/sys/windows.rs` reject any reparse point without looking at the tag, and the hodd-vss message says to name
-its target instead, which a synced folder does not have. It is an error, not silent loss. It takes a configured
-root in a OneDrive or other Cloud Files folder, on a system where Windows shows the tag to hodd; Microsoft's
-documents disagree on which programs see it.
-
-**Fix:** none proposed.
-**Footprint:** `crates/hodd-vss/src/win/volume.rs`, `source/sys/windows.rs`.
-
-## LAT-103 - A cloud file could be dehydrated while a live read is under way
-
-**Sources:** swarm work on cloud files (the implementer's partner). **Evidence:** inferred: nobody has shown that
-Windows allows dehydration while hodd holds the handle, or what a read returns then.
-**When:** now. A shadow copy does not change, so only reads without VSS are concerned.
-
-`check_file` in `source/sys/windows.rs` looks at the recall attribute when the file is opened, and nothing looks
-again at the end. If the system then returned zeros, the length would still be right and the file would be stored
-wrong without a warning. It would equally concern files whose cloud tag Windows hides from hodd.
-
-**Fix:** none proposed.
-**Footprint:** `source/sys/windows.rs`.
-
 ## LAT-104 - Local files in a partly present cloud directory are not backed up or named
 
 **Sources:** swarm work on cloud files (the implementer's residual). **Evidence:** read in source, not run.
@@ -359,37 +287,12 @@ an empty directory with a warning and the `hodd.content_not_captured` mark. File
 including ones never uploaded, are not backed up and are not named one by one. Listing the directory could make the
 provider fetch entries.
 
+With VSS, the same goes for a backup root below such a directory, where hodd sees its cloud tag: the walk refuses
+the root as an error (`passable_ancestor`), even if the root itself is all local. Where Windows hides the tag, the
+root is read, and `enumerated_recall` queries the partly present parent for the root's name.
+
 **Fix:** none decided. First find out whether Windows can list only the local entries.
 **Footprint:** `source/reparse.rs`, `source/sys/windows.rs`, `source/source.rs`.
-
-## LAT-105 - The server smoke passes the test repository's HTTP login on command lines
-
-**Sources:** swarm work on the HTTP password (implementer and scout). **Evidence:** read in source; whether the
-login reaches the smoke transcript was not tested.
-**When:** now. It takes a test server that needs a login.
-
-`ps/server-smoke.ps1` accepts the credentials only inside `-TestRepositoryUrl` and passes that URL to
-`hodd derive-test-config` and to `restic --repo ... restore`, where process listings and Windows event 4688 can
-record it, and the derived test config holds it in plain text (the file is private). The script runs under a
-transcript whose logs are zipped for diagnosis. hodd can keep a login in `http-user` and `http-password-file`, but
-the derived config drops production's pair and neither the script nor `derive-test-config` can give the test one.
-The script also does not clear inherited `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`, which restic would
-offer to the test server; `docs/windows-pilot.md` tells the operator to remove them.
-
-**Fix:** none proposed.
-**Footprint:** `ps/server-smoke.ps1`, `src/config.rs`, `src/cli.rs`, `docs/windows-pilot.md`.
-
-## LAT-106 - A derived test config can be written into production's cache or run directories
-
-**Sources:** swarm work on the HTTP password (the implementer's partner). **Evidence:** read in source.
-**When:** now. It takes an operator who picks such an output path.
-
-`derive_test_config` refuses production's state directory itself and its password files, but not an output below a
-directory hodd owns there, such as `<state-dir>/cache/x` or `<state-dir>/runs/x`. The test's state and password
-file would then sit where production prunes or rebuilds.
-
-**Fix:** none proposed.
-**Footprint:** `src/config.rs`, `src/state.rs`.
 
 ## LAT-107 - Maintenance leaves config temporaries, and the guide does not say so
 
@@ -429,6 +332,45 @@ deliberate was not established. The names now recorded on Unix nodes are a diffe
 
 **Fix:** none proposed.
 **Footprint:** `repo/repofile/snapshotfile.rs`, `src/worker.rs`, `src/supervisor.rs`.
+
+## LAT-110 - The NAS cannot see whether a backup's artifact checks passed
+
+**Sources:** swarm work on retention (implementer and its partner). **Evidence:** read in source.
+**When:** now, on a host with a manifest hook.
+
+The worker checks the manifest artifacts after the snapshot is written, and the result goes only to the journal and
+`status.json` on the backup host. The snapshot's `hodd-artifact-checks` tag says only that there were checks, so
+`hodd maintenance` treats every such snapshot as of unknown completeness and spares only the newest of them beyond
+the policy. A run with no source errors but a missing or wrong-sized artifact, for example because an exclude covers
+it, can then push out an earlier good one of the same day, week or month. `docs/maintenance.md` states the limit.
+
+**Fix:** have the run leave the result where the NAS can read it, for example by checking the artifacts before the
+snapshot is written.
+**Footprint:** `src/worker.rs`, `src/maintenance/retention.rs`, `docs/maintenance.md`.
+
+## LAT-111 - A killed worker takes its warning counts with it
+
+**Sources:** swarm work on parent warnings (implementer). **Evidence:** read in source.
+**When:** now. It takes such damage or notes in a run that is stopped at the deadline or on an interrupt.
+
+The worker sends the per-kind summaries of walk notes and repository damage (`note_warnings`) and the counts of failed
+parent tree lookups and rejected parent nodes only when the archive returns. A killed run has none of them in status.
+The walk notes, changed files, wrong index lengths and undecodable parent trees are still in the run log line by
+line. The two parent counts are nowhere, since the library writes those failures as `debug!`.
+
+**Fix:** none proposed.
+**Footprint:** `src/worker.rs` (`execute`, `parent_warnings`), `repo/archiver/parent.rs`.
+
+## LAT-112 - A journal failure that the retry recovers from is only in the log
+
+**Sources:** swarm work on the run journal (scout and implementer). **Evidence:** read in source, not run.
+**When:** now. It takes a transient write failure of `runs.jsonl` at the end of a run.
+
+When `record_outcome` fails to append and the second attempt in `publish` succeeds, one `log::warn!` line is the only
+trace. Status has no warning about a state disk that failed a write, and the run also skips compaction.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs`.
 
 # Part 2: waits on, or resolved by, new work
 
