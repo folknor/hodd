@@ -10,7 +10,11 @@ function Save-ResticWindowsTree {
     $pins = ConvertFrom-StringData (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'interop-versions.env'))
     $version = $pins.RESTIC_VERSION
     $asset = "restic_${version}_windows_amd64.zip"
-    $scratch = (New-Item -ItemType Directory (Join-Path $logs "restic-capture-$([guid]::NewGuid())")).FullName
+    $name = "restic-capture-$([guid]::NewGuid())"
+    $scratch = (New-Item -ItemType Directory (Join-Path $logs $name)).FullName
+    # The capture records the source's attributes, so take it from the system drive, which
+    # the workflow requires to be NTFS. The log directory's volume may not be.
+    $source = Join-Path $env:SystemDrive "\hodd-$name"
     try {
         $zip = Join-Path $scratch $asset
         Invoke-WebRequest "https://github.com/restic/restic/releases/download/v$version/$asset" -OutFile $zip -TimeoutSec 120
@@ -22,7 +26,7 @@ function Save-ResticWindowsTree {
         $versionText = & $restic version
         if ($LASTEXITCODE -ne 0) { throw "restic version exited $LASTEXITCODE" }
 
-        $source = (New-Item -ItemType Directory (Join-Path $scratch 'source')).FullName
+        $null = New-Item -ItemType Directory $source
         $null = New-Item -ItemType Directory (Join-Path $source 'Shares')
         Set-Content -LiteralPath (Join-Path $source 'report.txt') -Value 'Windows tree fixture'
         New-Item -ItemType File (Join-Path $source 'plain.txt') | Out-Null
@@ -67,6 +71,7 @@ function Save-ResticWindowsTree {
         Move-Item -Force -LiteralPath $capture -Destination $logs
         Set-Content -LiteralPath (Join-Path $logs 'restic-windows-tree-version.txt') -Value $versionText
     } finally {
+        if (Test-Path -LiteralPath $source) { Remove-Item -LiteralPath $source -Recurse -Force }
         Remove-Item -LiteralPath $scratch -Recurse -Force
     }
 }

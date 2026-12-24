@@ -27,6 +27,10 @@ jobs:
           # gh refuses to run in a workflow without a token, even for public releases.
           GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-interop-bins.sh
+      - name: Install xorriso, which the ISO readback test needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends xorriso
       - name: Workspace tests, stock restic interop included
         # The interop tests are spread over several files and fail without the binaries, so run
         # them all. One at a time: some of them are timing-sensitive and the runner is small.

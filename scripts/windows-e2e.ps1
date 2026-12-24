@@ -522,6 +522,11 @@ function Invoke-Sql([string]$Query) {
 }
 
 try {
+    Test-Case 'source, repository and state are on NTFS' {
+        $format = [IO.DriveInfo]::new($root).DriveFormat
+        if ($format -cne 'NTFS') { throw "$root is on $format" }
+    }
+
     Test-Case 'resolve hodd executable' { $script:hodd = (Resolve-Path -LiteralPath $Exe).Path }
 
     Test-Case 'download and verify pinned restic and rest-server' {
@@ -824,14 +829,6 @@ timeout = "15s"
                     if (-not $harness.HasExited) { $harness.Kill($true) }
                     $harness.Dispose()
                 }
-            }
-        }
-
-        foreach ($filter in 'atomic_file_tests', 'backend::cache::tests', 'backend::layout::tests') {
-            Test-Case "NTFS $filter" {
-                Invoke-Native 'cargo' @('test', '--locked', '-p', 'hodd-repo', '--lib', $filter, '--', '--nocapture') |
-                    Tee-Object -FilePath (Join-Path $logs (($filter -replace '::', '-') + '.txt')) |
-                    Out-Host
             }
         }
 

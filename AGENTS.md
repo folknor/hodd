@@ -30,6 +30,8 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 ### Host setup
 
 - The interop tests need release binaries of restic and rest-server in `interop-bin/` (gitignored). Fetch them with `scripts/fetch-interop-bins.sh`.
+- On Linux the ISO readback test needs `xorriso` and `xorrisofs`, usually one `xorriso` package. It fails
+  without them.
 - The script checks need PowerShell 7.2, PSScriptAnalyzer and actionlint in `lint-bin/` (gitignored), pinned in `scripts/lint-versions.env`. Fetch them with `scripts/fetch-lint-tools.sh`.
 
 ## Invariants

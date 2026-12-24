@@ -426,15 +426,14 @@ mod tests {
 
     #[test]
     fn iso_reads_back_real_media_before_publication() -> Result<()> {
-        // Exercise the ISO tools where installed without imaging the test host.
+        // Exercise the real ISO tools without imaging the test host. Name a missing one here:
+        // most cases below expect a refusal, and the script would only report that it failed.
         for tool in ["xorriso", "xorrisofs"] {
-            match Command::new(tool).arg("-version").output() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("SKIP ISO readback test: {tool} is not installed");
-                    return Ok(());
-                }
-                output => assert!(output?.status.success(), "{tool} cannot run"),
-            }
+            let output = Command::new(tool)
+                .arg("-version")
+                .output()
+                .with_context(|| format!("this test needs {tool}"))?;
+            assert!(output.status.success(), "{tool} cannot run");
         }
         let dir = TestDir::new()?;
         let target = dir.path().join("host copy.iso");

@@ -60,6 +60,10 @@ fn finish<T>(mut pending: hodd_vss::Finishing<T>) -> Result<T, hodd_vss::Error> 
 // Serialize VSS requests even when this binary is run with parallel test threads.
 static VSS: Mutex<()> = Mutex::new(());
 
+/// A directory in Cargo's target directory, deliberately not under `HODD_TEST_SCRATCH`. The
+/// workflow points that at the system drive, whose snapshots the end-to-end checks already
+/// cover. Where the checkout is on another volume, as on the hosted runner, these tests are
+/// the ones that snapshot it. They assert nothing specific to NTFS.
 struct Fixture(PathBuf);
 
 impl Fixture {

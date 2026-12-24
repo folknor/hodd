@@ -26,6 +26,9 @@ jobs:
     env:
       RUST_BACKTRACE: '1'
       RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      # Not the checkout's volume: the runner's D: refuses WOF compression, which walk_windows
+      # needs, and GitHub has formatted it with ReFS before. The sources hodd backs up are NTFS.
+      HODD_TEST_SCRATCH: C:\hodd-test-scratch
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,23 +64,32 @@ jobs:
           name: hodd-x86_64-pc-windows-msvc
           path: target/x86_64-pc-windows-msvc/release/hodd.exe
           if-no-files-found: error
+      - name: Print the file systems and require NTFS for test scratch
+        # The tests still run after a failure here, for their results. The job stays red.
+        if: ${{ !cancelled() }}
+        run: |
+          New-Item -ItemType Directory -Force $env:HODD_TEST_SCRATCH | Out-Null
+          $scratch = [IO.DriveInfo]::new($env:HODD_TEST_SCRATCH).DriveFormat
+          $system = [IO.DriveInfo]::new($env:SystemDrive).DriveFormat
+          # target/ is here too, and with it the hodd-vss fixtures.
+          $checkout = [IO.DriveInfo]::new($env:GITHUB_WORKSPACE).DriveFormat
+          Write-Host "test scratch $env:HODD_TEST_SCRATCH - $scratch"
+          Write-Host "system drive $env:SystemDrive - $system"
+          Write-Host "checkout $env:GITHUB_WORKSPACE - $checkout"
+          if ($scratch -cne 'NTFS' -or $system -cne 'NTFS') { throw 'Test scratch and the system drive must be NTFS' }
       - name: Native workspace tests
         if: ${{ !cancelled() }}
-        env:
-          # The runner's D: volume refuses WOF compression, which walk_windows needs.
-          HODD_TEST_SCRATCH: C:\hodd-test-scratch
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
       - name: Ignored walker tests, which need 8.3 names
         if: ${{ !cancelled() }}
-        env:
-          HODD_TEST_SCRATCH: C:\hodd-test-scratch
-        # Mode 2 leaves 8.3 names to each volume. The short-name test fails if C: still makes
-        # none. windows-vss.ps1 runs the skipped test when it is given a mount fixture.
+        # Mode 2 leaves 8.3 names to each volume. The short-name test fails if the scratch volume
+        # still makes none. windows-vss.ps1 runs the skipped test when it is given a mount fixture.
         run: |
+          $drive = Split-Path -Qualifier $env:HODD_TEST_SCRATCH
           fsutil 8dot3name set 2
-          fsutil 8dot3name set C: 0
-          fsutil 8dot3name query C:
+          fsutil 8dot3name set $drive 0
+          fsutil 8dot3name query $drive
           cargo test --locked --workspace --all-features --test walk_windows -- --ignored --skip shadow_walk_crosses_two_volume_mounts 2>&1 |
             Tee-Object windows-logs/walk-ignored.txt
       - name: Scheduled task completion with unchanged LastRunTime
