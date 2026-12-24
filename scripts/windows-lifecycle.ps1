@@ -359,14 +359,17 @@ timeout = "15s"
 # A close case detaches the harness before closing the target window so Windows can
 # terminate the supervisor without terminating the verifier. The harness cannot get a
 # usable console back, so each close case runs alone in its own harness (-Harness).
-foreach ($mode in 'interrupt', 'close', 'interrupt-close') {
+foreach ($mode in 'interrupt', 'interrupt-twice', 'close', 'interrupt-close') {
     Invoke-LifecycleCase "cleanup-$mode" {
-        $close = $mode -ne 'interrupt'
+        $close = $mode -cin 'close', 'interrupt-close'
+        # The before hook is stopped by a Ctrl-C, so a cleanup hook told `interrupted` proves
+        # that hodd handled it before the second event is sent.
+        $interruptFirst = $mode -cin 'interrupt-twice', 'interrupt-close'
         if (-not $close) { Assert-PrivateConsole }
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
         $argv = ConvertTo-Json -InputObject @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook, 'cleanup') -Compress
         $before = ''
-        if ($mode -eq 'interrupt-close') {
+        if ($interruptFirst) {
             $beforeArgv = ConvertTo-Json -InputObject @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook, 'wait') -Compress
             $before = @"
 [[hook]]
@@ -402,7 +405,7 @@ timeout = "20s"
         }
 
         $ending = 'ok'
-        if ($mode -eq 'interrupt-close') {
+        if ($interruptFirst) {
             $beforeReady = Wait-HookMarker 'ready'
             $observed = [int[]]((Get-Content -LiteralPath $beforeReady.FullName -Raw).Trim().Split(','))
             Assert-PrivateConsole @($PID, $supervisor.Id)
@@ -416,6 +419,16 @@ timeout = "20s"
         if ($result -cne $ending) { throw "Expected cleanup to start with result $ending, got $result" }
         Assert-PrivateConsole @($PID, $supervisor.Id)
         $done = Join-Path $ready.DirectoryName 'cleanup-done'
+        if ($mode -eq 'interrupt-twice') {
+            Send-Interrupt
+            $expected = Get-ExitCode $facts 'interrupted'
+            if (-not $supervisor.WaitForExit(10000)) { throw 'The second Ctrl-C did not end the supervisor' }
+            if ($supervisor.ExitCode -ne $expected) { throw "Expected exit $expected, got $($supervisor.ExitCode)" }
+            if (Test-Path -LiteralPath $facts.state.status_file) { throw 'A hard stop published a status' }
+            if (Test-Path -LiteralPath $done) { throw 'Gated cleanup unexpectedly finished' }
+            Assert-Reaped $observed
+            return
+        }
         if (-not $close) {
             Send-Interrupt
             # Leave the live hook gated while the supervisor handles the asynchronous event.

@@ -330,13 +330,14 @@ pub(crate) fn redacted_url(url: &Url) -> String {
 
 /// The supervisor's deadline for REST work before the worker starts. Each request's timeout,
 /// which covers its body too, is cut to the time left. Only the system's certificate check
-/// on Windows can overrun it: no timeout interrupts that call. The caller checks the
-/// deadline after the REST step. This is caller-owned, never configured or sent to the
-/// worker (which the supervisor kills instead); clones share [`Budget::exhausted`].
+/// on Windows can overrun it: no timeout interrupts that call, so the supervisor does not
+/// wait for it. This is caller-owned, never configured or sent to the worker (which the
+/// supervisor kills instead); clones share [`Budget::exhausted`] and [`Budget::abandon`].
 #[derive(Clone, Debug)]
 pub struct Budget {
     deadline: Instant,
     exhausted: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Budget {
@@ -344,7 +345,18 @@ impl Budget {
         Self {
             deadline,
             exhausted: Arc::default(),
+            abandoned: Arc::default(),
         }
+    }
+
+    /// Nobody waits for this work any more. Every request and redirect checks this before it
+    /// is sent, and no retry follows; one already past the check runs on.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
     }
 
     /// Whether some request gave up because the deadline left no room for it.
@@ -509,6 +521,9 @@ impl Endpoint {
         let mut authorized = true;
         let mut followed = 0;
         loop {
+            if self.budget.as_ref().is_some_and(Budget::is_abandoned) {
+                return Err(RequestError::new(&url, Failure::Abandoned));
+            }
             // Parsed here: an error of ureq's would quote the URL.
             let uri: Uri = url
                 .as_str()
@@ -662,6 +677,8 @@ enum Failure {
     Transport(ureq::Error),
     TooManyRedirects,
     InvalidUrl,
+    /// Not sent: see [`Budget::abandon`].
+    Abandoned,
 }
 
 impl RequestError {
@@ -700,6 +717,7 @@ impl RequestError {
             }
             Failure::TooManyRedirects => format!("more than {MAX_REDIRECTS} redirects"),
             Failure::InvalidUrl => "the URL cannot be requested".into(),
+            Failure::Abandoned => "not sent, the run no longer waits for it".into(),
         }
     }
 }
@@ -776,7 +794,7 @@ impl Transient for RequestError {
         match self.failure {
             Failure::Status(status) => permanent_status(status),
             Failure::Transport(_) => false,
-            Failure::TooManyRedirects | Failure::InvalidUrl => true,
+            Failure::TooManyRedirects | Failure::InvalidUrl | Failure::Abandoned => true,
         }
     }
 
@@ -1416,7 +1434,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// more than [`MAX_RETRY_AFTER`], and with a [`Budget`] when the next attempt could not
 /// start before the deadline, which marks the budget exhausted. The backoff sleep watches for an interrupt with or without a budget; a
 /// process that installed no handler (the worker, which the supervisor kills instead)
-/// never sees one. A request in flight, its body included, ends with its clamped timeout.
+/// never sees one. A request in flight, its body included, runs until its clamped timeout,
+/// but the supervisor stops waiting for it at an interrupt.
 ///
 /// `first` is the first backoff: [`FIRST_BACKOFF`] from every production caller, zero in
 /// tests that only count attempts.
@@ -2049,6 +2068,25 @@ mod tests {
             later.clamp(Duration::from_secs(10)),
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn an_abandoned_budget_starts_no_request() -> anyhow::Result<()> {
+        let budget = Budget::new(Instant::now() + Duration::from_secs(60));
+        let abandoned = budget.clone();
+        // Abandoned while the first request is in flight: its redirect is not followed.
+        let (url, requests) = serve_with(move |_| {
+            abandoned.abandon();
+            Some(redirect("302 Found", "/moved"))
+        });
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        let be = RestBackend::new(&target, Some(budget))?;
+        for _ in 0..2 {
+            assert!(be.list_with_size(FileType::Config).is_err());
+        }
+        assert_eq!(requests.try_iter().count(), 1);
+        assert!(RequestError::new(target.base(), Failure::Abandoned).permanent());
+        Ok(())
     }
 
     #[test]

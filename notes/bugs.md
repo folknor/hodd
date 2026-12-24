@@ -21,16 +21,15 @@ orchestrator's recommendation from the session's context, not a ruling.
    inline instead.
 ```
 
-## BUG-011 - A first Ctrl-C or console close waits out an in-flight REST request
+## BUG-011 - An interrupt still waits for the roots and local files before the worker
 
-The supervisor's REST work before the worker is now bounded by the soft deadline and
-checks the interrupt flag between retries, and a second Ctrl-C is a hard stop. A request
-already in flight is not cancelled, though: ureq runs it to its timeout (cut to the
-remaining budget, at most the configured `timeout`). A first Ctrl-C therefore waits up
-to that long, and a console close during it loses status. Fixing it needs cancellable HTTP
-waits; whether ureq's `Agent::shutdown` can serve is unchecked. The close path (reap, report, VSS
-release, the 4 s grace and the repeat-Ctrl-C fallthrough) has not run on Windows.
-(hodd-run)
+The probe, the open and the snapshot listing no longer hold up a first Ctrl-C, a console close
+or the soft deadline: the supervisor stops waiting for them. Before and between them it still
+works on its own thread: validating the roots (which touches each root, so a root on a share
+that does not answer blocks there), reading the password files, and writing the journal's
+binding. An interrupt in that time is noticed only once the call returns, and a console close
+can then lose the status. The giving up itself is tested on Linux only. No Windows run has
+interrupted a repository request. (hodd-run)
 
 ## BUG-058 - Local repository writes are not made durable on Windows
 
@@ -58,13 +57,3 @@ not exist. On a host with a mount fixture: a mount below a folder renamed after 
 sibling mounts of one volume, and a mount back to the volume of the root, whose warning must name
 the root. (vss-tooling)
 
-## BUG-204 - Status and journal publication after a console close are unbounded
-
-`platform.rs` keeps `CLOSE_RESERVE = 1 s` of `CLOSE_GRACE = 4 s` "for the journal and status
-writes": cleanup waits end at the close deadline (`at + 3 s`). The status lock wait already ends
-there too (it tries the lock once more, then gives up), so it cannot overrun the reserve. What
-can is the synchronous work after it: the final journal append (fsync of file and possibly
-directory), the status temporary write, its rename and directory sync. None of it can be cut,
-and Windows ends the process about 5 s after the event, so on a slow or wedged disk status is
-lost. Nothing measures whether 1 s covers it. Fix needs either a measured reserve or writes that
-can give up, which plain file I/O cannot. (supervisor)

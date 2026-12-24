@@ -1,11 +1,13 @@
-//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler sets a flag and wakes child supervision. The supervisor checks the flag
-//! between other steps and during REST retries, stops the worker like on
-//! the deadline, releases VSS and writes status. An interrupt that stops the backup
+//! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler sets a flag
+//! and wakes the supervisor's waits. The supervisor checks the flag between other steps,
+//! stops waiting for the repository, stops the worker like on the deadline, releases VSS
+//! and writes status. An interrupt that stops the backup
 //! yields exit 130. During release or after hooks it preserves the recorded exit. It
 //! starts no further before-snapshot or after-success hook and stops a running one;
 //! `always-after` hooks still run, bounded by `max-runtime` and any console close
-//! (`hooks::runs_on_interrupt`). A second request is a hard stop:
-//! `_exit(130)` on Unix, the system's default Ctrl-C handling on Windows.
+//! (`hooks::runs_on_interrupt`). A repeated Ctrl-C, Ctrl-Break, SIGINT or
+//! SIGTERM is a hard stop: the process ends without cleanup, with 130, and whatever is not
+//! yet published stays so.
 //!
 //! Windows: `SetConsoleCtrlHandler`. For close/logoff/shutdown events Windows ends the
 //! process when the handler returns (or after a few seconds), so the handler waits a bounded
@@ -46,7 +48,12 @@ const CLOSING: u64 = 3;
 /// Windows allows a close event about five seconds before it ends the process.
 #[cfg(windows)]
 const CLOSE_GRACE: Duration = Duration::from_secs(4);
-/// Keep this part of the grace for journal and status writes.
+/// Cooperative waits leave this part of the grace to the journal and status writes. It is an
+/// allowance, not a bound: file I/O cannot be cut, and giving up on it would not help, since
+/// a disk that stalls past the grace loses the status either way. More reserve would come
+/// out of the worker's reap, the VSS release and the cleanup hooks. Leaving out the syncs
+/// would let a shutdown, which is a close too, replace the last status with an empty file
+/// if the power then fails. What the journal holds by then is what the next run resolves.
 #[cfg(windows)]
 const CLOSE_RESERVE: Duration = Duration::from_secs(1);
 
@@ -62,6 +69,9 @@ static DONE: Condvar = Condvar::new();
 pub fn requested() -> bool {
     STATE.load(Ordering::SeqCst) >= REQUESTED
 }
+
+/// How a repeated interrupt ends the process: with the exit table's interrupted code.
+const HARD_STOP: u8 = crate::exit::Exit::Interrupted.code();
 
 /// The instant by which cleanup waits must end after a console close.
 pub fn close_deadline() -> Option<Instant> {
@@ -149,9 +159,6 @@ struct Registration(Vec<(libc::c_int, libc::sigaction)>);
 #[cfg(target_os = "linux")]
 impl Registration {
     fn install() -> io::Result<Self> {
-        /// A second SIGINT/SIGTERM exits with the table's interrupted code.
-        const HARD_STOP: libc::c_int = crate::exit::Exit::Interrupted.code() as libc::c_int;
-
         extern "C" fn on_signal(_sig: libc::c_int) {
             // A second SIGINT/SIGTERM (any mix) is a hard stop: without a recorded outcome
             // the journal entry stays `started` for the next run to reconcile. On Linux the
@@ -164,9 +171,8 @@ impl Registration {
             let saved = unsafe { *errno };
             match request() {
                 Request::First => platform::notify_interrupt(),
-                // SAFETY: _exit is async-signal-safe. The code is a constant from the
-                // exit table, evaluated at compile time.
-                Request::Repeat => unsafe { libc::_exit(HARD_STOP) },
+                // SAFETY: _exit is async-signal-safe.
+                Request::Repeat => unsafe { libc::_exit(libc::c_int::from(HARD_STOP)) },
                 Request::Inactive => {}
             }
             // SAFETY: restore this thread's errno.
@@ -228,15 +234,25 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
         kind,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        // Ctrl-C/Break: the first is handled; a repeat falls through to the system's
-        // default handler, which ends the process (best effort: the exit code is the
-        // system's, not 130). Closing the job at exit takes the worker.
+        // Ctrl-C/Break: the first is handled, a repeat ends the process.
         return match request() {
             Request::First => {
                 platform::notify_interrupt();
                 1
             }
-            Request::Repeat | Request::Inactive => 0,
+            Request::Repeat => {
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+                // Not ExitProcess, which first runs every DLL's detach code and can block
+                // there. Closing the job handles takes the worker and hooks along, and
+                // process exit releases the VSS set.
+                // SAFETY: the pseudo handle of this process is always valid.
+                unsafe { TerminateProcess(GetCurrentProcess(), u32::from(HARD_STOP)) };
+                // Only if that failed: the default handler ends the process, with the
+                // system's own exit code.
+                0
+            }
+            Request::Inactive => 0,
         };
     }
     // Serialize with take() and other close callbacks. Deadline readers need only

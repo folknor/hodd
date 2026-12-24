@@ -1547,6 +1547,74 @@ command = ["/bin/sh", "-c", 'touch "{success}"']
     Ok(())
 }
 
+/// SIGINT while the repository server holds a request: the run does not wait for the reply.
+/// The configured request timeout and the deadline are minutes away.
+#[cfg(unix)]
+#[test]
+fn interrupt_does_not_wait_for_a_repository_request() -> Result<()> {
+    let e = Env::new()?;
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let local = config_path(&e.path("repo")).to_string();
+    let config = fs::read_to_string(e.config())?.replace(
+        &format!("url = {local}"),
+        &format!("url = \"rest:http://{}/repo/\"", server.local_addr()?),
+    );
+    fs::write(e.config(), config)?;
+    let mut child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    // The request is in flight once its first bytes are here. It is never answered.
+    let timeout = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let request = loop {
+        match server.accept() {
+            Ok((mut request, _)) => {
+                request.set_nonblocking(false)?;
+                request.set_read_timeout(Some(timeout))?;
+                break std::io::Read::read_exact(&mut request, &mut [0; 4]).map(|()| request);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock && started.elapsed() < timeout =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    if request.is_err() {
+        child.kill()?;
+        _ = child.wait()?;
+    }
+    let _request = request.context("the run sent no request")?;
+    let interrupted_at = std::time::Instant::now();
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    assert!(k.success());
+    let out = child.wait_with_output()?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{log}");
+    assert!(
+        interrupted_at.elapsed() < std::time::Duration::from_secs(25),
+        "the run waited for the request: {log}"
+    );
+    let s = e.status()?;
+    assert_eq!(s["exit_code"], 130);
+    assert_eq!(s["commit"], "not");
+    assert!(
+        s["warnings"].to_string().contains("the repository probe"),
+        "{s}"
+    );
+    assert_eq!(
+        e.journal()?.last().context("empty journal")?["state"],
+        "not"
+    );
+    Ok(())
+}
+
 /// The outcome is journaled before the after hooks, so a run killed during them keeps it.
 #[test]
 fn kill_during_an_after_hook_keeps_the_outcome() -> Result<()> {

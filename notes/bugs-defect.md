@@ -99,33 +99,6 @@ lock is only an extra defence, since rest-server accepts writes without one, and
 replaces the lock file. Listing the index and packs before publishing the snapshot is not enough:
 index batches are saved during the walk, and the client can sleep between the listing and the upload.
 
-## DEF-053 - The run's fixed bounds have no home and the task margin is not derived from them
-
-`task_time_limit_minutes`' 30-minute margin assumes every wait ends by `max-runtime`; the
-worker's reap and the reading of its last output now do. After hooks are stopped at
-`max-runtime`, but each one killed there may take `HOOK_REAP_TIMEOUT` (5 s) more. With many
-after hooks the margin is still ample, so the hunter reports no defect, only that the margin is
-a hard-coded constant with no check. (binary-control)
-
-The earlier hygiene account of the same mechanism, moved here: `REAP_TIMEOUT` 120 s,
-`HOOK_REAP_TIMEOUT` 5 s, `BACKSTOP_MARGIN_MINUTES` 30 (function-local), `CLOSE_GRACE` 4 s and
-`CLOSE_RESERVE` 1 s (nested module in `platform.rs`), `CLOSE_POLL`, `status::LOCK_WAIT` 5 s,
-`LOCK_RETRY`, `FRAME_MAX`, `QUEUE`, `ECHO` (function-local), the
-64 KiB and 16 MiB registry buffers, `KEPT_RUN_DIRS`, `COMPACT_SLACK`, `eventlog::MAX_MESSAGE` and
-the REST backoff (1 s doubling to 60 s) sit across five or more files. The margin's doc says it
-absorbs the reap bounds, but nothing derives it: the hook reap is paid per timed-out hook, the
-hook count is configured, and `max-runtime` is measured from after the lock and journal append
-while Task Scheduler counts from process start. The reserve has already diverged from what it
-covers (the console-close defect in `bugs.md`). Proposed there: a `RunBounds` built once from
-config plus the fixed values, held by `Run`, with a `validate()` carrying the cross-checks, and
-the task margin computed from it; enforce with a test on `validate()` and textlint against `const
-.*: Duration` outside the module. It added that the README and `docs/` list none of the
-configurable defaults (`cleanup-budget`, `vss-cleanup-timeout`, REST options, hook timeout and
-`on-failure` defaults, `password-format`, `event-log`); `check-config --json` now reports every
-effective value, but nothing documents the defaults. Its recommendation was to fix the
-derivation and the reserve, and to document the defaults. (binary-control;
-earlier hygiene: supervisor, operator)
-
 ## DEF-063 - last_success.time may not be the newest good time
 
 `Journal::latest` picks the newest good run by first-appearance order, and `publish_status` uses
@@ -140,17 +113,12 @@ the maximum time among good entries. Harmless while runs are serialised by the r
 always loses, so the first check only saves a parse for small statuses; the trimming arithmetic is
 done on the compact form, which is what is sent. Noted as fine by the hunter. (binary-reporting)
 
-## DEF-214 - A second interrupt on Windows exits outside the exit code table
+## DEF-214 - The hard stop on a second Ctrl-C has not run on Windows
 
-The README exit table promises 130 (`interrupted`) for Ctrl-C, console close, SIGINT or SIGTERM,
-and says a second interrupt "ends the process at once with 130 on Unix". On Windows the
-`crates/hodd/src/interrupt.rs` module doc says a second request falls to "the system's default
-Ctrl-C handling", which ends the process with the system's own Ctrl-C exit status
-(`STATUS_CONTROL_C_EXIT`), not 130, and publishes nothing. The scheduled task's last result and
-any monitoring keyed on `check-config --json`'s `exit_codes` then see a code hodd never declares
-in `exit.rs`. Either make the Windows hard stop exit with the table's interrupted code, as the
-Unix path does with `_exit(130)` in `platform.rs`, or state in the README table what a Windows
-hard stop reports. Windows behaviour here is unproven (lint-checked only). (operator)
+A second Ctrl-C or Ctrl-Break now ends hodd with 130 through `TerminateProcess`, as the README
+says. The case `cleanup-interrupt-twice` in `windows-lifecycle.ps1` checks the exit code, the
+missing status and that the hook is gone, but it has not run yet: the Windows workflow runs on
+a push. Remove this entry once that run is green. (operator)
 
 ## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 

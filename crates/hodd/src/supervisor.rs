@@ -13,9 +13,9 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -175,14 +175,23 @@ pub struct Args {
 /// Task Scheduler's outer backstop for a run of `max_runtime`, in whole
 /// minutes rounded up. `check-config --task-time-limit` prints it for register-task.ps1,
 /// which puts it both in the task's `ExecutionTimeLimit` and on its command line, and a
-/// run started with a smaller value refuses before any work. The margin is outer slack:
-/// every wait of the run, the worker's reap and the reading of its last output included,
-/// ends by `max-runtime`; the margin absorbs only the reap of an after hook stopped at
-/// `max-runtime` (a few seconds) and synchronous work that cannot be cut: COM calls,
-/// a REST request already in flight, and final journal and status publication.
+/// run started with a smaller value refuses before any work.
+///
+/// The margin is outer slack, not a sum of what it covers. Few waits can run past
+/// `max-runtime`, none grows with the configuration, and together they take well under a
+/// minute: the reap of one hook (hooks run one after another, and those left once
+/// `max-runtime` has passed fail before their start, however many are configured), the
+/// status lock and the log flushes. The rest is synchronous work that cannot be cut and so
+/// has no bound to add up: COM calls, reading the roots, and journal and status publication.
 pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
     max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
+}
+
+/// A settled outcome the journal did not take.
+struct Unrecorded {
+    entry: Entry,
+    error: anyhow::Error,
 }
 
 /// Mutable state of one run, turned into `status.json` at the end.
@@ -444,6 +453,93 @@ fn start_relay(stderr: Option<impl io::Read + Send + 'static>) -> Result<Relay, 
     Ok(Relay { live, done })
 }
 
+/// Wakes the supervisor when dropped, so also when the thread that holds it panics. What
+/// the thread sends through must be dropped before it.
+struct NotifyOnDrop(Arc<Wake>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
+/// What the repository steps before the worker share.
+struct Preflight {
+    budget: crate::rest::Budget,
+    /// Collected in place rather than queued: the run takes the batch only once a step is
+    /// over, so a queue would hold every retry of the whole budget.
+    warnings: Arc<Mutex<RepositoryWarnings>>,
+}
+
+impl Preflight {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            budget: crate::rest::Budget::new(deadline),
+            warnings: Arc::default(),
+        }
+    }
+
+    fn sink(&self) -> hodd_repo::ReadWarningSink {
+        let warnings = Arc::clone(&self.warnings);
+        Arc::new(move |warning| {
+            warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(warning);
+        })
+    }
+}
+
+/// Why [`wait_for_step`] returned without the step's result.
+#[derive(Debug)]
+enum StepEnd {
+    /// An interrupt or the deadline came first. The step may still be running.
+    GaveUp,
+    Failed(io::Error),
+}
+
+/// Runs `step` on a thread of its own and waits for its result until an interrupt or `by`.
+///
+/// Repository access blocks in ways nothing can cancel: name resolution, a connect to a
+/// server that is off, the system's certificate check, a share that does not answer, key
+/// derivation. So the wait is given up instead, and the thread is never joined: process
+/// exit ends it. A step may therefore only do what is harmless after the run moved on.
+fn wait_for_step<T: Send + 'static>(
+    by: Deadline,
+    step: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StepEnd> {
+    let wake = Arc::new(Wake::new().map_err(StepEnd::Failed)?);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let notify = NotifyOnDrop(Arc::clone(&wake));
+    thread::Builder::new()
+        .spawn(move || {
+            // Locals drop in reverse order: the sender first, then the wake.
+            let _notify = notify;
+            let tx = tx;
+            _ = tx.send(step());
+        })
+        .map_err(StepEnd::Failed)?;
+    loop {
+        // First, so a result that has arrived by now is not given up.
+        match rx.try_recv() {
+            Ok(result) => return Ok(result),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(StepEnd::Failed(io::Error::other(
+                    "its thread ended without a result",
+                )));
+            }
+        }
+        if interrupt::requested() {
+            return Err(StepEnd::GaveUp);
+        }
+        let Ok(left) = by.remaining(Instant::now()) else {
+            return Err(StepEnd::GaveUp);
+        };
+        crate::platform::wait_for_output(&wake, left).map_err(StepEnd::Failed)?;
+    }
+}
+
 enum OpenLog {
     /// The run directory existed: the run must not proceed in it.
     Taken(io::Error),
@@ -703,7 +799,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         .journal_lines_omitted(history.omitted_warnings);
     if let Some(err) = start_error {
         run.diagnostics.error(err);
-        return run.publish_status(Exit::Fatal);
+        return run.publish_status(Exit::Fatal, None);
     }
     if let Some(refusal) = refusal {
         // No after hooks: they are budgeted to the max-runtime the task cannot hold.
@@ -921,7 +1017,7 @@ impl Run<'_> {
         Exit::Timeout
     }
 
-    /// After a REST step before the worker: exit 130 on Ctrl-C, exit 20 when the soft
+    /// After a repository step before the worker: exit 130 on Ctrl-C, exit 20 when the soft
     /// deadline passed or a request gave up for it. `error` (if any) is kept as a warning.
     fn preflight_stopped(
         &mut self,
@@ -940,6 +1036,39 @@ impl Run<'_> {
             self.interrupted()
         } else {
             self.deadline_before(step)
+        })
+    }
+
+    fn absorb(&mut self, preflight: &Preflight) {
+        self.diagnostics.absorb(
+            &mut preflight
+                .warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Runs one repository step before the worker through [`wait_for_step`]. `Err` is the
+    /// run's exit: the step was given up, or lost. Otherwise the caller takes over the
+    /// warnings the step collected.
+    fn repository_step<T: Send + 'static>(
+        &mut self,
+        preflight: &Preflight,
+        name: &str,
+        step: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Exit> {
+        wait_for_step(self.soft_bound(), step).map_err(|end| {
+            preflight.budget.abandon();
+            self.absorb(preflight);
+            match end {
+                StepEnd::GaveUp => self
+                    .preflight_stopped(&preflight.budget, name, "still running, not waited for")
+                    .unwrap_or_else(|| self.deadline_before(name)),
+                StepEnd::Failed(err) => {
+                    self.diagnostics.error(format!("{name}: {err}"));
+                    Exit::Fatal
+                }
+            }
         })
     }
 
@@ -964,109 +1093,109 @@ impl Run<'_> {
                 return Exit::Fatal;
             }
         };
-        // Collected in place rather than queued: the calls below send from this thread
-        // and the run takes the batch only once they return, so a queue would hold every
-        // retry of the whole budget, and a bounded one would block its own sender.
-        let collected = std::sync::Arc::new(std::sync::Mutex::new(RepositoryWarnings::default()));
-        let sink = std::sync::Arc::clone(&collected);
-        let read_warnings: hodd_repo::ReadWarningSink = std::sync::Arc::new(move |warning| {
-            sink.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record(warning);
-        });
-        let absorb = |diagnostics: &mut Diagnostics| {
-            diagnostics.absorb(
-                &mut collected
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+        // Repository waits before the worker end at the soft deadline or on an interrupt.
+        let preflight = Preflight::new(self.soft_deadline());
+        const PROBE: &str = "the repository probe";
+        let probed = {
+            let (target, sink, budget) =
+                (target.clone(), preflight.sink(), preflight.budget.clone());
+            self.repository_step(&preflight, PROBE, move || {
+                target.probe(Some(&sink), Some(&budget))
+            })
         };
-        // REST waits before the worker end at the soft deadline or on Ctrl-C.
-        let budget = crate::rest::Budget::new(self.soft_deadline());
-        let probed = target.probe(Some(&read_warnings), Some(&budget));
-        absorb(&mut self.diagnostics);
-        if let Err((code, msg)) = probed {
-            if let Some(exit) = self.preflight_stopped(&budget, "the repository probe", &msg) {
-                return exit;
+        self.absorb(&preflight);
+        match probed {
+            Ok(Ok(())) => {}
+            Ok(Err((code, msg))) => {
+                if let Some(exit) = self.preflight_stopped(&preflight.budget, PROBE, &msg) {
+                    return exit;
+                }
+                self.diagnostics.error(msg);
+                return code;
             }
-            self.diagnostics.error(msg);
-            return code;
+            Err(exit) => return exit,
         }
 
-        // Reuse the reconciliation listing for parent selection.
         // This is the run's only password open: the worker opens with the master key it
         // recovers, so every key derivation of the run happens here (one per candidate key
         // file the search tries) and passed-over keys are reported once.
-        let listed = crate::repo::open_typed(
-            &target,
-            &hodd_repo::Credentials::password(&*password),
-            Some(self.state.cache()),
-            read_warnings,
-            Some(budget.clone()),
-        )
-        .map_err(crate::repo::OpenError::into_report)
-        .map(|repo| {
-            // Taken before anything else can fail, so it reaches status whatever follows.
-            if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
-                self.diagnostics.warn(warning);
-            }
-            // Before the listing: nothing of another repository is read as this one's.
-            let bound = self
-                .check_binding(repo.config().id.to_hex().as_str())
-                .map(|()| repo.get_all_snapshots());
-            // Taken before the listing, so a failed listing still runs without a parent.
-            (repo.master_key(), bound)
-        });
-        drop(password);
-        absorb(&mut self.diagnostics);
-        // A refusal is decided already; a pending deadline must not hide its ids.
-        let listed = match listed {
-            Ok((_, Err(refusal))) => {
-                self.diagnostics.error(refusal);
-                return Exit::Fatal;
-            }
-            Ok((master_key, Ok(listing))) => Ok((master_key, listing)),
-            Err(e) => Err(e),
+        const OPEN: &str = "the repository open";
+        let opened = {
+            let (target, sink, budget) =
+                (target.clone(), preflight.sink(), preflight.budget.clone());
+            let cache = self.state.cache();
+            self.repository_step(&preflight, OPEN, move || {
+                crate::repo::open(
+                    &target,
+                    &hodd_repo::Credentials::password(&*password),
+                    Some(cache),
+                    sink,
+                    Some(budget),
+                )
+            })
         };
-        // Checked before the outcome: a listing cut short by the budget is not evidence.
-        let cut = match &listed {
-            Err((_, msg)) => msg.clone(),
-            Ok((_, Err(e))) => e.display_log(),
-            Ok((_, Ok(_))) => String::new(),
-        };
-        if let Some(exit) = self.preflight_stopped(&budget, "the snapshot listing", &cut) {
-            return exit;
-        }
-        let (master_key, snaps) = match listed {
-            Ok((master_key, listing)) => (
-                master_key,
-                match listing {
-                    Ok(s) => {
-                        for (id, e) in &s.unreadable {
-                            self.diagnostics.warn(format!(
-                                "snapshot file {} is unreadable, left out of the listing: {}",
-                                id.to_hex().as_str(),
-                                e.display_log()
-                            ));
-                        }
-                        if s.omitted_unreadable != 0 {
-                            self.diagnostics.warn(format!(
-                                "{} additional snapshot file(s) unreadable",
-                                s.omitted_unreadable
-                            ));
-                        }
-                        Some(s)
-                    }
-                    Err(e) => {
-                        self.diagnostics
-                            .warn(format!("listing snapshots failed: {}", e.display_log()));
-                        None
-                    }
-                },
-            ),
-            Err((code, msg)) => {
+        let repo = match opened {
+            Ok(Ok(repo)) => repo,
+            Ok(Err((code, msg))) => {
+                self.absorb(&preflight);
+                if let Some(exit) = self.preflight_stopped(&preflight.budget, OPEN, &msg) {
+                    return exit;
+                }
                 self.diagnostics.error(msg);
                 return code;
+            }
+            Err(exit) => return exit,
+        };
+        // Taken before anything else can fail, and before the open's retries can fill the cap.
+        if let Some(warning) = crate::repo::passed_over_keys_warning(&repo) {
+            self.diagnostics.warn(warning);
+        }
+        self.absorb(&preflight);
+        // Before the listing: nothing of another repository is read as this one's. A refusal
+        // is decided already; a pending deadline must not hide its ids.
+        if let Err(refusal) = self.check_binding(repo.config().id.to_hex().as_str()) {
+            self.diagnostics.error(refusal);
+            return Exit::Fatal;
+        }
+        // Taken before the listing, so a failed listing still runs without a parent.
+        let master_key = repo.master_key();
+        // Reuse the reconciliation listing for parent selection.
+        const LISTING: &str = "the snapshot listing";
+        let listed =
+            match self.repository_step(&preflight, LISTING, move || repo.get_all_snapshots()) {
+                Ok(listed) => listed,
+                Err(exit) => return exit,
+            };
+        self.absorb(&preflight);
+        // Checked before the outcome: a listing cut short by the budget is not evidence.
+        let cut = match &listed {
+            Err(e) => e.display_log(),
+            Ok(_) => String::new(),
+        };
+        if let Some(exit) = self.preflight_stopped(&preflight.budget, LISTING, &cut) {
+            return exit;
+        }
+        let snaps = match listed {
+            Ok(s) => {
+                for (id, e) in &s.unreadable {
+                    self.diagnostics.warn(format!(
+                        "snapshot file {} is unreadable, left out of the listing: {}",
+                        id.to_hex().as_str(),
+                        e.display_log()
+                    ));
+                }
+                if s.omitted_unreadable != 0 {
+                    self.diagnostics.warn(format!(
+                        "{} additional snapshot file(s) unreadable",
+                        s.omitted_unreadable
+                    ));
+                }
+                Some(s)
+            }
+            Err(e) => {
+                self.diagnostics
+                    .warn(format!("listing snapshots failed: {}", e.display_log()));
+                None
             }
         };
         if let Some(snaps) = &snaps {
@@ -1663,13 +1792,6 @@ impl Run<'_> {
             let (accept_report, accepted) = mpsc::channel();
             let reader_output = Arc::clone(&output);
             let reader = match thread::Builder::new().spawn(move || {
-                struct NotifyOnDrop(Arc<Wake>);
-                impl Drop for NotifyOnDrop {
-                    fn drop(&mut self) {
-                        self.0.notify();
-                    }
-                }
-
                 // The completion sender also drops before the wakeup if the reader panics.
                 let wake = NotifyOnDrop(reader_output);
                 let finished_tx = finished_tx;
@@ -1983,12 +2105,12 @@ impl Run<'_> {
         self.publish(exit, unrecorded)
     }
 
-    /// Appends the settled outcome to the journal, and returns the entry if that failed.
+    /// Appends the settled outcome to the journal, and returns what failed, if it did.
     ///
     /// Nothing after the worker changes the outcome, so it is recorded before the after
     /// hooks: a run killed during them has not lost its result. It waits for the snapshot
     /// set's release, so that a stalled state disk cannot hold up the VSS writers.
-    fn record_outcome(&mut self) -> Option<Entry> {
+    fn record_outcome(&mut self) -> Option<Unrecorded> {
         let mut e = Entry::new(
             &self.run_id,
             match self.commit {
@@ -2005,10 +2127,10 @@ impl Run<'_> {
         } else {
             self.entries.push(e.clone());
         }
-        let err = appended.err()?;
+        let error = appended.err()?;
         self.journal_intact = false;
-        log::warn!("recording the outcome in the journal failed, trying again later: {err:#}");
-        Some(e)
+        log::warn!("recording the outcome in the journal failed, trying again later: {error:#}");
+        Some(Unrecorded { entry: e, error })
     }
 
     /// Tries once more to record an outcome `record_outcome` could not, then publishes
@@ -2026,18 +2148,32 @@ impl Run<'_> {
     /// committed. The error is in the report. A journal that stays unwritable fails the
     /// next run at its `started` line. A status write that fails does change the exit,
     /// because then the exit is the only report left.
-    fn publish(mut self, exit: Exit, unrecorded: Option<Entry>) -> Exit {
-        if let Some(e) = unrecorded
-            && let Err(err) = self.journal.append(&e)
-        {
-            self.diagnostics.error(format!(
-                "cannot confirm this run's outcome in the journal; a later run may have to look it up in the repository, and may not find it complete: {err:#}"
-            ));
+    ///
+    /// In a closing console the second try comes after the status, which then reports the
+    /// first failure: a journal that stalls must not use up the time the status needs.
+    fn publish(mut self, exit: Exit, unrecorded: Option<Unrecorded>) -> Exit {
+        let mut late = None;
+        if let Some(Unrecorded { entry, mut error }) = unrecorded {
+            let failed = if interrupt::close_deadline().is_some() {
+                late = Some(entry);
+                true
+            } else if let Err(err) = self.journal.append(&entry) {
+                error = err;
+                true
+            } else {
+                false
+            };
+            if failed {
+                self.diagnostics.error(format!(
+                    "cannot confirm this run's outcome in the journal; a later run may have to look it up in the repository, and may not find it complete: {error:#}"
+                ));
+            }
         }
-        self.publish_status(exit)
+        self.publish_status(exit, late.as_ref())
     }
 
-    fn publish_status(mut self, mut exit: Exit) -> Exit {
+    /// `late` is an outcome still to be journaled once the status is written.
+    fn publish_status(mut self, mut exit: Exit, late: Option<&Entry>) -> Exit {
         // History is attributed only to a single binding, or to a clean unbound journal
         // (runs that never reached an open). Several bindings, or none beside a skipped
         // line that may have been the binding, leave nothing that can be attributed.
@@ -2115,6 +2251,12 @@ impl Run<'_> {
                     .then(|| serde_json::to_string_pretty(&st))
             }
         };
+        if let Some(entry) = late {
+            match self.journal.append(entry) {
+                Ok(()) => log::info!("the outcome is in the journal after all"),
+                Err(err) => log::error!("recording the outcome in the journal: {err:#}"),
+            }
+        }
         if let Some(json) = json {
             match json {
                 Ok(json) => {
@@ -2136,14 +2278,19 @@ impl Run<'_> {
         // neither changes how the run ended. Compaction failures are warnings in the
         // log because the outcome has already been published. Journal temporary cleanup
         // logs its own leftover removal failures and returns explicit discard failures.
+        // Not in a closing console, where Windows is about to end the process: the next run
+        // does it.
         if self.journal_intact
+            && interrupt::close_deadline().is_none()
             && let Err(err) = self
                 .journal
                 .compact(self.listed_snapshots.as_ref(), &self.run_id)
         {
             log::warn!("compacting the journal: {err:#}");
         }
-        hooks::prune_run_dirs(&self.state.runs(), &self.run_id);
+        if interrupt::close_deadline().is_none() {
+            hooks::prune_run_dirs(&self.state.runs(), &self.run_id);
+        }
         log::info!(
             "finished: exit {}, commit {}, quality {}",
             exit.code(),
@@ -2471,6 +2618,29 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_step_is_waited_for_until_the_deadline_and_no_longer() {
+        let soon = |ms| Deadline::after(Instant::now(), Duration::from_millis(ms));
+        assert!(matches!(wait_for_step(soon(20_000), || 7), Ok(7)));
+
+        let (release, held) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let given_up = wait_for_step(soon(50), move || held.recv().is_ok());
+        assert!(matches!(given_up, Err(StepEnd::GaveUp)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(release);
+    }
+
+    /// A panic must wake the wait, not leave it to the deadline.
+    #[test]
+    fn a_step_that_panics_is_a_failure() {
+        let started = Instant::now();
+        let by = Deadline::after(started, Duration::from_secs(60));
+        let lost = wait_for_step(by, || -> u8 { panic!("test panic in a step") });
+        assert!(matches!(lost, Err(StepEnd::Failed(_))));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     fn read_all(input: Vec<u8>, capacity: usize) -> (bool, Vec<Msg>) {

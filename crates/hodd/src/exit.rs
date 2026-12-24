@@ -21,8 +21,8 @@ macro_rules! exits {
             /// Every exit, in table order.
             pub const ALL: &[Exit] = &[$(Self::$variant,)+];
 
-            /// The process exit code. `const` so the Unix second-signal hard stop, which
-            /// cannot return through `main`, uses the table's 130.
+            /// The process exit code. `const` so the hard stop on a second interrupt,
+            /// which cannot return through `main`, uses the table's 130.
             pub const fn code(self) -> u8 {
                 match self {
                     $(Self::$variant => $code,)+
