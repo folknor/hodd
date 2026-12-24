@@ -109,6 +109,17 @@ pub fn run(args: &Args) -> Result<Exit> {
         .try_lock()
         .context("lock repository directory for hodd maintenance")?;
 
+    if args.apply {
+        log::info!(
+            "Before deleting anything, maintenance will read every indexed pack. This can take hours."
+        );
+    }
+    let supported = include_str!("../../../scripts/interop-versions.env")
+        .lines()
+        .find_map(|line| line.strip_prefix("RESTIC_VERSION="))
+        .context("missing restic version in build pins")?;
+    report_version(&args.restic, supported);
+
     let check = |read_data: bool| restic(args, "check", read_data.then_some("--read-data"), false);
     // Prune picks which copy of a duplicated blob survives from the index alone, so a rotted
     // or forged copy can outlive the good one, and a structural check does not notice. Read
@@ -118,7 +129,8 @@ pub fn run(args: &Args) -> Result<Exit> {
     // Before prune, which needs room for the packs it writes.
     leftover_uploads(&args.repository, args.apply);
 
-    retain(args).context("snapshot retention")?;
+    retain(args)
+        .with_context(|| format!("snapshot retention (hodd supports restic {supported})"))?;
 
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
@@ -246,12 +258,37 @@ fn leftover_uploads(repository: &Path, apply: bool) {
     }
     let mut removed = 0;
     for file in &found.files {
+        log::info!("Removing temporary upload file {}", file.path.display());
         match std::fs::remove_file(&file.path) {
             Ok(()) => removed += 1,
             Err(err) => log::warn!("Could not remove {}: {err}", file.path.display()),
         }
     }
     log::info!("Removed {removed} temporary files");
+}
+
+fn report_version(executable: &Path, supported: &str) {
+    match Command::new(executable).arg("version").output() {
+        Ok(output) if output.status.success() => {
+            let line = String::from_utf8_lossy(&output.stdout);
+            let mut words = line.split_whitespace();
+            if words.next() == Some("restic") && words.next() == Some(supported) {
+                log::info!("{}", line.trim());
+            } else {
+                log::warn!(
+                    "Unexpected restic version output {:?}. Hodd supports restic {supported}. Continuing maintenance.",
+                    line.trim()
+                );
+            }
+        }
+        Ok(output) => log::warn!(
+            "restic version exited with {}. Hodd supports restic {supported}. Continuing maintenance.",
+            output.status
+        ),
+        Err(err) => log::warn!(
+            "Could not run restic version: {err}. Hodd supports restic {supported}. Continuing maintenance."
+        ),
+    }
 }
 
 fn restic<'a>(

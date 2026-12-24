@@ -440,7 +440,7 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*--dry-run*) echo \"$6 preview\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
+            "#!/bin/sh\nif [ \"$1\" = version ]; then echo \"$FAKE_VERSION\"; exit 0; fi\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*--dry-run*) echo \"$6 preview\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
             log.display()
         ),
     )?;
@@ -462,7 +462,13 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
         ),
     ] {
         fs::write(&log, "")?;
+        let version = if options.is_empty() {
+            ""
+        } else {
+            "restic 0.0.1"
+        };
         let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .env("FAKE_VERSION", version)
             .args(["maintenance", "--restic"])
             .arg(&fake)
             .arg("--repository")
@@ -471,6 +477,19 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
             .arg(&password)
             .args(options)
             .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Unexpected restic version"), "{stderr}");
+        if !version.is_empty() {
+            assert!(stderr.contains(version), "{stderr}");
+        }
+        assert!(
+            stderr.contains(interop::release_version("RESTIC_VERSION")?),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("every indexed pack"),
+            options.contains(&"--apply")
+        );
         let _ = require_success(output)?;
         assert_eq!(fs::read_to_string(&log)?, expected, "{options:?}");
     }

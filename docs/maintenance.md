@@ -30,6 +30,27 @@ password. For example, user `db` can access `/db/` and its subdirectories.
 Without that restriction other clients can read and add repository files.
 Use the corresponding local directory on the NAS for maintenance.
 
+## Before the first timer run after an upgrade
+
+Suspend the timer and [run a preview by hand](#preview-and-apply) for each repository
+before the timer fires. Time the full read with the server offline:
+
+```sh
+time hodd maintenance --read-data --repository /srv/restic/repo --password-file /path/to/password
+```
+
+Leave off `--apply`. This exercises the same full check and retention preview.
+Check the logged restic version and retention decisions on stderr. Hodd warns
+and continues with other versions, but their retention output may fail to parse.
+Allow extra time for prune and the final check before enabling deletion.
+
+For installed units, carry over the socket settings in
+[Install the systemd timer](#install-the-systemd-timer) and set the service timeout
+and any drop-in limits to [fit the run into the window](#fit-the-run-into-the-window).
+The samples allow 2 h 30 min per command or 30 min with the five-repository
+drop-in. Check the combined downtime against every client's schedule, reload
+systemd with `sudo systemctl daemon-reload` and restart the timer.
+
 ## Preview and apply
 
 Stop the server with `sudo systemctl stop rest-server.service`. If the NAS
@@ -149,6 +170,12 @@ restic -r /srv/restic/repo repair snapshots --forget ID
 Convert only snapshots that pass a check, since the command also removes what it
 cannot read. It prints the ID of the converted snapshot, which `rewrite` accepts.
 Without `--forget` the original stays, and the file with it.
+
+If you replace the backup's parent, the next backup reads every file again.
+Each run repeats that work until one complete backup finishes. Allow enough
+`max-runtime` for the full read and cleanup within the backup window. If the
+limit cuts each run short, `status --max-age` can go stale while the last
+complete backup ages.
 
 Hodd treats a rewritten or converted snapshot as described under
 [A snapshot fails the initial check](#a-snapshot-fails-the-initial-check).

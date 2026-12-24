@@ -58,12 +58,6 @@ jobs:
           greeting=${output%%$'\n'*}
           echo "greeting: $greeting"
           [[ $greeting == "source:$BUILD_HODD_SOURCE_IDENTITY" ]]
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload_release
-        with:
-          name: hodd-x86_64-pc-windows-msvc
-          path: target/x86_64-pc-windows-msvc/release/hodd.exe
-          if-no-files-found: error
       - name: Print the file systems and require NTFS for test scratch
         # The tests still run after a failure here, for their results. The job stays red.
         if: ${{ !cancelled() }}
@@ -124,10 +118,14 @@ jobs:
         with:
           name: windows-logs
           path: windows-logs/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload_release
+        with:
+          name: hodd-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release/hodd.exe
+          if-no-files-found: error
 
   sql:
-    # Run despite test failures in the windows job, but skip when the release executable
-    # was not built or was rejected: there is nothing to download.
     if: ${{ !cancelled() && inputs.sql && needs.windows.outputs.release_uploaded == 'true' }}
     needs: windows
     runs-on: windows-2022
