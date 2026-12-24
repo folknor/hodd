@@ -151,6 +151,12 @@ Open laterals:
   context. The file at HEAD is right.
 - For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
+- More stale statements in the notes files, found by swarm work. VER-057 (`verification.md`) calls console close
+  delivery and the close deadline uncovered, while VER-178 records a passing case where a console close cuts a cleanup
+  hook; logoff, shutdown and the VSS leave-set path may still be uncovered. DES-029 (`design.md`) places the
+  `PROVIDER_STATE` masking in `stat_full` (now `reparse::recorded_attributes`) and names `SdPolicy` (now `WalkState`).
+  DES-039 cites a link-root defect in `bugs-defect.md` that is gone, and says the reparse-root check never runs on
+  live reads, while the walker now rejects link roots there.
 
 ## Later
 

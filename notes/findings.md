@@ -372,6 +372,111 @@ trace. Status has no warning about a state disk that failed a write, and the run
 **Fix:** none proposed.
 **Footprint:** `src/supervisor.rs`.
 
+## LAT-113 - Snapshots with the same time have no fixed order
+
+**Sources:** swarm work on snapshot equality (implementer). **Evidence:** read in source.
+**When:** now. It takes two snapshots with exactly the same time.
+
+`select_parent` picks with `max_by_key` on the time, and `hodd snapshots` sorts by the time alone, so equal times come
+out in the arbitrary order of the listing. Retention orders by time and then id. Either candidate is a valid parent,
+and the listing prints both, so the only effect is a choice or an order that can differ from one call to the next.
+
+**Fix:** order by time and then id in both places.
+**Footprint:** `src/supervisor.rs` (`select_parent`), `src/commands.rs`.
+
+## LAT-114 - A root's recall-on-open veto is lost without a word when its parent cannot be queried
+
+**Sources:** swarm work on cloud roots (implementer and its spar partner). **Evidence:** read in source, not run.
+**When:** now. It takes a root or crossed mount target that has only `FILE_ATTRIBUTE_RECALL_ON_OPEN`, under a parent
+that denies listing or whose query fails. No provider is known to set that attribute alone.
+
+`enumerated_recall` asks `FindFirstFileW` for the root's entry in its parent and answers false when that fails. Only
+enumeration reports the attribute, so the root is then listed or read as local, with no warning. The same hint is not
+looked up for the ancestors of a shadow root (`passable_ancestor`). Since roots below cloud directories are accepted
+under VSS, this parent query is also reached for a cloud-tagged root under an untagged parent that has a recall
+attribute, which was refused at discovery before.
+
+**Fix:** none decided. Making the failure an error would fail roots that are read today, because `FindFirstFileW` has
+no backup intent. A warning would not have that cost.
+**Footprint:** `source/sys/windows.rs`, `source/reparse.rs`.
+
+## LAT-115 - The test config guard does not see through links and other aliases
+
+**Sources:** swarm work on the test login and config paths (implementer). **Evidence:** read in source, not run.
+**When:** now. It takes an output path that reaches production's files through a link, junction or other alias.
+
+`derive-test-config` refuses an output where either config's files are in the way of the other's, but paths are compared
+as text (`state::normalize` is lexical). An alias into production's cache, run directories or state files passes.
+
+**Fix:** none proposed.
+**Footprint:** `src/state.rs`, `src/config.rs`.
+
+## LAT-116 - `derive-test-config` creates its output directory with inherited permissions
+
+**Sources:** swarm work on the test login and config paths (scout). **Evidence:** read in source.
+**When:** now.
+
+The command makes the directory with `std::fs::create_dir_all`, not `platform::create_private_dir_all`, before it
+checks that it is empty. The config file in it is private, but the directory takes whatever it inherits, and
+`password set` then writes the test password file there.
+
+**Fix:** none proposed.
+**Footprint:** `src/commands.rs` (`derive_test_config`).
+
+## LAT-117 - A console close can still be cut short of its last steps
+
+**Sources:** swarm work on interrupts (scout). **Evidence:** read in source, not run.
+**When:** now.
+
+A Ctrl-C or Ctrl-Break that arrives after a console close counts as a repeated interrupt, since the close is already
+recorded. The handler then ends the process at once, during close cleanup and possibly before the status is written.
+Separately, the event log write still follows the status inside the close grace, so a slow journal retry or event log
+can lose the event when Windows ends the process. Compaction and run directory pruning are already left to the next
+run.
+
+**Fix:** none proposed.
+**Footprint:** `src/interrupt.rs` (`request`, `on_console`), `src/supervisor.rs` (`publish_status`).
+
+## LAT-118 - The README's exit table does not say that a scheduler stop can record exit 1
+
+**Sources:** swarm work on interrupts (scout). **Evidence:** the Windows Server 2022 time limit test recorded in the
+pilot guide and in `interrupt.rs`.
+**When:** now.
+
+The table gives 130 for "console close". Task Scheduler's time limit stop delivers a console close, and when the worker
+dies before the supervisor sees it, the status records exit 1. `docs/windows-pilot.md` and the module doc of
+`interrupt.rs` say so, the README does not.
+
+**Fix:** say it under the README's exit codes.
+**Footprint:** `README.md`.
+
+## LAT-119 - The README's account of a link as a backup path holds only for live reads
+
+**Sources:** swarm work on cloud roots (scout). **Evidence:** read in source, not run.
+**When:** now.
+
+"Configure" says that a backup path that is a symlink, junction or volume mount is recorded as an error. With
+`vss = "required"`, discovery refuses it and the whole run exits 22. With `preferred`, the one root fails the snapshot
+set and every root is read live, and the walker then records the link root as an error.
+
+**Fix:** describe all three modes, or change what VSS does with a link root.
+**Footprint:** `README.md`, `vss/win/volume.rs`.
+
+## LAT-120 - rest-server neither removes a failed config upload nor syncs a good one
+
+**Sources:** swarm work on snapshot equality and init (scout). **Evidence:** read in the source of the clone in
+`research/rest-server`, which is newer than the pinned release. The pinned release was not checked, nothing was
+reproduced.
+**When:** now. It takes a failure or power loss during `init`.
+
+`saveConfig` creates the config exclusively and, if copying the body fails, answers 500 and leaves the partial file, so
+later uploads get 403 and the repository has a config that cannot be read. It also never calls `syncFile`, unlike
+`saveBlob`. hodd takes an acknowledged config as stored without reading it back, and the doc of `publish` says that
+rest-server syncs a file before its 2xx, which does not hold for the config.
+
+**Fix:** none proposed. Check the pinned release first.
+**Footprint:** `src/rest.rs` (`publish`).
+
 # Part 2: waits on, or resolved by, new work
 
 ## LAT-045 - One unreadable index file stops every backup

@@ -121,16 +121,25 @@ pub fn run(args: &Args) -> Result<Exit> {
     report_version(&args.restic, supported);
 
     let check = |read_data: bool| restic(args, "check", read_data.then_some("--read-data"), false);
+    let plan = |preflight| {
+        retain(args, preflight)
+            .with_context(|| format!("snapshot retention (hodd supports restic {supported})"))
+    };
+    let full_read = args.apply || args.read_data;
+    if full_read {
+        // Reject unusable restic output before reading every pack. Discard this plan:
+        // a direct writer could change snapshots during the read, so list and plan again.
+        plan(true)?;
+    }
     // Prune picks which copy of a duplicated blob survives from the index alone, so a rotted
     // or forged copy can outlive the good one, and a structural check does not notice. Read
     // every indexed pack while the originals still exist: then any copy prune keeps was good.
-    check(args.apply || args.read_data).context("pre-maintenance integrity check")?;
+    check(full_read).context("pre-maintenance integrity check")?;
 
     // Before prune, which needs room for the packs it writes.
     leftover_uploads(&args.repository, args.apply);
 
-    retain(args)
-        .with_context(|| format!("snapshot retention (hodd supports restic {supported})"))?;
+    plan(false)?;
 
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
@@ -144,7 +153,7 @@ pub fn run(args: &Args) -> Result<Exit> {
 
 /// Deletes the snapshots that restic's policy removes, without those that [`retention`]
 /// spares. Reports every decision, and without `--apply` does no more than that.
-fn retain(args: &Args) -> Result<()> {
+fn retain(args: &Args, preflight: bool) -> Result<()> {
     let periods = [
         ("--keep-daily", args.keep_daily, Period::Day),
         ("--keep-weekly", args.keep_weekly, Period::Week),
@@ -193,6 +202,9 @@ fn retain(args: &Args) -> Result<()> {
         .map(|&(_, _, period)| period)
         .collect();
     let plan = retention::plan(&output.stdout, &listing, &selected)?;
+    if preflight {
+        return Ok(());
+    }
 
     let mut remove = Vec::new();
     for decisions in plan.iter().map(|group| &group.decisions) {
@@ -268,7 +280,7 @@ fn leftover_uploads(repository: &Path, apply: bool) {
 }
 
 fn report_version(executable: &Path, supported: &str) {
-    match Command::new(executable).arg("version").output() {
+    match restic_process(executable).arg("version").output() {
         Ok(output) if output.status.success() => {
             let line = String::from_utf8_lossy(&output.stdout);
             let mut words = line.split_whitespace();
@@ -312,13 +324,8 @@ fn restic_command<'a>(
 ) -> Command {
     let mut repository = OsString::from("local:");
     repository.push(&args.repository);
-    let mut command = Command::new(&args.restic);
-    command.env_clear();
-    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-        command.env("TMPDIR", tmpdir);
-    }
+    let mut command = restic_process(&args.restic);
     command
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .arg("--no-cache")
         .arg("--repo")
         .arg(repository)
@@ -328,5 +335,15 @@ fn restic_command<'a>(
         .args(options)
         .args(dry_run.then_some("--dry-run"))
         .stdin(Stdio::null());
+    command
+}
+
+fn restic_process(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.env_clear();
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmpdir);
+    }
+    command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
     command
 }

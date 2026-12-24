@@ -33,7 +33,8 @@ Use the corresponding local directory on the NAS for maintenance.
 ## Before the first timer run after an upgrade
 
 Suspend the timer and [run a preview by hand](#preview-and-apply) for each repository
-before the timer fires. Time the full read with the server offline:
+before the timer fires. Keep rest-server stopped for the entire timed preview, including
+the full read. The preview must not overlap with the backup window.
 
 ```sh
 time hodd maintenance --read-data --repository /srv/restic/repo --password-file /path/to/password
@@ -63,8 +64,9 @@ file.
 hodd maintenance --repository /srv/restic/repo --password-file /path/to/password
 ```
 
-The command checks integrity first. If the check succeeds, it previews snapshot
-retention and shows what a prune could reclaim from the current repository, with
+Before a full read, hodd parses a trial retention plan. After the integrity
+check succeeds, it plans snapshot retention again and reports the result. It shows
+what a prune could reclaim from the current repository, with
 all snapshots still present. Pass `--apply` to remove
 [leftover temporary files](#temporary-files-of-interrupted-uploads), forget
 snapshots, prune unreferenced data and check integrity again. A failed step exits nonzero and
@@ -289,9 +291,10 @@ restic -r /path/to/working-copy repair snapshots --dry-run
 Restic commands that write replacement snapshots (`repair snapshots`, `tag`,
 `rewrite` and `copy`) drop hodd's error counts. Hodd treats completeness as
 unknown and may read every file again on the next backup. An unfinished run
-with only a rewritten snapshot stays in `unresolved_runs`, unless it had recorded that it
-committed. Then it is closed without a quality. If you delete an unfinished run's
-last snapshot or remove its last `hodd-run` tag before the next run, hodd
+with only a rewritten snapshot stays in `unresolved_runs` until a later run has
+looked for it and committed a backup of its own, unless it had recorded that it
+committed. Either way it is then closed without a quality. If you delete an
+unfinished run's last snapshot or remove its last `hodd-run` tag before the next run, hodd
 records the run as `not` once it gets a complete listing.
 
 Even without `--forget`, an actual snapshot repair can delete a snapshot

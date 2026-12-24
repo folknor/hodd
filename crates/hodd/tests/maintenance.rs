@@ -440,7 +440,7 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = version ]; then echo \"$FAKE_VERSION\"; exit 0; fi\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*--dry-run*) echo \"$6 preview\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
+            "#!/bin/sh\nif [ \"$1\" = version ]; then echo \"${{FAKE_VERSION-restic 0.0.1}}\"; exit 0; fi\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*--dry-run*) echo \"$6 preview\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
             log.display()
         ),
     )?;
@@ -450,25 +450,20 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
         (&[][..], "check\nforget preview\nprune preview\n"),
         (
             &["--read-data"][..],
-            "check read\nforget preview\nprune preview\n",
+            "forget preview\ncheck read\nforget preview\nprune preview\n",
         ),
         (
             &["--apply"][..],
-            "check read\nforget preview\nprune\ncheck\n",
+            "forget preview\ncheck read\nforget preview\nprune\ncheck\n",
         ),
         (
             &["--apply", "--read-data"][..],
-            "check read\nforget preview\nprune\ncheck read\n",
+            "forget preview\ncheck read\nforget preview\nprune\ncheck read\n",
         ),
     ] {
         fs::write(&log, "")?;
-        let version = if options.is_empty() {
-            ""
-        } else {
-            "restic 0.0.1"
-        };
         let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
-            .env("FAKE_VERSION", version)
+            .env("FAKE_VERSION", "must stay private")
             .args(["maintenance", "--restic"])
             .arg(&fake)
             .arg("--repository")
@@ -479,9 +474,7 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
             .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Unexpected restic version"), "{stderr}");
-        if !version.is_empty() {
-            assert!(stderr.contains(version), "{stderr}");
-        }
+        assert!(stderr.contains("restic 0.0.1"), "{stderr}");
         assert!(
             stderr.contains(interop::release_version("RESTIC_VERSION")?),
             "{stderr}"

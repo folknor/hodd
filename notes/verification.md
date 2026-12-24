@@ -24,6 +24,12 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-222 - The journal retry of a closing console is untested
+
+When the append of a run's outcome fails and the console is closing, `publish` leaves the retry to `publish_status`,
+which makes it after the status is written. No test covers that path, since nothing outside Windows records a close
+deadline. (swarm work on interrupts)
+
 ## VER-219 - The journal retry and a failed status write are untested
 
 No test was found in which the append of a run's outcome fails and the retry in `publish` succeeds, or in which a

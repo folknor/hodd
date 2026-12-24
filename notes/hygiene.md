@@ -25,6 +25,11 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
+## HYG-212 - The task registration script still calls its backstop case unproven
+
+The header of `ps/register-task.ps1` says that the time limit backstop case of `windows-e2e.ps1` needs a Windows run to
+prove it. DEF-071 in `bugs-defect.md` records that the case passes on Windows CI. (swarm work on interrupts)
+
 ## HYG-211 - Reconciliation and retention each judge a snapshot's completeness
 
 `recorded_quality` in `crates/hodd/src/supervisor.rs` (complete or partial) and `Evidence::of` in
