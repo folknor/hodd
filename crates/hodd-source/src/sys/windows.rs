@@ -14,8 +14,9 @@
 //!   `FSCTL_GET_REPARSE_POINT`, and for the node's Windows metadata `GetSecurityInfo` and
 //!   `NtQueryEaFile` on the same handle;
 //! - a child directory is opened relative to its parent with `FILE_DIRECTORY_FILE`, and its
-//!   file id must equal the stat'ed one and it must not be a reparse point, so a directory
-//!   swapped for a junction after the stat is never descended (a directory opened by path,
+//!   file id must equal the stat'ed one and it must still classify as a directory to list
+//!   (a cloud directory without a recall attribute does), so a directory swapped for a
+//!   junction after the stat is never descended (a directory opened by path,
 //!   a root or a crossed mount's target, is checked against its path stat's id the same way);
 //! - `FILE_ATTRIBUTE_RECALL_ON_OPEN` is taken from enumeration only (the child's
 //!   `FILE_FULL_DIR_INFO`, or `FindFirstFileW` for a path), never from a handle, where the
@@ -89,7 +90,8 @@ use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
     EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_WOF, Link, PROVIDER_STATE, classify, parse_link,
+    FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_WOF, Link, classify, parse_link,
+    recorded_attributes,
 };
 use crate::streams;
 use crate::winattrs::{self, WindowsAttributes};
@@ -236,7 +238,8 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// The handle to be listed must be a plain directory and, where it was stat'ed (`expect`),
+/// The handle to be listed must be a directory that is no link and has no recall attribute
+/// ([`EntryClass::Dir`]) and, where it was stat'ed (`expect`),
 /// the one stat'ed.
 fn listable(f: File, expect: Option<FileId>) -> io::Result<Dir> {
     let st = stat_handle(&f)?;
@@ -248,7 +251,7 @@ fn listable(f: File, expect: Option<FileId>) -> io::Result<Dir> {
             IdentityChanged::Directory,
         )?,
         None if st.kind != Kind::Dir => {
-            return Err(io::Error::other("not a directory (or a reparse point)"));
+            return Err(io::Error::other("not a directory that can be listed"));
         }
         None => {}
     }
@@ -465,16 +468,19 @@ fn handle_attributes(raw: u32) -> u32 {
 }
 
 fn stat_handle(f: &File) -> io::Result<Stat> {
-    stat_basic(f, false).map(|(st, _)| st)
+    stat_basic(f, false).map(|(st, ..)| st)
 }
 
 /// `recall_on_open` is the enumeration's hint for the entry ([`classify`]).
-fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_INFO)> {
+/// The attributes returned are the ones to record ([`recorded_attributes`]).
+fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_INFO, u32)> {
     let basic: FILE_BASIC_INFO = info_ex(f, FileBasicInfo)?;
     let bh = by_handle(f)?;
     let attrs = handle_attributes(basic.FileAttributes);
     let tag = reparse_tag(f, attrs)?;
-    let (kind, mode_kind) = match classify(attrs, tag, recall_on_open) {
+    let class = classify(attrs, tag, recall_on_open);
+    let recorded = recorded_attributes(attrs, &class);
+    let (kind, mode_kind) = match class {
         EntryClass::Dir => (Kind::Dir, ModeKind::Dir),
         EntryClass::File => (Kind::File, ModeKind::File),
         EntryClass::FilterFile(t) => (Kind::FilterFile(t), ModeKind::File),
@@ -520,7 +526,7 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
         xattrs: ExtendedAttributes::default(),
         notes: Vec::new(),
     };
-    Ok((st, basic))
+    Ok((st, basic, recorded))
 }
 
 // ---- Windows metadata for the node ----------------------------------------
@@ -788,7 +794,7 @@ fn stat_full(
 ) -> io::Result<Stat> {
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
-    let (mut st, basic) = stat_basic(&f, recall_on_open)?;
+    let (mut st, basic, recorded) = stat_basic(&f, recall_on_open)?;
     let mut win = WindowsAttributes::default();
     st.mtime = record_timestamp(
         filetime_to_system_time(basic.LastWriteTime),
@@ -805,18 +811,6 @@ fn stat_full(
         "creation",
         &mut notes,
     );
-    // A filter-backed file restores as a plain file, an opaque directory as an empty
-    // ordinary one and a metadata-only file as an empty one: none may carry the source's
-    // reparse or provider state.
-    let attrs = handle_attributes(basic.FileAttributes);
-    let recorded = if matches!(
-        st.kind,
-        Kind::FilterFile(_) | Kind::OpaqueDir(_) | Kind::MetadataOnly(_)
-    ) {
-        attrs & !PROVIDER_STATE
-    } else {
-        attrs
-    };
     win.file_attributes = Some(recorded);
     // A mount can be emitted as a directory. Read its metadata through the same
     // no-follow handle used for its stat. SD and EA reads on this kind of handle
@@ -952,8 +946,8 @@ pub fn stat_at(
 }
 
 /// Checks that an opened handle is still the stat'ed file and still classifies as it did:
-/// a plain file (no reparse point, no recall attribute) when `filter` is `None`, else a
-/// file under exactly that filter tag. A class change is an entry error, so content is
+/// one read as is ([`EntryClass::File`]) when `filter` is `None`, else a file under exactly
+/// that filter tag. A class change is an entry error, so content is
 /// never read from a raw reparse stream or a placeholder that appeared after the stat.
 /// Only the handle's recall attribute is seen here: an enumeration-only
 /// `RECALL_ON_OPEN` that appeared after the stat is not.

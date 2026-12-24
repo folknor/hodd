@@ -34,11 +34,9 @@ const RECALL: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DAT
 
 /// Attributes that describe the source's reparse or storage-provider state rather than the
 /// object hodd records. Dropped where hodd records an ordinary file or directory in place of
-/// something else (a filter-backed file, an entry not read, a crossed mount), because stock
-/// restic hands the recorded mask to `SetFileAttributes` on restore, where the restored
-/// object has no reparse payload and no provider. An entry that is an ordinary file or
-/// directory at the source keeps its bits, so restic tries to set such a file's
-/// [`FILE_ATTRIBUTE_OFFLINE`] again.
+/// something else ([`recorded_attributes`], and a crossed mount), because stock restic hands
+/// the recorded mask to `SetFileAttributes` on restore, where the restored object has no
+/// reparse payload and no provider.
 pub const PROVIDER_STATE: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
     | RECALL
@@ -69,25 +67,26 @@ const _: () = {
 /// combines handle attributes with enumeration's recall-on-open bit and reads link targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryClass {
-    /// No reparse point, no recall attribute: content read as is.
+    /// Content read as is, from a handle opened without following a reparse point: a file
+    /// with no reparse point, or a cloud file whose data is all local. No recall attribute.
     File,
     /// A file under a data-transparent filter (Data Deduplication, WOF): its content is
     /// read through the filter, from a handle opened without `FILE_OPEN_REPARSE_POINT`,
     /// and the tag must still be this one on the handle that is read.
     FilterFile(u32),
+    /// Listed and descended: no reparse point, or a cloud directory whose entries are all
+    /// local. No recall attribute.
     Dir,
     /// `IO_REPARSE_TAG_SYMLINK`: record as a symlink.
     Symlink,
     /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder. A mounted volume can be crossed,
     /// unless `recall` is set: a recall attribute vetoes that, so it is recorded as a link.
-    MountPoint {
-        recall: bool,
-    },
+    MountPoint { recall: bool },
     /// A file recorded with empty content, never opened, and why.
     MetadataOnly(Unread),
-    /// A directory recorded with no children, never listed: a cloud placeholder directory
+    /// A directory recorded with no children, never listed: one with a recall attribute
     /// (listing it can make the provider populate the namespace) or a directory under an
-    /// unknown tag, and why.
+    /// unknown tag, and why. Local entries below it are missed too.
     OpaqueDir(Unread),
 }
 
@@ -110,6 +109,15 @@ impl std::fmt::Display for EntryClass {
 
 /// Recall attributes never admit anything: they only veto reads, descent and mount
 /// crossing. A directory is never read through a filter tag.
+///
+/// A cloud tag says that a provider manages the entry, not that its data is elsewhere: a
+/// downloaded or pinned file keeps the tag. Microsoft requires a placeholder filter to set
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, and lets it clear the bit only once all of the
+/// data is local. So a cloud entry without a recall attribute is an ordinary file or
+/// directory whose bytes are in its own stream, read from the no-follow handle. An open that
+/// follows the tag would fail on a volume where the cloud filter is not attached. The pinned
+/// and unpinned attributes state what the user wants kept, not what is there, and are not
+/// consulted. Unproven until run on Windows.
 ///
 /// `attributes` come from the entry's handle, where `0x40000` means `FILE_ATTRIBUTE_EA` and
 /// is ignored. `recall_on_open` is the enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for the
@@ -144,12 +152,41 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
     match tag {
         Some(IO_REPARSE_TAG_SYMLINK) => EntryClass::Symlink,
         Some(IO_REPARSE_TAG_MOUNT_POINT) => EntryClass::MountPoint { recall },
-        Some(t) if t & CLOUD_MASK == CLOUD_BASE => placeholder(),
         _ if recall => placeholder(),
+        Some(t) if t & CLOUD_MASK == CLOUD_BASE => {
+            if is_dir {
+                EntryClass::Dir
+            } else {
+                EntryClass::File
+            }
+        }
         Some(t @ (IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)) if !is_dir => {
             EntryClass::FilterFile(t)
         }
         tag => unread(Unread::UnsupportedReparseTag { tag }),
+    }
+}
+
+/// The attributes to record for an entry of class `class` whose handle reports
+/// `attributes`. What is recorded as an ordinary file or directory but is something else at
+/// the source (filter-backed, not read, under a cloud tag) loses its [`PROVIDER_STATE`]. An
+/// entry without a reparse point that is read keeps its bits, so restic tries to set such a
+/// file's [`FILE_ATTRIBUTE_OFFLINE`] again. Links keep theirs.
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(dead_code, reason = "called only by the Windows stat")
+)]
+#[must_use]
+pub fn recorded_attributes(attributes: u32, class: &EntryClass) -> u32 {
+    let replaced = match class {
+        EntryClass::FilterFile(_) | EntryClass::MetadataOnly(_) | EntryClass::OpaqueDir(_) => true,
+        EntryClass::File | EntryClass::Dir => attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        EntryClass::Symlink | EntryClass::MountPoint { .. } => false,
+    };
+    if replaced {
+        attributes & !PROVIDER_STATE
+    } else {
+        attributes
     }
 }
 
@@ -384,6 +421,8 @@ mod tests {
         const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
         const OFF: u32 = FILE_ATTRIBUTE_OFFLINE;
         const ROO: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN;
+        const PIN: u32 = FILE_ATTRIBUTE_PINNED;
+        const UNPIN: u32 = FILE_ATTRIBUTE_UNPINNED;
         const CLOUD: u32 = 0x9000_601A;
         const HSM: u32 = 0xC000_0004;
         let file = || EntryClass::File;
@@ -432,10 +471,19 @@ mod tests {
                 Some(IO_REPARSE_TAG_DEDUP),
                 opaque(unsupported(Some(IO_REPARSE_TAG_DEDUP))),
             ),
-            // Cloud placeholders: files and directories alike are not read.
-            (R, Some(CLOUD), meta(cloud)),
-            (R | D, Some(CLOUD), opaque(cloud)),
-            (R | D | ROO, Some(CLOUD), opaque(cloud)),
+            // Cloud files and directories: the recall attribute decides, not the tag, the
+            // pinned state or the offline attribute.
+            (R, Some(CLOUD), file()),
+            (R, Some(CLOUD_BASE), file()),
+            (R | PIN, Some(CLOUD), file()),
+            (R | UNPIN, Some(CLOUD), file()),
+            (R | OFF, Some(CLOUD), file()),
+            (R | D, Some(CLOUD), EntryClass::Dir),
+            (R | D | PIN | ROO, Some(CLOUD), EntryClass::Dir),
+            (R | ROD, Some(CLOUD), meta(cloud)),
+            (R | OFF | UNPIN | ROD | 0x200, Some(CLOUD), meta(cloud)),
+            (R | PIN | ROD, Some(CLOUD), meta(cloud)),
+            (R | D | ROD, Some(CLOUD), opaque(cloud)),
             (ROD, None, meta(cloud)),
             (D | ROD, None, opaque(cloud)),
             // The offline attribute alone changes no class, and hides no veto.
@@ -448,7 +496,6 @@ mod tests {
             ),
             (R | OFF | ROD, Some(IO_REPARSE_TAG_WOF), meta(cloud)),
             (OFF | ROD, None, meta(cloud)),
-            (R | OFF, Some(CLOUD), meta(cloud)),
             (R | OFF, Some(HSM), meta(unsupported(Some(HSM)))),
             // Unknown tags, recall or not.
             (R, Some(HSM), meta(unsupported(Some(HSM)))),
@@ -467,6 +514,8 @@ mod tests {
             (0x20 | ROO, None, meta(cloud)),
             (D, None, opaque(cloud)),
             (OFF, None, meta(cloud)),
+            (R, Some(CLOUD), meta(cloud)),
+            (R | D, Some(CLOUD), opaque(cloud)),
             (R, Some(IO_REPARSE_TAG_DEDUP), meta(cloud)),
             (
                 R | D,
@@ -480,6 +529,32 @@ mod tests {
                 classify(attributes, tag, true),
                 expected,
                 "hint {attributes:#x} {tag:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_state_is_recorded_only_for_what_the_entry_is() {
+        const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const PLAIN: u32 = 0x21 | PROVIDER_STATE & !FILE_ATTRIBUTE_REPARSE_POINT;
+        const TAGGED: u32 = 0x21 | PROVIDER_STATE;
+        let cloud = Unread::CloudPlaceholder;
+        for (attributes, class, expected) in [
+            (PLAIN, EntryClass::File, PLAIN),
+            (PLAIN | D, EntryClass::Dir, PLAIN | D),
+            (TAGGED, EntryClass::File, 0x21),
+            (TAGGED | D, EntryClass::Dir, 0x21 | D),
+            (TAGGED, EntryClass::FilterFile(IO_REPARSE_TAG_WOF), 0x21),
+            // A recall attribute alone makes an entry unread, with no reparse point.
+            (PLAIN, EntryClass::MetadataOnly(cloud), 0x21),
+            (PLAIN | D, EntryClass::OpaqueDir(cloud), 0x21 | D),
+            (TAGGED, EntryClass::Symlink, TAGGED),
+            (TAGGED, EntryClass::MountPoint { recall: false }, TAGGED),
+        ] {
+            assert_eq!(
+                recorded_attributes(attributes, &class),
+                expected,
+                "{attributes:#x} {class}"
             );
         }
     }

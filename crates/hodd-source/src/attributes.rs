@@ -29,7 +29,8 @@ pub const EXTENDED_ATTRIBUTES: &str = "hodd.extended_attributes";
 #[serde(tag = "reason", rename_all = "kebab-case")]
 #[allow(dead_code, reason = "each platform produces some of the reasons")]
 pub enum Unread {
-    /// A cloud placeholder: reading it would download it.
+    /// A recall attribute says that a storage provider may have to supply the data or the
+    /// directory's entries, so reading it could download it.
     CloudPlaceholder,
     /// A reparse point hodd does not know how to read.
     UnsupportedReparseTag {
@@ -42,7 +43,7 @@ pub enum Unread {
 impl std::fmt::Display for Unread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CloudPlaceholder => f.write_str("cloud placeholder (not hydrated)"),
+            Self::CloudPlaceholder => f.write_str("cloud placeholder, recall attribute set"),
             Self::UnsupportedReparseTag { tag: Some(tag) } => {
                 write!(f, "unsupported reparse tag {tag:#010x}")
             }

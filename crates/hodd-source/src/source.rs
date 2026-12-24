@@ -1365,7 +1365,7 @@ mod tests {
         assert_eq!(metadata_only.len(), 2);
         assert_eq!(
             metadata_only[0].1,
-            "directory recorded empty, children not read (cloud placeholder (not hydrated))"
+            "directory recorded empty, children not read (cloud placeholder, recall attribute set)"
         );
         Ok(())
     }
