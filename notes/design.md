@@ -110,33 +110,21 @@ on replacing publication through `TempFile::commit`.
 Reach: medium. `backend.rs`, `layout.rs`, `local.rs`, `rest.rs`, `repository.rs`, `init.rs`,
 `decrypt.rs`, `configfile.rs`, the binary's `repo.rs`. (repo-storage)
 
-## DES-003 - The write contract differs between backends and is stated nowhere as one rule
+## DES-003 - Two write calls share one contract, and the store trait has a `remove` nobody needs
 
-Shape now. Two write calls. `write_new` is documented as "create only if free; accept a taken
-name only with identical bytes": Local does a no-replace rename plus a byte compare, REST POSTs
-and reads back. `write_bytes` has no documented contract: Local implements it as `write_new`
-(no-replace plus compare) except for config, REST as a plain POST with no readback, where
-rest-server's refusal of an existing name surfaces as an error. The hunter did not run this;
-going by `append_only_403_on_write_is_not_retried`, a 403 is a hard failure. So a pack write
-retried after a lost reply succeeds on Local and, as far as the hunter can read `rest.rs`,
-fails on REST. The "identical bytes are fine" rule, the important one for a client that
-retries, lives in only one of the two backends' `write_bytes`. `remove` is part of
-`WriteBackend` and the cache and dry-run layers implement it, but no backup-path code calls it:
-hodd does not prune, so it is a rustic remnant every store has to implement.
+Shape now. `write_new` and `write_bytes` both accept a taken name only with identical bytes, and
+the trait says so. They differ in three ways: `write_bytes` may replace the config on the local
+backend, REST reads an acknowledged `write_new` back but not an acknowledged `write_bytes`, and
+REST follows a 307 or 308 only for `write_bytes`. In `rest.rs` both already go through one
+`publish` with a `Publication` mode. `remove` is part of `WriteBackend` and the cache and dry-run
+layers implement it, but no backup-path code calls it: hodd does not prune, so it is a rustic
+remnant every store has to implement.
 
-Right shape. One publish operation, `put_new(kind, id, bytes)`, with the idempotent-identical
-contract written on the trait. Each backend chooses how to honour it: a REST readback for
-metadata, and for packs either a readback or a documented reliance on rest-server refusing
-overwrites plus an id-verified readback on conflict. Drop `remove` from the store trait; cache
-eviction is the cache's own business (DES-004).
+Right shape. One publish operation on the trait, `put_new(kind, id, bytes)`. Drop `remove` from
+the store trait; cache eviction is the cache's own business (DES-004).
 
 Reach: medium. The trait, `local.rs`, `rest.rs`, the cache, the packer and indexer call sites.
 (repo-storage)
-
-The 2026-12-13 verification hunt adds: `lost_snapshot_reply_is_reconciled` rests on snapshots
-going through `write_bytes`, which on REST gets 403 from the append-only server after a lost reply.
-The hunter asks why snapshots skip the readback `write_new` gives every other file: with readback,
-the `commit = unknown` path would not arise for the common lost-reply case. (binary-reporting)
 
 ## DES-004 - Cache policy is split across four places, and one of them is a side effect of listing
 

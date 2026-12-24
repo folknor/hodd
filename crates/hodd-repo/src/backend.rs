@@ -699,7 +699,14 @@ pub trait WriteBackend: ReadBackend {
     /// The result of the creation.
     fn create(&self) -> RusticResult<()>;
 
-    /// Writes bytes to the given file.
+    /// Writes a file named by its content.
+    ///
+    /// If the name is taken, the write succeeds when the backend finds that the stored bytes
+    /// equal `content`, so a retry after a lost reply is idempotent. It fails if they differ
+    /// or cannot be compared. A backend may take the store's word that it wrote the file
+    /// instead of reading it back. An observed failure to make the file durable is an error
+    /// even if the bytes are in place. Only the config, which has a fixed name, may be
+    /// replaced; [`Self::write_new`] never does that.
     ///
     /// # Arguments
     ///
@@ -710,6 +717,7 @@ pub trait WriteBackend: ReadBackend {
     /// # Errors
     ///
     /// * If the data could not be written.
+    /// * If the name is taken by different bytes.
     ///
     /// # Returns
     ///

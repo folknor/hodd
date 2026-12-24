@@ -102,22 +102,36 @@ mod linux {
             .unwrap_or_else(|err| panic!("{err}"))
     }
 
-    /// A TCP proxy in front of `upstream` that forwards everything, except that the reply to
+    /// What [`lossy_proxy`] did and does.
+    #[derive(Default)]
+    struct ProxyState {
+        /// A reply was dropped.
+        dropped: AtomicBool,
+        /// Connections are closed instead of served.
+        offline: AtomicBool,
+    }
+
+    /// A TCP proxy in front of `upstream` that forwards everything, except that the 200 to
     /// the first `POST /repo/snapshots/...` is swallowed and that connection closed: the server
-    /// has stored the snapshot, the client never hears so.
-    /// Returns the proxy port and a flag that is set once a reply was dropped.
+    /// has stored the snapshot, the client never hears so. With `then_offline` the proxy
+    /// serves nothing from then on, on open connections either, until the test clears
+    /// [`ProxyState::offline`].
+    /// Returns the proxy port and its state.
     #[expect(
         clippy::disallowed_methods,
         reason = "test proxy threads: a thread that cannot start fails the test"
     )]
-    fn lossy_proxy(upstream: u16) -> (u16, Arc<AtomicBool>) {
+    fn lossy_proxy(upstream: u16, then_offline: bool) -> (u16, Arc<ProxyState>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
         let port = listener.local_addr().expect("proxy address").port();
-        let dropped = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&dropped);
+        let state = Arc::new(ProxyState::default());
+        let shared = Arc::clone(&state);
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { break };
+                if shared.offline.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
                     continue;
                 };
@@ -129,7 +143,7 @@ mod linux {
                         client.try_clone().expect("clone client"),
                         server.try_clone().expect("clone server"),
                     );
-                    let (armed, flag) = (Arc::clone(&armed), Arc::clone(&flag));
+                    let (armed, state) = (Arc::clone(&armed), Arc::clone(&shared));
                     thread::spawn(move || {
                         let mut window: Vec<u8> = Vec::new();
                         let mut buf = [0u8; 64 * 1024];
@@ -138,8 +152,13 @@ mod linux {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => n,
                             };
+                            if state.offline.load(Ordering::SeqCst) {
+                                _ = from.shutdown(Shutdown::Both);
+                                _ = to.shutdown(Shutdown::Both);
+                                return;
+                            }
                             window.extend_from_slice(&buf[..n]);
-                            if !flag.load(Ordering::SeqCst)
+                            if !state.dropped.load(Ordering::SeqCst)
                                 && window
                                     .windows(SNAPSHOT_POST.len())
                                     .any(|w| w == SNAPSHOT_POST)
@@ -158,15 +177,29 @@ mod linux {
                 // server -> client, dropping the armed reply.
                 {
                     let (mut from, mut to) = (server, client);
-                    let flag = Arc::clone(&flag);
+                    let state = Arc::clone(&shared);
                     thread::spawn(move || {
                         let mut buf = [0u8; 64 * 1024];
                         loop {
-                            let n = match from.read(&mut buf) {
+                            let mut n = match from.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => n,
                             };
-                            if armed.load(Ordering::SeqCst) && !flag.swap(true, Ordering::SeqCst) {
+                            // The answer to the snapshot POST: nothing of it is passed on
+                            // before its status is known.
+                            let answer = armed.swap(false, Ordering::SeqCst);
+                            while answer && n < STORED.len() {
+                                match from.read(&mut buf[n..]) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(more) => n += more,
+                                }
+                            }
+                            if answer
+                                && buf[..n].starts_with(STORED)
+                                && !state.dropped.swap(true, Ordering::SeqCst)
+                            {
+                                // Before the client can see its connection end.
+                                state.offline.store(then_offline, Ordering::SeqCst);
                                 _ = to.shutdown(Shutdown::Both);
                                 _ = from.shutdown(Shutdown::Both);
                                 return;
@@ -180,17 +213,23 @@ mod linux {
                 }
             }
         });
-        (port, dropped)
+        (port, state)
     }
 
     const SNAPSHOT_POST: &[u8] = b"POST /repo/snapshots/";
+    const STORED: &[u8] = b"HTTP/1.1 200 ";
 
-    /// The snapshot POST lands on the server but its reply is lost: the retry gets 403 from the
-    /// append-only server (snapshots go through `write_bytes`, which has no readback, unlike
-    /// `write_new`), the run fails with `commit = unknown` (exit 1), and the next run
-    /// finds the run tag and reconciles it as committed.
-    #[test]
-    fn lost_snapshot_reply_is_reconciled() -> Result<()> {
+    /// A repository behind a [`lossy_proxy`] and a config that backs up to it.
+    struct LossySetup {
+        dir: hodd_test_fixture::TestDir,
+        _server: Server,
+        /// The repository without the proxy.
+        url: String,
+        proxy: Arc<ProxyState>,
+        config: std::path::PathBuf,
+    }
+
+    fn lossy_setup(then_offline: bool, options: &str) -> Result<LossySetup> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let d = dir.path();
         fs::create_dir_all(d.join("server"))?;
@@ -198,7 +237,7 @@ mod linux {
         fs::create_dir_all(d.join("state"))?;
         fs::write(d.join("data/a.txt"), b"alpha")?;
         fs::write(d.join("pw"), b"secret\n")?;
-        let (_server, url) = start_server(&d.join("server"))?;
+        let (server, url) = start_server(&d.join("server"))?;
         restic(&url, &d.join("pw"), &["init"]);
         let upstream: u16 = url
             .trim_start_matches("rest:http://127.0.0.1:")
@@ -206,8 +245,7 @@ mod linux {
             .next()
             .context("no port in url")?
             .parse()?;
-        let (proxy, dropped) = lossy_proxy(upstream);
-
+        let (port, proxy) = lossy_proxy(upstream, then_offline);
         let config = d.join("state/hodd.toml");
         fs::write(
             &config,
@@ -216,10 +254,13 @@ mod linux {
 version = 1
 
 [repository]
-url = "rest:http://127.0.0.1:{proxy}/repo/"
+url = "rest:http://127.0.0.1:{port}/repo/"
 password-file = "{pw}"
 password-format = "plain"
 host = "interop"
+
+[repository.options]
+{options}
 
 [backup]
 paths = ["{data}"]
@@ -229,11 +270,49 @@ vss = "off"
                 data = d.join("data").display()
             ),
         )?;
+        Ok(LossySetup {
+            dir,
+            _server: server,
+            url,
+            proxy,
+            config,
+        })
+    }
+
+    /// The snapshot POST lands on the server but its reply is lost. The retry is refused,
+    /// since the name is taken, and the bytes read back show that the upload succeeded.
+    #[test]
+    fn lost_snapshot_reply_is_recovered() -> Result<()> {
+        let setup = lossy_setup(false, "")?;
+        let d = setup.dir.path();
+        back_up_with_hodd(&setup.config)?;
+        assert!(
+            setup.proxy.dropped.load(Ordering::SeqCst),
+            "the proxy dropped a reply"
+        );
+        let status: Value = serde_json::from_slice(&fs::read(d.join("state/status.json"))?)?;
+        let snaps = restic(&setup.url, &d.join("pw"), &["snapshots", "--json"]);
+        let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
+        assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
+        assert!(status["snapshot_id"].is_string(), "{status}");
+        assert_eq!(status["snapshot_id"], snaps[0]["id"], "{status}");
+        restic(&setup.url, &d.join("pw"), &["check"]);
+        Ok(())
+    }
+
+    /// The snapshot POST lands on the server, its reply is lost and the server stays out of
+    /// reach, so nothing tells the run whether the snapshot is there: it fails with
+    /// `commit = unknown` (exit 1). The next run finds the run tag and reconciles it as
+    /// committed.
+    #[test]
+    fn lost_snapshot_reply_is_reconciled() -> Result<()> {
+        let setup = lossy_setup(true, "retry = \"off\"")?;
+        let (d, url, config) = (setup.dir.path(), &setup.url, &setup.config);
         let hodd = || {
             let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
                 .env_clear()
                 .args(["backup", "--config"])
-                .arg(&config)
+                .arg(config)
                 .output()
                 .expect("run hodd");
             (
@@ -249,7 +328,10 @@ vss = "off"
         };
 
         let (code, err) = hodd();
-        assert!(dropped.load(Ordering::SeqCst), "the proxy dropped a reply");
+        assert!(
+            setup.proxy.dropped.load(Ordering::SeqCst),
+            "the proxy dropped a reply"
+        );
         assert_eq!(code, Some(1), "{err}");
         let s1 = status();
         assert_eq!(s1["commit"], "unknown", "{s1}");
@@ -264,11 +346,12 @@ vss = "off"
         );
 
         // The server has it anyway.
-        let snaps = restic(&url, &d.join("pw"), &["snapshots", "--json"]);
+        let snaps = restic(url, &d.join("pw"), &["snapshots", "--json"]);
         let snaps: Value = serde_json::from_slice(&snaps.stdout)?;
         assert_eq!(snaps.as_array().context("snapshot list")?.len(), 1);
         let stored = snaps[0]["id"].as_str().context("snapshot id")?.to_string();
 
+        setup.proxy.offline.store(false, Ordering::SeqCst);
         let (code, err) = hodd();
         assert_eq!(code, Some(0), "{err}");
         let s2 = status();
@@ -296,7 +379,7 @@ vss = "off"
                 .len(),
             0
         );
-        restic(&url, &d.join("pw"), &["check"]);
+        restic(url, &d.join("pw"), &["check"]);
         Ok(())
     }
 

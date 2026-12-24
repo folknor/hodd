@@ -141,20 +141,6 @@ The lifecycle `hook-argv` case prints `Raw command lines identical` but does not
 is deliberate, since only the parsed argv must match, but a reader of the logs may take the
 printed line as a check. (binary-control)
 
-## VER-066 - lost_snapshot_reply_is_reconciled depends on the snapshot write path and a fragile proxy
-
-The test's premise is that snapshots go through `write_bytes`, which retries and then gets 403
-from the append-only server. If snapshots moved to `write_new` (which reads back), the run would
-succeed with exit 0 and the test would fail on `assert_eq!(code, Some(1))`, so it does not pass
-vacuously, but it couples a reconciliation test to the choice of write path. The property ("a
-snapshot published without an acknowledgement is reconciled as committed by the next run")
-deserves a test independent of how the write fails. The proxy also assumes one request per
-connection direction ("HTTP/1.1 without pipelining: once a request is seen, the next server bytes
-answer it"); with keep-alive, a late 100-continue or leftover bytes of an earlier reply would make
-it drop the wrong reply. Today `dropped` plus the exit code catches a misfire; noted as fragile.
-The hunter's question why snapshots skip the readback `write_new` gives every other file is
-recorded with the write-contract entry in `design.md`. (binary-reporting)
-
 ## VER-071 - The event log ids and levels are unproven on Windows
 
 The unit test pins `event_for`, the pure mapping. The Windows e2e case "Application event renders

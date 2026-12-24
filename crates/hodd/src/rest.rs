@@ -28,7 +28,7 @@ use bytes::Bytes;
 use hodd_repo::{
     BackendFile, BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend,
     ReadWarningSink, RepositoryWarning, RusticError, RusticResult, WriteBackend, check_at_most,
-    existing_file_conflict,
+    existing_file_conflict, jiff,
 };
 use log::{trace, warn};
 use percent_encoding::percent_decode;
@@ -36,8 +36,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use straumr_tls::tls::{ClientConfig, ClientPolicy};
 use straumr_tls::{SystemTrust, TlsConnector};
 use ureq::http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName,
-    HeaderValue, LOCATION, RANGE, TRANSFER_ENCODING,
+    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, HeaderMap,
+    HeaderName, HeaderValue, LOCATION, RANGE, RETRY_AFTER, TRANSFER_ENCODING,
 };
 use ureq::http::{Method, Request, Response, StatusCode, Uri};
 use ureq::{Agent, AsSendBody, Body, BodyReader};
@@ -354,7 +354,10 @@ impl Reply {
     }
 
     fn status_error(&self) -> RequestError {
-        RequestError::new(&self.url, Failure::Status(self.status()))
+        RequestError {
+            retry_after: retry_after(self.headers()),
+            ..RequestError::new(&self.url, Failure::Status(self.status()))
+        }
     }
 
     /// A 4xx or 5xx reply as an error; a terminal 3xx passes.
@@ -374,6 +377,26 @@ impl Reply {
             Err(self.status_error())
         }
     }
+}
+
+/// The wait a `Retry-After` header asks for (RFC 9110 section 10.2.3): seconds, or an HTTP
+/// date. A date counts from the reply's own `Date`, so the clocks of the two machines need
+/// not agree; without one it is ignored, as is a malformed value. Seconds too large to
+/// count stay the longest wait there is.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let date = |value: &str| {
+        jiff::fmt::rfc2822::DateTimeParser::new()
+            .parse_timestamp(value)
+            .ok()
+    };
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let until = date(value)?;
+    let sent = date(headers.get(DATE)?.to_str().ok()?.trim())?;
+    // A date already past asks for no wait.
+    Some(Duration::try_from(until.duration_since(sent)).unwrap_or_default())
 }
 
 /// Where a redirect leads, or `None` if `response` is not one hodd follows: another status,
@@ -586,6 +609,8 @@ struct RequestError {
     /// The URL that failed, already redacted: errors reach logs and status files.
     url: String,
     failure: Failure,
+    /// The wait the server asked for with its error status.
+    retry_after: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -601,6 +626,7 @@ impl RequestError {
         Self {
             url: redacted_url(url),
             failure,
+            retry_after: None,
         }
     }
 
@@ -637,8 +663,46 @@ impl RequestError {
 
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} for url ({})", self.reason(), self.url)
+        write!(f, "{} for url ({})", self.reason(), self.url)?;
+        if let Some(wait) = self.retry_after {
+            write!(f, "; the server asked for a wait of {wait:?}")?;
+        }
+        Ok(())
     }
+}
+
+/// Which rules [`RestBackend::publish`] applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    /// [`WriteBackend::write_new`]: no redirect is followed, and an acknowledged file other
+    /// than the config is read back.
+    New,
+    /// [`WriteBackend::write_bytes`]: an acknowledgement suffices, since rest-server refuses
+    /// a taken name and reading every pack back would double the traffic. Redirects that
+    /// repeat the upload are followed, and the read-back of a failed one follows redirects
+    /// as every later read of the file does.
+    Bytes,
+}
+
+impl Publication {
+    fn redirects(self) -> Redirects {
+        match self {
+            Self::New => Redirects::Refuse,
+            Self::Bytes => Redirects::Follow,
+        }
+    }
+}
+
+/// Whether a status says that the server failed at an upload, which matching bytes cannot
+/// excuse: rest-server answers 500 when it stored a file but could not sync it. 502, 503 and
+/// 504 come from something in front of it and, like a lost reply, say nothing about what it
+/// did.
+fn upload_failed(status: StatusCode) -> bool {
+    status.is_server_error()
+        && !matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        )
 }
 
 /// What reading back a published file found.
@@ -657,6 +721,11 @@ enum ReadBack {
 trait Transient: std::fmt::Display {
     /// Whether retrying cannot help.
     fn permanent(&self) -> bool;
+
+    /// The wait the server asked for before the next attempt.
+    fn retry_after(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl Transient for RequestError {
@@ -666,6 +735,10 @@ impl Transient for RequestError {
             Failure::Transport(_) => false,
             Failure::TooManyRedirects | Failure::InvalidUrl => true,
         }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 }
 
@@ -682,6 +755,11 @@ fn permanent_status(status: StatusCode) -> bool {
 enum Attempt {
     /// Sending, or an error status; retried as any request.
     Http(RequestError),
+    /// A 404 for a directory listing; retried. rest-server reads the directory and then
+    /// asks for each file's size, and answers 404 for the whole listing if a file is gone
+    /// by then, as an upload's temporary file is once it is renamed. So it does not mean
+    /// that the directory is missing or empty.
+    Listing(RequestError),
     /// The body broke off or stalled; retried.
     Body(std::io::Error),
     /// A complete reply that is not what was requested; not retried.
@@ -698,8 +776,15 @@ impl Transient for Attempt {
     fn permanent(&self) -> bool {
         match self {
             Self::Http(err) => err.permanent(),
-            Self::Body(_) => false,
+            Self::Listing(_) | Self::Body(_) => false,
             Self::Refused(_) => true,
+        }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Http(err) | Self::Listing(err) => err.retry_after,
+            Self::Body(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -707,7 +792,7 @@ impl Transient for Attempt {
 impl std::fmt::Display for Attempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(err) => err.fmt(f),
+            Self::Http(err) | Self::Listing(err) => err.fmt(f),
             Self::Body(err) => write!(f, "reading the body failed: {err}"),
             Self::Refused(err) => f.write_str(&err.display_log()),
         }
@@ -717,7 +802,7 @@ impl std::fmt::Display for Attempt {
 impl Attempt {
     fn into_error(self) -> Box<RusticError> {
         match self {
-            Self::Http(err) => backoff_error(err),
+            Self::Http(err) | Self::Listing(err) => backoff_error(err),
             Self::Body(err) => RusticError::with_source(
                 ErrorKind::Backend,
                 "Reading a REST reply body failed after retries, see the log for details.",
@@ -1242,15 +1327,17 @@ fn initial_capacity(bound: u64) -> usize {
 /// The first REST retry backoff; each later one doubles, up to 60 s.
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Retries transient failures with exponential backoff from `first`.
-/// A retried POST that the server already stored answers 403 under
-/// `--append-only` and is not retried. Through `write_bytes` (packs, indexes,
-/// snapshots) it surfaces as an error; `write_new` (config, keys) instead reads the
-/// file back and accepts matching bytes.
+/// The longest `Retry-After` hodd follows. The worker and operator commands have no
+/// [`Budget`], so without a limit a broken header could hold them for days.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Retries transient failures with exponential backoff from `first`, waiting longer where
+/// the server asks for it with `Retry-After`. Such a wait uses up one attempt like any
+/// other and does not change the later backoffs.
 ///
-/// It gives up at once (returning the last error) on an interrupt, and with a [`Budget`]
-/// when the next attempt could not start before the deadline, which marks the budget
-/// exhausted. The backoff sleep watches for an interrupt with or without a budget; a
+/// It gives up at once (returning the last error) on an interrupt, when the server asks for
+/// more than [`MAX_RETRY_AFTER`], and with a [`Budget`] when the next attempt could not
+/// start before the deadline, which marks the budget exhausted. The backoff sleep watches for an interrupt with or without a budget; a
 /// process that installed no handler (the worker, which the supervisor kills instead)
 /// never sees one. A request in flight, its body included, ends with its clamped timeout.
 ///
@@ -1275,19 +1362,25 @@ fn retry<T, E: Transient>(
                 if crate::interrupt::requested() {
                     return Err(e);
                 }
+                let asked = e.retry_after().unwrap_or_default();
+                if asked > MAX_RETRY_AFTER {
+                    warn!("REST error {e}; not waiting longer than {MAX_RETRY_AFTER:?}");
+                    return Err(e);
+                }
+                let wait = delay.max(asked);
                 if let Some(budget) = budget
-                    && Instant::now() + delay >= budget.deadline
+                    && wait >= budget.deadline.saturating_duration_since(Instant::now())
                 {
                     budget.exhausted.store(true, Ordering::SeqCst);
                     warn!("REST error {e}; no time left before the deadline to retry");
                     return Err(e);
                 }
-                let message = format!("REST error {e}, retrying in {delay:?}");
+                let message = format!("REST error {e}, retrying in {wait:?}");
                 match read_warnings {
                     Some(read_warnings) => read_warnings(RepositoryWarning::RestRetry { message }),
                     None => warn!("{message}"),
                 }
-                if !backoff(delay) {
+                if !backoff(wait) {
                     return Err(e);
                 }
                 delay = (delay * 2).min(Duration::from_secs(60));
@@ -1362,16 +1455,23 @@ impl RestBackend {
         )
     }
 
-    /// Reads back a file `write_new` published and compares it with `content`.
+    /// Reads back a file [`Self::publish`] uploaded and compares it with `content`.
     ///
     /// The body is compared as it arrives and never held, so the server cannot make it
     /// buffer more than `content`. Only a complete `200` reply in no coding is evidence: a
     /// reply that is not the file (a `206`, a coded body) leaves the outcome unknown.
-    fn read_back(&self, tpe: FileType, id: &Id, url: &Url, content: &Bytes) -> ReadBack {
+    fn read_back(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        url: &Url,
+        content: &Bytes,
+        redirects: Redirects,
+    ) -> ReadBack {
         let stored = self.retry(|| {
             let mut reply = self
                 .endpoint
-                .send(&Method::GET, url, None, None, Redirects::Refuse)?;
+                .send(&Method::GET, url, None, None, redirects)?;
             let status = reply.status();
             if status == StatusCode::NOT_FOUND {
                 return Ok(Err(status));
@@ -1392,6 +1492,97 @@ impl RestBackend {
             Ok(Ok(false)) => ReadBack::Same,
             Ok(Ok(true)) => ReadBack::Other(existing_file_conflict(tpe, id)),
             Err(err) => ReadBack::Unknown(err.into_error()),
+        }
+    }
+
+    /// POSTs the file (retried like every write) and decides from what the attempts said:
+    ///
+    /// * A redirect that is not followed: not acknowledged, an error.
+    /// * Acknowledged: done for [`Publication::Bytes`], and for the config, which
+    ///   rest-server creates exclusively. Other files of [`Publication::New`] are read back,
+    ///   since a server may acknowledge an upload whose name is already taken; only
+    ///   different bytes or a missing file fail (a failed readback is logged, the
+    ///   acknowledgement stands).
+    ///   This holds after an earlier 5xx too: rest-server syncs a file before its 2xx and
+    ///   answers 403 for a name already taken, so a later 2xx means that attempt wrote and
+    ///   synced the file.
+    /// * The sequence ends in error after any attempt the server said it failed at
+    ///   ([`upload_failed`]): the error stands even if the bytes are now readable.
+    /// * It ends because of an interrupt, the budget, or a wait the server asked for: the
+    ///   error stands, since a readback would ignore the same limit.
+    /// * Otherwise (lost replies, then 403 or no answer): the stored bytes decide. Over
+    ///   REST this proves the file is visible; whether the server synced it after a lost
+    ///   reply cannot be asked.
+    fn publish(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        content: &Bytes,
+        publication: Publication,
+    ) -> RusticResult<()> {
+        let url = self.url(tpe, id)?;
+        let redirects = publication.redirects();
+        let mut server_error: Option<StatusCode> = None;
+        let posted = self.retry(|| {
+            let reply = self
+                .endpoint
+                .send(&Method::POST, &url, None, Some(content), redirects)?;
+            if upload_failed(reply.status()) {
+                server_error = Some(reply.status());
+            }
+            reply.acknowledged()
+        });
+        let Err(failure) = posted else {
+            if publication == Publication::Bytes || tpe == FileType::Config {
+                return Ok(());
+            }
+            return match self.read_back(tpe, id, &url, content, redirects) {
+                ReadBack::Same => Ok(()),
+                ReadBack::Missing => Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "{tpe}:{id} was acknowledged but is not there.",
+                )
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("id", id.to_hex().to_string())),
+                ReadBack::Other(err) => Err(err),
+                ReadBack::Unknown(err) => {
+                    warn!(
+                        "repository {}: {tpe} {} was acknowledged but could not be read back: {}",
+                        self.endpoint.target.base(),
+                        id.to_hex().as_str(),
+                        err.display_log()
+                    );
+                    Ok(())
+                }
+            };
+        };
+        let redirected = failure.status().is_some_and(|s| s.is_redirection());
+        let stopped = failure.retry_after.is_some_and(|wait| !wait.is_zero())
+            || crate::interrupt::requested()
+            || self.endpoint.budget.as_ref().is_some_and(Budget::exhausted);
+        let err = backoff_error(failure);
+        if let Some(status) = server_error {
+            return Err(err
+                .prepend_guidance_line(
+                    "An attempt to publish {published_tpe} {published_id} answered \
+                     HTTP {published_status}: the server may have stored it without \
+                     making it durable.",
+                )
+                .attach_context("published_tpe", tpe.to_string())
+                .attach_context("published_id", id.to_hex().to_string())
+                .attach_context("published_status", status.to_string()));
+        }
+        if redirected || stopped {
+            return Err(err);
+        }
+        match self.read_back(tpe, id, &url, content, redirects) {
+            ReadBack::Same => Ok(()),
+            ReadBack::Missing => Err(err),
+            ReadBack::Other(readback) | ReadBack::Unknown(readback) => Err(err
+                .prepend_guidance_line("Reading {published_tpe} {published_id} back: {readback}")
+                .attach_context("published_tpe", tpe.to_string())
+                .attach_context("published_id", id.to_hex().to_string())
+                .attach_context("readback", readback.display_log())),
         }
     }
 
@@ -1454,7 +1645,13 @@ impl ReadBackend for RestBackend {
             HeaderValue::from_static("application/vnd.x.restic.rest.v2"),
         );
         self.retry(|| {
-            let mut reply = self.get(&url, Some(&accept))?;
+            let mut reply = self.get(&url, Some(&accept)).map_err(|err| {
+                if err.status() == Some(StatusCode::NOT_FOUND) {
+                    Attempt::Listing(err)
+                } else {
+                    Attempt::Http(err)
+                }
+            })?;
             let declared = check_whole_reply(&reply, refused_listing).map_err(Attempt::Refused)?;
             read_listing(&mut reply, declared, self.timeout(), tpe)
         })
@@ -1592,112 +1789,22 @@ impl WriteBackend for RestBackend {
         .map_err(backoff_error)
     }
 
+    /// See [`RestBackend::publish`].
     fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
         let tpe = file.file_type();
         trace!("writing {tpe:?} {id}");
-        let url = self.url(tpe, id)?;
         // In one piece, so a retry or a 307 or 308 redirect can send it again.
         let mut body = Vec::with_capacity(content.size());
         for b in content.slice() {
             body.extend_from_slice(b);
         }
-        self.retry(|| {
-            self.endpoint
-                .send(&Method::POST, &url, None, Some(&body), Redirects::Follow)?
-                .acknowledged()
-        })
-        .map_err(backoff_error)
+        self.publish(tpe, id, &Bytes::from(body), Publication::Bytes)
     }
 
-    /// POSTs the file (retried like every write) and decides from what the attempts said:
-    ///
-    /// * A direct answer outside 2xx that is not an error (e.g. a redirect, which is not
-    ///   followed): not acknowledged, an error.
-    /// * Acknowledged: done for the config, which rest-server creates exclusively. Other
-    ///   files are read back, since rest-server may acknowledge an upload whose name is
-    ///   already taken; only different bytes fail (a failed readback is logged, the
-    ///   acknowledgement stands).
-    ///   This holds after an earlier 5xx too: rest-server syncs a file before its 2xx,
-    ///   and in append-only mode answers 403 for a name already taken, so a later 2xx
-    ///   means that attempt wrote and synced the file, and the readback checks its bytes.
-    /// * The sequence ends in error after any attempt answered 5xx: the error stands even
-    ///   if the bytes are now readable, since rest-server answers 500 when it stored the
-    ///   file but could not sync it.
-    /// * Otherwise (lost replies, then 403 or no answer): the stored bytes decide. Over
-    ///   REST this proves the file is visible; whether the server synced it after a lost
-    ///   reply cannot be asked.
+    /// See [`RestBackend::publish`].
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
         trace!("publishing {tpe:?} {id}");
-        let url = self.url(tpe, id)?;
-        let mut server_error: Option<String> = None;
-        // Redirects are not followed; only a direct 2xx acknowledges the upload.
-        let posted = self.retry(|| {
-            let reply =
-                self.endpoint
-                    .send(&Method::POST, &url, None, Some(&content), Redirects::Refuse)?;
-            if reply.status().is_server_error() {
-                server_error = Some(reply.status().to_string());
-            }
-            Ok(reply.error_for_status()?.status())
-        });
-        let posted = match posted {
-            Ok(status) if !status.is_success() => {
-                return Err(RusticError::new(
-                    ErrorKind::Backend,
-                    "Publishing {tpe}:{id} answered HTTP {status}; the upload is not acknowledged.",
-                )
-                .attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_hex().to_string())
-                .attach_context("status", status.to_string()));
-            }
-            posted => posted.map(|_| ()).map_err(backoff_error),
-        };
-        match posted {
-            Ok(()) if tpe == FileType::Config => Ok(()),
-            Ok(()) => match self.read_back(tpe, id, &url, &content) {
-                ReadBack::Same => Ok(()),
-                ReadBack::Missing => Err(RusticError::new(
-                    ErrorKind::Backend,
-                    "{tpe}:{id} was acknowledged but is not there.",
-                )
-                .attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_hex().to_string())),
-                ReadBack::Other(err) => Err(err),
-                ReadBack::Unknown(err) => {
-                    warn!(
-                        "repository {}: {tpe} {} was acknowledged but could not be read back: {}",
-                        self.endpoint.target.base(),
-                        id.to_hex().as_str(),
-                        err.display_log()
-                    );
-                    Ok(())
-                }
-            },
-            Err(err) => {
-                if let Some(status) = server_error {
-                    return Err(err
-                        .prepend_guidance_line(
-                            "An attempt to publish {published_tpe} {published_id} answered \
-                             HTTP {published_status}: the server may have stored it without \
-                             making it durable.",
-                        )
-                        .attach_context("published_tpe", tpe.to_string())
-                        .attach_context("published_id", id.to_hex().to_string())
-                        .attach_context("published_status", status));
-                }
-                match self.read_back(tpe, id, &url, &content) {
-                    ReadBack::Same => Ok(()),
-                    ReadBack::Missing => Err(err),
-                    ReadBack::Other(readback) | ReadBack::Unknown(readback) => Err(err
-                        .prepend_guidance_line(
-                            "Reading {published_tpe} {published_id} back: {readback}",
-                        )
-                        .attach_context("published_tpe", tpe.to_string())
-                        .attach_context("published_id", id.to_hex().to_string())
-                        .attach_context("readback", readback.display_log())),
-                }
-            }
-        }
+        self.publish(tpe, id, &content, Publication::New)
     }
 
     fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
@@ -1749,6 +1856,102 @@ mod tests {
         assert_eq!(attempts, 1);
         assert!(budget.exhausted());
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// An attempt whose reply carries this `Retry-After`.
+    struct Busy(Option<Duration>);
+
+    impl std::fmt::Display for Busy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("busy")
+        }
+    }
+
+    impl Transient for Busy {
+        fn permanent(&self) -> bool {
+            false
+        }
+        fn retry_after(&self) -> Option<Duration> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn retry_waits_as_long_as_the_server_asks() {
+        const ASKED: Duration = Duration::from_millis(300);
+        let first = Duration::from_millis(1);
+        let (sent, messages) = mpsc::channel();
+        let sink: ReadWarningSink = std::sync::Arc::new(move |warning| {
+            let RepositoryWarning::RestRetry { message } = warning else {
+                panic!("not a retry warning");
+            };
+            sent.send(message).expect("the receiver outlives the sink");
+        });
+        let started = Instant::now();
+        let mut asked = [Some(ASKED), None].into_iter();
+        let result: Result<(), Busy> = retry(5, first, Some(&sink), None, || {
+            asked.next().map_or(Ok(()), |asked| Err(Busy(asked)))
+        });
+        assert!(result.is_ok());
+        assert!(started.elapsed() >= ASKED);
+        // The wait asked for does not grow the backoff after it.
+        let messages: Vec<_> = messages.try_iter().collect();
+        assert_eq!(
+            messages,
+            [
+                "REST error busy, retrying in 300ms",
+                "REST error busy, retrying in 2ms"
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_gives_up_on_a_wait_that_is_too_long() {
+        let attempts = |asked, budget: Option<&Budget>| {
+            let mut attempts = 0;
+            let result: Result<(), Busy> = retry(5, Duration::ZERO, None, budget, || {
+                attempts += 1;
+                Err(Busy(Some(asked)))
+            });
+            assert!(result.is_err());
+            attempts
+        };
+        assert_eq!(attempts(Duration::MAX, None), 1);
+        assert_eq!(attempts(MAX_RETRY_AFTER + Duration::from_secs(1), None), 1);
+        let budget = Budget::new(Instant::now() + Duration::from_secs(60));
+        assert_eq!(attempts(Duration::from_secs(61), Some(&budget)), 1);
+        assert!(budget.exhausted());
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_or_a_date() {
+        let parse = |asked: &'static str, date: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            _ = headers.insert(RETRY_AFTER, HeaderValue::from_static(asked));
+            if let Some(date) = date {
+                _ = headers.insert(DATE, HeaderValue::from_static(date));
+            }
+            retry_after(&headers)
+        };
+        let sent = Some("Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(parse("120", None), Some(Duration::from_secs(120)));
+        assert_eq!(
+            parse("99999999999999999999999", None),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        assert_eq!(
+            parse("Sun, 06 Nov 1994 08:50:07 GMT", sent),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse("Sun, 06 Nov 1994 08:00:00 GMT", sent),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse("Sun, 06 Nov 1994 08:50:07 GMT", None), None);
+        for bad in ["", "-1", "1.5", "soon"] {
+            assert_eq!(parse(bad, sent), None, "{bad}");
+        }
+        assert_eq!(retry_after(&HeaderMap::new()), None);
     }
 
     #[test]
@@ -1971,8 +2174,15 @@ mod tests {
     }
 
     #[test]
-    fn append_only_403_on_write_is_not_retried() -> anyhow::Result<()> {
-        let (url, rx) = server("403 Forbidden");
+    fn refused_upload_is_not_retried() -> anyhow::Result<()> {
+        // Not a name already taken: nothing is stored under it.
+        let (url, rx) = serve_with(|line| {
+            Some(if line.starts_with("post ") {
+                response("403 Forbidden", "")
+            } else {
+                response("404 Not Found", "")
+            })
+        });
         let opts = RestOptions {
             retry: 3,
             ..RestOptions::default()
@@ -1985,8 +2195,9 @@ mod tests {
                 .is_err()
         );
         let reqs: Vec<_> = rx.try_iter().collect();
-        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs.len(), 2);
         assert!(reqs[0][0].starts_with("post /repo/snapshots/"));
+        assert!(reqs[1][0].starts_with("get /repo/snapshots/"));
         assert!(reqs[0].iter().any(|h| h == "content-length: 1024"));
         Ok(())
     }
@@ -2230,6 +2441,29 @@ mod tests {
     }
 
     #[test]
+    fn listing_404_is_retried_and_never_empty() -> anyhow::Result<()> {
+        let missing = "HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n";
+        let (listed, reqs) = list(missing);
+        assert!(unwrap_error(listed).display_log().contains("HTTP 404"));
+        assert_eq!(reqs, 2);
+
+        let mut replies = [missing.to_string(), response("200 OK", "[]")].into_iter();
+        let (url, _) = serve_with(move |_| replies.next());
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        let be = RestBackend::new(&target, None)?.without_backoff();
+        assert_eq!(be.list_with_size(FileType::Index)?, vec![]);
+
+        // A 404 for a file, the config included, is final.
+        let (read, reqs) = read_file(missing);
+        assert!(read.is_err());
+        assert_eq!(reqs, 1);
+        let (config, reqs) = read_file_with(missing, |be| be.list_with_size(FileType::Config));
+        assert_eq!(config?, vec![]);
+        assert_eq!(reqs, 1);
+        Ok(())
+    }
+
+    #[test]
     fn listing_is_bounded() -> anyhow::Result<()> {
         let id = "ab".repeat(32);
         let (listed, reqs) = list(&format!(
@@ -2273,8 +2507,17 @@ mod tests {
         Ok(())
     }
 
-    /// Publishes `abcd` and checks the method and path of every request in order.
+    /// Publishes `abcd` through `write_new`; see [`upload`].
     fn publish(
+        script: Vec<(&str, Option<String>)>,
+        retries: usize,
+    ) -> anyhow::Result<RusticResult<()>> {
+        upload(Publication::New, script, retries)
+    }
+
+    /// Uploads `abcd` and checks the method and path of every request in order.
+    fn upload(
+        publication: Publication,
         script: Vec<(&str, Option<String>)>,
         retries: usize,
     ) -> anyhow::Result<RusticResult<()>> {
@@ -2295,7 +2538,12 @@ mod tests {
             ..RestOptions::default()
         };
         let be = RestBackend::new(&RestTarget::new(&url, opts)?, None)?.without_backoff();
-        let result = be.write_new(FileType::Index, &id, Bytes::from_static(b"abcd"));
+        let result = match publication {
+            Publication::New => be.write_new(FileType::Index, &id, Bytes::from_static(b"abcd")),
+            Publication::Bytes => {
+                be.write_bytes(BackendFile::Index, &id, BytesList::from(b"abcd".to_vec()))
+            }
+        };
         let actual: Vec<_> = rx.try_iter().map(|lines| lines[0].clone()).collect();
         assert_eq!(actual, expected);
         Ok(result)
@@ -2331,6 +2579,79 @@ mod tests {
             ],
             2,
         )??;
+        Ok(())
+    }
+
+    #[test]
+    fn write_bytes_reads_back_only_a_failed_upload() -> anyhow::Result<()> {
+        let bytes = |script, retries| upload(Publication::Bytes, script, retries);
+        let reply = |status| Some(response(status, ""));
+        let stored = || Some(response("200 OK", "abcd"));
+        bytes(vec![("post", reply("200 OK"))], 2)??;
+        // The reply is lost, or something in front of the server gave up on it; the server
+        // then refuses the name it has.
+        for lost in [
+            None,
+            reply("502 Bad Gateway"),
+            reply("503 Service Unavailable"),
+            reply("504 Gateway Timeout"),
+        ] {
+            bytes(
+                vec![
+                    ("post", lost),
+                    ("post", reply("403 Forbidden")),
+                    ("get", stored()),
+                ],
+                2,
+            )??;
+        }
+        // The server comes back only during the read-back.
+        bytes(
+            vec![
+                ("post", None),
+                ("post", None),
+                ("get", None),
+                ("get", stored()),
+            ],
+            1,
+        )??;
+        // Other bytes, or none, under the name.
+        for found in [
+            Some(response("200 OK", "abxd")),
+            reply("404 Not Found"),
+            reply("403 Forbidden"),
+        ] {
+            let err = bytes(
+                vec![
+                    ("post", None),
+                    ("post", reply("403 Forbidden")),
+                    ("get", found),
+                ],
+                2,
+            )?;
+            assert!(unwrap_error(err).display_log().contains("HTTP 403"));
+        }
+        // The server said it failed: matching bytes prove nothing about durability.
+        let err = bytes(
+            vec![
+                ("post", reply("500 Internal Server Error")),
+                ("post", reply("403 Forbidden")),
+            ],
+            2,
+        )?;
+        assert!(
+            unwrap_error(err)
+                .context_value("published_status")
+                .is_some()
+        );
+        // A wait of nothing is no reason to leave the outcome open.
+        let taken = "HTTP/1.1 403 Forbidden\r\nretry-after: 0\r\nconnection: close\r\n\r\n";
+        bytes(vec![("post", Some(taken.into())), ("get", stored())], 0)??;
+        // The server asked for a wait, which the read-back would not keep either.
+        let busy = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 120\r\n\
+                    connection: close\r\n\r\n";
+        let err = bytes(vec![("post", Some(busy.into()))], 0)?;
+        assert!(unwrap_error(err).display_log().contains("120s"));
         Ok(())
     }
 
