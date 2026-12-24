@@ -426,9 +426,13 @@ pub struct SnapshotFile {
     #[serde(default)]
     pub tags: StringList,
 
-    /// The original Id of this snapshot. This is stored when the snapshot is modified.
+    /// The snapshot this one was rewritten from. An archive never writes it; restic's
+    /// `rewrite`, `repair snapshots`, `tag` and `copy` always leave it set. Those
+    /// commands also drop the summary fields restic does not know (`error_count`,
+    /// `unrepaired_trees`), and some of them drop content, so a zero count in a
+    /// snapshot with this field says nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) original: Option<SnapshotId>,
+    pub original: Option<SnapshotId>,
 
     /// Options for deletion of the snapshot
     #[serde(default, skip_serializing_if = "DeleteOption::is_not_set")]
@@ -507,7 +511,8 @@ impl SnapshotFile {
         Ok(snap)
     }
 
-    /// Create a [`SnapshotFile`] from a given [`Id`] and [`RepoFile`].
+    /// Create a [`SnapshotFile`] from a given [`Id`] and [`RepoFile`]. `original` stays as
+    /// stored: absent means the file is as its archive wrote it.
     ///
     /// # Arguments
     ///
@@ -515,7 +520,6 @@ impl SnapshotFile {
     fn set_id(tuple: (SnapshotId, Self)) -> Self {
         let (id, mut snap) = tuple;
         snap.id = id;
-        _ = snap.original.get_or_insert(id);
         snap
     }
 
@@ -860,6 +864,8 @@ mod tests {
         let be = listing_backend(key, files, None, Some(understated));
         let listing = SnapshotFile::list_all(&be).unwrap();
 
+        // Loading must not mark an untouched snapshot as a rewritten one.
+        assert!(listing.snapshots.iter().all(|s| s.original.is_none()));
         let mut read: Vec<_> = listing.snapshots.iter().map(|s| *s.id).collect();
         read.sort();
         let mut expected = ids;

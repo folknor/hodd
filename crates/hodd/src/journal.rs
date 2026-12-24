@@ -342,8 +342,9 @@ impl<'a> Journal<'a> {
     /// [`COMPACT_SLACK`] and the kept entries, so the rewrite cost stays linear in
     /// appends. Returns whether it rewrote.
     ///
-    /// `listed` holds the run ids of the bound repository's snapshots when this run's
-    /// listing was complete. A good run outside it has no snapshot left to be a parent,
+    /// `listed` holds the ids of the bound repository's snapshots when this run's listing
+    /// was complete. A good run whose own snapshot is not in it, even if a rewritten copy
+    /// with the run's tag is, has no snapshot left to be a parent,
     /// so only the newest good run (`last_success`) and `current` (whose snapshot the
     /// listing predates) are kept beside the listed ones. Without a complete listing
     /// every good run is kept. An unbound journal with an unreadable line is left as it
@@ -363,8 +364,9 @@ impl<'a> Journal<'a> {
             .filter(|e| {
                 e.is_unresolved()
                     || e.is_good()
-                        && (listed.is_none_or(|l| l.contains(&e.run_id))
-                            || e.run_id == current
+                        && (listed.is_none_or(|l| {
+                            e.snapshot_id.as_ref().is_some_and(|id| l.contains(id))
+                        }) || e.run_id == current
                             || newest_good.is_some_and(|n| std::ptr::eq(n, *e)))
             })
             .collect();
@@ -617,6 +619,7 @@ mod tests {
         let good = |id: &str| {
             let mut e = Entry::new(id, State::Committed);
             e.quality = Some(Quality::Complete);
+            e.snapshot_id = Some(format!("snapshot-{id}"));
             e
         };
         for id in ["forgotten", "listed", "current", "newest"] {
@@ -625,7 +628,7 @@ mod tests {
         for n in 0..COMPACT_SLACK {
             j.append(&Entry::new(&format!("not-{n}"), State::Not))?;
         }
-        let listed: BTreeSet<String> = ["listed".to_string()].into();
+        let listed: BTreeSet<String> = ["snapshot-listed".to_string()].into();
         assert!(j.compact(Some(&listed), "current")?);
         let read = j.latest()?;
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();

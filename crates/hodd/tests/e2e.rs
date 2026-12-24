@@ -489,6 +489,52 @@ fn stock_restic_checks_cli_local_repository() -> Result<()> {
     Ok(())
 }
 
+/// Stock restic rewrites keep the run tag but drop hodd's error count. A partial run whose
+/// result was never recorded must not come back as complete through such a copy, and is
+/// resolved from its own snapshot while that exists.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "stock restic interop assets are pinned for Linux x86_64 only"
+)]
+fn rewritten_partial_snapshot_never_reconciles_as_complete() -> Result<()> {
+    let e = Env::initialized()?;
+    let _unreadable = unreadable_file(&e.path("data/secret.txt"))?;
+    let (code, err) = e.hodd(&["backup"])?;
+    assert_eq!(code, 3, "{err}");
+    let partial = e.status()?;
+    let run_id = partial["run_id"].as_str().context("run_id")?;
+    let snapshot_id = partial["snapshot_id"].as_str().context("snapshot_id")?;
+
+    // Beside its own snapshot the rewritten copy is recognised as one.
+    let restic = hodd_test_fixture::interop::Restic::new(e.path("repo"), e.path("pw"))?;
+    restic.run(&["rewrite", "--new-host", "testhost", snapshot_id])?;
+    e.append_started(run_id)?;
+    let last = |e: &Env| -> Result<Value> {
+        e.journal()?
+            .into_iter()
+            .rfind(|entry| entry["run_id"] == run_id)
+            .context("no entry of the run")
+    };
+    let (code, err) = e.hodd(&["backup"])?;
+    assert_eq!(code, 3, "{err}");
+    let entry = last(&e)?;
+    assert_eq!(entry["state"], "committed", "{entry}");
+    assert_eq!(entry["quality"], "partial", "{entry}");
+    assert_eq!(entry["snapshot_id"], snapshot_id, "{entry}");
+
+    // With only the copy left the quality is unknown, so the run stays open.
+    restic.run(&["forget", snapshot_id])?;
+    e.append_started(run_id)?;
+    let (code, err) = e.hodd(&["backup"])?;
+    assert_eq!(code, 3, "{err}");
+    assert_eq!(last(&e)?["state"], "started");
+    let status = e.status()?;
+    assert_eq!(status["unresolved_runs"][0], run_id, "{status}");
+    assert!(status["last_success"].is_null(), "{status}");
+    Ok(())
+}
+
 #[test]
 fn unchanged_backup_reuses_parent_files() -> Result<()> {
     let e = Env::initialized()?;

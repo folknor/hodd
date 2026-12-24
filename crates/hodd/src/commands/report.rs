@@ -107,7 +107,11 @@ fn write_snapshots<W: Write>(out: &mut W, snaps: &[SnapshotFile], as_json: bool)
         return json(out, snaps);
     }
     for s in snaps {
-        let errors = s.summary.as_ref().map_or(0, |x| x.error_count);
+        // A rewrite by restic drops the count, so its absence there is not a zero.
+        let errors = match &s.summary {
+            Some(summary) if s.original.is_none() => summary.error_count.to_string(),
+            _ => "?".to_string(),
+        };
         writeln!(
             out,
             "{}  {}  {:<12} errors={:<3} {}  [{}]",
@@ -399,12 +403,16 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("snapshot options omitted the summary"))?
             .error_count = 2;
 
+        let mut rewritten = snapshot.clone();
+        rewritten.original = Some(snapshot.id);
+
         let mut output = Vec::new();
-        write_snapshots(&mut output, &[snapshot], false)?;
+        write_snapshots(&mut output, &[snapshot, rewritten], false)?;
         assert_eq!(
             String::from_utf8(output)?,
             format!(
-                "{id}  2026-12-13T11:00:00Z  host         errors=2   C:\\Data D:\\Logs  [daily,weekly]\n"
+                "{id}  2026-12-13T11:00:00Z  host         errors=2   C:\\Data D:\\Logs  [daily,weekly]\n\
+                 {id}  2026-12-13T11:00:00Z  host         errors=?   C:\\Data D:\\Logs  [daily,weekly]\n"
             )
         );
         Ok(())

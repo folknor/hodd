@@ -37,8 +37,13 @@ history or log chain.
 ## Linux-side, can be done now
 
 - Check backup freshness on the NAS. Read each host's newest snapshot with
-  `restic cat snapshot`. Require a `summary` with `error_count` absent or zero,
-  the `hodd-run` tag and the expected artifacts in the tree (`restic ls`).
+  `hodd snapshots --json`; `restic cat snapshot` drops the fields restic does not know,
+  `error_count` among them. Require a `summary` with `error_count` and `unrepaired_trees`
+  absent or zero and the `hodd-run` tag. Refuse `hodd-manifest-failed`,
+  `hodd-unrepaired-trees` and an `original` that differs from the snapshot's id: restic
+  rewrote that snapshot and dropped the counts, so their absence proves nothing. Check
+  the expected artifacts in the tree of that exact id (`restic ls`); `hodd-artifact-checks`
+  only says that the run had some to check.
 
 ## Dependency removal queue
 

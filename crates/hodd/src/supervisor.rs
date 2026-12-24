@@ -31,9 +31,7 @@ use crate::interrupt;
 use crate::journal::{Entry, Journal, Quality, State};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
-use crate::protocol::tags::{
-    ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of, run_tag,
-};
+use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_tag};
 use crate::protocol::{self, Artifact, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
 use crate::state::StateDir;
@@ -222,8 +220,8 @@ struct Run<'a> {
     /// The history read succeeded with no unreadable line, so a journal without a
     /// binding really holds none (no damaged binding line was skipped).
     history_clean: bool,
-    /// Run ids tagged on the bound repository's snapshots, when the listing was complete.
-    listed_runs: Option<BTreeSet<String>>,
+    /// Ids of the bound repository's snapshots, when the listing was complete.
+    listed_snapshots: Option<BTreeSet<String>>,
     /// Snapshot set held through worker exit confirmation.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
@@ -658,7 +656,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         journal_intact,
         repositories,
         history_clean,
-        listed_runs: None,
+        listed_snapshots: None,
         vss_set: None,
         vss_release: None,
         writers: Vec::new(),
@@ -717,17 +715,71 @@ fn unresolved_run_sample(entries: &[Entry], current: &str) -> (Vec<String>, usiz
     (sample, unresolved.count())
 }
 
-fn reconciled_entry(listing: &SnapshotListing, host: &str, id: &str) -> Option<Entry> {
+fn hex_id(snapshot: &SnapshotFile) -> String {
+    snapshot.id.to_hex().as_str().to_string()
+}
+
+/// The snapshot run `id` published, from the snapshots that carry its run tag; `Ok(None)`
+/// if there are none, `Err` with the reason if they do not settle it.
+///
+/// The tag alone proves little: restic's `tag`, `rewrite` and `repair snapshots` keep it
+/// on snapshots that lost hodd's error counts or some of their content, and any client
+/// with the repository key can write it. A run publishes one snapshot, without
+/// `original`. So exactly one such claimant must exist, and every rewritten claimant must
+/// name another claimant as its predecessor. One that names a missing snapshot may be
+/// all that is left of the real one. An id is the hash of a content that includes the
+/// predecessor's id, so predecessors cannot form a cycle: if all of them are claimants,
+/// every rewritten one descends from the one that is not.
+///
+/// Claimants on another host count as evidence (`rewrite --new-host` makes them, and so
+/// does a changed `host` setting) but are never the run's snapshot.
+fn published_snapshot<'a>(
+    listing: &'a SnapshotListing,
+    host: &str,
+    id: &str,
+) -> Result<Option<&'a SnapshotFile>, &'static str> {
+    if !listing.is_complete() {
+        return Err("the snapshot listing is incomplete");
+    }
     let tag = run_tag(id);
-    let found = listing
+    let claimants: Vec<&SnapshotFile> = listing
         .snapshots
         .iter()
-        .find(|s| s.hostname == host && s.tags.contains(&tag));
-    let mut e = match found {
+        .filter(|s| s.tags.contains(&tag))
+        .collect();
+    if claimants.is_empty() {
+        return Ok(None);
+    }
+    let mut untouched = claimants.iter().filter(|s| s.original.is_none());
+    let Some(found) = untouched.next() else {
+        return Err("only rewritten copies of its snapshot are left");
+    };
+    if untouched.next().is_some() {
+        return Err("several snapshots carry its run tag");
+    }
+    let unexplained = claimants
+        .iter()
+        .filter_map(|s| s.original)
+        .any(|original| claimants.iter().all(|s| s.id != original));
+    if unexplained {
+        return Err("a rewritten snapshot with its run tag names a missing original");
+    }
+    if found.hostname != host {
+        return Err("the snapshot with its run tag is from another host");
+    }
+    Ok(Some(found))
+}
+
+fn reconciled_entry(
+    listing: &SnapshotListing,
+    host: &str,
+    id: &str,
+) -> Result<Entry, &'static str> {
+    let mut e = match published_snapshot(listing, host, id)? {
         Some(s) => {
             // Freshness uses the snapshot time even if we discover it much later.
             let mut e = Entry::at(id, State::Committed, s.time.timestamp());
-            e.snapshot_id = Some(s.id.to_hex().as_str().to_string());
+            e.snapshot_id = Some(hex_id(s));
             e.quality = Some(match &s.summary {
                 Some(sum)
                     if sum.error_count == 0
@@ -742,11 +794,37 @@ fn reconciled_entry(listing: &SnapshotListing, host: &str, id: &str) -> Option<E
             });
             e
         }
-        None if listing.is_complete() => Entry::new(id, State::Not),
-        None => return None,
+        None => Entry::new(id, State::Not),
     };
     e.reconciled = true;
-    Some(e)
+    Ok(e)
+}
+
+/// Selects the newest snapshot that the journal records, by exact id, as the result of a
+/// committed-complete run, with the same host and recorded paths. The archiver reuses a
+/// parent's content references where the metadata matches (inode zero matches any), so a
+/// parent from another producer could carry wrong content into the backup. The run tag is
+/// no provenance: copies and forgeries carry it too. A rewritten snapshot is refused even
+/// if recorded, since no run publishes one. Changing the recorded spelling of a root
+/// starts a new lineage.
+fn select_parent(
+    entries: &[Entry],
+    snaps: &[SnapshotFile],
+    host: &str,
+    paths: &BTreeSet<String>,
+) -> Option<String> {
+    let good: BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.is_good())
+        .filter_map(|e| e.snapshot_id.as_deref())
+        .collect();
+    snaps
+        .iter()
+        .filter(|s| s.original.is_none() && s.hostname == host)
+        .filter(|s| good.contains(s.id.to_hex().as_str()))
+        .filter(|s| s.paths.iter().eq(paths))
+        .max_by_key(|s| s.time.timestamp())
+        .map(hex_id)
 }
 
 impl Run<'_> {
@@ -937,19 +1015,20 @@ impl Run<'_> {
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
             if snaps.is_complete() {
-                self.listed_runs = Some(
-                    snaps
-                        .snapshots
-                        .iter()
-                        .flat_map(|s| s.tags.iter().filter_map(|t| run_id_of(t)))
-                        .map(str::to_string)
-                        .collect(),
-                );
+                self.listed_snapshots = Some(snaps.snapshots.iter().map(hex_id).collect());
             }
         }
         let parent = snaps
             .as_ref()
-            .and_then(|s| self.select_parent(&s.snapshots, roots));
+            .zip(self.host.as_deref())
+            .and_then(|(s, host)| {
+                select_parent(
+                    &self.entries,
+                    &s.snapshots,
+                    host,
+                    &Self::root_strings(roots),
+                )
+            });
         match &parent {
             Some(p) => log::info!("parent snapshot {p}"),
             None => log::info!("no hodd parent: reading all files"),
@@ -1265,9 +1344,11 @@ impl Run<'_> {
         }
     }
 
-    /// Every `started`/`unknown` run is looked up by its run tag on the backup host.
-    /// A run not found is `not` only if the listing is complete; otherwise its snapshot
-    /// may be one of the unreadable files, and it stays unresolved. A match supplies
+    /// Every `started`/`unknown` run is looked up by its run tag (see
+    /// [`published_snapshot`]). A run whose snapshot cannot be told for certain stays
+    /// unresolved, and a later run tries again. A run no snapshot claims is recorded as
+    /// `not`: if its snapshot was forgotten, or lost its run tag, before this lookup,
+    /// nothing in the repository shows that it committed. A match supplies
     /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
     /// verification is not replayed: a snapshot whose job carried artifact checks
     /// ([`ARTIFACT_CHECKS_TAG`]) reconciles as partial, since only the worker's final
@@ -1284,9 +1365,12 @@ impl Run<'_> {
             .map(|e| e.run_id.clone())
             .collect();
         for id in open {
-            let Some(e) = reconciled_entry(listing, host, &id) else {
-                log::info!("run {id} left unresolved: the snapshot listing is incomplete");
-                continue;
+            let e = match reconciled_entry(listing, host, &id) {
+                Ok(e) => e,
+                Err(reason) => {
+                    log::info!("run {id} left unresolved: {reason}");
+                    continue;
+                }
             };
             if let Err(err) = self.journal.append(&e) {
                 self.journal_intact = false;
@@ -1309,35 +1393,6 @@ impl Run<'_> {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
-    }
-
-    /// Selects the newest snapshot tagged `hodd` whose run tag the journal knows
-    /// as committed-complete, with the same host and recorded paths. A bare `hodd` tag
-    /// is insufficient provenance. The archiver treats inode zero as a wildcard, so a
-    /// parent from a different producer could cause stale content to be reused. Changing
-    /// the recorded spelling of a root starts a new lineage.
-    fn select_parent(&self, snaps: &[SnapshotFile], roots: &ValidatedRoots) -> Option<String> {
-        let good: BTreeSet<&str> = self
-            .entries
-            .iter()
-            .filter(|e| e.is_good())
-            .map(|e| e.run_id.as_str())
-            .collect();
-        let host = self.host.as_deref()?;
-        let paths = Self::root_strings(roots);
-        snaps
-            .iter()
-            .filter(|s| s.tags.contains(HODD_TAG))
-            .filter(|s| {
-                s.tags
-                    .iter()
-                    .filter_map(|t| run_id_of(t))
-                    .any(|id| good.contains(id))
-            })
-            .filter(|s| s.hostname == host)
-            .filter(|s| s.paths.iter().cloned().collect::<BTreeSet<_>>() == paths)
-            .max_by_key(|s| s.time.timestamp())
-            .map(|s| s.id.to_hex().as_str().to_string())
     }
 
     /// Runs the hooks of one phase. Before-snapshot hooks are stopped at the soft
@@ -1938,7 +1993,7 @@ impl Run<'_> {
         if self.journal_intact
             && let Err(err) = self
                 .journal
-                .compact(self.listed_runs.as_ref(), &self.run_id)
+                .compact(self.listed_snapshots.as_ref(), &self.run_id)
         {
             log::warn!("compacting the journal: {err:#}");
         }
@@ -2321,37 +2376,128 @@ mod tests {
         Ok(())
     }
 
+    /// A snapshot of `run` on `host`, with an id of `digit` repeated, rewritten from
+    /// `original` if given.
+    fn claimant(
+        run: &str,
+        host: &str,
+        digit: char,
+        original: Option<char>,
+    ) -> anyhow::Result<SnapshotFile> {
+        let id = |c: char| c.to_string().repeat(64).parse();
+        let mut snap = hodd_repo::SnapshotOptions::default()
+            .host(host.to_owned())
+            .add_tags(&run_tag(run))?
+            .to_snapshot()?;
+        snap.id = id(digit)?;
+        snap.original = original.map(id).transpose()?;
+        Ok(snap)
+    }
+
     #[test]
-    fn reconciliation_requires_the_snapshot_host() -> anyhow::Result<()> {
-        let run = "old-run";
-        let tag = run_tag(run);
-        let wrong_host = hodd_repo::SnapshotOptions::default()
-            .host("other".to_owned())
-            .add_tags(&tag)?
-            .to_snapshot()?;
-        let same_host = hodd_repo::SnapshotOptions::default()
-            .host("local".to_owned())
-            .add_tags(&tag)?
-            .to_snapshot()?;
-        let mut listing = SnapshotListing {
-            snapshots: vec![wrong_host],
-            ..SnapshotListing::default()
+    fn reconciliation_needs_one_untouched_snapshot_and_no_unexplained_copy() -> anyhow::Result<()> {
+        let reconcile = |snapshots: Vec<SnapshotFile>| {
+            let listing = SnapshotListing {
+                snapshots,
+                ..SnapshotListing::default()
+            };
+            reconciled_entry(&listing, "local", "run")
         };
-        let entry = reconciled_entry(&listing, "local", run).expect("complete listing");
-        assert_eq!(entry.state, State::Not);
+        let published = claimant("run", "local", 'a', None)?;
+        let time = published.time.timestamp();
+        let id = hex_id(&published);
 
-        listing.unreadable.push((
-            same_host.id,
-            hodd_repo::RusticError::new(hodd_repo::ErrorKind::InvalidInput, "bad snapshot"),
-        ));
-        assert!(reconciled_entry(&listing, "local", run).is_none());
+        let none = reconcile(vec![claimant("other-run", "local", 'a', None)?])
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(none.state, State::Not);
+        assert!(none.reconciled);
 
-        let expected_time = same_host.time.timestamp();
-        listing.snapshots.push(same_host);
-        let entry = reconciled_entry(&listing, "local", run).expect("same-host snapshot");
-        assert_eq!(entry.state, State::Committed);
-        assert_eq!(entry.time, expected_time);
-        assert!(entry.reconciled);
+        // Alone, or beside copies that lead back to it, whatever their order and host.
+        for snapshots in [
+            vec![published.clone()],
+            vec![
+                claimant("run", "elsewhere", 'c', Some('b'))?,
+                claimant("run", "local", 'b', Some('a'))?,
+                published.clone(),
+            ],
+        ] {
+            let entry = reconcile(snapshots).map_err(anyhow::Error::msg)?;
+            assert_eq!(entry.state, State::Committed);
+            assert_eq!(entry.quality, Some(Quality::Complete));
+            assert_eq!(entry.snapshot_id.as_deref(), Some(id.as_str()));
+            assert_eq!(entry.time, time);
+            assert!(entry.reconciled);
+        }
+
+        for (snapshots, reason) in [
+            (
+                vec![published.clone(), claimant("run", "local", 'b', None)?],
+                "several snapshots",
+            ),
+            (
+                vec![claimant("run", "local", 'b', Some('a'))?],
+                "only rewritten copies",
+            ),
+            // The copy's original is gone, so the untouched one may not be the run's.
+            (
+                vec![published.clone(), claimant("run", "local", 'c', Some('b'))?],
+                "missing original",
+            ),
+            (
+                vec![claimant("run", "elsewhere", 'a', None)?],
+                "another host",
+            ),
+        ] {
+            let err = reconcile(snapshots).expect_err(reason);
+            assert!(err.contains(reason), "{err}");
+        }
+
+        // An unreadable file may be another claimant, or the only one.
+        for snapshots in [Vec::new(), vec![published]] {
+            let listing = SnapshotListing {
+                snapshots,
+                omitted_unreadable: 1,
+                ..SnapshotListing::default()
+            };
+            let err = reconciled_entry(&listing, "local", "run").expect_err("incomplete");
+            assert!(err.contains("incomplete"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_is_the_exact_snapshot_the_journal_recorded() -> anyhow::Result<()> {
+        let paths: BTreeSet<String> = ["/data".to_owned()].into();
+        let snapshot = |digit, original, time: &str| -> anyhow::Result<SnapshotFile> {
+            let mut snap = claimant("run", "local", digit, original)?;
+            snap.paths = "/data".parse()?;
+            snap.time = time.parse()?;
+            Ok(snap)
+        };
+        let recorded = snapshot('a', None, "2026-01-01T00:00:00+00:00[UTC]")?;
+        let same_tag = snapshot('b', None, "2026-01-02T00:00:00+00:00[UTC]")?;
+        let rewritten = snapshot('c', Some('a'), "2026-01-03T00:00:00+00:00[UTC]")?;
+        let good = |snap: &SnapshotFile| {
+            let mut entry = Entry::at("run", State::Committed, snap.time.timestamp());
+            entry.quality = Some(Quality::Complete);
+            entry.snapshot_id = Some(hex_id(snap));
+            entry
+        };
+        let snaps = [recorded.clone(), same_tag, rewritten.clone()];
+        let entries = [good(&recorded)];
+        let parent = select_parent(&entries, &snaps, "local", &paths);
+        assert_eq!(parent, Some(hex_id(&recorded)));
+
+        // Gone from the repository: its tag on other snapshots is not enough.
+        assert_eq!(select_parent(&entries, &snaps[1..], "local", &paths), None);
+        // An older hodd could record a rewritten copy as the run's snapshot.
+        assert_eq!(
+            select_parent(&[good(&rewritten)], &snaps, "local", &paths),
+            None
+        );
+        assert_eq!(select_parent(&entries, &snaps, "elsewhere", &paths), None);
+        let other_paths = ["/other".to_owned()].into();
+        assert_eq!(select_parent(&entries, &snaps, "local", &other_paths), None);
         Ok(())
     }
 
