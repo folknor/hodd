@@ -107,6 +107,13 @@ snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run checked ar
 carries `hodd-artifact-checks`: if that run ended before reporting the checks, the next
 run looks for the snapshot on the same backup host and records a match as `partial`,
 since the checks were never reported.
+The next run looks up any unfinished run this way, by its `hodd-run` tag. If the listing
+is incomplete, several snapshots carry the tag, or only copies rewritten by restic
+(`tag`, `rewrite`, `repair snapshots`) are left, the run stays under `unresolved_runs`:
+those commands drop hodd's error counts, so a copy cannot show whether the backup was
+complete. For the same reason `hodd snapshots` prints `errors=?` for such a copy. A
+backup builds only on the exact snapshot the journal recorded, so after such a rewrite the
+next backup may read every file again.
 Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
 your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
 and any `hodd-run=` tag there.
@@ -278,6 +285,11 @@ precautions:
   existing file and change its metadata. On Windows, restoring a symlink's
   creation time could change the target's creation time. Keep live targets
   out of reach of the restore process.
+- A snapshot does not say whether a Windows link was a junction or a directory
+  symlink, and restic recreates both as symlinks. SMB clients follow symlinks
+  themselves and can refuse to, so recreate junctions inside shares by hand.
+  A link keeps the target Windows follows, which can differ from the one
+  Explorer or `dir` displays.
 - After a failed restore, retry in a new directory or rerun in the staging
   directory with `--overwrite always --verify` to compare contents and verify
   restored files. A partial file can have the expected size and modification

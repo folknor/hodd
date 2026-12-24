@@ -34,7 +34,7 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 ## Invariants
 
 - Repositories must stay restorable by stock restic. On Linux x86_64, the interop test proves it against the binaries in `interop-bin/`.
-- There are no live hosts and no deployments. We keep no other backwards compatibility: not in config keys, the worker protocol, `status.json`, the journal, cache layout or snapshot lineage. Rip and tear, move fast, break things.
+- hodd runs on live servers. An upgrade must keep existing repositories, configs, scheduled tasks, `status.json`, the journal and snapshot lineage working. The worker protocol needs no compatibility, since supervisor and worker are the same build, and neither does the cache, which can be rebuilt.
 - The supervisor sends the worker job only after their greetings match exactly. Brokkr
   stamps tracked source content into the executable. Builds that do not go through brokkr
   greet with the package version.

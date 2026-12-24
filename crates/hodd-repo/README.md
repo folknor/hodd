@@ -114,7 +114,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Append-only protection depends on the backend (for example rest-server with
   `--append-only`), not on any config field. Local content-addressed writes publish
   without replacing existing files: an identical regular file under the expected name
-  makes a retry succeed, a conflicting occupant returns FILE_EXISTS.
+  makes a retry succeed, a conflicting occupant returns FILE_EXISTS. On hodd's
+  REST backend a failed `write_bytes` also succeeds if the file reads back identical,
+  unless the server reported a failure of its own, and different bytes are an error
+  without that code.
 - Keys, nonces, salts, random IDs and Rabin polynomials draw from the OS CSPRNG
   through `getrandom`. Entropy failures are returned to the caller. Rabin polynomial
   selection follows restic's degree-53 irreducibility rule.
@@ -169,6 +172,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   order and duplicate names are rejected.
 - The archiver refuses Windows paths with a verbatim, device-namespace or UNC prefix, both
   for backup roots before they enter snapshot metadata and for source entries.
+- Trees are read as `StoredTree`, apart from the `Tree` that backups write. Upstream
+  decodes a tree in one call, so one node it does not understand loses the directory.
+  Here each entry is decoded on its own, and one of an unknown type, with a damaged field
+  or with a name the host cannot represent is rejected alone. Entries that share a native
+  name are all rejected, since nothing says which one is meant. Unique names in another
+  order than restic's are accepted: hodd only looks entries up by name.
 - `NodeType::to_link` returns `None` for a node that is not a symlink instead of
   panicking.
 - Config size options share a checked conversion with field-specific diagnostics,
@@ -349,8 +358,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   listings preserve listing order and stop claiming new reads after the
   first backend read failure is recorded.
 - Blob storage uses two indexed slots in tree-then-data order.
-- `IndexedIdsStatus` holds tree locations and data blob IDs. Tree lookup uses the
-  locations, and data deduplication needs only the IDs.
+- `IndexedIdsStatus` holds tree locations, and data blob IDs with plaintext lengths. Tree
+  lookup uses the locations, data deduplication needs only the IDs, and parent reuse adds
+  up the lengths.
 - Tree blobs of packs a pruner marked (`packs_to_delete`, `packs_to_recover`) are kept
   apart from the index and serve only to read a backup's parent trees
   (`ReadIndex::get_marked_trees`, tried after every live copy failed), so a pack rustic
@@ -395,9 +405,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - `Repository::archive_with_parent_outcome` returns the snapshot and the result of
   loading its comparison parent. Snapshot summaries count parent tree lookups that could
   not use a live copy (including lookups recovered from a marked pack) and parent nodes
-  rejected for unusable subtree or file references; hodd reports these as recovery
-  warnings. Unrepaired tree references are the separate count above and keep the
-  `hodd-unrepaired-trees` tag.
+  that could not be used: entries rejected in each parent tree loaded, directories without
+  a subtree, and files whose content list is absent, names a blob the index lacks or does
+  not add up to the file size. hodd reports these as recovery warnings. Unrepaired tree
+  references are the separate count above and keep the `hodd-unrepaired-trees` tag.
 - `Repository::archive` requires at least one backup root; the `as_path` and `no_scan`
   options and the backup size pre-scan were removed, as was `ReadSource::size`, which
   only the scan used.
