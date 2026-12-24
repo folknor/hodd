@@ -62,7 +62,7 @@ pub enum Command {
         #[arg(long, value_parser = parse_max_age)]
         max_age: Option<SignedDuration>,
     },
-    /// Manage the repository password file.
+    /// Manage the repository password file and the HTTP password file.
     Password {
         #[command(subcommand)]
         action: PasswordAction,
@@ -80,7 +80,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Validate the config, snapshot host, backup roots and password file readability.
+    /// Validate the config, snapshot host, backup roots and readability of the password files.
     /// Show compiled excludes by default.
     CheckConfig {
         #[command(flatten)]
@@ -140,6 +140,10 @@ pub enum PasswordAction {
     Set {
         #[command(flatten)]
         config: ConfigArg,
+        /// Write the rest-server's HTTP password to `[repository] http-password-file`
+        /// instead of the repository password.
+        #[arg(long)]
+        http: bool,
     },
 }
 

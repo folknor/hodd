@@ -141,10 +141,14 @@ pub(crate) mod tags {
         tag.strip_prefix(RUN_TAG_PREFIX)
     }
 
-    /// Tags that config must reject because they carry run metadata. The plain
+    /// Tags that carry run metadata, which only hodd sets. Config refuses them, except
+    /// [`hodd_repo::UNREPAIRED_TREES_TAG`], which it ignores (see `config`). The plain
     /// `hodd` marker is harmless in config and the supervisor drops the duplicate.
     pub fn is_reserved(tag: &str) -> bool {
-        tag == MANIFEST_FAILURE_TAG || tag == ARTIFACT_CHECKS_TAG || run_id_of(tag).is_some()
+        tag == MANIFEST_FAILURE_TAG
+            || tag == ARTIFACT_CHECKS_TAG
+            || tag == hodd_repo::UNREPAIRED_TREES_TAG
+            || run_id_of(tag).is_some()
     }
 }
 

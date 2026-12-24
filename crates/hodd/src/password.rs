@@ -1,4 +1,5 @@
-//! Repository password file.
+//! The repository password file and the HTTP password file, which share one format and
+//! one treatment.
 //!
 //! `dpapi`: a `CryptProtectData` blob, machine scope, no entropy (Windows only). `plain`:
 //! a restic-compatible password file. Writing goes through a temp file that already
@@ -17,11 +18,10 @@ use zeroize::Zeroizing;
 use crate::config::PasswordFormat;
 use crate::platform;
 
-/// Callers must take ownership of the returned bytes in a zeroizing wrapper.
-pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
+pub fn load(path: &Path, format: PasswordFormat) -> Result<Zeroizing<Vec<u8>>> {
     let bytes =
         read_file(path).with_context(|| format!("reading password file {}", path.display()))?;
-    let password = match format {
+    let password = Zeroizing::new(match format {
         PasswordFormat::Plain => {
             if let Some(bytes) = bytes.strip_prefix(b"\xff\xfe") {
                 trim_password(decode_utf16(bytes, true)?.as_bytes()).to_vec()
@@ -37,7 +37,7 @@ pub fn load(path: &Path, format: PasswordFormat) -> Result<Vec<u8>> {
             std::str::from_utf8(&text).context("password is not UTF-8")?;
             normalize_utf8_password(&text).to_vec()
         }
-    };
+    });
     if password.is_empty() {
         bail!("password file {} is empty", path.display());
     }
@@ -179,8 +179,9 @@ const LOCK_NAME: &str = ".hodd-password.lock";
 /// In the same namespace; swept under [`LOCK_NAME`].
 const TEMP_PREFIX: &str = ".hodd-password.tmp-";
 
-/// Reads one line from stdin, hiding input when stdin is a console or terminal.
-pub fn read_new() -> Result<Zeroizing<String>> {
+/// Reads one line from stdin, hiding input when stdin is a console or terminal, where
+/// `label` names the password asked for.
+pub fn read_new(label: &str) -> Result<Zeroizing<String>> {
     use std::io::{IsTerminal, Write};
     let stdin = std::io::stdin();
     let tty = stdin.is_terminal();
@@ -188,7 +189,7 @@ pub fn read_new() -> Result<Zeroizing<String>> {
         let guard = platform::echo_off().context("disabling terminal echo")?;
         // A failed prompt write returns the error; dropping `guard` restores echo.
         let mut err = std::io::stderr().lock();
-        err.write_all(b"repository password: ")
+        write!(err, "{label}: ")
             .and_then(|()| err.flush())
             .context("writing the password prompt")?;
         drop(err);
@@ -225,7 +226,10 @@ pub fn read_new() -> Result<Zeroizing<String>> {
     }
 }
 
-/// Reads up to and including the first newline. Growth copies into a new zeroizing
+/// Reads up to and including the first newline. Input that arrived with that line but
+/// goes on after it is an error, which catches a password of several lines piped whole.
+/// It does not wait for more input to find out: a console that looks like a pipe never
+/// ends its input. Growth copies into a new zeroizing
 /// buffer and drops the old one, so no unwiped copy is left behind. Uncapped on purpose,
 /// as is the password file read: hodd bounds what the repository server sends, not what
 /// the administrator invoking it supplies.
@@ -252,8 +256,14 @@ fn read_line_zeroizing(input: &mut impl std::io::BufRead) -> std::io::Result<Zer
             line = grown;
         }
         line.extend_from_slice(&available[..take]);
+        let surplus = available.len() > take;
         input.consume(take);
         if done {
+            if surplus {
+                return Err(std::io::Error::other(
+                    "more than one line of input; a password must be a single line",
+                ));
+            }
             return Ok(line);
         }
     }
@@ -285,6 +295,23 @@ mod tests {
             let mode = std::fs::metadata(&p)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_password_of_several_lines_is_refused() -> anyhow::Result<()> {
+        assert_eq!(
+            read_line_zeroizing(&mut &b"secret\r\n"[..])?.as_slice(),
+            b"secret\r\n"
+        );
+        assert_eq!(
+            read_line_zeroizing(&mut &b"secret"[..])?.as_slice(),
+            b"secret"
+        );
+        assert!(read_line_zeroizing(&mut &b"first\nsecond\n"[..]).is_err());
+        // Later input is not waited for, so it goes unseen.
+        let mut split = std::io::Read::chain(&b"first\n"[..], &b"second\n"[..]);
+        assert_eq!(read_line_zeroizing(&mut split)?.as_slice(), b"first\n");
         Ok(())
     }
 

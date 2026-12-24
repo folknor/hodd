@@ -13,8 +13,8 @@
 //!
 //! State files (the run lock, the journal, per-run hook logs and manifests, the
 //! repository cache; `state.rs` owns the layout) live in `[backup] state-dir`, by default
-//! the config file's directory (`C:\ProgramData\hodd`). Load refuses a status or password
-//! file that would collide with that layout, each other or the config file. Relative file paths and local repository paths resolve
+//! the config file's directory (`C:\ProgramData\hodd`). Load refuses a status, password
+//! or HTTP password file that would collide with that layout, each other or the config file. Relative file paths and local repository paths resolve
 //! against the config directory. A hook executable with a separator resolves the same
 //! way. Bare programs use the platform search and hook arguments pass through verbatim.
 
@@ -24,11 +24,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use hodd_source::{ExcludeRules, Roots, ValidatedExcludes, parse_roots};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
 use crate::hooks::HookCommand;
 use crate::protocol::tags;
 use crate::repo::{RepoTarget, local_path, rest_url};
-use crate::rest::{RestOptions, RestTarget};
+use crate::rest::{RestOptions, RestTarget, UrlCredentials};
 use crate::state::{self, StateDir};
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
@@ -74,13 +75,51 @@ struct PasswordSettings {
     password_file: PathBuf,
     #[serde(default)]
     password_format: PasswordFormat,
+    #[serde(flatten)]
+    http: HttpSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct HttpSettings {
+    http_user: Option<String>,
+    http_password_file: Option<PathBuf>,
+}
+
+impl HttpSettings {
+    /// The one reading of the two keys, for every loader: a loader that skipped them would
+    /// send requests without credentials.
+    fn resolve(self, dir: &Path) -> Result<Option<HttpLogin>> {
+        let (user, file) = match (self.http_user, self.http_password_file) {
+            (None, None) => return Ok(None),
+            (Some(user), Some(file)) => (user, file),
+            _ => bail!("[repository] http-user and http-password-file must be set together"),
+        };
+        // Basic authentication ends the user name at the first colon.
+        if user.is_empty() || user.contains(':') {
+            bail!("[repository] http-user must not be empty or contain a colon");
+        }
+        let file = resolve_config_path(dir, &file).context("[repository] http-password-file")?;
+        Ok(Some(HttpLogin {
+            user,
+            password_file: state::normalize(&file),
+        }))
+    }
 }
 
 #[derive(Deserialize)]
 struct PasswordConfig {
     #[serde(flatten)]
     paths: StatusPaths,
-    repository: PasswordSettings,
+    repository: PasswordRepository,
+}
+
+#[derive(Deserialize)]
+struct PasswordRepository {
+    /// Only read to check that a separate HTTP login can be used with it.
+    url: Option<String>,
+    #[serde(flatten)]
+    password: PasswordSettings,
 }
 
 #[derive(Deserialize)]
@@ -124,8 +163,13 @@ struct RawRepositoryConfig {
     /// `rest:https://...` or a local path (tests).
     pub url: String,
     pub password_file: PathBuf,
+    /// The format of `password-file` and `http-password-file`.
     #[serde(default)]
     pub password_format: PasswordFormat,
+    /// HTTP Basic credentials kept out of `url`: set together, and never beside URL
+    /// userinfo, which is the older way to give them.
+    http_user: Option<String>,
+    http_password_file: Option<PathBuf>,
     /// Snapshot hostname; default: the machine's host name, lower-case, resolved only by
     /// the commands that need it (`Config::snapshot_host`).
     pub host: Option<String>,
@@ -136,10 +180,79 @@ struct RawRepositoryConfig {
 
 #[derive(Debug, Clone)]
 pub struct RepositoryConfig {
-    pub target: RepoTarget,
+    /// Without the HTTP password when that has its own file, so it is private: only
+    /// [`Self::unlock`] hands out a target to connect to.
+    target: RepoTarget,
+    url_holds_password: bool,
     pub password_file: PathBuf,
     pub password_format: PasswordFormat,
+    pub http: Option<HttpLogin>,
     pub host: Option<String>,
+}
+
+/// HTTP Basic credentials whose password is in a file of its own.
+#[derive(Debug, Clone)]
+pub struct HttpLogin {
+    pub user: String,
+    pub password_file: PathBuf,
+}
+
+/// A repository's target and password with every secret read from its file.
+pub struct Unlocked {
+    pub target: RepoTarget,
+    pub password: Zeroizing<Vec<u8>>,
+}
+
+/// Where `password set` writes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PasswordFiles {
+    pub repository: PathBuf,
+    pub http: Option<PathBuf>,
+    pub format: PasswordFormat,
+}
+
+impl RepositoryConfig {
+    /// Reads the password files.
+    pub fn unlock(&self) -> Result<Unlocked> {
+        let password = crate::password::load(&self.password_file, self.password_format)?;
+        let target = match (&self.target, &self.http) {
+            (RepoTarget::Rest(target), Some(http)) => {
+                let secret = crate::password::load(&http.password_file, self.password_format)?;
+                let target = target
+                    .clone()
+                    .authorize(&http.user, &secret)
+                    .with_context(|| {
+                        format!("HTTP password file {}", http.password_file.display())
+                    })?;
+                RepoTarget::Rest(target)
+            }
+            (target, _) => target.clone(),
+        };
+        Ok(Unlocked { target, password })
+    }
+
+    /// The repository's location as shown to people, never with credentials.
+    pub fn location(&self) -> impl std::fmt::Display + '_ {
+        &self.target
+    }
+
+    /// `None` for a local repository.
+    pub fn rest_options(&self) -> Option<&RestOptions> {
+        match &self.target {
+            RepoTarget::Rest(target) => Some(target.options()),
+            RepoTarget::Local(_) => None,
+        }
+    }
+
+    pub fn url_holds_password(&self) -> bool {
+        self.url_holds_password
+    }
+
+    /// Every configured secret file.
+    pub fn secret_files(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.password_file.as_path())
+            .chain(self.http.iter().map(|http| http.password_file.as_path()))
+    }
 }
 
 /// The quoted option values accepted in hodd.toml.
@@ -405,6 +518,8 @@ pub struct Config {
     pub vss_cleanup_timeout: Duration,
     pub no_start_after: Option<TimeWindow>,
     pub tags: Vec<String>,
+    /// Configured tags left out of `tags`; `check-config` warns about them.
+    pub ignored_tags: Vec<String>,
     /// The configured rules without host inputs; callers clone `rules()` to add them.
     pub excludes: ValidatedExcludes,
     pub hooks: Vec<Hook>,
@@ -430,33 +545,53 @@ impl Config {
         Ok(status.unwrap_or_else(|| state.default_status()))
     }
 
-    pub fn locate_password(path: &Path) -> Result<(PathBuf, PasswordFormat)> {
+    pub fn locate_passwords(path: &Path) -> Result<PasswordFiles> {
         let (path, config): (_, PasswordConfig) = load_fields(path)?;
         let (state, status) = resolve_status_paths(
             &path,
             config.paths.backup.state_dir.as_deref(),
             config.paths.status.file.as_deref(),
         )?;
-        let password =
-            resolve_password_path(config_directory(&path)?, &config.repository.password_file)?;
+        let dir = config_directory(&path)?;
+        let PasswordRepository { url, password } = config.repository;
+        let format = password.password_format;
+        let http = password.http.resolve(dir)?;
+        let http = http.map(|http| http.password_file);
+        // Otherwise the password would be stored for a config that no backup can load.
+        if http.is_some() {
+            let url = url.context("[repository] http-user and http-password-file need a url")?;
+            _ = url_credentials(&url, true)?;
+        }
+        let password = resolve_password_path(dir, &password.password_file)?;
         // Password setup writes to disk, so check the same collisions as a backup.
         state::check_layout(
             &state,
             status.as_deref().unwrap_or(&state.default_status()),
             &password,
+            http.as_deref(),
             &path,
         )?;
-        Ok((password, config.repository.password_format))
+        Ok(PasswordFiles {
+            repository: password,
+            http,
+            format,
+        })
     }
 
     pub fn load_snapshot_repository(path: &Path) -> Result<RepositoryConfig> {
         let (path, config): (_, SnapshotConfig) = load_fields(path)?;
         let repository = config.repository;
         let dir = config_directory(&path)?;
+        let password_file = resolve_password_path(dir, &repository.password.password_file)?;
+        let http = repository.password.http.resolve(dir)?;
+        let (target, url_holds_password) =
+            resolve_repository(dir, &repository.url, repository.options, http.is_some())?;
         Ok(RepositoryConfig {
-            target: resolve_repository(dir, &repository.url, repository.options)?,
-            password_file: resolve_password_path(dir, &repository.password.password_file)?,
+            target,
+            url_holds_password,
+            password_file,
             password_format: repository.password.password_format,
+            http,
             host: None,
         })
     }
@@ -519,6 +654,8 @@ impl Config {
             host_paths: Default::default(),
         };
         let excludes = ValidatedExcludes::try_from(excludes).context("[exclude]")?;
+        let mut kept_tags = Vec::new();
+        let mut ignored_tags = Vec::new();
         for t in &raw.backup.tags {
             // Tags are stored literally, so a padded tag is kept as written; only one
             // with no text is refused.
@@ -528,10 +665,19 @@ impl Config {
             if t.contains(',') {
                 bail!("tag `{t}` must not contain commas");
             }
+            // Reserved, but ignored rather than refused: configs that list it have always
+            // loaded, and refusing one would stop that server's backups at an upgrade. It
+            // never had an effect either, since the archiver sets or removes the tag by
+            // its own count of unrepaired trees.
+            if t == hodd_repo::UNREPAIRED_TREES_TAG {
+                ignored_tags.push(t.clone());
+                continue;
+            }
             // Config owns this gate before the supervisor adds run metadata.
             if tags::is_reserved(t) {
                 bail!("tag `{t}` is reserved");
             }
+            kept_tags.push(t.clone());
         }
         let mut hooks = Vec::new();
         for h in &raw.hooks {
@@ -613,12 +759,18 @@ impl Config {
         )?;
         raw.repository.password_file =
             resolve_password_path(config_dir, &raw.repository.password_file)?;
+        let http = HttpSettings {
+            http_user: raw.repository.http_user.take(),
+            http_password_file: raw.repository.http_password_file.take(),
+        }
+        .resolve(config_dir)?;
         state::check_layout(
             &state,
             status_override
                 .as_deref()
                 .unwrap_or(&state.default_status()),
             &raw.repository.password_file,
+            http.as_ref().map(|http| http.password_file.as_path()),
             &path,
         )?;
         let RawRepositoryConfig {
@@ -627,8 +779,10 @@ impl Config {
             password_format,
             host: configured_host,
             options,
+            ..
         } = raw.repository;
-        let target = resolve_repository(config_dir, &url, options)?;
+        let (target, url_holds_password) =
+            resolve_repository(config_dir, &url, options, http.is_some())?;
         if let Some(host) = &configured_host {
             let canonical = canonical_host(host);
             if canonical.is_empty() {
@@ -654,7 +808,8 @@ impl Config {
             cleanup_budget,
             vss_cleanup_timeout,
             no_start_after,
-            tags: raw.backup.tags.clone(),
+            tags: kept_tags,
+            ignored_tags,
             excludes,
             hooks,
             state,
@@ -662,8 +817,10 @@ impl Config {
             event_log: raw.status.event_log,
             repository: RepositoryConfig {
                 target,
+                url_holds_password,
                 password_file,
                 password_format,
+                http,
                 host: configured_host,
             },
         })
@@ -744,18 +901,46 @@ fn resolve_password_path(dir: &Path, file: &Path) -> Result<PathBuf> {
     Ok(state::normalize(&file))
 }
 
-fn resolve_repository(dir: &Path, url: &str, options: toml::Table) -> Result<RepoTarget> {
+/// What the repository URL's userinfo holds. Refuses a separate HTTP login beside it, or
+/// for a local repository.
+fn url_credentials(url: &str, separate_login: bool) -> Result<UrlCredentials> {
+    let Some(rest) = rest_url(url) else {
+        if separate_login {
+            bail!(
+                "[repository] http-user and http-password-file need a `rest:` url; a local repository has no HTTP login"
+            );
+        }
+        return Ok(UrlCredentials::None);
+    };
+    let in_url = UrlCredentials::of(rest).context("[repository] url")?;
+    if separate_login && in_url != UrlCredentials::None {
+        bail!(
+            "[repository] url: remove its user name and password; http-user and http-password-file give them"
+        );
+    }
+    Ok(in_url)
+}
+
+/// The target, and whether its URL holds an HTTP password. `separate_login` says that
+/// HTTP credentials are configured apart from the URL.
+fn resolve_repository(
+    dir: &Path,
+    url: &str,
+    options: toml::Table,
+    separate_login: bool,
+) -> Result<(RepoTarget, bool)> {
+    let in_url = url_credentials(url, separate_login)?;
     if let Some(url) = rest_url(url) {
         let options = resolve_rest_options(options).context("[repository.options]")?;
         let target = RestTarget::new(url, options).context("[repository] url")?;
-        return Ok(RepoTarget::Rest(target));
+        return Ok((RepoTarget::Rest(target), in_url == UrlCredentials::Password));
     }
     let local = Path::new(local_path(url).context("[repository] url")?);
     if let Some(key) = options.keys().next() {
         bail!("[repository.options] a local repository does not accept option `{key}`");
     }
     let path = resolve_config_path(dir, local).context("[repository] url")?;
-    Ok(RepoTarget::Local(path))
+    Ok((RepoTarget::Local(path), false))
 }
 
 fn absolute_config_path(path: &Path) -> Result<PathBuf> {
@@ -839,7 +1024,8 @@ pub struct TestProfile {
 /// The test config keeps the production roots (unless replaced), excludes, host,
 /// repository options, tags, durations and VSS policy, and changes only what a test run
 /// must not share with production: the repository, its password file (named
-/// [`TEST_PASSWORD_FILE`] beside the output), the state directory (the output's
+/// [`TEST_PASSWORD_FILE`] beside the output), the HTTP login (dropped: production's is not
+/// for the test repository, whose URL carries its own if it needs one), the state directory (the output's
 /// directory), the status file (its default in that directory). It drops every hook, the
 /// maintenance window and the event log entry. The result is parsed again as the config
 /// at `output`, so a key this release no longer accepts fails here.
@@ -870,6 +1056,8 @@ pub fn derive_test_config(
     }
     raw.repository.url = profile.repository_url.clone();
     raw.repository.password_file = PathBuf::from(TEST_PASSWORD_FILE);
+    raw.repository.http_user = None;
+    raw.repository.http_password_file = None;
     raw.backup.state_dir = Some(PathBuf::from("."));
     raw.backup.no_start_after = None;
     if let Some(vss) = profile.vss {
@@ -898,6 +1086,16 @@ pub fn derive_test_config(
         || derived.status_override.is_some()
     {
         bail!("the derived test config does not have the test profile's shape");
+    }
+    // Production's file may not exist yet, so an empty output directory proves nothing.
+    if let Some(secret) = production.repository.secret_files().find(|file| {
+        state::same_path(file, &derived.repository.password_file)
+            || state::same_path(file, &derived.path)
+    }) {
+        bail!(
+            "the test config or its password file would be the production secret file {}",
+            secret.display()
+        );
     }
     if derived.state == production.state {
         bail!(
@@ -1103,12 +1301,16 @@ event-log = true
             matches!(repository.target, RepoTarget::Local(path) if path == parent.join("repo"))
         );
         assert_eq!(
-            Config::locate_password(&path)?,
-            (repository.password_file, repository.password_format)
+            Config::locate_passwords(&path)?,
+            PasswordFiles {
+                repository: repository.password_file,
+                http: None,
+                format: repository.password_format,
+            }
         );
 
         std::fs::write(&path, text.replace("'secret'", "'hodd.toml'"))?;
-        let Err(error) = Config::locate_password(&path) else {
+        let Err(error) = Config::locate_passwords(&path) else {
             panic!("password setup accepted the config file as the password file");
         };
         assert!(format!("{error:#}").contains("the config file"));
@@ -1480,6 +1682,138 @@ password-file = "PASSWORD"
         }
         let text = EXAMPLE.replace(r#"tags = ["site"]"#, r#"tags = ["hodd", " hodd-run=x"]"#);
         assert_eq!(Config::parse(&text, path)?.tags, ["hodd", " hodd-run=x"]);
+        // An existing config that lists this one must go on loading.
+        let text = EXAMPLE.replace(
+            r#"tags = ["site"]"#,
+            &format!(r#"tags = ["{}", "site"]"#, hodd_repo::UNREPAIRED_TREES_TAG),
+        );
+        let config = Config::parse(&text, path)?;
+        assert_eq!(config.tags, ["site"]);
+        assert_eq!(config.ignored_tags, [hodd_repo::UNREPAIRED_TREES_TAG]);
+        Ok(())
+    }
+
+    #[test]
+    fn http_credentials_have_one_place() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = absolute_config_path(&dir.path().join("hodd.toml"))?;
+        let parent = config_directory(&path)?;
+        let url = "rest:https://nas.example.ts.net:8000/db/";
+        let config = |url: &str, keys: &str| {
+            EXAMPLE
+                .replace("rest:https://nas.example.ts.net:8000/db/", url)
+                .replace(r#"host = "db""#, &format!("host = \"db\"\n{keys}"))
+                .replace(
+                    r#"password-format = "dpapi""#,
+                    r#"password-format = "plain""#,
+                )
+        };
+        let both = "http-user = 'db'\nhttp-password-file = 'http'";
+        for (url, keys, expected) in [
+            (url, "http-user = 'db'", "must be set together"),
+            (url, "http-password-file = 'http'", "must be set together"),
+            (url, "http-user = ''\nhttp-password-file = 'http'", "colon"),
+            (
+                url,
+                "http-user = 'a:b'\nhttp-password-file = 'http'",
+                "colon",
+            ),
+            ("rest:https://db@nas/db/", both, "remove its user name"),
+            (
+                "rest:https://db:marker@nas/db/",
+                both,
+                "remove its user name",
+            ),
+            ("local:repo", both, "need a `rest:` url"),
+        ] {
+            let text = config(url, keys);
+            std::fs::write(&path, &text)?;
+            let full = Config::parse(&text, &path).expect_err(keys);
+            let snapshot = Config::load_snapshot_repository(&path).expect_err(keys);
+            let set = Config::locate_passwords(&path).expect_err(keys);
+            for error in [full, snapshot, set] {
+                let error = format!("{error:#}");
+                assert!(error.contains(expected), "{error}");
+                assert!(!error.contains("marker"), "{error}");
+            }
+        }
+        let text = config(url, both).replace(&format!("url = \"{url}\"\n"), "");
+        std::fs::write(&path, &text)?;
+        let error = Config::locate_passwords(&path).expect_err("no url");
+        assert!(format!("{error:#}").contains("need a url"), "{error:#}");
+        // The new file is a slot of the layout like the repository password file.
+        for file in ["hodd.toml", ".hodd-password.lock"] {
+            let text = config(url, &both.replace("'http'", &format!("'{file}'")));
+            std::fs::write(&path, &text)?;
+            assert!(Config::parse(&text, &path).is_err(), "{file}");
+            assert!(Config::locate_passwords(&path).is_err(), "{file}");
+        }
+
+        let text = config(url, both).replace(
+            r"password-file = 'C:\ProgramData\hodd\repo-password.dpapi'",
+            "password-file = 'repo'",
+        );
+        std::fs::write(&path, &text)?;
+        let files = Config::locate_passwords(&path)?;
+        assert_eq!(files.http, Some(parent.join("http")));
+        crate::password::store(&files.repository, files.format, "repository")?;
+        for repository in [
+            Config::parse(&text, &path)?.repository,
+            Config::load_snapshot_repository(&path)?,
+        ] {
+            assert!(!repository.url_holds_password());
+            assert_eq!(repository.secret_files().count(), 2);
+            // A missing HTTP password is an error, never a request without one.
+            _ = std::fs::remove_file(parent.join("http"));
+            assert!(repository.unlock().is_err());
+            crate::password::store(&parent.join("http"), files.format, "secret")?;
+            let unlocked = repository.unlock()?;
+            assert_eq!(unlocked.password.as_slice(), b"repository");
+            // `db:secret`
+            assert!(serde_json::to_string(&unlocked.target)?.contains("Basic ZGI6c2VjcmV0"));
+            assert!(!format!("{:?}", unlocked.target).contains("ZGI6"));
+        }
+
+        for (url, holds) in [
+            ("rest:https://db:pw@nas/db/", true),
+            ("rest:https://db@nas/db/", false),
+        ] {
+            let repository = Config::parse(&config(url, ""), &path)?.repository;
+            assert_eq!(repository.url_holds_password(), holds, "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn derived_test_config_stays_clear_of_production_secrets() -> Result<()> {
+        let source = Path::new("prod/hodd.toml");
+        let test = profile("rest:https://nas.example.ts.net:8000/smoke/");
+        let production = EXAMPLE.replace(
+            r#"host = "db""#,
+            &format!(
+                "host = \"db\"\nhttp-user = 'db'\nhttp-password-file = '../smoke/{TEST_PASSWORD_FILE}'"
+            ),
+        );
+        let text = derive_test_config(&production, source, Path::new("other/t.toml"), &test)?;
+        assert!(!text.contains("http-"), "{text}");
+        for output in [
+            "smoke/t.toml".to_owned(),
+            format!("smoke/{TEST_PASSWORD_FILE}"),
+        ] {
+            assert!(derive_test_config(&production, source, Path::new(&output), &test).is_err());
+        }
+        // The config itself would take the secret's place.
+        let production = production.replace(TEST_PASSWORD_FILE, "t.toml");
+        for output in ["smoke/t.toml", "smoke/T.toml"] {
+            let Err(error) = derive_test_config(&production, source, Path::new(output), &test)
+            else {
+                panic!("{output} is a production secret");
+            };
+            assert!(
+                format!("{error:#}").contains("production secret"),
+                "{error:#}"
+            );
+        }
         Ok(())
     }
 

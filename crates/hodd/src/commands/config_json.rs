@@ -10,7 +10,6 @@ use hodd_source::ExcludeSet;
 use serde::Serialize;
 
 use crate::config::{Config, HookWhen, OnFailure, PasswordFormat, VssMode, VssWriters};
-use crate::repo::RepoTarget;
 use crate::rest::RestOptions;
 
 #[derive(Serialize)]
@@ -43,7 +42,11 @@ struct Repository<'a> {
     /// `rest:` URLs without userinfo, query or fragment; local repositories as resolved.
     url: String,
     password_file: &'a Path,
+    /// The format of both password files.
     password_format: PasswordFormat,
+    /// `null` unless HTTP credentials are configured apart from the URL.
+    http_user: Option<&'a str>,
+    http_password_file: Option<&'a Path>,
     options: BackendOptions<'a>,
 }
 
@@ -120,13 +123,19 @@ pub(super) fn print(cfg: &Config, host: &str, roots: &[PathBuf], set: &ExcludeSe
         host,
         roots,
         repository: Repository {
-            url: cfg.repository.target.to_string(),
+            url: cfg.repository.location().to_string(),
             password_file: &cfg.repository.password_file,
             password_format: cfg.repository.password_format,
-            options: match &cfg.repository.target {
-                RepoTarget::Rest(target) => BackendOptions::Rest(target.options()),
-                RepoTarget::Local(_) => BackendOptions::Local {},
-            },
+            http_user: cfg.repository.http.as_ref().map(|h| h.user.as_str()),
+            http_password_file: cfg
+                .repository
+                .http
+                .as_ref()
+                .map(|h| h.password_file.as_path()),
+            options: cfg
+                .repository
+                .rest_options()
+                .map_or(BackendOptions::Local {}, BackendOptions::Rest),
         },
         state: State {
             dir: state.path().to_path_buf(),

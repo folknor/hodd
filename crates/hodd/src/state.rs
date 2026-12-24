@@ -185,6 +185,11 @@ fn key(path: &Path) -> Vec<String> {
     out
 }
 
+/// Whether two paths are one under [`check_layout`]'s comparison.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    key(a) == key(b)
+}
+
 /// Whether `a` is `b` or an ancestor of it.
 fn at_or_above(a: &[String], b: &[String]) -> bool {
     b.starts_with(a)
@@ -203,7 +208,13 @@ fn at_or_above(a: &[String], b: &[String]) -> bool {
 /// table. Aliases (8.3 names, links, junctions, another spelling of a share) are not
 /// resolved; they are the administrator's to provision. Configs that share a state
 /// directory or status file are not compared with each other.
-pub fn check_layout(state: &StateDir, status: &Path, password: &Path, config: &Path) -> Result<()> {
+pub fn check_layout(
+    state: &StateDir,
+    status: &Path,
+    password: &Path,
+    http_password: Option<&Path>,
+    config: &Path,
+) -> Result<()> {
     struct Slot {
         what: &'static str,
         path: PathBuf,
@@ -216,7 +227,7 @@ pub fn check_layout(state: &StateDir, status: &Path, password: &Path, config: &P
         leaf,
         configured,
     };
-    let slots = [
+    let mut slots = vec![
         slot(
             "[backup] state-dir",
             state.path().to_path_buf(),
@@ -236,6 +247,14 @@ pub fn check_layout(state: &StateDir, status: &Path, password: &Path, config: &P
         ),
         slot("the config file", config.to_path_buf(), true, true),
     ];
+    if let Some(file) = http_password {
+        slots.push(slot(
+            "[repository] http-password-file",
+            file.to_path_buf(),
+            true,
+            true,
+        ));
+    }
     let keys: Vec<Vec<String>> = slots.iter().map(|s| key(&s.path)).collect();
     for (i, a) in slots.iter().enumerate() {
         for (j, b) in slots.iter().enumerate().skip(i + 1) {
@@ -263,7 +282,12 @@ pub fn check_layout(state: &StateDir, status: &Path, password: &Path, config: &P
             }
         }
     }
-    let reserving = [Some(state.path()), status.parent(), password.parent()];
+    let reserving = [
+        Some(state.path()),
+        status.parent(),
+        password.parent(),
+        http_password.and_then(Path::parent),
+    ];
     for dir in reserving.into_iter().flatten() {
         let kd = key(dir);
         for (s, ks) in slots.iter().zip(&keys) {
@@ -314,6 +338,7 @@ mod tests {
             &StateDir::new(root.join(state)),
             &root.join(status),
             &root.join(password),
+            None,
             &root.join("hodd.toml"),
         )
         .map_err(|e| format!("{e:#}"))
@@ -371,6 +396,7 @@ mod tests {
             &StateDir::new(String::from_utf16(&verbatim)?.into()),
             Path::new(r"c:\hodd\state\runs.jsonl"),
             Path::new(r"C:\hodd\p"),
+            None,
             Path::new(r"C:\hodd\hodd.toml"),
         );
         assert!(r.is_err());

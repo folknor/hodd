@@ -59,8 +59,8 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
             max_age,
         } => status(&config.config, json, max_age),
         Command::Password {
-            action: PasswordAction::Set { config },
-        } => password_set(&config.config),
+            action: PasswordAction::Set { config, http },
+        } => password_set(&config.config, http),
         Command::Init { config } => init(&config.config),
         Command::Snapshots { config, json } => snapshots(&config.config, json),
         Command::CheckConfig {
@@ -181,9 +181,18 @@ fn freshness(
 
 /// Reads a new password from stdin or an interactive console and stores it using the
 /// configured password format. See `crate::password` for the Windows file protection.
-fn password_set(path: &Path) -> Result<Exit> {
-    let (password_file, password_format) = Config::locate_password(path)?;
-    let pw = crate::password::read_new()?;
+fn password_set(path: &Path, http: bool) -> Result<Exit> {
+    let files = Config::locate_passwords(path)?;
+    let password_format = files.format;
+    let (password_file, label) = if http {
+        let file = files
+            .http
+            .context("--http needs [repository] http-user and http-password-file")?;
+        (file, "HTTP password")
+    } else {
+        (files.repository, "repository password")
+    };
+    let pw = crate::password::read_new(label)?;
     crate::password::store(&password_file, password_format, &pw)?;
     log::info!("wrote {}", password_file.display());
     Ok(Exit::Ok)
@@ -195,11 +204,11 @@ fn password_set(path: &Path) -> Result<Exit> {
 fn init(path: &Path) -> Result<Exit> {
     let cfg = Config::load(path)?;
     let host = cfg.snapshot_host()?;
-    let pw = zeroize::Zeroizing::new(crate::password::load(
-        &cfg.repository.password_file,
-        cfg.repository.password_format,
-    )?);
-    let be = cfg.repository.target.backend()?;
+    let crate::config::Unlocked {
+        target,
+        password: pw,
+    } = cfg.repository.unlock()?;
+    let be = target.backend()?;
     let repo = Repository::new(&hodd_repo::RepositoryOptions::default(), be)
         .init(
             pw.as_slice(),
@@ -212,14 +221,13 @@ fn init(path: &Path) -> Result<Exit> {
 }
 
 fn snapshots(path: &Path, json: bool) -> Result<Exit> {
-    let repository = Config::load_snapshot_repository(path)?;
-    let pw = zeroize::Zeroizing::new(crate::password::load(
-        &repository.password_file,
-        repository.password_format,
-    )?);
+    let crate::config::Unlocked {
+        target,
+        password: pw,
+    } = Config::load_snapshot_repository(path)?.unlock()?;
     // Listing can run alongside a backup or under another account. Leave its cache off.
     let repo = match crate::repo::open(
-        &repository.target,
+        &target,
         &hodd_repo::Credentials::password(&*pw),
         None,
         std::sync::Arc::new(hodd_repo::log_read_warning),
@@ -326,8 +334,8 @@ enum Report {
     Json,
 }
 
-/// Validates configuration and reads the password file under the calling account
-/// without decrypting it. The human report expands host-rooted exclusions without the
+/// Validates configuration and reads the password files under the calling account
+/// without decrypting them. The human report expands host-rooted exclusions without the
 /// FilesNotToBackup registry rules and shows hook programs and argument counts.
 /// Script reports emit one value for the task time limit or event source, or the JSON
 /// document of every effective value and state path. It opens no repository connection,
@@ -345,10 +353,23 @@ fn check_config(
     let host = cfg.snapshot_host()?;
     let roots = cfg.validated_roots(|warning| log::warn!("{warning}"))?;
     check_state_shape(&cfg)?;
-    let password_file = &cfg.repository.password_file;
-    File::open(password_file)
-        .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
-        .with_context(|| format!("reading password file {}", password_file.display()))?;
+    for password_file in cfg.repository.secret_files() {
+        File::open(password_file)
+            .and_then(|mut file| io::copy(&mut file, &mut io::sink()))
+            .with_context(|| format!("reading password file {}", password_file.display()))?;
+    }
+    if !machine_output {
+        // Only here, not on every backup: both configs work, and a warning that comes
+        // with each run would teach its reader to skip warnings.
+        if cfg.repository.url_holds_password() {
+            log::warn!(
+                "[repository] url holds the HTTP password in plain text; move it to http-user and http-password-file, and write that file with `hodd password set --http`"
+            );
+        }
+        for tag in &cfg.ignored_tags {
+            log::warn!("[backup] tags: `{tag}` is ignored; hodd sets it itself where it applies");
+        }
+    }
 
     let task_runtime = task_max_runtime.unwrap_or(cfg.max_runtime);
     if task_runtime < cfg.max_runtime {
@@ -419,8 +440,9 @@ fn derive_test_config(
             dir.display()
         );
     }
-    let mut file =
-        File::create_new(output).with_context(|| format!("creating {}", output.display()))?;
+    // The test repository's URL may hold credentials.
+    let mut file = crate::platform::create_private(output)
+        .with_context(|| format!("creating {}", output.display()))?;
     io::Write::write_all(&mut file, derived.as_bytes())?;
     file.sync_all()?;
     log::info!("wrote {}", output.display());
@@ -539,6 +561,23 @@ mod tests {
             run_status_command(&config, Some(SignedDuration::from_hours(24))).code(),
             Exit::Ok.code()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_derived_test_config_is_private() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, config, _) = status_command_fixture()?;
+        let output = dir.path().join("smoke/smoke.toml");
+        let profile = crate::config::TestProfile {
+            repository_url: "local:other".into(),
+            paths: Vec::new(),
+            extra_excludes: Vec::new(),
+            vss: None,
+        };
+        derive_test_config(&config, &output, &profile)?;
+        let mode = std::fs::metadata(&output)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         Ok(())
     }
 

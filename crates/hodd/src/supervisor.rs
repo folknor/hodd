@@ -956,11 +956,9 @@ impl Run<'_> {
             }
         };
         let roots = &roots;
-        let password = match crate::password::load(
-            &cfg.repository.password_file,
-            cfg.repository.password_format,
-        ) {
-            Ok(p) => zeroize::Zeroizing::new(p),
+        // The one target of the run: the probe, the open and the worker's job all use it.
+        let crate::config::Unlocked { target, password } = match cfg.repository.unlock() {
+            Ok(unlocked) => unlocked,
             Err(e) => {
                 self.diagnostics.error(format!("{e:#}"));
                 return Exit::Fatal;
@@ -985,10 +983,7 @@ impl Run<'_> {
         };
         // REST waits before the worker end at the soft deadline or on Ctrl-C.
         let budget = crate::rest::Budget::new(self.soft_deadline());
-        let probed = cfg
-            .repository
-            .target
-            .probe(Some(&read_warnings), Some(&budget));
+        let probed = target.probe(Some(&read_warnings), Some(&budget));
         absorb(&mut self.diagnostics);
         if let Err((code, msg)) = probed {
             if let Some(exit) = self.preflight_stopped(&budget, "the repository probe", &msg) {
@@ -1003,7 +998,7 @@ impl Run<'_> {
         // recovers, so every key derivation of the run happens here (one per candidate key
         // file the search tries) and passed-over keys are reported once.
         let listed = crate::repo::open_typed(
-            &cfg.repository.target,
+            &target,
             &hodd_repo::Credentials::password(&*password),
             Some(self.state.cache()),
             read_warnings,
@@ -1152,7 +1147,7 @@ impl Run<'_> {
         let job = Job {
             verbosity: self.args.verbosity,
             run_id: self.run_id.clone(),
-            repository: cfg.repository.target.clone(),
+            repository: target,
             // `check_binding` passed, so the journal names exactly this one.
             repository_id: self.repositories.concat(),
             master_key: {

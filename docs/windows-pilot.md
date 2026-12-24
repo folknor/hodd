@@ -36,7 +36,11 @@ throughout. Stop at each failed check. Run each block separately.
   authentication and `--private-repos` with a separate user per host.
   Use the pilot account name as the first path component
   (`hodd-pilot-fs01` below). Verify another account cannot list this
-  repository. The examples omit HTTP credentials.
+  repository. The examples omit HTTP credentials. If the server needs
+  them, set `http-user` and `http-password-file` as the
+  [setup section](../README.md#set-up) shows. Give restic the same pair
+  in `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`, in this session
+  only.
   Keep prune and other writers away for the whole trial. Hodd takes no restic repository lock.
 - [ ] Confirm the selected data may be copied to that repository and
   agree how long to keep it. Store a unique repository password off
@@ -99,7 +103,9 @@ event-log = false
 ```
 
 - [ ] Initialize the empty repository once. The restic commands below
-  assume interactive password entry and no inherited restic credentials.
+  assume interactive password entry and no inherited restic credentials
+  other than the HTTP pair. With HTTP credentials, also run
+  `& $h password set --http --config $c` before `check-config`.
   Enter the same saved repository password at both prompts. Never pass
   the password on the command line.
 
@@ -141,6 +147,12 @@ vssadmin list shadows
 
 If you have **another initialized test repository**, run this single command
 to exercise the backup and restore path before reading any configured roots.
+The test config does not carry over the HTTP credentials. If you set
+`RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`, remove both first
+(`Remove-Item Env:RESTIC_REST_USERNAME, Env:RESTIC_REST_PASSWORD`), or restic
+offers them to the test server, and set them again afterwards. A test server
+that needs a login takes it in the test URL, so use a throwaway one: the URL
+appears in process command lines.
 Supply a protected single-line password file for that separate repository.
 
 ```powershell

@@ -149,6 +149,23 @@ impl RestTarget {
         })
     }
 
+    /// The target with Basic authentication, for credentials configured apart from the
+    /// URL. Both are taken literally, without the percent-decoding of URL userinfo.
+    pub fn authorize(mut self, user: &str, password: &[u8]) -> RusticResult<Self> {
+        if std::str::from_utf8(password).is_err() {
+            return Err(RusticError::new(
+                ErrorKind::InvalidInput,
+                "The HTTP password is not UTF-8.",
+            ));
+        }
+        let mut credentials = Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.len()));
+        credentials.extend_from_slice(user.as_bytes());
+        credentials.push(b':');
+        credentials.extend_from_slice(password);
+        self.authorization = Some(Authorization::basic(&credentials)?);
+        Ok(self)
+    }
+
     pub fn base(&self) -> &Url {
         &self.base
     }
@@ -161,6 +178,27 @@ impl RestTarget {
 impl std::fmt::Display for RestTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}{}", REST_PREFIX, self.base)
+    }
+}
+
+/// What a repository URL's userinfo holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlCredentials {
+    None,
+    UserOnly,
+    Password,
+}
+
+impl UrlCredentials {
+    pub fn of(input: &str) -> RusticResult<Self> {
+        let url = parse_http_url(input)?;
+        Ok(if url.password().is_some() {
+            Self::Password
+        } else if url.username().is_empty() {
+            Self::None
+        } else {
+            Self::UserOnly
+        })
     }
 }
 
@@ -224,11 +262,16 @@ impl Authorization {
         if std::str::from_utf8(&credentials).is_err() {
             return Err(Self::invalid());
         }
+        Self::basic(&credentials).map(Some)
+    }
+
+    /// The header for `credentials`, a `user:password` pair.
+    fn basic(credentials: &[u8]) -> RusticResult<Self> {
         let size = base64::encoded_len(credentials.len(), true).ok_or_else(Self::invalid)?;
         let mut header = Zeroizing::new(String::with_capacity(Self::PREFIX.len() + size));
         header.push_str(Self::PREFIX);
-        BASE64_STANDARD.encode_string(&credentials, &mut header);
-        Self::from_header(header).map(Some)
+        BASE64_STANDARD.encode_string(credentials, &mut header);
+        Self::from_header(header)
     }
 
     fn from_header(value: Zeroizing<String>) -> RusticResult<Self> {
@@ -2838,6 +2881,25 @@ mod tests {
                 .any(|h| h == "authorization: basic dxnlcjpwyxnz"),
             "{request:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn separate_credentials_are_literal_and_reach_the_decoded_job_target() -> anyhow::Result<()> {
+        let (url, requests) = server("200 OK");
+        let target = RestTarget::new(&url, RestOptions::default())?;
+        assert!(target.clone().authorize("db", b"\xff").is_err());
+        let target = target.authorize("db", b"%41:x")?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&target)?);
+        let decoded: RestTarget = serde_json::from_slice(&encoded)?;
+        assert_eq!(probe_config(&decoded, None, None), Probe::Exists);
+        let request = requests.try_recv()?;
+        // `db:%41:x`, lowercased by the test server.
+        let expected = format!(
+            "authorization: basic {}",
+            BASE64_STANDARD.encode("db:%41:x").to_ascii_lowercase()
+        );
+        assert!(request.contains(&expected), "{request:?}");
         Ok(())
     }
 
