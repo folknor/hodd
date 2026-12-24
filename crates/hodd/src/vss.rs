@@ -37,7 +37,7 @@ pub struct Created {
     pub writers: Vec<WriterStatus>,
     /// Non-fatal writer findings under the policy (`consistency_unverified`).
     pub findings: Vec<String>,
-    /// Other warnings (retried attempts, mount verification, COM security).
+    /// Other warnings (retried attempts, COM security).
     pub warnings: Vec<String>,
 }
 
@@ -899,7 +899,12 @@ mod tests {
         let shadow = ResolverSpec::Shadow {
             map: serde_json::from_value(serde_json::json!({
                 "roots": [{"drive": 67, "original": [], "volume": 0, "rel": []}],
-                "volumes": [{"name": [86], "device": device.encode_utf16().collect::<Vec<_>>(), "mounts": []}]
+                "volumes": [{
+                    "name": r"\\?\Volume{11111111-0000-0000-0000-000000000000}\"
+                        .encode_utf16()
+                        .collect::<Vec<_>>(),
+                    "device": device.encode_utf16().collect::<Vec<_>>(),
+                }]
             }))?,
         };
         assert!(crate::image::export(set(ResolverSpec::Live), |_| panic!("live capture")).is_err());

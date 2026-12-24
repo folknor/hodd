@@ -8,18 +8,16 @@ use std::sync::Arc;
 
 use hodd_repo::{ReadSource, ReadSourceOpen};
 use hodd_source::{
-    ExcludeRules, ExcludeSet, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind, parse_roots,
+    ExcludeRules, ExcludeSet, NoteSink, Resolver, ShadowSource, WalkNoteKind, parse_roots,
 };
 
-/// Reads every original path under `from` from the same relative path under `to`, and
-/// blocks the listed originals and everything below them. Test-only: it maps Linux
+/// Reads roots under `from` from the same relative path under `to`. Test-only: it maps Linux
 /// fixture paths, which a real `ShadowMap` (drive-letter roots) cannot express, so these
-/// tests cover the walk, not `ShadowMap`'s resolution.
+/// tests cover the walk, not `ShadowMap`'s lookups.
 #[derive(Debug, Clone)]
 struct PrefixResolver {
     from: PathBuf,
     to: PathBuf,
-    blocked: Vec<PathBuf>,
 }
 
 impl PrefixResolver {
@@ -27,31 +25,18 @@ impl PrefixResolver {
         Self {
             from: from.into(),
             to: to.into(),
-            blocked: Vec::new(),
         }
-    }
-
-    /// The walker consults the resolver only for roots and mount points, so a block on an
-    /// ordinary directory has no effect there.
-    fn block(mut self, original: impl Into<PathBuf>) -> Self {
-        self.blocked.push(original.into());
-        self
     }
 }
 
 impl Resolver for PrefixResolver {
-    fn resolve(&self, original: &Path) -> Resolved {
-        if self.blocked.iter().any(|b| original.starts_with(b)) {
-            return Resolved::Blocked {
-                reason: "blocked by the test resolver".into(),
-                at_entry: self.blocked.iter().any(|b| original == b),
-            };
-        }
-        match original.strip_prefix(&self.from) {
-            Ok(rel) if rel.as_os_str().is_empty() => Resolved::Read(self.to.clone()),
-            Ok(rel) => Resolved::Read(self.to.join(rel)),
-            Err(_) => Resolved::Outside,
-        }
+    fn root(&self, original: &Path) -> Option<PathBuf> {
+        let rel = original.strip_prefix(&self.from).ok()?;
+        Some(self.to.join(rel))
+    }
+
+    fn mounted_volume(&self, _: &Path) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -107,7 +92,6 @@ fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
     fs::create_dir_all(r.join("data/a"))?;
     fs::create_dir_all(r.join("data/skipme/deep"))?;
     fs::create_dir_all(r.join("data/marked"))?;
-    fs::create_dir_all(r.join("data/blocked/x"))?;
     fs::write(r.join("data/a/1.txt"), b"one")?;
     fs::write(
         r.join("data/a/odd name \u{e6}\u{f8}\u{e5} \"q\".txt"),
@@ -118,7 +102,6 @@ fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
     fs::write(r.join("data/marked/.nobackup"), b"")?;
     fs::write(r.join("data/marked/f"), b"f")?;
     fs::write(r.join("data/skipme/deep/f"), b"f")?;
-    fs::write(r.join("data/blocked/x/f"), b"f")?;
     std::os::unix::fs::symlink("a/1.txt", r.join("data/link"))?;
     fs::write(r.join("other.txt"), b"other")?;
     Ok(d)
@@ -137,14 +120,14 @@ fn rules() -> ExcludeRules {
 
 fn source(fix: &Path) -> anyhow::Result<(ShadowSource<PrefixResolver>, Arc<Notes>)> {
     let roots = parse_roots(&["/orig/other.txt", "/orig/data"])?;
-    let resolver = PrefixResolver::new("/orig", fix).block("/orig/data/blocked");
+    let resolver = PrefixResolver::new("/orig", fix);
     let (notes, sink) = notes();
     let src = ShadowSource::new(roots, resolver, ExcludeSet::compile(&rules())?.0, sink);
     Ok((src, notes))
 }
 
 #[test]
-fn walk_order_excludes_and_uses_parent_mapping_for_directories() -> anyhow::Result<()> {
+fn walk_order_and_excludes() -> anyhow::Result<()> {
     let fix = fixture()?;
     let (src, notes) = source(fix.path())?;
     let paths = ok(src
@@ -159,17 +142,12 @@ fn walk_order_excludes_and_uses_parent_mapping_for_directories() -> anyhow::Resu
         ("/orig/data/a/odd name \u{e6}\u{f8}\u{e5} \"q\".txt", "file"),
         ("/orig/data/b", "dir"),
         ("/orig/data/b/empty", "dir"),
-        ("/orig/data/blocked", "dir"),
-        ("/orig/data/blocked/x", "dir"),
-        ("/orig/data/blocked/x/f", "file"),
         ("/orig/data/link", "symlink:a/1.txt"),
         ("/orig/other.txt", "file"),
     ]
     .iter()
     .map(|(a, b)| (a.to_string(), b.to_string()))
     .collect();
-    // The resolver would block this path if asked. The walker inherits the
-    // parent read path for the ordinary directory and visits its descendants.
     assert_eq!(paths, expect);
     // Each exclusion reports its effect once, at the excluded entry.
     let excluded = |kind, path: &str| (kind, Some(PathBuf::from(path)));
@@ -231,23 +209,22 @@ fn live_symlink_root_is_an_error_entry() -> anyhow::Result<()> {
 }
 
 #[test]
-fn blocked_root_is_an_error() -> anyhow::Result<()> {
+fn a_root_the_resolver_does_not_know_is_an_error() -> anyhow::Result<()> {
     let fix = fixture()?;
-    let roots = parse_roots(&["/orig/data"])?;
     let (notes, sink) = notes();
     let src = ShadowSource::new(
-        roots,
-        PrefixResolver::new("/orig", fix.path()).block("/orig/data"),
+        parse_roots(&["/orig/data"])?,
+        PrefixResolver::new("/elsewhere", fix.path()),
         ExcludeSet::compile(&ExcludeRules::default())?.0,
         sink,
     );
     let items: Vec<_> = src.entries().collect();
     assert_eq!(items.len(), 1);
     let Err(error) = &items[0] else {
-        anyhow::bail!("the blocked root must be an error entry");
+        anyhow::bail!("the unknown root must be an error entry");
     };
-    assert_eq!(error.path, std::path::Path::new("/orig/data"));
-    assert!(error.error.display_log().contains("is blocked"));
+    assert_eq!(error.path, Path::new("/orig/data"));
+    assert!(error.error.display_log().contains("has no read path"));
     assert!(notes.is_empty());
     Ok(())
 }

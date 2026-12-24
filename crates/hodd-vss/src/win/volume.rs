@@ -1,4 +1,4 @@
-//! Source-root discovery, live mount topology, and mount verification in the shadow.
+//! Source-root discovery, live mount topology, and root verification in the shadow.
 
 use std::ffi::OsString;
 use std::io;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use windows_core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, ERROR_NOT_A_REPARSE_POINT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -15,20 +15,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo,
     FindFirstVolumeMountPointW, FindNextVolumeMountPointW, FindVolumeMountPointClose,
     GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeNameForVolumeMountPointW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, OPEN_EXISTING,
-    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use super::com::Budget;
 use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, ParsedPath, ShadowMap, ShadowPath, classify_shadow_path, is_extended_unc_path,
-    mount_folder_components, nt_volume_name, parse_reparse_link, push_component, split_components,
-    split_volume_path, wide_eq_ascii_ci,
+    BACKSLASH, ParsedPath, is_extended_unc_path, mount_folder_components, push_component,
+    split_components, split_volume_path,
 };
 use crate::plan::{MountFolders, SourceRoot, Topology, Unlocated};
 
@@ -443,107 +439,6 @@ impl Topology for LiveTopology<'_> {
         })?;
         Ok(supported.as_bool())
     }
-}
-
-/// Planning sees live mounts. Before handing the map to the caller, inspect each
-/// crossable edge in the parent shadow without following it. Verify the mount-point
-/// tag and the raw substitute name against the expected child volume GUID. Missing,
-/// changed or unreadable mounts block crossing and produce a warning.
-pub(crate) fn verify_edges(
-    map: &mut ShadowMap,
-    warnings: &mut Vec<String>,
-    budget: &Budget,
-) -> Result<(), Error> {
-    for edge in map.crossable_edges() {
-        match read_mount_target(&edge.shadow_folder, budget) {
-            Ok(Some(sub)) if wide_eq_ascii_ci(&sub, &nt_volume_name(&edge.child)) => {}
-            Err(e) if matches!(&e.kind, ErrorKind::Timeout { .. }) => return Err(e),
-            outcome => {
-                let why = match outcome {
-                    Ok(Some(sub)) => format!("points to {}", lossy(&sub)),
-                    Ok(None) => "is not a mount point".to_string(),
-                    Err(e) => format!("could not be read: {e}"),
-                };
-                // The operator's spelling of the folder; the shadow device path only when
-                // no source root leads to it.
-                let folder = edge.operator.as_deref().unwrap_or(&edge.shadow_folder);
-                warnings.push(format!(
-                    // Not crossed. The walker still reads an ordinary directory there from
-                    // the parent shadow; a reparse point there is recorded unread.
-                    "mount {} in the shadow {why}, expected {}; not crossed",
-                    lossy(folder),
-                    lossy(&edge.child)
-                ));
-                map.block_edge(edge.volume, edge.edge);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The reparse buffer length in `u32` words.
-const REPARSE_WORDS: u32 = MAXIMUM_REPARSE_DATA_BUFFER_SIZE / 4;
-
-/// `Ok(None)`: not a mount-point reparse point, or no reparse point at all.
-fn read_mount_target(path: &[u16], budget: &Budget) -> Result<Option<Vec<u16>>, Error> {
-    let ShadowPath::Shadow { device_len } = classify_shadow_path(path) else {
-        return Err(ErrorKind::BadDevice {
-            device: lossy(path),
-        }
-        .into());
-    };
-    let (device, folder) = path.split_at(device_len);
-    let (h, _) = open_shadow_leaf(
-        device,
-        folder.split(|&c| c == BACKSLASH),
-        0,
-        budget,
-        |ancestor| {
-            ErrorKind::Win32 {
-                op: "verify mount ancestor",
-                path: Some(to_path(ancestor)),
-                source: io::Error::new(io::ErrorKind::InvalidData, "ancestor is a reparse point"),
-            }
-            .into()
-        },
-    )?;
-    let mut buf = vec![0u32; REPARSE_WORDS as usize];
-    let mut returned = 0u32;
-    budget.check("DeviceIoControl")?;
-    // SAFETY: output buffer of the given byte size; synchronous handle, no OVERLAPPED.
-    let ok = unsafe {
-        DeviceIoControl(
-            h.0,
-            FSCTL_GET_REPARSE_POINT,
-            std::ptr::null(),
-            0,
-            buf.as_mut_ptr().cast(),
-            REPARSE_WORDS * 4,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        let source = io::Error::last_os_error();
-        // An ordinary directory (a mount folder replaced before the snapshot) carries no
-        // reparse point at all.
-        if source.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT.cast_signed()) {
-            return Ok(None);
-        }
-        return Err(Error::new(ErrorKind::Win32 {
-            op: "DeviceIoControl(FSCTL_GET_REPARSE_POINT)",
-            path: Some(to_path(path)),
-            source,
-        }));
-    }
-    let bytes: Vec<u8> = buf
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .take(returned as usize)
-        .collect();
-    Ok(parse_reparse_link(&bytes)
-        .filter(|link| link.symlink_flags.is_none())
-        .map(|link| link.substitute_name))
 }
 
 #[cfg(test)]

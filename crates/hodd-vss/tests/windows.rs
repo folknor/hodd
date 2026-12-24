@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hodd_vss::path::{PathError, Resolution, ShadowMap};
+use anyhow::Context;
+use hodd_vss::path::ShadowMap;
 use hodd_vss::{DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
 
 fn opts() -> SnapshotOptions {
@@ -26,12 +27,24 @@ fn opts() -> SnapshotOptions {
     })
 }
 
-fn resolve_shadow(map: &ShadowMap, path: &Path) -> Result<PathBuf, PathError> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let Resolution::Shadow(shadow) = map.resolve(&wide)? else {
-        panic!("fixture path did not resolve into a shadow: {path:?}");
-    };
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().collect()
+}
+
+fn root_shadow(map: &ShadowMap, root: &Path) -> anyhow::Result<PathBuf> {
+    let shadow = map
+        .root(&wide(root))
+        .with_context(|| format!("{} is not a root of the map", root.display()))?;
     Ok(PathBuf::from(OsString::from_wide(&shadow)))
+}
+
+/// The shadow device of the volume mounted at `folder`, a path in the shadow.
+fn mounted_device(map: &ShadowMap, folder: &Path) -> anyhow::Result<PathBuf> {
+    let target = std::fs::read_link(folder)?;
+    let device = map
+        .mounted_volume(&wide(&target))
+        .with_context(|| format!("{} is not captured", target.display()))?;
+    Ok(PathBuf::from(OsString::from_wide(device)))
 }
 
 /// Waits for a `complete` or `abort` to finish.
@@ -94,7 +107,9 @@ fn exclusive_file_reads_frozen_content() {
     let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
     held.write_all(b"-changed-after")
         .expect("write through the held handle");
-    let shadow = resolve_shadow(set.map(), &file).expect("the file resolves");
+    let shadow = root_shadow(set.map(), root)
+        .expect("the root resolves")
+        .join("locked.txt");
     assert_eq!(
         std::fs::read(&shadow).expect("read the shadow copy"),
         b"frozen"
@@ -145,14 +160,11 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = PathBuf::from(dir);
-    let first = dir.join("v1");
-    let second = first.join("v2");
-    let probe = second.join("probe.txt");
-    let expected = std::fs::read(&probe)?;
+    let expected = std::fs::read(dir.join(r"v1\v2\probe.txt"))?;
     let set = SnapshotSet::for_paths(&[&dir], &opts(), None)?;
-    let root_shadow = resolve_shadow(set.map(), &dir)?;
-    let first_device = resolve_shadow(set.map(), &first)?;
-    let second_device = resolve_shadow(set.map(), &second)?;
+    let root_shadow = root_shadow(set.map(), &dir)?;
+    let first_device = mounted_device(set.map(), &root_shadow.join("v1"))?;
+    let second_device = mounted_device(set.map(), &first_device.join("v2"))?;
     assert_ne!(first_device, second_device);
     for device in [&first_device, &second_device] {
         assert!(set.snapshots().iter().any(|s| &s.device == device));
@@ -163,9 +175,7 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
             .iter()
             .any(|s| root_shadow.starts_with(&s.device))
     );
-    let shadow = resolve_shadow(set.map(), &probe)?;
-    assert_eq!(shadow, second_device.join("probe.txt"));
-    assert_eq!(std::fs::read(shadow)?, expected);
+    assert_eq!(std::fs::read(second_device.join("probe.txt"))?, expected);
     finish(set.abort())??;
     Ok(())
 }

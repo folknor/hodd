@@ -164,8 +164,8 @@ pub enum Kind {
     OpaqueDir(Unread),
     /// A symbolic link.
     Symlink(PathBuf),
-    /// A Windows junction or mount folder. The resolver decides whether to cross it, unless
-    /// `recall` is set: a recall attribute vetoes crossing, and it is recorded as a link.
+    /// A Windows junction or mount folder. A volume mount is crossed when the resolver has its
+    /// volume, unless `recall` is set. Everything else is recorded as a link.
     #[cfg(any(windows, test))]
     MountPoint {
         target: PathBuf,
@@ -202,8 +202,8 @@ pub struct Stat {
 
 #[cfg(any(windows, test))]
 impl Stat {
-    /// Metadata for a mount recorded as an empty directory.
-    pub fn blocked_mount(mut self) -> Self {
+    /// Metadata for a crossed mount, recorded as a directory.
+    pub fn crossed_mount(mut self) -> Self {
         self.kind = Kind::Dir;
         self.mode = crate::mode::windows_mode(crate::mode::ModeKind::Dir, 0);
         if let Some(attrs) = &mut self.win.file_attributes {

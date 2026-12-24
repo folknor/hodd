@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
-use hodd_vss::path::{self, Resolution};
+use hodd_vss::path;
 
 use crate::config::{ValidatedRoots, VssWriters, WriterPreset};
 use crate::deadline::Deadline;
@@ -160,9 +160,9 @@ fn device(resolver: &ResolverSpec) -> Result<String> {
     let ResolverSpec::Shadow { map } = resolver else {
         bail!("image capture requires VSS");
     };
-    let Resolution::Shadow(root) = map.resolve(&ROOT.encode_utf16().collect::<Vec<_>>())? else {
-        bail!("no shadow for {ROOT}");
-    };
+    let root = map
+        .root(&ROOT.encode_utf16().collect::<Vec<_>>())
+        .with_context(|| format!("no shadow for {ROOT}"))?;
     ensure!(
         path::is_shadow_device(&root),
         "expected a volume root for {ROOT}"

@@ -37,8 +37,6 @@ pub enum Unread {
         tag: Option<u32>,
     },
     UnknownFileType,
-    /// A mount recorded as an empty directory because the resolver blocked it.
-    BlockedMount,
 }
 
 impl std::fmt::Display for Unread {
@@ -52,7 +50,6 @@ impl std::fmt::Display for Unread {
                 f.write_str("unsupported reparse tag (none reported)")
             }
             Self::UnknownFileType => f.write_str("unknown file type"),
-            Self::BlockedMount => f.write_str("blocked mount"),
         }
     }
 }
@@ -264,7 +261,6 @@ mod tests {
                 r#"{"reason":"unsupported-reparse-tag"}"#,
             ),
             (Unread::UnknownFileType, r#"{"reason":"unknown-file-type"}"#),
-            (Unread::BlockedMount, r#"{"reason":"blocked-mount"}"#),
         ] {
             assert_eq!(serde_json::to_string(&reason)?, json);
         }

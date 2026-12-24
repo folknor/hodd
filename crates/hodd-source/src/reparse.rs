@@ -75,8 +75,8 @@ pub enum EntryClass {
     Dir,
     /// `IO_REPARSE_TAG_SYMLINK`: record as a symlink.
     Symlink,
-    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder; the resolver decides, unless
-    /// `recall` is set: a recall attribute vetoes crossing it, so it is recorded as a link.
+    /// `IO_REPARSE_TAG_MOUNT_POINT`: junction or mount folder. A mounted volume can be crossed,
+    /// unless `recall` is set: a recall attribute vetoes that, so it is recorded as a link.
     MountPoint {
         recall: bool,
     },

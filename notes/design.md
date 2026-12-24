@@ -616,8 +616,8 @@ Shape now. What hodd does with an entry is decided in three places. `reparse::cl
 attributes and tag into an `EntryClass` (Windows only, called from `sys/windows.rs`).
 `sys/windows.rs::stat_full` then makes recording policy: which kinds get a security descriptor
 and EAs (`with_sd`), and which kinds have `PROVIDER_STATE` masked out of the recorded
-attributes; `stat_basic` decides `size` is zero for non-files. `sys/mod.rs::Stat::blocked_mount`
-repeats the `PROVIDER_STATE` mask and rewrites `mode` for a mount recorded as an empty
+attributes; `stat_basic` decides `size` is zero for non-files. `sys/mod.rs::Stat::crossed_mount`
+repeats the `PROVIDER_STATE` mask and rewrites `mode` for a crossed mount, recorded as a
 directory. `source.rs::visit_stat` maps `Kind` to `NodeType`, decides descend, cross,
 emit-empty or error-for-root, and emits notes. `EntryClass` and `Kind` are nearly the same enum
 translated one to one in `stat_basic` (`Kind` also carries the link target). The rule "this
@@ -633,25 +633,24 @@ Right shape. The OS layer returns a raw observation: attributes, tag, link buffe
 ids, times, SD and EA results. One portable function, `plan(observation, origin) -> Plan`, owns
 classification and recording: `Plan::{Descend, Cross, Emit { node_type, attrs_to_record,
 with_sd, open }, Unread { as_dir, why }, Fail }`. `EntryClass` and `Kind` collapse into it,
-`blocked_mount` disappears into the same function, and `visit_stat` becomes a small interpreter
+`crossed_mount` disappears into the same function, and `visit_stat` becomes a small interpreter
 of `Plan`. Everything but the syscalls becomes Linux-testable, including the SD/EA and attribute
 masking that today is unproven until run on Windows. Reach: `reparse.rs`, `sys/mod.rs`,
 `sys/windows.rs`, `source.rs`; nothing outside the crate. (source)
 
 The 2026-12-13 verification hunt adds: `sys::Kind::{FilterFile, OpaqueDir, MountPoint}`,
-`Stat::blocked_mount`, `resolve_mount` and `ShadowWalk::mount` are all `#[cfg(any(windows, test))]`. The `source.rs` unit tests
-`mount_points_use_the_mapping_and_keep_their_original_paths`, `recall_vetoes_crossing_a_mount` and
+`Stat::crossed_mount` and `ShadowWalk::mount` are all `#[cfg(any(windows, test))]`. The `source.rs` unit tests
+`volume_mounts_are_crossed_by_target_and_keep_their_original_paths` and
 `unread_entries_keep_their_kind` take a real Unix `stat` of a plain directory or symlink, overwrite
 `st.kind` with a hand-built `Kind::MountPoint`, `OpaqueDir` or `FilterFile`, and call `visit_stat`
-directly. They claim that mount points use the mapping, that recall vetoes crossing and that unread
+directly. They claim that volume mounts are crossed by target, that recall vetoes crossing and that unread
 entries keep their kind, but prove only that the `match` in `visit_stat` dispatches given those
 kinds; nothing produces them from a real filesystem in any test. The `classify()` to `Kind`
 mapping and the mode and size choices in `sys/windows.rs::stat_basic` are untested anywhere
 (`reparse::classify` is tested alone, the glue turning `EntryClass` into `Kind` and `ModeKind`
-and choosing `size` is not). `blocked_mount()` rewrites `kind` and `mode` and strips
-`PROVIDER_STATE` from `file_attributes`, but the `Blocked { at_entry: true }` case asserts only
-`node_type == Dir`, and on Unix `win.attrs.file_attributes` is `None`, so the strip and the mode
-rewrite are never observed. The filter tag check on open (`sys/windows.rs::check_file` and
+and choosing `size` is not). `crossed_mount()` rewrites `kind` and `mode`
+and strips `PROVIDER_STATE` from `file_attributes`; the unit test observes the strip on a
+hand-built stat, but not the mode. The filter tag check on open (`sys/windows.rs::check_file` and
 `content`) is all that gives `FilterFile` its safety, and the Unix `open` ignores `_filter`, so the
 `FilterFile` test proves the file is opened, not that the tag is checked. The unit tests and the
 integration test also exercise two different `Kind` enums, since the Linux `lib` built for
@@ -685,53 +684,6 @@ from which the open method and the strictness both follow, and one `fn unread(or
 Outcome` that becomes an error for `Root` and a note otherwise. `list` takes `Origin` plus a
 non-optional `FileId`, except for the synthesised volume root, which gets its own constructor.
 Reach: `source.rs` only. (source)
-
-## DES-031 - The resolver answers a general question the walker never asks, and its answer is re-derived by the consumer
-
-Both the source and the VSS hunter report this, from the two ends of the contract.
-
-Shape now (source). `Resolver::resolve(&Path) -> Resolved` maps any original path, but the
-walker asks exactly two things: where to read a root, and whether to cross a mount point. For
-the second, the answer is post-processed by `resolve::resolve_mount`, which compares the
-mapped path with the read path ("unchanged means no mapping") and consults `Resolved::Blocked {
-at_entry }`. `at_entry` exists only so a block on an ancestor does not apply to a mount below
-it. `PrefixResolver::block` documents that a block on an ordinary directory "has no effect
-there", so the interface promises more than the walker honours. `Resolved::Outside` is a bug
-signal every caller must handle.
-
-Shape now (vss). `ShadowMap::resolve` returns `Resolution::Blocked { mount, reason }`. The only
-consumer, `hodd-source/src/resolve.rs`, needs to know whether the block sits at the queried
-path or at an ancestor, and reconstructs that by counting backslash-separated names in both
-strings (`depth(&mount) == depth(&wide)`), with a special case skipping the `?` of a verbatim
-prefix. It also renders `reason` with `{reason:?}` into a `String`, discarding the enum.
-Separately, `win_path::ResolvedPath`/`resolve_path` is a second, `PathBuf`-flavoured copy of
-`Resolution` that only `tests/windows.rs` uses, and hodd-source's `Resolved` is a third shape
-of the same answer.
-
-Cost. The crossing rule is reconstructed from string equality and depth arithmetic in two
-crates: the map knows exactly how many components it consumed at the edge (it computes
-`consumed` and `rel_len`) but forgets it, and the walker re-derives it from spelling, fragile in
-the way the comment admits (it depends on `mount` differing from the query only in drive-letter
-case, and on the verbatim `?` rule). The fake resolvers in tests and the production `ShadowMap`
-can disagree about what `at_entry` means with nothing failing. Three types for one answer, one
-test-only. The stringly `reason` means status and journal can never branch on why something was
-blocked.
-
-Right shape. The source hunter: two methods matching the two questions, `root(&Path) ->
-RootRead` (`Read(p) | Blocked(reason)`) and `mount(original: &Path, read_here: &Path) ->
-Crossing` (`Stay | Cross(p) | Blocked(reason)`); the topology owner (`ShadowMap` in hodd-vss)
-answers `mount` directly from its mount-edge table, where the "is there an edge at exactly this
-folder" fact lives; `at_entry`, `depth` and `resolve_mount` go; `Outside` becomes an error from
-`root` only. Reach: `resolve.rs`, `source.rs`, hodd-vss `path` (`ShadowMap` gains an edge
-lookup), `worker.rs` `AnyResolver`. The VSS hunter: at minimum `Resolution::Blocked { mount,
-reason, at_entry: bool }` (or a depth) computed inside `resolve`, delete
-`ResolvedPath`/`resolve_path` (the test can convert), and have hodd-source's `Resolved::Blocked`
-carry `BlockReason` (behind a source-owned enum if hodd-source should not name a VSS type);
-better, invert ownership: define the resolver result type in hodd-source (it is the walker's
-contract: read here, do not descend, outside) and have `ShadowMap` produce it directly, so there
-is one type. Reach: `path.rs` resolve, `resolve.rs`, `tests/windows.rs`.
-
-(source, vss)
 
 ## DES-032 - Exclude rules: one file holds three concerns, and the rule set is assembled in several places
 
@@ -782,7 +734,7 @@ side effects. (source, binary-control)
 
 ## DES-033 - cfg-shaped types in hodd-source
 
-`Kind` has variants gated `cfg(any(windows, test))` and `cfg(not(windows))`; the `mode` constants are gated per OS; `Stat::blocked_mount` is gated. The type therefore
+`Kind` has variants gated `cfg(any(windows, test))` and `cfg(not(windows))`; the `mode` constants are gated per OS; `Stat::crossed_mount` is gated. The type therefore
 differs between the Linux test build, the Linux release build and the Windows build, and the
 `windows-msvc` clippy sweep sees a third variant of the match in `visit_stat`. Making the
 portable enums unconditional (the OS layer simply never produces some variants) removes most of
@@ -833,14 +785,13 @@ casing (`canonical_spelling`) and detects aliases by file-id chains (`check_alia
 `SnapshotSet::for_paths` takes `&[impl AsRef<Path>]`, re-encodes to UTF-16 and runs `parse`
 again on the worker thread, after the caller already parsed. `win/volume.rs::discover` opens
 each root no-follow, rejects reparse roots and remote drives, and derives (volume GUID, rel) from
-`GetFinalPathNameByHandleW`. `ShadowMap::resolve` parses every walker query again and re-selects
-the root by longest matching original on every call.
+`GetFinalPathNameByHandleW`. `ShadowMap::root` parses each root once more to look it up.
 
 Cost. Each layer has its own idea of the root: hodd-source's alias detection uses file ids,
 hodd-vss's uses handle-derived volume paths, the map uses textual originals; they agree only by
 convention. A root hodd-source canonicalised to one spelling and hodd-vss discovered under
 another produces a map whose `original` components do not match what the walker queries, and
-the symptom is `Resolution::Outside` ("treated as a bug") at run time. The reparse-root and
+the symptom is a root without a read path (an internal error) at run time. The reparse-root and
 remote-drive checks live only in the VSS path, so `vss = "off"` and `preferred` fallback runs
 never perform them (the link-root defect in `bugs-defect.md` is one consequence).
 
@@ -851,8 +802,8 @@ alias check, the reparse and remote checks, and the VSS planner all consume it;
 raw paths. The discovery code is Win32, not COM, so it belongs beside `hodd_vss::path` or in
 hodd-source, not in the requester. Caveat to keep: hodd-vss re-discovers inside the worker
 after COM setup, immediately before planning, which narrows the window for a namespace change;
-a single discovery plus the existing post-snapshot edge verification (`verify_edges`) and the
-root-at-mount check in `resolve` keeps that safety. If this is not taken, `for_paths` should at
+a single discovery plus the existing check of each root in the shadow (`verify_root`) keeps that
+safety. If this is not taken, `for_paths` should at
 least take `&[ParsedPath]` so the two crates cannot disagree on grammar. (vss)
 
 ## DES-040 - The VSS requester sequence is not testable off Windows, though everything around it is
@@ -860,7 +811,7 @@ least take `&[ParsedPath]` so the two crates cannot disagree on grammar. (vss)
 Planning (the `Topology` trait), retry and writer verdicts are portable and tested.
 `requester::steps` (InitializeForBackup, inventory, plan, StartSnapshotSet, AddToSnapshotSet,
 Prepare arming abort, status check, DoSnapshotSet arming deletion, status check, properties,
-edge verification) and `worker::complete` call COM directly. The parts with the most failure
+root verification) and `worker::complete` call COM directly. The parts with the most failure
 paths (which cleanup is armed at which step, what a timed-out Prepare leaves, whether a
 writer-verdict failure after DoSnapshotSet deletes the set) are exactly those with no tests that
 run. `tests/windows.rs` has one fault hook (`fail_after_prepare`), compiled behind a feature into
@@ -881,7 +832,7 @@ named for. The fault fires after `PrepareForBackup` and before `DoSnapshotSet`
 and that `err.cleanup.is_empty()` (AbortBackup returned success); it does not prove abort reached
 the writers and cannot detect a leaked shadow, since none can exist. Never exercised on Windows:
 failure after `DoSnapshotSet` (`Creation::Succeeded`: a Snapshot-phase writer verdict,
-`verify_edges`, `GetSnapshotProperties`, `BadTimestamp`, the `FinishCreate` budget), where
+`verify_root`, `GetSnapshotProperties`, `BadTimestamp`, the `FinishCreate` budget), where
 `delete_set` runs inside `attempt` teardown; unresolved creation after a timeout; and the retry
 loop's real teardown-then-retry, which needs a retryable injected error. The one hook covers the
 cheapest branch. If fault injection stays, it should fail at each step boundary (after Prepare,
@@ -914,13 +865,6 @@ crate-private; drop `raw_state`, `phase_is_creation` and the inline Inventory br
 Every `ShadowMap` component is serialized as a JSON array of `u16`. It is lossless and validated
 on deserialize, but makes the job file and `vss-test` output unreadable. A WTF-8 or
 escaped-string encoding of each component would be equally lossless. (vss)
-
-## DES-043 - edge_spellings is a second traversal twinned with resolve
-
-`edge_spellings` re-implements `resolve`'s root selection and prefix walk to recover the operator
-spelling of a mount for one warning message, a second traversal that must stay in lockstep with
-`resolve` (its own comment says so). Recording the operator spelling on the edge during planning
-(the planner walks from roots and knows it) removes the twin. (vss)
 
 ## DES-044 - Retry bookkeeping rides on every hodd-vss Error
 

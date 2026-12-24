@@ -5,7 +5,7 @@ pub mod seams;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -14,7 +14,7 @@ use hodd_repo::{
     SnapshotOptions, SourceStage,
     repofile::{SnapshotFile, SnapshotId, SnapshotSummary},
 };
-use hodd_source::{LiveResolver, NoteSink, Resolved, Resolver, ShadowSource, WalkNoteKind};
+use hodd_source::{LiveResolver, NoteSink, Resolver, ShadowSource, WalkNoteKind};
 
 use crate::exit::Exit;
 use crate::protocol::{Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
@@ -140,10 +140,17 @@ enum AnyResolver {
 }
 
 impl Resolver for AnyResolver {
-    fn resolve(&self, original: &std::path::Path) -> Resolved {
+    fn root(&self, original: &Path) -> Option<PathBuf> {
         match self {
-            Self::Live(r) => r.resolve(original),
-            Self::Shadow(m) => Resolver::resolve(m, original),
+            Self::Live(r) => r.root(original),
+            Self::Shadow(m) => Resolver::root(m, original),
+        }
+    }
+
+    fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Live(r) => r.mounted_volume(target),
+            Self::Shadow(m) => Resolver::mounted_volume(m, target),
         }
     }
 }

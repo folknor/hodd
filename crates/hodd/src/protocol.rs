@@ -241,8 +241,8 @@ pub struct Job {
 impl Job {
     /// The cross-field rule neither field's own decoding can check: a shadow map must
     /// register exactly the job's roots, same spelling, same order, none missing or extra.
-    /// `ShadowMap::resolve` picks the longest registered root, so a map built for another
-    /// list could read a job root through another root's volume instead of refusing it.
+    /// `ShadowMap::root` knows no other path, so a map built for another list fails the job
+    /// here rather than root by root during the walk.
     pub fn check_resolver_roots(&self) -> Result<(), String> {
         let ResolverSpec::Shadow { map } = &self.resolver else {
             return Ok(());
@@ -789,9 +789,8 @@ pub(crate) mod strict_tests {
             "map": {
                 "roots": [{ "drive": 67, "original": [[68]], "volume": 0, "rel": [] }],
                 "volumes": [{
-                    "name": [86],
+                    "name": volume_name(),
                     "device": shadow_device(),
-                    "mounts": [{ "folder": [[109]], "child": 0, "state": "Crossable" }],
                 }],
             },
         });
@@ -804,6 +803,12 @@ pub(crate) mod strict_tests {
             hodd_vss::path::SHADOW_DEVICE_NAMESPACE
         );
         device.encode_utf16().collect()
+    }
+
+    fn volume_name() -> Vec<u16> {
+        r"\\?\Volume{11111111-0000-0000-0000-000000000000}\"
+            .encode_utf16()
+            .collect()
     }
 
     fn wide(paths: &[&str]) -> Vec<Vec<u16>> {
@@ -837,8 +842,7 @@ pub(crate) mod strict_tests {
         value["resolver"] = serde_json::json!({
             "kind": "shadow",
             "map": { "roots": [{ "drive": 67, "original": [], "volume": 0, "rel": [] }],
-                     "volumes": [{ "name": [86], "device": shadow_device(),
-                                   "mounts": [] }] },
+                     "volumes": [{ "name": volume_name(), "device": shadow_device() }] },
         });
         let shadow: Job = serde_json::from_value(value)?;
         assert!(shadow.check_resolver_roots().is_err());

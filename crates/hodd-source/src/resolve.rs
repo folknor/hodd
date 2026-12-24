@@ -1,54 +1,37 @@
-//! Where an original path is read from.
+//! Where roots and mounted volumes are read from.
 
 use std::path::{Path, PathBuf};
 
-use hodd_vss::path::{Resolution, ShadowMap, walker_depth};
+use hodd_vss::path::ShadowMap;
 
-/// The answer of a [`Resolver`] for one original directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolved {
-    /// Read the directory from this path.
-    Read(PathBuf),
-    /// Must not be read (VSS mount policy, skipped volume): record it as an empty
-    /// directory and do not descend. `reason` is for status. `at_entry` says the block sits
-    /// at the queried path itself rather than at an ancestor: a mount point the walker
-    /// reached below a blocked ancestor got there because that ancestor is an ordinary
-    /// directory in the snapshot, so the ancestor's block does not apply to it.
-    Blocked { reason: String, at_entry: bool },
-    /// Not under any source root. Cannot happen for paths under a root; treated as a bug.
-    Outside,
-}
-
-/// Maps original paths (`C:\...`) to the path they are read from.
+/// Answers the two questions the walk has about read paths. Everything else is read where
+/// its parent directory led.
 pub trait Resolver: Send + Sync + std::fmt::Debug + 'static {
-    fn resolve(&self, original: &Path) -> Resolved;
-}
+    /// The path a root (`C:\...`) is read from. `None` for a path that is not one of the
+    /// resolver's roots, which the walk treats as a bug.
+    fn root(&self, original: &Path) -> Option<PathBuf>;
 
-/// An unchanged read path has no mount mapping, and neither does a mount point under an
-/// ancestor whose block does not reach it (see [`Resolved::Blocked`]). A redirected path
-/// comes from the resolver's topology, never from the reparse point's link target.
-#[cfg(any(windows, test))]
-pub(crate) fn resolve_mount(resolved: Resolved, read: &Path) -> Option<Resolved> {
-    match &resolved {
-        Resolved::Read(mapped) if mapped == read => None,
-        Resolved::Blocked {
-            at_entry: false, ..
-        } => None,
-        _ => Some(resolved),
-    }
+    /// The root directory to read a mounted volume from, given the target of a volume mount
+    /// point the walk met (`\\?\Volume{g}\`). `None` leaves the mount a link.
+    ///
+    /// Every volume has one such path, and every path read on the volume starts with it:
+    /// the walk uses that to notice a volume it is already reading.
+    fn mounted_volume(&self, target: &Path) -> Option<PathBuf>;
 }
 
 /// Live reads (including `vss = "preferred"` fallback): the original path itself, `\\?\`
-/// prefixed on Windows so long paths work.
+/// prefixed on Windows so long paths work. Volume mounts are not crossed.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveResolver;
 
 impl Resolver for LiveResolver {
-    fn resolve(&self, original: &Path) -> Resolved {
-        // Every original the walker asks about is a `Roots` root (drive-absolute on
-        // Windows) or one joined with enumerated names, so a path that is not drive-absolute
-        // is under no root: the walker reports `Outside` as an internal error.
-        verbatim(original).map_or(Resolved::Outside, Resolved::Read)
+    fn root(&self, original: &Path) -> Option<PathBuf> {
+        // `Roots` admits only drive-absolute paths on Windows.
+        verbatim(original)
+    }
+
+    fn mounted_volume(&self, _: &Path) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -62,12 +45,7 @@ impl Resolver for LiveResolver {
 fn verbatim(original: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-        let wide: Vec<u16> = original.as_os_str().encode_wide().collect();
-        let wide = hodd_vss::path::verbatim_disk_path(&wide)?;
-        Some(PathBuf::from(OsString::from_wide(&wide)))
+        hodd_vss::path::verbatim_disk_path(&to_wide(original)).map(|wide| from_wide(&wide))
     }
     #[cfg(not(windows))]
     {
@@ -77,27 +55,12 @@ fn verbatim(original: &Path) -> Option<PathBuf> {
 
 /// Reads through the VSS shadow devices recorded in the snapshot map.
 impl Resolver for ShadowMap {
-    fn resolve(&self, original: &Path) -> Resolved {
-        let wide = to_wide(original);
-        match ShadowMap::resolve(self, &wide) {
-            Ok(Resolution::Shadow(p)) => Resolved::Read(from_wide(&p)),
-            Ok(Resolution::Blocked { mount, reason }) => Resolved::Blocked {
-                reason: format!("{reason} at {}", from_wide(&mount).display()),
-                // `mount` is the original spelled from the registered root plus the
-                // consumed names, so it can differ from `original` in drive-letter case
-                // only; equal depth, counted by the split `resolve` itself used, means the
-                // block sits at `original` itself.
-                at_entry: walker_depth(&mount).is_some()
-                    && walker_depth(&mount) == walker_depth(&wide),
-            },
-            Ok(Resolution::Outside) => Resolved::Outside,
-            // A path the map cannot parse names no edge, so it is no evidence of a block at
-            // a mount point: it falls back to a link there, and a root still fails on it.
-            Err(e) => Resolved::Blocked {
-                reason: format!("path not resolvable: {e}"),
-                at_entry: false,
-            },
-        }
+    fn root(&self, original: &Path) -> Option<PathBuf> {
+        ShadowMap::root(self, &to_wide(original)).map(|read| from_wide(&read))
+    }
+
+    fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
+        ShadowMap::mounted_volume(self, &to_wide(target)).map(from_wide)
     }
 }
 
@@ -137,74 +100,31 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn live_resolver_is_identity_off_windows() {
-        assert_eq!(
-            LiveResolver.resolve(Path::new("/a/b")),
-            Resolved::Read("/a/b".into())
-        );
+        assert_eq!(LiveResolver.root(Path::new("/a/b")), Some("/a/b".into()));
     }
 
     #[cfg(windows)]
     #[test]
     fn live_resolver_adds_verbatim_disk_prefix() {
         let original = Path::new(r"D:\Data\name. ");
-        let Resolved::Read(read) = LiveResolver.resolve(original) else {
-            panic!("drive-absolute path must resolve");
-        };
+        let read = LiveResolver
+            .root(original)
+            .expect("a drive-absolute path is read");
         let plain: Vec<u16> = r"D:\Data\name. ".encode_utf16().collect();
         let verbatim = hodd_vss::path::verbatim_disk_path(&plain).expect("a disk path");
         let expected = String::from_utf16(&verbatim).expect("valid UTF-16");
         assert_eq!(read.as_os_str(), std::ffi::OsStr::new(&expected));
-        assert_eq!(
-            LiveResolver.resolve(Path::new(r"D:relative")),
-            Resolved::Outside
-        );
+        assert_eq!(LiveResolver.root(Path::new(r"D:relative")), None);
     }
 
-    /// A blocked edge at `C:\Data\M` blocks `M` itself, but a path below it (reached only
-    /// because `M` is an ordinary directory in the snapshot) is not blocked at its own entry.
+    /// The target the reparse parser reports for a volume mount is what the map looks up.
     #[test]
-    fn shadow_map_block_is_at_the_edge_only() -> anyhow::Result<()> {
-        let map = map(&serde_json::json!({"Blocked": "MountChanged"}))?;
-        assert!(matches!(
-            Resolver::resolve(&map, Path::new(r"c:\Data\M")),
-            Resolved::Blocked { at_entry: true, .. }
-        ));
-        assert!(matches!(
-            Resolver::resolve(&map, Path::new(r"C:\Data\M\J")),
-            Resolved::Blocked {
-                at_entry: false,
-                ..
-            }
-        ));
-        // Not under the edge: read from the parent shadow, the odd name kept.
-        assert_eq!(
-            Resolver::resolve(&map, Path::new(r"C:\Data\odd.\J")),
-            Resolved::Read(from_wide(&w(&format!(r"{}Data\odd.\J", device(1)))))
-        );
-        // A refused path names no edge.
-        assert!(matches!(
-            Resolver::resolve(&map, Path::new(r"C:\Data\..\J")),
-            Resolved::Blocked {
-                at_entry: false,
-                ..
-            }
-        ));
-        Ok(())
-    }
-
-    fn device(n: u32) -> String {
-        format!(r"{SHADOW_DEVICE_NAMESPACE}HarddiskVolumeShadowCopy{n}\")
-    }
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
-    }
-
-    /// Root `C:\Data` on volume 0, with an edge at `Data\<folder>` to volume 1 in `state`.
-    fn map_with(folder: &[&str], state: &serde_json::Value) -> anyhow::Result<ShadowMap> {
-        let mut edge = vec![w("Data")];
-        edge.extend(folder.iter().map(|c| w(c)));
-        Ok(serde_json::from_value(serde_json::json!({
+    fn a_parsed_volume_mount_finds_its_captured_volume() -> anyhow::Result<()> {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let device = |n| format!(r"{SHADOW_DEVICE_NAMESPACE}HarddiskVolumeShadowCopy{n}\");
+        let nt = |n| format!(r"\??\Volume{{{n}1111111-0000-0000-0000-00000000000a}}\");
+        let volume = |n| hodd_vss::path::win32_link_target(&w(&nt(n)));
+        let map: ShadowMap = serde_json::from_value(serde_json::json!({
             "roots": [{
                 "drive": u16::from(b'C'),
                 "original": [w("Data")],
@@ -212,42 +132,38 @@ mod tests {
                 "rel": [w("Data")],
             }],
             "volumes": [
-                {
-                    "name": w("volume1"),
-                    "device": w(&device(1)),
-                    "mounts": [{
-                        "folder": edge,
-                        "child": 1,
-                        "state": state,
-                    }],
-                },
-                {
-                    "name": w("volume2"),
-                    "device": w(&device(2)),
-                    "mounts": [],
-                },
+                { "name": volume(1), "device": w(&device(1)) },
+                { "name": volume(2), "device": w(&device(2)) },
             ],
-        }))?)
-    }
-
-    fn map(state: &serde_json::Value) -> anyhow::Result<ShadowMap> {
-        map_with(&["M"], state)
-    }
-
-    /// A planned mount below a name the root grammar refuses is crossed into its volume.
-    #[test]
-    fn mount_below_an_odd_name_is_crossed() -> anyhow::Result<()> {
-        let map = map_with(&["odd.", "M"], &serde_json::json!("Crossable"))?;
+        }))?;
         assert_eq!(
-            Resolver::resolve(&map, Path::new(r"C:\Data\odd.\M\x")),
-            Resolved::Read(from_wide(&w(&format!("{}x", device(2)))))
+            Resolver::root(&map, Path::new(r"C:\Data")),
+            Some(from_wide(&w(&format!("{}Data", device(1)))))
         );
-        Ok(())
-    }
+        assert_eq!(Resolver::root(&map, Path::new(r"C:\Data\x")), None);
 
-    #[test]
-    fn empty_shadow_map_is_outside() {
-        let m = ShadowMap::default();
-        assert_eq!(Resolver::resolve(&m, Path::new(r"C:\x")), Resolved::Outside);
+        for (n, expected) in [(2, Some(device(2))), (3, None)] {
+            // A mount-point reparse buffer: tag, data length, reserved, then the substitute
+            // name's offset and length, the print name's, and the substitute name.
+            let name: Vec<u8> = w(&nt(n).to_uppercase())
+                .iter()
+                .flat_map(|c| c.to_le_bytes())
+                .collect();
+            let len = u16::try_from(name.len())?;
+            let mut buf = hodd_vss::path::IO_REPARSE_TAG_MOUNT_POINT
+                .to_le_bytes()
+                .to_vec();
+            for field in [len + 8, 0, 0, len, len, 0] {
+                buf.extend_from_slice(&field.to_le_bytes());
+            }
+            buf.extend_from_slice(&name);
+            let link = crate::reparse::parse_link(&buf).expect("a mount point");
+            assert!(link.is_volume_mount);
+            assert_eq!(
+                Resolver::mounted_volume(&map, &from_wide(&link.target)),
+                expected.map(|device| from_wide(&w(&device)))
+            );
+        }
+        Ok(())
     }
 }

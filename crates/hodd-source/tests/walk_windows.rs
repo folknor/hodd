@@ -16,8 +16,8 @@ use anyhow::{Context, ensure};
 use hodd_repo::{ReadSource, ReadSourceEntry, ReadSourceOpen};
 use hodd_source::{
     BackupFile, CREATION_TIME, EXTENDED_ATTRIBUTES, ExcludeRules, ExcludeSet, FILE_ATTRIBUTES,
-    LiveResolver, NoteSink, Resolved, Resolver, RootError, Roots, SECURITY_DESCRIPTOR,
-    ShadowSource, WalkNoteKind, canonical_roots, check_aliases,
+    LiveResolver, NoteSink, Resolver, RootError, Roots, SECURITY_DESCRIPTOR, ShadowSource,
+    WalkNoteKind, canonical_roots, check_aliases,
 };
 use hodd_test_fixture::TestDir;
 use hodd_vss::{OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
@@ -100,6 +100,23 @@ fn junction(parent: &Path) -> anyhow::Result<()> {
         .current_dir(parent)
         .output()?;
     ensure!(output.status.success(), "mklink /j failed: {output:?}");
+    Ok(())
+}
+
+/// No volume has this GUID, so nothing but the test resolver can answer for it.
+const MOUNTED: &str = r"\\?\Volume{5ca1ab1e-0000-4000-8000-000000000001}\";
+
+/// Makes `Mount` a mount point whose target is the volume [`MOUNTED`]. This assumes that
+/// `mklink /j` accepts a volume that does not exist and stores its name unchanged, which
+/// Microsoft does not document, so the stored target is checked.
+fn volume_mount(parent: &Path) -> anyhow::Result<()> {
+    let output = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/j", "Mount", MOUNTED])
+        .current_dir(parent)
+        .output()?;
+    ensure!(output.status.success(), "mklink /j failed: {output:?}");
+    let stored = fs::read_link(parent.join("Mount"))?;
+    ensure!(stored == Path::new(MOUNTED), "mklink /j stored {stored:?}");
     Ok(())
 }
 
@@ -233,8 +250,8 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     };
     assert_eq!(label.file_name(), Some(OsStr::new("WalkRoot")));
     assert_eq!(
-        LiveResolver.resolve(label),
-        Resolved::Read(PathBuf::from(format!(r"\\?\{}", label.display())))
+        LiveResolver.root(label),
+        Some(PathBuf::from(format!(r"\\?\{}", label.display())))
     );
     let rules = ExcludeRules {
         if_present: vec![".nobackup".into()],
@@ -391,10 +408,10 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
     fs::write(target.join("Probe"), b"content")?;
     fs::write(target.join("Probe:first"), b"1")?;
     fs::write(target.join("Probe:second"), b"22")?;
-    junction(root)?;
+    volume_mount(root)?;
     for (path, name, bytes) in [
         (&target, "of-target", &b"333"[..]),
-        (&root.join("Junction"), "of-junction", b"4444"),
+        (&root.join("Mount"), "of-mount", b"4444"),
     ] {
         let mut stream = path.clone().into_os_string();
         stream.push(format!(":{name}"));
@@ -409,10 +426,10 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
 
     let roots = roots(&[root.to_owned()])?;
     let label = roots.as_paths()[0].clone();
-    let (target, edge) = (label.join("Target"), label.join("Junction"));
+    let (target, mount) = (label.join("Target"), label.join("Mount"));
     let rules = ExcludeRules::default();
     let of_target = "`of-target` (3 bytes)";
-    let of_junction = "`of-junction` (4 bytes)";
+    let of_mount = "`of-mount` (4 bytes)";
     let of_probe = "`first` (1 bytes), `second` (2 bytes)";
     let expected = |notes: &[(&PathBuf, String)]| {
         notes
@@ -429,17 +446,13 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
     assert_eq!(
         stream_notes(&notes),
         expected(&[
-            (&edge, of_junction.into()),
+            (&mount, of_mount.into()),
             (&target, of_target.into()),
             (&target.join("Probe"), of_probe.into()),
         ])
     );
 
-    let mapping = MountMapping {
-        edge: edge.clone(),
-        resolution: LiveResolver.resolve(&target),
-    };
-    let (_, notes) = collect(roots.clone(), mapping, &rules)?;
+    let (_, notes) = collect(roots.clone(), Mounted(live(&target)?), &rules)?;
     let notes = notes
         .0
         .lock()
@@ -447,9 +460,9 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
     assert_eq!(
         stream_notes(&notes),
         expected(&[
-            (&edge, format!("mounted directory: {of_target}")),
-            (&edge, of_junction.into()),
-            (&edge.join("Probe"), of_probe.into()),
+            (&mount, format!("mounted directory: {of_target}")),
+            (&mount, of_mount.into()),
+            (&mount.join("Probe"), of_probe.into()),
             (&target, of_target.into()),
             (&target.join("Probe"), of_probe.into()),
         ])
@@ -666,15 +679,15 @@ fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
         others: OtherWriters::Warn,
     });
     let set = SnapshotSet::for_paths(&[root], &options, None)?;
-    let Resolved::Read(root_shadow) = Resolver::resolve(set.map(), root) else {
-        anyhow::bail!("fixture root did not resolve into a shadow");
+    let root_shadow = Resolver::root(set.map(), root).context("no shadow for the fixture root")?;
+    // Mount points are read in the shadow, as the walk meets them.
+    let mounted = |folder: &Path| -> anyhow::Result<PathBuf> {
+        let target = fs::read_link(folder)?;
+        Resolver::mounted_volume(set.map(), &target)
+            .with_context(|| format!("{} is not captured", target.display()))
     };
-    let Resolved::Read(first_shadow) = Resolver::resolve(set.map(), &first) else {
-        anyhow::bail!("first mount did not resolve into a shadow");
-    };
-    let Resolved::Read(second_shadow) = Resolver::resolve(set.map(), &second) else {
-        anyhow::bail!("second mount did not resolve into a shadow");
-    };
+    let first_shadow = mounted(&root_shadow.join("v1"))?;
+    let second_shadow = mounted(&first_shadow.join("v2"))?;
     assert_ne!(first_shadow, second_shadow);
     for device in [&first_shadow, &second_shadow] {
         assert!(
@@ -716,109 +729,90 @@ fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
     }
 }
 
+/// Live reads, with the volume [`MOUNTED`] read from a directory.
 #[derive(Debug)]
-struct MountMapping {
-    edge: PathBuf,
-    resolution: Resolved,
-}
+struct Mounted(PathBuf);
 
-impl Resolver for MountMapping {
-    fn resolve(&self, original: &Path) -> Resolved {
-        if original == self.edge {
-            self.resolution.clone()
-        } else {
-            LiveResolver.resolve(original)
-        }
+impl Resolver for Mounted {
+    fn root(&self, original: &Path) -> Option<PathBuf> {
+        LiveResolver.root(original)
+    }
+
+    fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
+        (target == Path::new(MOUNTED)).then(|| self.0.clone())
     }
 }
 
+fn live(path: &Path) -> anyhow::Result<PathBuf> {
+    LiveResolver.root(path).context("not a drive path")
+}
+
+/// A mount point NTFS stored, crossed by its target and otherwise left a link. The mount
+/// folder supplies the metadata either way.
 #[test]
-fn mapped_and_blocked_junction_use_the_entry_metadata() -> anyhow::Result<()> {
+fn volume_mounts_are_crossed_by_target_and_junctions_are_not() -> anyhow::Result<()> {
     let fixture = TestDir::new()?;
     let root = fixture.path();
-    fs::create_dir(root.join("Target"))?;
-    fs::write(root.join("Target/Probe"), b"mount content")?;
-    junction(root)?;
+    // Outside the root, as another volume would be.
+    let volume = root.join("Volume");
+    fs::create_dir(&volume)?;
+    fs::write(volume.join("Probe"), b"mount content")?;
+    let source = root.join("Source");
+    fs::create_dir_all(source.join("Target"))?;
+    fs::write(source.join("Target/Probe"), b"junction content")?;
+    junction(&source)?;
+    volume_mount(&source)?;
 
-    let roots = roots(&[root.to_owned()])?;
+    let roots = roots(&[source])?;
     let label = &roots.as_paths()[0];
-    let edge = label.join("Junction");
-    let target = label.join("Target");
-    let probe = edge.join("Probe");
+    let (mount, link) = (label.join("Mount"), label.join("Junction"));
     let rules = ExcludeRules::default();
-    let (live, _) = collect(roots.clone(), LiveResolver, &rules)?;
-    let link = live
-        .iter()
-        .find(|entry| entry.path == edge)
-        .context("missing junction")?;
-    let target_entry = live
-        .iter()
-        .find(|entry| entry.path == target)
-        .context("missing target")?;
-    assert!(link.node.is_symlink());
-    assert_ne!(link.node.meta.inode, target_entry.node.meta.inode);
+    let (uncrossed, _) = collect(roots.clone(), LiveResolver, &rules)?;
+    let find = |entries: &[Entry], path: &Path| entries.iter().position(|entry| entry.path == path);
+    let as_link = &uncrossed[find(&uncrossed, &mount).context("missing mount")?];
+    assert_eq!(
+        as_link.node.node_type.to_link().as_deref(),
+        Some(Path::new(MOUNTED))
+    );
 
-    // A real NTFS junction exercises the mount-point tag. This test resolver
-    // supplies the same redirect or at-entry block that a shadow map can return.
-    for (resolution, crosses) in [
-        (LiveResolver.resolve(&target), true),
-        (
-            Resolved::Blocked {
-                reason: "fixture block".into(),
-                at_entry: true,
-            },
-            false,
-        ),
-    ] {
-        let mapping = MountMapping {
-            edge: edge.clone(),
-            resolution,
-        };
-        let (entries, notes) = collect(roots.clone(), mapping, &rules)?;
-        let entry = entries
-            .iter()
-            .find(|entry| entry.path == edge)
-            .context("missing mount entry")?;
-        assert!(entry.node.is_dir());
-        assert_eq!(entry.node.meta.inode, link.node.meta.inode);
-        assert_eq!(entry.node.meta.device_id, link.node.meta.device_id);
-        assert_eq!(entry.node.meta.mtime, link.node.meta.mtime);
-        assert_eq!(
-            entry
-                .node
-                .generic_attributes
-                .get(CREATION_TIME)
-                .map(|v| v.get()),
-            link.node
-                .generic_attributes
-                .get(CREATION_TIME)
-                .map(|v| v.get())
-        );
-        assert_eq!(attributes(entry)? & FILE_ATTRIBUTE_REPARSE_POINT, 0);
-        let child = entries.iter().find(|entry| entry.path == probe);
-        if crosses {
-            assert_eq!(
-                read(child.context("missing mapped child")?)?,
-                b"mount content"
-            );
+    for crosses in [true, false] {
+        let (entries, notes) = if crosses {
+            collect(roots.clone(), Mounted(live(&volume)?), &rules)?
         } else {
-            assert!(child.is_none());
+            collect(roots.clone(), LiveResolver, &rules)?
+        };
+        let entry = &entries[find(&entries, &mount).context("missing mount")?];
+        assert_eq!(entry.node.is_dir(), crosses);
+        assert_eq!(entry.node.meta.inode, as_link.node.meta.inode);
+        assert_eq!(entry.node.meta.device_id, as_link.node.meta.device_id);
+        assert_eq!(entry.node.meta.mtime, as_link.node.meta.mtime);
+        let probe = find(&entries, &mount.join("Probe"));
+        if crosses {
+            assert_eq!(attributes(entry)? & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+            let probe = probe.context("missing mounted child")?;
+            assert_eq!(read(&entries[probe])?, b"mount content");
+        } else {
+            assert!(probe.is_none());
         }
+        let junction = &entries[find(&entries, &link).context("missing junction")?];
+        assert!(junction.node.is_symlink());
+        assert!(find(&entries, &link.join("Probe")).is_none());
 
         let notes = notes
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let blocks = notes
+        let warned = notes
             .iter()
             .filter(|(kind, _, _)| *kind == WalkNoteKind::BlockedMount)
-            .map(|(_, path, detail)| (path.as_deref(), detail.as_str()))
+            .map(|(_, path, _)| path.as_deref())
             .collect::<Vec<_>>();
-        if crosses {
-            assert!(blocks.is_empty(), "{blocks:?}");
+        let expected: &[_] = if crosses {
+            &[]
         } else {
-            assert_eq!(blocks, [(Some(edge.as_path()), "not read (fixture block)")]);
-        }
+            &[Some(mount.as_path())]
+        };
+        assert_eq!(warned, expected);
     }
     Ok(())
 }

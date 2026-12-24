@@ -12,11 +12,13 @@
 //! - Keep the original path for backup identity. Multiple aliases can reach the same shadow path.
 //!   Before returning a set, the requester checks each root's shadow path for reparse points
 //!   and requires its filesystem file ID to match the one read during discovery.
-//! - Never fall back to the live path. A [`path::Resolution::Blocked`] root is unreadable.
-//!   At a blocked mount edge, classify the entry in the parent shadow without following it.
-//!   An ordinary directory there stays on the parent shadow.
-//! - Reparse points other than the verified mount edges the map crosses itself are stored as
-//!   links and never followed in the shadow.
+//! - Read roots from [`path::ShadowMap::root`] and never fall back to the live path.
+//! - At a volume mount point in the shadow, ask [`path::ShadowMap::mounted_volume`] for the
+//!   volume its target names and continue there. Mounts can form a cycle, so do not enter a
+//!   volume again below itself. A volume that is not in the map was not captured.
+//! - Junctions and symbolic links are stored as links and never followed in the shadow. An ordinary
+//!   directory is read where its parent led, also at a folder that was a mount when the set
+//!   was planned.
 //! - Shadow device paths expire with the set: signal [`SnapshotSet::complete`] only after the
 //!   backup is committed to its destination.
 //! - Opening directories through the shadow needs `FILE_FLAG_BACKUP_SEMANTICS`; bypassing file
@@ -46,7 +48,6 @@ pub mod fault;
 mod win;
 
 pub use error::{CleanupIssue, Error, ErrorKind, HResult};
-pub use path::BlockReason;
 pub use types::*;
 pub use writer::{OtherWriters, WriterFinding, WriterPolicy, WriterSelector};
 

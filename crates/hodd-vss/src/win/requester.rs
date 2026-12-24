@@ -47,7 +47,7 @@ pub(crate) fn create(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
     #[cfg(all(test, feature = "fault-injection"))] mut after_snapshot: AfterSnapshot<'_>,
 ) -> Result<(Session, Created), Error> {
     let sources = roots
@@ -76,7 +76,6 @@ pub(crate) fn create(
         },
     )?;
     let (session, mut created) = retried.value;
-    warnings.append(&mut created.warnings);
     created.warnings = warnings;
     created.attempts = retried.attempts;
     created.prior_failures = retried.prior;
@@ -292,9 +291,7 @@ fn steps(
     for (source, root) in sources.iter().zip(&plan.roots) {
         volume::verify_root(source, &devices[root.volume], budget)?;
     }
-    let mut map = ShadowMap::from_plan(&plan, |i| std::mem::take(&mut devices[i]));
-    let mut warnings = Vec::new();
-    volume::verify_edges(&mut map, &mut warnings, budget)?;
+    let map = ShadowMap::from_plan(&plan, |i| std::mem::take(&mut devices[i]));
 
     let unverified = crate::writer::warned_instances(&writer_warnings);
     // A failed phase leaves even writers first seen in the other phase unverified.
@@ -304,7 +301,6 @@ fn steps(
     for w in &mut writers {
         w.consistency_unverified = unavailable || unverified.contains(&w.identity.instance_id);
     }
-    // Keep the final deadline checkpoint even when there were no mount edges to verify.
     budget.check("FinishCreate")?;
     Ok(Created {
         set_id: guid(&session.set_id),
@@ -313,7 +309,7 @@ fn steps(
         inventory,
         writers,
         writer_warnings,
-        warnings,
+        warnings: Vec::new(),
         attempts: 1,
         prior_failures: Vec::new(),
     })
@@ -354,7 +350,7 @@ pub(crate) fn snapshot_properties(
     if device.last() != Some(&(b'\\' as u16)) {
         device.push(u16::from(b'\\'));
     }
-    // Refused before `verify_edges` opens anything assembled from it: the walker and its
+    // Refused before `verify_root` opens anything assembled from it: the walker and its
     // ancestor check recognise shadow reads by exactly this shape.
     if !crate::path::is_shadow_device(&device) {
         return Err(ErrorKind::BadDevice {

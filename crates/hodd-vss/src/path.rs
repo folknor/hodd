@@ -2,16 +2,14 @@
 //!
 //! Everything works on UTF-16 code units (`&[u16]`) so ill-formed names round-trip.
 //!
-//! This module is hodd's one Windows path grammar: the root grammar (`parse`), the lenient
-//! walker split, drive and verbatim helpers (both directions, the DOS spelling of a
-//! verbatim UNC path included), NT and volume-GUID names, the shadow device shape. It stays
+//! This module is hodd's one Windows path grammar: the root grammar (`parse`), drive and
+//! verbatim helpers (both directions, the DOS spelling of a verbatim UNC path included),
+//! NT and volume-GUID names, the shadow device shape. It stays
 //! in this crate rather than a separate path crate: hodd-source needs `ShadowMap` from here
 //! in any case, so a split would not drop that dependency. The one other place that spells
 //! a verbatim prefix is hodd-repo's write-through rename (`durable.rs`), which cannot depend
 //! on this crate: it classifies the destination with std's prefix parser and only emits the
 //! prefix, with no component grammar of its own. Source-root parsing refuses UNC.
-
-use std::fmt;
 
 pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
@@ -298,16 +296,19 @@ fn volume_name_len(p: &[u16], prefix: &[u16]) -> Option<usize> {
     (valid_guid && p.get(open + GUID_LEN) == Some(&u16::from(b'}'))).then_some(open + GUID_LEN + 1)
 }
 
+/// `prefix` + `Volume{GUID}` when `p` is that with zero or one final separator, which is left
+/// off.
+fn volume_root<'a>(p: &'a [u16], prefix: &[u16]) -> Option<&'a [u16]> {
+    let (name, rest) = p.split_at(volume_name_len(p, prefix)?);
+    (rest.is_empty() || rest == [BACKSLASH]).then_some(name)
+}
+
 /// Whether a mount point's substitute name is a volume root in the NT namespace
 /// (`\??\Volume{GUID}` with zero or one final separator), the target of a volume mount
 /// folder rather than of a directory junction.
 #[must_use]
 pub fn is_nt_volume_root(name: &[u16]) -> bool {
-    volume_name_len(name, NT_PREFIX).is_some_and(|end| match &name[end..] {
-        [] => true,
-        [c] => *c == BACKSLASH,
-        _ => false,
-    })
+    volume_root(name, NT_PREFIX).is_some()
 }
 
 const GLOBALROOT_DEVICE: &str = r"GLOBALROOT\Device\";
@@ -316,9 +317,8 @@ const GLOBALROOT_DEVICE: &str = r"GLOBALROOT\Device\";
 /// name and one separator follow.
 pub const SHADOW_DEVICE_NAMESPACE: &str = r"\\?\GLOBALROOT\Device\";
 
-/// A component the shadow map may store or compare: non-empty, not `.` or `..`, and free
-/// of separators, colons and NUL, so the component the mapper compares is the one the OS
-/// opens.
+/// A component the shadow map may store: non-empty, not `.` or `..`, and free of
+/// separators, colons and NUL, so the stored component is the one the OS opens.
 fn is_map_component(c: &[u16]) -> bool {
     !c.is_empty()
         && c != [DOT]
@@ -378,57 +378,6 @@ pub fn classify_shadow_path(path: &[u16]) -> ShadowPath {
         return ShadowPath::Malformed;
     }
     ShadowPath::Shadow { device_len }
-}
-
-/// The lenient split [`ShadowMap::resolve`] applies to walker paths: drive-absolute (or
-/// verbatim drive-absolute), separator-split, components kept literal. Names the walker
-/// enumerated may be anything NTFS stores (`aux.c`, `odd.`, a trailing space), since a
-/// shadow read goes through `GLOBALROOT` and never through Win32 name parsing; only what
-/// would change the component boundaries is refused. One trailing separator is accepted.
-fn split_walker_path(p: &[u16]) -> Result<(u16, Vec<Vec<u16>>), PathError> {
-    let rest = p.strip_prefix(VERBATIM_PREFIX).unwrap_or(p);
-    if !is_drive_absolute(rest) {
-        // The strict grammar names why.
-        return parse(p).and(Err(PathError::Relative));
-    }
-    let drive = ascii_upper(rest[0]);
-    let tail = &rest[3..];
-    let mut components = Vec::new();
-    if !tail.is_empty() {
-        let parts: Vec<&[u16]> = tail.split(|&c| c == BACKSLASH).collect();
-        let last = parts.len() - 1;
-        for (i, part) in parts.into_iter().enumerate() {
-            if part.is_empty() {
-                if i == last && i > 0 {
-                    break;
-                }
-                return Err(PathError::EmptyComponent);
-            }
-            if part == [DOT] || part == [DOT, DOT] {
-                return Err(PathError::DotComponent);
-            }
-            if part.contains(&0) {
-                return Err(PathError::Nul);
-            }
-            if part.contains(&SLASH) {
-                return Err(PathError::ForwardSlash);
-            }
-            if part.contains(&COLON) {
-                return Err(PathError::Stream);
-            }
-            components.push(part.to_vec());
-        }
-    }
-    Ok((drive, components))
-}
-
-/// The number of components below the drive root of a walker path as
-/// [`ShadowMap::resolve`] splits it (`C:\` is 0), or `None` where it refuses the path.
-#[must_use]
-pub fn walker_depth(p: &[u16]) -> Option<usize> {
-    split_walker_path(p)
-        .ok()
-        .map(|(_, components)| components.len())
 }
 
 /// Parses a caller-supplied source root.
@@ -494,8 +443,8 @@ pub fn parse(p: &[u16]) -> Result<ParsedPath, PathError> {
 // Win32 also recognizes CONIN$/CONOUT$ and superscript COM/LPT digits as DOS devices. We do
 // not reject them: source opens use `\\?\` and shadow results use `\\?\GLOBALROOT`, which
 // bypass Win32's DOS-device path parsing. The same holds for the names in this list, which
-// is why only configured paths are refused for them: walker paths reach the shadow map
-// through `split_walker_path`, which keeps them.
+// is why only configured paths are refused for them: names the walker enumerates are never
+// parsed.
 const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
 
 fn check_component(c: &[u16]) -> Result<(), PathError> {
@@ -559,45 +508,6 @@ fn is_rare_device_name(c: &[u16]) -> bool {
             && matches!(stem[3], 0xB9 | 0xB2 | 0xB3))
 }
 
-/// Why a subtree may not be read through the shadow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum BlockReason {
-    /// The mount point in the parent shadow did not match the live topology.
-    MountChanged,
-}
-
-impl fmt::Display for BlockReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::MountChanged => "MountChanged",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum EdgeState {
-    Crossable,
-    Blocked(BlockReason),
-}
-
-/// The result of [`ShadowMap::resolve`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolution {
-    /// `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...`. Valid only while the
-    /// snapshot set lives: the device disappears when the set is completed or aborted.
-    Shadow(Vec<u16>),
-    /// The path is at or below a mount that must not be read: the
-    /// caller must not descend, and must not fall back to the live path.
-    Blocked {
-        mount: Vec<u16>,
-        reason: BlockReason,
-    },
-    /// Under no source root.
-    Outside,
-}
-
 // On the wire (hodd's worker job): every field written and required, unknown fields
 // refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,27 +524,28 @@ struct RootEntry {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 struct VolumeEntry {
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    /// `\\?\Volume{g}\`.
     name: Vec<u16>,
     /// Device path with one trailing `\`.
     device: Vec<u16>,
-    mounts: Vec<MountEdge>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-struct MountEdge {
-    folder: Vec<Vec<u16>>,
-    child: usize,
-    state: EdgeState,
-}
-
-/// Maps original paths under the source roots to shadow device paths.
+/// Where the source roots and the captured volumes are read from.
+///
+/// It holds no mount folders. Planning finds them on the live volumes, but only to decide
+/// which volumes to capture: a rename before the snapshot can move a folder, so its planned
+/// location says nothing certain about the shadow. The walker meets each mount point in the
+/// shadow with its target in hand and looks the volume up by that
+/// ([`ShadowMap::mounted_volume`]). Relocating planned folders by file id would not do: a
+/// folder renamed away and then recreated is in two places, and an id finds one of them.
+///
+/// Every volume listed may be crossed into from any mount point that names it, whether or
+/// not a root lies on it. [`ShadowMap::validate`] checks structure only. That the devices
+/// belong to one verified snapshot set is the word of the requester that built the map.
 ///
 /// With the `serde` feature the map can be serialised and handed to another process.
 /// Deserialisation runs [`ShadowMap::validate`] and refuses an inconsistent map, since
-/// [`ShadowMap::resolve`] indexes its tables and would panic on one.
+/// [`ShadowMap::root`] indexes its tables and would panic on one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "UncheckedShadowMap"))]
@@ -666,25 +577,10 @@ impl TryFrom<UncheckedShadowMap> for ShadowMap {
     }
 }
 
-/// A crossable mount edge to be verified in the parent shadow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(windows, test))]
-pub(crate) struct EdgeCheck {
-    pub volume: usize,
-    pub edge: usize,
-    /// Parent device + folder, without a trailing separator.
-    pub shadow_folder: Vec<u16>,
-    /// Expected child volume name, `\\?\Volume{g}\`.
-    pub child: Vec<u16>,
-    /// The mount folder as the operator spells it (`C:\Data\m1`), reached from a source
-    /// root; `None` when no root leads to it.
-    pub operator: Option<Vec<u16>>,
-}
-
-#[cfg(any(windows, test))]
 impl ShadowMap {
     /// Builds the map from a plan; `device(i)` gives the shadow device of planned volume `i`
     /// (with one trailing `\`).
+    #[cfg(any(windows, test))]
     pub(crate) fn from_plan(
         plan: &crate::plan::Plan,
         mut device: impl FnMut(usize) -> Vec<u16>,
@@ -696,15 +592,6 @@ impl ShadowMap {
             .map(|(i, v)| VolumeEntry {
                 name: v.name.clone(),
                 device: device(i),
-                mounts: v
-                    .edges
-                    .iter()
-                    .map(|e| MountEdge {
-                        folder: e.folder.clone(),
-                        child: e.child,
-                        state: EdgeState::Crossable,
-                    })
-                    .collect(),
             })
             .collect();
         let roots = plan
@@ -720,110 +607,11 @@ impl ShadowMap {
         ShadowMap { roots, volumes }
     }
 
-    pub(crate) fn crossable_edges(&self) -> Vec<EdgeCheck> {
-        let operator = self.edge_spellings();
-        let mut out = Vec::new();
-        for (vi, v) in self.volumes.iter().enumerate() {
-            for (ei, e) in v.mounts.iter().enumerate() {
-                if e.state != EdgeState::Crossable {
-                    continue;
-                }
-                let mut shadow_folder = v.device.clone();
-                join_into(&mut shadow_folder, &e.folder);
-                out.push(EdgeCheck {
-                    volume: vi,
-                    edge: ei,
-                    shadow_folder,
-                    child: self.volumes[e.child].name.clone(),
-                    operator: operator.get(&(vi, ei)).cloned(),
-                });
-            }
-        }
-        out
-    }
-
-    /// The original-path spelling of every mount edge reachable from a source root, by
-    /// (volume, edge) index. Follows the same root selection and folder-prefix walk as
-    /// [`ShadowMap::resolve`], so a spelling is only ever credited to the root that reads it.
-    fn edge_spellings(&self) -> std::collections::BTreeMap<(usize, usize), Vec<u16>> {
-        struct Visit {
-            volume: usize,
-            /// Original components so far.
-            original: Vec<Vec<u16>>,
-            /// Their position within `volume`.
-            rel: Vec<Vec<u16>>,
-            drive: u16,
-            depth: usize,
-            /// Index of the originating root.
-            root: usize,
-        }
-        let mut out = std::collections::BTreeMap::new();
-        let mut stack: Vec<Visit> = self
-            .roots
-            .iter()
-            .enumerate()
-            .map(|(i, r)| Visit {
-                volume: r.volume,
-                original: r.original.clone(),
-                rel: r.rel.clone(),
-                drive: r.drive,
-                depth: 0,
-                root: i,
-            })
-            .collect();
-        while let Some(Visit {
-            volume: vol,
-            original,
-            rel,
-            drive,
-            depth,
-            root,
-        }) = stack.pop()
-        {
-            // Mounts form a tree; the bound only guards against a malformed map.
-            if depth > self.volumes.len() {
-                continue;
-            }
-            for (ei, e) in self.volumes[vol].mounts.iter().enumerate() {
-                // Only edges strictly below `rel`: `resolve` fails a root with an edge at or
-                // above its `rel` rather than crossing it.
-                if e.folder.len() <= rel.len() || !e.folder.starts_with(&rel) {
-                    continue;
-                }
-                let mut comps = original.clone();
-                comps.extend_from_slice(&e.folder[rel.len()..]);
-                // A spelling that `resolve` reads through another root is that root's to
-                // reach, not this one's.
-                if self.select_root(drive, &comps) != Some(root) {
-                    continue;
-                }
-                let mut spelling = vec![drive, COLON, BACKSLASH];
-                join_into(&mut spelling, &comps);
-                _ = out.entry((vol, ei)).or_insert(spelling);
-                stack.push(Visit {
-                    volume: e.child,
-                    original: comps,
-                    rel: Vec::new(),
-                    drive,
-                    depth: depth + 1,
-                    root,
-                });
-            }
-        }
-        out
-    }
-
-    pub(crate) fn block_edge(&mut self, volume: usize, edge: usize) {
-        self.volumes[volume].mounts[edge].state = EdgeState::Blocked(BlockReason::MountChanged);
-    }
-}
-
-impl ShadowMap {
     /// Checks the internal consistency a map built by this crate always has: every volume
-    /// index in range, drive letters upper-case ASCII, devices ending in one `\`, mount
-    /// folders non-empty and, per volume, prefix-free (no folder equal to or an ancestor of
-    /// another, so [`ShadowMap::resolve`] has at most one edge to take per hop). Deserialisation
-    /// runs it.
+    /// index in range, drive letters upper-case ASCII, volume names `\\?\Volume{GUID}\`,
+    /// devices ending in one `\`, and no root, volume or device listed twice. A device
+    /// identifies its volume to the walker, and a name listed twice would make
+    /// [`ShadowMap::mounted_volume`] ambiguous. Deserialisation runs it.
     pub fn validate(&self) -> Result<(), String> {
         let n = self.volumes.len();
         for (i, r) in self.roots.iter().enumerate() {
@@ -836,37 +624,36 @@ impl ShadowMap {
             if !r.original.iter().chain(&r.rel).all(|c| is_map_component(c)) {
                 return Err(format!("root {i}: invalid path component"));
             }
+            if self.roots[..i]
+                .iter()
+                .any(|o| o.drive == r.drive && o.original == r.original)
+            {
+                return Err(format!("root {i}: listed twice"));
+            }
         }
         for (i, v) in self.volumes.iter().enumerate() {
+            if volume_root(&v.name, VERBATIM_PREFIX).is_none() || !v.name.ends_with(&[BACKSLASH]) {
+                return Err(format!(
+                    "volume {i}: name must be a volume GUID path with one trailing `\\`"
+                ));
+            }
             if !is_shadow_device(&v.device) {
                 return Err(format!(
                     "volume {i}: device must be a GLOBALROOT device with one trailing `\\`"
                 ));
             }
-            for (j, e) in v.mounts.iter().enumerate() {
-                if e.child >= n {
-                    return Err(format!("volume {i} mount {j}: child index out of range"));
-                }
-                if e.folder.is_empty() || !e.folder.iter().all(|c| is_map_component(c)) {
-                    return Err(format!("volume {i} mount {j}: empty or invalid folder"));
-                }
-                if let Some(k) = v.mounts[..j].iter().position(|o| {
-                    o.folder.starts_with(&e.folder) || e.folder.starts_with(&o.folder)
-                }) {
-                    return Err(format!(
-                        "volume {i} mounts {k} and {j}: overlapping folders"
-                    ));
-                }
+            if self.volumes[..i]
+                .iter()
+                .any(|o| eq_ascii_ci(&o.name, &v.name) || eq_ascii_ci(&o.device, &v.device))
+            {
+                return Err(format!("volume {i}: name or device listed twice"));
             }
         }
         Ok(())
     }
 
     /// Every registered root as the caller spelled it ([`ParsedPath::original`]), in
-    /// request order. A holder of the
-    /// map compares these with its own roots: [`ShadowMap::resolve`] picks the longest
-    /// registered root, so a map built for another root list would read a root through
-    /// a different volume instead of answering `Outside`.
+    /// request order. A holder of the map compares these with its own roots.
     pub fn root_originals(&self) -> Vec<Vec<u16>> {
         self.roots
             .iter()
@@ -874,98 +661,38 @@ impl ShadowMap {
             .collect()
     }
 
-    /// The index of the root [`ShadowMap::resolve`] reads `comps` (on `drive`) through: the
-    /// longest matching `original`, the last one on a tie.
-    fn select_root(&self, drive: u16, comps: &[Vec<u16>]) -> Option<usize> {
-        self.roots
+    /// The shadow path of a registered root, or `None` for any other path. Components match
+    /// exactly. Valid only while the snapshot set lives: the device disappears when the set
+    /// is completed or aborted.
+    ///
+    /// The path is the volume-relative location read from the root's handle at discovery.
+    /// Before handing out the map, the requester opened that same path in the shadow, checked
+    /// that no component is a reparse point and compared the file id, so it cannot lead
+    /// through a mount folder.
+    #[must_use]
+    pub fn root(&self, original: &[u16]) -> Option<Vec<u16>> {
+        let path = parse(original).ok()?;
+        let root = self
+            .roots
             .iter()
-            .enumerate()
-            .filter(|(_, r)| r.drive == drive && comps.starts_with(&r.original))
-            .max_by_key(|(_, r)| r.original.len())
-            .map(|(i, _)| i)
+            .find(|r| r.drive == path.drive && r.original == path.components)?;
+        let mut out = self.volumes[root.volume].device.clone();
+        join_into(&mut out, &root.rel);
+        Some(out)
     }
 
-    /// Resolves an original path (spelled as the caller registered the root, plus names the
-    /// walker enumerated) into its shadow path.
-    ///
-    /// Mount folders match exactly, with no file-id fallback, and that is deliberate. While the
-    /// namespace does not change, both sides are stored on-disk names. `root.rel` and every
-    /// mount folder come from `GetFinalPathNameByHandleW` on a handle, and the suffix is names
-    /// the walker enumerated. So there is no stable spelling difference to match around. They
-    /// diverge only when an ancestor is renamed between planning and the snapshot. The mount
-    /// then misses and the walker records it as a link with a warning. Repairing that is to
-    /// look the volume up by the target of the mount point the walker meets, not a looser
-    /// match, nor relocating the folder by file id: one planned folder can be in two places
-    /// in the shadow (renamed away, then recreated), and an id finds only one of them.
-    ///
-    /// `original` is split leniently (`split_walker_path`): enumerated names that the root
-    /// grammar refuses (`aux.c`, `odd.`) are compared as they are, so a mount below one is
-    /// still crossed.
-    pub fn resolve(&self, original: &[u16]) -> Result<Resolution, PathError> {
-        let (drive, comps) = split_walker_path(original)?;
-        let comps = &comps[..];
-        // Longest matching root: drive letter ASCII-folded (the split upper-cases it), other
-        // components exact.
-        let Some(root) = self.select_root(drive, comps) else {
-            return Ok(Resolution::Outside);
-        };
-        let root = &self.roots[root];
-        let suffix = &comps[root.original.len()..];
-        let spelling = |consumed_suffix: usize| {
-            let mut out = vec![root.drive, COLON, BACKSLASH];
-            let mut all = root.original.clone();
-            all.extend_from_slice(&suffix[..consumed_suffix.min(suffix.len())]);
-            join_into(&mut out, &all);
-            out
-        };
-        let mut vol = root.volume;
-        // `root.rel` is the handle-derived location of the root on its own volume, so the
-        // path to it cannot end at or pass through a mount folder of that volume: the handle
-        // would have been on the child. An edge there (planned by another scope sharing the
-        // volume's edge table, whatever its state) means the namespace changed after
-        // discovery, and crossing it would read another volume in place of the discovered
-        // directory. Discovery refuses a root that is a mount folder, so failing the root and
-        // every path that selects it is the same outcome, not a link entry. This
-        // detects only mount edges present in the plan.
-        if self.volumes[vol]
-            .mounts
+    /// The shadow device (with its trailing `\`) of the captured volume that a mount point's
+    /// target names: `\\?\Volume{GUID}` with or without a final separator, ASCII case
+    /// ignored. `None` when the volume was not captured or the target is something else.
+    #[must_use]
+    pub fn mounted_volume(&self, target: &[u16]) -> Option<&[u16]> {
+        let target = volume_root(target, VERBATIM_PREFIX)?;
+        self.volumes
             .iter()
-            .any(|e| root.rel.starts_with(&e.folder))
-        {
-            return Ok(Resolution::Blocked {
-                mount: spelling(0),
-                reason: BlockReason::MountChanged,
-            });
-        }
-        let mut rem: Vec<Vec<u16>> = root.rel.clone();
-        rem.extend_from_slice(suffix);
-        // Number of components of `rem` that belong to the root's rel (not to the suffix).
-        let rel_len = root.rel.len();
-        let mut consumed = 0usize; // components of the original rem consumed by crossings
-        loop {
-            let v = &self.volumes[vol];
-            // A volume's folders are prefix-free (planning and `validate` reject overlap), so
-            // at most one edge matches. From the same root, a stateless lookup therefore takes
-            // the edge the walk crossed; there is no longest-key choice to get wrong.
-            let hit = v
-                .mounts
-                .iter()
-                .find(|e| !e.folder.is_empty() && rem[consumed..].starts_with(&e.folder));
-            let Some(edge) = hit else { break };
-            consumed += edge.folder.len();
-            match edge.state {
-                EdgeState::Blocked(reason) => {
-                    return Ok(Resolution::Blocked {
-                        mount: spelling(consumed.saturating_sub(rel_len)),
-                        reason,
-                    });
-                }
-                EdgeState::Crossable => vol = edge.child,
-            }
-        }
-        let mut out = self.volumes[vol].device.clone();
-        join_into(&mut out, &rem[consumed..]);
-        Ok(Resolution::Shadow(out))
+            .find(|v| {
+                volume_root(&v.name, VERBATIM_PREFIX).is_some_and(|name| eq_ascii_ci(name, target))
+            })
+            .map(|v| v.device.as_slice())
     }
 }
 
@@ -1025,15 +752,6 @@ pub fn parse_reparse_link(buf: &[u8]) -> Option<ReparseLink> {
     })
 }
 
-/// `\\?\Volume{g}\` → `\??\Volume{g}\`, the substitute-name spelling of a mount point.
-#[cfg(any(windows, test))]
-pub(crate) fn nt_volume_name(win32: &[u16]) -> Vec<u16> {
-    match win32.strip_prefix(VERBATIM_PREFIX) {
-        Some(rest) => [NT_PREFIX, rest].concat(),
-        None => win32.to_vec(),
-    }
-}
-
 #[cfg(any(windows, test))]
 pub(crate) fn wide_eq_ascii_ci(a: &[u16], b: &[u16]) -> bool {
     eq_ascii_ci(a, b)
@@ -1082,14 +800,6 @@ mod tests {
 
     fn err(s: &str) -> PathError {
         parse(&w(s)).expect_err(s)
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn block_reason_display_matches_serde() -> Result<(), serde_json::Error> {
-        let reason = BlockReason::MountChanged;
-        assert_eq!(serde_json::to_value(reason)?, reason.to_string());
-        Ok(())
     }
 
     #[test]
@@ -1274,10 +984,6 @@ mod tests {
         // The physical buffer still contains both names, beyond the declared payload.
         buf[4..6].copy_from_slice(&8u16.to_le_bytes());
         assert_eq!(parse_reparse_link(&buf), None);
-        assert_eq!(
-            nt_volume_name(&w(r"\\?\Volume{abc}\")),
-            w(r"\??\Volume{abc}\")
-        );
     }
 
     const V1: &str = r"\\?\Volume{11111111-0000-0000-0000-000000000000}\";
@@ -1291,74 +997,55 @@ mod tests {
         ))
     }
 
-    fn shadow(s: &str) -> Resolution {
-        Resolution::Shadow(w(s))
-    }
-
     fn map(topo: &mut FakeTopo, roots: &[(&str, &str, &str)]) -> ShadowMap {
         let plan = plan_for(topo, roots).expect("plan");
         ShadowMap::from_plan(&plan, dev)
-    }
-
-    fn res(m: &ShadowMap, p: &str) -> Resolution {
-        m.resolve(&w(p)).expect("path resolves")
     }
 
     #[test]
     fn built_maps_validate_and_broken_ones_do_not() {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        assert_eq!(m.validate(), Ok(()));
+        let good = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+        assert_eq!(good.validate(), Ok(()));
         assert_eq!(ShadowMap::default().validate(), Ok(()));
-        let mut bad = m.clone();
-        bad.roots[0].volume = 99;
-        assert!(bad.validate().is_err());
-        let mut bad = m.clone();
-        bad.volumes[0].mounts[0].child = 99;
-        assert!(bad.validate().is_err());
-        let mut bad = m.clone();
-        bad.volumes[0].device = w(r"\\?\GLOBALROOT\Device\X");
-        assert!(bad.validate().is_err());
-        let mut bad = m.clone();
-        bad.roots[0].drive = u16::from(b'c');
-        assert!(bad.validate().is_err());
-        // Overlapping folders on one volume: a duplicate, then a descendant.
-        let mut bad = m.clone();
-        let dup = bad.volumes[0].mounts[0].clone();
-        bad.volumes[0].mounts.push(dup);
-        assert!(bad.validate().is_err());
-        let mut bad = m.clone();
-        let mut inner = bad.volumes[0].mounts[0].clone();
-        inner.folder.push(w("J"));
-        bad.volumes[0].mounts.insert(0, inner);
-        assert!(bad.validate().is_err());
-        // A sibling that merely shares a string prefix is fine.
-        let mut ok = m;
-        let mut sib = ok.volumes[0].mounts[0].clone();
-        sib.folder = vec![w("Data"), w("m10")];
-        ok.volumes[0].mounts.push(sib);
-        assert_eq!(ok.validate(), Ok(()));
+        let rejects = |why: &str, damage: &dyn Fn(&mut ShadowMap)| {
+            let mut bad = good.clone();
+            damage(&mut bad);
+            assert!(bad.validate().is_err(), "{why}");
+        };
+        rejects("volume index", &|m| m.roots[0].volume = 99);
+        rejects("drive case", &|m| m.roots[0].drive = u16::from(b'c'));
+        rejects("root listed twice", &|m| m.roots.push(m.roots[0].clone()));
+        rejects("volume listed twice", &|m| {
+            m.volumes[1].name = w(&V1.to_ascii_lowercase());
+        });
+        rejects("device listed twice", &|m| {
+            m.volumes[1].device = w(&String::from_utf16_lossy(&dev(0)).to_ascii_uppercase());
+        });
+        for name in [
+            "V",
+            r"\\?\Volume{1}\",
+            r"\\?\Volume{11111111-0000-0000-0000-000000000000}",
+            r"\\?\Volume{11111111-0000-0000-0000-000000000000}\x\",
+            r"\??\Volume{11111111-0000-0000-0000-000000000000}\",
+        ] {
+            rejects(name, &|m| m.volumes[0].name = w(name));
+        }
         // Devices outside the GLOBALROOT device namespace, or with a second level.
         for device in [
             r"shadow1\",
+            r"\\?\GLOBALROOT\Device\X",
             r"\\?\GLOBALROOT\Device\",
             r"\\?\GLOBALROOT\Device\X\Y\",
             r"\\?\GLOBALROOT\X\",
             r"\\?\C:\X\",
         ] {
-            let mut bad = ok.clone();
-            bad.volumes[0].device = w(device);
-            assert!(bad.validate().is_err(), "{device}");
+            rejects(device, &|m| m.volumes[0].device = w(device));
         }
         // Components that would split or escape differently when opened.
         for component in ["a:b", r"a\b", "..", "a/b"] {
-            let mut bad = ok.clone();
-            bad.roots[0].rel.push(w(component));
-            assert!(bad.validate().is_err(), "{component}");
-            let mut bad = ok.clone();
-            bad.volumes[0].mounts[0].folder.push(w(component));
-            assert!(bad.validate().is_err(), "{component}");
+            rejects(component, &|m| m.roots[0].rel.push(w(component)));
         }
     }
 
@@ -1461,44 +1148,16 @@ mod tests {
         );
     }
 
-    /// A mount below a directory name the root grammar refuses is still crossed: walker
-    /// names are compared, never handed to Win32 name parsing.
-    #[test]
-    fn resolve_crosses_mounts_below_names_the_root_grammar_refuses() {
-        for name in ["odd.", "aux.c", "trail ", "COM1.log"] {
-            let mut topo = FakeTopo::default();
-            topo.mount(V1, &format!(r"Data\{name}\m1\"), V2);
-            let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-            let device = String::from_utf16_lossy(&dev(1));
-            assert_eq!(
-                res(&m, &format!(r"C:\Data\{name}\m1\x")),
-                shadow(&format!("{device}x")),
-                "{name}"
-            );
-        }
-        for bad in [r"C:\Data\..\x", r"C:\Data\a:b", r"C:\Data\\x", "Data"] {
-            assert!(ShadowMap::default().resolve(&w(bad)).is_err(), "{bad}");
-        }
-        assert_eq!(walker_depth(&w(r"C:\Data\odd.\")), Some(2));
-    }
-
     #[cfg(feature = "serde")]
     #[test]
-    fn serde_roundtrip_keeps_resolution() -> Result<(), serde_json::Error> {
+    fn serde_roundtrip_keeps_the_map_and_validates() -> Result<(), serde_json::Error> {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
         let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        m.block_edge(0, 0);
         let text = serde_json::to_string(&m)?;
-        let back: ShadowMap = serde_json::from_str(&text)?;
-        assert_eq!(back, m);
-        assert_eq!(back.validate(), Ok(()));
-        for p in [r"C:\Data\a", r"C:\Data\m1\x", r"D:\x"] {
-            assert_eq!(res(&back, p), res(&m, p), "{p}");
-        }
-        let mut bad = m;
-        bad.roots[0].volume = 99;
-        let text = serde_json::to_string(&bad)?;
+        assert_eq!(serde_json::from_str::<ShadowMap>(&text)?, m);
+        m.roots[0].volume = 99;
+        let text = serde_json::to_string(&m)?;
         assert!(serde_json::from_str::<ShadowMap>(&text).is_err());
         Ok(())
     }
@@ -1513,7 +1172,7 @@ mod tests {
         let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         let value = serde_json::to_value(&m)?;
         assert_eq!(serde_json::from_value::<ShadowMap>(value.clone())?, m);
-        for at in ["", "/roots/0", "/volumes/0", "/volumes/0/mounts/0"] {
+        for at in ["", "/roots/0", "/volumes/0"] {
             let mut extra = value.clone();
             if let Some(object) = extra.pointer_mut(at).and_then(|v| v.as_object_mut()) {
                 object.insert("unknown".into(), serde_json::Value::Bool(true));
@@ -1536,180 +1195,56 @@ mod tests {
     }
 
     #[test]
-    fn resolve_basic_longest_match_and_folding() {
+    fn roots_match_exactly_and_read_from_their_discovered_location() {
         let mut topo = FakeTopo::default();
+        // The second root is an alias: its handle was at `Real\x` on another volume.
         let m = map(
             &mut topo,
-            &[(r"C:\Data", V1, r"Data"), (r"C:\Data\Deep", V2, r"")],
+            &[
+                (r"C:\DATA", V1, "Data"),
+                (r"D:\", V1, ""),
+                (r"C:\Deep", V2, r"Real\x"),
+            ],
         );
-        assert_eq!(
-            res(&m, r"C:\Data"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data")
-        );
-        assert_eq!(
-            res(&m, r"c:\Data\a\b.txt"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\a\b.txt")
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\Deep\x"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\x")
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\Deep\"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\")
-        );
-        // exact non-drive components
-        assert_eq!(res(&m, r"C:\data\x"), Resolution::Outside);
-        assert_eq!(res(&m, r"C:\DataX"), Resolution::Outside);
-        assert_eq!(res(&m, r"D:\Data"), Resolution::Outside);
-        assert_eq!(m.resolve(&w("C:/Data")), Err(PathError::ForwardSlash));
+        let read = |p: &str| m.root(&w(p)).map(|p| String::from_utf16_lossy(&p));
+        let device = |i| String::from_utf16_lossy(&dev(i));
+        for (original, expected) in [
+            (r"C:\DATA", format!("{}Data", device(0))),
+            (r"c:\DATA\", format!("{}Data", device(0))),
+            (r"D:\", device(0)),
+            (r"C:\Deep", format!(r"{}Real\x", device(1))),
+        ] {
+            assert_eq!(read(original), Some(expected), "{original}");
+        }
+        for other in [r"C:\Data", r"C:\DATA\x", r"C:\", r"E:\", "C:/DATA", "DATA"] {
+            assert_eq!(read(other), None, "{other}");
+        }
     }
 
     #[test]
-    fn normalized_mount_preserves_scope_and_case_sensitive_siblings() {
-        // The topology spelling was DATA\MOUNT. The no-follow handle reports Data\Mount.
+    fn captured_volumes_are_found_by_mount_target() {
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V2);
+        let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+        let bare = V2.trim_end_matches('\\');
+        for target in [V2, bare, &V2.to_ascii_uppercase()] {
+            assert_eq!(m.mounted_volume(&w(target)), Some(&dev(1)[..]), "{target}");
+        }
+        // The volume of a root is a captured volume like any other.
+        assert_eq!(m.mounted_volume(&w(V1)), Some(&dev(0)[..]));
+        for other in [V3, &format!("{V2}x"), &format!(r"{V2}\"), r"C:\Data", ""] {
+            assert_eq!(m.mounted_volume(&w(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn mount_folder_names_come_from_the_parent_volume_only() {
         let final_path = w(&format!(r"{V1}Data\Mount"));
-        let folder = mount_folder_components(&w(V1), &final_path).expect("a mount folder");
-        assert_eq!(folder, vec![w("Data"), w("Mount")]);
+        assert_eq!(
+            mount_folder_components(&w(V1), &final_path),
+            Some(vec![w("Data"), w("Mount")])
+        );
         assert_eq!(mount_folder_components(&w(V2), &final_path), None);
         assert_eq!(mount_folder_components(&w(V1), &w(V1)), None);
-
-        let mut folder_path = Vec::new();
-        join_into(&mut folder_path, &folder);
-        folder_path.push(BACKSLASH);
-        let mut topo = FakeTopo::default();
-        topo.mount(
-            V1,
-            &String::from_utf16(&folder_path).expect("valid UTF-16"),
-            V2,
-        );
-        let m = map(&mut topo, &[(r"C:\DATA", V1, "Data")]);
-        assert_eq!(
-            m.crossable_edges()[0].operator.as_deref(),
-            Some(w(r"C:\DATA\Mount").as_slice())
-        );
-        assert_eq!(
-            res(&m, r"C:\DATA\Mount\x"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\x")
-        );
-        assert_eq!(
-            res(&m, r"C:\DATA\mount\x"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\mount\x")
-        );
-    }
-
-    #[test]
-    fn resolve_mounts_two_hop_and_block() {
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        topo.mount(V2, r"inner\m2\", V3);
-        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        assert_eq!(
-            res(&m, r"C:\Data\m1"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\")
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\m1\f"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\f")
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\m1\inner\m2\z"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\z")
-        );
-
-        m.block_edge(0, 0);
-        assert_eq!(
-            res(&m, r"C:\Data\m1\f"),
-            Resolution::Blocked {
-                mount: w(r"C:\Data\m1"),
-                reason: BlockReason::MountChanged
-            }
-        );
-        assert_eq!(
-            res(&m, r"C:\Data\m"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\m")
-        );
-    }
-
-    #[test]
-    fn verify_mount_changed() {
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        let edges = m.crossable_edges();
-        assert_eq!(edges.len(), 1);
-        assert_eq!(
-            edges[0].shadow_folder,
-            w(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Data\m1")
-        );
-        assert_eq!(edges[0].child, w(V2));
-        assert_eq!(edges[0].operator, Some(w(r"C:\Data\m1")));
-        m.block_edge(edges[0].volume, edges[0].edge);
-        assert_eq!(
-            res(&m, r"C:\Data\m1"),
-            Resolution::Blocked {
-                mount: w(r"C:\Data\m1"),
-                reason: BlockReason::MountChanged
-            }
-        );
-    }
-
-    #[test]
-    fn root_at_or_under_a_shared_edge_fails_instead_of_crossing() {
-        // Another scope planned `Data\m1 -> V2` on C; these roots were discovered on C at
-        // or under that folder, so the folder became a mount after discovery.
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        let comps = |s: &str| s.split('\\').map(w).collect::<Vec<_>>();
-        for (orig, rel) in [(r"X\M", r"Data\m1"), (r"Y", r"Data\m1\deep")] {
-            m.roots.push(RootEntry {
-                drive: u16::from(b'C'),
-                original: comps(orig),
-                volume: 0,
-                rel: comps(rel),
-            });
-        }
-        assert_eq!(m.validate(), Ok(()));
-        let blocked = |mount: &str| Resolution::Blocked {
-            mount: w(mount),
-            reason: BlockReason::MountChanged,
-        };
-        assert_eq!(res(&m, r"C:\X\M"), blocked(r"C:\X\M"));
-        assert_eq!(res(&m, r"C:\X\M\child"), blocked(r"C:\X\M"));
-        assert_eq!(res(&m, r"C:\Y\f"), blocked(r"C:\Y"));
-        // The same holds for a blocked edge.
-        let mut b = m.clone();
-        b.block_edge(0, 0);
-        assert_eq!(res(&b, r"C:\Y"), blocked(r"C:\Y"));
-        // The root that legitimately reaches the edge still crosses it, and only it spells it.
-        assert_eq!(
-            res(&m, r"C:\Data\m1\f"),
-            shadow(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2\f")
-        );
-        assert_eq!(m.crossable_edges()[0].operator, Some(w(r"C:\Data\m1")));
-    }
-
-    #[test]
-    fn edge_spelling_belongs_to_the_longest_root() {
-        // `C:\Data\m1` overlaps `C:\Data` and owns the spelling; its own `rel` is the edge,
-        // so it resolves to an error and no root spells the edge.
-        let mut topo = FakeTopo::default();
-        topo.mount(V1, r"Data\m1\", V2);
-        let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
-        m.roots.push(RootEntry {
-            drive: u16::from(b'C'),
-            original: vec![w("Data"), w("m1")],
-            volume: 0,
-            rel: vec![w("Data"), w("m1")],
-        });
-        assert_eq!(
-            res(&m, r"C:\Data\m1"),
-            Resolution::Blocked {
-                mount: w(r"C:\Data\m1"),
-                reason: BlockReason::MountChanged,
-            }
-        );
-        assert_eq!(m.crossable_edges()[0].operator, None);
     }
 }

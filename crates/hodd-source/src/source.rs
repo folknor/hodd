@@ -6,8 +6,8 @@
 //! sorted and non-overlapping ([`crate::roots`]).
 //!
 //! Original paths control excludes, tree placement and scan diagnostics. Read paths are
-//! resolved for roots and verified mount crossings. Ordinary directories stay on the
-//! volume reached through their parent, even if a planned mount mapping names that path.
+//! resolved for roots and for volume mounts, which are crossed into the captured volume
+//! their target names. Everything else is read where its parent led.
 //! A selected subdirectory root is emitted with its metadata; a drive root is synthesized
 //! by the archiver. Explicit roots are exempt from the child exclusion rules.
 //!
@@ -32,9 +32,9 @@ use hodd_repo::{
     RusticResult,
 };
 
-use crate::attributes::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES, MetadataNote, Unread};
+use crate::attributes::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES, MetadataNote};
 use crate::excludes::ExcludeSet;
-use crate::resolve::{Resolved, Resolver};
+use crate::resolve::Resolver;
 use crate::roots::Roots;
 use crate::sys::{self, FileId, Kind, Stat};
 use crate::winattrs;
@@ -479,7 +479,7 @@ impl<R: Resolver> ShadowWalk<R> {
         Ok(Some((dir, names)))
     }
 
-    /// Lists and pushes a resolved directory and returns its entry when it has its own node.
+    /// Lists and pushes a directory and returns its entry when it has its own node.
     /// Hodd-repo synthesises volume roots. `at` is the parent directory and the name, for
     /// a child read where its parent led. `expect` identifies the directory being listed,
     /// which for a mount is a different object from the node described by `st`.
@@ -488,79 +488,41 @@ impl<R: Resolver> ShadowWalk<R> {
         original: PathBuf,
         st: Option<&Stat>,
         expect: Option<FileId>,
-        resolved: Resolved,
+        read: PathBuf,
         is_root: bool,
         at: Option<(&sys::Dir, &std::ffi::OsStr)>,
     ) -> Option<Item> {
-        let notes = self.shared.notes.clone();
-        let emit = |n: Option<&Stat>| {
-            n.map(|st| {
-                Ok(ReadSourceEntry {
-                    path: original.clone(),
-                    node: node(&original, st, NodeType::Dir, &notes),
-                    open: None,
-                })
-            })
+        let (dir, names) = match self.list(&read, &original, at, expect, is_root) {
+            Err(e) => return Some(failed(&original, e)),
+            Ok(None) => return None,
+            Ok(Some(listed)) => listed,
         };
-        match resolved {
-            Resolved::Read(read) => match self.list(&read, &original, at, expect, is_root) {
-                Err(e) => Some(failed(&original, e)),
-                Ok(None) => None,
-                Ok(Some((dir, names))) => {
-                    // The entry's own streams were noted from its stat. A volume root has no
-                    // stat, and a crossed mount's stat describes the mount folder.
-                    let object = match st {
-                        None => Some("volume root: "),
-                        Some(st) if Some(st.id) != expect => Some("mounted directory: "),
-                        Some(_) => None,
-                    };
-                    if let Some(object) = object {
-                        for note in sys::stream_notes(&dir, object) {
-                            self.shared.notes.metadata(&original, &note);
-                        }
-                    }
-                    let item = emit(st);
-                    self.stack.push(Frame {
-                        original,
-                        read,
-                        dir,
-                        names: names.into_iter(),
-                    });
-                    item
-                }
-            },
-            Resolved::Blocked { reason, .. } => {
-                if is_root {
-                    let e = RusticError::new(
-                        ErrorKind::InputOutput,
-                        "root `{path}` is blocked: {reason}",
-                    )
-                    .attach_context("path", original.display().to_string())
-                    .attach_context("reason", reason);
-                    return Some(failed(&original, e));
-                }
-                self.shared.notes.warn(
-                    WalkNoteKind::BlockedMount,
-                    Some(&original),
-                    &format!("not read ({reason})"),
-                );
-                emit(st).map(|item| {
-                    item.map(|mut entry| {
-                        attach(&mut entry.node, CONTENT_NOT_CAPTURED, &Unread::BlockedMount);
-                        entry
-                    })
-                })
+        // The entry's own streams were noted from its stat. A volume root has no stat, and a
+        // crossed mount's stat describes the mount folder.
+        let object = match st {
+            None => Some("volume root: "),
+            Some(st) if Some(st.id) != expect => Some("mounted directory: "),
+            Some(_) => None,
+        };
+        if let Some(object) = object {
+            for note in sys::stream_notes(&dir, object) {
+                self.shared.notes.metadata(&original, &note);
             }
-            Resolved::Outside => Some(failed(
-                &original,
-                RusticError::new(
-                    ErrorKind::Internal,
-                    "path `{path}` resolved outside every root",
-                )
-                .attach_context("path", original.display().to_string())
-                .ask_report(),
-            )),
         }
+        let item = st.map(|st| {
+            Ok(ReadSourceEntry {
+                path: original.clone(),
+                node: node(&original, st, NodeType::Dir, &self.shared.notes),
+                open: None,
+            })
+        });
+        self.stack.push(Frame {
+            original,
+            read,
+            dir,
+            names: names.into_iter(),
+        });
+        item
     }
 
     fn stat(&self, original: &Path, read: &Path, at: At<'_>) -> RusticResult<Stat> {
@@ -605,16 +567,12 @@ impl<R: Resolver> ShadowWalk<R> {
         st: &Stat,
     ) -> Option<Item> {
         let (node_type, open) = match &st.kind {
-            // An ordinary directory is read where its parent led, never through the mapping.
-            // The no-follow stat sees the snapshot, and a crossable mount is a mount point
-            // there, so a directory at a planned mount folder (replaced before the snapshot)
-            // belongs to the parent volume whatever the map says about that folder.
             Kind::Dir => {
                 return self.dir(
                     original,
                     Some(st),
                     Some(st.id),
-                    Resolved::Read(read.to_path_buf()),
+                    read.to_path_buf(),
                     is_root,
                     at.map(|(d, e)| (d, e.name.as_os_str())),
                 );
@@ -671,20 +629,28 @@ impl<R: Resolver> ShadowWalk<R> {
                         open: None,
                     }));
                 }
-                // A verified mount can be blocked if its shadow entry became a junction.
-                // Under a mapped root an unplanned mount keeps the same read path,
-                // so resolve_mount returns None and the entry stays a link.
-                if let Some(resolved) =
-                    crate::resolve::resolve_mount(self.shared.resolver.resolve(&original), read)
-                {
-                    return self.mount(original, st, resolved);
-                }
+                // A junction names a path, which would have to be looked up on the live
+                // system, so it stays a link. A volume mount names a volume.
                 if *is_volume_mount {
-                    self.shared.notes.warn(
-                        WalkNoteKind::BlockedMount,
-                        Some(&original),
-                        "recorded as a link; target contents not read",
-                    );
+                    let device = self.shared.resolver.mounted_volume(target);
+                    // The first frame on the volume is where this branch entered it.
+                    let entered = device.as_ref().and_then(|device| {
+                        self.stack
+                            .iter()
+                            .find(|frame| frame.read.starts_with(device))
+                    });
+                    let why = match (device, entered) {
+                        (Some(device), None) => return self.mount(original, st, device),
+                        (_, Some(entered)) => format!(
+                            "recorded as a link; its volume is already being read from {}, and \
+                             anything on it outside that folder is not read here",
+                            entered.original.display()
+                        ),
+                        (None, None) => "recorded as a link; target contents not read".to_owned(),
+                    };
+                    self.shared
+                        .notes
+                        .warn(WalkNoteKind::BlockedMount, Some(&original), &why);
                 }
                 (NodeType::from_link(target), None)
             }
@@ -762,33 +728,25 @@ impl<R: Resolver> ShadowWalk<R> {
         ))
     }
 
+    /// Crosses a volume mount: the mounted volume's root directory, at `read`, is listed under
+    /// the mount folder's path. The node keeps the mount folder's own metadata and restores as
+    /// an ordinary directory. The target's stat supplies only the identity check for the
+    /// listing.
     #[cfg(any(windows, test))]
-    fn mount(&mut self, original: PathBuf, st: &Stat, resolved: Resolved) -> Option<Item> {
-        let expect = match &resolved {
-            Resolved::Read(read) => match self.stat(&original, read, None) {
-                Ok(target) if target.kind == Kind::Dir => Some(target.id),
-                Ok(_) => {
-                    return Some(failed(
-                        &original,
-                        io_error(
-                            &original,
-                            read,
-                            "stat mount target",
-                            io::Error::other("expected a directory on the mapped shadow"),
-                        ),
-                    ));
-                }
-                Err(e) => return Some(failed(&original, e)),
-            },
-            Resolved::Blocked { .. } => None,
-            // Being outside every root violates the resolver contract for a child.
-            // Use the same error path as for an ordinary directory.
-            Resolved::Outside => return self.dir(original, None, None, resolved, false, None),
+    fn mount(&mut self, original: PathBuf, st: &Stat, read: PathBuf) -> Option<Item> {
+        let target = match self.stat(&original, &read, None) {
+            Ok(target) => target,
+            Err(e) => return Some(failed(&original, e)),
         };
-        // Both crossed and blocked mounts restore as ordinary directories. The target
-        // stat supplies only the identity check for listing the mapped directory.
-        let st = st.clone().blocked_mount();
-        self.dir(original, Some(&st), expect, resolved, false, None)
+        if target.kind != Kind::Dir {
+            let e = io::Error::other("expected a directory at the root of the mounted volume");
+            return Some(failed(
+                &original,
+                io_error(&original, &read, "stat mount target", e),
+            ));
+        }
+        let st = st.clone().crossed_mount();
+        self.dir(original, Some(&st), Some(target.id), read, false, None)
     }
 
     fn root(&mut self, original: PathBuf) -> Option<Item> {
@@ -806,19 +764,18 @@ impl<R: Resolver> ShadowWalk<R> {
         );
         // VSS discovery refuses reparse-point roots. With live reads, the resolver leaves
         // the path as is and the no-follow stat lets `visit_stat` reject a link root.
-        // Under VSS, `resolve` reports `Blocked(MountChanged)`
-        // at the root if another scope planned a mount edge on the root's volume at or above
-        // its handle-derived location.
-        let resolved = self.shared.resolver.resolve(&original);
+        let Some(read) = self.shared.resolver.root(&original) else {
+            let e = RusticError::new(ErrorKind::Internal, "root `{path}` has no read path")
+                .attach_context("path", original.display().to_string())
+                .ask_report();
+            return Some(failed(&original, e));
+        };
         if original.parent().is_none() {
             // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
             // volume roots get no metadata of their own.
-            return self.dir(original, None, None, resolved, true, None);
+            return self.dir(original, None, None, read, true, None);
         }
-        match resolved {
-            Resolved::Read(read) => self.visit(original, &read, None, true),
-            resolved => self.dir(original, None, None, resolved, true, None),
-        }
+        self.visit(original, &read, None, true)
     }
 }
 
@@ -878,6 +835,8 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::attributes::Unread;
 
     /// Every note the walk raised, in order.
     #[derive(Default)]
@@ -1004,102 +963,87 @@ mod tests {
         Ok(())
     }
 
+    /// Reads the volumes named by the listed targets from the given directories.
     #[cfg(unix)]
-    #[test]
-    fn mount_points_use_the_mapping_and_keep_their_original_paths() -> anyhow::Result<()> {
-        #[derive(Debug)]
-        struct MountResolver(Resolved);
+    #[derive(Debug, Clone)]
+    struct Volumes(Vec<(&'static str, PathBuf)>);
 
-        impl Resolver for MountResolver {
-            fn resolve(&self, _: &Path) -> Resolved {
-                self.0.clone()
-            }
+    #[cfg(unix)]
+    impl Resolver for Volumes {
+        fn root(&self, _: &Path) -> Option<PathBuf> {
+            None
         }
 
+        fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
+            self.0
+                .iter()
+                .find(|(name, _)| Path::new(name) == target)
+                .map(|(_, read)| read.clone())
+        }
+    }
+
+    /// `st` as the stat of a mount point.
+    #[cfg(unix)]
+    fn mount_point(st: &Stat, target: &str, is_volume_mount: bool, recall: bool) -> Stat {
+        Stat {
+            kind: Kind::MountPoint {
+                target: target.into(),
+                is_volume_mount,
+                recall,
+            },
+            ..st.clone()
+        }
+    }
+
+    /// A volume mount is crossed into the captured volume its target names and keeps its own
+    /// path and metadata. A junction, a mount of another volume and one with a recall
+    /// attribute stay links.
+    #[cfg(unix)]
+    #[test]
+    fn volume_mounts_are_crossed_by_target_and_keep_their_original_paths() -> anyhow::Result<()> {
         let fixture = hodd_test_fixture::TestDir::new()?;
-        let mount = fixture.path().join("mount");
         let shadow = fixture.path().join("shadow");
         std::fs::create_dir(&shadow)?;
         std::fs::write(shadow.join("file"), b"shadow data")?;
-        let empty = fixture.path().join("empty");
-        std::fs::create_dir(&empty)?;
-        let link = PathBuf::from("must-not-open-this-target");
-        std::os::unix::fs::symlink(&link, &mount)?;
-        let st = sys::stat(&mount, &sys::SdPolicy::default())?;
+        let not_dir = shadow.join("file");
+        let folder = fixture.path().join("mount");
+        std::fs::create_dir(&folder)?;
+        let mut st = sys::stat(&folder, &sys::SdPolicy::default())?;
+        st.win.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
+        st.win.creation_time = Some(123);
+        st.win.security_descriptor = Some(vec![1, 2, 3]);
+        st.xattrs.list = vec![crate::attributes::RawAttribute {
+            name: b"mount-ea".to_vec(),
+            flags: 0x80,
+            value: vec![4, 5, 6],
+        }];
+        st.notes.push(MetadataNote::SaclDenied);
         let original = PathBuf::from("/original/mount");
+        let resolver = Volumes(vec![("captured", shadow), ("not a directory", not_dir)]);
 
-        for (is_volume_mount, resolution, expected, crosses, note) in [
+        // (target, volume mount, recall, crossed, warning)
+        for (target, is_volume_mount, recall, crosses, note) in [
+            ("captured", true, false, true, None),
             (
+                "captured",
                 true,
-                Resolved::Read(mount.clone()),
-                Some(NodeType::from_link(&link)),
+                true,
+                false,
+                Some("recall attribute; recorded as a link, target contents not read"),
+            ),
+            (
+                "elsewhere",
+                true,
+                false,
                 false,
                 Some("recorded as a link; target contents not read"),
             ),
-            (
-                false,
-                Resolved::Read(mount.clone()),
-                Some(NodeType::from_link(&link)),
-                false,
-                None,
-            ),
-            (
-                false,
-                Resolved::Blocked {
-                    reason: "policy".into(),
-                    at_entry: true,
-                },
-                Some(NodeType::Dir),
-                false,
-                Some("not read (policy)"),
-            ),
-            // A junction below a mount folder that became an ordinary directory: the
-            // ancestor's block does not reach it, so it stays a link.
-            (
-                false,
-                Resolved::Blocked {
-                    reason: "policy".into(),
-                    at_entry: false,
-                },
-                Some(NodeType::from_link(&link)),
-                false,
-                None,
-            ),
-            (
-                true,
-                Resolved::Read(shadow.clone()),
-                Some(NodeType::Dir),
-                true,
-                None,
-            ),
-            (
-                true,
-                Resolved::Read(empty.clone()),
-                Some(NodeType::Dir),
-                false,
-                None,
-            ),
-            (true, Resolved::Outside, None, false, None),
+            ("captured", false, false, false, None),
         ] {
-            let mut st = st.clone();
-            st.kind = Kind::MountPoint {
-                target: link.clone(),
-                is_volume_mount,
-                recall: false,
-            };
-            st.win.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
-            st.win.creation_time = Some(123);
-            st.win.security_descriptor = Some(vec![1, 2, 3]);
-            st.xattrs.list = vec![crate::attributes::RawAttribute {
-                name: b"mount-ea".to_vec(),
-                flags: 0x80,
-                value: vec![4, 5, 6],
-            }];
-            st.notes.push(MetadataNote::SaclDenied);
-
-            let (source, notes) = recorded_source(MountResolver(resolution))?;
+            let st = mount_point(&st, target, is_volume_mount, recall);
+            let (source, notes) = recorded_source(resolver.clone())?;
             let mut walk = source.entries();
-            let Some(Err(error)) = walk.visit_stat(original.clone(), &mount, None, true, &st)
+            let Some(Err(error)) = walk.visit_stat(original.clone(), &folder, None, true, &st)
             else {
                 anyhow::bail!("a mount-point root must be an error entry");
             };
@@ -1110,47 +1054,24 @@ mod tests {
                     .display_log()
                     .contains("junction or volume mount")
             );
-            let item = walk.visit_stat(original.clone(), &mount, None, false, &st);
-            let Some(expected) = expected else {
-                let Some(Err(error)) = item else {
-                    anyhow::bail!("an outside mount must be an error entry");
-                };
-                assert_eq!(error.path, original);
-                assert!(
-                    error
-                        .error
-                        .display_log()
-                        .contains("resolved outside every root")
-                );
-                assert!(walk.next().is_none());
-                assert!(notes.of(WalkNoteKind::BlockedMount).is_empty());
-                continue;
-            };
-            let entry = next_entry(item)?;
+            let entry = next_entry(walk.visit_stat(original.clone(), &folder, None, false, &st))?;
             assert_eq!(entry.path, original);
-            assert_eq!(entry.node.node_type, expected);
             // A link node has no descriptor, so it has no SACL to miss.
             assert_eq!(
                 notes.of(WalkNoteKind::SaclDropped).len(),
-                usize::from(expected == NodeType::Dir)
+                usize::from(crosses)
             );
-            if expected == NodeType::Dir {
+            if crosses {
+                assert_eq!(entry.node.node_type, NodeType::Dir);
                 let mut directory_attrs = st.win.clone();
                 directory_attrs.file_attributes = Some(0x10);
                 let mut expected_attrs = directory_attrs.to_generic();
-                let mut add = |key: &str, json: &str| -> anyhow::Result<()> {
-                    let value = serde_json::value::RawValue::from_string(json.to_owned())?;
-                    _ = expected_attrs.insert(key.to_owned(), value);
-                    Ok(())
-                };
-                add(
-                    EXTENDED_ATTRIBUTES,
-                    r#"{"attributes":[{"name":"bW91bnQtZWE=","flags":128}]}"#,
-                )?;
-                // A crossed mount that is empty looks the same but was read.
-                if note.is_some() {
-                    add(CONTENT_NOT_CAPTURED, r#"{"reason":"blocked-mount"}"#)?;
-                }
+                _ = expected_attrs.insert(
+                    EXTENDED_ATTRIBUTES.to_owned(),
+                    serde_json::value::RawValue::from_string(
+                        r#"{"attributes":[{"name":"bW91bnQtZWE=","flags":128}]}"#.to_owned(),
+                    )?,
+                );
                 for (key, value) in &expected_attrs {
                     assert_eq!(
                         entry.node.generic_attributes.get(key).map(|raw| raw.get()),
@@ -1173,82 +1094,97 @@ mod tests {
                     entry.node.meta.ctime,
                     timestamp(st.ctime, &original, "ctime", &source.shared.notes)
                 );
-            } else {
-                assert!(entry.node.meta.extended_attributes.is_empty());
-                for key in [EXTENDED_ATTRIBUTES, CONTENT_NOT_CAPTURED] {
-                    assert!(!entry.node.generic_attributes.contains_key(key), "{key}");
-                }
-                assert!(
-                    !entry
-                        .node
-                        .generic_attributes
-                        .contains_key(crate::winattrs::SECURITY_DESCRIPTOR)
-                );
-            }
-            if crosses {
                 let child = next_entry(walk.next())?;
                 assert_eq!(child.path, original.join("file"));
-                let mut reader = open_file(child.open)?;
                 let mut content = String::new();
-                io::Read::read_to_string(&mut reader, &mut content)?;
+                io::Read::read_to_string(&mut open_file(child.open)?, &mut content)?;
                 assert_eq!(content, "shadow data");
+            } else {
+                assert_eq!(entry.node.node_type, NodeType::from_link(Path::new(target)));
+                assert!(entry.node.meta.extended_attributes.is_empty());
+                for key in [
+                    EXTENDED_ATTRIBUTES,
+                    CONTENT_NOT_CAPTURED,
+                    crate::winattrs::SECURITY_DESCRIPTOR,
+                ] {
+                    assert!(!entry.node.generic_attributes.contains_key(key), "{key}");
+                }
             }
             assert!(walk.next().is_none());
-            let blocked = notes.of(WalkNoteKind::BlockedMount);
-            match note {
-                Some(detail) => {
-                    assert_eq!(blocked, [(Some(original.clone()), detail.to_owned())]);
-                }
-                None => assert!(blocked.is_empty()),
-            }
+            let expected: Vec<_> = note
+                .iter()
+                .map(|detail| (Some(original.clone()), (*detail).to_owned()))
+                .collect();
+            assert_eq!(notes.of(WalkNoteKind::BlockedMount), expected);
         }
+
+        let (source, _) = recorded_source(resolver)?;
+        let st = mount_point(&st, "not a directory", true, false);
+        assert!(matches!(
+            source
+                .entries()
+                .visit_stat(original.clone(), &folder, None, false, &st),
+            Some(Err(error)) if error.path == original
+        ));
         Ok(())
     }
 
-    /// A mount point with a recall attribute is never crossed, even where the resolver
-    /// would read it.
+    /// A volume is entered once per branch, so a cycle ends with a warning that names where
+    /// the branch entered it. Sibling mounts of one volume are all crossed.
     #[cfg(unix)]
     #[test]
-    fn recall_vetoes_crossing_a_mount() -> anyhow::Result<()> {
-        #[derive(Debug)]
-        struct Crossing(PathBuf);
-
-        impl Resolver for Crossing {
-            fn resolve(&self, _: &Path) -> Resolved {
-                Resolved::Read(self.0.clone())
-            }
-        }
-
+    fn a_volume_is_entered_once_per_branch() -> anyhow::Result<()> {
         let fixture = hodd_test_fixture::TestDir::new()?;
-        let shadow = fixture.path().join("shadow");
-        std::fs::create_dir(&shadow)?;
-        std::fs::write(shadow.join("file"), b"must not be read")?;
-        // The entry's own read path differs from the mapped target, so the resolver would
-        // cross it.
-        let mount = fixture.path().join("mount");
-        std::fs::create_dir(&mount)?;
-        let link = PathBuf::from("target");
-        let mut st = sys::stat(&mount, &sys::SdPolicy::default())?;
-        st.kind = Kind::MountPoint {
-            target: link.clone(),
-            is_volume_mount: true,
-            recall: true,
-        };
-        let (source, notes) = recorded_source(Crossing(shadow.clone()))?;
+        // `c` is only a string prefix of `c1`, not the same volume.
+        let [c, c1] = ["c", "c1"].map(|name| fixture.path().join(name));
+        std::fs::create_dir_all(c.join("Data/Deep"))?;
+        std::fs::create_dir(&c1)?;
+        std::fs::write(c1.join("file"), b"")?;
+        let st = sys::stat(&c1, &sys::SdPolicy::default())?;
+        let (source, notes) = recorded_source(Volumes(vec![("C", c.clone()), ("V", c1.clone())]))?;
         let mut walk = source.entries();
-        let original = PathBuf::from("/original/mount");
-        let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
-        assert_eq!(entry.node.node_type, NodeType::from_link(&link));
-        assert!(walk.next().is_none());
-        // Without the recall attribute the same entry is crossed.
-        if let Kind::MountPoint { recall, .. } = &mut st.kind {
-            *recall = false;
+        let to = |target| mount_point(&st, target, true, false);
+
+        // The root is a folder of volume C, listed with one directory below it.
+        let data = PathBuf::from("/orig/Data");
+        let root = next_entry(walk.visit(data.clone(), &c.join("Data"), None, true))?;
+        assert_eq!(root.path, data);
+        let deep = next_entry(walk.next())?.path;
+        assert_eq!(deep, data.join("Deep"));
+
+        for name in ["m1", "m2"] {
+            let mount = deep.join(name);
+            let entry = next_entry(walk.visit_stat(mount.clone(), &c1, None, false, &to("V")))?;
+            assert_eq!(entry.node.node_type, NodeType::Dir, "{name}");
+            for target in ["C", "V"] {
+                let back = mount.join(target);
+                let entry =
+                    next_entry(walk.visit_stat(back.clone(), &c1, None, false, &to(target)))?;
+                assert_eq!(entry.node.node_type, NodeType::from_link(Path::new(target)));
+            }
+            assert_eq!(next_entry(walk.next())?.path, mount.join("file"));
+            // Leave the mounted volume, as the walk does before the next sibling.
+            _ = walk.stack.pop();
         }
-        let entry = next_entry(walk.visit_stat(original.clone(), &mount, None, false, &st))?;
-        assert_eq!(entry.node.node_type, NodeType::Dir);
-        assert_eq!(next_entry(walk.next())?.path, original.join("file"));
+        let skipped = |path: PathBuf, from: &Path| {
+            let detail = format!(
+                "recorded as a link; its volume is already being read from {}, and anything on it \
+                 outside that folder is not read here",
+                from.display()
+            );
+            (Some(path), detail)
+        };
+        let (m1, m2) = (deep.join("m1"), deep.join("m2"));
+        assert_eq!(
+            notes.of(WalkNoteKind::BlockedMount),
+            [
+                skipped(m1.join("C"), &data),
+                skipped(m1.join("V"), &m1),
+                skipped(m2.join("C"), &data),
+                skipped(m2.join("V"), &m2),
+            ]
+        );
         assert!(walk.next().is_none());
-        assert_eq!(notes.of(WalkNoteKind::BlockedMount).len(), 1);
         Ok(())
     }
 

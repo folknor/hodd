@@ -75,15 +75,8 @@ pub(crate) enum PlanError<E> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PlannedEdge {
-    pub folder: Vec<Vec<u16>>,
-    pub child: usize,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct PlannedVolume {
     pub name: Vec<u16>,
-    pub edges: Vec<PlannedEdge>,
     probed: bool,
     folders: Option<Vec<Vec<Vec<u16>>>>,
     whole_expanded: bool,
@@ -113,7 +106,6 @@ impl Plan {
         }
         self.volumes.push(PlannedVolume {
             name: name.to_vec(),
-            edges: Vec::new(),
             probed: false,
             folders: None,
             whole_expanded: false,
@@ -160,11 +152,12 @@ impl<T: Topology> Planner<'_, T> {
         self.unlocated
             .extend(found.unlocated.into_iter().map(|u| (vol, u)));
         let mut f = found.located;
-        // The folders of one volume must be prefix-free, so `ShadowMap::resolve` has at most
-        // one candidate per hop and a fresh lookup picks the edge the walk crossed. A stable
-        // NTFS topology cannot break this: a mount reparse point needs an empty directory, and
-        // a folder below a mount belongs to the child volume (normalization would fail). The
-        // likely cause is a topology changing under enumeration; no plan is trustworthy then.
+        // The folders of one volume must be prefix-free. A stable NTFS topology cannot break
+        // this: a mount reparse point needs an empty directory, and a folder below a mount
+        // belongs to the child volume (normalization would fail). The likely cause is a
+        // topology changing under enumeration. `mount_target` follows the folders above the
+        // one it asks about, so the inner query could then answer for a mount on another
+        // volume, and the volume mounted here would be left out of the snapshot set.
         // Components compare exactly, so case-sensitive siblings stay distinct. A repeated
         // folder is the same directory enumerated twice and is coalesced.
         // Sorted by components, a folder's descendants directly follow it.
@@ -207,13 +200,6 @@ impl<T: Topology> Planner<'_, T> {
             if folder.len() <= rel.len() || !folder.starts_with(rel) {
                 continue;
             }
-            if self.plan.volumes[vol]
-                .edges
-                .iter()
-                .any(|e| e.folder == folder)
-            {
-                continue; // already planned through another scope on this volume
-            }
             let parent_name = self.plan.volumes[vol].name.clone();
             let mut folder_text = Vec::new();
             for c in &folder {
@@ -231,9 +217,6 @@ impl<T: Topology> Planner<'_, T> {
                 return Err(PlanError::MountCycle { volume: child_name });
             }
             self.probe(child)?;
-            self.plan.volumes[vol]
-                .edges
-                .push(PlannedEdge { folder, child });
             ancestry.push(child);
             self.expand(child, &[], ancestry)?;
             ancestry.pop();
@@ -370,7 +353,6 @@ pub(crate) mod tests {
         // V2 is outside every scope: never probed, never snapshotted.
         assert_eq!(t.probes, vec![w(V1), w(V3)]);
         assert_eq!(p.volumes.len(), 2);
-        assert_eq!(p.volumes[0].edges.len(), 1);
     }
 
     #[test]
@@ -395,7 +377,7 @@ pub(crate) mod tests {
             match plan_for(&mut t, &[data]) {
                 Ok(p) => {
                     assert!(!may, "{depth} {ancestor}");
-                    assert_eq!(p.volumes[0].edges.len(), 1);
+                    assert_eq!(p.volumes.len(), 2);
                 }
                 Err(e) => {
                     assert!(may, "{depth} {ancestor}");
@@ -451,14 +433,14 @@ pub(crate) mod tests {
                 if volume == w(V1) && outer == vec![w("M")] && inner == vec![w("M"), w("J")]
         ));
         // A sibling sharing a string prefix, or differing only in case, is not an overlap;
-        // the same folder enumerated twice is one edge.
+        // the same folder enumerated twice is one folder.
         let mut t2 = FakeTopo::default();
         t2.mount(V1, r"M\", V2);
         t2.mount(V1, r"M\", V2);
         t2.mount(V1, r"MJ\", V3);
         t2.mount(V1, r"m\", V3);
         let p = plan_for(&mut t2, &[(r"C:\", V1, "")]).expect("planning succeeds");
-        assert_eq!(p.volumes[0].edges.len(), 3);
+        assert_eq!(p.volumes[0].folders.as_ref().map(Vec::len), Some(3));
     }
 
     #[test]

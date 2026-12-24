@@ -80,7 +80,9 @@ except = [
     '^        let b = buf\(IO_REPARSE_TAG_MOUNT_POINT, r"\x5c\?\?\x5cD:\x5cdata", "", None\);$',
     '^        let root = r"\x5c\?\?\x5cvOlUmE\{01234567-89ab-CDEF-0123-456789abcdef\}";$',
     '^                r"\x5c\?\?\x5c(?:C:\x5cTarget(?:\x5cfile)?|Volume\{01234567-89ab-cdef-0123-456789abcdef\}\x5c)",$',
-    '^        Resolved::Read\(PathBuf::from\(format!\(r"\x5c{2}\?\x5c\{\}", label\.display\(\)\)\)\)$',
+    '^        Some\(PathBuf::from\(format!\(r"\x5c{2}\?\x5c\{\}", label\.display\(\)\)\)\)$',
+    '^ *(?:const MOUNTED: &str = |"name": )?r"\x5c{2}\?\x5cVolume\{[0-9a-f-]{36}\}\x5c";?$',
+    '^        let nt = \|n\| format!\(r"\x5c\?\?\x5cVolume\{\{\{n\}1111111-0000-0000-0000-00000000000a\}\}\x5c"\);$',
 ]
 pattern = '\x5c{2,4}\?\x5c|\x5c{1,2}\?\?\x5c'
 require_live_paths = true
