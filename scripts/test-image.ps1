@@ -29,7 +29,7 @@ if (!$IsWindows) {
     function New-CaptureScratch($Path) { New-Item -Type Directory $Path | Out-Null }
 }
 
-$root = Join-Path (Resolve-Path "$PSScriptRoot/..") ".image-test-$([guid]::NewGuid())"
+$root = Join-Path (Resolve-Path "$PSScriptRoot/..") 'data' 'test-scratch' "image-$([guid]::NewGuid())"
 $source = Join-Path $root 'shadow'
 $stage = Join-Path $root 'staging'
 $outputFile = Join-Path $root 'output.vhdx'

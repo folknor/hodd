@@ -110,7 +110,7 @@ function Export-Image($Mode, $Destination) {
             $shadow -notmatch '^\\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy[0-9]+\\\z') {
             throw 'Expected Windows on C:\Windows and a VSS device root'
         }
-        $patterns = ConvertFrom-Json -NoEnumerate $env:HODD_IMAGE_EXCLUDES
+        $patterns = ConvertFrom-Json -NoEnumerate -InputObject $env:HODD_IMAGE_EXCLUDES
     }
     $parent = [IO.Path]::GetDirectoryName($Destination)
     $uncWim = '^\\\\(?!\.\.?\\)[^\\?:]+\\[^\\:]+\\[^:]+\.wim\z'

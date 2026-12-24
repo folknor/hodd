@@ -18,25 +18,7 @@ Test-Case 'cache replacement with a second process holding the damaged file open
     [IO.File]::WriteAllBytes($cachedSnapshot, $bad)
     $marker = Join-Path $root 'cache-reader-ready'
     $release = Join-Path $root 'cache-reader-release'
-    $readerScript = Join-Path $root 'cache-reader.ps1'
-    @'
-param([string]$File, [string]$Marker, [string]$Release)
-$ErrorActionPreference = 'Stop'
-$stream = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite, Delete')
-try {
-    Set-Content -LiteralPath $Marker -Value 'open'
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    while (-not (Test-Path -LiteralPath $Release)) {
-        if ($timer.Elapsed.TotalSeconds -gt 30) { throw 'Reader release timed out' }
-        Start-Sleep -Milliseconds 50
-    }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
-    finally { $sha.Dispose() }
-} finally {
-    $stream.Dispose()
-}
-'@ | Set-Content -LiteralPath $readerScript
+    $readerScript = Join-Path $PSScriptRoot 'windows-cache-reader.ps1'
     # The reader must retain the damaged bytes from before hodd atomically replaces the file.
     $preReplacementHash = (Get-FileHash -LiteralPath $cachedSnapshot).Hash
     $output = Join-Path $logs 'cache-reader.txt'

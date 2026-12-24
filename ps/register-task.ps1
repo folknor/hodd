@@ -46,7 +46,7 @@ Set-StrictMode -Version 3
 # Always quote the argument, doubling backslashes before quotes and at the end as required
 # by the Windows command-line parser. In particular, a trailing backslash must not escape
 # the closing quote around the config path.
-function Quote-WindowsCommandLineArgument([string]$Argument) {
+function ConvertTo-WindowsCommandLineArgument([string]$Argument) {
     $quoted = New-Object System.Text.StringBuilder
     [void]$quoted.Append([char]34)
     $backslashes = 0
@@ -105,7 +105,7 @@ if (-not [int]::TryParse([string]$limitOutput, [System.Globalization.NumberStyle
 }
 $limit = New-TimeSpan -Minutes $limitMinutes
 
-$configArgument = Quote-WindowsCommandLineArgument $Config
+$configArgument = ConvertTo-WindowsCommandLineArgument $Config
 # The same minutes go on the command line, so `backup` can refuse a config that outgrew them.
 $backupArguments = "backup --config $configArgument --task-time-limit-minutes $limitMinutes"
 # hodd is the task's action itself: its log is the run's hodd.log in the state directory,

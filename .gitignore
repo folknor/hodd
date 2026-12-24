@@ -3,6 +3,8 @@
 research
 # Downloaded stock restic/rest-server releases used by the interop integration test.
 interop-bin
+# Downloaded lint tools, from scripts/fetch-lint-tools.sh.
+lint-bin
 target
 .claude
 .codex

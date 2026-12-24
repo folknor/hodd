@@ -25,7 +25,7 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
     throw "Expected failure: $Message"
 }
 
-$root = (New-Item -ItemType Directory (Join-Path $repo ".smoke-password-test-$([guid]::NewGuid())")).FullName
+$root = (New-Item -ItemType Directory (Join-Path $repo "data/test-scratch/smoke-password-$([guid]::NewGuid())")).FullName
 try {
     $fixture = New-Item -ItemType Directory (Join-Path $root 'Fixture')
     $nested = New-Item -ItemType Directory (Join-Path $fixture.FullName 'nested')

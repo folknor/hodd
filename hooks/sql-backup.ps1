@@ -229,7 +229,7 @@ function Test-StatementEnded($err) {
 # failing must not grow the stage by one file per run. The original error still fails the hook.
 function Remove-OwnPartial([string]$path) {
     try { Remove-Item -LiteralPath $path -ErrorAction Stop }
-    catch [System.Management.Automation.ItemNotFoundException] {}
+    catch [System.Management.Automation.ItemNotFoundException] { return }
     catch { Write-Warning "could not remove ${path}: $_" }
 }
 

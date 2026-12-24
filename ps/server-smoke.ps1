@@ -1,5 +1,7 @@
 #Requires -Version 7.2
 #Requires -RunAsAdministrator
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword',
+    'ResticPasswordFile', Justification = 'A path, not a password')]
 [CmdletBinding(DefaultParameterSetName = 'Range')]
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -23,6 +25,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'smoke-compare.ps1')
+$systemCheckScript = Join-Path $PSScriptRoot 'smoke-system-check.ps1'
 
 if ($PSCmdlet.ParameterSetName -eq 'Fixture') {
     $selected = @('SmallBackup', 'Restore')
@@ -83,21 +86,7 @@ function Invoke-SystemCheck {
     $resultPath = Join-Path $work 'system-result.txt'
     @{ exe = $Exe; config = $Config; output = $outputPath; result = $resultPath } |
         ConvertTo-Json | Set-Content -LiteralPath $argumentsFile
-    @'
-$ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $false
-$job = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'system-arguments.json') -Raw | ConvertFrom-Json
-[Security.Principal.WindowsIdentity]::GetCurrent().User.Value | Set-Content -LiteralPath $job.output
-& $job.exe check-config --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
-$code = $LASTEXITCODE
-if ($code -eq 0) {
-    # Listing snapshots proves SYSTEM can decrypt the repository and reach it.
-    & $job.exe snapshots --config $job.config 2>&1 | Out-File -LiteralPath $job.output -Append
-    $code = $LASTEXITCODE
-}
-$code | Set-Content -LiteralPath $job.result
-exit $code
-'@ | Set-Content -LiteralPath $worker
+    Copy-Item -LiteralPath $systemCheckScript -Destination $worker
 
     $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') `
         -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$worker`""

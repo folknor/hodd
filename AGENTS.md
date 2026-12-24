@@ -16,7 +16,7 @@ Backup tool for Windows servers to a restic-format repository (rest-server on th
 
 Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: every diagnostic prints every time, and errors in files with unstaged changes are listed first.
 
-- `brokkr check` - gremlins + textlint + clippy (including the Windows lint sweeps) + all tests
+- `brokkr check` - gremlins + textlint + PowerShell and workflow lint + clippy (including the Windows lint sweeps) + all tests, with the PowerShell mock tests
 - `brokkr check -p <crate>` - scope to one package (e.g. `-p hodd-repo`). You generally do not want to run this; a single `brokkr check` is faster than 2-3 `-p` runs
 - `brokkr check -- --test <file>` - forward args to `cargo test` (args after the second `--` go to the test binary)
 - `brokkr test -p <crate> <NAME>` - focused single-test runner. In this workspace it builds the dev profile by default (`brokkr.toml` sets `[test] debug = true`), and it always passes `--include-ignored --nocapture --test-threads=1`. `<NAME>` is a case-sensitive substring filter (matches both unit and integration tests). Streams the test's own stdout/stderr live and prints a `[test] PASS/FAIL` footer with wall time. Defaults to `--all-features`.
@@ -30,6 +30,7 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 ### Host setup
 
 - The interop tests need release binaries of restic and rest-server in `interop-bin/` (gitignored). Fetch them with `scripts/fetch-interop-bins.sh`.
+- The script checks need PowerShell 7.2, PSScriptAnalyzer and actionlint in `lint-bin/` (gitignored), pinned in `scripts/lint-versions.env`. Fetch them with `scripts/fetch-lint-tools.sh`.
 
 ## Invariants
 

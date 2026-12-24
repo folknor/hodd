@@ -46,6 +46,34 @@ packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
 
+# The gremlin scan reads no other script or pin format on its own.
+[gremlins]
+include = ["**/*.ps1", "**/*.psd1", "**/*.env", "**/*.lua", "**/*.cs"]
+
+# The tools are pinned in scripts/lint-versions.env and fetched by scripts/fetch-lint-tools.sh.
+# A missing one fails its check. lint-powershell.ps1 says what the PowerShell lint covers.
+[[script_check]]
+name = "powershell-lint"
+command = "scripts/lint.sh powershell"
+expect = "powershell lint ok"
+match = "exact"
+stage = "background"
+
+# The mock tests that need no Windows, at PowerShell 7.2, and the tests of the lint itself.
+[[script_check]]
+name = "powershell-tests"
+command = "scripts/lint.sh powershell-tests"
+expect = "powershell tests ok"
+match = "exact"
+stage = "background"
+
+[[script_check]]
+name = "workflow-lint"
+command = "scripts/lint.sh workflows"
+expect = "workflow lint ok"
+match = "exact"
+stage = "background"
+
 # No companion rule for drive offsets (`[..2]`, `[2..]`, `len() > 3`): no code outside
 # hodd-vss's path.rs slices at a drive offset today, and a literal rule for those offsets
 # hits only repository pack sharding, hex id tests and placeholder parsing. A caller could
@@ -155,7 +183,7 @@ message = "use the tag constants or helpers in crate::protocol::tags"
 # in the state directory. A tripwire on quoted or separator-bounded names.
 [[textlint]]
 name = "script-state-layout"
-paths = ["scripts/**/*.ps1", "ps/**/*.ps1"]
+paths = ["scripts/**/*.ps1", "ps/**/*.ps1", "hooks/**/*.ps1", "crates/**/*.ps1"]
 pattern = '''(?i)['"\\/](?:status\.json|runs|cache|runs\.jsonl|\.hodd-run\.lock|run\.lock)['"\\/]'''
 require_live_paths = true
 message = "read state paths from hodd check-config --json, not by spelling them"
@@ -165,7 +193,7 @@ message = "read state paths from hodd check-config --json, not by spelling them"
 # when that text's spelling moves.
 [[textlint]]
 name = "script-config-text-patch"
-paths = ["scripts/**/*.ps1", "ps/**/*.ps1"]
+paths = ["scripts/**/*.ps1", "ps/**/*.ps1", "hooks/**/*.ps1", "crates/**/*.ps1"]
 pattern = '''(?i)-Raw\s*\)\s*\.\s*Replace\s*\('''
 multiline = true
 require_live_paths = true

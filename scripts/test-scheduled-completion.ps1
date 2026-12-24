@@ -1,20 +1,24 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 
-# Load the production waiters without running the Windows-only harness setup.
+# The named functions of one production script, without running its Windows-only setup. Each
+# waiter is loaded in its own scope, so neither script can stand in for the other.
 $repo = Split-Path -Parent $PSScriptRoot
-foreach ($source in 'ps/server-smoke.ps1', 'scripts/windows-e2e.ps1') {
+function Get-ProductionFunction([string]$Source, [string[]]$Names) {
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $repo $source), [ref]$tokens, [ref]$errors)
+        (Join-Path $repo $Source), [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-    $definitions = $ast.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -in 'Invoke-SystemCheck', 'Wait-ScheduledTaskRun', 'Test-ScheduledRunStatus'
-    }, $false)
-    foreach ($definition in $definitions) { . ([scriptblock]::Create($definition.Extent.Text)) }
+    $texts = foreach ($name in $Names) {
+        $found = @($ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $false))
+        if ($found.Count -ne 1) { throw "Expected one function $name in $Source, found $($found.Count)" }
+        $found[0].Extent.Text
+    }
+    [scriptblock]::Create($texts -join "`n")
 }
 
 $taskName = 'mock task'
@@ -40,6 +44,9 @@ function Read-Status {
     [pscustomobject]@{ run_id = 'fresh-run'; exit_code = 1 }
 }
 function Start-Sleep {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '',
+        Justification = 'Each poll of a waiter advances the mocked task')]
+    param()
     $script:poll++
     if ($script:poll -gt 3) { throw 'Waiter ignored the completed run' }
     if ($script:mode -eq 'System') {
@@ -59,9 +66,12 @@ function Start-ScheduledTask {}
 function Unregister-ScheduledTask {}
 
 $previousRunId = (Read-Status).run_id
-$info = Wait-ScheduledTaskRun -Deadline ($timestamp.AddMinutes(1)) -NewRun {
-    param($taskInfo)
-    Test-ScheduledRunStatus $taskInfo $previousRunId
+$info = & {
+    . (Get-ProductionFunction 'scripts/windows-e2e.ps1' 'Wait-ScheduledTaskRun', 'Test-ScheduledRunStatus')
+    Wait-ScheduledTaskRun -Deadline ((Get-Date).AddMinutes(1)) -NewRun {
+        param($taskInfo)
+        Test-ScheduledRunStatus $taskInfo $previousRunId
+    }
 }
 if ($script:poll -ne 3 -or $info.LastTaskResult -ne 1) {
     throw 'Demand start accepted stale status, an old result, or a running task'
@@ -69,13 +79,21 @@ if ($script:poll -ne 3 -or $info.LastTaskResult -ne 1) {
 
 $script:mode = 'System'
 $script:poll = 0
-$work = (New-Item -ItemType Directory (Join-Path $repo ".system-check-test-$([guid]::NewGuid())")).FullName
+$work = (New-Item -ItemType Directory (Join-Path $repo "data/test-scratch/system-check-$([guid]::NewGuid())")).FullName
 try {
     $logs = (New-Item -ItemType Directory (Join-Path $work 'logs')).FullName
     $Exe = 'mock-hodd'
     $Config = 'mock-config'
-    Invoke-SystemCheck
+    $systemCheckScript = Join-Path $repo 'ps/smoke-system-check.ps1'
+    & {
+        . (Get-ProductionFunction 'ps/server-smoke.ps1' 'Invoke-SystemCheck')
+        Invoke-SystemCheck
+    }
     if ($script:poll -ne 3) { throw 'SYSTEM check accepted a partial result or a running task' }
+    $worker = Join-Path $work 'check-system.ps1'
+    if ((Get-FileHash -LiteralPath $worker).Hash -ne (Get-FileHash -LiteralPath $systemCheckScript).Hash) {
+        throw 'The SYSTEM task was not given smoke-system-check.ps1'
+    }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
 }
