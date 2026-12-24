@@ -162,7 +162,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// A path as compared by [`check_layout`]: lower-cased components, Windows verbatim
+/// A path as [`Layout`] compares it: lower-cased components, Windows verbatim
 /// prefixes folded into their plain form.
 fn key(path: &Path) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -185,127 +185,196 @@ fn key(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether two paths are one under [`check_layout`]'s comparison.
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    key(a) == key(b)
-}
-
 /// Whether `a` is `b` or an ancestor of it.
 fn at_or_above(a: &[String], b: &[String]) -> bool {
     b.starts_with(a)
 }
 
-/// Refuses a configuration whose files and the state layout would overwrite, delete or
-/// turn into directories each other's paths. Every path below is a slot. The state
-/// directory is shared: operator files may sit in it. Every other slot is a leaf: a file,
-/// or a directory hodd owns whole (`runs`, `cache`), with nothing else at or below it.
-/// Two slots conflict when they are the same path or one is at or below a leaf. The state
-/// directory and the status and password files' directories also reserve their
-/// [`RESERVED_PREFIX`] entries, so no configured path may pass through or be one.
+/// A path a config names or implies.
+struct Slot {
+    what: &'static str,
+    path: PathBuf,
+    key: Vec<String>,
+    /// Nothing else may be at or below it.
+    leaf: bool,
+    /// Named by the config, not derived from its state directory.
+    configured: bool,
+}
+
+impl Slot {
+    fn new(what: &'static str, path: &Path, leaf: bool, configured: bool) -> Self {
+        Self {
+            what,
+            path: path.to_path_buf(),
+            key: key(path),
+            leaf,
+            configured,
+        }
+    }
+
+    /// How the two slots conflict, with the one inside the other first.
+    fn clash<'a>(&'a self, other: &'a Self) -> Option<(&'a Self, &'static str, &'a Self)> {
+        if self.key == other.key {
+            Some((self, "is the same path as", other))
+        } else if self.leaf && at_or_above(&self.key, &other.key) {
+            Some((other, "is inside", self))
+        } else if other.leaf && at_or_above(&other.key, &self.key) {
+            Some((self, "is inside", other))
+        } else {
+            None
+        }
+    }
+}
+
+/// Every path one config names or implies, checked so that its files and the state layout
+/// do not overwrite, delete or turn into directories each other's paths. Each path is a
+/// slot. The state directory is shared: operator files may sit in it. Every other slot is
+/// a leaf: a file, or a directory hodd owns whole (`runs`, `cache`), with nothing else at
+/// or below it. Two slots conflict when they are the same path or one is at or below a
+/// leaf. The state directory and the status and password files' directories also reserve
+/// their [`RESERVED_PREFIX`] entries, so no configured path may pass through or be one.
 ///
 /// The comparison is lexical and refuses only: components compare lower-cased (Unicode),
 /// which over-refuses on a case-sensitive filesystem and is not NTFS's per-volume upcase
 /// table. Aliases (8.3 names, links, junctions, another spelling of a share) are not
-/// resolved; they are the administrator's to provision. Configs that share a state
-/// directory or status file are not compared with each other.
-pub fn check_layout(
-    state: &StateDir,
-    status: &Path,
-    password: &Path,
-    http_password: Option<&Path>,
-    config: &Path,
-) -> Result<()> {
-    struct Slot {
-        what: &'static str,
-        path: PathBuf,
-        leaf: bool,
-        configured: bool,
-    }
-    let slot = |what, path: PathBuf, leaf, configured| Slot {
-        what,
-        path,
-        leaf,
-        configured,
-    };
-    let mut slots = vec![
-        slot(
-            "[backup] state-dir",
-            state.path().to_path_buf(),
-            false,
-            true,
-        ),
-        slot("the run lock", state.lock_file(), true, false),
-        slot("the run journal", state.journal(), true, false),
-        slot("the hook run directories", state.runs(), true, false),
-        slot("the repository cache", state.cache(), true, false),
-        slot("[status] file", status.to_path_buf(), true, true),
-        slot(
-            "[repository] password-file",
-            password.to_path_buf(),
-            true,
-            true,
-        ),
-        slot("the config file", config.to_path_buf(), true, true),
-    ];
-    if let Some(file) = http_password {
-        slots.push(slot(
-            "[repository] http-password-file",
-            file.to_path_buf(),
-            true,
-            true,
-        ));
-    }
-    let keys: Vec<Vec<String>> = slots.iter().map(|s| key(&s.path)).collect();
-    for (i, a) in slots.iter().enumerate() {
-        for (j, b) in slots.iter().enumerate().skip(i + 1) {
-            if !(a.configured || b.configured) {
-                continue;
-            }
-            let (ka, kb) = (&keys[i], &keys[j]);
-            let clash = if ka == kb {
-                Some((a, "is the same path as", b))
-            } else if a.leaf && at_or_above(ka, kb) {
-                Some((b, "is inside", a))
-            } else if b.leaf && at_or_above(kb, ka) {
-                Some((a, "is inside", b))
-            } else {
-                None
-            };
-            if let Some((x, how, y)) = clash {
-                bail!(
-                    "{} {} {how} {} {}",
-                    x.what,
-                    x.path.display(),
-                    y.what,
-                    y.path.display()
-                );
-            }
+/// resolved; they are the administrator's to provision. Two configs are compared with each
+/// other only by [`Self::check_apart`], when one is derived from the other.
+pub struct Layout {
+    slots: Vec<Slot>,
+    /// The directories whose [`RESERVED_PREFIX`] entries are hodd's.
+    reserving: Vec<PathBuf>,
+    /// A local repository. [`Self::check`] leaves it out: configs with paths of their own
+    /// inside their own repository have always loaded.
+    repository: Option<Slot>,
+}
+
+impl Layout {
+    pub fn new(
+        state: &StateDir,
+        status: &Path,
+        password: &Path,
+        http_password: Option<&Path>,
+        config: &Path,
+    ) -> Self {
+        let mut slots = vec![
+            Slot::new("[backup] state-dir", state.path(), false, true),
+            Slot::new("the run lock", &state.lock_file(), true, false),
+            Slot::new("the run journal", &state.journal(), true, false),
+            Slot::new("the hook run directories", &state.runs(), true, false),
+            Slot::new("the repository cache", &state.cache(), true, false),
+            Slot::new("[status] file", status, true, true),
+            Slot::new("[repository] password-file", password, true, true),
+            Slot::new("the config file", config, true, true),
+        ];
+        if let Some(file) = http_password {
+            slots.push(Slot::new(
+                "[repository] http-password-file",
+                file,
+                true,
+                true,
+            ));
+        }
+        let reserving = [
+            Some(state.path()),
+            status.parent(),
+            password.parent(),
+            http_password.and_then(Path::parent),
+        ];
+        Self {
+            slots,
+            reserving: reserving
+                .into_iter()
+                .flatten()
+                .map(Path::to_path_buf)
+                .collect(),
+            repository: None,
         }
     }
-    let reserving = [
-        Some(state.path()),
-        status.parent(),
-        password.parent(),
-        http_password.and_then(Path::parent),
-    ];
-    for dir in reserving.into_iter().flatten() {
-        let kd = key(dir);
-        for (s, ks) in slots.iter().zip(&keys) {
-            if s.configured
-                && ks.len() > kd.len()
-                && ks.starts_with(&kd)
-                && reserved_component(&ks[kd.len()])
-            {
+
+    pub fn with_local_repository(mut self, path: &Path) -> Self {
+        self.repository = Some(Slot::new("the local repository", path, true, true));
+        self
+    }
+
+    /// Refuses a config whose own paths conflict.
+    pub fn check(&self) -> Result<()> {
+        for (i, a) in self.slots.iter().enumerate() {
+            for b in self.slots.iter().skip(i + 1) {
+                if (a.configured || b.configured)
+                    && let Some((x, how, y)) = a.clash(b)
+                {
+                    bail!(
+                        "{} {} {how} {} {}",
+                        x.what,
+                        x.path.display(),
+                        y.what,
+                        y.path.display()
+                    );
+                }
+            }
+        }
+        if let Some((slot, dir)) = self.reserves(self.slots.iter()) {
+            bail!(
+                "{} {}: names beginning with `{RESERVED_PREFIX}` in {} are reserved for hodd's locks and temporaries",
+                slot.what,
+                slot.path.display(),
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses a test config whose paths conflict with those of the production config it is
+    /// derived from, whichever of the two is in the way. The test may still have a directory
+    /// of its own inside production's state directory, which is shared.
+    pub fn check_apart(&self, production: &Self) -> Result<()> {
+        for a in self.slots.iter().chain(&self.repository) {
+            for b in production.slots.iter().chain(&production.repository) {
+                if let Some((x, how, y)) = a.clash(b) {
+                    let (of_x, of_y) = if std::ptr::eq(x, a) {
+                        ("test", "production")
+                    } else {
+                        ("production", "test")
+                    };
+                    bail!(
+                        "{} {} of the {of_x} config {how} {} {} of the {of_y} config",
+                        x.what,
+                        x.path.display(),
+                        y.what,
+                        y.path.display()
+                    );
+                }
+            }
+        }
+        for (config, other, owner) in [(self, production, "production"), (production, self, "test")]
+        {
+            let slots = config.slots.iter().chain(&config.repository);
+            if let Some((slot, dir)) = other.reserves(slots) {
                 bail!(
-                    "{} {}: names beginning with `{RESERVED_PREFIX}` in {} are reserved for hodd's locks and temporaries",
-                    s.what,
-                    s.path.display(),
+                    "{} {}: names beginning with `{RESERVED_PREFIX}` in {} are reserved for the {owner} config's locks and temporaries",
+                    slot.what,
+                    slot.path.display(),
                     dir.display()
                 );
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// The first configured path of `slots` that is, or passes through, a name this config
+    /// reserves, and the directory it is reserved in.
+    fn reserves<'a>(
+        &'a self,
+        slots: impl Iterator<Item = &'a Slot>,
+    ) -> Option<(&'a Slot, &'a Path)> {
+        slots.filter(|s| s.configured).find_map(|s| {
+            let dir = self.reserving.iter().find(|dir| {
+                let kd = key(dir);
+                s.key.starts_with(&kd) && s.key.get(kd.len()).is_some_and(|c| reserved_component(c))
+            })?;
+            Some((s, dir.as_path()))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -334,13 +403,14 @@ mod tests {
 
     fn check(state: &str, status: &str, password: &str) -> Result<(), String> {
         let root = Path::new("/srv");
-        check_layout(
+        Layout::new(
             &StateDir::new(root.join(state)),
             &root.join(status),
             &root.join(password),
             None,
             &root.join("hodd.toml"),
         )
+        .check()
         .map_err(|e| format!("{e:#}"))
     }
 
@@ -386,19 +456,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_local_repository_counts_only_between_configs() {
+        let layout = |dir: &str, repository: &str| {
+            let dir = Path::new(dir);
+            Layout::new(
+                &StateDir::new(dir.join("state")),
+                &dir.join("status.json"),
+                &dir.join("password"),
+                None,
+                &dir.join("hodd.toml"),
+            )
+            .with_local_repository(Path::new(repository))
+        };
+        // Everything production has is inside its own repository.
+        let production = layout("/srv/prod", "/srv");
+        assert!(production.check().is_ok());
+        let test = layout("/test", "/test-repo");
+        assert!(test.check_apart(&production).is_ok());
+
+        let production = layout("/srv/prod", "/srv/repo");
+        for (dir, repository) in [
+            ("/srv/repo/test", "/test-repo"),
+            ("/test", "/srv/repo/nested"),
+            ("/test", "/srv"),
+            ("/test", "/srv/prod/state/cache/repo"),
+            ("/test", "/srv/prod/state/.hodd-journal.x/repo"),
+        ] {
+            let test = layout(dir, repository);
+            assert!(test.check().is_ok(), "{dir} {repository}");
+            assert!(test.check_apart(&production).is_err(), "{dir} {repository}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn verbatim_spellings_compare_as_plain_ones() -> Result<()> {
         use anyhow::Context as _;
         let plain: Vec<u16> = r"C:\hodd\state".encode_utf16().collect();
         let verbatim = hodd_vss::path::verbatim_disk_path(&plain).context("a disk path")?;
-        let r = check_layout(
+        let r = Layout::new(
             &StateDir::new(String::from_utf16(&verbatim)?.into()),
             Path::new(r"c:\hodd\state\runs.jsonl"),
             Path::new(r"C:\hodd\p"),
             None,
             Path::new(r"C:\hodd\hodd.toml"),
-        );
+        )
+        .check();
         assert!(r.is_err());
         Ok(())
     }

@@ -2,6 +2,8 @@
 #Requires -RunAsAdministrator
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword',
     'ResticPasswordFile', Justification = 'A path, not a password')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword',
+    'TestHttpPasswordFile', Justification = 'A path, not a password')]
 [CmdletBinding(DefaultParameterSetName = 'Range')]
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -18,6 +20,8 @@ param(
     [Parameter(ParameterSetName = 'Fixture', Mandatory)][switch]$FixtureOnly,
     [string]$ResticExe = 'restic.exe',
     [string]$ResticPasswordFile,
+    [string]$TestHttpUser,
+    [string]$TestHttpPasswordFile,
     [Parameter(ParameterSetName = 'Range')]
     [ValidatePattern('^[a-fA-F0-9]{8,64}$')][string]$Snapshot
 )
@@ -26,6 +30,17 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'smoke-compare.ps1')
 $systemCheckScript = Join-Path $PSScriptRoot 'smoke-system-check.ps1'
+
+# A URL is an argument of every process it is passed to, and the transcript records it.
+function Assert-TestLogin {
+    if ($TestRepositoryUrl -match '^rest:https?://[^/?#]*@') {
+        throw 'Keep the login out of -TestRepositoryUrl; use -TestHttpUser and -TestHttpPasswordFile'
+    }
+    if ([bool]$TestHttpUser -ne [bool]$TestHttpPasswordFile) {
+        throw 'Supply -TestHttpUser and -TestHttpPasswordFile together'
+    }
+}
+Assert-TestLogin
 
 if ($PSCmdlet.ParameterSetName -eq 'Fixture') {
     $selected = @('SmallBackup', 'Restore')
@@ -138,6 +153,44 @@ function Assert-TestRepository {
     if (-not $ResticPasswordFile -or -not (Test-Path -LiteralPath $ResticPasswordFile -PathType Leaf)) {
         throw 'Supply -ResticPasswordFile for the initialized test repository'
     }
+    if ($TestHttpUser) { $null = Read-TestHttpPassword }
+}
+
+# hodd stores the password as given and restic gets it from its environment, so both must
+# see the same one: nothing is trimmed but the line ending.
+function Read-TestHttpPassword {
+    $text = (Get-Content -LiteralPath $TestHttpPasswordFile -Raw) -replace '\r?\n\z', ''
+    if (-not $text -or $text -match '[\r\n\0]' -or $text -cne $text.Trim()) {
+        throw 'Expected a single HTTP password line without surrounding whitespace'
+    }
+    $text
+}
+
+# Runs restic on the test repository with the test server's login or none. The session may
+# hold production's in the same variables, which restic would offer to the test server.
+function Invoke-TestRestic([string[]]$Arguments) {
+    $login = @{ RESTIC_REST_USERNAME = $null; RESTIC_REST_PASSWORD = $null }
+    if ($TestHttpUser) {
+        $login.RESTIC_REST_USERNAME = $TestHttpUser
+        $login.RESTIC_REST_PASSWORD = Read-TestHttpPassword
+    }
+    $inherited = @{}
+    foreach ($name in $login.Keys) { $inherited[$name] = [Environment]::GetEnvironmentVariable($name) }
+    # Unlike $null, which becomes an empty string, NullString removes the variable.
+    $apply = {
+        param($Values)
+        foreach ($name in $Values.Keys) {
+            $value = if ($null -eq $Values[$name]) { [NullString]::Value } else { $Values[$name] }
+            [Environment]::SetEnvironmentVariable($name, $value)
+        }
+    }
+    try {
+        & $apply $login
+        & $ResticExe --repo $TestRepositoryUrl --password-file $ResticPasswordFile @Arguments 2>&1 | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "restic $($Arguments[0]) exited $LASTEXITCODE" }
+    } finally {
+        & $apply $inherited
+    }
 }
 
 function Resolve-SmokePath([IO.FileSystemInfo]$Item) {
@@ -156,7 +209,7 @@ function Assert-SmokePasswordOutsideFixture([IO.DirectoryInfo]$Folder, [IO.FileI
     $resolvedPrefix = [IO.Path]::GetFullPath((Resolve-SmokePath $Folder)).TrimEnd($separator) + $separator
     if ($PasswordFile.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
         (Resolve-SmokePath $PasswordFile).StartsWith($resolvedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Move -ResticPasswordFile outside -TestFolder before running the smoke test'
+        throw 'Move the password files outside -TestFolder before running the smoke test'
     }
 }
 
@@ -169,8 +222,9 @@ function Get-FixturePath {
         if ($item.FullName -notmatch '^[A-Za-z]:\\.+' -or $item.FullName -match '[\[\]*?\r\n]') {
             throw 'Use a test folder on a local drive with no restic glob characters in its path'
         }
-        $passwordFile = Get-Item -LiteralPath $ResticPasswordFile -Force
-        Assert-SmokePasswordOutsideFixture $item $passwordFile
+        foreach ($file in @($ResticPasswordFile, $TestHttpPasswordFile) | Where-Object { $_ }) {
+            Assert-SmokePasswordOutsideFixture $item (Get-Item -LiteralPath $file -Force)
+        }
         return $item.FullName.TrimEnd('\')
     }
     $folder = Join-Path $work 'fixture'
@@ -184,19 +238,21 @@ function Get-FixturePath {
 
 # hodd derives the test config from the production one through its own parser: same
 # roots, excludes, host, repository options and durations; the test repository, a fresh
-# state directory, no hooks, no maintenance window, no event log. It refuses a test
-# repository at the production endpoint (a different endpoint reaching the same storage
-# is not caught, so the test repository must be a dedicated one).
+# state directory, the test server's login or none, no hooks, no maintenance window, no
+# event log. It refuses a test repository at the production endpoint (a different endpoint
+# reaching the same storage is not caught, so the test repository must be a dedicated one).
 function New-BackupConfig([string]$Step) {
     $path = Join-Path (Join-Path $work $Step) 'smoke.toml'
     $derive = @('derive-test-config', '--config', $Config, '--output', $path,
         '--repository-url', $TestRepositoryUrl)
+    if ($TestHttpUser) { $derive += @('--http-user', $TestHttpUser) }
     if ($Step -eq 'SmallBackup') {
         $derive += @('--path', (Get-FixturePath), '--vss', 'required')
     } else {
-        $secret = (Get-Item -LiteralPath $ResticPasswordFile).FullName
-        if ($secret -match '[\[\]*?{}\r\n]') { throw 'Use a password file path without glob characters' }
-        foreach ($private in @($work, "$work\**", $secret)) {
+        $secrets = @($ResticPasswordFile, $TestHttpPasswordFile) | Where-Object { $_ } |
+            ForEach-Object { (Get-Item -LiteralPath $_).FullName }
+        if ($secrets -match '[\[\]*?{}\r\n]') { throw 'Use password file paths without glob characters' }
+        foreach ($private in @($work, "$work\**") + $secrets) {
             $derive += @('--extra-exclude', $private.Replace('\', '/'))
         }
     }
@@ -208,6 +264,10 @@ function New-BackupConfig([string]$Step) {
     try { $secretText | & $Exe password set --config $path }
     finally { Remove-Variable secretText }
     if ($LASTEXITCODE -ne 0) { throw "hodd password set exited $LASTEXITCODE" }
+    if ($TestHttpUser) {
+        Read-TestHttpPassword | & $Exe password set --http --config $path
+        if ($LASTEXITCODE -ne 0) { throw "hodd password set --http exited $LASTEXITCODE" }
+    }
     Invoke-SmokeHodd 'check-config' $path | Out-Host
     $path
 }
@@ -254,9 +314,7 @@ function Restore-TestFolder {
     $target = Join-Path $work 'restore'
     $aclProbe = if (-not $TestFolder) { $folder }
     New-SmokeRestoreTarget $target $aclProbe
-    & $ResticExe --repo $TestRepositoryUrl --password-file $ResticPasswordFile restore $id `
-        --target $target --include $resticPath 2>&1 | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "restic restore exited $LASTEXITCODE" }
+    Invoke-TestRestic @('restore', $id, '--target', $target, '--include', $resticPath)
     $restored = Join-Path $target ($folder.Substring(0, 1) + $folder.Substring(2))
     Compare-SmokeTree -Source $folder -Restored $restored -Contents -Acl
 }

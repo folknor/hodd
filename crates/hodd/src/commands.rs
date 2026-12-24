@@ -85,6 +85,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
             config,
             output,
             repository_url,
+            http_user,
             paths,
             extra_excludes,
             vss,
@@ -93,6 +94,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
             &output,
             &crate::config::TestProfile {
                 repository_url,
+                http_user,
                 paths,
                 extra_excludes,
                 vss,
@@ -440,7 +442,7 @@ fn derive_test_config(
             dir.display()
         );
     }
-    // The test repository's URL may hold credentials.
+    // The parameters of the test repository's URL may hold a secret.
     let mut file = crate::platform::create_private(output)
         .with_context(|| format!("creating {}", output.display()))?;
     io::Write::write_all(&mut file, derived.as_bytes())?;
@@ -571,6 +573,7 @@ mod tests {
         let output = dir.path().join("smoke/smoke.toml");
         let profile = crate::config::TestProfile {
             repository_url: "local:other".into(),
+            http_user: None,
             paths: Vec::new(),
             extra_excludes: Vec::new(),
             vss: None,

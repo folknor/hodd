@@ -1224,6 +1224,175 @@ mod tests {
         Ok(())
     }
 
+    /// The files at these paths, each with the bytes `x`, under a listed directory where
+    /// the path has one. Before the entry at `gate.0` the walk waits for `gate.1`.
+    struct GatedSource {
+        paths: Vec<&'static str>,
+        gate: Option<(usize, Arc<Mutex<Receiver<()>>>)>,
+        opened: Arc<AtomicUsize>,
+    }
+
+    impl ReadSource for GatedSource {
+        type Open = Cursor<Vec<u8>>;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
+
+        fn entries(&self) -> Self::Iter {
+            let gate = self.gate.clone();
+            let opened = self.opened.clone();
+            let paths = self.paths.clone();
+            Box::new(paths.into_iter().enumerate().map(move |(i, path)| {
+                if let Some((at, gate)) = &gate
+                    && *at == i
+                    && gate
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .is_ok()
+                {
+                    _ = opened.fetch_add(1, Ordering::SeqCst);
+                }
+                let path = PathBuf::from("/src").join(path);
+                let name = path.file_name().unwrap().to_owned();
+                let file = path.extension().is_some();
+                let (node_type, size) = if file {
+                    (NodeType::File, 1)
+                } else {
+                    (NodeType::Dir, 0)
+                };
+                let meta = Metadata {
+                    size,
+                    ..Metadata::default()
+                };
+                Ok(ReadSourceEntry {
+                    node: Node::new_node(&name, node_type, meta),
+                    open: file.then(|| Cursor::new(b"x".to_vec())),
+                    path,
+                })
+            }))
+        }
+    }
+
+    /// Reports when the tree archiver gets the file `next.f`, with every earlier item applied.
+    struct SignalNext(Mutex<Sender<()>>);
+
+    impl Observer for SignalNext {
+        fn tree_item(&self, item: &tree_archiver::TreeItem) {
+            if let tree::TreeType::Other((_, node, _)) = item
+                && node.name == "next.f"
+            {
+                _ = self.0.lock().unwrap().send(());
+            }
+        }
+    }
+
+    /// The tag and the count say whether the snapshot references a tree nothing could
+    /// repair, whatever tags the caller passed. The tree here is skipped at `a` because the
+    /// index lists it, without room to keep its bytes, and only then found unreadable at
+    /// the parent's `b`.
+    #[test]
+    fn the_unrepaired_tag_and_count_follow_the_archive() -> anyhow::Result<()> {
+        use std::io::{Seek as _, Write as _};
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        let options = RepositoryOptions::default();
+        let open = || {
+            Repository::new(&options, backend.clone())
+                .open(&crate::Credentials::password("test"))?
+                .to_indexed_ids()
+        };
+        let opened = Arc::new(AtomicUsize::new(0));
+        let source = |paths, gate| GatedSource {
+            paths,
+            gate,
+            opened: opened.clone(),
+        };
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let mut tagged = SnapshotOptions::default().to_snapshot()?;
+        _ = tagged.tags.0.insert(UNREPAIRED_TREES_TAG.to_owned());
+        let parent = new_repo(&dir).archive(
+            &BackupOptions::default(),
+            None,
+            &source(vec!["b", "b/x.f"], None),
+            tagged,
+            &diagnostics,
+        )?;
+        let repo = open()?;
+        let saved = repo.get_snapshot(&parent.id)?;
+        assert!(!saved.tags.contains(UNREPAIRED_TREES_TAG));
+        assert_eq!(saved.summary.unwrap().unrepaired_trees, 0);
+
+        let damaged = repo
+            .node_from_snapshot_and_path(&parent, "src/b")?
+            .subtree
+            .unwrap();
+        let copies = crate::index::ReadIndex::get_ids(
+            repo.index(),
+            BlobType::Tree,
+            &crate::blob::BlobId::from(*damaged),
+        );
+        assert_eq!(copies.len(), 1);
+        let pack = crate::backend::layout::RepoLayout::Local.file_path(
+            dir.path(),
+            FileType::Pack,
+            &copies[0].pack,
+        );
+        let mut permissions = std::fs::metadata(&pack)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&pack, permissions)?;
+        let mut pack = std::fs::OpenOptions::new().write(true).open(&pack)?;
+        _ = pack.seek(std::io::SeekFrom::Start(copies[0].location.offset.into()))?;
+        pack.write_all(&vec![0; copies[0].location.length as usize])?;
+        drop(pack);
+
+        // The repaired case comes last, since it leaves a readable copy behind.
+        for (cores, last, unrepaired) in [(1, "b/y.f", 1), (4, "b/y.f", 1), (4, "b/x.f", 0)] {
+            opened.store(0, Ordering::SeqCst);
+            let repo = open()?;
+            let (signal, wait) = mpsc::channel();
+            let mut comparison = Parent::new(repo.dbe(), repo.index(), Some(parent.tree));
+            assert_eq!(comparison.loaded_root(), Some(parent.tree));
+            let mut archiver = Archiver::with_cancel(
+                repo.dbe().clone(),
+                repo.index(),
+                repo.config(),
+                &mut comparison,
+                SnapshotOptions::default().to_snapshot()?,
+                Instant::now(),
+                Cancel::observed(Some(Arc::new(SignalNext(Mutex::new(signal))))),
+                Parallelism::for_cores(cores),
+            )?;
+            archiver.tree_archiver.skipped_tree_budget = 0;
+            // The tree iterator holds `next.f` back until it has the entry after it.
+            // An unchanged `b` writes the tree again, which repairs `a` too.
+            let paths = vec!["a", "a/x.f", "next.f", "then.f", "b", last];
+            let snap = archiver.archive(
+                &source(paths, Some((4, Arc::new(Mutex::new(wait))))),
+                &diagnostics,
+            )?;
+            assert_eq!(opened.load(Ordering::SeqCst), 1, "the gate timed out");
+            assert_eq!(diagnostics.source_errors(), []);
+
+            let repo = open()?;
+            let saved = repo.get_snapshot(&snap.id)?;
+            assert_eq!(saved.tags.contains(UNREPAIRED_TREES_TAG), unrepaired > 0);
+            let summary = saved.summary.as_ref().unwrap();
+            assert_eq!(summary.unrepaired_trees, unrepaired);
+            assert_eq!(summary.parent_tree_read_failures, 1);
+            assert_eq!(summary.error_count, 0);
+            let node = repo.node_from_snapshot_and_path(&saved, "src/a")?;
+            assert_eq!(node.subtree, Some(damaged));
+            assert_eq!(repo.get_tree(&damaged).is_err(), unrepaired > 0);
+        }
+        Ok(())
+    }
+
     /// A parent whose root tree cannot be read is not recorded as the parent, and an
     /// backup publishes a new snapshot and rewrites the root.
     #[test]

@@ -30,7 +30,7 @@ use crate::hooks::HookCommand;
 use crate::protocol::tags;
 use crate::repo::{RepoTarget, local_path, rest_url};
 use crate::rest::{RestOptions, RestTarget, UrlCredentials};
-use crate::state::{self, StateDir};
+use crate::state::{self, Layout, StateDir};
 use crate::units::{TimeWindow, parse_duration, parse_size};
 
 const SUPPORTED_VERSIONS: [i64; 1] = [1];
@@ -564,13 +564,14 @@ impl Config {
         }
         let password = resolve_password_path(dir, &password.password_file)?;
         // Password setup writes to disk, so check the same collisions as a backup.
-        state::check_layout(
+        Layout::new(
             &state,
             status.as_deref().unwrap_or(&state.default_status()),
             &password,
             http.as_deref(),
             &path,
-        )?;
+        )
+        .check()?;
         Ok(PasswordFiles {
             repository: password,
             http,
@@ -764,7 +765,7 @@ impl Config {
             http_password_file: raw.repository.http_password_file.take(),
         }
         .resolve(config_dir)?;
-        state::check_layout(
+        Layout::new(
             &state,
             status_override
                 .as_deref()
@@ -772,7 +773,8 @@ impl Config {
             &raw.repository.password_file,
             http.as_ref().map(|http| http.password_file.as_path()),
             &path,
-        )?;
+        )
+        .check()?;
         let RawRepositoryConfig {
             url,
             password_file,
@@ -833,6 +835,22 @@ impl Config {
         self.status_override
             .clone()
             .unwrap_or_else(|| state.default_status())
+    }
+
+    /// Every path this config names or implies, with its local repository.
+    fn layout(&self) -> Layout {
+        let http = self.repository.http.as_ref();
+        let layout = Layout::new(
+            &self.state,
+            &self.status_file(&self.state),
+            &self.repository.password_file,
+            http.map(|http| http.password_file.as_path()),
+            &self.path,
+        );
+        match &self.repository.target {
+            RepoTarget::Local(path) => layout.with_local_repository(path),
+            RepoTarget::Rest(_) => layout,
+        }
     }
 
     /// Resolve on-disk spelling and reject overlapping roots, including filesystem aliases.
@@ -1004,11 +1022,17 @@ fn canonical_host(host: &str) -> String {
 /// The repository password file of a derived test config, beside it. The name says
 /// nothing about the format, which the test config inherits from production.
 pub const TEST_PASSWORD_FILE: &str = "repository-password";
+/// The HTTP password file of a derived test config that has an HTTP login, likewise.
+pub const TEST_HTTP_PASSWORD_FILE: &str = "http-password";
 
 /// What a test config changes about the production one it is derived from.
 pub struct TestProfile {
-    /// The test repository. It must not be the production repository's endpoint.
+    /// The test repository. It must not be the production repository's endpoint, or hold a
+    /// login: it arrives on a command line, which other processes can read.
     pub repository_url: String,
+    /// The user name of the test server's HTTP login, whose password file is
+    /// [`TEST_HTTP_PASSWORD_FILE`]. `None` for a server without one.
+    pub http_user: Option<String>,
     /// Replacement backup roots. When set, the production `[exclude]` table is dropped
     /// whole before `extra_excludes` are added: its rules were written for other roots.
     pub paths: Vec<String>,
@@ -1024,8 +1048,8 @@ pub struct TestProfile {
 /// The test config keeps the production roots (unless replaced), excludes, host,
 /// repository options, tags, durations and VSS policy, and changes only what a test run
 /// must not share with production: the repository, its password file (named
-/// [`TEST_PASSWORD_FILE`] beside the output), the HTTP login (dropped: production's is not
-/// for the test repository, whose URL carries its own if it needs one), the state directory (the output's
+/// [`TEST_PASSWORD_FILE`] beside the output), the HTTP login (production's is not for the
+/// test repository, which gets the profile's or none), the state directory (the output's
 /// directory), the status file (its default in that directory). It drops every hook, the
 /// maintenance window and the event log entry. The result is parsed again as the config
 /// at `output`, so a key this release no longer accepts fails here.
@@ -1035,6 +1059,9 @@ pub struct TestProfile {
 /// that reaches the same storage (a DNS alias, a proxy, a local directory also served
 /// over REST) is not detected; a dedicated test repository remains the caller's
 /// precondition.
+///
+/// The path guard is [`Layout::check_apart`]: neither config's files may be in the way of
+/// the other's, as a test config in production's cache or run directories would be.
 pub fn derive_test_config(
     text: &str,
     source: &Path,
@@ -1047,6 +1074,13 @@ pub fn derive_test_config(
     let production =
         Config::from_raw(raw.clone(), source.clone()).context("the production config")?;
 
+    if let Some(url) = rest_url(&profile.repository_url)
+        && UrlCredentials::of(url).context("the test repository")? != UrlCredentials::None
+    {
+        bail!(
+            "the test repository's url must not hold a user name or password: name the user with --http-user and store the password with `hodd password set --http`"
+        );
+    }
     let same_backend = rest_url(&profile.repository_url).is_some()
         == matches!(production.repository.target, RepoTarget::Rest(_));
     if !same_backend && !raw.repository.options.is_empty() {
@@ -1056,8 +1090,11 @@ pub fn derive_test_config(
     }
     raw.repository.url = profile.repository_url.clone();
     raw.repository.password_file = PathBuf::from(TEST_PASSWORD_FILE);
-    raw.repository.http_user = None;
-    raw.repository.http_password_file = None;
+    raw.repository.http_user = profile.http_user.clone();
+    raw.repository.http_password_file = profile
+        .http_user
+        .as_ref()
+        .map(|_| PathBuf::from(TEST_HTTP_PASSWORD_FILE));
     raw.backup.state_dir = Some(PathBuf::from("."));
     raw.backup.no_start_after = None;
     if let Some(vss) = profile.vss {
@@ -1087,22 +1124,6 @@ pub fn derive_test_config(
     {
         bail!("the derived test config does not have the test profile's shape");
     }
-    // Production's file may not exist yet, so an empty output directory proves nothing.
-    if let Some(secret) = production.repository.secret_files().find(|file| {
-        state::same_path(file, &derived.repository.password_file)
-            || state::same_path(file, &derived.path)
-    }) {
-        bail!(
-            "the test config or its password file would be the production secret file {}",
-            secret.display()
-        );
-    }
-    if derived.state == production.state {
-        bail!(
-            "the test config would share the production state directory {}",
-            production.state.path().display()
-        );
-    }
     if derived
         .repository
         .target
@@ -1110,6 +1131,8 @@ pub fn derive_test_config(
     {
         bail!("the test repository is the production repository's endpoint");
     }
+    // Production's files may not exist yet, so an empty output directory proves nothing.
+    derived.layout().check_apart(&production.layout())?;
     Ok(format!(
         "# Derived by `hodd derive-test-config` from {}. Do not edit; derive it again.\n{derived_text}",
         source.display()
@@ -1810,11 +1833,87 @@ password-file = "PASSWORD"
                 panic!("{output} is a production secret");
             };
             assert!(
-                format!("{error:#}").contains("production secret"),
+                format!("{error:#}").contains("http-password-file"),
                 "{error:#}"
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn derived_test_config_takes_its_own_http_login() -> Result<()> {
+        let source = Path::new("prod/hodd.toml");
+        let output = Path::new("smoke/t.toml");
+        // A login in the production URL is a config that has to keep working.
+        let production = EXAMPLE.replace("https://nas", "https://db:prod-secret@nas");
+        assert!(production.contains("prod-secret"));
+        let url = "rest:https://nas.example.ts.net:8000/smoke/";
+        let text = derive_test_config(&production, source, output, &profile(url))?;
+        assert!(!text.contains("prod-secret"), "{text}");
+        assert!(!text.contains("http-"), "{text}");
+        let same = profile("rest:https://nas.example.ts.net:8000/db/");
+        assert!(derive_test_config(&production, source, output, &same).is_err());
+
+        let with_login = TestProfile {
+            http_user: Some("smoke".into()),
+            ..profile(url)
+        };
+        let text = derive_test_config(&production, source, output, &with_login)?;
+        assert!(!text.contains("prod-secret"), "{text}");
+        let http = Config::parse(&text, output)?.repository.http;
+        let http = http.context("no login")?;
+        assert_eq!(http.user, "smoke");
+        assert_eq!(
+            http.password_file,
+            std::path::absolute("smoke")?.join(TEST_HTTP_PASSWORD_FILE)
+        );
+
+        for login in ["smoke:marker@", "smoke@", ":marker@"] {
+            let url = url.replace("https://", &format!("https://{login}"));
+            let Err(error) = derive_test_config(EXAMPLE, source, output, &profile(&url)) else {
+                panic!("accepted {url}");
+            };
+            let error = format!("{error:#}");
+            assert!(error.contains("--http-user"), "{error}");
+            assert!(!error.contains("marker"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn derived_test_config_stays_clear_of_production_paths() {
+        let source = Path::new("prod/hodd.toml");
+        let test = profile("rest:https://nas.example.ts.net:8000/smoke/");
+        let production = |state: &str| {
+            EXAMPLE
+                .replace("[backup]", &format!("[backup]\nstate-dir = '{state}'"))
+                .replace(r"C:\ProgramData\hodd\status.json", "../reports/status.json")
+        };
+        let text = production("state");
+        for output in [
+            "prod/state/t.toml",
+            "prod/state/cache/t.toml",
+            "prod/state/cache/x/t.toml",
+            "prod/state/Runs/x/t.toml",
+            "prod/state/runs.jsonl/t.toml",
+            "prod/state/.hodd-journal.x/t.toml",
+            "prod/hodd.toml/t.toml",
+            "reports/t.toml",
+            "reports/.hodd-status.x/t.toml",
+        ] {
+            let Err(error) = derive_test_config(&text, source, Path::new(output), &test) else {
+                panic!("{output} is in production's way");
+            };
+            assert!(format!("{error:#}").contains("production"), "{error:#}");
+        }
+        // The state directory is shared with whatever else the operator keeps there.
+        for output in ["prod/state/smoke/t.toml", "prod/smoke/t.toml"] {
+            let derived = derive_test_config(&text, source, Path::new(output), &test);
+            assert!(derived.is_ok(), "{output}: {derived:?}");
+        }
+        // Production's state where the test would prune its runs.
+        let text = production("../smoke/runs/state");
+        assert!(derive_test_config(&text, source, Path::new("smoke/t.toml"), &test).is_err());
     }
 
     #[test]
@@ -1838,6 +1937,7 @@ password-file = "PASSWORD"
     fn profile(url: &str) -> TestProfile {
         TestProfile {
             repository_url: url.into(),
+            http_user: None,
             paths: Vec::new(),
             extra_excludes: vec!["/private/**".into()],
             vss: None,
@@ -1913,7 +2013,7 @@ password-file = "PASSWORD"
         for url in [
             "rest:https://nas.example.ts.net:8000/db/",
             "rest:https://NAS.example.ts.net:8000/db",
-            "rest:https://user:pw@nas.example.ts.net:8000/db/?x=1",
+            "rest:https://nas.example.ts.net:8000/db/?x=1",
         ] {
             let Err(error) = derive_test_config(EXAMPLE, source, output, &profile(url)) else {
                 panic!("derived a test config for the production endpoint {url}");

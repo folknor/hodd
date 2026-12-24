@@ -106,6 +106,29 @@ function Get-ReleaseTool([string]$Name, [string]$Version) {
     $bins[0].FullName
 }
 
+# Starts an append-only rest-server on the loopback and returns its process and address.
+function Start-RestServer([string]$Label, [string[]]$Options) {
+    $startupLog = Join-Path $logs "$Label.stderr.txt"
+    $process = Start-Process -FilePath $restServer -PassThru -ArgumentList (
+        @('--listen', '127.0.0.1:0', '--append-only') + $Options
+    ) -RedirectStandardOutput (Join-Path $logs "$Label.stdout.txt") -RedirectStandardError $startupLog
+    try {
+        for ($attempt = 0; $attempt -lt 50; $attempt++) {
+            if ($process.HasExited) { throw "$Label exited $($process.ExitCode)" }
+            foreach ($line in (Get-Content -LiteralPath $startupLog)) {
+                if ($line -match '^start server on (127\.0\.0\.1:[1-9][0-9]*)$') {
+                    return @{ process = $process; address = $Matches[1] }
+                }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        throw "$Label never listened"
+    } catch {
+        if (-not $process.HasExited) { $process.Kill() }
+        throw
+    }
+}
+
 # Every e2e config, the base one and its variants, is rendered here from its inputs. A
 # variant is never a text edit of another config, which would silently do nothing if
 # the other's spelling moved.
@@ -283,16 +306,45 @@ function Test-FixtureSmoke {
     Set-Content -LiteralPath (Join-Path $outside 'sentinel.txt') -Value 'must stay outside the smoke snapshot'
     $cfg = Join-Path $root 'fixture-smoke.toml'
     Write-E2eConfig $cfg @($outside) (Join-Path $root 'fixture-smoke-state')
-    $repo = $url -replace '/smoke/$', '/fixture-only/'
-    $options = @('--repo', $repo, '--password-file', $resticPasswordFile)
-    Invoke-Native $restic ($options + 'init') | Out-Host
+    # A server with logins, each kept to the prefix of its own name.
+    $user = 'fixture-only'
+    $secret = "http-$([guid]::NewGuid())"
+    $hash = [Convert]::ToBase64String(
+        [Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes($secret)))
+    $accounts = Join-Path $root 'htpasswd'
+    Set-Content -LiteralPath $accounts -Value "${user}:{SHA}$hash" -Encoding utf8NoBOM
+    $httpPasswordFile = Join-Path $root 'http-password.txt'
+    Set-Content -LiteralPath $httpPasswordFile -Value $secret -Encoding utf8NoBOM
+    $loginServer = Start-RestServer 'rest-server-login' @(
+        '--private-repos', '--htpasswd-file', $accounts, '--path', (Join-Path $root 'login-repository'))
+    try {
+        $repo = "rest:http://$($loginServer.address)/$user/"
+        $options = @('--repo', $repo, '--password-file', $resticPasswordFile)
+        $env:RESTIC_REST_USERNAME = $user
+        $env:RESTIC_REST_PASSWORD = $secret
+        Invoke-Native $restic ($options + 'init') | Out-Host
 
-    $smoke = Join-Path $repoRoot 'ps/server-smoke.ps1'
-    $lines = @(Invoke-Native (Join-Path $PSHOME 'pwsh.exe') @(
-        '-NoProfile', '-NonInteractive', '-File', $smoke, '-Exe', $hodd, '-Config', $cfg,
-        '-FixtureOnly', '-ResticExe', $restic, '-ResticPasswordFile', $resticPasswordFile,
-        '-TestRepositoryUrl', $repo
-    ) | Tee-Object -FilePath (Join-Path $logs 'fixture-smoke.txt'))
+        # The smoke inherits another server's login, which it must not offer to this one.
+        $env:RESTIC_REST_USERNAME = 'production'
+        $env:RESTIC_REST_PASSWORD = 'production-password'
+        $smoke = Join-Path $repoRoot 'ps/server-smoke.ps1'
+        $lines = @(Invoke-Native (Join-Path $PSHOME 'pwsh.exe') @(
+            '-NoProfile', '-NonInteractive', '-File', $smoke, '-Exe', $hodd, '-Config', $cfg,
+            '-FixtureOnly', '-ResticExe', $restic, '-ResticPasswordFile', $resticPasswordFile,
+            '-TestRepositoryUrl', $repo, '-TestHttpUser', $user, '-TestHttpPasswordFile', $httpPasswordFile
+        ) | Tee-Object -FilePath (Join-Path $logs 'fixture-smoke.txt'))
+
+        $env:RESTIC_REST_USERNAME = $user
+        $env:RESTIC_REST_PASSWORD = $secret
+        Assert-FixtureSmoke $lines $options $secret
+    } finally {
+        Remove-Item Env:RESTIC_REST_USERNAME, Env:RESTIC_REST_PASSWORD -ErrorAction SilentlyContinue
+        if (-not $loginServer.process.HasExited) { $loginServer.process.Kill() }
+        Remove-Item -LiteralPath $httpPasswordFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-FixtureSmoke([string[]]$lines, [string[]]$options, [string]$secret) {
     if (($lines -match '^PASS ' -join ',') -ne 'PASS SmallBackup,PASS Restore' -or
         !($lines -match '^Compared 2 entries from ')) {
         throw 'Expected only SmallBackup and a successful fixture comparison'
@@ -304,6 +356,11 @@ function Test-FixtureSmoke {
     }
     $unpacked = Join-Path $root 'fixture-diagnostics'
     Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+    $secrets = $secret, 'production-password'
+    if (($lines | Select-String -SimpleMatch $secrets -List) -or
+        (Get-ChildItem -LiteralPath $unpacked -File -Recurse | Select-String -SimpleMatch $secrets -List)) {
+        throw 'The smoke shows an HTTP password in its output or diagnostic zip'
+    }
     $status = Get-Content -LiteralPath (Join-Path $unpacked 'logs/SmallBackup-status.json') -Raw | ConvertFrom-Json
     Assert-Backup $status | Out-Null
     $json = Invoke-Native $restic ($options + @('snapshots', '--json'))
@@ -538,21 +595,9 @@ try {
     }
 
     Test-Case 'start append-only loopback rest-server' {
-        $startupLog = Join-Path $logs 'rest-server.stderr.txt'
-        $script:server = Start-Process -FilePath $restServer -PassThru -ArgumentList @(
-            '--listen', '127.0.0.1:0', '--no-auth', '--append-only', '--path', (Join-Path $root 'repository')
-        ) -RedirectStandardOutput (Join-Path $logs 'rest-server.stdout.txt') -RedirectStandardError $startupLog
-        for ($attempt = 0; $attempt -lt 50; $attempt++) {
-            if ($server.HasExited) { throw "rest-server exited $($server.ExitCode)" }
-            foreach ($line in (Get-Content -LiteralPath $startupLog)) {
-                if ($line -match '^start server on (127\.0\.0\.1:[1-9][0-9]*)$') {
-                    $script:url = "rest:http://$($Matches[1])/smoke/"
-                    return
-                }
-            }
-            Start-Sleep -Milliseconds 200
-        }
-        throw 'rest-server never listened'
+        $plain = Start-RestServer 'rest-server' @('--no-auth', '--path', (Join-Path $root 'repository'))
+        $script:server = $plain.process
+        $script:url = "rest:http://$($plain.address)/smoke/"
     }
 
     Test-Case 'create source tree, explicit DACL, attributes and timestamps' {

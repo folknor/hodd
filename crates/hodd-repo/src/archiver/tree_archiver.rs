@@ -61,7 +61,7 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     skipped: HashMap<TreeId, Option<Bytes>>,
     skipped_bytes: usize,
     #[cfg(test)]
-    skipped_tree_budget: usize,
+    pub(super) skipped_tree_budget: usize,
     /// The backup's stop signal, for its observer.
     cancel: Cancel,
 }

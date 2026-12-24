@@ -108,12 +108,17 @@ pub enum Command {
         #[command(flatten)]
         config: ConfigArg,
         /// Where to write the test config. Its directory must be empty or absent; it
-        /// becomes the test's state directory and holds the test password file.
+        /// becomes the test's state directory and holds the test password files.
         #[arg(long)]
         output: PathBuf,
-        /// The test repository. Refused if it is the production repository's endpoint.
+        /// The test repository. Refused if it is the production repository's endpoint or
+        /// holds a user name or password.
         #[arg(long)]
         repository_url: String,
+        /// The user name of the test server's HTTP login. Store its password with
+        /// `hodd password set --http`.
+        #[arg(long)]
+        http_user: Option<String>,
         /// Replace the backup roots; the production excludes are then dropped.
         #[arg(long = "path")]
         paths: Vec<String>,

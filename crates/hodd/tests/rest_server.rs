@@ -52,7 +52,7 @@ mod linux {
     }
 
     fn start_server(data: &Path) -> Result<(Server, String)> {
-        start_server_with("http", data, &[])
+        start_server_with("http", data, &["--no-auth"])
     }
 
     /// A file of the loopback TLS server: `ca.pem`, the `server.pem` and `server-key.pem` it
@@ -69,7 +69,7 @@ mod linux {
         let log = log_dir.path().join("rest-server.log");
         let child = Command::new(interop::rest_server()?)
             .env_clear()
-            .args(["--append-only", "--no-auth", "--listen", "127.0.0.1:0"])
+            .args(["--append-only", "--listen", "127.0.0.1:0"])
             .args(args)
             .arg("--path")
             .arg(data)
@@ -1147,7 +1147,7 @@ vss = "off"
         let (_server, url) = start_server_with(
             "https",
             &d.join("server"),
-            &["--tls", "--tls-cert", &cert, "--tls-key", &key],
+            &["--no-auth", "--tls", "--tls-cert", &cert, "--tls-key", &key],
         )?;
         restic(&url, &d.join("pw"), &["--cacert", &ca, "init"]);
         let config = d.join("state/hodd.toml");
@@ -1203,6 +1203,250 @@ vss = "off"
             &d.join("pw"),
             &["--cacert", &ca, "check", "--no-lock", "--read-data"],
         );
+        Ok(())
+    }
+
+    /// The server's accounts: `alice` with [`ALICE`] and `bob` with `bob-pass`.
+    const HTPASSWD: &str =
+        "alice:{SHA}g3HdX6/UYiFmuRh+hjmoG4rVI2U=\nbob:{SHA}eeQU2GomNu5hx6odcdNLXz4ZPOg=\n";
+    /// Every character that URL userinfo has to encode is one the login must decode.
+    const ALICE: &str = "s3cr@t:/p%w";
+    const ALICE_ENCODED: &str = "s3cr%40t%3A%2Fp%25w";
+
+    /// Fails if a file below `dir` or `output` holds a secret in any form the login takes.
+    /// The message does not repeat it.
+    fn assert_no_login_in(dir: &Path, output: &Output) -> Result<()> {
+        const FORMS: [&str; 8] = [
+            ALICE,
+            ALICE_ENCODED,
+            "YWxpY2U6czNjckB0Oi9wJXc",
+            "wrong-canary",
+            "YWxpY2U6d3JvbmctY2FuYXJ5",
+            "bob-pass",
+            "Ym9iOmJvYi1wYXNz",
+            "rest:http://alice:",
+        ];
+        fn check(what: &str, bytes: &[u8]) {
+            for (i, form) in FORMS.iter().enumerate() {
+                let found = bytes.windows(form.len()).any(|w| w == form.as_bytes());
+                assert!(!found, "{what} holds secret form {i}");
+            }
+        }
+        check("stdout", &output.stdout);
+        check("stderr", &output.stderr);
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    check(&path.display().to_string(), &fs::read(&path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Against a server that wants a login and keeps each user to their own prefix: hodd
+    /// gets in with the right one from the config's URL or from `http-user` and a password
+    /// file, is refused otherwise, and never shows it.
+    #[test]
+    fn a_server_with_logins_serves_only_the_right_one() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        for name in ["server", "data"] {
+            fs::create_dir_all(d.join(name))?;
+        }
+        fs::write(d.join("data/a.txt"), b"alpha")?;
+        fs::write(d.join("pw"), b"secret\n")?;
+        fs::write(d.join("htpasswd"), HTPASSWD)?;
+        let (_server, url) = start_server_with(
+            "http",
+            &d.join("server"),
+            &[
+                "--private-repos",
+                "--htpasswd-file",
+                utf8_path(&d.join("htpasswd"))?,
+            ],
+        )?;
+        let url = |login: &str, user: &str| {
+            url.replace("http://", &format!("http://{login}"))
+                .replace("/repo/", &format!("/{user}/repo/"))
+        };
+        // Bob's login is good, so only the prefix can keep him out of alice's.
+        let _ = Restic::new(url("", "bob"), d.join("pw"))?
+            .login("bob", "bob-pass")
+            .run(&["init"])?;
+        let alice = Restic::new(url("", "alice"), d.join("pw"))?.login("alice", ALICE);
+        let _ = alice.run(&["init"])?;
+
+        let run = |name: &str, login: &str, keys: &str| -> Result<Output> {
+            let config = d.join(format!("{name}.toml"));
+            fs::write(
+                &config,
+                format!(
+                    r#"
+version = 1
+
+[repository]
+url = "{url}"
+password-file = "{pw}"
+password-format = "plain"
+host = "interop"
+{keys}
+
+[repository.options]
+retry = "off"
+
+[backup]
+paths = ["{data}"]
+state-dir = "{name}"
+vss = "off"
+"#,
+                    url = url(login, "alice"),
+                    pw = d.join("pw").display(),
+                    data = d.join("data").display()
+                ),
+            )?;
+            if !keys.is_empty() {
+                let mut set = Command::new(env!("CARGO_BIN_EXE_hodd"))
+                    .env_clear()
+                    .args(["password", "set", "--http", "--config"])
+                    .arg(&config)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                writeln!(set.stdin.take().context("stdin")?, "{ALICE}")?;
+                let set = set.wait_with_output()?;
+                assert_no_login_in(&d.join("data"), &set)?;
+                assert!(set.status.success());
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
+                .env_clear()
+                .args(["backup", "-v", "--config"])
+                .arg(&config)
+                .output()?;
+            assert_no_login_in(&d.join(name), &output)?;
+            Ok(output)
+        };
+
+        for (name, login) in [
+            ("none", ""),
+            ("wrong", "alice:wrong-canary@"),
+            ("other", "bob:bob-pass@"),
+        ] {
+            let output = run(name, login, "")?;
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name}: {err}");
+            assert!(err.contains("access denied (HTTP 401)"), "{name}: {err}");
+        }
+        let encoded = format!("alice:{ALICE_ENCODED}@");
+        for (count, name, login, keys) in [
+            (1, "url", encoded.as_str(), ""),
+            (
+                2,
+                "file",
+                "",
+                "http-user = 'alice'\nhttp-password-file = 'http-password'",
+            ),
+        ] {
+            let output = run(name, login, keys)?;
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{name}: {err}");
+            let snapshots = json_output(&alice, &["snapshots", "--json"])?;
+            let snapshots = snapshots.as_array().context("snapshot list")?;
+            assert_eq!(snapshots.len(), count, "{name}");
+            let status: Value =
+                serde_json::from_slice(&fs::read(d.join(name).join("status.json"))?)?;
+            assert!(snapshots.iter().any(|s| s["id"] == status["snapshot_id"]));
+        }
+        let _ = alice.run(&["check", "--read-data"])?;
+        Ok(())
+    }
+
+    /// An open run whose snapshot carries the unrepaired-trees tag reconciles as partial
+    /// for that tag alone.
+    #[test]
+    fn an_open_run_with_the_unrepaired_tag_reconciles_as_partial() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let data = d.join("data");
+        fs::create_dir_all(&data)?;
+        fs::write(data.join("a.txt"), b"alpha")?;
+        // This run also binds the journal to the repository.
+        let (_, _, restic) = local_backup(d, &data)?;
+        for (run_id, extra) in [
+            ("clean", "other"),
+            ("tagged", hodd_repo::UNREPAIRED_TREES_TAG),
+        ] {
+            let run_tag = format!("hodd-run={run_id}");
+            restic.run(&[
+                "backup",
+                "--host",
+                "interop",
+                "--tag",
+                &run_tag,
+                "--tag",
+                extra,
+                utf8_path(&data)?,
+            ])?;
+            let entry = serde_json::json!({
+                "run_id": run_id,
+                "state": "started",
+                "time": "2026-01-01T00:00:00Z",
+            });
+            let mut journal = File::options().append(true).open(d.join("runs.jsonl"))?;
+            writeln!(journal, "{entry}")?;
+        }
+        let snapshots = json_output(&restic, &["snapshots", "--json"])?;
+        let snapshot = |run_id: &str| -> Result<Value> {
+            let run_tag = format!("hodd-run={run_id}");
+            let mut found = snapshots
+                .as_array()
+                .context("snapshot list")?
+                .iter()
+                .filter(|s| {
+                    s["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|t| *t == run_tag.as_str()))
+                });
+            let snapshot = found.next().context("no snapshot of the run")?;
+            assert!(found.next().is_none());
+            // Nothing but the tag may tell the two apart.
+            assert!(snapshot["summary"].is_object(), "{snapshot}");
+            for (of, key) in [
+                (snapshot, "original"),
+                (&snapshot["summary"], "error_count"),
+                (&snapshot["summary"], "unrepaired_trees"),
+            ] {
+                assert!(of.get(key).is_none(), "{key}: {snapshot}");
+            }
+            Ok(snapshot["id"].clone())
+        };
+
+        let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .env_clear()
+            .args(["backup", "--dry-run", "--config"])
+            .arg(d.join("hodd.toml"))
+            .output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let journal = fs::read_to_string(d.join("runs.jsonl"))?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (run, quality) in [("clean", "complete"), ("tagged", "partial")] {
+            let entry = journal
+                .iter()
+                .rfind(|e| e["run_id"] == run)
+                .context("run in journal")?;
+            assert_eq!(entry["state"], "committed", "{entry}");
+            assert_eq!(entry["reconciled"], true, "{entry}");
+            assert_eq!(entry["snapshot_id"], snapshot(run)?, "{entry}");
+            assert_eq!(entry["quality"], quality, "{entry}");
+        }
         Ok(())
     }
 

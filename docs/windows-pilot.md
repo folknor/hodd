@@ -147,12 +147,13 @@ vssadmin list shadows
 
 If you have **another initialized test repository**, run this single command
 to exercise the backup and restore path before reading any configured roots.
-The test config does not carry over the HTTP credentials. If you set
-`RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`, remove both first
-(`Remove-Item Env:RESTIC_REST_USERNAME, Env:RESTIC_REST_PASSWORD`), or restic
-offers them to the test server, and set them again afterwards. A test server
-that needs a login takes it in the test URL, so use a throwaway one: the URL
-appears in process command lines.
+The test config does not carry over the HTTP credentials, and the script keeps
+`RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD` from the test server. If that
+server needs a login of its own, add `-TestHttpUser` and
+`-TestHttpPasswordFile`, a protected file with the password on a single line.
+The script refuses a login in the test URL, since the URL appears in process
+command lines. A refused one has already appeared in the script's own, so
+change that password.
 Supply a protected single-line password file for that separate repository.
 
 ```powershell

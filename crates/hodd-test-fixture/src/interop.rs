@@ -83,6 +83,8 @@ pub struct Restic {
     binary: PathBuf,
     repo: OsString,
     password_file: PathBuf,
+    /// The rest-server login, as user name and password.
+    login: Option<(String, String)>,
 }
 
 impl Restic {
@@ -97,12 +99,20 @@ impl Restic {
             binary: restic()?,
             repo: repo.into(),
             password_file: password_file.into(),
+            login: None,
         })
+    }
+
+    /// Give restic this rest-server login through its environment.
+    #[must_use]
+    pub fn login(mut self, user: &str, password: &str) -> Self {
+        self.login = Some((user.to_owned(), password.to_owned()));
+        self
     }
 
     /// Run `restic <args>` and return its output.
     ///
-    /// The environment is cleared, so no inherited `RESTIC_*` setting can redirect the
+    /// The environment is cleared but for [`Self::login`], so no inherited `RESTIC_*` setting can redirect the
     /// repository, the password or the features, and `--no-cache` keeps restic from needing a
     /// home directory. Stdin is closed.
     ///
@@ -111,8 +121,14 @@ impl Restic {
     /// Returns an error naming the command, exit status, stdout and stderr if restic cannot
     /// be started or exits unsuccessfully.
     pub fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> io::Result<Output> {
-        let output = Command::new(&self.binary)
-            .env_clear()
+        let mut command = Command::new(&self.binary);
+        let _ = command.env_clear();
+        if let Some((user, password)) = &self.login {
+            let _ = command
+                .env("RESTIC_REST_USERNAME", user)
+                .env("RESTIC_REST_PASSWORD", password);
+        }
+        let output = command
             .arg("--no-cache")
             .arg("-r")
             .arg(&self.repo)
