@@ -3,10 +3,12 @@
 //! in `durable`.
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs::{self, DirEntry},
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -158,6 +160,51 @@ fn list_files(
     Ok(out)
 }
 
+/// The file directories one backend value (with its clones) has prepared for writing, so
+/// the work of preparing is done once per directory and not on every write.
+///
+/// A directory counts as prepared until it is seen missing or replaced by something else.
+/// Someone who respells or recreates it between two writes of a running process goes
+/// unnoticed here; no restic, rest-server or hodd operation does either, and the next
+/// strict listing refuses a respelled shard.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedDirs(Arc<Mutex<HashSet<PathBuf>>>);
+
+impl PreparedDirs {
+    /// Runs `prepare` unless it has succeeded for `dir` before and `dir` is still a
+    /// directory. With `follow` a link to a directory counts as one.
+    ///
+    /// The lock is held throughout: a directory being repaired is not taken for prepared,
+    /// and a failed repair leaves it unprepared for every clone.
+    ///
+    /// # Errors
+    ///
+    /// * If `prepare` fails.
+    pub(crate) fn ensure(
+        &self,
+        dir: &Path,
+        follow: bool,
+        prepare: impl FnOnce() -> RusticResult<()>,
+    ) -> RusticResult<()> {
+        let mut prepared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if prepared.contains(dir) {
+            let meta = if follow {
+                fs::metadata(dir)
+            } else {
+                fs::symlink_metadata(dir)
+            };
+            if meta.is_ok_and(|meta| meta.is_dir()) {
+                return Ok(());
+            }
+            _ = prepared.remove(dir);
+        }
+        prepare()?;
+        _ = prepared.insert(dir.to_path_buf());
+        drop(prepared);
+        Ok(())
+    }
+}
+
 /// Creates the shard directory `dir` if missing (its parent must exist) and checks that
 /// it is a real directory, not a link or file, so a write lands only where the listing
 /// looks.
@@ -214,7 +261,7 @@ pub(crate) fn has_entry_named(dir: &Path, name: &OsStr) -> RusticResult<bool> {
     Ok(entries(dir, rd)?.iter().any(|e| e.file_name() == name))
 }
 
-fn is_shard_name(name: &str) -> bool {
+pub(crate) fn is_shard_name(name: &str) -> bool {
     is_hex_byte(name) && !name.bytes().any(|b| b.is_ascii_uppercase())
 }
 
@@ -729,6 +776,36 @@ mod tests {
 
     fn hex(c: char) -> String {
         std::iter::repeat_n(c, HEX_LEN).collect()
+    }
+
+    #[test]
+    fn a_directory_is_prepared_again_after_a_failure_or_once_gone() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
+        let dir = tmp.path().join("aa");
+        let prepared = PreparedDirs::default();
+        let shared = prepared.clone();
+        let runs = std::cell::Cell::new(0);
+        let prepare = || {
+            runs.set(runs.get() + 1);
+            ensure_shard_dir(&dir)
+        };
+
+        fs::write(&dir, b"file")?;
+        assert!(prepared.ensure(&dir, false, prepare).is_err());
+        fs::remove_file(&dir)?;
+        prepared.ensure(&dir, false, prepare)?;
+        shared.ensure(&dir, false, prepare)?;
+        assert_eq!(runs.get(), 2);
+
+        fs::remove_dir(&dir)?;
+        fs::write(&dir, b"file")?;
+        assert!(prepared.ensure(&dir, false, prepare).is_err());
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        // The directory is back, but the failed attempt had already unmarked it.
+        prepared.ensure(&dir, false, prepare)?;
+        assert_eq!(runs.get(), 4);
+        Ok(())
     }
 
     #[test]

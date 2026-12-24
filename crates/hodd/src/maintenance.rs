@@ -4,11 +4,17 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::Args as ClapArgs;
 
+use hodd_repo::backends::LocalBackend;
+
 use crate::{exit::Exit, protocol::tags::HODD_TAG};
+
+/// How long a temporary file must have gone unwritten to count as left by a killed upload.
+const LEFTOVER_AGE: Duration = Duration::from_hours(24);
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -43,7 +49,8 @@ pub struct Args {
     /// retention always does; this adds a second full read after prune.
     #[arg(long)]
     read_data: bool,
-    /// Apply retention and prune. By default, preview both operations.
+    /// Apply retention and prune, and remove temporary files of interrupted uploads. By
+    /// default, preview all three.
     #[arg(long)]
     apply: bool,
 }
@@ -102,6 +109,9 @@ pub fn run(args: &Args) -> Result<Exit> {
     // every indexed pack while the originals still exist: then any copy prune keeps was good.
     check(args.apply || args.read_data).context("pre-maintenance integrity check")?;
 
+    // Before prune, which needs room for the packs it writes.
+    leftover_uploads(&args.repository, args.apply);
+
     // One policy for complete and partial snapshots, on purpose. Restic cannot tell them
     // apart (it does not know hodd's error counts), so sparing the complete one of a period
     // would mean that hodd picks what to delete, and that the repository grows by a second
@@ -144,6 +154,38 @@ pub fn run(args: &Args) -> Result<Exit> {
     }
 
     Ok(Exit::Ok)
+}
+
+/// Reports the temporary files that killed uploads left in the repository, and with `apply`
+/// removes them. Restic's prune leaves them alone, and a backup may not touch them.
+///
+/// What makes this safe is the same as for prune: nothing else uses the repository. The age
+/// is a margin on top. A file that stays only costs space, so no failure here stops
+/// maintenance.
+fn leftover_uploads(repository: &Path, apply: bool) {
+    let found = LocalBackend::new(repository).leftover_uploads(LEFTOVER_AGE);
+    for err in &found.errors {
+        log::warn!("Could not look for leftover temporary files in {err}");
+    }
+    if found.files.is_empty() {
+        return;
+    }
+    let size: u64 = found.files.iter().map(|file| file.size).sum();
+    log::info!(
+        "Temporary files of interrupted uploads: {} files, {size} bytes",
+        found.files.len()
+    );
+    if !apply {
+        return;
+    }
+    let mut removed = 0;
+    for file in &found.files {
+        match std::fs::remove_file(&file.path) {
+            Ok(()) => removed += 1,
+            Err(err) => log::warn!("Could not remove {}: {err}", file.path.display()),
+        }
+    }
+    log::info!("Removed {removed} temporary files");
 }
 
 fn restic<'a>(

@@ -45,7 +45,7 @@ pub const RANGE_PAST_END: ErrorCode = ErrorCode::RangePastEnd;
 /// Memory ceiling for backends that implement full reads through a buffer only.
 const MAX_BUFFERED_STREAM_FALLBACK: u32 = 64 << 20;
 
-const TEMP_INFIX: &str = "-tmp-";
+pub(crate) const TEMP_INFIX: &str = "-tmp-";
 
 /// The error for a name [`WriteBackend::write_new`] could not claim because it holds other
 /// bytes (code [`FILE_EXISTS`]). Backends compare as they read and report a confirmed
@@ -112,14 +112,16 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// killed leaves its temporary file behind; it never has the name of a repository file.
 /// When the cache is opened it attempts to evict such leftovers where traversal can be
 /// pinned safely, and skips eviction elsewhere (`layout::remove_stale_cache_temps`).
-/// In a local repository hodd leaves them alone on purpose: restic writes temporary files
+/// In a local repository a backup leaves them alone on purpose: restic writes temporary files
 /// there under the same `<name>-tmp-` prefix, and an age cutoff cannot prove a writer of
-/// either tool dead, so a backup client deleting them could break a live writer.
+/// either tool dead, so a backup client deleting them could break a live writer. They are
+/// removed by `hodd maintenance --apply`, which runs while nothing else may use the
+/// repository (`LocalBackend::leftover_uploads`).
 ///
 /// On Unix this does not sync the directory; a caller that needs the rename to survive a
-/// crash syncs it afterwards (`durable::sync_up_to`), as the local backend does. On
+/// crash syncs it afterwards (`durable::sync_dir`), as the local backend does. On
 /// Windows the rename is itself write-through (`durable`), durable once it returns
-/// provided the directory's own entry is, and `sync_up_to` does nothing.
+/// provided the directory's own entry is, and `sync_dir` does nothing.
 ///
 /// On Unix the file gets mode 0666 less the umask, so it stays readable for other accounts the
 /// umask allows, e.g. a group sharing a local repository.
@@ -475,6 +477,9 @@ pub(crate) const DIRECTORY_FILE_TYPES: [FileType; 4] = [
     FileType::Index,
     FileType::Pack,
 ];
+
+/// Where restic keeps its locks. Hodd writes none, so they have no [`FileType`].
+pub(crate) const LOCKS_DIRNAME: &str = "locks";
 
 /// File types hodd uses in a restic-format repository.
 ///

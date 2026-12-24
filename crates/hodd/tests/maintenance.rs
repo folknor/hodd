@@ -175,6 +175,55 @@ fn maintenance_reports_retention_without_applying_it() -> Result<()> {
 }
 
 #[test]
+fn maintenance_removes_leftover_uploads_only_when_applied() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+
+    let Fixture {
+        dir: _dir,
+        repo,
+        password,
+        restic,
+        ..
+    } = five_snapshots()?;
+    let shard = fs::read_dir(repo.join(FileType::Pack.dirname()))?
+        .next()
+        .context("shard")??;
+    let prefix = shard.file_name().to_string_lossy().repeat(32);
+    let index = repo.join(FileType::Index.dirname());
+    let write = |path: &Path, age: Duration| -> Result<()> {
+        let file = fs::File::create_new(path)?;
+        file.set_len(5)?;
+        #[expect(clippy::disallowed_methods, reason = "file times are wall clock times")]
+        file.set_modified(SystemTime::now() - age)?;
+        Ok(())
+    };
+    let old = [
+        shard
+            .path()
+            .join(format!("{prefix}-tmp-{}", "0a".repeat(16))),
+        shard.path().join(format!("{prefix}.rest-server-temp123")),
+        index.join(format!("{prefix}-tmp-123")),
+    ];
+    for path in &old {
+        write(path, Duration::from_hours(25))?;
+    }
+    let young = index.join(format!("{prefix}-tmp-124"));
+    write(&young, Duration::from_hours(1))?;
+
+    let preview = maintain(&repo, &password, &[])?;
+    let stderr = String::from_utf8(preview.stderr.clone())?;
+    let _ = require_success(preview)?;
+    assert!(stderr.contains("3 files, 15 bytes"), "{stderr}");
+    assert!(old.iter().all(|path| path.exists()));
+
+    let _ = require_success(maintain(&repo, &password, &["--apply"])?)?;
+    assert!(!old.iter().any(|path| path.exists()));
+    assert!(young.exists());
+    let _ = restic.run(&["check", "--read-data"])?;
+    Ok(())
+}
+
+#[test]
 fn maintenance_stops_at_a_missing_pack() -> Result<()> {
     let Fixture {
         dir,

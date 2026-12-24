@@ -2,14 +2,16 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use log::trace;
 
+use super::leftovers::{self, Leftovers};
 use crate::backend::{
     FILE_EXISTS, FileSink, ensure_type_dir, existing_file_conflict, io_err,
-    layout::{RepoLayout, ensure_shard_dir, has_entry_named},
+    layout::{PreparedDirs, RepoLayout, ensure_shard_dir, has_entry_named},
     read_file_at_most, read_file_range, write_atomically,
 };
 
@@ -24,6 +26,8 @@ use crate::{
 pub struct LocalBackend {
     /// The base path of the backend.
     path: PathBuf,
+    /// The file directories already created, checked and durable below the root.
+    prepared: PreparedDirs,
 }
 
 impl LocalBackend {
@@ -36,7 +40,23 @@ impl LocalBackend {
     ///
     /// * `path` - The base path of the backend
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            prepared: PreparedDirs::default(),
+        }
+    }
+
+    /// Finds temporary files of killed uploads that were last written at least `min_age`
+    /// ago: those of hodd, restic and rest-server, by the exact names they use, wherever
+    /// one of them writes files other than the repository config.
+    ///
+    /// Like the file listing it follows a type folder that is a link, but not a shard.
+    ///
+    /// Their age does not prove that nobody is writing them. Delete them only while
+    /// nothing else may use the repository, as in the window that prune needs.
+    #[must_use]
+    pub fn leftover_uploads(&self, min_age: Duration) -> Leftovers {
+        leftovers::scan(&self.path, min_age)
     }
 
     fn path(&self, tpe: FileType, id: &Id) -> PathBuf {
@@ -275,12 +295,30 @@ impl LocalBackend {
 
         // Create the type (and for packs the shard) directory if it is missing, but never
         // the repository itself: its durability is `create`'s job, and a missing root is
-        // an error. A shard must be a real directory, where the listing looks.
+        // an error. A shard must be a real directory, where the listing looks. Then sync
+        // each directory above, up to the repository root, so the directory itself survives
+        // a crash before a file goes into it. That is done whoever created it, so a shard
+        // another writer created but has not synced yet is covered too, and once per
+        // directory: its entry above does not change again.
         if tpe != FileType::Config {
-            ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
-        }
-        if RepoLayout::Local.is_sharded(tpe) {
-            ensure_shard_dir(&parent)?;
+            let sharded = RepoLayout::Local.is_sharded(tpe);
+            self.prepared.ensure(&parent, !sharded, || {
+                let type_dir = RepoLayout::Local.type_dir(&self.path, tpe);
+                ensure_type_dir(&type_dir)?;
+                let above = if sharded {
+                    ensure_shard_dir(&parent)?;
+                    &type_dir
+                } else {
+                    &self.path
+                };
+                sync_up_to(above, Some(&self.path)).map_err(|err| {
+                    io_err(
+                        "Failed to sync the directories above `{path}` to disk.",
+                        &parent,
+                        err,
+                    )
+                })
+            })?;
         }
 
         let basename = RepoLayout::Local.filename(tpe, id);
@@ -314,14 +352,12 @@ impl LocalBackend {
             check_existing_file(&filename, tpe, id, content)?;
         }
 
-        // Make the rename durable: sync the file's directory and each one above it up to
-        // the repository root. Done on every write, whoever created those directories, so
-        // a shard another writer created but has not synced yet is covered too. On Windows
-        // this does nothing: our own publish was a write-through rename, but a file another
-        // writer published (the not-`published` path) and the directories above are not
-        // made durable here, since Windows documents no directory flush.
-        sync_up_to(&parent, Some(&self.path)).map_err(|err| {
-            io_err("Failed to sync the directory chain from `{path}` to disk.", &parent, err)
+        // Make the rename durable. On Windows neither this nor the sync above does anything:
+        // our own publish was a write-through rename, but a file another writer published
+        // (the not-`published` path) and the directories above are not made durable here,
+        // since Windows documents no directory flush.
+        sync_dir(&parent).map_err(|err| {
+            io_err("Failed to sync the directory `{path}` to disk.", &parent, err)
                 .prepend_guidance_line(
                     "{written_type}:{written_id} was written, but whether it survives a crash is uncertain.",
                 )

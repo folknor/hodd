@@ -17,8 +17,8 @@ use crate::{
         WriteBackend, check_id, check_range, ensure_type_dir, io_err,
         keyed_lock::KeyedLock,
         layout::{
-            CACHEDIR_TAG_TEMP_PREFIX, RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link,
-            remove_stale_cache_temps,
+            CACHEDIR_TAG_TEMP_PREFIX, PreparedDirs, RepoLayout, STALE_TEMP_AGE, ensure_shard_dir,
+            is_link, remove_stale_cache_temps,
         },
         read_file_at_most, read_file_range, read_twice_if_bad, read_verified, report_reread,
         verify_file_id, verify_file_id_list, with_first_failure, write_atomically,
@@ -569,6 +569,8 @@ impl WriteBackend for CachedBackend {
 pub(crate) struct Cache {
     /// The path to the cache.
     path: PathBuf,
+    /// The shard directories already created and checked. A cache write syncs none.
+    prepared: PreparedDirs,
 }
 
 impl Cache {
@@ -652,7 +654,10 @@ impl Cache {
         // Sweep the shared base and this repository only where traversal can be pinned.
         remove_stale_cache_temps(&path, STALE_TEMP_AGE, read_warnings.as_ref());
 
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            prepared: PreparedDirs::default(),
+        })
     }
 
     /// Returns the path to the location of this [`Cache`].
@@ -855,15 +860,15 @@ impl Cache {
     /// Creates the directory of the given file if it does not exist, and returns it.
     fn create_dir(&self, tpe: FileType, id: &Id) -> RusticResult<PathBuf> {
         let dir = self.dir(tpe, id);
-        let type_dir = RepoLayout::Cache.type_dir(&self.path, tpe);
-        ensure_type_dir(&type_dir).map_err(|err| {
-            err.attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_string())
-        })?;
-        ensure_shard_dir(&dir).map_err(|err| {
-            err.attach_context("tpe", tpe.to_string())
-                .attach_context("id", id.to_string())
-        })?;
+        self.prepared
+            .ensure(&dir, false, || {
+                ensure_type_dir(&RepoLayout::Cache.type_dir(&self.path, tpe))?;
+                ensure_shard_dir(&dir)
+            })
+            .map_err(|err| {
+                err.attach_context("tpe", tpe.to_string())
+                    .attach_context("id", id.to_string())
+            })?;
         Ok(dir)
     }
 

@@ -64,8 +64,8 @@ const SUFFIX_LEN: usize = 32;
 /// workspace: the local backend and the cache publish through `TempFile::commit`
 /// (crate-private), and hodd's status file, journal and
 /// password file through [`TempFile::replace_durably`]. Leftovers of killed writers are
-/// removed by [`remove_leftovers`] where an owner's lock makes that safe; repository
-/// temporaries never are (see `write_atomically`).
+/// removed by [`remove_leftovers`] where an owner's lock makes that safe. Those in a
+/// repository wait for offline maintenance (see `write_atomically`).
 #[derive(Debug)]
 pub struct TempFile {
     // Closed before the name is removed or renamed, including on Windows.
@@ -828,13 +828,12 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    fn assert_directory_syncs_after_publish(
-        target: PathBuf,
-        expected_dirs: &[&Path],
+    fn trace_syncs(
+        target: &Path,
         publish: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
         SYNC_TRACE.set(Some(SyncTrace {
-            target,
+            target: target.to_path_buf(),
             calls: Vec::new(),
         }));
         let result = publish();
@@ -842,12 +841,11 @@ mod tests {
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing sync trace"))?;
         result?;
-        assert_eq!(trace.calls.len(), expected_dirs.len());
-        for ((dir, content_at_sync), expected_dir) in trace.calls.into_iter().zip(expected_dirs) {
-            assert_eq!(dir.as_path(), *expected_dir);
-            assert_eq!(content_at_sync?, b"new");
-        }
-        Ok(())
+        Ok(trace
+            .calls
+            .into_iter()
+            .map(|(dir, content)| (dir, content.ok()))
+            .collect())
     }
 
     #[cfg(not(windows))]
@@ -858,34 +856,58 @@ mod tests {
         std::fs::write(&target, b"old")?;
         let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?;
         tmp.write_all(b"new")?;
-        assert_directory_syncs_after_publish(target, &[dir.path()], || {
-            Ok(tmp.replace_durably(OsStr::new("out"))?)
-        })
+        let syncs = trace_syncs(&target, || Ok(tmp.replace_durably(OsStr::new("out"))?))?;
+        assert_eq!(syncs, [(dir.path().to_path_buf(), Some(b"new".to_vec()))]);
+        Ok(())
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn local_publish_syncs_directory_chain_after_publishing() -> anyhow::Result<()> {
-        use crate::{
-            BackendFile, FileType, WriteBackend, backends::LocalBackend, crypto::hasher::hash,
-        };
+    fn local_writes_sync_the_chain_above_a_directory_once_and_the_directory_always()
+    -> anyhow::Result<()> {
+        use crate::{BackendFile, FileType, Id, WriteBackend, backends::LocalBackend};
 
         let dir = hodd_test_fixture::TestDir::new()?;
-        let path = dir
-            .path()
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("test repository path must be UTF-8"))?;
-        let backend = LocalBackend::new(path);
-        backend.create()?;
-        let content = bytes::Bytes::from_static(b"new");
-        let id = hash(&content);
-        let hex = id.to_hex();
-        let data = dir.path().join(FileType::Pack.dirname());
-        let shard = data.join(id.shard());
-        let target = shard.join(hex);
-        assert_directory_syncs_after_publish(target, &[&shard, &data, dir.path()], || {
-            Ok(backend.write_bytes(BackendFile::UnclassifiedPack, &id, content.into())?)
-        })
+        let root = dir.path().to_path_buf();
+        LocalBackend::new(&root).create()?;
+        let data = root.join(FileType::Pack.dirname());
+        let shard = data.join("aa");
+        let new = Some(b"new".to_vec());
+        let write = |backend: &LocalBackend, last: char| {
+            let id: Id = format!("{}{last}", "a".repeat(63)).parse()?;
+            trace_syncs(&shard.join(id.to_hex()), || {
+                let content = bytes::Bytes::from_static(b"new");
+                Ok(backend.write_bytes(BackendFile::UnclassifiedPack, &id, content.into())?)
+            })
+        };
+        // The shard's own entry is durable before a file goes into it.
+        let first = [
+            (data, None),
+            (root.clone(), None),
+            (shard.clone(), new.clone()),
+        ];
+        let later = [(shard.clone(), new.clone())];
+
+        let backend = LocalBackend::new(&root);
+        let clone = backend.clone();
+        assert_eq!(write(&backend, '0')?, first);
+        assert_eq!(write(&clone, '1')?, later);
+        // An identical file under the name gets the sync too.
+        assert_eq!(write(&backend, '1')?, later);
+        // Another process knows nothing of what this one has synced.
+        assert_eq!(write(&LocalBackend::new(&root), '2')?, first);
+
+        std::fs::remove_dir_all(&shard)?;
+        assert_eq!(write(&backend, '3')?, first);
+
+        let id = Id::default();
+        let config = root.join(FileType::CONFIG_NAME);
+        let syncs = trace_syncs(&config, || {
+            let content = bytes::Bytes::from_static(b"new");
+            Ok(backend.write_bytes(BackendFile::Config, &id, content.into())?)
+        })?;
+        assert_eq!(syncs, [(root, new)]);
+        Ok(())
     }
 
     #[cfg(not(windows))]
