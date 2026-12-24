@@ -73,7 +73,7 @@ pub(crate) type NodeResult<T> = Result<T, NodeErrorKind>;
 #[derive(Default, Deserialize, Clone, Debug)]
 /// A node within the tree hierarchy
 ///
-/// It is written as [`StoredNode`].
+/// It is written as [`NodeForWrite`].
 pub struct Node {
     /// Name of the node: filename or dirname.
     ///
@@ -116,7 +116,7 @@ pub struct Node {
 /// A [`Node`] as restic writes it: the fields of its `data.Node` in order, empty ones left
 /// out where restic leaves them out.
 #[derive(Serialize)]
-struct StoredNode<'a> {
+struct NodeForWrite<'a> {
     name: String,
     r#type: &'static str,
     #[serde(skip_serializing_if = "is_default")]
@@ -160,7 +160,7 @@ struct StoredNode<'a> {
     subtree: Option<TreeId>,
 }
 
-impl<'a> StoredNode<'a> {
+impl<'a> NodeForWrite<'a> {
     fn new(node: &'a Node) -> Self {
         let meta = &node.meta;
         let (r#type, target, device) = match &node.node_type {
@@ -213,7 +213,7 @@ impl<'a> StoredNode<'a> {
 
 impl Serialize for Node {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        StoredNode::new(self).serialize(serializer)
+        NodeForWrite::new(self).serialize(serializer)
     }
 }
 

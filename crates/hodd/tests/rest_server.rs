@@ -725,7 +725,8 @@ vss = "off"
         let d = dir.path();
         let data = d.join("data");
         fs::create_dir_all(data.join("dir"))?;
-        let acl = xattr::acl_for_user(12345);
+        use std::os::unix::fs::MetadataExt as _;
+        let acl = xattr::acl_for_user(data.metadata()?.uid());
         xattr::set(&data.join("dir"), b"system.posix_acl_default", &acl)?;
         for name in ["acl", "raw", "capable"] {
             fs::write(data.join(name), name)?;
@@ -827,10 +828,14 @@ vss = "off"
         }
 
         fn entries(&self) -> Self::Iter {
+            use std::os::unix::fs::MetadataExt as _;
+            let owner = fs::metadata(".").expect("working directory");
             let entry = |path: PathBuf, node_type, mode, content: Option<&'static [u8]>| {
                 let time = Some(hodd_repo::jiff::Timestamp::UNIX_EPOCH);
                 let meta = Metadata {
                     mode: Some(mode),
+                    uid: Some(owner.uid()),
+                    gid: Some(owner.gid()),
                     mtime: time,
                     atime: time,
                     ctime: time,
@@ -876,6 +881,14 @@ vss = "off"
 
         fn file_size_changed(&self, path: &Path, _: u64, _: u64) {
             panic!("{}: size changed", path.display());
+        }
+
+        fn index_length_mismatch(&self, path: &Path, mismatch: &hodd_repo::IndexLengthMismatch) {
+            panic!("{}: {mismatch}", path.display());
+        }
+
+        fn parent_tree_undecodable(&self, path: &Path, id: hodd_repo::TreeId, message: &str) {
+            panic!("{}: parent tree {id}: {message}", path.display());
         }
     }
 

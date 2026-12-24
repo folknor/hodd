@@ -68,6 +68,14 @@ impl BackupDiagnostics for NoDiagnostics {
     fn file_size_changed(&self, path: &Path, _: u64, _: u64) {
         panic!("{}: size changed", path.display());
     }
+
+    fn index_length_mismatch(&self, path: &Path, mismatch: &hodd_repo::IndexLengthMismatch) {
+        panic!("{}: {mismatch}", path.display());
+    }
+
+    fn parent_tree_undecodable(&self, path: &Path, id: hodd_repo::TreeId, message: &str) {
+        panic!("{}: parent tree {id}: {message}", path.display());
+    }
 }
 
 fn add(entries: &mut Vec<Entry>, dir: &str, name: &OsStr, node_type: NodeType, meta: Metadata) {

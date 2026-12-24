@@ -426,8 +426,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Backups record the number of distinct unrepaired tree references in
   `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`. The
   count is omitted when zero.
-- `Repository::archive_with_parent_outcome` returns the snapshot and the result of
-  loading its comparison parent. Snapshot summaries count parent tree lookups that could
+- `Repository::prepare_archive` loads the comparison parent's root tree before anything is
+  written, and `PreparedArchive::run` archives. Its `ParentOutcome` says whether the root
+  could be read and holds the two counts below, also when the archive fails. Snapshot
+  summaries count parent tree lookups that could
   not read and decode a live copy (including lookups recovered from a marked pack) and
   parent nodes that could not be used: entries rejected in each parent tree loaded,
   directories without a subtree, and files whose content list is absent, names a blob the
@@ -537,8 +539,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   that closes a directory it never opened stops the backup with an internal error.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   The pack and index ages are checked on admission, not by a timer. The summary's
-  `backup_duration` (from `Archiver::with_cancel`) and `total_duration` (from the start
-  of the archive operation, a new `started` argument of `Archiver::with_cancel`) are monotonic elapsed
+  `backup_duration` (from `Archiver::with_cancel`) and `total_duration` (from
+  `Repository::prepare_archive`, a new `started` argument of `Archiver::with_cancel`) are monotonic elapsed
   times, not differences of wall-clock readings; `total_duration` is no longer measured
   from the snapshot `time`.
   Source iterators return scan failures with a required logical path, which the
@@ -556,9 +558,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Per-entry backup diagnostics have their own sink, `BackupDiagnostics`, a required
   argument of every archive entry point: a skipped entry (scan or archival stage, under
   the file's own path rather than its directory), a changed file length, a wrong chunk
-  length in the index and a parent tree that does not decode. Only the last two have
-  default bodies, which write a `debug!` line. The progress layer that used to carry the
-  others is gone entirely (`Progress`, `RusticProgress`, `ProgressBars`, `NoProgressBars`,
+  length in the index and a parent tree that does not decode. Each sink must
+  implement all four methods. The progress layer that used to carry the first two is gone entirely (`Progress`, `RusticProgress`, `ProgressBars`, `NoProgressBars`,
   `Repository::new_with_progress`); hodd showed no progress, and `Repository::new`
   cannot fail. A file
   entry without a reader, or whose path does not end in its node's name, stops the

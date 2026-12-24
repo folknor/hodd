@@ -60,9 +60,7 @@ impl std::fmt::Display for IndexLengthMismatch {
 
 /// Receives one archive's per-entry diagnostics.
 ///
-/// Every archive entry point takes one. A caller decides what happens to each event, so a
-/// method has no default body, except the two that report repository damage: those write a
-/// debug line where an implementation does not handle them.
+/// Every archive entry point requires a sink. Each sink must implement all four methods.
 ///
 /// Calls come from the archive's pipeline threads: they can overlap and arrive in no
 /// particular order. An implementation must not block on the backup, and must not panic,
@@ -80,23 +78,13 @@ pub trait BackupDiagnostics: Send + Sync {
     /// The file at `path` was read in full, and some of its chunks were taken from the
     /// repository although the index is wrong about their length. Called once per file.
     /// Not counted as an error.
-    fn index_length_mismatch(&self, path: &Path, mismatch: &IndexLengthMismatch) {
-        log::debug!(
-            "wrong chunk length in the index: {}: {mismatch}",
-            path.display()
-        );
-    }
+    fn index_length_mismatch(&self, path: &Path, mismatch: &IndexLengthMismatch);
 
     /// The parent's tree for the directory at `path` was read and matches its id, but its
     /// content is not a tree hodd can decode. The backup continues as if the parent did
     /// not have the directory. Called for each such lookup below the parent's root; the
     /// root's error is in the archive's `ParentOutcome`.
-    fn parent_tree_undecodable(&self, path: &Path, id: TreeId, message: &str) {
-        log::debug!(
-            "undecodable parent tree {id} at {}: {message}",
-            path.display()
-        );
-    }
+    fn parent_tree_undecodable(&self, path: &Path, id: TreeId, message: &str);
 }
 
 /// Keeps every diagnostic of an archive, for tests and the in-crate drivers to assert on.
