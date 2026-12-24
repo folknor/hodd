@@ -10,8 +10,9 @@
 //! # Walker contract
 //!
 //! - Keep the original path for backup identity. Multiple aliases can reach the same shadow path.
-//!   Before returning a set, the requester checks each root's shadow path for reparse points
-//!   and requires its filesystem file ID to match the one read during discovery.
+//!   Before returning a set, the requester checks each root's shadow path for reparse
+//!   points other than cloud ones, which redirect no names, and requires its filesystem file
+//!   ID to match the one read during discovery.
 //! - Read roots from [`path::ShadowMap::root`] and never fall back to the live path.
 //! - At a volume mount point in the shadow, ask [`path::ShadowMap::mounted_volume`] for the
 //!   volume its target names and continue there. Mounts can form a cycle, so do not enter a

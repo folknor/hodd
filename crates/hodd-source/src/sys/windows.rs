@@ -30,7 +30,8 @@
 //!
 //! The recall veto is best effort: a placeholder state that appears between the stat and
 //! a content or listing open (which do not use no-recall, so filters serve their bytes)
-//! is caught only through the handle's tag and `RECALL_ON_DATA_ACCESS`.
+//! is caught only through the handle's tag and `RECALL_ON_DATA_ACCESS`, and for a cloud
+//! entry only through the latter.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
@@ -91,7 +92,7 @@ use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
     EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_WOF, Link, classify, parse_link,
-    recorded_attributes,
+    passable_ancestor, recorded_attributes,
 };
 use crate::streams;
 use crate::winattrs::{self, WindowsAttributes};
@@ -890,6 +891,7 @@ fn enumerated_recall(path: &Path) -> bool {
 /// Check the mapped shadow path from the volume down before any lookup of the leaf.
 /// Each no-follow open checks one more component. The VSS volume is read-only, so a
 /// checked ancestor cannot be replaced between this check and the leaf open.
+/// [`passable_ancestor`] is the rule.
 fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
     use hodd_vss::path::{ShadowPath, classify_shadow_path};
 
@@ -910,9 +912,9 @@ fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
     for ancestor in ancestors.into_iter().rev() {
         let f = path_open(ancestor, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;
         let attrs = by_handle(&f)?.dwFileAttributes;
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if !passable_ancestor(attrs, reparse_tag(&f, attrs)?) {
             return Err(io::Error::other(format!(
-                "shadow ancestor is not a plain directory: {}",
+                "shadow ancestor is not a directory that can be passed through (a link, or a cloud directory that is not fully local?): {}",
                 ancestor.display()
             )));
         }
@@ -951,6 +953,14 @@ pub fn stat_at(
 /// never read from a raw reparse stream or a placeholder that appeared after the stat.
 /// Only the handle's recall attribute is seen here: an enumeration-only
 /// `RECALL_ON_OPEN` that appeared after the stat is not.
+///
+/// Nothing looks at the recall attribute again when the read ends, although a live file has a
+/// provider that could remove its local data meanwhile. hodd relies on the provider acquiring
+/// exclusive access before dehydration, which Microsoft requires of it (without that, "data
+/// corruption can occur"). The recommended share-none open conflicts with this handle's read
+/// access. This rests on the documentation, not on a test. A look at the end would add
+/// little: a recall attribute there does not say which bytes were returned, data removed and
+/// fetched again leaves none, and failing the file could discard a good copy of it.
 fn check_file(f: &File, expect: FileId, filter: Option<u32>) -> io::Result<()> {
     let bh = by_handle(f)?;
     verify(

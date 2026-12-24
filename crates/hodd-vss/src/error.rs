@@ -78,8 +78,11 @@ pub enum ErrorKind {
     NoRoots,
     #[error("invalid path: {0}")]
     InvalidPath(#[source] PathError),
-    #[error("source root {} is itself a reparse point; name its target instead", root.display())]
-    RootIsReparsePoint { root: PathBuf },
+    #[error(
+        "source root {} has a reparse tag hodd does not follow ({tag:#010x}); if it is a link, name its target instead",
+        root.display()
+    )]
+    RootIsReparsePoint { root: PathBuf, tag: u32 },
     #[error("source root {} changed before the snapshot (shadow path {})", root.display(), shadow.display())]
     ShadowRootChanged { root: PathBuf, shadow: PathBuf },
     #[error("source root {} is not on a local volume", root.display())]

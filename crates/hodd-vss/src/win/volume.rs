@@ -23,8 +23,8 @@ use super::com::Budget;
 use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, ParsedPath, is_extended_unc_path, mount_folder_components, push_component,
-    split_components, split_volume_path,
+    BACKSLASH, ParsedPath, is_cloud_tag, is_extended_unc_path, mount_folder_components,
+    push_component, split_components, split_volume_path,
 };
 use crate::plan::{MountFolders, SourceRoot, Topology, Unlocated};
 
@@ -123,9 +123,10 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
         }));
     }
     let h = open_no_follow(&root.verbatim(), FILE_READ_ATTRIBUTES, budget)?;
-    if is_reparse_point(&h, &original, budget)? {
+    if let Some(tag) = redirecting_tag(&h, &original, budget)? {
         return Err(Error::new(ErrorKind::RootIsReparsePoint {
             root: to_path(&original),
+            tag,
         }));
     }
     let final_path = match query_final_path(&h, &original, VOLUME_NAME_GUID, budget) {
@@ -159,7 +160,11 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
     })
 }
 
-fn is_reparse_point(h: &Handle, path: &[u16], budget: &Budget) -> Result<bool, Error> {
+/// The handle's reparse tag, unless it is a cloud one: any other tag may lead names
+/// elsewhere, or is one hodd cannot read through. A cloud directory is an ordinary place for
+/// a root to be or to lie under. Recall attributes are left to the walker, which fails the
+/// one root they concern instead of the whole snapshot set.
+fn redirecting_tag(h: &Handle, path: &[u16], budget: &Budget) -> Result<Option<u32>, Error> {
     budget.check("GetFileInformationByHandleEx")?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: buffer of the declared size for this information class.
@@ -174,7 +179,8 @@ fn is_reparse_point(h: &Handle, path: &[u16], budget: &Budget) -> Result<bool, E
     if ok == 0 {
         return Err(win32_err("GetFileInformationByHandleEx", path));
     }
-    Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    let tagged = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    Ok((tagged && !is_cloud_tag(info.ReparseTag)).then_some(info.ReparseTag))
 }
 
 fn file_id(h: &Handle, path: &[u16], budget: &Budget) -> Result<[u8; 16], Error> {
@@ -221,7 +227,7 @@ pub(crate) fn verify_root(
         budget,
         changed,
     )?;
-    if is_reparse_point(&handle, &path, budget)?
+    if redirecting_tag(&handle, &path, budget)?.is_some()
         || file_id(&handle, &path, budget)? != source.file_id
     {
         return Err(changed(&path));
@@ -229,7 +235,7 @@ pub(crate) fn verify_root(
     Ok(())
 }
 
-/// Walk the immutable shadow top-down. A reparse point is allowed at the leaf
+/// Walk the immutable shadow top-down. A [`redirecting_tag`] is allowed at the leaf
 /// so the caller can inspect its metadata without crossing it.
 fn open_shadow_leaf<'a>(
     device: &[u16],
@@ -243,7 +249,7 @@ fn open_shadow_leaf<'a>(
         for component in components {
             push_component(&mut path, component);
             let handle = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget)?;
-            if is_reparse_point(&handle, &path, budget)? {
+            if redirecting_tag(&handle, &path, budget)?.is_some() {
                 return Err(reparse_ancestor(&path));
             }
         }
@@ -307,8 +313,8 @@ fn normalized_mount_folder(
 }
 
 /// Normalized components of the deepest directory above the mount folder `components` that
-/// can be located. Goes top-down and stops at the first component that fails or is a reparse
-/// point: a name below one could lead elsewhere and prove nothing about the folder.
+/// can be located. Goes top-down and stops at the first component that fails or has a
+/// [`redirecting_tag`]: a name below one could lead elsewhere and prove nothing about the folder.
 fn located_ancestor(
     volume: &[u16],
     components: &[Vec<u16>],
@@ -319,7 +325,7 @@ fn located_ancestor(
     for component in components.iter().take(components.len().saturating_sub(1)) {
         push_component(&mut path, component);
         let step = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget).and_then(|handle| {
-            if is_reparse_point(&handle, &path, budget)? {
+            if redirecting_tag(&handle, &path, budget)?.is_some() {
                 return Ok(None);
             }
             let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
@@ -447,7 +453,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::path::parse;
+    use crate::path::{IO_REPARSE_TAG_SYMLINK, parse};
 
     #[test]
     fn root_verification_rejects_a_different_file_id() -> anyhow::Result<()> {
@@ -491,6 +497,7 @@ mod tests {
         let reject = |path: &[u16]| {
             Error::new(ErrorKind::RootIsReparsePoint {
                 root: to_path(path),
+                tag: 0,
             })
         };
         let (handle, alias_path) = open_shadow_leaf(
@@ -500,7 +507,10 @@ mod tests {
             &budget,
             reject,
         )?;
-        assert!(is_reparse_point(&handle, &alias_path, &budget)?);
+        assert_eq!(
+            redirecting_tag(&handle, &alias_path, &budget)?,
+            Some(IO_REPARSE_TAG_SYMLINK)
+        );
         let mut redirected = alias_path.clone();
         push_component(&mut redirected, &file);
         open_no_follow(&redirected, 0, &budget)?;
@@ -515,7 +525,7 @@ mod tests {
             panic!("the ancestor must block the open");
         };
         assert!(
-            matches!(error.kind, ErrorKind::RootIsReparsePoint { root } if root == to_path(&alias_path))
+            matches!(error.kind, ErrorKind::RootIsReparsePoint { root, .. } if root == to_path(&alias_path))
         );
         Ok(())
     }

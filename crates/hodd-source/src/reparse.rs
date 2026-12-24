@@ -1,18 +1,14 @@
 //! Reparse point classification and `REPARSE_DATA_BUFFER` parsing. Pure code, tested on Linux.
 
 use hodd_vss::path::{
-    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, is_nt_volume_root, parse_reparse_link,
-    win32_link_target,
+    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, is_cloud_tag, is_nt_volume_root,
+    parse_reparse_link, win32_link_target,
 };
 
 use crate::attributes::Unread;
 
 /// `SYMLINK_FLAG_RELATIVE` ([MS-FSCC] 2.1.2.4): the substitute name is relative to the link.
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
-
-/// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
-const CLOUD_MASK: u32 = 0xFFFF_0FFF;
-const CLOUD_BASE: u32 = 0x9000_001A;
 
 /// Data Deduplication: the filter serves the file's logical bytes on a normal open.
 pub const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
@@ -52,8 +48,6 @@ const _: () = {
     assert!(IO_REPARSE_TAG_SYMLINK == sys::IO_REPARSE_TAG_SYMLINK);
     assert!(IO_REPARSE_TAG_DEDUP == sys::IO_REPARSE_TAG_DEDUP);
     assert!(IO_REPARSE_TAG_WOF == sys::IO_REPARSE_TAG_WOF);
-    assert!(CLOUD_MASK == !sys::IO_REPARSE_TAG_CLOUD_MASK);
-    assert!(CLOUD_BASE == sys::IO_REPARSE_TAG_CLOUD);
     assert!(FILE_ATTRIBUTE_DIRECTORY == fs::FILE_ATTRIBUTE_DIRECTORY);
     assert!(FILE_ATTRIBUTE_REPARSE_POINT == fs::FILE_ATTRIBUTE_REPARSE_POINT);
     assert!(FILE_ATTRIBUTE_OFFLINE == fs::FILE_ATTRIBUTE_OFFLINE);
@@ -153,7 +147,7 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
         Some(IO_REPARSE_TAG_SYMLINK) => EntryClass::Symlink,
         Some(IO_REPARSE_TAG_MOUNT_POINT) => EntryClass::MountPoint { recall },
         _ if recall => placeholder(),
-        Some(t) if t & CLOUD_MASK == CLOUD_BASE => {
+        Some(t) if is_cloud_tag(t) => {
             if is_dir {
                 EntryClass::Dir
             } else {
@@ -164,6 +158,29 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
             EntryClass::FilterFile(t)
         }
         tag => unread(Unread::UnsupportedReparseTag { tag }),
+    }
+}
+
+/// Whether a root in a shadow copy may be reached by name through this ancestor, given its
+/// handle's attributes and tag. An untagged directory always passes. A tagged one passes only
+/// where the walk itself would list it: a cloud directory without a recall attribute. Links
+/// would lead out of the shadow.
+///
+/// Refusing a partly present cloud directory also keeps the root's stat from querying it for
+/// the root's name, which can make the provider fetch entries. An untagged directory with a
+/// recall attribute does pass, and is queried: Windows can hide the cloud tag from a process,
+/// and refusing there would lose roots that can be read. An enumeration-only
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN` on the ancestor is not seen.
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(dead_code, reason = "called only by the Windows stat")
+)]
+#[must_use]
+pub fn passable_ancestor(attributes: u32, tag: Option<u32>) -> bool {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    } else {
+        classify(attributes, tag, false) == EntryClass::Dir
     }
 }
 
@@ -474,7 +491,7 @@ mod tests {
             // Cloud files and directories: the recall attribute decides, not the tag, the
             // pinned state or the offline attribute.
             (R, Some(CLOUD), file()),
-            (R, Some(CLOUD_BASE), file()),
+            (R, Some(0x9000_001A), file()),
             (R | PIN, Some(CLOUD), file()),
             (R | UNPIN, Some(CLOUD), file()),
             (R | OFF, Some(CLOUD), file()),
@@ -529,6 +546,33 @@ mod tests {
                 classify(attributes, tag, true),
                 expected,
                 "hint {attributes:#x} {tag:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_ancestors_pass_unless_they_redirect_or_are_partly_present() {
+        const R: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        const CLOUD: u32 = 0x9000_601A;
+        for (attributes, tag, expected) in [
+            (D, None, true),
+            (D | ROD, None, true),
+            (0x20, None, false),
+            (R | D, Some(CLOUD), true),
+            (R | D | FILE_ATTRIBUTE_PINNED, Some(CLOUD), true),
+            (R | D | ROD, Some(CLOUD), false),
+            (R, Some(CLOUD), false),
+            (R | D, Some(IO_REPARSE_TAG_MOUNT_POINT), false),
+            (R | D, Some(IO_REPARSE_TAG_SYMLINK), false),
+            (R | D, Some(0x9000_001C), false),
+            (R | D, None, false),
+        ] {
+            assert_eq!(
+                passable_ancestor(attributes, tag),
+                expected,
+                "{attributes:#x} {tag:x?}"
             );
         }
     }

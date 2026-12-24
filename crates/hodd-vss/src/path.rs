@@ -667,8 +667,8 @@ impl ShadowMap {
     ///
     /// The path is the volume-relative location read from the root's handle at discovery.
     /// Before handing out the map, the requester opened that same path in the shadow, checked
-    /// that no component is a reparse point and compared the file id, so it cannot lead
-    /// through a mount folder.
+    /// that no component has a reparse tag other than a cloud one and compared the file id, so
+    /// it cannot lead through a mount folder.
     #[must_use]
     pub fn root(&self, original: &[u16]) -> Option<Vec<u16>> {
         let path = parse(original).ok()?;
@@ -701,11 +701,26 @@ pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 /// The symbolic-link reparse tag used by Windows.
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
+/// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
+const CLOUD_MASK: u32 = 0xFFFF_0FFF;
+const CLOUD_BASE: u32 = 0x9000_001A;
+
+/// Whether `tag` is a Cloud Files tag. Such a tag says that a provider manages the entry. It
+/// redirects no names: what lies below a directory with this tag is on the same volume, in
+/// that directory. Whether the entry's data or children are local is told by its recall
+/// attributes, not by the tag.
+#[must_use]
+pub const fn is_cloud_tag(tag: u32) -> bool {
+    tag & CLOUD_MASK == CLOUD_BASE
+}
+
 #[cfg(windows)]
 const _: () = {
     use windows_sys::Win32::System::SystemServices as ss;
     assert!(IO_REPARSE_TAG_MOUNT_POINT == ss::IO_REPARSE_TAG_MOUNT_POINT);
     assert!(IO_REPARSE_TAG_SYMLINK == ss::IO_REPARSE_TAG_SYMLINK);
+    assert!(CLOUD_MASK == !ss::IO_REPARSE_TAG_CLOUD_MASK);
+    assert!(CLOUD_BASE == ss::IO_REPARSE_TAG_CLOUD);
 };
 
 /// Raw names from a mount-point or symbolic-link reparse buffer.
@@ -1234,6 +1249,26 @@ mod tests {
         assert_eq!(m.mounted_volume(&w(V1)), Some(&dev(0)[..]));
         for other in [V3, &format!("{V2}x"), &format!(r"{V2}\"), r"C:\Data", ""] {
             assert_eq!(m.mounted_volume(&w(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_the_cloud_family_is_a_cloud_tag() {
+        for variant in 0..=0xF {
+            assert!(is_cloud_tag(CLOUD_BASE | variant << 12), "{variant:#x}");
+        }
+        // Links, then WCI, WCI_1, ProjFS, HSM, the old OneDrive tag, and none.
+        for tag in [
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+            0x8000_0018,
+            0x9000_1018,
+            0x9000_001C,
+            0xC000_0004,
+            0x8000_0021,
+            0,
+        ] {
+            assert!(!is_cloud_tag(tag), "{tag:#x}");
         }
     }
 
