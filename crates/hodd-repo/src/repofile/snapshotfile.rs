@@ -404,7 +404,13 @@ pub struct SnapshotFile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) label: String,
 
-    /// The list of paths contained in this snapshot
+    /// The list of paths contained in this snapshot.
+    ///
+    /// In a snapshot hodd wrote they also give the source platform, and with it which bytes a
+    /// name can hold: every path starts with a drive on Windows and with `/` elsewhere, and
+    /// there is at least one. No field of its own records that, because restic drops snapshot
+    /// fields it does not know when it rewrites, tags or copies a snapshot, and keeps these.
+    /// Which Windows directories were case-sensitive is not recorded anywhere.
     pub paths: StringList,
 
     /// The hostname of the device on which the snapshot has been created

@@ -39,7 +39,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hodd_vss::filetime_to_system_time;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -82,8 +82,7 @@ use windows_sys::Win32::System::SystemServices::{
 };
 
 use super::{
-    Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
-    verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, Stat, append_resolved_ancestors, verify,
 };
 use crate::attributes::{ExtendedAttributes, MetadataNote, RawAttribute};
 use crate::dirinfo;
@@ -148,6 +147,32 @@ const _: () = {
     );
     assert!(std::mem::offset_of!(FILE_STREAM_INFO, StreamName) == streams::STREAM_NAME);
 };
+
+/// What one walk's stats share: the security-descriptor privilege fallback (restic's
+/// `lowerPrivileges`). No other walk sees it, so one walk's privilege failure does not lower
+/// another's reads.
+#[derive(Debug, Default)]
+pub struct WalkState {
+    /// SACL access failed with a privilege error: SDs are read without the SACL from
+    /// then on.
+    low: AtomicBool,
+    /// The walk switched to SACL-less reads and the caller has not taken that yet. Kept
+    /// here rather than on the stat result, so a stat that fails after the switch, or an
+    /// entry dropped after it, cannot lose the one warning.
+    unreported: AtomicBool,
+}
+
+impl WalkState {
+    /// Problems that belong to the walk and not to one entry, each returned once: here the
+    /// switch to SACL-less reads.
+    pub fn take_notes(&self) -> Vec<MetadataNote> {
+        let dropped = self.unreported.swap(false, Ordering::Relaxed);
+        dropped
+            .then_some(MetadataNote::SaclDropped)
+            .into_iter()
+            .collect()
+    }
+}
 
 /// An opened directory: children are stat'ed and opened relative to its handle.
 #[derive(Debug, Clone)]
@@ -488,6 +513,8 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
         mode: windows_mode(mode_kind, attrs),
         uid: None,
         gid: None,
+        user: None,
+        group: None,
         links: u64::from(bh.nNumberOfLinks),
         win: WindowsAttributes::default(),
         xattrs: ExtendedAttributes::default(),
@@ -569,7 +596,7 @@ fn nt_error(op: &str, status: NTSTATUS) -> io::Error {
 /// lowers this entry only, and the result says so.
 fn open_meta(
     open: &dyn Fn(u32) -> io::Result<File>,
-    policy: &SdPolicy,
+    policy: &WalkState,
     notes: &mut Vec<MetadataNote>,
 ) -> io::Result<(File, SdAccess)> {
     let base = FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL;
@@ -757,7 +784,7 @@ fn record_timestamp<T>(
 fn stat_full(
     open: &dyn Fn(u32) -> io::Result<File>,
     recall_on_open: bool,
-    policy: &SdPolicy,
+    policy: &WalkState,
 ) -> io::Result<Stat> {
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
@@ -901,7 +928,7 @@ fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
 
 /// Stats a path (a root, a crossed mount's target), with the recall hint from its parent's
 /// enumeration ([`enumerated_recall`]).
-pub fn stat(path: &Path, policy: &SdPolicy) -> io::Result<Stat> {
+pub fn stat(path: &Path, policy: &WalkState) -> io::Result<Stat> {
     check_shadow_ancestors(path)?;
     stat_full(
         &|access| path_open(path, access, FILE_FLAG_OPEN_NO_RECALL),
@@ -915,7 +942,7 @@ pub fn stat_at(
     parent: &Dir,
     name: &OsStr,
     recall_on_open: bool,
-    policy: &SdPolicy,
+    policy: &WalkState,
 ) -> io::Result<Stat> {
     stat_full(
         &|access| open_relative(parent, name, access, FILE_OPEN_NO_RECALL),
@@ -1132,7 +1159,7 @@ mod tests {
     #[test]
     fn denied_sacl_access_is_noted_per_entry() -> anyhow::Result<()> {
         let fixture = hodd_test_fixture::TestDir::new()?;
-        let policy = SdPolicy::default();
+        let policy = WalkState::default();
         for name in ["first", "second"] {
             let path = fixture.path().join(name);
             std::fs::write(&path, b"")?;
@@ -1156,7 +1183,7 @@ mod tests {
                 st.notes
             );
         }
-        assert!(!policy.take_sacl_dropped());
+        assert!(policy.take_notes().is_empty());
         Ok(())
     }
 

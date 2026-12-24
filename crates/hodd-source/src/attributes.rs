@@ -66,6 +66,8 @@ pub enum MetadataNote {
     SecurityDescriptor(String),
     ExtendedAttributes(String),
     Timestamp(&'static str),
+    /// The user or group name of an id that is not recorded, and why.
+    OwnerName(String),
     /// Alternate data streams that are not backed up.
     Streams(String),
     /// The entry may have alternate data streams, but they could not all be listed.

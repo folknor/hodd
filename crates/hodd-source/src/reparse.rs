@@ -33,9 +33,12 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const RECALL: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 /// Attributes that describe the source's reparse or storage-provider state rather than the
-/// object hodd records. Dropped from the recorded attributes of an entry recorded as a plain
-/// file or directory, because stock restic hands the recorded mask to `SetFileAttributes`
-/// on restore, where the restored object has no reparse payload and no provider.
+/// object hodd records. Dropped where hodd records an ordinary file or directory in place of
+/// something else (a filter-backed file, an entry not read, a crossed mount), because stock
+/// restic hands the recorded mask to `SetFileAttributes` on restore, where the restored
+/// object has no reparse payload and no provider. An entry that is an ordinary file or
+/// directory at the source keeps its bits, so restic tries to set such a file's
+/// [`FILE_ATTRIBUTE_OFFLINE`] again.
 pub const PROVIDER_STATE: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
     | RECALL
@@ -111,6 +114,13 @@ impl std::fmt::Display for EntryClass {
 /// `attributes` come from the entry's handle, where `0x40000` means `FILE_ATTRIBUTE_EA` and
 /// is ignored. `recall_on_open` is the enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for the
 /// entry, where it has one (a child of a listed directory, or a path's parent entry).
+///
+/// `FILE_ATTRIBUTE_OFFLINE` alone vetoes nothing. Any program can set it on a file whose data
+/// is local, and recording that file empty would leave its data out of the backup. Cloud
+/// Files and tiering filters mark data that is elsewhere with a reparse point or a recall
+/// attribute as well. If one marks it with this bit only, the backup reads the file through
+/// that provider, which can fetch the data, use the network and push other data out of local
+/// storage. Stock restic reads such files too.
 #[must_use]
 pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> EntryClass {
     let attributes = attributes & !FILE_ATTRIBUTE_RECALL_ON_OPEN;
@@ -372,6 +382,7 @@ mod tests {
         const R: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
         const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
         const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        const OFF: u32 = FILE_ATTRIBUTE_OFFLINE;
         const ROO: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN;
         const CLOUD: u32 = 0x9000_601A;
         const HSM: u32 = 0xC000_0004;
@@ -427,6 +438,18 @@ mod tests {
             (R | D | ROO, Some(CLOUD), opaque(cloud)),
             (ROD, None, meta(cloud)),
             (D | ROD, None, opaque(cloud)),
+            // The offline attribute alone changes no class, and hides no veto.
+            (OFF, None, file()),
+            (D | OFF, None, EntryClass::Dir),
+            (
+                R | OFF,
+                Some(IO_REPARSE_TAG_DEDUP),
+                EntryClass::FilterFile(IO_REPARSE_TAG_DEDUP),
+            ),
+            (R | OFF | ROD, Some(IO_REPARSE_TAG_WOF), meta(cloud)),
+            (OFF | ROD, None, meta(cloud)),
+            (R | OFF, Some(CLOUD), meta(cloud)),
+            (R | OFF, Some(HSM), meta(unsupported(Some(HSM)))),
             // Unknown tags, recall or not.
             (R, Some(HSM), meta(unsupported(Some(HSM)))),
             (R | D, Some(HSM), opaque(unsupported(Some(HSM)))),
@@ -443,6 +466,7 @@ mod tests {
         for (attributes, tag, expected) in [
             (0x20 | ROO, None, meta(cloud)),
             (D, None, opaque(cloud)),
+            (OFF, None, meta(cloud)),
             (R, Some(IO_REPARSE_TAG_DEDUP), meta(cloud)),
             (
                 R | D,

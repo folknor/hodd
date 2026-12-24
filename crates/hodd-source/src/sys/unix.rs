@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hodd_repo::repofile::NodeType;
 
 use super::{
-    Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
-    verify,
+    Entry, FileId, IdScheme, IdentityChanged, Kind, Stat, append_resolved_ancestors,
+    owners::OwnerNames, verify,
 };
 use crate::attributes::{ExtendedAttributes, MetadataNote, Unread};
 use crate::mode::{
@@ -23,6 +23,19 @@ use crate::mode::{
     unix_permissions,
 };
 use crate::winattrs::WindowsAttributes;
+
+/// What one walk's stats share: the owner names already looked up.
+#[derive(Debug, Default)]
+pub struct WalkState {
+    pub names: OwnerNames,
+}
+
+impl WalkState {
+    /// Problems that belong to the walk and not to one entry, each returned once.
+    pub fn take_notes(&self) -> Vec<MetadataNote> {
+        self.names.take_notes()
+    }
+}
 
 /// An opened directory (here: its path).
 #[derive(Debug, Clone)]
@@ -67,9 +80,9 @@ pub fn stat_at(
     parent: &Dir,
     name: &OsStr,
     _recall_on_open: bool,
-    _policy: &SdPolicy,
+    walk: &WalkState,
 ) -> io::Result<Stat> {
-    stat_with_xattrs(&parent.0.join(name))
+    stat_recorded(&parent.0.join(name), walk)
 }
 
 pub fn open_at(
@@ -115,8 +128,8 @@ fn time(secs: i64, nsecs: i64) -> Option<SystemTime> {
     }
 }
 
-pub fn stat(path: &Path, _policy: &SdPolicy) -> io::Result<Stat> {
-    stat_with_xattrs(path)
+pub fn stat(path: &Path, walk: &WalkState) -> io::Result<Stat> {
+    stat_recorded(path, walk)
 }
 
 /// Alternate data streams are a Windows feature.
@@ -125,8 +138,11 @@ pub fn stream_notes(_dir: &Dir, _object: &str) -> Vec<MetadataNote> {
 }
 
 /// The stat of an entry to be recorded. [`lstat`] alone serves the identity checks.
-fn stat_with_xattrs(path: &Path) -> io::Result<Stat> {
+fn stat_recorded(path: &Path, walk: &WalkState) -> io::Result<Stat> {
     let mut st = lstat(path)?;
+    if let (Some(uid), Some(gid)) = (st.uid, st.gid) {
+        (st.user, st.group) = walk.names.of(uid, gid);
+    }
     (st.xattrs, st.notes) = xattrs::collect(path);
     Ok(st)
 }
@@ -391,6 +407,8 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         mode: go_type | unix_permissions(m.mode()),
         uid: Some(m.uid()),
         gid: Some(m.gid()),
+        user: None,
+        group: None,
         links: m.nlink(),
         win: WindowsAttributes::default(),
         xattrs: ExtendedAttributes::default(),

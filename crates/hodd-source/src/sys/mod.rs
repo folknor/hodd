@@ -11,7 +11,6 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 #[cfg(not(windows))]
@@ -24,47 +23,19 @@ use crate::winattrs::WindowsAttributes;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
-    Dir, entry_name, identity_chain, open, open_at, open_dir, open_dir_at, path_identity, read_dir,
-    stat, stat_at, stream_notes,
+    Dir, WalkState, entry_name, identity_chain, open, open_at, open_dir, open_dir_at,
+    path_identity, read_dir, stat, stat_at, stream_notes,
 };
 
+#[cfg(not(windows))]
+mod owners;
 #[cfg(not(windows))]
 mod unix;
 #[cfg(not(windows))]
 pub use self::unix::{
-    Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+    Dir, WalkState, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
     stream_notes,
 };
-
-/// Per-walk state of the security-descriptor privilege fallback (restic's
-/// `lowerPrivileges`). Shared by every stat of one walk and of no other, so one walk's
-/// privilege failure does not lower another's reads.
-#[derive(Debug, Default)]
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "used only by the Windows stat")
-)]
-pub struct SdPolicy {
-    /// SACL access failed with a privilege error: SDs are read without the SACL from
-    /// then on.
-    low: AtomicBool,
-    /// The walk switched to SACL-less reads and the caller has not taken that yet. Kept
-    /// here rather than on the stat result, so a stat that fails after the switch, or an
-    /// entry dropped after it, cannot lose the one warning.
-    unreported: AtomicBool,
-}
-
-impl SdPolicy {
-    /// Whether the walk switched to SACL-less reads since the last call. True at most
-    /// once per walk.
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "used only by the Windows walk")
-    )]
-    pub fn take_sacl_dropped(&self) -> bool {
-        self.unreported.swap(false, Ordering::Relaxed)
-    }
-}
 
 /// Identity of a file: volume serial / device and file id / inode.
 ///
@@ -97,6 +68,16 @@ impl FileId {
     /// (zero there is a wildcard). An id that fits 64 bits (every NTFS id, Unix inodes) is
     /// recorded as is; a wider one (ReFS, whose low half is the parent directory's index and
     /// so shared by siblings) is folded over both halves and kept nonzero.
+    ///
+    /// Two wide ids whose halves all fit 32 bits never fold to the same value. Beyond that a
+    /// collision is possible, also between a wide id and one that fits. How ReFS picks the
+    /// halves has not been observed. Stock restic links files with the same `inode`, device
+    /// and a link count above one, so for those a collision would restore wrong content.
+    ///
+    /// The full id is not recorded. Restore cannot set it, and restic has no place for it: a
+    /// node field it does not know makes `restic rewrite` refuse the tree, and a generic
+    /// attribute would raise its upgrade warning on every restore from a ReFS volume. What is
+    /// lost is the means to look into a suspected collision afterwards.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the two halves of a u128 are taken on purpose"
@@ -190,6 +171,10 @@ pub struct Stat {
     pub mode: u32,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
+    /// The owner's names on this host, never instead of the ids. `None` on Windows, for an
+    /// id without a recordable name, and where an entry is opened only to check its identity.
+    pub user: Option<String>,
+    pub group: Option<String>,
     pub links: u64,
     /// Restic's Windows generic attributes (empty on Unix). Like the two fields below, empty
     /// where an entry is opened only to check its identity.
@@ -249,5 +234,26 @@ mod tests {
         assert_ne!(a, 9);
         assert_ne!(a, 0);
         assert_eq!(a, id((1u128 << 64) | 9, IdScheme::Full).inode());
+    }
+
+    #[test]
+    fn wide_ids_with_32_bit_halves_fold_apart() {
+        let wide =
+            |hi: u64, lo: u64| id((u128::from(hi) << 64) | u128::from(lo), IdScheme::Full).inode();
+        let max = u64::from(u32::MAX);
+        let halves = [0, 1, 2, 0x701, 1 << 16, 1 << 31, max - 1, max];
+        let mut seen = std::collections::HashSet::new();
+        for hi in &halves[1..] {
+            for lo in halves {
+                assert!(seen.insert(wide(*hi, lo)), "{hi:#x} {lo:#x}");
+            }
+        }
+        // Outside that range distinct ids can meet: two wide ones, and a wide one with one
+        // that fits 64 bits and is recorded as is.
+        assert_eq!(wide(1, 0), wide(2, 3 << 32));
+        assert_eq!(
+            wide(1, 0),
+            id(u128::from(wide(1, 0)), IdScheme::Full).inode()
+        );
     }
 }

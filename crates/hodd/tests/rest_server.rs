@@ -538,7 +538,16 @@ globs = ["**/excluded.txt"]
         for name in ["a.txt", "sub", "symlink"] {
             let actual = tree_node(&tree, name)?;
             let expected = tree_node(&stock_tree, name)?;
-            for key in ["type", "mode", "uid", "gid", "size", "linktarget"] {
+            for key in [
+                "type",
+                "mode",
+                "uid",
+                "gid",
+                "user",
+                "group",
+                "size",
+                "linktarget",
+            ] {
                 assert_eq!(actual[key], expected[key], "{name}: {key}");
             }
             let mtime = |node: &Value| -> Result<hodd_repo::jiff::Timestamp> {

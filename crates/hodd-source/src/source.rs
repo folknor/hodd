@@ -54,6 +54,7 @@ pub enum WalkNoteKind {
     AlternateDataStreams,
     AlternateDataStreamsUnchecked,
     Timestamp,
+    OwnerNames,
     ExcludedByGlob,
     ExcludedByMarker,
     ExcludedBySize,
@@ -79,6 +80,7 @@ impl WalkNoteKind {
             Self::AlternateDataStreams => "alternate data streams not backed up",
             Self::AlternateDataStreamsUnchecked => "alternate data streams not checked",
             Self::Timestamp => "timestamps omitted",
+            Self::OwnerNames => "user or group names not recorded",
             Self::ExcludedByGlob => "entries excluded by glob",
             Self::ExcludedByMarker => "directories excluded by if-present",
             Self::ExcludedBySize => "files excluded by larger-than",
@@ -121,6 +123,11 @@ impl Notes {
     fn metadata(&self, path: &Path, note: &MetadataNote) {
         match note {
             MetadataNote::Timestamp(field) => self.omitted_timestamp(path, field),
+            MetadataNote::OwnerName(error) => self.warn(
+                WalkNoteKind::OwnerNames,
+                None,
+                &format!("{error}. Its entries are recorded with the numeric id only"),
+            ),
             MetadataNote::SaclDropped => self.warn(
                 WalkNoteKind::SaclDropped,
                 None,
@@ -203,7 +210,7 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
             shared: Arc::clone(&self.shared),
             roots: self.shared.roots.as_paths().to_vec().into(),
             stack: Vec::new(),
-            sd: sys::SdPolicy::default(),
+            state: sys::WalkState::default(),
         }
     }
 }
@@ -319,8 +326,8 @@ pub struct ShadowWalk<R> {
     shared: Arc<Shared<R>>,
     roots: VecDeque<PathBuf>,
     stack: Vec<Frame>,
-    /// This walk's security-descriptor privilege fallback.
-    sd: sys::SdPolicy,
+    /// What this walk's stats share.
+    state: sys::WalkState,
 }
 
 type Item = Result<ReadSourceEntry<BackupFile>, ReadSourceError>;
@@ -393,11 +400,12 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
         ctime: timestamp(st.ctime, original, "ctime", notes),
         uid: st.uid,
         gid: st.gid,
+        user: st.user.clone(),
+        group: st.group.clone(),
         inode: st.id.inode(),
         device_id: st.id.volume,
         size: st.size,
         links: st.links,
-        ..Metadata::default()
     };
     let mut node = Node::new_node(name, node_type, meta);
     // Encode Windows metadata in restic's node format (crate::winattrs).
@@ -527,15 +535,13 @@ impl<R: Resolver> ShadowWalk<R> {
 
     fn stat(&self, original: &Path, read: &Path, at: At<'_>) -> RusticResult<Stat> {
         let st = match at {
-            Some((d, e)) => sys::stat_at(d, &e.name, e.recall_on_open, &self.sd),
-            None => sys::stat(read, &self.sd),
+            Some((d, e)) => sys::stat_at(d, &e.name, e.recall_on_open, &self.state),
+            None => sys::stat(read, &self.state),
         };
-        // Report the SACL switch before the result can be dropped (stat error, exclusion).
-        #[cfg(windows)]
-        if self.sd.take_sacl_dropped() {
-            self.shared
-                .notes
-                .metadata(original, &MetadataNote::SaclDropped);
+        // Report what belongs to the walk before the result can be dropped (stat error,
+        // exclusion).
+        for note in self.state.take_notes() {
+            self.shared.notes.metadata(original, &note);
         }
         st.map_err(|e| io_error(original, read, "stat", e))
     }
@@ -1008,7 +1014,7 @@ mod tests {
         let not_dir = shadow.join("file");
         let folder = fixture.path().join("mount");
         std::fs::create_dir(&folder)?;
-        let mut st = sys::stat(&folder, &sys::SdPolicy::default())?;
+        let mut st = sys::stat(&folder, &sys::WalkState::default())?;
         st.win.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
         st.win.creation_time = Some(123);
         st.win.security_descriptor = Some(vec![1, 2, 3]);
@@ -1140,7 +1146,7 @@ mod tests {
         std::fs::create_dir_all(c.join("Data/Deep"))?;
         std::fs::create_dir(&c1)?;
         std::fs::write(c1.join("file"), b"")?;
-        let st = sys::stat(&c1, &sys::SdPolicy::default())?;
+        let st = sys::stat(&c1, &sys::WalkState::default())?;
         let (source, notes) = recorded_source(Volumes(vec![("C", c.clone()), ("V", c1.clone())]))?;
         let mut walk = source.entries();
         let to = |target| mount_point(&st, target, true, false);
@@ -1233,20 +1239,55 @@ mod tests {
         let fixture = hodd_test_fixture::TestDir::new()?;
         let dir = fixture.path().join("dir");
         std::fs::create_dir(&dir)?;
-        let st = sys::stat(&dir, &sys::SdPolicy::default())?;
+        let st = sys::stat(&dir, &sys::WalkState::default())?;
         let (source, _) = recorded_source(crate::LiveResolver)?;
         let walk = source.entries();
         assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_ok());
         // The original stays alive under another name, so its inode cannot be reused.
         std::fs::rename(&dir, fixture.path().join("aside"))?;
         std::fs::create_dir(&dir)?;
-        let swapped = sys::stat(&dir, &sys::SdPolicy::default())?;
+        let swapped = sys::stat(&dir, &sys::WalkState::default())?;
         assert_ne!(
             swapped.id, st.id,
             "the fixture must give the new directory a new id"
         );
         assert!(walk.list(&dir, &dir, None, Some(st.id), true).is_err());
         assert!(walk.list(&dir, &dir, None, None, true).is_ok());
+        Ok(())
+    }
+
+    /// A problem of the whole walk is reported once, also when the entry that met it fails its
+    /// stat or is left out.
+    #[cfg(unix)]
+    #[test]
+    fn walk_problems_outlive_the_entry_that_met_them() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let big = fixture.path().join("big");
+        std::fs::write(&big, b"123")?;
+        let notes = Arc::new(Recorded::default());
+        let rules = crate::ExcludeRules {
+            larger_than: Some(2),
+            ..crate::ExcludeRules::default()
+        };
+        let source = ShadowSource::new(
+            Roots::none(),
+            crate::LiveResolver,
+            ExcludeSet::compile(&rules)?.0,
+            Arc::clone(&notes) as Arc<dyn NoteSink>,
+        );
+        let mut walk = source.entries();
+        walk.state.names.fail(u32::MAX);
+        let missing = fixture.path().join("missing");
+        assert!(matches!(
+            walk.visit(missing.clone(), &missing, None, false),
+            Some(Err(_))
+        ));
+        assert_eq!(notes.of(WalkNoteKind::OwnerNames).len(), 1);
+        walk.state.names.fail(u32::MAX - 1);
+        for _ in 0..2 {
+            assert!(walk.visit(big.clone(), &big, None, false).is_none());
+        }
+        assert_eq!(notes.of(WalkNoteKind::OwnerNames).len(), 2);
         Ok(())
     }
 
@@ -1265,7 +1306,7 @@ mod tests {
         let (source, notes) = recorded_source(crate::LiveResolver)?;
         let mut walk = source.entries();
 
-        let mut st = sys::stat(&dir, &sys::SdPolicy::default())?;
+        let mut st = sys::stat(&dir, &sys::WalkState::default())?;
         st.kind = Kind::OpaqueDir(Unread::CloudPlaceholder);
         let original = PathBuf::from("/original/dir");
         let entry = next_entry(walk.visit_stat(original.clone(), &dir, None, false, &st))?;
@@ -1283,7 +1324,7 @@ mod tests {
 
         // A filter-backed file is a file whose content is read (through the filter on
         // Windows; the Unix layer has no filters).
-        let mut st = sys::stat(&file, &sys::SdPolicy::default())?;
+        let mut st = sys::stat(&file, &sys::WalkState::default())?;
         st.kind = Kind::FilterFile(crate::reparse::IO_REPARSE_TAG_DEDUP);
         let entry =
             next_entry(walk.visit_stat(PathBuf::from("/original/file"), &file, None, false, &st))?;
@@ -1294,7 +1335,7 @@ mod tests {
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "file content");
 
-        let mut st = sys::stat(&file, &sys::SdPolicy::default())?;
+        let mut st = sys::stat(&file, &sys::WalkState::default())?;
         st.kind = Kind::MetadataOnly(Unread::UnsupportedReparseTag {
             tag: Some(0xc000_0004),
         });
@@ -1376,6 +1417,12 @@ mod tests {
         let sacl = recorded.of(WalkNoteKind::SaclDropped);
         assert_eq!(sacl.len(), 1);
         assert_eq!(sacl[0].0, None);
+
+        // A missing owner name concerns every entry of that owner.
+        notes.metadata(path, &MetadataNote::OwnerName("user id 7: EIO".into()));
+        let names = recorded.of(WalkNoteKind::OwnerNames);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].0, None);
 
         // One entry's denied SACL is the same kind, but names the entry and not the run.
         notes.metadata(path, &MetadataNote::SaclDenied);

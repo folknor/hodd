@@ -13,8 +13,8 @@ serde_json.workspace = true
 base64.workspace = true
 thiserror.workspace = true
 
-# Extended attributes.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Extended attributes (Linux) and owner names.
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
