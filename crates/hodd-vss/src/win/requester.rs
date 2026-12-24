@@ -83,12 +83,8 @@ pub(crate) fn create(
     Ok((session, created))
 }
 
-fn attempt(
-    sources: &[SourceRoot],
-    opts: &SnapshotOptions,
-    budget: &Budget,
-    #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
-) -> Result<(Session, Created), Error> {
+/// A requester on this thread, initialized for backup. The caller sets its context.
+pub(crate) fn new_components(budget: &Budget) -> Result<IVssBackupComponents, Error> {
     const OP: &str = "CreateVssBackupComponentsInternal";
     let mut raw = std::ptr::null_mut();
     // SAFETY: valid out pointer.
@@ -100,7 +96,21 @@ fn attempt(
     }
     // SAFETY: an owned, non-null IVssBackupComponents pointer from the constructor.
     let components = unsafe { IVssBackupComponents::from_raw(raw) };
-    let mut session = Session::new(components);
+    // SAFETY: a live requester on its owning thread.
+    budget.call("InitializeForBackup", || unsafe {
+        components.InitializeForBackup(&BSTR::new())
+    })?;
+    Ok(components)
+}
+
+fn attempt(
+    sources: &[SourceRoot],
+    opts: &SnapshotOptions,
+    budget: &Budget,
+    #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
+) -> Result<(Session, Created), Error> {
+    // An initialized requester has nothing to clean up yet beyond its release.
+    let mut session = Session::new(new_components(budget)?);
     let result = steps(&mut session, sources, opts, budget);
     #[cfg(all(test, feature = "fault-injection"))]
     let result = result.and_then(|created| {
@@ -150,9 +160,6 @@ fn steps(
     // Use the auto-release backup context and declare a non-component copy backup.
     // SAFETY (all calls below): `c` is a live requester on its owning thread; out pointers are
     // valid for the duration of each call.
-    budget.call("InitializeForBackup", || unsafe {
-        c.InitializeForBackup(&BSTR::new())
-    })?;
     budget.call("SetContext", || unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
     budget.call("SetBackupState", || unsafe {
         c.SetBackupState(false, false, VSS_BT_COPY, false)

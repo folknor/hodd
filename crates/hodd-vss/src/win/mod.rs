@@ -12,6 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, ErrorKind};
@@ -149,6 +150,15 @@ impl Creating {
             Err(RecvTimeoutError::Disconnected) => Ok(Err(Error::new(ErrorKind::WorkerLost))),
         }
     }
+
+    fn wait_to_end(mut self) -> Result<SnapshotSet, Error> {
+        loop {
+            match self.wait(LONGEST_WAIT) {
+                Ok(result) => return result,
+                Err(pending) => self = pending,
+            }
+        }
+    }
 }
 
 /// A `complete` or `abort` in progress. Dropping it stops listening; the worker still
@@ -180,7 +190,8 @@ impl SnapshotSet {
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
     ) -> Result<Creating, Error> {
-        Self::start_inner(roots, opts, deadline, None)
+        let (creating, _worker) = Self::start_inner(roots, opts, deadline, None)?;
+        Ok(creating)
     }
 
     /// Like [`start`](Self::start), with a readiness callback for each create and
@@ -194,15 +205,17 @@ impl SnapshotSet {
         deadline: Option<Instant>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Creating, Error> {
-        Self::start_inner(roots, opts, deadline, Some(Arc::new(notify)))
+        let (creating, _worker) = Self::start_inner(roots, opts, deadline, Some(Arc::new(notify)))?;
+        Ok(creating)
     }
 
+    /// Also returns the worker thread. Only a test may join it: the join can hang in COM.
     fn start_inner(
         roots: &[impl AsRef<Path>],
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
         notify: Option<Notify>,
-    ) -> Result<Creating, Error> {
+    ) -> Result<(Creating, JoinHandle<()>), Error> {
         let parsed = roots
             .iter()
             .map(|r| {
@@ -219,7 +232,7 @@ impl SnapshotSet {
         let (ready_tx, ready) = Reply::channel(notify.clone());
         let (commands, command_rx) = mpsc::channel();
         let opts = opts.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("hodd-vss".into())
             .spawn(move || {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -230,12 +243,13 @@ impl SnapshotSet {
                 }
             })
             .map_err(|e| Error::new(ErrorKind::WorkerSpawn(e)))?;
-        Ok(Creating {
+        let creating = Creating {
             ready,
             commands,
             deadline,
             notify,
-        })
+        };
+        Ok((creating, worker))
     }
 
     /// [`start`](Self::start), waiting for the outcome.
@@ -244,13 +258,7 @@ impl SnapshotSet {
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
     ) -> Result<Self, Error> {
-        let mut creating = Self::start(roots, opts, deadline)?;
-        loop {
-            match creating.wait(LONGEST_WAIT) {
-                Ok(result) => return result,
-                Err(pending) => creating = pending,
-            }
-        }
+        Self::start(roots, opts, deadline)?.wait_to_end()
     }
 
     pub fn set_id(&self) -> Guid {
@@ -340,6 +348,63 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::mpsc::TryRecvError;
+
+    use windows_core::GUID;
+
+    use super::com::{ComGuard, check, hres, security};
+    use super::sys::{VSS_CTX_ALL, VSS_E_OBJECT_NOT_FOUND};
+    use crate::writer::{OtherWriters, WriterPolicy};
+
+    /// Dropping the handle leaves no snapshot behind once the worker is done. A second
+    /// requester asks VSS for each id, and must have found it while the set was alive.
+    #[test]
+    #[ignore = "needs an elevated Windows VM"]
+    fn dropping_the_set_deletes_its_snapshots() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().expect("the executable has a parent directory");
+        let opts = SnapshotOptions::new(WriterPolicy {
+            required: Vec::new(),
+            others: OtherWriters::Warn,
+        });
+        let _com = ComGuard::init()?;
+        security()?;
+        let observer =
+            requester::new_components(&Budget::until(Instant::now() + Duration::from_secs(60)))?;
+        // SAFETY: a live requester on this thread.
+        check("SetContext", unsafe { observer.SetContext(VSS_CTX_ALL) })?;
+
+        let (creating, worker) = SnapshotSet::start_inner(&[root], &opts, None, None)?;
+        let set = creating.wait_to_end()?;
+        let ids: Vec<GUID> = set
+            .snapshots()
+            .iter()
+            .map(|s| {
+                let id = s.snapshot_id;
+                GUID::from_values(id.data1, id.data2, id.data3, id.data4)
+            })
+            .collect();
+        let visible = ids
+            .iter()
+            .try_for_each(|&id| requester::snapshot_properties(&observer, id, None).map(drop));
+
+        // Join before judging `visible`, so no teardown runs into the next test.
+        drop(set);
+        assert!(worker.join().is_ok(), "the worker catches its own panics");
+        assert!(!ids.is_empty());
+        visible?;
+        for id in ids {
+            let error = requester::snapshot_properties(&observer, id, None)
+                .expect_err("the snapshot must be gone");
+            assert!(
+                matches!(
+                    error.kind,
+                    ErrorKind::Com { hr, .. } if hr == hres(VSS_E_OBJECT_NOT_FOUND)
+                ),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn reply_notifies_after_publication_or_disconnect() {

@@ -27,10 +27,10 @@ use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
     BACKSLASH, ParsedPath, ShadowMap, ShadowPath, classify_shadow_path, is_extended_unc_path,
-    mount_folder_components, nt_volume_name, parse_reparse_link, push_component, split_volume_path,
-    wide_eq_ascii_ci,
+    mount_folder_components, nt_volume_name, parse_reparse_link, push_component, split_components,
+    split_volume_path, wide_eq_ascii_ci,
 };
-use crate::plan::{SourceRoot, Topology};
+use crate::plan::{MountFolders, SourceRoot, Topology, Unlocated};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -310,6 +310,34 @@ fn normalized_mount_folder(
     })
 }
 
+/// Normalized components of the deepest directory above the mount folder `components` that
+/// can be located. Goes top-down and stops at the first component that fails or is a reparse
+/// point: a name below one could lead elsewhere and prove nothing about the folder.
+fn located_ancestor(
+    volume: &[u16],
+    components: &[Vec<u16>],
+    budget: &Budget,
+) -> Result<Vec<Vec<u16>>, Error> {
+    let mut path = volume.to_vec();
+    let mut located = Vec::new();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        push_component(&mut path, component);
+        let step = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget).and_then(|handle| {
+            if is_reparse_point(&handle, &path, budget)? {
+                return Ok(None);
+            }
+            let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
+            Ok(mount_folder_components(volume, &final_path))
+        });
+        match step {
+            Ok(Some(name)) => located = name,
+            Err(e) if matches!(&e.kind, ErrorKind::Timeout { .. }) => return Err(e),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    Ok(located)
+}
+
 // Size for a maximum-length extended path including the terminator. The mount
 // enumeration API does not return a required size as GetFinalPathNameByHandleW does.
 const MOUNT_BUF: u32 = 32_768;
@@ -320,7 +348,11 @@ const VOLUME_NAME_BUF: u32 = 64;
 impl Topology for LiveTopology<'_> {
     type Error = Error;
 
-    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, Error> {
+    fn mount_folders(&mut self, volume: &[u16]) -> Result<MountFolders<Error>, Error> {
+        let mut out = MountFolders {
+            located: Vec::new(),
+            unlocated: Vec::new(),
+        };
         self.budget.check("FindFirstVolumeMountPointW")?;
         let z = nul_terminated(volume);
         let mut buf = vec![0u16; MOUNT_BUF as usize];
@@ -329,7 +361,7 @@ impl Topology for LiveTopology<'_> {
         if h == INVALID_HANDLE_VALUE {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
-                return Ok(Vec::new());
+                return Ok(out);
             }
             return Err(Error::new(ErrorKind::Win32 {
                 op: "FindFirstVolumeMountPointW",
@@ -345,11 +377,25 @@ impl Topology for LiveTopology<'_> {
             }
         }
         let find = Find(h);
-        let mut out = Vec::new();
         loop {
             // SAFETY: the API wrote a NUL-terminated string into `buf`.
             let folder = unsafe { from_pwstr(buf.as_ptr()) };
-            out.push(normalized_mount_folder(volume, &folder, self.budget)?);
+            match normalized_mount_folder(volume, &folder, self.budget) {
+                Ok(name) => out.located.push(name),
+                Err(error) if matches!(&error.kind, ErrorKind::Timeout { .. }) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // Debug only: the planner returns the error if the folder matters.
+                    log::debug!("mount folder not located: {error}");
+                    let components = split_components(&folder);
+                    out.unlocated.push(Unlocated {
+                        depth: components.len(),
+                        ancestor: located_ancestor(volume, &components, self.budget)?,
+                        error,
+                    });
+                }
+            }
             self.budget.check("FindNextVolumeMountPointW")?;
             // SAFETY: as above.
             let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };

@@ -98,6 +98,17 @@ if ($testExit -ne 0) {
     Write-Host 'PASS selected VSS integration tests'
 }
 
+# The ignored library tests need the same elevated host. Unfiltered, so a renamed test still runs.
+& cargo test --locked -p hodd-vss --lib --features fault-injection -- --ignored --test-threads=1 --nocapture 2>&1 |
+    Tee-Object -FilePath (Join-Path $logs 'vss-library.txt')
+$testExit = $LASTEXITCODE
+if ($testExit -ne 0) {
+    Write-Host "FAIL VSS library tests - cargo exited $testExit"
+    $failed = $true
+} else {
+    Write-Host 'PASS VSS library tests'
+}
+
 if ($hasMountFixture) {
     & cargo test --locked -p hodd-source --test walk_windows -- shadow_walk_crosses_two_volume_mounts --exact @testArguments 2>&1 |
         Tee-Object -FilePath (Join-Path $logs 'vss-shadow-walk.txt')

@@ -251,8 +251,7 @@ fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
 
 /// Thread body. The detached worker returns outcomes through replies. When the
 /// handle goes away before handoff or before sending a command, the worker logs
-/// teardown issues directly. Actual COM teardown on these abandonment paths
-/// remains unverified on Windows.
+/// teardown issues directly. No test covers the teardown before handoff.
 pub(super) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,

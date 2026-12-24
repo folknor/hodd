@@ -18,11 +18,39 @@ pub(crate) struct SourceRoot {
     pub file_id: [u8; 16],
 }
 
+/// The mount folders of one volume, as enumerated.
+pub(crate) struct MountFolders<E> {
+    /// Normalized volume-relative components.
+    pub located: Vec<Vec<Vec<u16>>>,
+    pub unlocated: Vec<Unlocated<E>>,
+}
+
+/// An enumerated mount folder whose on-disk name could not be read. Its enumerated
+/// spelling is no evidence of where it is: it may differ from the on-disk names in case or
+/// be an 8.3 alias.
+pub(crate) struct Unlocated<E> {
+    /// Number of components of the folder, the same in every spelling.
+    pub depth: usize,
+    /// Normalized components of the deepest directory above it that could be located,
+    /// each step an ordinary directory. Empty for the volume root.
+    pub ancestor: Vec<Vec<u16>>,
+    pub error: E,
+}
+
+impl<E> Unlocated<E> {
+    /// Whether the folder could lie strictly below `rel`. `false` only when it provably does
+    /// not, given that its ancestors did not move during planning.
+    fn may_be_below(&self, rel: &[Vec<u16>]) -> bool {
+        self.depth > rel.len() && self.ancestor.iter().zip(rel).all(|(a, r)| a == r)
+    }
+}
+
 /// Live mount topology and VSS support probe.
 pub(crate) trait Topology {
     type Error;
-    /// Mount folders on `volume`, as normalized volume-relative components.
-    fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, Self::Error>;
+    /// Mount folders on `volume`. A folder that cannot be located is part of the answer:
+    /// only the planner knows whether it matters.
+    fn mount_folders(&mut self, volume: &[u16]) -> Result<MountFolders<Self::Error>, Self::Error>;
     /// Volume name (`\\?\Volume{g}\`) mounted at `volume` + `folder`.
     fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Self::Error>;
     /// `IVssBackupComponents::IsVolumeSupported`.
@@ -97,6 +125,9 @@ impl Plan {
 struct Planner<'a, T: Topology> {
     topo: &'a mut T,
     plan: Plan,
+    /// Folders that could not be located, by volume index. Each scope judges them anew: one
+    /// outside a directory scope is inside a later scope of the whole volume.
+    unlocated: Vec<(usize, Unlocated<T::Error>)>,
 }
 
 impl<T: Topology> Planner<'_, T> {
@@ -122,10 +153,13 @@ impl<T: Topology> Planner<'_, T> {
             return Ok(f.clone());
         }
         let name = self.plan.volumes[vol].name.clone();
-        let mut f = self
+        let found = self
             .topo
             .mount_folders(&name)
             .map_err(PlanError::Topology)?;
+        self.unlocated
+            .extend(found.unlocated.into_iter().map(|u| (vol, u)));
+        let mut f = found.located;
         // The folders of one volume must be prefix-free, so `ShadowMap::resolve` has at most
         // one candidate per hop and a fresh lookup picks the edge the walk crossed. A stable
         // NTFS topology cannot break this: a mount reparse point needs an empty directory, and
@@ -160,6 +194,15 @@ impl<T: Topology> Planner<'_, T> {
             self.plan.volumes[vol].whole_expanded = true;
         }
         let folders = self.folders(vol)?;
+        if let Some(i) = self
+            .unlocated
+            .iter()
+            .position(|(v, u)| *v == vol && u.may_be_below(rel))
+        {
+            // Planning without it could leave a mounted volume out of the backup.
+            let (_, folder) = self.unlocated.swap_remove(i);
+            return Err(PlanError::Topology(folder.error));
+        }
         for folder in folders {
             if folder.len() <= rel.len() || !folder.starts_with(rel) {
                 continue;
@@ -207,6 +250,7 @@ pub(crate) fn plan<T: Topology>(
     let mut p = Planner {
         topo,
         plan: Plan::default(),
+        unlocated: Vec::new(),
     };
     for root in roots {
         let vol = p.plan.volume_index(&root.volume);
@@ -238,10 +282,15 @@ pub(crate) mod tests {
     pub(crate) struct FakeTopo {
         mounts: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)>,
         unsupported: Vec<Vec<u16>>,
+        /// (parent, depth, located ancestor).
+        unlocated: Vec<(Vec<u16>, usize, Vec<u16>)>,
         pub probes: Vec<Vec<u16>>,
     }
 
     impl FakeTopo {
+        fn unlocated(&mut self, parent: &str, depth: usize, ancestor: &str) {
+            self.unlocated.push((w(parent), depth, w(ancestor)));
+        }
         pub fn mount(&mut self, parent: &str, folder: &str, child: &str) {
             self.mounts.push((w(parent), w(folder), w(child)));
         }
@@ -252,13 +301,25 @@ pub(crate) mod tests {
 
     impl Topology for FakeTopo {
         type Error = String;
-        fn mount_folders(&mut self, volume: &[u16]) -> Result<Vec<Vec<Vec<u16>>>, String> {
-            Ok(self
-                .mounts
-                .iter()
-                .filter(|m| m.0 == volume)
-                .map(|m| split_components(&m.1))
-                .collect())
+        fn mount_folders(&mut self, volume: &[u16]) -> Result<MountFolders<String>, String> {
+            Ok(MountFolders {
+                located: self
+                    .mounts
+                    .iter()
+                    .filter(|m| m.0 == volume)
+                    .map(|m| split_components(&m.1))
+                    .collect(),
+                unlocated: self
+                    .unlocated
+                    .iter()
+                    .filter(|u| u.0 == volume)
+                    .map(|u| Unlocated {
+                        depth: u.1,
+                        ancestor: split_components(&u.2),
+                        error: "not located".to_string(),
+                    })
+                    .collect(),
+            })
         }
         fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, String> {
             self.mounts
@@ -310,6 +371,43 @@ pub(crate) mod tests {
         assert_eq!(t.probes, vec![w(V1), w(V3)]);
         assert_eq!(p.volumes.len(), 2);
         assert_eq!(p.volumes[0].edges.len(), 1);
+    }
+
+    #[test]
+    fn unlocated_folder_fails_only_a_scope_it_may_be_in() {
+        let data = (r"C:\Data\In", V1, r"Data\In");
+        // (depth, located ancestor, whether it may lie below `Data\In`)
+        for (depth, ancestor, may) in [
+            (3, "Other", false),
+            (4, r"Data\Out", false),
+            // Exact names: a case-sensitive sibling is another directory.
+            (4, r"Data\in", false),
+            // Too shallow to be below the scope, wherever it is.
+            (2, "", false),
+            (3, "", true),
+            (3, "Data", true),
+            (3, r"Data\In", true),
+            (4, r"Data\In\sub", true),
+        ] {
+            let mut t = FakeTopo::default();
+            t.mount(V1, r"Data\In\m\", V2);
+            t.unlocated(V1, depth, ancestor);
+            match plan_for(&mut t, &[data]) {
+                Ok(p) => {
+                    assert!(!may, "{depth} {ancestor}");
+                    assert_eq!(p.volumes[0].edges.len(), 1);
+                }
+                Err(e) => {
+                    assert!(may, "{depth} {ancestor}");
+                    assert!(matches!(e, PlanError::Topology(e) if e == "not located"));
+                }
+            }
+        }
+        // A later scope of the whole volume does contain it.
+        let mut t = FakeTopo::default();
+        t.unlocated(V1, 3, "Other");
+        let e = plan_for(&mut t, &[data, (r"C:\", V1, "")]).expect_err("planning fails");
+        assert!(matches!(e, PlanError::Topology(_)));
     }
 
     #[test]

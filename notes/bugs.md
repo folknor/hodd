@@ -50,18 +50,29 @@ of the status write, storage)
 
 ## BUG-057 - A rename between planning and the snapshot misses a planned mount
 
-Exact matching stays (see `ShadowMap::resolve`). If an ancestor of a planned mount folder is
-renamed between planning and the snapshot, the walker's spelling misses the edge. The mount is
-then recorded as a link with a warning, and the child volume, although shadowed, is not walked.
-A case-only rename can still pass `verify_edges`, because it opens the old spelling. One fix is
-to re-spell the edge from the shadow handle in `verify_edges`. That needs `VOLUME_NAME_NT`
-checked against the parent shadow's device, ancestor reparse points on the route ruled out, the
-root's `rel` refreshed when the root itself was renamed, and duplicate keys rejected (in
-`validate` too). A path renamed away needs rediscovery in the shadow, or file ids. Separately,
-`mount_folders` normalizes every folder on the volume before the planner filters by scope, so a
-folder outside the scope that fails to open fails planning. Discovering mounts by walking down
-from the scope roots would avoid that. A Windows run to confirm the normalization is still
-outstanding. (vss-tooling)
+If an ancestor of a planned mount folder is renamed between planning and the snapshot, the
+walker's spelling misses the edge. The mount is then recorded as a link with a warning, and the
+child volume, although shadowed, is not walked. A case-only rename can pass `verify_edges`, because
+it opens the old spelling, and still misses.
+
+Settled design, needing `resolve.rs` and `source.rs` in hodd-source together with hodd-vss:
+stop locating mount folders in advance. The walker meets every mount point in the shadow with its
+target in hand. At a volume mount (`is_volume_mount`; `target` is already in Win32 spelling), it
+asks `ShadowMap` for the captured volume of that name, ignoring ASCII case, and reads that shadow's
+root. No captured volume: a link with today's warning. The recall veto stays. A volume already
+active on the traversal branch is not entered again, and the warning names what was not read; no
+global visited set, or a diamond loses an arm. The rule also skips reachable data: from root
+`C:\Data`, a mount to `V:` that mounts `C:` again leaves out `C:\Other` (planning already refuses
+such a cycle when it sees one). `validate` rejects duplicate volume names. `MountEdge`,
+`EdgeState`, `BlockReason`, `verify_edges`, `edge_spellings` and the crossing loop in `resolve` go.
+`verify_root` and the walker keep opening a root by the same stored `rel`.
+
+Refused: re-spelling or relocating planned folders by path or file id. One planned folder can be in
+two places in the shadow, a stale blocked edge can hide an unplanned junction, and it rests on
+unproven `OpenFileById` behaviour.
+
+Outstanding on Windows: a run that confirms the mount-folder normalization and the scope proof for
+folders that cannot be opened. (vss-tooling)
 
 ## BUG-204 - Status and journal publication after a console close are unbounded
 

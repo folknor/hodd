@@ -5,7 +5,8 @@
 //! `v1\v2\probe.txt`. The test skips without a fixture. A configured fixture
 //! must support all three volumes in one set.
 //! The script enables `fault-injection` for the abort case. Injection is scoped
-//! to that request. SQL coverage lives in `scripts/windows-sql.ps1`.
+//! to that request. Tests that need the requester's internals, such as the one for
+//! dropping a set, are library tests the script runs as well. SQL coverage lives in `scripts/windows-sql.ps1`.
 #![cfg(windows)]
 
 use std::collections::HashSet;
@@ -14,13 +15,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use hodd_vss::path::{PathError, Resolution, ShadowMap};
 use hodd_vss::{DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
-use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_SUCH_DEVICE, ERROR_PATH_NOT_FOUND,
-};
 
 fn opts() -> SnapshotOptions {
     SnapshotOptions::new(WriterPolicy {
@@ -108,57 +105,6 @@ fn exclusive_file_reads_frozen_content() {
             .expect("the worker replies");
     done.notify.expect("BackupComplete");
     assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
-}
-
-#[test]
-#[ignore = "needs an elevated Windows VM"]
-fn drop_without_finish_cleans_up() {
-    let _vss = VSS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = Fixture::new().expect("create an isolated VSS fixture");
-    let root = &fixture.0;
-    let file = root.join("drop-probe.txt");
-    let contents = b"drop cleanup probe";
-    std::fs::write(&file, contents).expect("write the cleanup probe");
-    let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
-    let shadow = resolve_shadow(set.map(), &file).expect("resolve the probe");
-    assert_eq!(
-        std::fs::read(&shadow).expect("read the probe before drop"),
-        contents
-    );
-    drop(set);
-
-    // Bound the test's wait for asynchronous cleanup.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match std::fs::read(&shadow) {
-            Err(e) => {
-                let code = e.raw_os_error().map(i32::cast_unsigned);
-                // Once the shadow device itself is torn down, the path names a device that
-                // no longer exists; before that, the file or path is simply gone.
-                assert!(
-                    matches!(
-                        code,
-                        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_SUCH_DEVICE)
-                    ),
-                    "unexpected error reading {shadow:?} after drop: {e}"
-                );
-                break;
-            }
-            Ok(_) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "shadow still readable after drop"
-                );
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-    }
-    assert_eq!(
-        std::fs::read(file).expect("live probe still exists"),
-        contents
-    );
 }
 
 #[test]

@@ -893,8 +893,10 @@ impl ShadowMap {
     /// mount folder come from `GetFinalPathNameByHandleW` on a handle, and the suffix is names
     /// the walker enumerated. So there is no stable spelling difference to match around. They
     /// diverge only when an ancestor is renamed between planning and the snapshot. The mount
-    /// then misses and the walker records it as a link with a warning. Repairing that is a
-    /// re-spelling from the shadow (or rediscovery), not a looser match.
+    /// then misses and the walker records it as a link with a warning. Repairing that is to
+    /// look the volume up by the target of the mount point the walker meets, not a looser
+    /// match, nor relocating the folder by file id: one planned folder can be in two places
+    /// in the shadow (renamed away, then recreated), and an id finds only one of them.
     ///
     /// `original` is split leniently (`split_walker_path`): enumerated names that the root
     /// grammar refuses (`aux.c`, `odd.`) are compared as they are, so a mount below one is
