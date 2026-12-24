@@ -190,7 +190,8 @@ pub struct Status {
     pub finished: String,
     pub exit_code: u8,
     pub commit: Commit,
-    /// `complete` | `partial` | `null`.
+    /// `complete` | `partial` | `null` (nothing committed, or the run ended before it could
+    /// tell; the next run then looks the snapshot up).
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub quality: Option<crate::journal::Quality>,
     pub cleanup: Cleanup,

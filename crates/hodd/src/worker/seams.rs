@@ -21,7 +21,8 @@ use crate::Binary;
 pub const FAKE_VSS: &str = "HODD_FAKE_VSS";
 /// File the fake VSS provider appends `create`, `create-failed`, `complete`, `abort` to.
 pub const FAKE_VSS_LOG: &str = "HODD_FAKE_VSS_LOG";
-/// Worker point to hang at (`before-read`, `before-started`, `after-started`).
+/// Worker point to hang at (`before-read`, `before-started`, `after-started`,
+/// `after-committed`, `after-result`).
 pub const FAKE_WORKER_HANG: &str = "HODD_FAKE_WORKER_HANG";
 /// File the hanging worker writes its PID to before it hangs.
 pub const FAKE_WORKER_MARKER: &str = "HODD_FAKE_WORKER_MARKER";
@@ -52,6 +53,8 @@ pub enum HangPoint {
     BeforeRead,
     BeforeStarted,
     AfterStarted,
+    AfterCommitted,
+    AfterResult,
 }
 
 /// The worker's seams.
@@ -175,6 +178,8 @@ fn worker_from(get: Lookup) -> Result<WorkerSeams, String> {
             ("before-read", HangPoint::BeforeRead),
             ("before-started", HangPoint::BeforeStarted),
             ("after-started", HangPoint::AfterStarted),
+            ("after-committed", HangPoint::AfterCommitted),
+            ("after-result", HangPoint::AfterResult),
         ],
     )?;
     let marker = path(get, FAKE_WORKER_MARKER)?;

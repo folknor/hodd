@@ -19,4 +19,9 @@ ExecStartPre=:/bin/sh -ec 'test "$(/usr/bin/systemctl show --property=LoadState 
 # Append an ExecStart per additional repository in the same oneshot unit.
 # See extra-repositories.conf. Only this unit should restart rest-server.
 ExecStart=/usr/local/bin/hodd maintenance --restic /usr/local/bin/restic --repository /srv/restic/repo --password-file %d/repository-password
-TimeoutStartSec=infinity
+# The limit for each command, which must fit the window that the backup hosts keep free. A
+# run that reaches it is stopped and fails, and rest-server is started again. See
+# "Fit the run into the window" in docs/maintenance.md before changing it or adding --apply.
+TimeoutStartSec=2h 30min
+# Time for restic to stop and remove its lock. A lock left by a kill blocks later runs.
+TimeoutStopSec=10min

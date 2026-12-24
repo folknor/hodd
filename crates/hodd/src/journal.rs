@@ -85,11 +85,12 @@ pub struct Entry {
     pub snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
-    /// Set when the state was found by looking up the run tag after the fact.
+    /// Set when a later run looked this one up in the repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconciled: bool,
-    /// The last complete listing that looked did not hold this good run's snapshot (see
-    /// [`presence_changes`]). Such a run is not `last_success`.
+    /// The last complete listing that looked did not hold this run's snapshot. For a good run
+    /// see [`presence_changes`]: it is not `last_success`. A committed run without a quality
+    /// can then never get one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_missing: bool,
 }
@@ -115,8 +116,14 @@ impl Entry {
         }
     }
 
+    /// Whether a later run has to look this one up in the repository: it may have committed,
+    /// or it did but ended before anything showed whether the backup was complete.
     pub fn is_unresolved(&self) -> bool {
-        matches!(self.state, State::Started | State::Unknown)
+        match self.state {
+            State::Started | State::Unknown => true,
+            State::Committed => self.quality.is_none() && !self.snapshot_missing,
+            State::Not => false,
+        }
     }
 
     pub fn is_good(&self) -> bool {
@@ -452,8 +459,8 @@ impl<'a> Journal<'a> {
     /// Rewrites the journal with only what a later run reads: the binding first, then
     /// the latest entry of every unresolved run and of every good run, in
     /// first-appearance order (which `last_success` depends on). Superseded lines, runs
-    /// resolved as `not` or partial, and unreadable lines are dropped. Reads the file
-    /// afresh, so an append whose sync failed after it reached the file is not
+    /// resolved as `not`, partial or without a quality, and unreadable lines are dropped.
+    /// Reads the file afresh, so an append whose sync failed after it reached the file is not
     /// overwritten by stale memory. Rewrites only once the dropped lines outnumber both
     /// [`COMPACT_SLACK`] and the kept entries, so the rewrite cost stays linear in
     /// appends. Returns whether it rewrote.

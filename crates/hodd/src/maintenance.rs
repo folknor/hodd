@@ -102,6 +102,10 @@ pub fn run(args: &Args) -> Result<Exit> {
     // every indexed pack while the originals still exist: then any copy prune keeps was good.
     check(args.apply || args.read_data).context("pre-maintenance integrity check")?;
 
+    // One policy for complete and partial snapshots, on purpose. Restic cannot tell them
+    // apart (it does not know hodd's error counts), so sparing the complete one of a period
+    // would mean that hodd picks what to delete, and that the repository grows by a second
+    // copy per period. The docs say what a partial snapshot can displace.
     let keep_last = args.keep_last.to_string();
     let keep_daily = args.keep_daily.to_string();
     let keep_weekly = args.keep_weekly.to_string();

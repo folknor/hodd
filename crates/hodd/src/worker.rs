@@ -542,6 +542,10 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         return Exit::Fatal;
     }
 
+    if let Err(e) = seams.hang(seams::HangPoint::AfterCommitted) {
+        return report_fatal(e);
+    }
+
     // Manifest files must be regular files of the stated size in the committed
     // tree. The index loaded above predates the backup, so it is reloaded.
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
@@ -583,7 +587,10 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     // The supervisor settles the commit from what it read; a worker whose result was not
     // written does not claim success.
     match send_checked(&Msg::Result(result)) {
-        Ok(()) => Exit::Ok,
+        Ok(()) => match seams.hang(seams::HangPoint::AfterResult) {
+            Ok(()) => Exit::Ok,
+            Err(e) => report_fatal(e),
+        },
         Err(ReportError::Frame(e)) => report_fatal(format!("reporting the worker result: {e}")),
         Err(ReportError::Write) => Exit::Fatal,
     }

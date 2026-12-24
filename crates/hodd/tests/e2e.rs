@@ -1761,6 +1761,53 @@ fn worker_deadline_stop() -> Result<()> {
     Ok(())
 }
 
+/// A stop after the commit still ends the run with exit 20. A result that arrived counts at
+/// once; without one the next run judges the snapshot, which can then be its parent.
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
+    for (point, quality) in [
+        ("after-committed", Value::Null),
+        ("after-result", Value::from("complete")),
+    ] {
+        let e = Env::initialized()?;
+        let cfg = fs::read_to_string(e.config())?;
+        let short = cfg
+            .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
+            .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+        fs::write(e.config(), short)?;
+        let marker = e.path(point);
+        let (code, err) = e.hodd_env(
+            &["backup"],
+            &[
+                ("HODD_FAKE_WORKER_HANG", Path::new(point)),
+                ("HODD_FAKE_WORKER_MARKER", &marker),
+            ],
+        )?;
+        assert_eq!(code, 20, "{point}: {err}");
+        let stopped = e.status()?;
+        assert_eq!(stopped["commit"], "committed", "{point}: {stopped}");
+        assert_eq!(stopped["quality"], quality, "{point}: {stopped}");
+        assert_eq!(
+            stopped["last_success"].is_null(),
+            quality.is_null(),
+            "{point}: {stopped}"
+        );
+
+        fs::write(e.config(), cfg)?;
+        let next = e.backup()?;
+        assert_eq!(next["parent_id"], stopped["snapshot_id"], "{point}: {next}");
+        let judged = e
+            .journal()?
+            .into_iter()
+            .rfind(|entry| entry["run_id"] == stopped["run_id"])
+            .context("no entry of the stopped run")?;
+        assert_eq!(judged["quality"], "complete", "{point}: {judged}");
+        assert_eq!(judged["snapshot_id"], stopped["snapshot_id"], "{point}");
+    }
+    Ok(())
+}
+
 /// A registered task limit below what `max-runtime` needs refuses the run at admission:
 /// exit 1, a status saying why with the earlier success kept, no hooks; a limit that
 /// covers it runs normally.

@@ -272,20 +272,22 @@ struct WorkerOutcome<'a> {
 
 /// How a run ends after the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending<'a> {
+enum Ending {
     Stopped(Stop),
     Failed(Exit),
     NoReport(Exit),
-    /// The final result decides quality and exit.
-    Reported(&'a WorkerResult),
+    /// The final result decides the exit.
+    Reported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Settled<'a> {
     commit: Commit,
-    ending: Ending<'a>,
-    /// A committed snapshot whose report is missing or failed: quality is partial.
-    partial: bool,
+    ending: Ending,
+    /// The final result, the only thing that decides quality here, on every ending. Without
+    /// one a committed run has no quality, and the next run looks its snapshot up: how the
+    /// worker ended says nothing about what the snapshot holds.
+    report: Option<&'a WorkerResult>,
 }
 
 /// The one commit rule: a received snapshot id is
@@ -307,28 +309,28 @@ fn settle<'a>(o: &WorkerOutcome<'a>) -> Settled<'a> {
     let stop = o
         .stop
         .or((o.interrupted && o.result.is_none()).then_some(Stop::Interrupt));
-    let (ending, partial) = if let Some(stop) = stop {
-        (Ending::Stopped(stop), false)
-    } else if o.fatal {
-        if committed {
-            (Ending::Failed(Exit::Partial), true)
-        } else {
-            (Ending::Failed(Exit::Fatal), false)
-        }
-    } else if let Some(result) = o.result {
-        // The final result carries the summary and artifact checks that determine
-        // quality. A damaged stream can lose diagnostics or commit evidence, so
-        // report integrity is diagnosed separately and still limits proof of no commit.
-        (Ending::Reported(result), false)
-    } else if committed {
-        (Ending::NoReport(Exit::Partial), true)
+    // The final result carries the summary and artifact checks that determine
+    // quality. A damaged stream can lose diagnostics or commit evidence, so
+    // report integrity is diagnosed separately and still limits proof of no commit.
+    let report = o.result.filter(|_| !o.fatal);
+    let unproven = if committed {
+        Exit::Partial
     } else {
-        (Ending::NoReport(Exit::Fatal), false)
+        Exit::Fatal
+    };
+    let ending = if let Some(stop) = stop {
+        Ending::Stopped(stop)
+    } else if o.fatal {
+        Ending::Failed(unproven)
+    } else if report.is_some() {
+        Ending::Reported
+    } else {
+        Ending::NoReport(unproven)
     };
     Settled {
         commit,
         ending,
-        partial,
+        report,
     }
 }
 
@@ -802,34 +804,62 @@ fn published_snapshot<'a>(
     Ok(Some(found))
 }
 
+/// What `listing` shows about the unresolved run `open`, or `Err` with the reason if it does
+/// not settle it.
+///
+/// A run that recorded its snapshot's id is looked up by that id alone: neither its tag nor
+/// its host has to say whose it is, and other files may be unreadable. If the snapshot is
+/// gone, the run still committed. It then stays without a quality, since copies that restic
+/// rewrote cannot show one, and is closed by `snapshot_missing`.
 fn reconciled_entry(
     listing: &SnapshotListing,
     host: &str,
-    id: &str,
+    open: &Entry,
 ) -> Result<Entry, &'static str> {
-    let mut e = match published_snapshot(listing, host, id)? {
+    let committed = open.state == State::Committed;
+    let found = match open.snapshot_id.as_deref().filter(|_| committed) {
+        Some(id) => {
+            let found = listing.snapshots.iter().find(|s| hex_id(s) == id);
+            if found.is_none() && !listing.is_complete() {
+                return Err("the snapshot listing is incomplete");
+            }
+            found
+        }
+        None => published_snapshot(listing, host, &open.run_id)?,
+    };
+    let mut e = match found {
         Some(s) => {
             // Freshness uses the snapshot time even if we discover it much later.
-            let mut e = Entry::at(id, State::Committed, s.time.timestamp());
+            let mut e = Entry::at(&open.run_id, State::Committed, s.time.timestamp());
             e.snapshot_id = Some(hex_id(s));
-            e.quality = Some(match &s.summary {
-                Some(sum)
-                    if sum.error_count == 0
-                        && sum.unrepaired_trees == 0
-                        && !s.tags.contains(MANIFEST_FAILURE_TAG)
-                        && !s.tags.contains(ARTIFACT_CHECKS_TAG)
-                        && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
-                {
-                    Quality::Complete
-                }
-                _ => Quality::Partial,
-            });
+            e.quality = Some(recorded_quality(s));
             e
         }
-        None => Entry::new(id, State::Not),
+        None if committed => Entry {
+            snapshot_missing: true,
+            ..open.clone()
+        },
+        None => Entry::new(&open.run_id, State::Not),
     };
     e.reconciled = true;
     Ok(e)
+}
+
+/// The quality that a snapshot no restic command rewrote shows by itself. Whether its
+/// artifact checks passed is not in it, so one that had any counts as partial.
+fn recorded_quality(s: &SnapshotFile) -> Quality {
+    match &s.summary {
+        Some(sum)
+            if sum.error_count == 0
+                && sum.unrepaired_trees == 0
+                && !s.tags.contains(MANIFEST_FAILURE_TAG)
+                && !s.tags.contains(ARTIFACT_CHECKS_TAG)
+                && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
+        {
+            Quality::Complete
+        }
+        _ => Quality::Partial,
+    }
 }
 
 /// Selects the newest snapshot that the journal records, by exact id, as the result of a
@@ -1378,8 +1408,9 @@ impl Run<'_> {
         }
     }
 
-    /// Every `started`/`unknown` run is looked up by its run tag (see
-    /// [`published_snapshot`]). A run whose snapshot cannot be told for certain stays
+    /// Every unresolved run ([`Entry::is_unresolved`]) is looked up, by the snapshot id it
+    /// recorded or else by its run tag (see [`published_snapshot`]). A run whose snapshot
+    /// cannot be told for certain stays
     /// unresolved, and a later run tries again. A run no snapshot claims is recorded as
     /// `not` with `reconciled` set, which says what this listing held and no more: if the
     /// snapshot was forgotten, or lost its run tag, before this lookup, nothing in the
@@ -1394,14 +1425,15 @@ impl Run<'_> {
             log::info!("open runs left unresolved: the backup host name is unknown");
             return;
         };
-        let open: Vec<String> = self
+        let open: Vec<Entry> = self
             .entries
             .iter()
             .filter(|e| e.is_unresolved() && e.run_id != self.run_id)
-            .map(|e| e.run_id.clone())
+            .cloned()
             .collect();
-        for id in open {
-            let e = match reconciled_entry(listing, host, &id) {
+        for run in open {
+            let id = &run.run_id;
+            let e = match reconciled_entry(listing, host, &run) {
                 Ok(e) => e,
                 Err(reason) => {
                     log::info!("run {id} left unresolved: {reason}");
@@ -1414,8 +1446,12 @@ impl Run<'_> {
                     .warn(format!("recording reconciliation for run {id}: {err:#}"));
                 continue;
             }
-            log::info!("run {id} reconciled as {}", e.state);
-            if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == id) {
+            log::info!(
+                "run {id} reconciled as {}, quality {}",
+                e.state,
+                Quality::label(e.quality)
+            );
+            if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == *id) {
                 *slot = e;
             }
         }
@@ -1800,7 +1836,11 @@ impl Run<'_> {
         }
         self.worker = Worker::from(gone);
 
-        let settled = settle(&WorkerOutcome {
+        let Settled {
+            commit,
+            ending,
+            report,
+        } = settle(&WorkerOutcome {
             stop,
             interrupted: interrupt::requested(),
             dry_run,
@@ -1810,11 +1850,11 @@ impl Run<'_> {
             fatal,
             result: self.result.as_ref(),
         });
-        self.commit = settled.commit;
-        if settled.partial {
-            self.quality = Some(Quality::Partial);
-        }
-        let r = match settled.ending {
+        self.commit = commit;
+        let report = report.cloned();
+        // Under a stop too: the result still says what the snapshot holds.
+        let reported = report.map(|report| self.judge(&report));
+        match ending {
             Ending::Stopped(Stop::Deadline) => {
                 self.diagnostics.error(format!(
                     "worker stopped after {}s when the deadline expired ({}s max-runtime with {}s reserved for cleanup)",
@@ -1822,27 +1862,32 @@ impl Run<'_> {
                     self.cfg.max_runtime.as_secs(),
                     self.cfg.cleanup_budget.as_secs()
                 ));
-                return Exit::Timeout;
+                Exit::Timeout
             }
-            Ending::Stopped(Stop::Interrupt) => return self.interrupted(),
+            Ending::Stopped(Stop::Interrupt) => self.interrupted(),
             // The worker's message was recorded when it arrived.
-            Ending::Failed(exit) => return exit,
+            Ending::Failed(exit) => exit,
             Ending::NoReport(exit) => {
                 let outcome = match exit_status {
                     Some(status) => status.to_string(),
                     None => "no exit status available".into(),
                 };
-                let after = if settled.commit == Commit::Committed {
+                let after = if commit == Commit::Committed {
                     " after commit"
                 } else {
                     ""
                 };
                 self.diagnostics
                     .error(format!("worker ended{after} without a report ({outcome})"));
-                return exit;
+                exit
             }
-            Ending::Reported(result) => result,
-        };
+            Ending::Reported => reported.unwrap_or(Exit::Fatal),
+        }
+    }
+
+    /// Takes over the worker's final result, sets the quality of a committed snapshot from
+    /// it, and returns the exit it stands for.
+    fn judge(&mut self, r: &WorkerResult) -> Exit {
         self.parent_id.clone_from(&r.parent_id);
         // The worker does not log the warnings it returns; recording them logs them.
         for warning in &r.warnings {
@@ -2502,7 +2547,7 @@ mod tests {
                 snapshots,
                 ..SnapshotListing::default()
             };
-            reconciled_entry(&listing, "local", "run")
+            reconciled_entry(&listing, "local", &Entry::new("run", State::Started))
         };
         let published = claimant("run", "local", 'a', None)?;
         let time = published.time.timestamp();
@@ -2560,9 +2605,48 @@ mod tests {
                 omitted_unreadable: 1,
                 ..SnapshotListing::default()
             };
-            let err = reconciled_entry(&listing, "local", "run").expect_err("incomplete");
+            let run = Entry::new("run", State::Unknown);
+            let err = reconciled_entry(&listing, "local", &run).expect_err("incomplete");
             assert!(err.contains("incomplete"), "{err}");
         }
+        Ok(())
+    }
+
+    /// A run that committed without a quality is judged by the snapshot it recorded, and is
+    /// never taken for one that did not commit.
+    #[test]
+    fn committed_run_without_a_quality_is_looked_up_by_its_snapshot() -> anyhow::Result<()> {
+        let recorded = claimant("run", "local", 'a', None)?;
+        let mut open = Entry::new("run", State::Committed);
+        open.snapshot_id = Some(hex_id(&recorded));
+        assert!(open.is_unresolved());
+        let listing = |snapshots, omitted_unreadable| SnapshotListing {
+            snapshots,
+            omitted_unreadable,
+            ..SnapshotListing::default()
+        };
+        let lookup = |listing: &SnapshotListing| reconciled_entry(listing, "renamed", &open);
+
+        // Another claimant, a host renamed since and an unreadable file do not matter.
+        let twin = claimant("run", "local", 'b', None)?;
+        let entry = lookup(&listing(vec![twin.clone(), recorded.clone()], 1))
+            .map_err(anyhow::Error::msg)?;
+        assert!(entry.is_good() && entry.reconciled);
+        assert_eq!(entry.snapshot_id, open.snapshot_id);
+        assert_eq!(entry.time, recorded.time.timestamp());
+
+        let mut checked = recorded.clone();
+        checked.tags = ARTIFACT_CHECKS_TAG.parse()?;
+        let entry = lookup(&listing(vec![checked], 0)).map_err(anyhow::Error::msg)?;
+        assert_eq!(entry.quality, Some(Quality::Partial));
+
+        let err = lookup(&listing(vec![twin.clone()], 1)).expect_err("incomplete");
+        assert!(err.contains("incomplete"), "{err}");
+
+        // Gone: closed, still committed, and not judged by what else carries the tag.
+        let gone = lookup(&listing(vec![twin], 0)).map_err(anyhow::Error::msg)?;
+        assert_eq!((gone.state, gone.quality), (State::Committed, None));
+        assert!(gone.snapshot_missing && !gone.is_unresolved());
         Ok(())
     }
 
@@ -2819,7 +2903,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_without_report_is_partial() {
+    fn only_a_result_judges_a_committed_run() {
         let committed = WorkerOutcome {
             started: true,
             committed: true,
@@ -2827,26 +2911,30 @@ mod tests {
         };
         let s = settle(&committed);
         assert_eq!(
-            (s.commit, s.ending, s.partial),
-            (Commit::Committed, Ending::NoReport(Exit::Partial), true)
+            (s.commit, s.ending, s.report),
+            (Commit::Committed, Ending::NoReport(Exit::Partial), None)
         );
         let s = settle(&WorkerOutcome {
             fatal: true,
             ..committed
         });
         assert_eq!(
-            (s.commit, s.ending, s.partial),
-            (Commit::Committed, Ending::Failed(Exit::Partial), true)
+            (s.commit, s.ending, s.report),
+            (Commit::Committed, Ending::Failed(Exit::Partial), None)
         );
-        // A stop keeps the commit and does not judge quality.
-        let s = settle(&WorkerOutcome {
-            stop: Some(Stop::Deadline),
-            ..committed
-        });
-        assert_eq!(
-            (s.commit, s.ending, s.partial),
-            (Commit::Committed, Ending::Stopped(Stop::Deadline), false)
-        );
+        // A stop decides the exit, but a result that arrived before it still counts.
+        let result = WorkerResult::default();
+        for report in [None, Some(&result)] {
+            let s = settle(&WorkerOutcome {
+                stop: Some(Stop::Deadline),
+                result: report,
+                ..committed
+            });
+            assert_eq!(
+                (s.commit, s.ending, s.report),
+                (Commit::Committed, Ending::Stopped(Stop::Deadline), report)
+            );
+        }
     }
 
     #[test]
@@ -2861,8 +2949,8 @@ mod tests {
             ..WorkerOutcome::default()
         });
         assert_eq!(s.commit, Commit::Committed);
-        assert_eq!(s.ending, Ending::Reported(&result));
-        assert!(!s.partial);
+        assert_eq!(s.ending, Ending::Reported);
+        assert_eq!(s.report, Some(&result));
     }
 
     #[test]
@@ -2894,7 +2982,7 @@ mod tests {
                 ..interrupted
             })
             .ending,
-            Ending::Reported(&result)
+            Ending::Reported
         );
         assert_eq!(settle(&exited()).ending, Ending::NoReport(Exit::Fatal));
     }
