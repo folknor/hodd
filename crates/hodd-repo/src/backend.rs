@@ -19,6 +19,7 @@ use bytes::{Buf, Bytes, buf::Reader};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    ReadWarningSink, RepositoryWarning,
     backend::node::Node,
     blob::BlobType,
     crypto::hasher::{Hasher, hash},
@@ -38,6 +39,8 @@ pub const FILE_EXISTS: ErrorCode = ErrorCode::FileExists;
 pub const FILE_UNDECODABLE: ErrorCode = ErrorCode::FileUndecodable;
 /// Error code of a repository file that exceeds its read ceiling.
 pub const FILE_TOO_LARGE: ErrorCode = ErrorCode::FileTooLarge;
+/// Error code of a range the store says lies beyond the end of its file.
+pub const RANGE_PAST_END: ErrorCode = ErrorCode::RangePastEnd;
 
 /// Memory ceiling for backends that implement full reads through a buffer only.
 const MAX_BUFFERED_STREAM_FALLBACK: u32 = 64 << 20;
@@ -171,6 +174,35 @@ pub fn check_at_most(tpe: FileType, id: &Id, len: u64, limit: u32) -> RusticResu
     .attach_error_code(FILE_TOO_LARGE))
 }
 
+/// The error for a range whose end lies beyond the file (code [`RANGE_PAST_END`]).
+///
+/// `file_len` is the length the store reports. The store answered, so this is damage and
+/// not a failure to read, but it does not say where the damage is: a file cut short and an
+/// index naming a wrong range look alike.
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
+#[must_use]
+pub fn range_past_end(
+    tpe: FileType,
+    id: &Id,
+    offset: u32,
+    length: u32,
+    file_len: u64,
+) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::RepositoryDamage,
+        "Range {offset}+{length} is past the end of {tpe}:{id} ({file_len} bytes). The file is cut short or the index is wrong.",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_string())
+    .attach_context("offset", offset.to_string())
+    .attach_context("length", length.to_string())
+    .attach_context("file_len", file_len.to_string())
+    .attach_error_code(RANGE_PAST_END)
+}
+
 /// Refuses a range whose end lies beyond the file.
 pub(crate) fn check_range(
     tpe: FileType,
@@ -182,15 +214,102 @@ pub(crate) fn check_range(
     if u64::from(offset) + u64::from(length) <= file_len {
         return Ok(());
     }
-    Err(RusticError::new(
-        ErrorKind::Backend,
-        "Range {offset}+{length} is past the end of {tpe}:{id} ({file_len} bytes).",
-    )
-    .attach_context("tpe", tpe.to_string())
-    .attach_context("id", id.to_string())
-    .attach_context("offset", offset.to_string())
-    .attach_context("length", length.to_string())
-    .attach_context("file_len", file_len.to_string()))
+    Err(range_past_end(tpe, id, offset, length, file_len))
+}
+
+/// Why a read from the store gave nothing usable.
+#[derive(Debug)]
+pub(crate) enum ReadFault {
+    /// The store did not deliver the bytes. Backends retry what is worth retrying.
+    Unread(Box<RusticError>),
+    /// Bytes arrived and failed their check, damaged in the store or on the way.
+    BadBytes(Box<RusticError>),
+}
+
+impl From<Box<RusticError>> for ReadFault {
+    fn from(err: Box<RusticError>) -> Self {
+        Self::Unread(err)
+    }
+}
+
+impl ReadFault {
+    #[allow(
+        clippy::unnecessary_box_returns,
+        reason = "RusticResult boxes its error"
+    )]
+    pub(crate) fn into_error(self) -> Box<RusticError> {
+        match self {
+            Self::Unread(err) | Self::BadBytes(err) => err,
+        }
+    }
+}
+
+/// A value read from the store, with the failure of the first read if it took two.
+pub(crate) type Reread<T> = (T, Option<Box<RusticError>>);
+
+/// Runs `attempt`, and once more if its bytes were bad, since they may have been damaged on
+/// the way and not in the store. restic also reads such a file or blob twice.
+///
+/// The caller reports a first failure with [`report_reread`] once the value has proved
+/// usable. If both reads fail, the error is the second's, with the first's in its text.
+pub(crate) fn read_twice_if_bad<T>(
+    mut attempt: impl FnMut() -> Result<T, ReadFault>,
+) -> Result<Reread<T>, ReadFault> {
+    let first = match attempt() {
+        Ok(value) => return Ok((value, None)),
+        Err(ReadFault::BadBytes(err)) => err,
+        Err(fault) => return Err(fault),
+    };
+    match attempt() {
+        Ok(value) => Ok((value, Some(first))),
+        Err(ReadFault::Unread(err)) => Err(ReadFault::Unread(with_first_failure(err, &first))),
+        Err(ReadFault::BadBytes(err)) => Err(ReadFault::BadBytes(with_first_failure(err, &first))),
+    }
+}
+
+/// Adds the failure of the first of two reads to the error that ended the operation.
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
+pub(crate) fn with_first_failure(err: Box<RusticError>, first: &RusticError) -> Box<RusticError> {
+    let first = first.display_log();
+    if err.display_log() == first {
+        return err.append_guidance_line("It was read twice, with the same result.");
+    }
+    err.append_guidance_line("It was read twice. The first read failed: {first_failure}")
+        .attach_context("first_failure", first)
+}
+
+/// Reports a read that succeeded only the second time.
+pub(crate) fn report_reread(
+    warnings: &ReadWarningSink,
+    tpe: FileType,
+    id: &Id,
+    first: Option<&RusticError>,
+) {
+    if let Some(first) = first {
+        warnings(RepositoryWarning::RecoveredRead {
+            message: format!(
+                "read {tpe}:{id} from the repository a second time after the first read failed: {}",
+                first.display_log()
+            ),
+        });
+    }
+}
+
+/// Reads a whole file and checks it against its id, twice if the bytes do not match.
+pub(crate) fn read_verified<B: ReadBackend + ?Sized>(
+    be: &B,
+    tpe: FileType,
+    id: &Id,
+    limit: u32,
+) -> Result<Reread<Bytes>, ReadFault> {
+    read_twice_if_bad(|| {
+        let data = be.read_full_at_most(tpe, id, limit)?;
+        verify_file_id(tpe, id, &data).map_err(ReadFault::BadBytes)?;
+        Ok(data)
+    })
 }
 
 /// Reads a file under a ceiling, even if it grows after the metadata check.
@@ -493,6 +612,9 @@ impl From<FileType> for BackendFile {
 /// Trait for backends that can read.
 ///
 /// This trait is implemented by all backends that can read data.
+///
+/// The error of a failed read by id must name the file, by its id or a path holding it.
+/// Callers that read many files forward the error as it is.
 pub trait ReadBackend: Send + Sync + 'static {
     /// Returns the location of the backend.
     fn location(&self) -> String;
@@ -554,7 +676,8 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// Reads a whole file under a ceiling and checks it against its id.
     ///
     /// A caching backend verifies hits, falls back to the store on a bad hit, and caches
-    /// only verified data.
+    /// only verified data. Bytes from the store that do not match the id are read once
+    /// more; a read that succeeds only then is reported to `warnings`.
     ///
     /// # Errors
     ///
@@ -565,9 +688,10 @@ pub trait ReadBackend: Send + Sync + 'static {
         tpe: FileType,
         id: &Id,
         limit: u32,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        let data = self.read_full_at_most(tpe, id, limit)?;
-        verify_file_id(tpe, id, &data)?;
+        let (data, first) = read_verified(self, tpe, id, limit).map_err(ReadFault::into_error)?;
+        report_reread(warnings, tpe, id, first.as_deref());
         Ok(data)
     }
 
@@ -600,6 +724,10 @@ pub trait ReadBackend: Send + Sync + 'static {
     /// the whole file against its id and runs it on the range again. It must therefore not
     /// depend on where the data came from.
     ///
+    /// Bytes from the store that fail are read once more: the range if `check` fails and
+    /// nothing else vouches for it, the whole file if that fails its id. A read that
+    /// succeeds only then is reported to `warnings`.
+    ///
     /// # Errors
     ///
     /// * If the file could not be read.
@@ -611,8 +739,15 @@ pub trait ReadBackend: Send + Sync + 'static {
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        check(self.read_partial(file.file_type(), id, offset, length)?)
+        let tpe = file.file_type();
+        let (data, first) = read_twice_if_bad(|| {
+            check(self.read_partial(tpe, id, offset, length)?).map_err(ReadFault::BadBytes)
+        })
+        .map_err(ReadFault::into_error)?;
+        report_reread(warnings, tpe, id, first.as_deref());
+        Ok(data)
     }
 }
 
@@ -800,8 +935,10 @@ impl ReadBackend for Arc<dyn WriteBackend> {
         tpe: FileType,
         id: &Id,
         limit: u32,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        self.deref().read_full_verified_at_most(tpe, id, limit)
+        self.deref()
+            .read_full_verified_at_most(tpe, id, limit, warnings)
     }
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
         self.deref().read_full_into(tpe, id, sink)
@@ -813,9 +950,10 @@ impl ReadBackend for Arc<dyn WriteBackend> {
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
         self.deref()
-            .read_partial_checked(file, id, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check, warnings)
     }
 }
 

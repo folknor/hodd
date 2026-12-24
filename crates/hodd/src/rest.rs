@@ -28,7 +28,7 @@ use bytes::Bytes;
 use hodd_repo::{
     BackendFile, BytesList, ErrorKind, FILE_TOO_LARGE, FileSink, FileType, Id, ReadBackend,
     ReadWarningSink, RepositoryWarning, RusticError, RusticResult, WriteBackend, check_at_most,
-    existing_file_conflict, jiff,
+    existing_file_conflict, jiff, range_past_end,
 };
 use log::{trace, warn};
 use percent_encoding::percent_decode;
@@ -1280,6 +1280,46 @@ fn body_differs(reply: &mut Reply, content: &[u8], timeout: Duration) -> Result<
     }
 }
 
+/// The one Content-Range of a reply.
+fn content_range(headers: &HeaderMap) -> Option<&str> {
+    let mut ranges = headers.get_all(CONTENT_RANGE).iter();
+    let range = ranges.next()?.to_str().ok()?;
+    ranges.next().is_none().then_some(range)
+}
+
+/// Whether every Content-Length, if there is one, says `length`.
+fn declares_length(headers: &HeaderMap, length: u64) -> bool {
+    headers
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .all(|len| len.to_str().ok().and_then(|l| l.parse::<u64>().ok()) == Some(length))
+}
+
+/// The length of the file if `reply` says that it ends before byte `last`. A server
+/// answers a range that starts within the file with a `206` for the bytes there are, and
+/// one that starts past its end with a `416` that states the length (RFC 9110 sections
+/// 14.4 and 15.5.17). A reply that contradicts itself or the request proves nothing about
+/// the file and gives `None`.
+fn short_file(reply: &Reply, first: u64, last: u64) -> Option<u64> {
+    let headers = reply.headers();
+    let range = content_range(headers)?;
+    match reply.status() {
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            let (unit, total) = range.split_once(" */")?;
+            let digits = !total.is_empty() && total.bytes().all(|b| b.is_ascii_digit());
+            let total = total.parse().ok().filter(|_| digits)?;
+            (unit.eq_ignore_ascii_case("bytes") && total <= first).then_some(total)
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            let (f, l, total) = parse_content_range(range)?;
+            let short = f == first && f <= l && l < last;
+            let total = total.filter(|total| short && *total == l + 1)?;
+            (check_codings(headers).is_ok() && declares_length(headers, total - f)).then_some(total)
+        }
+        _ => None,
+    }
+}
+
 /// Checks that `reply` claims to carry exactly the stored bytes `first..=last`.
 fn check_range_reply(
     reply: &Reply,
@@ -1295,21 +1335,15 @@ fn check_range_reply(
     }
     let headers = reply.headers();
     check_codings(headers).map_err(|reason| refused(&reason))?;
-    let ranges: Vec<&HeaderValue> = headers.get_all(CONTENT_RANGE).iter().collect();
-    let range = match ranges.as_slice() {
-        [one] => one.to_str().ok().and_then(parse_content_range),
-        _ => None,
-    };
-    match range {
+    match content_range(headers).and_then(parse_content_range) {
         Some((f, l, total)) if f == first && l == last && total.is_none_or(|t| t > last) => {}
-        _ => return Err(refused(&format!("Content-Range {ranges:?}"))),
+        _ => {
+            let ranges: Vec<&HeaderValue> = headers.get_all(CONTENT_RANGE).iter().collect();
+            return Err(refused(&format!("Content-Range {ranges:?}")));
+        }
     }
-    let lengths: Vec<&HeaderValue> = headers.get_all(CONTENT_LENGTH).iter().collect();
-    if !lengths.is_empty()
-        && !lengths.iter().all(|len| {
-            len.to_str().ok().and_then(|l| l.parse::<u64>().ok()) == Some(u64::from(length))
-        })
-    {
+    if !declares_length(headers, u64::from(length)) {
+        let lengths: Vec<&HeaderValue> = headers.get_all(CONTENT_LENGTH).iter().collect();
         return Err(refused(&format!("Content-Length {lengths:?}")));
     }
     Ok(())
@@ -1722,7 +1756,9 @@ impl ReadBackend for RestBackend {
     /// `206` whose `Content-Range` is the requested range, in no content coding, and its
     /// body is read only up to one byte past `length`. A server that ignores `Range` (a
     /// `200` with the whole file) is refused rather than buffered. Transport and body
-    /// errors are retried; a complete reply that breaks these rules is not.
+    /// errors are retried; a complete reply that breaks these rules is not. A reply that
+    /// says the file ends before the range does is damage (code `RANGE_PAST_END`), not a
+    /// failed request.
     fn read_partial(
         &self,
         tpe: FileType,
@@ -1747,7 +1783,14 @@ impl ReadBackend for RestBackend {
         })?;
         let header = (RANGE, value);
         self.retry(|| -> Result<Bytes, Attempt> {
-            let mut reply = self.get(&url, Some(&header))?;
+            let reply =
+                self.endpoint
+                    .send(&Method::GET, &url, Some(&header), None, Redirects::Follow)?;
+            if let Some(len) = short_file(&reply, u64::from(offset), end) {
+                let err = range_past_end(tpe, id, offset, length, len);
+                return Err(Attempt::Refused(err));
+            }
+            let mut reply = reply.error_for_status()?;
             check_range_reply(&reply, u64::from(offset), end, length).map_err(Attempt::Refused)?;
             let mut body = Vec::with_capacity(initial_capacity(u64::from(length)));
             read_file_body(
@@ -2279,6 +2322,52 @@ mod tests {
             assert_eq!(reqs, 1, "{reply}");
         }
 
+        // The file ends within the range, or before it. The server says so: no retry.
+        for (reply, short) in [
+            ("206 Partial Content\r\ncontent-range: bytes 2-4/5", true),
+            (
+                "206 Partial Content\r\ncontent-range: bytes 2-4/5\r\ncontent-length: 3",
+                true,
+            ),
+            (
+                "416 Range Not Satisfiable\r\ncontent-range: bytes */2",
+                true,
+            ),
+            // contradictions: more file than it sends, a length for other bytes, another
+            // or a reversed range, a coded body, a range it could have served, no length
+            ("206 Partial Content\r\ncontent-range: bytes 2-4/10", false),
+            (
+                "206 Partial Content\r\ncontent-range: bytes 2-4/5\r\ncontent-length: 4",
+                false,
+            ),
+            ("206 Partial Content\r\ncontent-range: bytes 0-4/5", false),
+            ("206 Partial Content\r\ncontent-range: bytes 2-1/2", false),
+            (
+                "206 Partial Content\r\ncontent-range: bytes 2-4/5\r\ncontent-encoding: gzip",
+                false,
+            ),
+            (
+                "416 Range Not Satisfiable\r\ncontent-range: bytes */3",
+                false,
+            ),
+            (
+                "416 Range Not Satisfiable\r\ncontent-range: bytes */+2",
+                false,
+            ),
+            ("416 Range Not Satisfiable", false),
+        ] {
+            let (read, reqs) = read_range(&response(reply, "cde"));
+            let err = unwrap_error(read);
+            assert_eq!(err.is_code(hodd_repo::RANGE_PAST_END), short, "{reply}");
+            let kind = if short {
+                ErrorKind::RepositoryDamage
+            } else {
+                ErrorKind::Backend
+            };
+            assert_eq!(err.kind(), kind, "{reply}");
+            assert_eq!(reqs, 1, "{reply}");
+        }
+
         // A clean EOF before the requested range ends is a broken-off body and is retried.
         let (short, reqs) = read_range(
             "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 2-5/10\r\n\
@@ -2406,6 +2495,14 @@ mod tests {
             assert!(read.is_err(), "{reply}");
             assert_eq!(reqs, 1, "{reply}");
         }
+
+        // A listing of many files forwards the error as it is, so it names the file.
+        let (read, _) = read_file(&response("404 Not Found", ""));
+        let message = unwrap_error(read).display_log();
+        assert!(
+            message.contains(Id::default().to_hex().as_str()),
+            "{message}"
+        );
 
         // A body that breaks off short of its Content-Length is retried.
         let (read, reqs) =

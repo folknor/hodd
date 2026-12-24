@@ -1,5 +1,7 @@
 //! `init` subcommand
 
+use std::sync::Arc;
+
 use log::debug;
 
 use crate::{
@@ -17,7 +19,7 @@ use crate::{
         configfile::{INIT_VERSION, RepositoryId},
         keyfile::{Unwrapped, read_key_file},
     },
-    repository::Repository,
+    repository::{ReadWarningSink, Repository, log_read_warning},
 };
 
 /// Initialize a new repository with a password.
@@ -88,8 +90,9 @@ pub(crate) fn init<S>(
             {
                 return Err(invalid_keys());
             }
+            let warnings: ReadWarningSink = Arc::new(log_read_warning);
             let (key_file, data) =
-                read_key_file(&repo.be, id, *size)?.map_err(|_| invalid_keys())?;
+                read_key_file(&repo.be, id, *size, &warnings)?.map_err(|_| invalid_keys())?;
             let key = match key_file.unwrap_master_key(&password)? {
                 Unwrapped::Opened(key) => key,
                 Unwrapped::Rejected => {

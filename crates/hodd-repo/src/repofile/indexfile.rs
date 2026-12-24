@@ -170,3 +170,37 @@ impl Ord for IndexBlob {
             .then_with(|| self.id.cmp(&other.id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_null_or_zero_uncompressed_length_is_uncompressed() -> anyhow::Result<()> {
+        let id = BlobId::default().to_hex().to_string();
+        let base = serde_json::json!({"id": id, "type": "tree", "offset": 1, "length": 40});
+        for (value, expected) in [
+            (None, None),
+            (Some(serde_json::Value::Null), None),
+            (Some(0.into()), None),
+            (Some(80.into()), NonZeroU32::new(80)),
+        ] {
+            let mut json = base.clone();
+            if let Some(value) = value {
+                json["uncompressed_length"] = value;
+            }
+            let blob: IndexBlob = serde_json::from_str(&json.to_string())?;
+            assert_eq!(blob.location.uncompressed_length, expected, "{json}");
+            let written = serde_json::to_value(blob)?;
+            assert_eq!(
+                written.get("uncompressed_length"),
+                expected.map(|n| n.get().into()).as_ref(),
+                "{json}"
+            );
+        }
+        let mut json = base;
+        json["uncompressed_length"] = (1_u64 << 32).into();
+        assert!(serde_json::from_str::<IndexBlob>(&json.to_string()).is_err());
+        Ok(())
+    }
+}

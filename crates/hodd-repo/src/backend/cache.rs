@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use bytes::Bytes;
@@ -13,14 +13,15 @@ use log::trace;
 use crate::{
     ReadWarningSink, RepositoryWarning,
     backend::{
-        AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, WriteBackend,
-        check_id, check_range, ensure_type_dir, io_err,
+        AtomicFile, BackendFile, BytesList, FileSink, FileType, ReadBackend, ReadFault,
+        WriteBackend, check_id, check_range, ensure_type_dir, io_err,
         keyed_lock::KeyedLock,
         layout::{
             CACHEDIR_TAG_TEMP_PREFIX, RepoLayout, STALE_TEMP_AGE, ensure_shard_dir, is_link,
             remove_stale_cache_temps,
         },
-        read_file_at_most, read_file_range, verify_file_id, verify_file_id_list, write_atomically,
+        read_file_at_most, read_file_range, read_twice_if_bad, read_verified, report_reread,
+        verify_file_id, verify_file_id_list, with_first_failure, write_atomically,
     },
     crypto::hasher::Hasher,
     error::{ErrorKind, RusticError, RusticResult},
@@ -78,6 +79,11 @@ pub struct CachedBackend {
     /// store read, including network retries and backoff, through cache publication.
     /// A removal of that id waits for the fill; other ids can proceed.
     lock_pool: Arc<KeyedLock<Id>>,
+    /// Packs whose content was wrong on both reads of a fill. Every tree wanted from such
+    /// a pack downloads it whole, so later fills read it once, which still notices a store
+    /// that recovered, until one succeeds.
+    reread_spent: Arc<Mutex<HashSet<Id>>>,
+    /// Receives the events of operations that are not given a sink of their own.
     read_warnings: ReadWarningSink,
 }
 
@@ -106,6 +112,7 @@ impl CachedBackend {
             be,
             cache,
             lock_pool,
+            reread_spent: Arc::default(),
             read_warnings,
         })
     }
@@ -116,10 +123,11 @@ impl CachedBackend {
         id: &Id,
         limit: u32,
         verify_store: bool,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
         let from_store = || {
             if verify_store {
-                self.be.read_full_verified_at_most(tpe, id, limit)
+                self.be.read_full_verified_at_most(tpe, id, limit, warnings)
             } else {
                 self.be.read_full_at_most(tpe, id, limit)
             }
@@ -140,7 +148,7 @@ impl CachedBackend {
                 let cached_failure = result.err();
                 let data = from_store()
                     .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-                self.report_recovered_read(tpe, id, cached_failure.as_deref());
+                report_recovered_read(warnings, tpe, id, cached_failure.as_deref());
                 return Ok(data);
             }
             _ => {}
@@ -152,27 +160,96 @@ impl CachedBackend {
             Ok(None) => None,
             Err(err) => Some(err),
         };
-        let data = self
-            .be
-            .read_full_at_most(tpe, id, limit)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        verify_file_id(tpe, id, &data)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        self.publish(tpe, id, &data);
+        let (data, first) = read_verified(&*self.be, tpe, id, limit)
+            .map_err(|fault| with_cached_failure(fault.into_error(), cached_failure.as_deref()))?;
+        // Failures only warn, the data is still returned.
+        if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
+            report_cache_write_failure(warnings, tpe, id, &err);
+        }
         drop(guard);
-        self.report_recovered_read(tpe, id, cached_failure.as_deref());
+        report_recovered_read(warnings, tpe, id, cached_failure.as_deref());
+        report_reread(warnings, tpe, id, first.as_deref());
         Ok(data)
     }
 
-    fn report_recovered_read(&self, tpe: FileType, id: &Id, cached_failure: Option<&RusticError>) {
-        if let Some(err) = cached_failure {
-            (self.read_warnings)(RepositoryWarning::RecoveredRead {
-                message: format!(
-                    "read {tpe}:{id} from the repository after the cached copy failed: {}",
-                    err.display_log()
-                ),
-            });
+    /// Streams a whole file from the store through a hasher into a temporary cache file,
+    /// keeping only the range in memory. Content that does not hash to `id` is read once
+    /// more, unless that was tried before (see `reread_spent`). The caller holds the lock
+    /// of `id`.
+    fn fill(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        offset: u32,
+        length: u32,
+        warnings: &ReadWarningSink,
+    ) -> RusticResult<(Filled, Option<Box<RusticError>>)> {
+        let read = || {
+            let mut sink = Fill {
+                cache: &self.cache,
+                read_warnings: warnings,
+                tpe,
+                id,
+                file: None,
+                hasher: Hasher::new(),
+                len: 0,
+                start: u64::from(offset),
+                end: u64::from(offset) + u64::from(length),
+                range: Vec::new(),
+            };
+            self.be.read_full_into(tpe, id, &mut sink)?;
+            // A store copy that fails its id is refused as a whole, even if the requested
+            // range would pass the caller's check, which is not required to prove anything.
+            // The temporary file is dropped, and so removed, unpublished.
+            check_id(tpe, id, sink.hasher.finalize()).map_err(ReadFault::BadBytes)?;
+            Ok(Filled {
+                file: sink.file,
+                len: sink.len,
+                range: sink.range,
+            })
+        };
+        let spent = || {
+            self.reread_spent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let once = spent().contains(id);
+        let filled = if once {
+            read().map(|filled| (filled, None))
+        } else {
+            read_twice_if_bad(read)
+        };
+        match filled {
+            Ok(filled) => {
+                if once {
+                    _ = spent().remove(id);
+                }
+                Ok(filled)
+            }
+            Err(fault) => {
+                if matches!(fault, ReadFault::BadBytes(_)) {
+                    _ = spent().insert(*id);
+                }
+                Err(fault.into_error())
+            }
         }
+    }
+}
+
+/// Reports a read served by the store because the cached copy was unusable.
+fn report_recovered_read(
+    warnings: &ReadWarningSink,
+    tpe: FileType,
+    id: &Id,
+    cached_failure: Option<&RusticError>,
+) {
+    if let Some(err) = cached_failure {
+        warnings(RepositoryWarning::RecoveredRead {
+            message: format!(
+                "read {tpe}:{id} from the repository after the cached copy failed: {}",
+                err.display_log()
+            ),
+        });
     }
 }
 
@@ -229,7 +306,7 @@ impl ReadBackend for CachedBackend {
     ///
     /// The data read.
     fn read_full_at_most(&self, tpe: FileType, id: &Id, limit: u32) -> RusticResult<Bytes> {
-        self.read_full_cached(tpe, id, limit, false)
+        self.read_full_cached(tpe, id, limit, false, &self.read_warnings)
     }
 
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
@@ -264,16 +341,19 @@ impl ReadBackend for CachedBackend {
         tpe: FileType,
         id: &Id,
         limit: u32,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        self.read_full_cached(tpe, id, limit, true)
+        self.read_full_cached(tpe, id, limit, true, warnings)
     }
 
     /// Reads a range through `check`, from the cache if the cached range passes it.
     ///
     /// On a miss, or if the cached range fails `check`, the whole file is read from the
-    /// store. If it does not hash to its id it is refused (and not cached). Otherwise it
-    /// replaces the cached copy whether or not the requested range then passes `check` (a
-    /// damaged index entry does not make a good pack bad).
+    /// store, and once more if it does not hash to its id, unless both reads of an earlier
+    /// fill had failed so already (see `reread_spent`). If it still does not, it is
+    /// refused (and not cached). Otherwise it replaces the cached copy whether or not the
+    /// requested range then passes `check` (a damaged index entry does not make a good pack
+    /// bad). A range that fails then is not read again: the pack is known to be intact.
     fn read_partial_checked(
         &self,
         file: BackendFile,
@@ -281,12 +361,13 @@ impl ReadBackend for CachedBackend {
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
         let tpe = file.file_type();
         if !file.admits_cache() {
             return self
                 .be
-                .read_partial_checked(file, id, offset, length, check);
+                .read_partial_checked(file, id, offset, length, check, warnings);
         }
         let from_cache = || match self.cache.read_partial(tpe, id, offset, length) {
             Ok(Some(data)) => check(data).map(Some),
@@ -304,41 +385,37 @@ impl ReadBackend for CachedBackend {
             Ok(None) => None,
             Err(err) => Some(err),
         };
-        // The whole file streams through a hasher into a temporary cache file, keeping only
-        // the requested range in memory.
-        let mut sink = Fill {
-            cache: &self.cache,
-            read_warnings: &self.read_warnings,
-            tpe,
-            id,
-            file: None,
-            hasher: Hasher::new(),
-            len: 0,
-            start: u64::from(offset),
-            end: u64::from(offset) + u64::from(length),
-            range: Vec::new(),
-        };
-        self.be
-            .read_full_into(tpe, id, &mut sink)
+        let (filled, first) = self
+            .fill(tpe, id, offset, length, warnings)
             .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        // A store copy that fails its id is refused as a whole, even if the requested
-        // range would pass `check`: the caller's check is not required to prove anything.
-        // The temporary file is dropped, and so removed, unpublished.
-        check_id(tpe, id, sink.hasher.finalize())
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        if let Some(file) = sink.file.take()
+        if let Some(file) = filled.file
             && let Err(err) = self.cache.commit(tpe, id, file)
         {
-            report_cache_write_failure(&self.read_warnings, tpe, id, &err);
+            report_cache_write_failure(warnings, tpe, id, &err);
         }
-        check_range(tpe, id, offset, length, sink.len)
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
-        let range = check(sink.range.into())
-            .map_err(|err| with_cached_failure(err, cached_failure.as_deref()))?;
+        let range = check_range(tpe, id, offset, length, filled.len)
+            .and_then(|()| check(filled.range.into()))
+            .map_err(|err| {
+                let err = match &first {
+                    Some(first) => with_first_failure(err, first),
+                    None => err,
+                };
+                with_cached_failure(err, cached_failure.as_deref())
+            })?;
         drop(guard);
-        self.report_recovered_read(tpe, id, cached_failure.as_deref());
+        report_recovered_read(warnings, tpe, id, cached_failure.as_deref());
+        report_reread(warnings, tpe, id, first.as_deref());
         Ok(range)
     }
+}
+
+/// A file read whole and checked against its id by a cache fill.
+struct Filled {
+    /// The complete cache file, unless writing it failed.
+    file: Option<AtomicFile>,
+    len: u64,
+    /// The bytes of the requested range that lie within the file.
+    range: Vec<u8>,
 }
 
 /// The sink of a cache fill: hashes the file, writes it to a temporary cache file and
@@ -394,15 +471,6 @@ impl FileSink for Fill<'_> {
             self.file = None;
         }
         Ok(())
-    }
-}
-
-impl CachedBackend {
-    /// Writes verified data to the cache; failures only warn, the data is still returned.
-    fn publish(&self, tpe: FileType, id: &Id, data: &Bytes) {
-        if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
-            report_cache_write_failure(&self.read_warnings, tpe, id, &err);
-        }
     }
 }
 
@@ -862,6 +930,8 @@ mod tests {
         crypto::hasher::hash,
     };
 
+    const TREE_PACK: BackendFile = BackendFile::Pack(crate::BlobType::Tree);
+
     fn test_warning_sink() -> ReadWarningSink {
         Arc::new(crate::repository::log_read_warning)
     }
@@ -991,7 +1061,7 @@ mod tests {
         );
         // now served from the cache: the store expectation allows only one read
         assert_eq!(
-            be.read_full_verified_at_most(FileType::Snapshot, &id, u32::MAX)
+            be.read_full_verified_at_most(FileType::Snapshot, &id, u32::MAX, &test_warning_sink())
                 .unwrap(),
             good
         );
@@ -1002,10 +1072,10 @@ mod tests {
     fn a_damaged_store_file_is_refused_and_not_cached() -> anyhow::Result<()> {
         let (_dir, cache) = cache()?;
         let id = hash(b"what the file should contain");
-        let be = cached(&cache, Bytes::from_static(b"something else"), 1);
+        let be = cached(&cache, Bytes::from_static(b"something else"), 2);
 
         let err = be
-            .read_full_verified_at_most(FileType::Index, &id, u32::MAX)
+            .read_full_verified_at_most(FileType::Index, &id, u32::MAX, &test_warning_sink())
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         let message = err.display_log();
@@ -1076,7 +1146,7 @@ mod tests {
             _ => panic!("unexpected backend call: {call:?}"),
         })
         .with_call_count(1);
-        let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = {
             let warnings = warnings.clone();
             Arc::new(move |warning: RepositoryWarning| warnings.lock().unwrap().push(warning))
@@ -1154,6 +1224,7 @@ mod tests {
                 10,
                 10,
                 &check,
+                &test_warning_sink(),
             )
             .unwrap();
         assert_eq!(got, wanted);
@@ -1166,6 +1237,7 @@ mod tests {
                 10,
                 10,
                 &check,
+                &test_warning_sink(),
             )
             .unwrap();
         assert_eq!(got, wanted);
@@ -1244,7 +1316,7 @@ mod tests {
 
         let be = cached(&cache, pack.clone(), 1);
         let got = be
-            .read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 60, 10, &Ok)
+            .read_partial_checked(TREE_PACK, &id, 60, 10, &Ok, &test_warning_sink())
             .unwrap();
         assert_eq!(got, pack.slice(60..70));
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
@@ -1258,13 +1330,86 @@ mod tests {
         let id = hash(&pack);
         let mut damaged = pack.to_vec();
         damaged[50] ^= 1; // outside the requested range
-        let be = cached(&cache, damaged.into(), 1);
+        let be = cached(&cache, damaged.into(), 2);
 
         let err = be
-            .read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 10, 10, &Ok)
+            .read_partial_checked(TREE_PACK, &id, 10, 10, &Ok, &test_warning_sink())
             .unwrap_err();
         assert!(err.is_code(FILE_ID_MISMATCH), "{err}");
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
+        Ok(())
+    }
+
+    /// Serves the packs in `replies` one per full read.
+    fn cached_replies(cache: &Cache, replies: Vec<Bytes>) -> Arc<dyn WriteBackend> {
+        let count = replies.len();
+        let replies = Mutex::new(replies.into_iter());
+        let mock = ScriptedBackend::new(move |call| match call {
+            Call::Read(..) => Ok(Reply::Bytes(
+                replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .next()
+                    .expect("no further read"),
+            )),
+            _ => panic!("unexpected backend call: {call:?}"),
+        })
+        .with_call_count(count);
+        CachedBackend::new_cache(Arc::new(mock), cache.clone(), test_warning_sink())
+    }
+
+    #[test]
+    fn a_pack_damaged_on_the_way_is_read_again_cached_and_reported() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
+        let id = hash(&pack);
+        let be = cached_replies(&cache, vec![pack.slice(..50), pack.clone()]);
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink: ReadWarningSink = {
+            let warnings = Arc::clone(&warnings);
+            Arc::new(move |warning| warnings.lock().unwrap().push(warning))
+        };
+
+        let got = be.read_partial_checked(TREE_PACK, &id, 60, 10, &Ok, &sink)?;
+        assert_eq!(got, pack.slice(60..70));
+        assert_eq!(cache.read_full(FileType::Pack, &id)?, Some(pack));
+        assert!(matches!(
+            warnings.lock().unwrap().as_slice(),
+            [RepositoryWarning::RecoveredRead { message }] if message.contains("C004")
+        ));
+        Ok(())
+    }
+
+    /// The pack is intact, so the index entry is wrong and another read cannot help.
+    #[test]
+    fn a_failing_range_of_an_intact_pack_is_not_read_again() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let pack = Bytes::from_static(b"an intact pack");
+        let id = hash(&pack);
+        let be = cached(&cache, pack, 1);
+        let refuse = |_| Err(RusticError::new(ErrorKind::RepositoryDamage, "wrong blob"));
+        let read = be.read_partial_checked(TREE_PACK, &id, 0, 4, &refuse, &test_warning_sink());
+        assert!(read.is_err());
+        Ok(())
+    }
+
+    /// The first read of a damaged pack takes two downloads and each later one takes one,
+    /// until the store serves the pack intact; then the allowance is restored.
+    #[test]
+    fn a_pack_that_stays_damaged_spends_its_second_read_once() -> anyhow::Result<()> {
+        let (_dir, cache) = cache()?;
+        let pack = Bytes::from_static(b"a pack");
+        let bad = Bytes::from_static(b"a tack");
+        let id = hash(&pack);
+        let replies = [&bad, &bad, &bad, &pack, &bad, &pack];
+        let be = cached_replies(&cache, replies.into_iter().cloned().collect());
+        let read = || be.read_partial_checked(TREE_PACK, &id, 0, 6, &Ok, &test_warning_sink());
+
+        assert!(read().unwrap_err().is_code(FILE_ID_MISMATCH));
+        assert!(read().unwrap_err().is_code(FILE_ID_MISMATCH));
+        assert_eq!(read()?, pack);
+        cache.remove(FileType::Pack, &id)?;
+        assert_eq!(read()?, pack);
         Ok(())
     }
 
@@ -1346,9 +1491,8 @@ mod tests {
         let id = hash(&pack);
         let be = cached(&cache, pack.clone(), 1);
 
-        let res =
-            be.read_partial_checked(BackendFile::Pack(crate::BlobType::Tree), &id, 90, 20, &Ok);
-        assert!(res.is_err());
+        let res = be.read_partial_checked(TREE_PACK, &id, 90, 20, &Ok, &test_warning_sink());
+        assert!(res.unwrap_err().is_code(crate::RANGE_PAST_END));
         // the pack itself is good, so it is cached anyway
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), Some(pack));
         Ok(())

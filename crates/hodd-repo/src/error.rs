@@ -47,6 +47,8 @@ pub enum ErrorCode {
     FileTooLarge,
     /// The backend's config listing holds no config file.
     RepositoryConfigMissing,
+    /// A repository file ends before the range the index names.
+    RangePastEnd,
 }
 
 impl ErrorCode {
@@ -65,6 +67,7 @@ impl ErrorCode {
             Self::FileUndecodable => "C009",
             Self::FileTooLarge => "C010",
             Self::RepositoryConfigMissing => "C011",
+            Self::RangePastEnd => "C012",
         }
     }
 }

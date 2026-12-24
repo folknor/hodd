@@ -82,9 +82,9 @@ pub use jiff;
 
 pub use crate::{
     backend::{
-        BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, ReadBackend,
-        ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend, check_at_most,
-        existing_file_conflict,
+        BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, RANGE_PAST_END,
+        ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend,
+        check_at_most, existing_file_conflict, range_past_end,
     },
     blob::{BlobType, DataId, packer::ArchiveCancellation, tree::TreeId},
     commands::{

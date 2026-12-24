@@ -40,7 +40,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RepositoryWarning {
-    /// A read succeeded through another copy.
+    /// A read succeeded through another copy or on a second read of the same copy.
     RecoveredRead {
         /// Identifies the failed copy and the recovery.
         message: String,
@@ -68,6 +68,9 @@ pub enum RepositoryWarning {
 }
 
 /// Receives repository warnings, possibly concurrently on repository threads.
+///
+/// It must not use the repository it reports on: some warnings are sent while the cache
+/// holds the lock of a file.
 pub type ReadWarningSink = Arc<dyn Fn(RepositoryWarning) + Send + Sync>;
 
 /// Logs repository warnings for callers without a status sink.
@@ -216,7 +219,7 @@ impl<S> Repository<S> {
         )?;
         let (key, passed_over, plain) = match credentials {
             Credentials::Password(password) => {
-                let found = find_key(&self.be, password.as_ref(), &stored)?;
+                let found = find_key(&self.be, password.as_ref(), &stored, &read_warnings)?;
                 debug!("repository {}: password is correct.", self.name);
                 // Key selection already authenticated the config: decode its plaintext.
                 let plain = decode_decrypted_file(found.config);

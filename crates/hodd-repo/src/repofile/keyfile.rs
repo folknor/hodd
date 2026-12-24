@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize, de, ser};
 use zeroize::Zeroizing;
 
 use crate::{
+    ReadWarningSink,
     backend::{FILE_ID_MISMATCH, FILE_TOO_LARGE, FileType, ReadBackend},
     crypto::{
         CryptoKey, MAC_LEN, NONCE_LEN, Secret,
@@ -450,6 +451,7 @@ pub(crate) fn find_key<B: ReadBackend>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
     config: &[u8],
+    warnings: &ReadWarningSink,
 ) -> RusticResult<FoundKey> {
     check_config_framing(config)?;
 
@@ -458,7 +460,7 @@ pub(crate) fn find_key<B: ReadBackend>(
     let mut findings: Vec<(Id, String)> = Vec::new();
     let mut opened_wrong_master = false;
     for (id, size) in listed.iter().take(MAX_KEY_FILES_PER_OPEN) {
-        let unwrapped = match read_key_file(be, id, *size)? {
+        let unwrapped = match read_key_file(be, id, *size, warnings)? {
             Ok((keyfile, _)) => keyfile.unwrap_master_key(passwd)?,
             Err(problem) => Unwrapped::Unusable(problem),
         };
@@ -574,6 +576,7 @@ pub(crate) fn read_key_file<B: ReadBackend>(
     be: &B,
     id: &Id,
     size: u32,
+    warnings: &ReadWarningSink,
 ) -> RusticResult<Result<(KeyFile, Bytes), String>> {
     // The listed size comes from the server; it bounds the read only below our own ceiling.
     let ceiling = FileType::Key.max_stored();
@@ -582,10 +585,12 @@ pub(crate) fn read_key_file<B: ReadBackend>(
             "it is listed at {size} bytes, over the {ceiling} byte ceiling for key files"
         )));
     }
-    let data = match be.read_full_verified_at_most(FileType::Key, id, size) {
+    let data = match be.read_full_verified_at_most(FileType::Key, id, size, warnings) {
         Ok(data) => data,
         Err(err) if err.is_code(FILE_ID_MISMATCH) => {
-            return Ok(Err("its content does not hash to its name".to_string()));
+            return Ok(Err(
+                "its content does not hash to its name, on either of two reads".to_string(),
+            ));
         }
         Err(err) if err.is_code(FILE_TOO_LARGE) => {
             return Ok(Err(format!("it exceeds its listed size of {size} bytes")));
@@ -628,6 +633,14 @@ mod tests {
         backends::LocalBackend,
         crypto::hasher::hash,
     };
+
+    fn sink() -> ReadWarningSink {
+        Arc::new(crate::repository::log_read_warning)
+    }
+
+    fn search(be: &impl ReadBackend, passwd: &str, config: &[u8]) -> RusticResult<FoundKey> {
+        find_key(be, &passwd, config, &sink())
+    }
 
     /// Bytes are written as padded standard base64 and read with or without padding.
     #[test]
@@ -752,7 +765,7 @@ mod tests {
         })
         .with_call_count(4);
 
-        let found = find_key(&be, &"pw", &config)?;
+        let found = search(&be, "pw", &config)?;
         assert_eq!(*found.id, good);
         assert_eq!(found.key.decrypt_data(&config)?, b"{}");
         assert_eq!(
@@ -793,7 +806,7 @@ mod tests {
         })
         .with_call_count(MAX_KEY_FILES_PER_OPEN + 1);
 
-        let err = find_key(&be, &"pw", &config).unwrap_err();
+        let err = search(&be, "pw", &config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE));
         assert_eq!(err.context_value("omitted"), Some("1"));
         Ok(())
@@ -822,7 +835,7 @@ mod tests {
             _ => panic!("unexpected backend call: {call:?}"),
         });
 
-        let found = find_key(&be, &"pw", &config)?;
+        let found = search(&be, "pw", &config)?;
         let calls = be.calls();
         assert!(
             matches!(
@@ -847,7 +860,7 @@ mod tests {
     fn only_strays_report_the_config_mismatch() -> anyhow::Result<()> {
         let r = repo()?;
         _ = store(&r.be, &keyfile(&Key::new()?, "pw")?);
-        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        let err = search(&r.be, "pw", &r.config).unwrap_err();
         assert!(err.is_code(CONFIG_UNDER_NO_KEY), "{err}");
         assert!(!err.is_incorrect_password());
         Ok(())
@@ -857,7 +870,7 @@ mod tests {
     fn a_wrong_password_is_c002() -> anyhow::Result<()> {
         let r = repo()?;
         _ = store(&r.be, &keyfile(&r.master, "pw")?);
-        let err = find_key(&r.be, &"other", &r.config).unwrap_err();
+        let err = search(&r.be, "other", &r.config).unwrap_err();
         assert!(err.is_incorrect_password(), "{err}");
         Ok(())
     }
@@ -870,7 +883,7 @@ mod tests {
             damaged.data.truncate(len);
             let damaged_id = store(&r.be, &damaged);
             _ = store(&r.be, &keyfile(&Key::new()?, "other")?);
-            let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+            let err = search(&r.be, "pw", &r.config).unwrap_err();
             assert!(err.is_code(KEY_FILES_UNUSABLE), "{len}: {err}");
             assert!(
                 err.to_string().contains(&damaged_id.to_hex().to_string()),
@@ -910,7 +923,7 @@ mod tests {
         })
         .with_call_count(3);
 
-        let found = find_key(&be, &"pw", &config)?;
+        let found = search(&be, "pw", &config)?;
         assert_eq!(*found.id, good_id);
         let [(id, problem)] = found.passed_over.as_slice() else {
             anyhow::bail!("expected one skipped key, got {:?}", found.passed_over);
@@ -996,7 +1009,7 @@ mod tests {
         let wrong = Id::random()?;
         r.be.write_new(FileType::Key, &wrong, Bytes::from(data))
             .unwrap();
-        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        let err = search(&r.be, "pw", &r.config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
         assert!(err.to_string().contains("hash"), "{err}");
         Ok(())
@@ -1013,7 +1026,7 @@ mod tests {
         let id = hash(&data);
         let size = u32::try_from(data.len())?;
         r.be.write_new(FileType::Key, &id, Bytes::from(data))?;
-        let Err(problem) = read_key_file(&r.be, &id, size)? else {
+        let Err(problem) = read_key_file(&r.be, &id, size, &sink())? else {
             anyhow::bail!("a key file with a string cost must not parse");
         };
         assert!(
@@ -1027,7 +1040,7 @@ mod tests {
     #[test]
     fn no_key_files_is_not_a_wrong_password() -> anyhow::Result<()> {
         let r = repo()?;
-        let err = find_key(&r.be, &"pw", &r.config).unwrap_err();
+        let err = search(&r.be, "pw", &r.config).unwrap_err();
         assert!(err.is_code(KEY_FILES_UNUSABLE), "{err}");
         Ok(())
     }
@@ -1036,7 +1049,7 @@ mod tests {
     fn a_truncated_config_fails_before_any_key() -> anyhow::Result<()> {
         let r = repo()?;
         _ = store(&r.be, &keyfile(&r.master, "pw")?);
-        assert!(find_key(&r.be, &"pw", &r.config[..20]).is_err());
+        assert!(search(&r.be, "pw", &r.config[..20]).is_err());
         Ok(())
     }
 }

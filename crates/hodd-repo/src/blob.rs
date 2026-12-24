@@ -2,7 +2,7 @@ pub(crate) mod packer;
 
 use std::num::NonZeroU32;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::id::define_new_id_struct;
 
@@ -107,8 +107,23 @@ pub struct BlobLocation {
     pub offset: u32,
     /// The length of the blob
     pub length: u32,
-    /// The uncompressed length of the blob
+    /// The uncompressed length of the blob, or `None` if it is stored uncompressed.
+    ///
+    /// `None` is left out when written, as restic does. `null`, which hodd used to write,
+    /// is refused by the index decoder in restic's development tree. When reading, a
+    /// missing field, `null` and 0 all give `None`.
+    #[serde(
+        default,
+        deserialize_with = "zero_as_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub uncompressed_length: Option<NonZeroU32>,
+}
+
+fn zero_as_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NonZeroU32>, D::Error> {
+    Ok(Option::<u32>::deserialize(deserializer)?.and_then(NonZeroU32::new))
 }
 
 impl BlobLocation {

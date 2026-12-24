@@ -73,8 +73,9 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         tpe: FileType,
         id: &Id,
         limit: u32,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        self.be.read_full_verified_at_most(tpe, id, limit)
+        self.be.read_full_verified_at_most(tpe, id, limit, warnings)
     }
 
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
@@ -88,9 +89,10 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
         self.be
-            .read_partial_checked(file, id, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check, warnings)
     }
 }
 

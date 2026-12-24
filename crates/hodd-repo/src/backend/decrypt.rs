@@ -233,7 +233,7 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// * If the file could not be read, fails its id check, or is longer than the
     ///   tighter of the two bounds (code `FILE_TOO_LARGE`).
     fn read_stored(&self, tpe: FileType, id: &Id, listed: u32) -> RusticResult<Bytes> {
-        self.read_full_verified_at_most(tpe, id, listed.min(tpe.max_stored()))
+        self.read_full_verified_at_most(tpe, id, listed.min(tpe.max_stored()), self.read_warnings())
     }
 
     /// Reads the given file through [`Self::read_stored`], then decrypts and
@@ -288,7 +288,8 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Reads the blob `blob_id` stored in file `tpe`/`id` at `location`, decrypts it and
     /// checks that its plaintext hashes to `blob_id`.
     ///
-    /// A cached copy that fails any step is replaced by a read from the store (see
+    /// A cached copy that fails any step is replaced by a read from the store, and bytes
+    /// from the store that may have been damaged on the way are read a second time (see
     /// [`ReadBackend::read_partial_checked`]).
     ///
     /// # Arguments
@@ -362,7 +363,14 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
             }
             Ok(plain)
         };
-        self.read_partial_checked(file, id, location.offset, location.length, &check)
+        self.read_partial_checked(
+            file,
+            id,
+            location.offset,
+            location.length,
+            &check,
+            self.read_warnings(),
+        )
     }
 
     /// Gets the given file, bounded as [`Self::read_stored`] bounds it.
@@ -532,6 +540,8 @@ fn listed_result<I, F>(id: I, result: RusticResult<F>) -> RusticResult<ListedFil
         {
             Ok(ListedFile::Unreadable(id, err))
         }
+        // The id is not added here: a backend's read error names the file already (see
+        // `ReadBackend`).
         Err(err) => Err(err),
     }
 }
@@ -947,8 +957,9 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         tpe: FileType,
         id: &Id,
         limit: u32,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
-        self.be.read_full_verified_at_most(tpe, id, limit)
+        self.be.read_full_verified_at_most(tpe, id, limit, warnings)
     }
 
     fn read_full_into(&self, tpe: FileType, id: &Id, sink: &mut dyn FileSink) -> RusticResult<()> {
@@ -962,9 +973,10 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         offset: u32,
         length: u32,
         check: &dyn Fn(Bytes) -> RusticResult<Bytes>,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<Bytes> {
         self.be
-            .read_partial_checked(file, id, offset, length, check)
+            .read_partial_checked(file, id, offset, length, check, warnings)
     }
 }
 
@@ -1040,7 +1052,8 @@ mod tests {
             }
             _ => panic!("unexpected backend call: {call:?}"),
         });
-        let found = find_key(&backend, &"hodd-restic-fixture", RESTIC_CONFIG)?;
+        let warnings: ReadWarningSink = Arc::new(crate::repository::log_read_warning);
+        let found = find_key(&backend, &"hodd-restic-fixture", RESTIC_CONFIG, &warnings)?;
         assert_eq!(*found.id, id);
         Ok(found.key)
     }
@@ -1147,8 +1160,10 @@ mod tests {
         }
         let mock = ScriptedBackend::new(move |call| match call {
             Call::Read(FileType::Index, id, _) => {
-                read(files[id]);
-                Ok(Reply::Bytes(Bytes::new()))
+                let i = files[id];
+                read(i);
+                // Matches its id, so it is read only once, but does not decrypt.
+                Ok(Reply::Bytes(Bytes::copy_from_slice(&i.to_le_bytes())))
             }
             _ => panic!("unexpected backend call: {call:?}"),
         });
@@ -1193,7 +1208,7 @@ mod tests {
                 );
             }
         })?;
-        // The test backend returns empty bytes under nonmatching IDs.
+        // The test backend's files do not decrypt.
         for i in [1_usize, 0] {
             let Some(Ok(Ok(ListedFile::Unreadable(id, _)))) = stream.next() else {
                 anyhow::bail!("expected an unreadable entry");
@@ -1436,6 +1451,99 @@ mod tests {
         assert!(
             be.read_encrypted_full(FileType::Snapshot, &id, short)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    /// A store whose first read is damaged is read again; one that stays damaged fails
+    /// with the code of its second read. A failed fetch is not repeated.
+    #[test]
+    fn damaged_store_bytes_are_read_a_second_time() -> Result<()> {
+        let (be, data) = init(false)?;
+        let (stored, _, uncompressed_length) = be.encrypt_data(data)?;
+        let mut damaged = stored.clone();
+        damaged[NONCE_LEN as usize] ^= 1;
+        let location = BlobLocation {
+            offset: 0,
+            length: stored.len().try_into()?,
+            uncompressed_length,
+        };
+        let stored = Bytes::from(stored);
+        let damaged = Bytes::from(damaged);
+        let id = hash(&stored);
+        let file = BackendFile::Pack(crate::BlobType::Data);
+        // (replies in order, whether the read succeeds); None is a failed fetch
+        for (replies, good) in [
+            (vec![Some(&stored)], true),
+            (vec![Some(&damaged), Some(&stored)], true),
+            (vec![Some(&damaged), Some(&damaged)], false),
+            (vec![Some(&damaged), None], false),
+            (vec![None], false),
+        ] {
+            for whole in [true, false] {
+                let queue: Vec<_> = replies.iter().rev().map(|reply| reply.cloned()).collect();
+                let queue = Mutex::new(queue);
+                let store = ScriptedBackend::new(move |_| {
+                    let reply = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                    reply
+                        .expect("no further read")
+                        .map(Reply::Bytes)
+                        .ok_or_else(|| RusticError::new(ErrorKind::Backend, "unreachable"))
+                })
+                .with_call_count(replies.len());
+                let warnings = Arc::new(Mutex::new(Vec::new()));
+                let sink = Arc::clone(&warnings);
+                let mut be = DecryptBackend::with_write_settings(
+                    Arc::new(store),
+                    be.key.clone(),
+                    None,
+                    false,
+                );
+                be.read_warnings = Arc::new(move |warning| {
+                    sink.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(warning);
+                });
+                let read = if whole {
+                    be.read_stored(FileType::Snapshot, &id, u32::MAX)
+                } else {
+                    be.read_encrypted_partial(file, &id, location, &hash(data))
+                };
+                assert_eq!(read.is_ok(), good, "{replies:?}");
+                let warnings = warnings.lock().unwrap_or_else(PoisonError::into_inner);
+                assert_eq!(warnings.len(), usize::from(good && replies.len() == 2));
+                if let Err(err) = read {
+                    let text = err.display_log();
+                    assert_eq!(text.contains("read twice"), replies.len() == 2, "{text}");
+                    if replies.last() == Some(&None) {
+                        assert_eq!(err.kind(), ErrorKind::Backend);
+                    } else if whole {
+                        assert!(err.is_code(FILE_ID_MISMATCH), "{text}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The listing forwards a read failure as it is, so the backend has to name the file.
+    #[test]
+    fn a_listed_file_that_cannot_be_opened_is_named() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let store = Arc::new(crate::backends::LocalBackend::new(dir.path()));
+        store.create()?;
+        let be = DecryptBackend::with_write_settings(store, Key::new()?, None, false);
+        let id = Id::random()?;
+        let outcome = be
+            .stream_sized::<IndexFile>(vec![(id.into(), 100)])?
+            .next()
+            .expect("one listed file")
+            .expect("reader did not panic");
+        let err = outcome.expect_err("the file does not exist");
+        assert!(
+            err.display_log().contains(id.to_hex().as_str()),
+            "{}",
+            err.display_log()
         );
         Ok(())
     }

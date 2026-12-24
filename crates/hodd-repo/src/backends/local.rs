@@ -500,8 +500,8 @@ mod tests {
         assert_eq!(&*full.unwrap(), b"0123456789");
         assert!(over_ceiling.unwrap_err().is_code(crate::FILE_TOO_LARGE));
         assert_eq!(&*exact.unwrap(), b"456789");
-        assert!(huge.is_err());
-        assert!(past.is_err());
+        assert!(huge.unwrap_err().is_code(crate::RANGE_PAST_END));
+        assert!(past.unwrap_err().is_code(crate::RANGE_PAST_END));
         Ok(())
     }
 }

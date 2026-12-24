@@ -205,6 +205,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   missing nonce or framing overhead without embedding a second numeric size.
 - Reads are checked against ids, as restic does: every repository file except the config
   must hash to its id (error code C004), and every blob's plaintext to the blob id (C005).
+  Bytes from the store that fail are read once more, whole files and blobs alike, in case
+  they were damaged on the way: the backends' own retries cover only failed transfers. A
+  second read that succeeds is reported as a recovered read. A failed fetch is not
+  repeated, nor is a range of a pack that matched its id. The config has no id to check
+  and is read once. After a pack failed both whole reads of a cache fill, later fills
+  read it once each until one succeeds.
   A whole encrypted file (internal `get_file_at_most`, `read_encrypted_full`) that was read but cannot be
   decrypted, decompressed or parsed is C009, and its errors name the file.
 - Blob reads do not trust the index's sizes before the id check: the local backend and
@@ -224,8 +230,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Closing an enumeration cancels readers waiting for budget, including those queued for
   an exclusive retry, so they decode nothing more.
 - Repository decoding errors distinguish damaged stored data (`ErrorKind::RepositoryDamage`)
-  from internal failures while preserving stable operator error codes. Index loading
-  requires every listed index to be readable.
+  from internal failures while preserving stable operator error codes. A range past the
+  end of its file is such damage (C012), not a backend failure: the file is cut short or
+  the index is wrong. hodd's REST backend reports it when a `206` or `416` reply states a
+  file length that ends before the last byte asked for. Index loading requires every
+  listed index to be readable.
 - `get_all_snapshots` returns a `SnapshotListing`: readable snapshots alongside files whose
   bytes failed verification or decoding (C004, C009), reported in `unreadable` with their
   errors instead of failing the listing, while a file the backend cannot deliver still
@@ -415,6 +424,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - The backup roots come from the source: `ReadSource::roots` declares the logical roots
   its entries walk, and the archive takes the snapshot's `paths` from it rather than from
   a separate argument, so the two cannot differ.
+- The index entry of an uncompressed blob omits `uncompressed_length`, as restic's does.
+  Upstream writes `null`, which restic's development index decoder refuses. A missing,
+  `null` or zero value reads as uncompressed.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality.
 - `PackSizer` computes target sizes with saturating `u64` arithmetic, capped before
