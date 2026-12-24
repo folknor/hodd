@@ -1,7 +1,11 @@
 [Unit]
 Description=Maintain hodd restic repositories offline
-Conflicts=rest-server.service
-After=rest-server.service
+# An active rest-server.socket would start the service on the next connection, and that
+# would stop this unit in the middle of a prune. Without a socket unit these do nothing.
+Conflicts=rest-server.service rest-server.socket
+After=rest-server.service rest-server.socket
+# A socket-activated service must have Requires=rest-server.socket, as upstream's example
+# does. That brings the socket back. Naming the socket here would also start an unused one.
 OnSuccess=rest-server.service
 OnFailure=rest-server.service
 RequiresMountsFor=/srv/restic/repo
@@ -11,7 +15,7 @@ Type=oneshot
 User=rest-server
 Group=rest-server
 LoadCredential=repository-password:/etc/hodd/repository-password
-ExecStartPre=:/bin/sh -ec 'test "$(/usr/bin/systemctl show --property=LoadState --value rest-server.service)" = loaded && test "$(/usr/bin/systemctl show --property=ActiveState --value rest-server.service)" = inactive'
+ExecStartPre=:/bin/sh -ec 'test "$(/usr/bin/systemctl show --property=LoadState --value rest-server.service)" = loaded && test "$(/usr/bin/systemctl show --property=ActiveState --value rest-server.service)" = inactive && test "$(/usr/bin/systemctl show --property=ActiveState --value rest-server.socket)" = inactive'
 # Append an ExecStart per additional repository in the same oneshot unit.
 # See extra-repositories.conf. Only this unit should restart rest-server.
 ExecStart=/usr/local/bin/hodd maintenance --restic /usr/local/bin/restic --repository /srv/restic/repo --password-file %d/repository-password

@@ -14,6 +14,10 @@ outage can hold an index from before prune and resume with missing data. Clients
 using rest-server will lose access to all repositories it serves until the
 server restarts. Schedule the service outside backup and restore windows.
 
+A suspended or unreachable client counts as an in-flight backup. The NAS cannot
+see it, and `no-start-after` does not stop it from resuming. If you cannot
+confirm that every backup process has exited, do not use `--apply`.
+
 On a shared rest-server, require authentication and enable `--private-repos`
 alongside `--append-only`. Assign each host its own user and repository
 password. For example, user `db` can access `/db/` and its subdirectories.
@@ -22,9 +26,11 @@ Use the corresponding local directory on the NAS for maintenance.
 
 ## Preview and apply
 
-Stop the server with `sudo systemctl stop rest-server.service`. Run the
-following as the account with repository access. That account must also be able
-to read the supplied password file.
+Stop the server with `sudo systemctl stop rest-server.service`. If the NAS
+also has `rest-server.socket`, name both units in the same command, or the next
+connection starts the server again. Run the following as the account with
+repository access. That account must also be able to read the supplied password
+file.
 
 ```sh
 hodd maintenance --repository /srv/restic/repo --password-file /path/to/password
@@ -34,9 +40,11 @@ The command checks integrity first. If the check succeeds, it previews snapshot
 retention and shows what a prune could reclaim from the current repository, with
 all snapshots still present. Pass `--apply` to forget snapshots, prune
 unreferenced data and check integrity again. A failed step exits nonzero and
-prevents subsequent steps. If a step fails after retention or prune has begun,
-earlier changes can already be on disk. Start the server again with
-`sudo systemctl start rest-server.service` once maintenance exits.
+prevents subsequent steps. With `--apply`, the first check reads all pack data.
+If a step fails after retention or prune has begun, earlier changes can already
+be on disk. Start the server again with
+`sudo systemctl start rest-server.service` once maintenance exits, and check
+that the socket unit is active again if you use one.
 
 ## Retention on an append-only server
 
@@ -68,10 +76,29 @@ counts and suspend automatic deletion if a client may be compromised. See
 
 ## Integrity checks
 
-By default, the checks validate repository structure and pack presence.
-`--read-data` also reads and verifies every data pack during each check, which
-lengthens the maintenance window. `--restic` selects an executable when restic
-is outside the account's PATH.
+With `--apply`, the check before retention always reads and verifies every pack
+that the index names. When data is stored twice, restic's prune chooses which copy
+to keep without reading either. A damaged copy, or one forged by a client,
+could otherwise survive while the good one is deleted. Maintenance stops
+before changing anything if this check finds a bad pack.
+
+The check in a preview and the check after prune validate repository structure and
+pack presence. `--read-data` makes them read every pack too. After prune, that
+verifies all surviving packs, including those prune just wrote, before the
+server returns. It can report damage but cannot undo a prune.
+
+| Options | Full reads of the repository |
+|---|---|
+| none (preview) | none |
+| `--read-data` | one |
+| `--apply` | one, before retention |
+| `--apply --read-data` | two, before retention and after prune |
+
+Prune also reads the packs it rewrites. Rest-server is offline for all of this,
+so allow for the full reads in the maintenance window. A timer that used `--apply`
+without `--read-data` under an earlier hodd takes longer after the upgrade.
+
+`--restic` selects an executable when restic is outside the account's PATH.
 
 ## If maintenance fails
 
@@ -122,6 +149,11 @@ The units in `systemd/` require systemd 249 or later and assume the NAS uses
 `rest-server.service` with the `rest-server` user and group. Edit the unit before
 installing if the rest-server unit name, account, repository path or binary
 paths differ. Update all references to `rest-server.service` if its name differs.
+The unit also stops `rest-server.socket`, which upstream's example uses to start the
+server on demand. If your socket unit has another name, change it in `Conflicts=`,
+`After=` and `ExecStartPre=` together. After maintenance only the service is
+started, so a socket-activated service needs `Requires=` on its socket, as
+upstream's has. The NAS needs no socket unit.
 Update both the command and `RequiresMountsFor` for a different repository path.
 Set the calendar in the timer to your usual maintenance window in the NAS time
 zone. The sample runs a preview at 04:00 on Sundays.
@@ -133,6 +165,11 @@ as a credential. Install the units before enabling the timer.
 ```sh
 sudo install -m 0644 systemd/hodd-maintenance.service systemd/hodd-maintenance.timer /etc/systemd/system/
 ```
+
+Upgrading hodd does not change installed units. A unit installed before it named
+`rest-server.socket` can be interrupted by a client connection if that socket
+is active. Carry the change over by hand if you have edited the unit, then run
+`sudo systemctl daemon-reload`.
 
 ### Several repositories in one offline window
 
@@ -162,9 +199,9 @@ Allow time for the combined run.
 The maintenance service stops the configured rest-server unit before starting
 restic and requests that systemd start it again on completion or failure.
 Keep other rest-server instances and direct repository access out of the window.
-Starting rest-server manually during maintenance interrupts the maintenance
-service. The service is for a rest-server instance that should be running
-between maintenance windows. After all clients have stopped, preview the
+Starting the rest-server service or socket manually during maintenance
+interrupts the maintenance service. The service is for a rest-server instance
+that should be running between maintenance windows. After all clients have stopped, preview the
 installed configuration and review the output for each repository.
 
 ```sh
@@ -174,7 +211,8 @@ sudo journalctl -u hodd-maintenance.service
 ```
 
 To apply maintenance on the timer, first arrange for all backup clients to
-finish prior runs and bar new starts for the whole window. After reviewing the
+finish prior runs and bar new starts for the whole window. The timer does not
+check this, and a suspended client can resume after the window. After reviewing the
 preview, append `--apply` to each desired `ExecStart` in the installed service
 and drop-in. Commands without it continue to preview. Each can have its own
 retention and verification options.

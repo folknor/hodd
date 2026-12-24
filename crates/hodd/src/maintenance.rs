@@ -39,7 +39,8 @@ pub struct Args {
     /// Yearly snapshots to keep per group.
     #[arg(long, default_value_t = 0)]
     keep_yearly: u32,
-    /// Read and verify all pack data during integrity checks.
+    /// Read and verify all indexed pack data in every check. With `--apply`, the check before
+    /// retention always does; this adds a second full read after prune.
     #[arg(long)]
     read_data: bool,
     /// Apply retention and prune. By default, preview both operations.
@@ -95,15 +96,11 @@ pub fn run(args: &Args) -> Result<Exit> {
         .try_lock()
         .context("lock repository directory for hodd maintenance")?;
 
-    let check = || {
-        restic(
-            args,
-            "check",
-            args.read_data.then_some("--read-data"),
-            false,
-        )
-    };
-    check().context("pre-maintenance integrity check")?;
+    let check = |read_data: bool| restic(args, "check", read_data.then_some("--read-data"), false);
+    // Prune picks which copy of a duplicated blob survives from the index alone, so a rotted
+    // or forged copy can outlive the good one, and a structural check does not notice. Read
+    // every indexed pack while the originals still exist: then any copy prune keeps was good.
+    check(args.apply || args.read_data).context("pre-maintenance integrity check")?;
 
     let keep_last = args.keep_last.to_string();
     let keep_daily = args.keep_daily.to_string();
@@ -137,7 +134,9 @@ pub fn run(args: &Args) -> Result<Exit> {
 
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
-        check().context("post-maintenance integrity check")?;
+        // Reading here can only report damage, no longer prevent it, and costs a second pass
+        // over the whole repository. It covers the packs prune wrote, so it stays available.
+        check(args.read_data).context("post-maintenance integrity check")?;
     }
 
     Ok(Exit::Ok)

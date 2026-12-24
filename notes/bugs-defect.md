@@ -96,10 +96,22 @@ not call it a defect, but post-complete writer statuses are rarely seen near the
 ## DEF-042 - no-start-after does not keep a backup out of the prune window
 
 Admission now refuses (exit 23) when `max-runtime` plus the task margin reaches the
-`no-start-after` window. What remains: synchronous work after the deadline (reaps, after hooks,
-status writes) can still outlast that allowance, so admission alone does not make a prune inside
-the window exclusive of a backup. Closing it needs prune to check that no backup is running, or
-a shared exclusion between backup and prune (repository locks hodd does not take). (binary-control)
+`no-start-after` window, but nothing excludes a backup from a prune. Work that cannot be cut can
+outlast the allowance, and a suspended client can resume after the window. It then holds an index
+from before the prune, and its unindexed packs may be gone. It can save an index that names
+deleted packs, and publish a snapshot with missing data as a success. The next maintenance check
+then fails. `docs/maintenance.md` tells the operator to confirm that every client has exited.
+(binary-control)
+
+The fix is M4 in `todo.md`: a shared restic lock, taken before the index is loaded and released
+after the last write. Stock restic's check, forget and prune open exclusively and refuse any other
+lock whatever its age, so an abandoned lock blocks maintenance until someone removes it. The
+supervisor has to own the lock, since it can kill the worker. It also needs lock removal in
+`rest.rs`, a refusal when the lock found is exclusive, and a documented recovery: before removing a
+lock, establish that its holder and any write in flight cannot resume. Stopping on an observed lost
+lock is only an extra defence, since rest-server accepts writes without one, and a refresh also
+replaces the lock file. Listing the index and packs before publishing the snapshot is not enough:
+index batches are saved during the walk, and the client can sleep between the listing and the upload.
 
 ## DEF-053 - The run's fixed bounds have no home and the task margin is not derived from them
 

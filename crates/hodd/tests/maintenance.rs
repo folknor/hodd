@@ -208,6 +208,101 @@ fn maintenance_stops_at_a_missing_pack() -> Result<()> {
     Ok(())
 }
 
+/// Flips one byte inside a data blob, leaving the pack's length and header alone.
+fn corrupt_a_data_blob(repo: &Path, restic: &Restic) -> Result<()> {
+    let indexes = String::from_utf8(restic.run(&["list", "index"])?.stdout)?;
+    for index in indexes.lines() {
+        let index: Value = serde_json::from_slice(&restic.run(&["cat", "index", index])?.stdout)?;
+        for pack in index["packs"].as_array().context("index packs")? {
+            let blob = &pack["blobs"][0];
+            if blob["type"] != "data" {
+                continue;
+            }
+            let id = pack["id"].as_str().context("pack ID")?;
+            let path = repo.join(FileType::Pack.dirname()).join(&id[..2]).join(id);
+            let mut bytes = fs::read(&path)?;
+            let middle = blob["offset"].as_u64().context("blob offset")?
+                + blob["length"].as_u64().context("blob length")? / 2;
+            bytes[usize::try_from(middle)?] ^= 1;
+            // Restic writes packs read-only.
+            fs::remove_file(&path)?;
+            fs::write(&path, bytes)?;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no data pack in the index")
+}
+
+#[test]
+fn maintenance_applies_nothing_when_pack_data_is_damaged() -> Result<()> {
+    let Fixture {
+        dir: _dir,
+        repo,
+        password,
+        restic,
+        all,
+        ..
+    } = five_snapshots()?;
+    corrupt_a_data_blob(&repo, &restic)?;
+    // A structural check does not notice.
+    let _ = require_success(maintain(&repo, &password, &[])?)?;
+    let failure = maintain(&repo, &password, &["--apply"])?;
+    assert!(!failure.status.success());
+    let stderr = String::from_utf8(failure.stderr)?;
+    assert!(
+        stderr.contains("pre-maintenance integrity check"),
+        "{stderr}"
+    );
+    assert_eq!(snapshot_ids(&restic)?, all);
+    Ok(())
+}
+
+#[test]
+fn maintenance_reads_data_before_every_apply() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestDir::new()?;
+    let repo = dir.path().join("repo");
+    let password = dir.path().join("password");
+    let fake = dir.path().join("restic");
+    let log = dir.path().join("log");
+    fs::create_dir(&repo)?;
+    fs::write(&password, "unused")?;
+    // $6 is the action, after --no-cache, --repo and --password-file with their values.
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
+            log.display()
+        ),
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+
+    for (options, expected) in [
+        (&[][..], "check\nforget\nprune\n"),
+        (&["--read-data"][..], "check read\nforget\nprune\n"),
+        (&["--apply"][..], "check read\nforget\nprune\ncheck\n"),
+        (
+            &["--apply", "--read-data"][..],
+            "check read\nforget\nprune\ncheck read\n",
+        ),
+    ] {
+        fs::write(&log, "")?;
+        let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .args(["maintenance", "--restic"])
+            .arg(&fake)
+            .arg("--repository")
+            .arg(&repo)
+            .arg("--password-file")
+            .arg(&password)
+            .args(options)
+            .output()?;
+        let _ = require_success(output)?;
+        assert_eq!(fs::read_to_string(&log)?, expected, "{options:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn maintenance_applies_retention_and_stock_restic_restores() -> Result<()> {
     let Fixture {
