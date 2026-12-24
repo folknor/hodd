@@ -79,16 +79,17 @@ struct EntryDiagnostics {
 
 impl EntryDiagnostics {
     fn note(&self, key: NoteKey, path: Option<&Path>, detail: &str) {
-        match path {
-            Some(path) => log::warn!("{}: {}: {detail}", headline(key), path.display()),
-            None => log::warn!("{}: {detail}", headline(key)),
-        }
+        // Counted before it is logged: a log call can wait for the supervisor to read.
         self.notes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(key)
             .or_default()
             .record(path, detail);
+        match path {
+            Some(path) => log::warn!("{}: {}: {detail}", headline(key), path.display()),
+            None => log::warn!("{}: {detail}", headline(key)),
+        }
     }
 
     /// One status warning per note kind seen: its full count and the retained samples.
@@ -105,14 +106,15 @@ impl EntryDiagnostics {
 impl BackupDiagnostics for EntryDiagnostics {
     fn source_error(&self, path: &Path, stage: SourceStage, message: &str) {
         let line = format!("{stage} {}: {message}", path.display());
-        // Every error is logged, beyond the sample status keeps: the run log is the only
-        // full record of which files this backup missed. The worker's stderr is relayed
-        // into it on a best-effort basis, and it is kept as long as its run directory.
-        log::error!("{line}");
+        // Counted before it is logged: a log call can wait for the supervisor to read.
         self.errors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(line);
+            .push(line.clone());
+        // Every error is logged, beyond the sample status keeps: the run log is the only
+        // full record of which files this backup missed. The supervisor relays the
+        // worker's stderr into it, and status says when that record is incomplete.
+        log::error!("{line}");
     }
 
     fn file_size_changed(&self, path: &Path, stat_size: u64, read_size: u64) {

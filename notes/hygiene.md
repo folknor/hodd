@@ -32,20 +32,6 @@ assertions now read the named `exit_codes` from `check-config --json`. Each sche
 names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)
 
-## HYG-208 - Log delivery is synchronous on the backup's path
-
-Every log call writes stderr and the run log inline. The worker's stderr is a pipe the
-supervisor's relay thread drains, writing each line synchronously to its own stderr and then
-the run log; a stalled sink stops the relay, the pipe fills, and the worker blocks inside a
-`log::warn!` mid-archive. The supervisor's own logger blocks the same way, including while it
-drains worker stdout. The relay's bounded tail after worker exit does not cover this. Per-entry
-walk notes and per-file errors are now each logged, so a tree where every entry lacks a
-readable security descriptor sends one line per entry through this path, where status keeps
-only a count and samples. Proposed: a bounded nonblocking handoff on both sides of the pipe
-(bounded in records and bytes), drop counts reported where delivery succeeds, counts and
-samples for status kept regardless; a regression with a blocked sink while supervision still
-reaches its deadline. (supervisor, operator)
-
 ## HYG-048 - The PowerShell scripts have no shared module and no lint
 
 `ps/smoke-compare.ps1` is the only shared code. Each script has its own case runner, PASS and

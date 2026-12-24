@@ -1552,6 +1552,73 @@ fn stalled_worker_stdin_is_supervised() -> Result<()> {
     Ok(())
 }
 
+/// Stderr that accepts nothing (a full pipe whose reader never reads) holds back neither a
+/// backup nor its deadline, and the run log is still whole.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[test]
+fn stalled_stderr_does_not_stall_the_run() -> Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let e = Env::initialized()?;
+    let cfg = fs::read_to_string(e.config())?
+        .replace(r#"max-runtime = "10m""#, r#"max-runtime = "6s""#)
+        .replace(r#"cleanup-budget = "1m""#, r#"cleanup-budget = "1s""#);
+    fs::write(e.config(), cfg)?;
+    for hang in [false, true] {
+        let (_reader, mut stderr) = UnixStream::pair()?;
+        stderr.set_nonblocking(true)?;
+        loop {
+            match stderr.write(&[b'x'; 4096]) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        stderr.set_nonblocking(false)?;
+        let mut cmd = driver_command();
+        cmd.args(["-vv", "backup", "--config"])
+            .arg(e.config())
+            .stderr(Stdio::from(OwnedFd::from(stderr)));
+        if hang {
+            cmd.env("HODD_FAKE_WORKER_HANG", "after-started")
+                .env("HODD_FAKE_WORKER_MARKER", e.path("hung"));
+        }
+        let mut child = cmd.spawn()?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() >= Duration::from_secs(40) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("a stalled stderr stopped the run (hang: {hang})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(if hang { 20 } else { 0 }));
+        let report = e.status()?;
+        assert_eq!(
+            report["commit"],
+            if hang { "unknown" } else { "committed" },
+            "{report}"
+        );
+        assert!(!report.to_string().contains("incomplete"), "{report}");
+        let log = fs::read_to_string(report["log"].as_str().context("no run log")?)?;
+        assert!(log.contains("debug: worker: running job"), "{log}");
+        assert!(
+            log.lines()
+                .last()
+                .is_some_and(|line| line.contains("finished: exit ")),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
 /// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
 #[cfg(all(not(windows), feature = "test-seams"))]

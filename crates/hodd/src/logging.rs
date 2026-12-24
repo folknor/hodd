@@ -9,17 +9,22 @@
 //! supervisor; stdout and stderr are separate pipes, so a worker line and a protocol
 //! message sent around the same moment may appear in either order.
 //!
-//! Stderr and the file are written under separate locks, so a stalled file never holds
-//! back stderr. Write failures are ignored on stderr (a broken diagnostic stream must not
-//! interrupt backup or cleanup); the first failure on the file is kept for status.
+//! While a backup runs, its supervisor queues lines for stderr and the file ([`delivery`]),
+//! so neither can stall supervision or the other. Every other process writes each line to
+//! stderr itself. A failed write never interrupts backup or cleanup; what the run log is
+//! known to miss goes to status ([`loss`]).
+
+mod delivery;
 
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use hodd_repo::jiff::Timestamp;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+
+use delivery::{Delivery, Limits};
 
 /// Who stamps this process's lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,27 +59,21 @@ pub fn floor(target: &str, verbosity: u8) -> LevelFilter {
     }
 }
 
-/// The run log of the backup in progress.
-struct RunLog {
-    file: Mutex<File>,
-    /// The first failed write, reported in status by [`take_file_error`].
-    error: Mutex<Option<String>>,
-}
-
 struct Logger {
     role: OnceLock<Role>,
     verbosity: AtomicU8,
     /// `run <id>`, set once the backup has its run id, before its log file exists, so
     /// refusals between the two carry the run too.
     tag: OnceLock<String>,
-    run: OnceLock<RunLog>,
+    /// Set for a backup, by [`deliver`].
+    delivery: OnceLock<Arc<Delivery>>,
 }
 
 static LOGGER: Logger = Logger {
     role: OnceLock::new(),
     verbosity: AtomicU8::new(0),
     tag: OnceLock::new(),
-    run: OnceLock::new(),
+    delivery: OnceLock::new(),
 };
 
 fn tag(level: Level) -> &'static str {
@@ -88,32 +87,30 @@ fn tag(level: Level) -> &'static str {
 }
 
 impl Logger {
-    /// Writes one already-formatted body (`hodd[pid] level: message` or a relayed worker
-    /// line) with this process's stamp, to stderr and the run log.
-    fn emit(&self, body: &str) {
+    /// Adds this process's stamp to an already-formatted body (`hodd[pid] level: message`
+    /// or a relayed worker line).
+    fn stamped(&self, body: &str) -> String {
         if self.role.get() == Some(&Role::Relayed) {
-            _ = writeln!(io::stderr().lock(), "{body}");
-            return;
+            return format!("{body}\n");
         }
-        let line = match self.tag.get() {
+        match self.tag.get() {
             Some(tag) => format!("{} {tag} {body}\n", now()),
             None => format!("{} {body}\n", now()),
-        };
-        _ = io::stderr().lock().write_all(line.as_bytes());
-        if let Some(run) = self.run.get() {
-            let written = run
-                .file
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .write_all(line.as_bytes());
-            if let Err(e) = written {
-                run.error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert_with(|| e.to_string());
-            }
         }
     }
+
+    fn emit(&self, body: &str) {
+        let line = self.stamped(body);
+        match self.delivery.get() {
+            Some(delivery) => delivery.push(line.as_bytes()),
+            None => _ = io::stderr().lock().write_all(line.as_bytes()),
+        }
+    }
+}
+
+/// A record's body, before the stamp.
+fn body(level: Level, line: &str) -> String {
+    format!("hodd[{}] {}: {line}", std::process::id(), tag(level))
 }
 
 fn now() -> String {
@@ -134,11 +131,7 @@ impl Log for Logger {
         if self.enabled(r.metadata()) {
             let message = r.args().to_string();
             for line in lines(&message) {
-                self.emit(&format!(
-                    "hodd[{}] {}: {line}",
-                    std::process::id(),
-                    tag(r.level())
-                ));
+                self.emit(&body(r.level(), line));
             }
         }
     }
@@ -172,48 +165,94 @@ pub fn tag_run(run_id: &str) {
     _ = LOGGER.tag.set(format!("run {run_id}"));
 }
 
-/// Copies every later line into `file`, the run's log. Once per process.
-pub fn attach_file(file: File) {
-    _ = LOGGER.run.set(RunLog {
-        file: Mutex::new(file),
-        error: Mutex::new(None),
-    });
+/// Queued delivery of this process's log. Dropping it flushes, on an unwind too.
+pub struct Delivering(Arc<Delivery>);
+
+impl Delivering {
+    /// Waits for both sinks to take what is queued, within the run's flush budget.
+    pub fn flush(&self) {
+        self.0.flush();
+    }
 }
 
-/// The first write to the run log that failed, if any.
-pub fn take_file_error() -> Option<String> {
-    LOGGER.run.get().and_then(|run| {
-        run.error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    })
+impl Drop for Delivering {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Queues every later line instead of writing it where it is logged. Once per process.
+pub fn deliver() -> io::Result<Delivering> {
+    let delivery = Delivery::start(
+        Limits::BACKUP,
+        |dropped| {
+            LOGGER.stamped(&body(
+                Level::Warn,
+                &format!(
+                    "{dropped} log lines before this one were dropped: this log did not keep up"
+                ),
+            ))
+        },
+        io::stderr(),
+    )?;
+    _ = LOGGER.delivery.set(Arc::clone(&delivery));
+    Ok(Delivering(delivery))
+}
+
+/// Copies every later line into `file`, the run's log. Once per process, after [`deliver`].
+pub fn attach_file(file: File) -> io::Result<()> {
+    LOGGER
+        .delivery
+        .get()
+        .ok_or_else(|| io::Error::other("log delivery is not running"))?
+        .attach(file)
+}
+
+/// Flushes the run log (stderr if there is none) and says what it is known to miss so far.
+pub fn loss() -> Option<String> {
+    LOGGER.delivery.get().and_then(|delivery| delivery.loss())
 }
 
 /// Longest relayed line kept; the rest of a longer line is discarded up to its newline.
 const RELAY_LINE_MAX: usize = 16 << 10;
 
 /// Copies the worker's stderr into the log line by line until end of file or until
-/// `live` is cleared. Each line is stamped when read. A line over [`RELAY_LINE_MAX`]
-/// keeps its head, marked truncated. `live` is checked before each line is written; a
-/// line already being written when it is cleared still completes, so clearing it bounds
-/// what the relay starts, not a write in progress.
-pub fn relay(input: impl io::Read, live: &AtomicBool) {
-    relay_into(input, live, |line| LOGGER.emit(line));
+/// `live` is cleared by [`revoke`]. Each line is stamped when read. A line over
+/// [`RELAY_LINE_MAX`] keeps its head, marked truncated. An error means the rest was not
+/// read.
+pub fn relay(input: impl io::Read, live: &AtomicBool) -> io::Result<()> {
+    relay_into(input, live, |line| match LOGGER.delivery.get() {
+        Some(delivery) => delivery.relay(LOGGER.stamped(line).as_bytes(), live),
+        None => LOGGER.emit(line),
+    })
 }
 
-fn relay_into(input: impl io::Read, live: &AtomicBool, mut emit: impl FnMut(&str)) {
+/// Clears `live`. Once this returns, its relay adds nothing more to the log.
+pub fn revoke(live: &AtomicBool) {
+    match LOGGER.delivery.get() {
+        Some(delivery) => delivery.revoke(live),
+        None => live.store(false, Ordering::Release),
+    }
+}
+
+fn relay_into(
+    input: impl io::Read,
+    live: &AtomicBool,
+    mut emit: impl FnMut(&str),
+) -> io::Result<()> {
     let mut r = io::BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
         let mut truncated = false;
         let mut eof = false;
+        let mut failed = None;
         loop {
             let avail = match r.fill_buf() {
                 Ok(avail) => avail,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+                Err(e) => {
+                    failed = Some(e);
                     eof = true;
                     break;
                 }
@@ -242,8 +281,11 @@ fn relay_into(input: impl io::Read, live: &AtomicBool, mut emit: impl FnMut(&str
                 emit(&text);
             }
         }
+        if let Some(e) = failed {
+            return Err(e);
+        }
         if eof || !live.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
     }
 }
@@ -277,38 +319,41 @@ mod tests {
         assert!(t.ends_with('Z'), "{t}");
     }
 
-    fn relayed(input: &[u8]) -> Vec<String> {
+    fn relayed(input: &[u8]) -> io::Result<Vec<String>> {
         let live = AtomicBool::new(true);
         let mut out = Vec::new();
-        relay_into(input, &live, |l| out.push(l.to_owned()));
-        out
+        relay_into(input, &live, |l| out.push(l.to_owned()))?;
+        Ok(out)
     }
 
     #[test]
-    fn relay_splits_lines_and_keeps_a_last_fragment() {
+    fn relay_splits_lines_and_keeps_a_last_fragment() -> io::Result<()> {
         assert_eq!(
-            relayed(b"hodd[1] warn: a\r\nthread panicked\n\ntail"),
+            relayed(b"hodd[1] warn: a\r\nthread panicked\n\ntail")?,
             ["hodd[1] warn: a", "thread panicked", "", "tail"]
         );
-        assert!(relayed(b"").is_empty());
+        assert!(relayed(b"")?.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn relay_truncates_a_long_line_and_reads_the_next() {
+    fn relay_truncates_a_long_line_and_reads_the_next() -> io::Result<()> {
         let mut input = vec![b'x'; RELAY_LINE_MAX + 10];
         input.extend_from_slice(b"\nnext\n");
-        let out = relayed(&input);
+        let out = relayed(&input)?;
         assert_eq!(out.len(), 2);
         assert!(out[0].ends_with(" [line truncated]"));
         assert_eq!(out[0].len(), RELAY_LINE_MAX + " [line truncated]".len());
         assert_eq!(out[1], "next");
+        Ok(())
     }
 
     #[test]
-    fn relay_stops_when_switched_off() {
+    fn relay_stops_when_switched_off() -> io::Result<()> {
         let live = AtomicBool::new(false);
         let mut out = Vec::new();
-        relay_into(&b"a\nb\n"[..], &live, |l| out.push(l.to_owned()));
+        relay_into(&b"a\nb\n"[..], &live, |l| out.push(l.to_owned()))?;
         assert!(out.is_empty());
+        Ok(())
     }
 }

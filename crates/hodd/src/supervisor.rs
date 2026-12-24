@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -392,45 +392,53 @@ const RELAY_TAIL: Duration = Duration::from_secs(2);
 /// The thread copying the worker's stderr into the log.
 struct Relay {
     live: Arc<AtomicBool>,
-    done: Receiver<()>,
+    done: Receiver<io::Result<()>>,
 }
 
 impl Relay {
     /// Waits up to [`RELAY_TAIL`] (never past `by`) for the relay to reach end of file,
-    /// then switches it off. Whether it ended.
-    fn finish(self, by: Deadline) -> bool {
+    /// then switches it off. An error says why the log may miss worker lines.
+    fn finish(self, by: Deadline) -> Result<(), String> {
         let wait = by
             .live()
             .remaining(Instant::now())
             .map_or(Duration::ZERO, |left| left.min(RELAY_TAIL));
-        self.done.recv_timeout(wait).is_ok()
+        match self.done.recv_timeout(wait) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!(
+                "reading the worker's log output failed: {e}; the run log misses its last lines"
+            )),
+            Err(_) => Err(
+                "the worker's log output did not end with it; the run log may miss its last lines"
+                    .into(),
+            ),
+        }
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        // A relay still running (a pipe held open past the worker) starts no more lines.
-        self.live.store(false, Ordering::Release);
+        // A relay still running (a pipe held open past the worker, or a stalled log) adds
+        // no more lines, so none can follow the loss that status reports.
+        crate::logging::revoke(&self.live);
     }
 }
 
-fn start_relay(stderr: Option<impl io::Read + Send + 'static>) -> Option<Relay> {
-    let stderr = stderr?;
+/// Losing worker log lines must not fail the backup: without a relay the pipe closes and
+/// the worker's writes to it fail, which its logger ignores.
+fn start_relay(stderr: Option<impl io::Read + Send + 'static>) -> Result<Relay, String> {
+    let lost =
+        |e| format!("starting the worker log relay: {e}; the run log misses the worker's lines");
+    let stderr = stderr.ok_or_else(|| lost(io::Error::other("worker stderr was not piped")))?;
     let live = Arc::new(AtomicBool::new(true));
     let (tx, done) = mpsc::channel();
     let flag = Arc::clone(&live);
-    match thread::Builder::new().spawn(move || {
-        crate::logging::relay(stderr, &flag);
-        _ = tx.send(());
-    }) {
-        Ok(_) => Some(Relay { live, done }),
-        Err(e) => {
-            // Losing worker log lines must not fail the backup: the pipe closes and the
-            // worker's writes to it fail, which its logger ignores.
-            log::warn!("starting the worker log relay: {e}; worker log lines are lost");
-            None
-        }
-    }
+    thread::Builder::new()
+        .spawn(move || {
+            _ = tx.send(crate::logging::relay(stderr, &flag));
+        })
+        .map_err(lost)?;
+    Ok(Relay { live, done })
 }
 
 enum OpenLog {
@@ -459,13 +467,32 @@ fn open_run_log(state: &StateDir, run_id: &str) -> Result<String, OpenLog> {
         .create_new(true)
         .open(&path)
         .map_err(|e| OpenLog::Failed(format!("no run log: creating {}: {e}", path.display())))?;
-    crate::logging::attach_file(file);
+    crate::logging::attach_file(file).map_err(|e| {
+        OpenLog::Failed(format!(
+            "no run log: starting the writer of {}: {e}",
+            path.display()
+        ))
+    })?;
     Ok(path.display().to_string())
 }
 
 pub fn backup(cfg: &Config, args: Args) -> Exit {
+    // Supervision must never wait on a log, so there is no fallback to direct writes.
+    let log = match crate::logging::deliver() {
+        Ok(log) => log,
+        Err(e) => {
+            return refuse(
+                cfg,
+                Exit::Fatal,
+                None,
+                &format!("starting the log writer: {e}"),
+            );
+        }
+    };
     interrupt::install();
     let exit = backup_inner(cfg, args);
+    // Before `take`: a closing console ends the process once it returns.
+    log.flush();
     interrupt::take();
     exit
 }
@@ -1714,14 +1741,18 @@ impl Run<'_> {
         // Worker log lines are diagnostics, not the report: a relay that has not ended
         // shortly after a confirmed exit is switched off with a warning. After an
         // unconfirmed exit it is switched off without waiting.
-        if let Some(relay) = relay
-            && gone.is_ok()
-            && !relay.finish(join_by)
-        {
-            self.diagnostics.warn(
-                "the worker's log output did not end with it; the run log may miss its last lines"
-                    .into(),
-            );
+        let relayed = relay.and_then(|relay| {
+            if gone.is_ok() {
+                relay.finish(join_by)
+            } else {
+                Err(
+                    "the worker's log output was cut off; the run log may miss its last lines"
+                        .into(),
+                )
+            }
+        });
+        if let Err(gap) = relayed {
+            self.diagnostics.log_gap(gap);
         }
         self.worker = Worker::from(gone);
 
@@ -1910,10 +1941,8 @@ impl Run<'_> {
         let result = self.result.take().unwrap_or_default();
         // Only failures before this point can reach status; later lines (housekeeping,
         // the final record) are written after it.
-        if let Some(err) = crate::logging::take_file_error() {
-            self.diagnostics.warn(format!(
-                "the run log is incomplete: a write to it failed: {err}"
-            ));
+        if let Some(loss) = crate::logging::loss() {
+            self.diagnostics.log_gap(loss);
         }
         #[expect(
             clippy::disallowed_methods,
@@ -2024,6 +2053,7 @@ mod diagnostics {
         warnings: Vec<String>,
         omitted_warnings: u64,
         omitted_journal_lines: u64,
+        log_gaps: Vec<String>,
         cache_write_failures: u64,
         rest_retries: u64,
     }
@@ -2101,6 +2131,13 @@ mod diagnostics {
             }
         }
 
+        /// Why the run log may be incomplete. Kept outside the warning cap: status sends
+        /// the reader to the run log for whatever the cap left out.
+        pub(super) fn log_gap(&mut self, message: String) {
+            log::warn!("{message}");
+            self.log_gaps.push(bounded(message, MESSAGE_BYTES));
+        }
+
         /// Unreadable journal lines the read counted without describing. Reported on a
         /// line of its own, outside the warning cap, so the count always reaches status.
         pub(super) fn journal_lines_omitted(&mut self, count: usize) {
@@ -2126,8 +2163,8 @@ mod diagnostics {
             self.rest_retries += batch.rest_retries;
         }
 
-        /// Returns how many counter lines it appended after the samples, so the event log
-        /// can keep them when it shortens without recognising their wording.
+        /// Returns how many counter and log gap lines it appended after the samples, so the
+        /// event log can keep them when it shortens without recognising their wording.
         pub(super) fn write_status(
             mut self,
             status: &mut Status,
@@ -2167,6 +2204,7 @@ mod diagnostics {
                     self.omitted_journal_lines
                 ));
             }
+            self.warnings.append(&mut self.log_gaps);
             if self.cache_write_failures > 0 {
                 self.warnings.push(format!(
                     "Repository cache write failures: {}. {details}",
@@ -2564,6 +2602,7 @@ mod tests {
         d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {
             message: "retry".into(),
         });
+        d.log_gap("the run log is incomplete: x".into());
         let mut st = Status::new(
             Some("h".into()),
             "r".into(),
@@ -2573,14 +2612,19 @@ mod tests {
             Commit::Not,
         );
         st.log = Some("runs/r/hodd.log".into());
-        d.write_status(&mut st, Vec::new(), 0);
-        assert_eq!(st.warnings.len(), status::limits::MAX_WARNINGS + 2);
+        let tail = d.write_status(&mut st, Vec::new(), 0);
+        assert_eq!(tail.warnings, 3);
+        assert_eq!(st.warnings.len(), status::limits::MAX_WARNINGS + 3);
         assert_eq!(
             st.warnings[status::limits::MAX_WARNINGS],
             "7 more warnings not shown. See the run log for details."
         );
+        assert_eq!(
+            st.warnings[status::limits::MAX_WARNINGS + 1],
+            "the run log is incomplete: x"
+        );
         assert!(
-            st.warnings[status::limits::MAX_WARNINGS + 1].starts_with("Repository REST retries")
+            st.warnings[status::limits::MAX_WARNINGS + 2].starts_with("Repository REST retries")
         );
     }
 
