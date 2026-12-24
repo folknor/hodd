@@ -639,8 +639,7 @@ masking that today is unproven until run on Windows. Reach: `reparse.rs`, `sys/m
 `sys/windows.rs`, `source.rs`; nothing outside the crate. (source)
 
 The 2026-12-13 verification hunt adds: `sys::Kind::{FilterFile, OpaqueDir, MountPoint}`,
-`Stat::blocked_mount`, `resolve_mount`, `ShadowWalk::mount`, `WinMeta::notes` and
-`Notes::windows_metadata` are all `#[cfg(any(windows, test))]`. The `source.rs` unit tests
+`Stat::blocked_mount`, `resolve_mount` and `ShadowWalk::mount` are all `#[cfg(any(windows, test))]`. The `source.rs` unit tests
 `mount_points_use_the_mapping_and_keep_their_original_paths`, `recall_vetoes_crossing_a_mount` and
 `unread_entries_keep_their_kind` take a real Unix `stat` of a plain directory or symlink, overwrite
 `st.kind` with a hand-built `Kind::MountPoint`, `OpaqueDir` or `FilterFile`, and call `visit_stat`
@@ -783,8 +782,7 @@ side effects. (source, binary-control)
 
 ## DES-033 - cfg-shaped types in hodd-source
 
-`Kind` has variants gated `cfg(any(windows, test))` and `cfg(not(windows))`; `WinMeta::notes` is
-gated; the `mode` constants are gated per OS; `Stat::blocked_mount` is gated. The type therefore
+`Kind` has variants gated `cfg(any(windows, test))` and `cfg(not(windows))`; the `mode` constants are gated per OS; `Stat::blocked_mount` is gated. The type therefore
 differs between the Linux test build, the Linux release build and the Windows build, and the
 `windows-msvc` clippy sweep sees a third variant of the match in `visit_stat`. Making the
 portable enums unconditional (the OS layer simply never produces some variants) removes most of
@@ -950,7 +948,7 @@ Shape now. `struct Run` holds every fact any phase produces: `host: Option`, `co
 `snapshot_id: Option`, `parent_id`, `result: Option<WorkerResult>`, `artifacts`, `hooks`, `vss`,
 `vss_set: Option<Box<dyn ShadowSet>>`, `vss_release: Option`, `writers`, `writer_findings`,
 `worker`, `entries`, `repositories: Vec<String>`, `history_clean`, `journal_intact`,
-`listed_runs`, `diagnostics`. Every method reads and writes whatever it needs.
+`listed_snapshots`, `diagnostics`. Every method reads and writes whatever it needs.
 
 Cost. Invalid combinations are representable and kept out only by convention: `commit ==
 Committed` with `snapshot_id == None`, `quality` set while `commit == Not`, `vss == Used` with no
@@ -1081,10 +1079,11 @@ beside `protocol.rs`. (binary-control)
 
 Both the binary-control and the binary-reporting hunter report this.
 
-Shape now (binary-control). `check_binding`, `reconcile`, `select_parent`, `root_strings`, the
+Shape now (binary-control). `check_binding`, `reconcile`, `root_strings`, the
 `attributable` rule, `last_success` and `unresolved_runs` in `publish_status`, and the
 journal-compaction gate are all methods on `Run`, which carries `entries`, `repositories`,
-`history_clean`, `journal_intact` and `listed_runs` for them. The journal module offers
+`history_clean`, `journal_intact` and `listed_snapshots` for them; `select_parent` is a free
+function beside them. The journal module offers
 primitives (`append`, `latest`, `bind`, `confirm_binding`, `compact`); the supervisor holds the
 rules for what they mean.
 
@@ -1118,7 +1117,7 @@ internal and the run-tag helpers moved there. The binary-reporting hunter: the j
 `History` it returns or holds, so the supervisor never patches a copy; `bind` and
 `confirm_binding` become transitions on `Attribution`; `JournalRead`'s diagnostics (warnings and
 the omitted count) stay as they are. Reach: `journal.rs` and the supervisor's history fields
-(`entries`, `repositories`, `history_clean`, `listed_runs`) and the code around
+(`entries`, `repositories`, `history_clean`, `listed_snapshots`) and the code around
 `check_binding`; contained.
 
 Related dependency direction (binary-control): `config.rs` imports `protocol::tags` and

@@ -24,6 +24,18 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-205 - Some Windows tests are never run by the workflow
+
+`short_name_root_alias_is_rejected` (hodd-source) is ignored. `shadow_walk_crosses_two_volume_mounts` skips for lack of a mount fixture, which VER-031 already
+records. (swarm work on Windows links)
+
+## VER-207 - The Windows tree fixture is not a tree restic would write
+
+`crates/hodd-repo/tests/fixtures/restic_windows_tree.json` lists "Shares", "report.docx", "plain.txt", which
+is not strictly increasing byte order; restic 0.20.0 restore rejects such a tree. The test decodes node by
+node, so nothing notices. VER-034 covers that the fixture is transcribed, not this. (swarm work on tree
+decoding and parent reuse)
+
 ## VER-001 - The Windows workflow runs only on manual dispatch, so it gates nothing
 
 `.github/workflows/windows.yml` has only a `workflow_dispatch` trigger; no push or PR runs it.
@@ -195,7 +207,7 @@ CI on exactly the metadata that differs between hosts. (windows-scripts)
 
 `e2e.rs` and `rest_server.rs` now assert exact parent, unmodified and changed counts. What
 remains: the one check of the exact set of opened files is hodd-verify's `incremental` case, which
-does not run in `brokkr check`; `archiver/parent.rs` has no direct size-comparison test; Windows
+does not run in `brokkr check`; Windows
 parent reuse (the values hodd-source fills into inode, device id and ctime there) is untested
 anywhere automated; and the hodd-source walk fixture no longer round-trips through a repository,
 so its exact tree equality and zero-changed-files assertions are gone with it. (repo-pipeline)
@@ -214,12 +226,11 @@ and the default run no longer builds the VHDX fixture. Real mount discovery, `ve
 provider takes all three volumes in one set, or add a one-hop case to hosted CI once a fixture is
 shown to work there. (vss, windows-scripts)
 
-## VER-045 - drop_without_finish_cleans_up checks the file system, not VSS
+## VER-045 - The VSS drop cleanup test has not run on Windows
 
-The test now reads the shadow probe before drop and accepts only file- or path-not-found after.
-What remains: absence of the snapshot id is not checked through VSS (`GetSnapshotProperties`
-returning `VSS_E_OBJECT_NOT_FOUND`), the runner's actual error code is unverified, and the 60 s
-poll encodes an undocumented cleanup bound. (vss, windows-scripts)
+`dropping_the_set_deletes_its_snapshots` (hodd-vss library test, run by `windows-vss.ps1`) asks VSS
+for each snapshot id before the drop and after the worker has ended. It has only been lint-checked:
+that a second requester with `VSS_CTX_ALL` sees the set needs a Windows run. (vss, windows-scripts)
 
 ## VER-069 - The cache replacement case repairs the cache for later cases
 
@@ -249,11 +260,11 @@ The interop test now compares restored mode, uid, gid, mtime and link target wit
 selected `cat tree` fields of a file, directory and symlink with a stock-restic backup. Full
 node-field parity and atime and ctime are not compared. (repo-pipeline, source)
 
-## VER-030 - The Windows walker tests have not run
+## VER-030 - Windows walker coverage gaps
 
 `crates/hodd-source/tests/walk_windows.rs` now walks real NTFS trees (links, junctions, hard
-links, WOF, EAs, 8.3 alias, a replaced entry, mapped and blocked junctions). None of it has run
-on Windows. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
+links, WOF, EAs, 8.3 alias, a replaced entry, mapped and blocked junctions). Run 51465912829 passed the
+non-ignored cases at b47c179. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
 volume mount traversal and alias detection, and legacy FAT ids. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers
@@ -288,7 +299,7 @@ when the process can read a mode 0300 directory, so on a privileged runner it pr
 ## VER-011 - Windows restore shapes not yet covered
 
 The Windows e2e now restores a multi-blob file, a path over 260 characters, BMP and non-BMP
-names, a junction, a symlink and NTFS metadata, none of it run yet. Still uncovered: names with
+names, a junction, a symlink and NTFS metadata (passed in run 51465912829 at b47c179). Still uncovered: names with
 unpaired surrogates, hard-link identity, sparse allocation, alternate data streams and
 multi-drive layouts. (repo-pipeline, windows-scripts)
 
@@ -338,18 +349,18 @@ VSS leave-set path are uncovered, as is the worker-first interrupt fallback: a W
 fixture that delivers real events, or a driver seam injecting close state, would reach them.
 (binary-control)
 
-## VER-054 - The VSS retry test is not selected by the Windows runner
+## VER-054 - The VSS retry test leaves gaps
 
 `create_retries_after_deleting_the_failed_snapshot` injects a retryable error after a real
-snapshot and checks the retry, but it is a hodd-vss unit test the Windows VSS script does not
-select, its elapsed-time check includes teardown so it does not isolate the sleep, and terminal
+snapshot and checks the retry. `windows-vss.ps1` now selects it, but it has not run there yet. Its
+elapsed-time check includes teardown so it does not isolate the sleep, and terminal
 `Error.attempts` and hodd's status warnings for a retried create are still unasserted on Windows.
 (vss)
 
-## VER-178 - The new Windows lifecycle cases have not run
+## VER-178 - Windows lifecycle coverage gaps
 
 `windows-lifecycle.ps1` now covers `cmd /c` and `pwsh -File` hook logs under `CREATE_NO_WINDOW`,
 a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cutting a cleanup
-hook. None has run on Windows. `cleanup-interrupt` has no direct acknowledgement that the
+hook. These passed in run 51465912829 at b47c179. `cleanup-interrupt` has no direct acknowledgement that the
 handler ran before release, and the close cases need a classic console window, so pseudoconsole
 behaviour is uncovered. (binary-control)

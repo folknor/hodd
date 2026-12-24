@@ -10,7 +10,7 @@ the Application event rendering the status JSON, cache link refusal, the NTFS at
 write tests, and every worker and hook lifecycle case (hard kill, deadline, interrupt).
 The scripts have since moved to `check-config --json` for state paths, render every e2e
 config from its inputs, and run the five hook lifecycle cases on the release `hodd.exe`
-(the `hodd-test` driver only for the worker-hang cases); that has not been dispatched yet.
+(the `hodd-test` driver only for the worker-hang cases); run 51465912829 passed at b47c179 on 2026-12-23.
 The SQL job (`-f sql=true`) passes too: on SQL Server 2022 Express the hook's
 `COPY_ONLY` backup lands verified in the snapshot, restores through stock restic and
 passes `DBCC CHECKDB`. SQL Server writes no msdb history for hodd's non-component
@@ -31,8 +31,6 @@ history or log chain.
 - Open VSS questions: does a timed-out async op settle cleanly when its interfaces are
   released; can the minimum toolchain (`cast_signed`/`cast_unsigned` need Rust 1.87)
   build `hodd-vss` on Windows.
-- The Windows integration test of `SnapshotSet`'s drop cleanup accepts any `metadata`
-  error as proof the shadow disappeared; it should require not-found specifically.
 
 ## Linux-side, can be done now
 
@@ -93,16 +91,17 @@ Open laterals:
 
 - The pipeline bench has no hotpath instrumentation feature, so `brokkr bench
   --hotpath` refuses it.
+- hodd#13 (move to straumr) is still open although f9bd555 landed the move. What
+  remains may only be the Windows runs under item 5, which is a guess.
 
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
   only runs in the maintenance window with rest-server stopped. `no-start-after` exists
   only to keep hodd out of that window; with M4 it can go.
-- Compatibility once deployed. Today hodd promises none (config keys, worker protocol,
-  `status.json`, journal, cache layout); once servers run it, an upgrade must not break
-  them. The config, `status.json` and the worker protocol have versions. The journal
-  still needs a format version before rollout so a new hodd can refuse or migrate an old file.
+- Version the run journal so upgrades can read or migrate existing files. Upgrades
+  must preserve repositories, configs, scheduled tasks, status and snapshot lineage.
+  The worker protocol can change with the binary and the cache can be rebuilt.
 - SQL through VSS component mode, as the built-in alternative to `hooks/sql-backup.ps1`:
   a component-mode backup of SQL Server's writer, the way Windows Server Backup does it.
   Large, Windows-only, and restoring it needs VSS restore support. Not chosen: the hook
@@ -113,7 +112,8 @@ Open laterals:
   maintenance, reporting, restore and VFS code, so it is nearer half than most of it:
   - `snapshots` (exists), `ls`, `cat`: small, on what is already there.
   - `restore` (M6): medium; writing files back with owner, DACL, SACL, attributes,
-    times, EAs and junctions. Upstream rustic's restore code is a starting point.
+    times, EAs and junctions. Use restic's restorer as the model. Rustic restores only
+    times among the Windows metadata.
   - `check`: medium; index against packs, optionally reading and decrypting all data.
   - `forget` and `prune`: large and dangerous; rewriting packs and indexes while other
     clients may write. Needs M4's locks first, and a bug destroys backups. Leave to
@@ -130,7 +130,9 @@ Open laterals:
 
 ## Open questions for the owner
 
-- Alternate data streams: restic's format has no place for them.
+- Alternate data streams: hodd warns about them and does not store them. Restic's format has
+  no place for large ones. Small ones would fit inline in a generic attribute, which only
+  hodd's own restore could write back. Should hodd store those?
 - Daily full `COPY_ONLY` SQL backups vs. differentials, given the uplink.
 - wbadmin target volume on each DC.
 - When should the NAS maintenance window run?

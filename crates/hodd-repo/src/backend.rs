@@ -539,8 +539,10 @@ impl FileType {
     /// - A key file is a small JSON document (well under a KiB from restic or rustic);
     ///   the margin covers other writers' extra fields.
     /// - Index and snapshot files are read whole into memory, several at once during
-    ///   enumeration. Stock restic sets no ceiling on them; this one only refuses a
-    ///   file no real repository writes.
+    ///   enumeration. Restic 0.20.0 has no limit for either. Development commit
+    ///   00b2f19c3 caps indexes at 128 MiB and keys, locks and config at 1 MiB,
+    ///   leaving snapshots uncapped. Our 256 MiB ceiling permits indexes that
+    ///   those readers reject.
     /// - Pack offsets and listed sizes are `u32`, so no addressable pack is longer.
     ///   Pack size itself is bounded by the pack target ceiling in the packer.
     #[must_use]

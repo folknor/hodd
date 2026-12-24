@@ -150,8 +150,12 @@ fn restic<'a>(
 ) -> Result<()> {
     let mut repository = OsString::from("local:");
     repository.push(&args.repository);
-    let status = Command::new(&args.restic)
-        .env_clear()
+    let mut command = Command::new(&args.restic);
+    command.env_clear();
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmpdir);
+    }
+    let status = command
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .arg("--no-cache")
         .arg("--repo")

@@ -31,7 +31,8 @@ of its own.
 How to read an entry:
 
 - **Sources** name a report and its lateral number: `server`, `restore`, `prune` and `check` stand
-  for `research-<name>.md`, and `contract` for `contract.md`.
+  for `research-<name>.md`, and `contract` for `contract.md`. "Swarm work on" a subject names findings met
+  while working other entries; the coverage table does not list those.
 - **Evidence.** Verified: read in source by the report's author. Confirmed: a second reader (codex)
   also found it in source. Corrected: the second reader changed the first draft, and the text here
   is the corrected version. Inferred: a conclusion nobody has tested.
@@ -65,41 +66,19 @@ host and paths, that one is recorded as the run's snapshot and can become the pa
 **Footprint:** `src/supervisor.rs`; hodd's server (new).
 **Existing entries:** DES-050 (where these rules live), LAT-049.
 
-## LAT-006 - The maintenance guide does not warn that restic's rewrites lose hodd's error counts
+## LAT-008 - A snapshot does not say whether a directory is complete
 
-**Sources:** check L10. **Evidence:** confirmed; `restic rewrite` reproduced in a test.
-**When:** now.
+**Sources:** restore L4. **When:** with hodd's own restore.
 
-`restic repair snapshots`, `tag`, `rewrite` and `copy` write a new snapshot without `error_count` and
-`unrepaired_trees`. hodd no longer takes such a copy for a complete backup or a parent, but
-`docs/maintenance.md` recommends `repair snapshots` without saying what follows.
-
-**Fix:** say there that hodd treats the copy's completeness as unknown, that an unfinished run with
-only such a copy stays in `unresolved_runs`, that the next backup may read every file again, and that
-removing the `hodd-run` tag or the snapshot before the next run makes hodd record that run as not
-committed.
-**Footprint:** `docs/maintenance.md`.
-
-## LAT-007 - Capture Linux extended attributes
-
-**Sources:** restore L6. **When:** now.
-
-Capture Linux extended attributes in the existing `extended_attributes` field
-(`research-restore.md` 2.2). Cover ACLs and file capabilities in walk and stock restic interop tests.
-**Footprint:** `source/sys/unix.rs`, `source/sys/mod.rs`, `source/source.rs`,
-`crates/hodd-source/tests/walk.rs`, `crates/hodd/tests/rest_server.rs`.
-
-## LAT-008 - Mark entries whose content was not captured
-
-**Sources:** restore L4. **When:** capture now, protection with hodd's own restore.
-
-Distinguish a cloud placeholder recorded as empty from a genuine empty file. Record per entry
-whether content was captured or why not (`research-restore.md` 2.2). Test stock restic handling
-of the generic attribute in interop. Hodd's own restore must never replace a live file from an
-entry marked as not captured.
-**Footprint:** `source/source.rs`, `source/winattrs.rs`, `source/reparse.rs`,
-`crates/hodd/tests/rest_server.rs`. The full coverage model also reaches
-`repo/archiver.rs`, `repo/archiver/tree_archiver.rs` and `repo/repofile/snapshotfile.rs`.
+An entry recorded empty without being read now carries `hodd.content_not_captured`. Entries that
+are missing from a directory, because they were excluded or failed to read, leave no trace in it.
+Record that a directory's membership is complete, bound to its subtree id, and the same for the root
+in a snapshot field (`research-restore.md` 2.2). A mark on every directory would make stock restic
+warn on every restore, so this waits until hodd restores by itself. Hodd's own restore must never
+replace a live file, or delete below a live directory, from an entry marked as not captured. Absence
+of the mark means unknown.
+**Footprint:** `repo/archiver.rs`, `repo/archiver/tree_archiver.rs`,
+`repo/repofile/snapshotfile.rs`.
 
 ## LAT-009 - Capture real metadata above backup roots
 
@@ -111,23 +90,6 @@ must never apply synthesised metadata to an existing directory.
 **Footprint:** `repo/archiver/tree.rs`, `source/source.rs`, `source/roots.rs`,
 `crates/hodd-repo/README.md`, `crates/hodd/tests/rest_server.rs`.
 **Existing entries:** DES-017 proposes the same capture change.
-
-## LAT-010 - Alternate data streams are dropped without a run note
-
-**Sources:** restore L5. **Evidence:** verified; confirmed.
-**When:** now. Storing large streams waits for a new format.
-
-A file's alternate data streams on NTFS are not backed up, and the run does not say so.
-`source.rs` mentions it in a comment, but the user sees nothing. `notes/todo.md` says the format has
-no place for streams, but small ones would fit.
-
-**Fix:** detect streams and raise a run note. Do not store them as `name:stream` files, and do not
-hide blob ids in generic attributes: restic follows only file content, so its prune would delete those
-blobs. Small inline streams are possible (`research-restore.md` 2.2). Whether to store them is an open
-question for the owner. Correct the statement in `notes/todo.md`.
-**Footprint:** `source/sys/windows.rs`, `source/sys/mod.rs`, `source/source.rs`,
-`source/winattrs.rs`, `src/worker.rs`, `README.md`, `notes/todo.md`,
-`crates/hodd-source/tests/walk_windows.rs`.
 
 ## LAT-012 - A snapshot does not say whether a link was a junction or a symlink
 
@@ -144,36 +106,6 @@ ask for an upgrade on every restore, and restic recreates both kinds as symlinks
 The reason is stated at `parse_link`, and the README's restore section tells the operator.
 **Footprint:** `source/reparse.rs`, `source/source.rs`, `source/winattrs.rs`.
 
-## LAT-014 - Extended attribute names are changed and their flags dropped on Windows
-
-**Sources:** restore L15. **Evidence:** verified, corrected.
-**When:** now.
-
-`parse_full_ea` converts names that are not valid UTF-8 lossily, so two different names can become
-one. It also discards the flags byte of each attribute. A restore cannot bring back the original
-names or flags.
-
-**Fix:** record the raw names and flags (`research-restore.md` 2.2). The lossy conversion matches what
-Go's JSON encoder would do, so check what stock restic does with any new form, and cover it in the
-interop test.
-**Footprint:** `source/winattrs.rs`, `source/sys/windows.rs`, `repo/backend/node.rs`,
-`crates/hodd-repo/tests/restic_windows_node.rs`.
-**Existing entries:** DEF-033 (the EA read limit), DES-036 (where this encoding belongs).
-
-## LAT-019 - A blob that arrives damaged is not downloaded again
-
-**Sources:** restore L11. **Evidence:** verified, corrected.
-**When:** now. hodd's own restore and dump need it too.
-
-The REST retry covers transport failures. The check of the blob's id happens outside it, so a blob
-damaged on the way counts as a bad copy at once. It is read again only if a duplicate index entry
-happens to repeat the read. This applies to blobs that are not cached. Restic tries again.
-
-**Fix:** read a copy a second time when its id check fails, before moving on. `research-check.md`
-3.1 adds that restic reports the failure even if the second read succeeds.
-**Footprint:** `repo/index.rs` (`read_first`), `repo/backend/decrypt.rs`
-(`read_encrypted_partial`).
-
 ## LAT-032 - HTTP credentials sit in `hodd.toml`
 
 **Sources:** server L12. **Evidence:** verified; confirmed.
@@ -186,33 +118,6 @@ can read the config can use the server as that client.
 **Fix:** give server credentials the same treatment as the repository password.
 **Footprint:** `src/config.rs`, `src/rest.rs`, `src/password.rs`, `src/cli.rs`, `src/commands.rs`,
 `README.md`, `docs/windows-pilot.md`.
-
-## LAT-034 - A zero uncompressed length makes a whole index file unreadable
-
-**Sources:** check L13. **Evidence:** confirmed.
-**When:** now.
-
-hodd reads `uncompressed_length` as `Option<NonZeroU32>`, so the value 0 is a parse error for the
-whole index file. An unreadable index stops every backup (LAT-045). Restic reads zero as "not
-compressed". It never writes it, so this takes another tool or a hostile client.
-
-**Fix:** none proposed. Filing note: read 0 as absent, as restic does.
-**Footprint:** `repo/blob.rs` (`BlobLocation`), `repo/repofile/indexfile.rs`.
-
-## LAT-035 - A truncated pack looks like a storage failure
-
-**Sources:** check L7. **Evidence:** confirmed.
-**When:** now. Needed before hodd's own check and repair.
-
-Reading past the end of a file gives `ErrorKind::Backend`, the same as a failed disk or network. The
-file may really be too short, or the index may be wrong. Check and repair must tell "could not read"
-from "is damaged", or they may drop good data or miss real damage.
-
-**Fix:** give it a result of its own. `research-check.md` section 15 lists the read outcomes to settle
-first: verified, absent, wrong, unavailable and refused.
-**Footprint:** `repo/backend.rs` (`check_range`, `read_file_range`), `repo/error.rs`,
-`src/rest.rs`, `repo/backend/cache.rs`, `repo/backend/decrypt.rs`.
-**Existing entries:** DES-006 proposes typed read errors.
 
 ## LAT-036 - Two snapshots with the same time compare as equal
 
@@ -280,21 +185,6 @@ packs would not (4.6). Filing note: a timer in the indexer would reduce the lost
 **Footprint:** `repo/index/indexer.rs`, perhaps `repo/blob/packer.rs`.
 **Existing entries:** HYG-006 notes the same age check.
 
-## LAT-041 - The comment on `max_stored` is out of date
-
-**Sources:** check L11. **Evidence:** confirmed.
-**When:** now.
-
-The comment on `FileType::max_stored` says stock restic has no size limit for index and snapshot
-files. Restic's current development version has 128 MiB for indexes, and 1 MiB for keys, locks and
-config (commit 00b2f19c3). hodd allows 256 MiB for indexes, so it could write an index that a future
-restic refuses.
-
-**Fix:** correct the comment. `research-check.md` 8.2 says to stay below restic's 128 MiB when writing
-indexes.
-**Footprint:** `repo/backend.rs`. If the limit for writing changes, also
-`repo/backend/decrypt.rs` and `crates/hodd-repo/README.md`.
-
 ## LAT-043 - `hodd init` writes the key first, restic now writes the config first
 
 **Sources:** restore L14, check L21. **Evidence:** verified and corrected in the restore report,
@@ -310,17 +200,103 @@ narrows the race without closing it.
 which removes the race. Filing note: until then, record the reason for hodd's order at the code.
 **Footprint:** `repo/commands/init.rs`, `crates/hodd-repo/README.md`.
 
-## LAT-044 - The todo list calls rustic's restore a starting point
+## LAT-074 - Stock restic refuses to rewrite the tree of a hodd snapshot
 
-**Sources:** restore L12. **Evidence:** verified; confirmed.
+**Sources:** swarm work on parent choice. **Evidence:** reproduced once with restic 0.20.0 on a snapshot hodd
+wrote on Linux; which field differs is not known.
 **When:** now.
 
-The undecided item under M6 in `notes/todo.md` says "Upstream rustic's restore code is a starting
-point". For Windows it is not: it restores times and no other Windows metadata. The report advises
-against it as a base on any platform (`research-restore.md` section 6).
+`restic rewrite --exclude a.txt <id>` fails with `cannot encode tree at "/" without losing information`.
+restic decodes a tree, encodes it again and stops if the result differs (`internal/data/walker/rewriter.go`),
+so hodd's tree JSON is not byte for byte what restic would write, already at the root. A rewrite of metadata
+only (`--new-host`) works, and check and restore are not affected. `repair snapshots` was not tried. An
+operator who wants to remove a file from existing snapshots, such as a secret backed up by mistake, cannot.
 
-**Fix:** correct the item. The report takes restic's restorer as the model.
-**Footprint:** `notes/todo.md`.
+**Fix:** none proposed. Find the differing field or spelling first.
+**Footprint:** `repo/blob/tree.rs`, `repo/backend/node.rs`, `crates/hodd/tests/e2e.rs`.
+
+## LAT-075 - A configured tag `hodd-unrepaired-trees` is accepted and then silently dropped
+
+**Sources:** swarm work on parent choice. **Evidence:** read in source, not run.
+**When:** now.
+
+`protocol::tags::is_reserved` rejects the manifest and artifact tags and `hodd-run=`, but not
+`hodd_repo::UNREPAIRED_TREES_TAG`, which also carries run metadata. The archiver removes that tag from a
+snapshot without unrepaired trees, so a `[backup] tags` entry with that name never appears.
+
+**Fix:** none proposed. Filing note: reserve it too.
+**Footprint:** `src/protocol.rs`, `src/config.rs`, `README.md`.
+
+## LAT-077 - Backups deduplicate against a blob whose indexed length is wrong
+
+**Sources:** swarm work on tree decoding and parent reuse. **Evidence:** read in source, not reproduced.
+**When:** now for a warning. Repairing the index is a check's job.
+
+`FileArchiver::backup_reader` skips writing a chunk when `has_data(id)` is true and never compares
+`ReadIndex::data_len` with the length of the chunk it just read. It takes an index that decrypts correctly but
+states a wrong length, or two entries that disagree: a faulty or hostile writer with the key, not bit rot.
+Stock restic's restore advances the file offset by the length of the first listed copy
+(`fileRestorer.forEachBlob`), so later chunks land wrong. hodd says nothing on a first backup or a changed
+file. An unchanged file is refused as a parent and read again each time, which shows only as the parent node
+warning.
+
+**Fix:** a warning that names index damage. Writing another copy of the chunk does not help, because restore
+may still take the wrong entry first.
+**Footprint:** `repo/archiver/file_archiver.rs`, `src/worker.rs`.
+**Existing entries:** LAT-046 covers damaged stored data.
+
+## LAT-079 - Retention counts a partial snapshot like a complete one
+
+**Sources:** swarm work on parent choice. **Evidence:** read in source; `docs/maintenance.md` states it.
+**When:** now.
+
+`hodd maintenance` runs `forget --tag hodd`, so partial runs take count and calendar slots from complete ones
+and can displace them. The design under discussion says an incomplete backup never displaces a complete one;
+the running version does not behave that way.
+
+**Fix:** none proposed.
+**Footprint:** `src/maintenance.rs`, `docs/maintenance.md`.
+
+## LAT-080 - A committed run without a quality is never looked at again
+
+**Sources:** swarm work on parent choice. **Evidence:** read in `settle`, `publish` and
+`Entry::is_unresolved`; inferred, not run. It may be intended.
+**When:** now.
+
+A run that committed but was stopped before its quality was known is journalled committed with no quality.
+Only `started` and `unknown` entries are reconciled, so it is never re-examined, and `is_good` is false, so it
+never becomes a parent or the last success.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs`, `src/journal.rs`.
+
+## LAT-082 - Nothing bounds a maintenance run against the client window
+
+**Sources:** swarm work on maintenance. **Evidence:** the settings are read; the effect is inferred.
+**When:** now.
+
+The unit has `TimeoutStartSec=infinity`, and `no-start-after` is only an admission check on the backup host.
+The sample timer starts at 04:00 and the README's sample window ends at 07:00. A run that outlasts the window
+leaves rest-server stopped while backups are admitted again; they would then fail at the probe.
+`docs/maintenance.md` asks the operator to bar new starts for the whole window but says nothing about a run
+that overruns it. `--apply` now reads all pack data, so runs are longer.
+
+**Fix:** none proposed.
+**Footprint:** `systemd/hodd-maintenance.service`, `docs/maintenance.md`, `README.md`.
+**Existing entries:** DEF-042 covers a backup that outlasts its allowance, the other direction.
+
+## LAT-085 - A parent tree that does not decode is reported as having no live copy
+
+**Sources:** swarm work on tree decoding and parent reuse. **Evidence:** read in source.
+**When:** now.
+
+Bad entries are now rejected one by one and counted with their own warning. A tree that reads correctly but
+fails to decode as a whole still only adds to "parent tree lookups could not use a live copy", and for a
+subtree `Parent::set_dir` logs just the error kind at `debug!`. Nothing above debug level says the tree was
+read but not understood.
+
+**Fix:** none proposed.
+**Footprint:** `repo/archiver/parent.rs`, `src/worker.rs`.
 
 # Part 2: waits on, or resolved by, new work
 
@@ -343,15 +319,15 @@ which would prevent such uploads, is not in the first version.
 ## LAT-046 - Backups trust the index without reading the stored data
 
 **Sources:** contract L2. **Evidence:** verified; confirmed.
-**When:** waits on hodd's own check. A note in the docs can come now.
+**When:** waits on hodd's own check.
 
 A backup skips data that the index lists. Neither parent reuse nor new chunks read the stored copy. If
 that copy is damaged, new snapshots refer to it as well and cannot be fully restored.
 
 **Fix:** make regular data verification part of the product, since without an admitter nothing else
 finds this. Damaged packs are then marked, so that backups upload the data again (contract 6.2,
-`mark_damaged`). Until then, recommend regular runs with `--read-data`.
-**Footprint:** hodd's check (new), hodd's server (new), `docs/maintenance.md`.
+`mark_damaged`).
+**Footprint:** hodd's check (new), hodd's server (new).
 
 ## LAT-047 - Nothing reliably notices a deleted snapshot
 

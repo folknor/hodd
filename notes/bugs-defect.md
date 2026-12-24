@@ -200,6 +200,8 @@ directories `password set` or the status write create can still be lost in a cra
 write-through rename covers only the file and Windows documents no directory flush; the README
 now says to provision those directories beforehand. (found with the shared temporary-file writer)
 
+Windows run 51465912829 skipped the SQL job, so it gives no evidence for the two SQL cases below.
+
 ## DEF-069 - Artifact path resolution is unproven on Windows
 
 `windows-sql.ps1` now passes a differently cased `-Stage` for the root and a directory below it
@@ -213,10 +215,3 @@ has run on Windows yet, and short-name and link spellings of `-Stage` are still 
 `is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
 checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
 unproven. (vss, windows-scripts)
-
-## DEF-230 - A snapshot read failure during listing no longer names the snapshot
-
-`SnapshotFile::list_all` now decodes through the shared metadata stream, whose error arm carries
-no id, so a backend read failure while listing snapshots lost the old "Could not read snapshot
-file {id}" context: the operator sees the I/O error but not which snapshot file. Threading the id
-through the listed stream's errors restores it. (found reviewing the bounded snapshot listing)

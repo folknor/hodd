@@ -264,7 +264,8 @@ pub struct SnapshotSummary {
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub parent_tree_read_failures: u64,
 
-    /// Number of parent nodes rejected for missing subtrees or unusable file content references.
+    /// Parent nodes rejected for damaged, duplicate or unknown entries, missing subtrees,
+    /// missing content references or content lengths inconsistent with the file size.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub parent_nodes_rejected: u64,
 
@@ -945,10 +946,12 @@ mod tests {
         assert!(json.get("error_count").is_none());
         assert!(json.get("parent_tree_read_failures").is_none());
         assert!(json.get("parent_nodes_rejected").is_none());
+        assert!(json.get("unrepaired_trees").is_none());
 
         let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.parent_tree_read_failures, 0);
         assert_eq!(decoded.parent_nodes_rejected, 0);
+        assert_eq!(decoded.unrepaired_trees, 0);
     }
 
     #[test]

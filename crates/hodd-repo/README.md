@@ -563,3 +563,5 @@ in this directory, copied from upstream). hodd's changes are under the same term
   (`backend/keyed_lock.rs`).
 - The pack header encoder writes restic's entry tags, little-endian lengths and
   raw 32-byte IDs. The crate locates blobs through the index.
+- The snapshot summary test checks that zero unrepaired tree counts are omitted
+  and default to zero when read back.

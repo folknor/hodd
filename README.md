@@ -7,7 +7,11 @@ for restore.
 It is built for Windows: VSS shadow copies and writers, Windows ACLs and extended
 attributes, a SQL Server hook, a scheduled task. It also runs on Linux, which is where it
 is developed and tested, but there it reads live files (no snapshots), records mode,
-owner and times but not extended attributes or ACLs, and relies on the host for scheduling.
+owner, times and extended attributes (ACLs and file capabilities included), and relies on
+the host for scheduling.
+
+Alternate data streams on NTFS are not backed up. A run warns about each entry that has
+them, and about each one it could not check.
 
 Not ready for production use.
 
@@ -119,6 +123,10 @@ your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-c
 and any `hodd-run=` tag there.
 
 ## Set up
+
+Keep upload verification enabled on rest-server. Concurrent uploads to the same
+name can race even in append-only mode. With verification enabled, both uploads
+must match the hash in the name.
 
 On a shared rest-server, enable authentication and run with `--append-only`
 and `--private-repos`. Give each backup host its own HTTP user and unique
@@ -247,9 +255,12 @@ can allow more accounts to read these details than the permissions on
 every file error included, is `<state-dir>\runs\<run_id>\hodd.log` (UTC timestamps,
 the run id on every line); only the newest run directories are kept. When hodd creates a
 run log, `status.json` gives its path in `log` (`null` when the log could not be created,
-in which case the details are on stderr). A run refused before its run log opens (lock
-held, `no-start-after`, a config that does not load) logs to stderr; the first two also
-send the refusal event described above when `event-log` is enabled.
+in which case the details are on stderr). If a log stops accepting writes, hodd drops lines
+rather than stall the backup. Each log reports its dropped lines when it can, and the
+status warnings report known losses and say when worker output may be missing, up to the
+time status is built. A run refused before its run log opens (lock held, `no-start-after`,
+a config that does not load) logs to stderr; the first two also send the refusal event
+described above when `event-log` is enabled.
 `-v` adds hodd's debug lines, `-vv` its trace lines.
 
 ## Restore
@@ -273,11 +284,21 @@ precautions:
   drive as extra. Even in a smaller target, restic can skip an out-of-order
   entry in a damaged or hostile tree and delete the corresponding live file.
 - Check empty files against the cloud provider before replacing anything.
-  Hodd can record a cloud placeholder as an ordinary empty file without
-  downloading it. Restoring over the live file could truncate it.
-- On Linux, hodd omits extended attributes. A privileged restore can strip
-  ACLs and file capabilities even when file contents match. Removing SELinux
-  labels may also fail. Reapply security metadata from a trusted source.
+  Hodd records a cloud placeholder, or a file under a reparse tag it cannot
+  read, as an empty file. Restoring over the live file could truncate it.
+  Such entries, and directories recorded empty without being read, carry
+  `hodd.content_not_captured` in the snapshot, except in snapshots from older
+  versions. Restic then warns about an unrecognized generic attribute of that
+  name and suggests an upgrade. No upgrade helps, and the warning can come after
+  a file was overwritten. The backup's run log lists the entries.
+- Restic removes extended attributes that the snapshot does not list. On Linux,
+  older versions of hodd recorded none, so a privileged restore of such a
+  snapshot over live files can strip ACLs and file capabilities even when file
+  contents match. Reapply security metadata from a trusted source.
+- A warning that names `hodd.extended_attributes` means that restic cannot
+  restore some extended attributes as they were: a name is not UTF-8, a Windows
+  attribute has flags, or hodd could not read them all. The backup's run log
+  names them, and the snapshot holds what hodd read.
 - Check parent directories too. For a backup root of `C:\Data\Shares`, hodd
   supplies synthetic entries for `C` and `Data`. Restoring these can reset
   timestamps and, on Linux, set mode 0755 and ownership to the backup user.
@@ -329,7 +350,8 @@ A hodd backup does not take repository locks yet, so `restic forget --prune` mus
 backup does. Prune only inside the maintenance window, with rest-server stopped, after
 confirming no backup is still running. With `no-start-after` configured, hodd refuses to
 start when the allowance reported by `check-config --task-time-limit` would reach the
-window. Synchronous work in flight when `max-runtime` expires can outlast the allowance.
+window. Set the window in each backup host's local time. Convert the NAS timer
+schedule for each host, including seasonal clock changes. Synchronous work in flight when `max-runtime` expires can outlast the allowance.
 `restic check` verifies the repository.
 
 ## Upgrade

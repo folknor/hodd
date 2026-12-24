@@ -18,6 +18,12 @@ A suspended or unreachable client counts as an in-flight backup. The NAS cannot
 see it, and `no-start-after` does not stop it from resuming. If you cannot
 confirm that every backup process has exited, do not use `--apply`.
 
+Keep upload verification enabled. In rest-server 0.15.0 two uploads can both
+pass the existence check before either renames its file into place. Even with
+`--append-only`, the second rename can replace the first upload on Linux.
+With `--no-verify-upload`, the replacement can contain different bytes under
+the same hash.
+
 On a shared rest-server, require authentication and enable `--private-repos`
 alongside `--append-only`. Assign each host its own user and repository
 password. For example, user `db` can access `/db/` and its subdirectories.
@@ -76,6 +82,10 @@ counts and suspend automatic deletion if a client may be compromised. See
 
 ## Integrity checks
 
+Schedule regular previews with `--read-data`. Backups trust the index and can
+reuse damaged data without reading it, even when chunking a file again.
+Several snapshots can then depend on the same unreadable data.
+
 With `--apply`, the check before retention always reads and verifies every pack
 that the index names. When data is stored twice, restic's prune chooses which copy
 to keep without reading either. A damaged copy, or one forged by a client,
@@ -100,12 +110,28 @@ without `--read-data` under an earlier hodd takes longer after the upgrade.
 
 `--restic` selects an executable when restic is outside the account's PATH.
 
+Restic writes temporary packs during prune. If the NAS has little temporary
+space, set `Environment=TMPDIR=/path/to/scratch` under `[Service]` in a systemd
+drop-in. Choose a writable directory with enough space outside the repository.
+Hodd passes only `PATH` and `TMPDIR` to restic.
+
 ## If maintenance fails
 
 Suspend the timer and keep writers offline. Save the diagnostics, check the
 NAS mount, disk health and I/O logs, and resolve storage faults first. Preserve
 a complete offline copy of the repository before changing anything. Work on
 a separate writable copy.
+
+### Restic reports a repository lock
+
+A power loss or forced termination can leave a lock that blocks every later
+check. Inspect the lock with `restic -r /path/to/working-copy list locks` and
+`restic -r /path/to/working-copy --no-lock cat lock ID`. Check the hostname, user and PID
+against the processes and service logs on the owning host. Confirm that the
+process has exited and all clients are idle, including suspended hosts.
+If the holder cannot be accounted for, keep maintenance suspended. Once
+confirmed, run `restic -r /path/to/working-copy unlock` to remove stale locks
+and repeat the check.
 
 ### A known password stops working
 
@@ -135,6 +161,13 @@ suggestions on the working copy first:
 ```sh
 restic -r /path/to/working-copy repair snapshots --dry-run
 ```
+
+Restic commands that write replacement snapshots (`repair snapshots`, `tag`,
+`rewrite` and `copy`) drop hodd's error counts. Hodd treats completeness as
+unknown and may read every file again on the next backup. An unfinished run
+with only a rewritten snapshot stays in `unresolved_runs`. If you delete its
+last snapshot or remove its last `hodd-run` tag before the next run, hodd
+records the run as `not` once it gets a complete listing.
 
 Even without `--forget`, an actual snapshot repair can delete a snapshot
 whose root tree cannot be loaded. `repair packs` can delete packs after a
@@ -178,6 +211,8 @@ The optional [drop-in](../systemd/extra-repositories.conf) extends the main
 service's `/srv/restic/repo` with `/srv/restic/repo-2` through `/srv/restic/repo-5`.
 Install a separate root-owned password file with mode 0600 for each additional
 repository, from `/etc/hodd/repo-2-password` through `/etc/hodd/repo-5-password`.
+For fewer repositories, remove each unused path from `RequiresMountsFor` and
+delete its `LoadCredential` and `ExecStart` lines before installation.
 To add more, include each path in `RequiresMountsFor` and repeat the
 `LoadCredential` and `ExecStart` pair with a unique credential name. Match the
 name after `%d/` to the name before the colon in `LoadCredential`. Each command
@@ -209,6 +244,9 @@ sudo systemctl daemon-reload
 sudo systemctl start hodd-maintenance.service
 sudo journalctl -u hodd-maintenance.service
 ```
+
+Convert the NAS timer window to each backup host's system time zone for
+`no-start-after`. Allow for dates when daylight saving offsets differ.
 
 To apply maintenance on the timer, first arrange for all backup clients to
 finish prior runs and bar new starts for the whole window. The timer does not
