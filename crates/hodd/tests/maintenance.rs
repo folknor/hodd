@@ -7,7 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
-use hodd_repo::FileType;
+use hodd_repo::backends::LocalBackend;
+use hodd_repo::repofile::{Metadata, Node, NodeType};
+use hodd_repo::{
+    BackupDiagnostics, BackupOptions, Credentials, ErrorKind, FileType, IndexLengthMismatch,
+    ReadSource, ReadSourceEntry, ReadSourceError, Repository, RepositoryOptions, RusticError,
+    SnapshotOptions, SourceStage, TreeId,
+};
 use hodd_test_fixture::{
     TestDir,
     interop::{self, Restic},
@@ -31,9 +37,13 @@ fn maintain(repo: &Path, password: &Path, options: &[&str]) -> Result<Output> {
             "0",
             "--keep-weekly",
             "0",
-            "--keep-monthly",
-            "0",
         ])
+        .args(
+            (!options.contains(&"--keep-monthly"))
+                .then_some(["--keep-monthly", "0"])
+                .into_iter()
+                .flatten(),
+        )
         .args(options)
         .output()?)
 }
@@ -164,13 +174,121 @@ fn maintenance_reports_retention_without_applying_it() -> Result<()> {
     let count_only = String::from_utf8(count_only.stdout)?;
     assert!(count_only.contains("remove 2 snapshots"), "{count_only}");
 
-    let report = require_success(maintain(&repo, &password, &[])?)?;
-    assert!(report.contains("all snapshots within 30d"), "{report}");
-    assert!(report.contains("remove 1 snapshots"), "{report}");
-    let report = require_success(maintain(&repo, &password, &["--keep-within", "3m7d"])?)?;
-    assert!(report.contains("all snapshots within 3m7d"), "{report}");
-    assert!(!report.contains("remove "), "{report}");
+    for (options, reason, count) in [
+        (&[][..], ": within 30d", "would remove 1 snapshots"),
+        (
+            &["--keep-within", "3m7d"][..],
+            ": within 3m7d",
+            "would remove 0 snapshots",
+        ),
+    ] {
+        let output = maintain(&repo, &password, options)?;
+        let report = String::from_utf8(output.stderr.clone())?;
+        let _ = require_success(output)?;
+        assert!(report.contains(reason), "{report}");
+        assert!(report.contains(count), "{report}");
+    }
     assert_eq!(snapshot_ids(&restic)?, all);
+    Ok(())
+}
+
+/// One directory, and an entry that cannot be read if the backup is to be partial.
+struct Source {
+    root: [PathBuf; 1],
+    partial: bool,
+}
+
+impl ReadSource for Source {
+    type Open = std::io::Empty;
+    type Iter = std::vec::IntoIter<Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
+
+    fn roots(&self) -> &[PathBuf] {
+        &self.root
+    }
+
+    fn entries(&self) -> Self::Iter {
+        let [root] = &self.root;
+        let name = root.file_name().unwrap_or_default();
+        let mut entries = vec![Ok(ReadSourceEntry {
+            path: root.clone(),
+            node: Node::new_node(name, NodeType::Dir, Metadata::default()),
+            open: None,
+        })];
+        if self.partial {
+            entries.push(Err(ReadSourceError {
+                path: root.join("locked"),
+                error: RusticError::new(ErrorKind::InputOutput, "locked"),
+            }));
+        }
+        entries.into_iter()
+    }
+}
+
+struct IgnoreDiagnostics;
+
+impl BackupDiagnostics for IgnoreDiagnostics {
+    fn source_error(&self, _: &Path, _: SourceStage, _: &str) {}
+    fn file_size_changed(&self, _: &Path, _: u64, _: u64) {}
+    fn index_length_mismatch(&self, _: &Path, _: &IndexLengthMismatch) {}
+    fn parent_tree_undecodable(&self, _: &Path, _: TreeId, _: &str) {}
+}
+
+/// The rules themselves have unit tests. This proves them on the plan that restic gives.
+#[test]
+fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<()> {
+    let dir = TestDir::new()?;
+    let repo = dir.path().join("repo");
+    let password = dir.path().join("password");
+    fs::write(&password, "maintenance-test-password\n")?;
+    let restic = Restic::new(&repo, &password)?;
+    restic.run(&["init"])?;
+
+    let mut ids = Vec::new();
+    for (time, partial) in [
+        ("2025-01-10T00:00:00+00:00[UTC]", false),
+        ("2025-01-20T00:00:00+00:00[UTC]", false),
+        ("2025-01-30T00:00:00+00:00[UTC]", true),
+        ("2025-03-05T00:00:00+00:00[UTC]", false),
+        ("2025-03-10T00:00:00+00:00[UTC]", true),
+        ("2025-03-20T00:00:00+00:00[UTC]", true),
+        ("2026-01-10T00:00:00+00:00[UTC]", true),
+    ] {
+        let mut snapshot = SnapshotOptions::default()
+            .host("primary".to_owned())
+            .add_tags(MAINTENANCE_TAG)?
+            .add_tags(&format!("{MAINTENANCE_TAG}-run=test"))?
+            .to_snapshot()?;
+        snapshot.time = time.parse()?;
+        let backend = std::sync::Arc::new(LocalBackend::new(&repo));
+        let saved = Repository::new(&RepositoryOptions::default(), backend)
+            .open(&Credentials::password("maintenance-test-password"))?
+            .to_indexed_ids()?
+            .archive(
+                &BackupOptions::default(),
+                None,
+                &Source {
+                    root: [PathBuf::from("/data")],
+                    partial,
+                },
+                snapshot,
+                &IgnoreDiagnostics,
+            )?;
+        ids.push(saved.id.to_hex().as_str().to_owned());
+    }
+    let expect = |kept: &[usize]| -> Result<()> {
+        let mut kept: Vec<String> = kept.iter().map(|&i| ids[i].clone()).collect();
+        kept.sort_unstable();
+        assert_eq!(snapshot_ids(&restic)?, kept);
+        Ok(())
+    };
+
+    // January and March 2025 ended partial and keep their last complete backup as well.
+    let months = &["--keep-monthly", "3", "--apply"];
+    let _ = require_success(maintain(&repo, &password, months)?)?;
+    expect(&[1, 2, 3, 5, 6])?;
+    // Without the months, only the last complete backup of all stays beside the newest.
+    let _ = require_success(maintain(&repo, &password, &["--apply"])?)?;
+    expect(&[3, 6])?;
     Ok(())
 }
 
@@ -315,25 +433,32 @@ fn maintenance_reads_data_before_every_apply() -> Result<()> {
     let password = dir.path().join("password");
     let fake = dir.path().join("restic");
     let log = dir.path().join("log");
-    fs::create_dir(&repo)?;
-    fs::write(&password, "unused")?;
+    fs::write(&password, "maintenance-test-password\n")?;
+    Restic::new(&repo, &password)?.run(&["init"])?;
     // $6 is the action, after --no-cache, --repo and --password-file with their values.
+    // The empty output of forget is what restic gives for a repository without snapshots.
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
+            "#!/bin/sh\ncase \"$*\" in\n*--read-data*) echo \"$6 read\" ;;\n*--dry-run*) echo \"$6 preview\" ;;\n*) echo \"$6\" ;;\nesac >> '{}'\n",
             log.display()
         ),
     )?;
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
 
     for (options, expected) in [
-        (&[][..], "check\nforget\nprune\n"),
-        (&["--read-data"][..], "check read\nforget\nprune\n"),
-        (&["--apply"][..], "check read\nforget\nprune\ncheck\n"),
+        (&[][..], "check\nforget preview\nprune preview\n"),
+        (
+            &["--read-data"][..],
+            "check read\nforget preview\nprune preview\n",
+        ),
+        (
+            &["--apply"][..],
+            "check read\nforget preview\nprune\ncheck\n",
+        ),
         (
             &["--apply", "--read-data"][..],
-            "check read\nforget\nprune\ncheck read\n",
+            "check read\nforget preview\nprune\ncheck read\n",
         ),
     ] {
         fs::write(&log, "")?;

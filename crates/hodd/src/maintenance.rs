@@ -4,14 +4,20 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args as ClapArgs;
 
 use hodd_repo::backends::LocalBackend;
 
+use crate::config::PasswordFormat;
+use crate::repo::RepoTarget;
 use crate::{exit::Exit, protocol::tags::HODD_TAG};
+use retention::Period;
+
+mod retention;
 
 /// How long a temporary file must have gone unwritten to count as left by a killed upload.
 const LEFTOVER_AGE: Duration = Duration::from_hours(24);
@@ -112,39 +118,7 @@ pub fn run(args: &Args) -> Result<Exit> {
     // Before prune, which needs room for the packs it writes.
     leftover_uploads(&args.repository, args.apply);
 
-    // One policy for complete and partial snapshots, on purpose. Restic cannot tell them
-    // apart (it does not know hodd's error counts), so sparing the complete one of a period
-    // would mean that hodd picks what to delete, and that the repository grows by a second
-    // copy per period. The docs say what a partial snapshot can displace.
-    let keep_last = args.keep_last.to_string();
-    let keep_daily = args.keep_daily.to_string();
-    let keep_weekly = args.keep_weekly.to_string();
-    let keep_monthly = args.keep_monthly.to_string();
-    let keep_yearly = args.keep_yearly.to_string();
-    restic(
-        args,
-        "forget",
-        [
-            "--tag",
-            HODD_TAG,
-            "--group-by",
-            "host,paths",
-            "--keep-within",
-            &args.keep_within,
-            "--keep-last",
-            &keep_last,
-            "--keep-daily",
-            &keep_daily,
-            "--keep-weekly",
-            &keep_weekly,
-            "--keep-monthly",
-            &keep_monthly,
-            "--keep-yearly",
-            &keep_yearly,
-        ],
-        !args.apply,
-    )
-    .context("snapshot retention")?;
+    retain(args).context("snapshot retention")?;
 
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
@@ -154,6 +128,98 @@ pub fn run(args: &Args) -> Result<Exit> {
     }
 
     Ok(Exit::Ok)
+}
+
+/// Deletes the snapshots that restic's policy removes, without those that [`retention`]
+/// spares. Reports every decision, and without `--apply` does no more than that.
+fn retain(args: &Args) -> Result<()> {
+    let periods = [
+        ("--keep-daily", args.keep_daily, Period::Day),
+        ("--keep-weekly", args.keep_weekly, Period::Week),
+        ("--keep-monthly", args.keep_monthly, Period::Month),
+        ("--keep-yearly", args.keep_yearly, Period::Year),
+    ];
+    let mut options = vec![
+        "--json".to_owned(),
+        "--tag".to_owned(),
+        HODD_TAG.to_owned(),
+        "--group-by=host,paths".to_owned(),
+        format!("--keep-within={}", args.keep_within),
+        format!("--keep-last={}", args.keep_last),
+    ];
+    options.extend(
+        periods
+            .iter()
+            .map(|(option, count, _)| format!("{option}={count}")),
+    );
+    let mut command = restic_command(args, "forget", options.iter().map(String::as_str), true);
+    let output = command
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("run restic forget ({})", args.restic.display()))?;
+    ensure!(
+        output.status.success(),
+        "restic forget exited with {}",
+        output.status
+    );
+
+    let password = crate::password::load(&args.password_file, PasswordFormat::Plain)?;
+    let repo = crate::repo::open_typed(
+        &RepoTarget::Local(args.repository.clone()),
+        &hodd_repo::Credentials::password(&*password),
+        None,
+        Arc::new(hodd_repo::log_read_warning),
+        None,
+    )
+    .map_err(|err| anyhow!(err.into_report().1))?;
+    let listing = repo
+        .get_all_snapshots()
+        .map_err(|err| anyhow!(err.display_log()))?;
+    let selected: Vec<Period> = periods
+        .iter()
+        .filter(|(_, count, _)| *count > 0)
+        .map(|&(_, _, period)| period)
+        .collect();
+    let plan = retention::plan(&output.stdout, &listing, &selected)?;
+
+    let mut remove = Vec::new();
+    for decisions in plan.iter().map(|group| &group.decisions) {
+        if let Some(newest) = decisions.last() {
+            log::info!(
+                "Snapshots of host {:?}, paths {}",
+                newest.snapshot.hostname,
+                newest.snapshot.paths
+            );
+        }
+        for decision in decisions {
+            let (id, time) = (decision.id(), decision.snapshot.time.timestamp());
+            let quality = decision.quality();
+            if decision.reasons.is_empty() {
+                log::info!("remove {id} {time} ({quality})");
+                remove.push(id);
+            } else {
+                let reasons = decision.reasons.join(", ");
+                log::info!("keep   {id} {time} ({quality}): {reasons}");
+            }
+        }
+    }
+    log::info!(
+        "Retention {} {} snapshots",
+        if args.apply {
+            "removes"
+        } else {
+            "would remove"
+        },
+        remove.len()
+    );
+    if args.apply {
+        // Restic applies no policy to named snapshots. The batches keep the command line
+        // within the system's limit.
+        for ids in remove.chunks(1000) {
+            restic(args, "forget", ids.iter().map(String::as_str), false)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reports the temporary files that killed uploads left in the repository, and with `apply`
@@ -194,6 +260,19 @@ fn restic<'a>(
     options: impl IntoIterator<Item = &'a str>,
     dry_run: bool,
 ) -> Result<()> {
+    let status = restic_command(args, action, options, dry_run)
+        .status()
+        .with_context(|| format!("run restic {action} ({})", args.restic.display()))?;
+    ensure!(status.success(), "restic {action} exited with {status}");
+    Ok(())
+}
+
+fn restic_command<'a>(
+    args: &Args,
+    action: &str,
+    options: impl IntoIterator<Item = &'a str>,
+    dry_run: bool,
+) -> Command {
     let mut repository = OsString::from("local:");
     repository.push(&args.repository);
     let mut command = Command::new(&args.restic);
@@ -201,7 +280,7 @@ fn restic<'a>(
     if let Some(tmpdir) = std::env::var_os("TMPDIR") {
         command.env("TMPDIR", tmpdir);
     }
-    let status = command
+    command
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .arg("--no-cache")
         .arg("--repo")
@@ -211,9 +290,6 @@ fn restic<'a>(
         .arg(action)
         .args(options)
         .args(dry_run.then_some("--dry-run"))
-        .stdin(Stdio::null())
-        .status()
-        .with_context(|| format!("run restic {action} ({})", Path::display(&args.restic)))?;
-    ensure!(status.success(), "restic {action} exited with {status}");
-    Ok(())
+        .stdin(Stdio::null());
+    command
 }

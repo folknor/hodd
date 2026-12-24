@@ -79,18 +79,34 @@ calculation. The defaults also keep the latest 7 snapshots, 14 daily, 8 weekly
 and 12 monthly snapshots. A snapshot matching any rule survives. Use
 `--keep-last`, `--keep-daily`,
 `--keep-weekly`, `--keep-monthly` and `--keep-yearly` to set counts. Zero disables
-a period, except `--keep-last` must be at least one. A partial snapshot counts
-toward retention like any other snapshot tagged `hodd`. Untagged snapshots and
+a period, except `--keep-last` must be at least one. Untagged snapshots and
 snapshots tagged only by other tools are outside the retention policy. Prune
 reclaims unused storage across the repository and accounts for all remaining
 snapshots.
 
-Each period keeps its newest snapshot. If that one is partial, a complete one from
-the same day, week or month can be forgotten, and with it the last good copy of a file
-the partial one lacks. Partial snapshots also use up `--keep-last`. A longer
-`--keep-within` keeps both as long as they are inside it. A higher `--keep-monthly`
-keeps more months, but still one snapshot for each. `hodd snapshots` shows the error
-count of each snapshot.
+Restic applies this policy without knowing which snapshots are partial. Hodd then
+keeps some of the snapshots that restic would forget, so that a partial snapshot
+does not push out a complete one:
+
+- the last complete snapshot of each host and path group, however many partial ones
+  follow it
+- the last complete snapshot of each day, week, month and year that the counts keep
+
+Partial snapshots still use up `--keep-last` and the counts, so a period with only
+partial snapshots can push the oldest period out. The report names each snapshot of
+the policy, whether it is complete, and why it is kept.
+
+Hodd goes by what the snapshot itself shows. A snapshot counts as partial if it records
+source errors, trees that could not be repaired or a failed manifest hook. For some
+snapshots nothing on the NAS shows whether they are complete: backups with artifact
+checks, whose result only the backup host has, snapshots that restic rewrote, and
+snapshots made with restic. If the newest of these is newer than the last complete
+snapshot, or there is no complete one, hodd keeps it too, for the group and for each
+period. Older ones of this kind can be forgotten, even if the newest one turns out to be
+bad.
+
+If restic's plan does not name the same snapshots that hodd finds, or gives no snapshot of
+a group the reason hodd expects for a period, the step fails before anything is forgotten.
 
 The time window is mandatory. Set `--keep-within` to a positive restic duration
 such as `30d` (default) or `1m7d` (one month and seven days). Units are years
@@ -174,11 +190,34 @@ Hodd passes only `PATH` and `TMPDIR` to restic.
 
 ## If maintenance fails
 
-Suspend the timer and keep writers offline. The unit starts rest-server again after a
-failure too, so stop it by hand. Save the diagnostics, check the
-NAS mount, disk health and I/O logs, and resolve storage faults first. Preserve
-a complete offline copy of the repository before changing anything. Work on
-a separate writable copy.
+The systemd unit starts rest-server again after a failure, as it does after success.
+This is on purpose: otherwise every backup would fail until someone noticed. It also means
+that backups go on writing to a repository that may be damaged. A backup can succeed and
+still depend on damaged data that it reused, so do not take a new backup as proof that
+the repository is good. After a run by hand, the server stays stopped until you start it.
+
+When you find a failed run:
+
+1. Suspend the timer with `sudo systemctl disable --now hodd-maintenance.timer`.
+2. Read `journalctl -u hodd-maintenance.service`. It shows which repository and which step
+   failed. Save the output. Commands before the failed one have done their work, and those
+   after it did not run. In the failed repository no snapshot was forgotten if the first
+   check or the retention plan failed. After a later failure, some may be gone.
+3. If you can tell that the repository is not the cause, for example because the time limit
+   was too short and the journal shows no errors, correct the cause and enable the timer
+   again. The server can keep running, and the next run starts with a check. If a lock is
+   left, see [below](#restic-reports-a-repository-lock).
+4. Otherwise stop the server with `sudo systemctl stop rest-server.service`, and name
+   `rest-server.socket` too if you use it. Every repository on this server is then
+   offline. Bar new backups on the hosts and confirm that running ones have ended,
+   suspended hosts included. Check the NAS mount, disk health and I/O logs, and resolve
+   storage faults first.
+5. Preserve a complete offline copy of the repository as it is now, with the backups made
+   since the failure, before changing anything. They may hold the only copy of newer files,
+   so do not simply return to an older copy. Work on a separate writable copy.
+
+Start the server again when the repository passes a check. Enable the timer after
+reviewing a preview.
 
 ### Restic reports a repository lock
 
