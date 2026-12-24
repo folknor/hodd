@@ -99,8 +99,7 @@ Open laterals:
   `platform.rs` as BUG-204 (`bugs.md`), DEF-053 and DEF-214 (`bugs-defect.md`) say.
   DES-006 (`design.md`) counts `ErrorKind` variants that include `ExternalCommand` and
   `Other`, which no longer exist, and omits that `listed_result` also matches
-  `FILE_TOO_LARGE`. DES-062 (`design.md`) says `windows-vss.ps1` runs the hodd-vss
-  `windows` test binary twice; it runs it once and then the ignored library tests.
+  `FILE_TOO_LARGE`.
   VER-031 and VER-044 (`verification.md`) record largely the same unproven mount
   crossing.
 - The swarm's session ledger (`data/replace-restic/ledger.md`, the orchestrator's file)
@@ -125,6 +124,31 @@ Open laterals:
 - `brokkr test` always includes ignored tests and limits each to 20 s, so a filter that
   matches `rest_transfer_speed` (`rest.rs`, a measurement run by hand) fails on the time
   limit.
+- Further stale statements in the notes files, found by swarm work. `design.md`: DES-047
+  names `Settled { commit, ending, partial }` (`settle` now returns the worker's result),
+  and its proposed `Committed { snapshot, quality }` cannot express a run that committed
+  and is not judged yet, now a normal journal state; DES-048 has `run_worker` interpret
+  the result, which `Run::judge` now does; DES-052 and DES-059 say `register-task.ps1`
+  gets the event source from `check-config --event-source` (it reads `check-config
+  --json`); DES-061 says `sql-backup.ps1` requires SYSTEM to be sysadmin, and DEF-077
+  (`bugs-defect.md`) speaks of a SYSTEM-must-be-sysadmin path (the hook says no sysadmin
+  is needed). BUG-058 (`bugs.md`) names `layout::sync_dir` (now `durable::sync_dir`).
+  OWN-011 (`pinky.md`) says README states that Linux backups record no extended
+  attributes or ACLs, and it no longer does.
+- `crates/hodd-repo/README.md` ("Local storage and cache") ends the Windows limitations
+  with "not yet run on Windows", while the module doc of `durable.rs` says native Windows
+  CI exercises no-replace publication through the local backend. The sentence may mean
+  only the durability limitations.
+- The swarm's session ledger still lists as in flight or queued work that it also records
+  as landed, in its "In flight" and "Still editing" sentences and the accountant 1 queue.
+- The swarm's scout report directory (`data/replace-restic/swarm/`) holds agents' working
+  files (`edit_lat032*.py`, `spar-prompt-LAT-032*.md`) that no accounting step deletes.
+  Agents also share one scratchpad, where one overwrote a `churn.py` that was possibly
+  another's.
+- For the kvakk project, not hodd, and not filed in bz: the `script_check` in its
+  `brokkr.toml` that runs `reporters/windows/test/compat.ps1` calls
+  `/opt/microsoft/powershell/7/pwsh`, which does not exist on this host, so its
+  `brokkr check` would be expected to fail here. Read, not run.
 
 ## Later
 
@@ -165,12 +189,5 @@ Open laterals:
 - Daily full `COPY_ONLY` SQL backups vs. differentials, given the uplink.
 - wbadmin target volume on each DC.
 - When should the NAS maintenance window run?
-- Should maintenance keep a second snapshot of a day, week or month whose newest one is
-  partial, so that a complete one is not forgotten for it? It costs up to one more copy per
-  period. hodd would have to read its own error counts, take restic's dry-run plan and
-  delete by id. It also needs a rule for snapshots whose completeness is unknown (rewritten
-  by restic, or with artifact checks). Today a partial snapshot counts like any other.
-- Should the last complete snapshot of a host survive any number of later partial ones? The
-  count and calendar rules can forget it today.
 - Should we keep `hodd init` or create repositories only with restic from a
   dedicated administration host?

@@ -24,28 +24,33 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
-## VER-212 - The Windows checks may no longer run on NTFS
+## VER-216 - Nothing about cloud files has been run on Windows
 
-GitHub was reported to announce (actions/runner-images issue 15315, which covers `windows-2022`) that the
-hosted images' D: drive becomes ReFS from November 30, 2026; check that first, since no run shows it and
-nothing prints the file system. The checkout, `target/` and `windows-logs/` are on D:, `windows-e2e.ps1` takes
-its log directory there, and the hodd-vss tests put fixtures beside the test executable or in
-`CARGO_TARGET_TMPDIR`. Only the steps of `windows.yml` that set `HODD_TEST_SCRATCH` use C:. hodd's real sources
-are NTFS. A first step is to print the file system of the volumes in use, then move those fixtures to C:.
-(swarm work on CI)
+Unproven: that a downloaded file has no recall attribute as hodd sees it, that a read from the no-follow handle
+returns the whole content, and that both hold on a shadow copy, with and without the cloud filter attached. No test
+fixture creates a cloud file. The rule rests on Microsoft's "Handling placeholders" page and on attribute values
+reported by others. (swarm work on cloud files)
 
-## VER-213 - The ISO readback test tests nothing on the Linux runner
+## VER-217 - Nothing runs hodd against a rest-server that requires a login
 
-`linux.yml` installs no xorriso, and the `ubuntu-24.04` image inventory was not found to list it, so
-`iso_reads_back_real_media_before_publication` (`crates/hodd/src/iso.rs`) prints a SKIP line and passes.
-Installing the package in the workflow would run it. (swarm work on CI)
+Every test and script that starts rest-server passes `--no-auth`; the login header is covered only by unit tests
+with a scripted server. That goes for credentials in the URL and for `http-user` with `http-password-file`. (swarm
+work on the HTTP password)
+
+## VER-218 - No test covers the unrepaired-trees tag
+
+No test was found that the archiver adds or removes `hodd-unrepaired-trees`, or that
+`supervisor::reconciled_entry` keeps a run partial because of it. Config relies on the archiver owning that tag
+when it ignores a configured one. (swarm work on the HTTP password and tags)
 
 ## VER-214 - The Linux workflow and the new Windows workflow steps have never run
 
-`linux.yml`, and in `windows.yml` the source identity step, the greeting check and the ignored walker tests
-with 8.3 names turned on for C:, were written without a run on GitHub. A first run has to show that the
-identity script works under Git Bash, that C: then makes short names, and that the suite passes on
-`ubuntu-24.04` with `--all-features` and one test at a time. It is also the first run of the Windows code and
+`linux.yml`, and in `windows.yml` the source identity step, the greeting check, the file system check and the
+ignored walker tests with 8.3 names turned on for the scratch volume, were written without a run on GitHub. A
+first run has to show that the identity script works under Git Bash, that C: is NTFS and then makes short
+names, that xorriso installs and the ISO readback test passes with it, and that the suite passes on
+`ubuntu-24.04` with `--all-features` and one test at a time. It also prints the file system of the checkout
+volume, which no log shows so far. It is also the first run of the Windows code and
 of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outside the workflows. (swarm work
 on CI)
 

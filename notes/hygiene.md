@@ -25,11 +25,12 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-209 - The struct that writes a tree node is named like the read side
+## HYG-210 - The backup-write warning lint misses two files on the write path
 
-`repo/backend/node.rs` writes a `Node` through `StoredNode`, while `StoredTree` (`repo/blob/tree.rs`) is the
-type trees are read through, so the shared prefix suggests a pair that does not exist. A rename of the
-write-side struct was intended and dropped. (swarm work on tree bytes)
+The `backup-write-warnings` textlint in `brokkr.toml` covers `crates/hodd-repo/src/backend/**` and other modules,
+but not `crates/hodd-repo/src/backends/local.rs` or `durable.rs`, both on the backup write path. `durable.rs` calls
+`log::warn!`. Whether those calls should go to the warning sink was not established. (swarm work on leftover
+uploads)
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 

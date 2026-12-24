@@ -1346,33 +1346,6 @@ failure on the second to exercise `Remove-OwnPartial`; treat Express as a known 
 rather than an implicit proof of the compression path. Reach: `windows-sql.ps1`,
 `windows-e2e.ps1` branching. (windows-scripts)
 
-## DES-062 - The e2e script selects Rust tests by string filter
-
-`windows-e2e.ps1` ends by running `cargo test -p hodd-repo --lib <filter>` for
-`atomic_file_tests`, `backend::cache::tests` and `backend::layout::tests`, labelled "NTFS";
-`windows-vss.ps1` runs `cargo test -p hodd-vss --test windows -- --ignored` twice. The three
-hodd-repo filters are not `#[ignore]`d, so the "Native workspace tests" step (`cargo test
---workspace --all-features`) already ran them on the same runner and NTFS volume; the rerun proves
-nothing new and costs a debug build of hodd-repo's test binary. A module path filter matching zero
-tests makes `cargo test` exit 0, so renaming or moving `backend::cache::tests` keeps the case
-passing with no tests run, and module paths in a PowerShell string are invisible to a Rust
-refactor. The e2e script, nominally a black-box test of `hodd.exe`, depends on a Rust toolchain
-and source tree; the SQL job (which has neither built) is where that would break, and it avoids
-it only by branch. Right shape: drop the hodd-repo reruns from e2e; tests that truly need a
-particular volume or privilege get `#[ignore = "needs ..."]` and run from the workflow step
-explicitly, as `windows-vss.ps1` does, with `--exact` names or by test binary rather than
-substring module path, asserting a nonzero test count. Reach: `windows-e2e.ps1`,
-`.github/workflows/windows.yml`. (windows-scripts)
-
-The 2026-12-13 verification hunt adds, from two scopes. Windows-scripts: `notes/todo.md` counts
-"the NTFS atomic write tests" as proven by this loop; the rerun uses a different feature set from
-the workspace run (no `--all-features`), so it triggers a fresh debug compile of `hodd-repo` and
-its dependents, and it sits inside the `if (-not $Sql)` e2e block where nothing about the e2e state
-(repository, cache, elevation) matters to these unit tests. Proposed: delete the loop; the
-workspace step covers it. Binary-control: running `cargo test -p hodd-repo` inside the elevated e2e
-step rebuilds the test profile in the middle of e2e and belongs to another scope's step.
-(windows-scripts, binary-control)
-
 ## DES-063 - hodd snapshots is a listing command that exists as a probe and a cache driver
 
 The brief says listing is left to stock restic, yet `cli.rs` has `Snapshots`, the README's
