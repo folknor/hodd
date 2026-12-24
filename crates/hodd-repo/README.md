@@ -50,7 +50,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 - Synthetic directories above selected backup paths use mode 0755. Unix backups
   record the backup process's effective user and group IDs for these directories so
-  stock restic can restore them where UID and GID 0 are unmapped.
+  stock restic can restore them where UID and GID 0 are unmapped. They carry no user or
+  group name.
 
 - `Node::generic_attributes` carries restic's generic attributes, including Windows
   security descriptors and file attributes. Node comparisons include it between `meta`
@@ -313,9 +314,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   refuses a shard that is not a real directory. The config must be a regular file (or a
   link to one); a dangling link counts as no config, any other error is an error. The walk
   no longer uses `walkdir`.
-- On Unix a local write syncs its directory and each one above it up to the repository
-  root after the rename, and `create` syncs the new layout and the root's ancestors. So a
-  written file survives a power loss provided the repository root's own entry is durable,
+- On Unix a local write syncs its directory after the rename. Before a backend's first
+  write into a directory it checks the directory and syncs each one above it up to the
+  repository root, whoever created them. It repeats that only if the directory goes
+  missing. The cache remembers its checked shards the same way
+  (`backend::layout::PreparedDirs`). `create` syncs the new layout and the root's
+  ancestors. So a written file survives a power loss provided the repository root's own entry is durable,
   as it is after `create`. A local write no longer creates the
   repository root, only a missing type or shard directory. On Windows the local backend
   and the cache publish with a rename issued on a write-through handle reopened from the
@@ -351,9 +355,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   symbolic links and never removing a link). It does not coordinate with writers: one
   idle on its temporary file that long loses that cache fill. This is eviction of
   unpublished temporaries, distinct from the rule above that a failed check never deletes
-  a cache entry. Temporary files of killed writers in a local repository are not removed
-  by hodd. Cache writes create the type folder then use the same shard check as the local
-  backend, so they reject shard links and uppercase shard spellings that strict listing
+  a cache entry. A backup never removes temporary files from a repository.
+  `LocalBackend::leftover_uploads` finds those that killed hodd, restic and rest-server
+  uploads left, and `hodd maintenance --apply` deletes them in its offline window.
+  Cache writes create the type folder then use the same shard check as the local backend, so they reject shard links and uppercase shard spellings that strict listing
   rejects. Cache purges attempt every file removal and return the collected failures after
   the pass, so one undeletable cache file does not prevent later evictions. Atomic cache
   temp-file writing and stale-temp recognition share the same infix and id-hex length;

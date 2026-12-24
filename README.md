@@ -7,7 +7,7 @@ for restore.
 It is built for Windows: VSS shadow copies and writers, Windows ACLs and extended
 attributes, a SQL Server hook, a scheduled task. It also runs on Linux, which is where it
 is developed and tested, but there it reads live files (no snapshots), records mode,
-owner, times and extended attributes (ACLs and file capabilities included), and relies on
+owner (ids and names), times and extended attributes (ACLs and file capabilities included), and relies on
 the host for scheduling.
 
 Alternate data streams on NTFS are not backed up. A run warns about each entry that has
@@ -109,9 +109,13 @@ fails under
 skips `after-success` hooks, and does not advance `status --max-age` freshness. Such a
 snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run checked artifacts
 carries `hodd-artifact-checks`: if that run ended before reporting the checks, the next
-run looks for the snapshot on the same backup host and records a match as `partial`,
-since the checks were never reported.
-The next run looks up any unfinished run this way, by its `hodd-run` tag. If the listing
+run looks for the snapshot and records a match as `partial`, since the checks were never
+reported.
+A run that committed but ended before its result was known has a null `quality` in its
+status. The next run looks up the snapshot it recorded and judges it `complete` or
+`partial`. If that snapshot is gone, the run stays without a quality.
+The next run looks up any other unfinished run on the same backup host, by its `hodd-run`
+tag. If the listing
 is incomplete, several snapshots carry the tag, or only copies rewritten by restic
 (`tag`, `rewrite`, `repair snapshots`) are left, the run stays under `unresolved_runs`:
 those commands drop hodd's error counts, so a copy cannot show whether the backup was
@@ -120,7 +124,8 @@ backup builds only on the exact snapshot the journal recorded, so after such a r
 next backup may read every file again.
 Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
 your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
-and any `hodd-run=` tag there.
+and any `hodd-run=` tag there. hodd itself sets `hodd-unrepaired-trees` on a snapshot with
+trees it could not repair; listed in `[backup] tags` it is ignored, and `check-config` warns.
 
 ## Set up
 
@@ -133,8 +138,22 @@ and `--private-repos`. Give each backup host its own HTTP user and unique
 repository password. The first URL path component must match the HTTP user
 (`db` for `/db/`). Different paths alone let other clients read and add
 repository files. The examples omit HTTP credentials. For Basic authentication
-use `rest:https://db:HTTP_PASSWORD@nas.example.ts.net:8000/db/` in the protected
-config and protect the restore credentials too.
+add these two keys under `[repository]`, then store the password with
+`hodd password set --http`:
+
+```toml
+http-user = "db"
+http-password-file = 'C:\ProgramData\hodd\http-password.dpapi'
+```
+
+`password-format` applies to both password files. Credentials in the URL
+(`rest:https://db:HTTP_PASSWORD@nas.example.ts.net:8000/db/`) still work, but the
+password is then plain text in the config, and `check-config` warns about it. To move it
+out, first remove `db:HTTP_PASSWORD@` from the URL and add the two keys, since hodd refuses
+a config with both, then store the password with percent-encoding decoded. Backups fail
+until it is stored. A password with surrounding whitespace, a leading BOM or a line break
+cannot be stored this way: change it first. A hodd from before these keys refuses to back
+up with them, and its `snapshots` ignores them.
 
 Elevated pwsh:
 
@@ -164,10 +183,10 @@ Repository write verification is on when the stored repository config omits
 applicable, and checks it matches the original bytes.
 
 Keep a copy of the repository password off the server. Without it the backups cannot be
-read. `password set` refuses an empty password, surrounding whitespace and a leading UTF-8
-BOM, so the password you typed is the one the repository uses. To restore with restic, put
-that exact password in a UTF-8 file and pass it with `--password-file`. On Windows, create
-the password file's directory and the status file's directory beforehand if a file hodd
+read. `password set` reads one line. It refuses an empty password, surrounding whitespace
+and a leading UTF-8 BOM, so the password you typed is the one hodd uses.
+To restore with restic, put that exact password in a UTF-8 file and pass it with
+`--password-file`, and protect the HTTP password there too. On Windows, create the password file's directory and the status file's directory beforehand if a file hodd
 writes there must survive a crash right after it is written: hodd creates a missing
 directory but cannot make that creation durable.
 
@@ -208,7 +227,7 @@ The configured repository's identity is unverified by `status`. If the repositor
 setting changes while the status location stays the same, a recent success from the
 old repository can still yield exit 0, even after a backup fails the binding check.
 `snapshots` reads the repository and password settings and lists snapshots
-with caching disabled. `password set` reads the password settings and checks the file
+with caching disabled. `password set` reads the password settings and checks the files
 against the state layout. These commands still require valid TOML and a supported config
 version, and can run while unrelated backup settings are under repair.
 
@@ -222,7 +241,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 |---|---|---|
 | 0 | `ok` | Complete backup, or a successful command; `status --max-age`: recorded success within the age limit |
 | 1 | `fatal` | Failed, nothing committed (or `commit` is `unknown`); any command error |
-| 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks |
+| 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks; or the worker ended after the commit without its result (`quality` in status is then null) |
 | 10 | `repository_missing` | The repository config is missing (its HEAD ended in HTTP 404, or a local repository has no `config`) |
 | 11 | `locked` | Another hodd run holds this state directory's run lock |
 | 12 | `wrong_password` | No key matches the password |
@@ -276,6 +295,9 @@ With stock restic, from any machine that can reach the repository:
 ```bash
 export RESTIC_REPOSITORY=rest:https://nas.example.ts.net:8000/db/
 export RESTIC_PASSWORD_FILE=~/db.pw
+# With HTTP credentials; restic ignores both if the URL holds a user name or password.
+export RESTIC_REST_USERNAME=db
+read -rs RESTIC_REST_PASSWORD && export RESTIC_REST_PASSWORD
 restic snapshots
 restic ls latest
 restic restore latest --target /restore --include '/C/Users/x/Documents'
@@ -296,11 +318,16 @@ precautions:
   `hodd.content_not_captured` in the snapshot, except in snapshots from older
   versions. Restic then warns about an unrecognized generic attribute of that
   name and suggests an upgrade. No upgrade helps, and the warning can come after
-  a file was overwritten. The backup's run log lists the entries.
+  a file was overwritten. The backup's run log lists the entries. Older versions
+  could also record fully downloaded cloud files as empty files, and cloud
+  folders as empty directories with everything beneath them missing.
 - Restic removes extended attributes that the snapshot does not list. On Linux,
   older versions of hodd recorded none, so a privileged restore of such a
   snapshot over live files can strip ACLs and file capabilities even when file
   contents match. Reapply security metadata from a trusted source.
+- Restic restores owners by numeric id. With `--ownership-by-name` it uses the
+  recorded names, and the ids where a snapshot has no name: older versions of
+  hodd recorded none, and a run warns about names it could not record.
 - A warning that names `hodd.extended_attributes` means that restic cannot
   restore some extended attributes as they were: a name is not UTF-8, a Windows
   attribute has flags, or hodd could not read them all. The backup's run log
@@ -356,7 +383,8 @@ A hodd backup does not take repository locks yet, so `restic forget --prune` mus
 backup does. Prune only inside the maintenance window, with rest-server stopped, after
 confirming no backup is still running. With `no-start-after` configured, hodd refuses to
 start when the allowance reported by `check-config --task-time-limit` would reach the
-window. Set the window in each backup host's local time. Convert the NAS timer
+window. The sample maintenance unit has a time limit to fit the window.
+Adjust both together. Set the window in each backup host's local time. Convert the NAS timer
 schedule for each host, including seasonal clock changes. Synchronous work in flight when `max-runtime` expires can outlast the allowance.
 `restic check` verifies the repository.
 

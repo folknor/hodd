@@ -25,20 +25,6 @@ too and say so. Sibling documents: `bugs.md`, `hygiene.md`, `hygiene-policy.md`,
    inline instead.
 ```
 
-## DEF-004 - Temporary files of killed writers accumulate in a local repository
-
-`AtomicFile` names its temporaries `<id>-tmp-<random>` beside the target. A killed writer
-leaves them behind; `remove_stale_cache_temps` cleans only the cache root, and in a local
-repository (`LocalBackend`) nothing ever removes them. hodd's listing ignores them and stock
-restic's backend layer skips names that are not ids, so restorability holds and no contract
-breaks. The hunter flags it as a smell: unbounded garbage of up to one pack size per kill in
-`data/`, relevant only to the local backend. (repo-storage)
-
-The earlier hygiene account (growth bounded only by the input) adds: the leftovers are left
-by design because restic shares the prefix, and nothing reports them; its proposal was a
-report-not-delete check for repository temporaries. (pipeline, operator, repocore, source,
-vss, storage, tooling)
-
 ## DEF-010 - Parent tree reads run inside the ordered_map input lock
 
 `Parent::process`, including parent tree reads from the backend, runs inside the
@@ -169,14 +155,15 @@ hard stop reports. Windows behaviour here is unproven (lint-checked only). (oper
 ## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 
 The scheduled backstop and outgrown-registration refusal cases in `windows-e2e.ps1` now pass on
-Windows CI. The quote and trailing-backslash branches of `Quote-WindowsCommandLineArgument` stay
+Windows CI. The quote and trailing-backslash branches of `ConvertTo-WindowsCommandLineArgument` stay
 unexercised, because registration resolves the config argument to a Windows file path first.
 (windows-scripts)
 
-## DEF-072 - The PowerShell 7.2 floor is declared but unproven
+## DEF-072 - The PowerShell 7.2 floor is unproven on Windows
 
-Every script and the SQL hook now declare `#Requires -Version 7.2`. CI runs 7.4, so 7.2 itself is
-never exercised; the smoke and e2e stderr redirections rely on 7.2 behaviour. (windows-scripts)
+`brokkr check` parses every script and runs the mock tests at 7.2 on Linux. On Windows only CI's newer
+release runs, so what needs Windows is never exercised at 7.2; the smoke and e2e stderr redirections
+rely on 7.2 behaviour. (windows-scripts)
 
 ## DEF-094 - Directories hodd creates on Windows are not made durable
 

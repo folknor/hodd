@@ -25,6 +25,12 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
+## HYG-209 - The struct that writes a tree node is named like the read side
+
+`repo/backend/node.rs` writes a `Node` through `StoredNode`, while `StoredTree` (`repo/blob/tree.rs`) is the
+type trees are read through, so the shared prefix suggests a pair that does not exist. A rename of the
+write-side struct was intended and dropped. (swarm work on tree bytes)
+
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
 Residue: run the updated lifecycle, server smoke and E2E scripts on Windows. The lifecycle
@@ -32,75 +38,52 @@ assertions now read the named `exit_codes` from `check-config --json`. Each sche
 names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)
 
-## HYG-048 - The PowerShell scripts have no shared module and no lint
+## HYG-048 - The PowerShell scripts share no module, and pins and bench names are restated
 
-`ps/smoke-compare.ps1` is the only shared code. Each script has its own case runner, PASS and
-FAIL format and native-call wrapper with different `$LASTEXITCODE` and stream handling; e2e
-dot-sources the compare module twice. The restic path mapping (`C:\x` to `/C/x`) is written
-five times (smoke uses `--iinclude`, sql `--include`, none handles UNC or verbatim), and the
-scheduled-task run-and-poll loop twice with its comment copied word for word and unrelated
-timeouts. Generators hand-write config TOML (e2e renders its base config and both variants from one
-function, lifecycle its own; the smoke derives through `hodd derive-test-config`), and SQL
-appends its hook table by `Add-Content`, checked afterwards through `check-config --json`. The interop pins file is parsed by three
-parsers with different rules (shell, PowerShell and `hodd_test_fixture::interop`), each
-restating asset names, and release verification exists twice (shell with `gh`, PowerShell
-unauthenticated). The SQL Chocolatey pin lives inline in `windows-sql.ps1`, outside the pins
-file. Operator text is scraped as an interface: the debug
-line `worker: running job for run` (also in `e2e.rs`), `using no cache`, and `verify.rs`
-matching `"has no parent directory"`. The empty-repository fixture's password lives only in
-`backup-v1.py`, and the Python generator restates the repository layout outside the textlint
-rule that exists for it. Bench vocabulary (scenarios, the `cycles` bound, `small-v1`'s file
-limit, verify `CASES` against `run_case` arms) is spelled in TOML, Lua and Rust; `nested-v1.json`
-equals `pipeline-v1.json` apart from its name, the nesting being decided by matching the
-recipe string. Textlint covers `scripts/` and `ps/` only with two tripwires (spelled state
-names, config text patched by `-Raw).Replace(`), and nothing parses or lints the PowerShell, so a
-syntax error in `register-task.ps1` or `sql-backup.ps1` surfaces only in a dispatched Windows
-run. Proposed: one `ps/hodd-test.psm1` (case runner, native invocation, task polling, path
-mapping, status reading, the `check-config --json` helper now in `scripts/hodd-facts.ps1` that
-`ps/server-smoke.ps1` still copies); a strict pins grammar plus the SQL pin in the file; a
-`pwsh` parse step and PSScriptAnalyzer in `brokkr check`, `actionlint` on the workflow, and
-textlint `paths` extended to `hooks/` and `benches/**/*.py`; `nested` in the
-fixture JSON; the fixture password in its JSON. (tooling)
+Residue. `brokkr check` now parses and analyzes every PowerShell file, runs the mock tests at PowerShell
+7.2 on Linux, and lints the workflows. What that lint cannot see: whether a function is visible where it is
+called, dynamic calls and splatted arguments, PowerShell in strings (the one-line hooks `windows-e2e.ps1`
+writes) and in the workflows' `run` blocks.
 
-**Rec:** the parse and lint step first (a pinned `actionlint` is already in `interop-bin/`, and
-`pwsh` is available here); the shared module next.
+**No shared module.** Shared code is `ps/smoke-compare.ps1` and `scripts/hodd-facts.ps1`, which
+`ps/server-smoke.ps1` still copies as `Get-ConfigFacts`. Each script has its own case runner, PASS and FAIL
+format and native-call wrapper with different `$LASTEXITCODE` and stream handling. The restic path mapping
+(`C:\x` to `/C/x`) is written five times and its inverse three times, none handling UNC or verbatim paths.
+The scheduled-task run-and-poll loop is in the smoke and e2e scripts with unrelated timeouts, and
+`test-scheduled-completion.ps1` spells its two result codes again. e2e and lifecycle each render config TOML,
+and SQL appends its hook table by `Add-Content`.
 
-The 2026-12-13 design hunt adds, from two scopes. Windows-scripts: `windows-e2e.ps1` dot-sources
-`windows-sql.ps1` and `windows-cache.ps1`, which read and write `$url`, `$password`, `$source`,
-`$state`, `$root`, `$config`, `$backup`, `$restic`, `$repoRoot`, `$script:hoddInvocation` and the
-`Test-Case`/`Invoke-Hodd` helpers implicitly; `windows-cache.ps1` reconstructs a stderr filename
-from `$script:hoddInvocation` and the `Invoke-LoggedHodd` naming format; `windows-sql.ps1` sets
-`RESTIC_PASSWORD` in the process environment; test order is load-bearing (cache cases need
-`$backup` from an earlier case, restore cases need `$restoredSource`). No file states its inputs,
-a rename in one breaks another silently (a `$null` under non-strict mode, since these scripts do
-not `Set-StrictMode`), and a failed case cascades into "No X" failures later. Proposed: a module
-(`scripts/HoddTest.psm1`) holding `Test-Case`, `Invoke-LoggedHodd` (returning the log paths
-instead of making callers recompute them), `Get-ReleaseTool`, `ConvertTo-ResticPath` and config
-writing, with the SQL and cache suites as functions taking an explicit context object (`url`,
-`exe`, `root`, `state`, `config`, `snapshot`), `Set-StrictMode -Version 3` as the shipped scripts
-already do, and `smoke-compare.ps1` folded in. `windows-cache.ps1` and the junction case in
-`windows-e2e.ps1` derive configs by `String.Replace` on exact literals such as `"paths =
-['$source']"` and `"'repo-password.dpapi'"`, so a formatting change makes the replace a no-op and
-the test runs against the wrong state directory. The interop pins: the two fetchers (Linux
-`fetch-interop-bins.sh` with `gh release download` and an awk checksum match, Windows
-`Get-ReleaseTool` with `Invoke-WebRequest` and a regex match, the `.env` read by
-`ConvertFrom-StringData`) are the same function written twice, and the env file format is
-constrained by being both POSIX-sourced and `ConvertFrom-StringData`-parsed (no quotes, no
-comments after values), which nothing states; the hunter would leave it but state the constraint
-in the file's header, or have the Windows job use `gh`. Repo-verify: verify's `run_case` decides
-sizes by matching case-name strings in three separate `if`/`matches!` blocks (file count, pack
-size, compression) after already mapping the name to `Fault`, so a case added to `CASES` but not
-to the `match` fails only at run time; a `Case` struct table (name, fault, count, pack KiB,
-compression, extra checks) would make `CASES` and the dispatch one thing. The bench scenario names
-are written three times (`benches.toml` `choices`, `Scenario::parse`, `bench-contracts.lua`), and
-the fixture `recipe` is dispatched in Rust (`"pipeline-v1" => false, "nested-v1" => true`), so a
-new fixture JSON needs a code change; the layout should be a field of the fixture.
-(windows-scripts, repo-verify)
+**Implicit context.** `windows-e2e.ps1` dot-sources `windows-sql.ps1` and `windows-cache.ps1`, which read and
+write `$url`, `$password`, `$source`, `$state`, `$root`, `$config`, `$backup`, `$restic`, `$repoRoot`,
+`$script:hoddInvocation` and the `Test-Case`/`Invoke-Hodd` helpers without saying so. `windows-cache.ps1`
+rebuilds a stderr filename from `$script:hoddInvocation` and the `Invoke-LoggedHodd` naming format, and
+`windows-sql.ps1` sets `RESTIC_PASSWORD` in the process. Test order is load-bearing, a renamed variable is a
+silent `$null` because the test scripts do not `Set-StrictMode`, and one failed case cascades into "No X"
+failures.
 
-The 2026-12-13 verification hunt adds: `windows-e2e.ps1` and `server-smoke.ps1` each carry their
-own copy of the SYSTEM scheduled-task polling loop, with the same `0x41301`/`0x41303` workaround
-and slightly different timeouts; a shared helper next to `smoke-compare.ps1` would keep them from
-drifting. (windows-scripts)
+Proposed: one module holding the case runner, native invocation that returns its log paths, task polling, path
+mapping, status reading, config facts and config writing, with the SQL and cache suites as functions taking an
+explicit context object, under `Set-StrictMode -Version 3`. `ps/` ships to servers on its own, and
+`docs/windows-pilot.md` names `ps/smoke-compare.ps1`, so what the smoke needs has to live there. The mock tests
+lift functions out of the smoke and e2e scripts by name.
+
+**Pins.** `interop-versions.env` is read by `fetch-interop-bins.sh`, `go-printable.py`,
+`hodd_test_fixture::interop`, twice by `windows-e2e.ps1` and once, unfiltered, by `windows-vss.ps1`, each with its
+own rules. Release download and verification exists in `release-assets.sh`, `Get-ReleaseTool` and
+`Save-ResticWindowsTree`. The SQL Chocolatey pin is inline in `windows-sql.ps1`. Proposed: a stated strict grammar,
+one PowerShell reader, and the SQL pin in the file.
+
+**Scraped text.** The scripts match the debug line `worker: running job for run` (as does `e2e.rs`) and
+`using no cache`.
+
+**Benches.** The empty-repository fixture's password lives only in `backup-v1.py`, which also spells the
+repository layout. Scenario names, the `cycles` bound and `small-v1`'s file limit are spelled in TOML, Lua and Rust.
+`nested-v1.json` equals `pipeline-v1.json` apart from its name, since Rust picks the nesting from the recipe
+string. verify's `run_case` decides sizes by matching case names in separate blocks, so a case added to `CASES`
+but not to the `match` fails only at run time. Proposed: `nested` and the password in the fixture JSON, and a `Case`
+struct table for verify. (tooling, windows-scripts, repo-verify)
+
+**Rec:** the shared module next. Its functions can now be tested on Linux with `scripts/lint.sh powershell-tests`.
 
 ## HYG-050 - VSS diagnostics are strings, unlogged or without their subject
 

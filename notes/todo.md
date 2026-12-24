@@ -106,6 +106,25 @@ Open laterals:
 - The swarm's session ledger (`data/replace-restic/ledger.md`, the orchestrator's file)
   still queues VER-066 although it landed, and names
   `notes/replace-restic/items.md`, which does not exist.
+- More stale statements in the notes files. `design.md`: DES-047 says no compatibility is
+  owed for the status and journal shapes, DES-023 calls the status.json schema "explicitly
+  not stable" (both against `AGENTS.md`), DES-050 says `publish_status` finds the newest
+  good run and `compact` re-derives it (the rule is now `journal::last_success`, and
+  `compact` keeps good runs newer than the newest listed one), DES-018 names
+  `EntriesVariants::Ids` (now `Data`, with a length per blob that parent reuse needs, which
+  the proposed shape drops), DES-012 names `Tree::parent_from_backend` (now on
+  `StoredTree`). BUG-204 (`bugs.md`) lists the final journal append among the writes after
+  the after hooks; it now happens before them, and again at the end only if it failed.
+  Section 8.3 of `replace-restic/research-check.md` cites `reusable_node` (now
+  `reusable_content`, which also checks lengths). HYG-048 (`hygiene.md`) says a pinned
+  `actionlint` is in `interop-bin/`; only restic and rest-server are, and the fetch script
+  knows no other.
+- The two documents on the design on hold disagree on how long a forgotten backup stays
+  recoverable: `hodd-2.0.md` says 30 days, `replace-restic/contract.md` (U2) a grace time
+  of 14 days.
+- `brokkr test` always includes ignored tests and limits each to 20 s, so a filter that
+  matches `rest_transfer_speed` (`rest.rs`, a measurement run by hand) fails on the time
+  limit.
 
 ## Later
 
@@ -146,5 +165,12 @@ Open laterals:
 - Daily full `COPY_ONLY` SQL backups vs. differentials, given the uplink.
 - wbadmin target volume on each DC.
 - When should the NAS maintenance window run?
+- Should maintenance keep a second snapshot of a day, week or month whose newest one is
+  partial, so that a complete one is not forgotten for it? It costs up to one more copy per
+  period. hodd would have to read its own error counts, take restic's dry-run plan and
+  delete by id. It also needs a rule for snapshots whose completeness is unknown (rewritten
+  by restic, or with artifact checks). Today a partial snapshot counts like any other.
+- Should the last complete snapshot of a host survive any number of later partial ones? The
+  count and calendar rules can forget it today.
 - Should we keep `hodd init` or create repositories only with restic from a
   dedicated administration host?

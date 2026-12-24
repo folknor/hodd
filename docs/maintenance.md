@@ -44,13 +44,31 @@ hodd maintenance --repository /srv/restic/repo --password-file /path/to/password
 
 The command checks integrity first. If the check succeeds, it previews snapshot
 retention and shows what a prune could reclaim from the current repository, with
-all snapshots still present. Pass `--apply` to forget snapshots, prune
-unreferenced data and check integrity again. A failed step exits nonzero and
+all snapshots still present. Pass `--apply` to remove
+[leftover temporary files](#temporary-files-of-interrupted-uploads), forget
+snapshots, prune unreferenced data and check integrity again. A failed step exits nonzero and
 prevents subsequent steps. With `--apply`, the first check reads all pack data.
 If a step fails after retention or prune has begun, earlier changes can already
 be on disk. Start the server again with
 `sudo systemctl start rest-server.service` once maintenance exits, and check
 that the socket unit is active again if you use one.
+
+### Temporary files of interrupted uploads
+
+A power loss or a killed process can leave the temporary file of an upload in the
+repository, up to the size of a pack. Restic's prune does not remove these. The
+preview reports their number and size, and `--apply` removes them after the first
+check, before retention. A file that cannot be removed is a warning, not a failed step.
+
+This covers files in `data/`, `index/`, `snapshots/`, `keys/` and `locks/` that
+have not been written for 24 hours and are named as rest-server, restic or hodd name
+them: a 64-digit file ID followed by `.rest-server-temp` and up to 19 decimal digits,
+or by `-tmp-` and either up to 19 decimal digits or 32 hexadecimal digits. Do not
+give files of your own such names, also where one of these directories is a link.
+
+The command exists only on Linux. In a repository on another system, or for
+`-tmp-` files with six random characters from early hodd versions, delete the files
+by hand while nothing uses the repository.
 
 ## Retention on an append-only server
 
@@ -66,6 +84,13 @@ toward retention like any other snapshot tagged `hodd`. Untagged snapshots and
 snapshots tagged only by other tools are outside the retention policy. Prune
 reclaims unused storage across the repository and accounts for all remaining
 snapshots.
+
+Each period keeps its newest snapshot. If that one is partial, a complete one from
+the same day, week or month can be forgotten, and with it the last good copy of a file
+the partial one lacks. Partial snapshots also use up `--keep-last`. A longer
+`--keep-within` keeps both as long as they are inside it. A higher `--keep-monthly`
+keeps more months, but still one snapshot for each. `hodd snapshots` shows the error
+count of each snapshot.
 
 The time window is mandatory. Set `--keep-within` to a positive restic duration
 such as `30d` (default) or `1m7d` (one month and seven days). Units are years
@@ -149,7 +174,8 @@ Hodd passes only `PATH` and `TMPDIR` to restic.
 
 ## If maintenance fails
 
-Suspend the timer and keep writers offline. Save the diagnostics, check the
+Suspend the timer and keep writers offline. The unit starts rest-server again after a
+failure too, so stop it by hand. Save the diagnostics, check the
 NAS mount, disk health and I/O logs, and resolve storage faults first. Preserve
 a complete offline copy of the repository before changing anything. Work on
 a separate writable copy.
@@ -197,7 +223,8 @@ restic -r /path/to/working-copy repair snapshots --dry-run
 Restic commands that write replacement snapshots (`repair snapshots`, `tag`,
 `rewrite` and `copy`) drop hodd's error counts. Hodd treats completeness as
 unknown and may read every file again on the next backup. An unfinished run
-with only a rewritten snapshot stays in `unresolved_runs`. If you delete its
+with only a rewritten snapshot stays in `unresolved_runs`, unless it had recorded that it
+committed. Then it is closed without a quality. If you delete an unfinished run's
 last snapshot or remove its last `hodd-run` tag before the next run, hodd
 records the run as `not` once it gets a complete listing.
 
@@ -289,7 +316,38 @@ The `Type=oneshot` service runs the commands in order, with rest-server
 stopped throughout. The first failed command fails the unit and skips the
 remaining repositories. Changes already made persist. Separate timers for
 the same server could restart it while another repository is still pruning.
-Allow time for the combined run.
+Allow time for the combined run. The drop-in lowers the time limit of each command
+to 30 minutes, as described below.
+
+### Fit the run into the window
+
+`no-start-after` only keeps backups from starting in the window. It does not know how
+long maintenance takes. If maintenance outlasts the window, backups start while
+rest-server is stopped, and they fail.
+
+The unit therefore has a time limit, `TimeoutStartSec`. It applies to each command, not
+to the whole run. The sample allows 2 hours 30 minutes for one repository, or 30 minutes
+for each of five, in a window of three hours. At the limit systemd stops restic, marks
+the unit failed and starts rest-server again. Restic gets `TimeoutStopSec` to finish and
+remove its lock. Later commands in the unit do not run.
+
+Set the limit for your window and repositories. Take the length of the window, subtract
+`TimeoutStopSec` and some time for stopping and starting rest-server, and divide the rest
+by the number of `ExecStart` commands. The limit makes an overrun unlikely, but does not
+rule it out: a late start or a slow shutdown also uses up the window.
+
+Then check that each command fits. `--apply` and `--read-data` read the whole repository,
+which takes hours for a large one. Time a run by hand first, and start it outside the unit,
+since the limit also applies to `systemctl start`. If the limit is too short, every run is
+cut off and nothing is ever pruned, so watch for the failed unit. A longer window is then
+the only fix.
+
+A stopped prune leaves a repository that restic and hodd can use, and the next run
+starts with a check. But a time limit can also be reached because a disk is failing. Read
+the journal of the unit after each timeout. If it shows errors, or systemd had to kill
+restic, stop rest-server again and follow [If maintenance fails](#if-maintenance-fails).
+
+A unit installed earlier has `TimeoutStartSec=infinity` and keeps it until you change it.
 
 ### Preview and schedule
 

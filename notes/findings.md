@@ -106,19 +106,6 @@ ask for an upgrade on every restore, and restic recreates both kinds as symlinks
 The reason is stated at `parse_link`, and the README's restore section tells the operator.
 **Footprint:** `source/reparse.rs`, `source/source.rs`, `source/winattrs.rs`.
 
-## LAT-032 - HTTP credentials sit in `hodd.toml`
-
-**Sources:** server L12. **Evidence:** verified; confirmed.
-**When:** now. hodd's own server will need it for its client tokens.
-
-The user name and password for the server are part of the repository URL, so they are stored in the
-config file in plain text. The repository password has its own file protected with DPAPI. Anyone who
-can read the config can use the server as that client.
-
-**Fix:** give server credentials the same treatment as the repository password.
-**Footprint:** `src/config.rs`, `src/rest.rs`, `src/password.rs`, `src/cli.rs`, `src/commands.rs`,
-`README.md`, `docs/windows-pilot.md`.
-
 ## LAT-036 - Two snapshots with the same time compare as equal
 
 **Sources:** prune L1. **Evidence:** verified; confirmed.
@@ -131,20 +118,6 @@ snapshots and forget the wrong one.
 **Fix:** use snapshot ids in all retention code. Filing note: removing the equality impl makes the
 mistake impossible.
 **Footprint:** `repo/repofile/snapshotfile.rs`, and callers that sort or compare snapshots.
-
-## LAT-037 - Each local pack write lists `data/` and syncs up to four times
-
-**Sources:** server L10. **Evidence:** verified; the partner confirmed it for shards that already
-exist.
-**When:** now. hodd's server will want the same code.
-
-On every pack write, `ensure_shard_dir` lists `data/` to check the shard's spelling, and `write_file`
-then syncs the file and each directory up to the repository root. This slows local repositories. It
-does not affect correctness.
-
-**Fix:** remember which shards have been checked. Filing note: the repeated directory sync also covers
-a shard another writer created, as the comment in `write_file` says. Keep that property.
-**Footprint:** `repo/backend/layout.rs`, `repo/backends/local.rs`, perhaps `repo/durable.rs`.
 
 ## LAT-038 - Index parsing may be slower than it needs to be
 
@@ -199,58 +172,6 @@ narrows the race without closing it.
 **Fix:** none proposed. With hodd's server, repositories are created locally on the NAS (contract 6.3),
 which removes the race. Filing note: until then, record the reason for hodd's order at the code.
 **Footprint:** `repo/commands/init.rs`, `crates/hodd-repo/README.md`.
-
-## LAT-075 - A configured tag `hodd-unrepaired-trees` is accepted and then silently dropped
-
-**Sources:** swarm work on parent choice. **Evidence:** read in source, not run.
-**When:** now.
-
-`protocol::tags::is_reserved` rejects the manifest and artifact tags and `hodd-run=`, but not
-`hodd_repo::UNREPAIRED_TREES_TAG`, which also carries run metadata. The archiver removes that tag from a
-snapshot without unrepaired trees, so a `[backup] tags` entry with that name never appears.
-
-**Fix:** none proposed. Filing note: reserve it too.
-**Footprint:** `src/protocol.rs`, `src/config.rs`, `README.md`.
-
-## LAT-079 - Retention counts a partial snapshot like a complete one
-
-**Sources:** swarm work on parent choice. **Evidence:** read in source; `docs/maintenance.md` states it.
-**When:** now.
-
-`hodd maintenance` runs `forget --tag hodd`, so partial runs take count and calendar slots from complete ones
-and can displace them. The design under discussion says an incomplete backup never displaces a complete one;
-the running version does not behave that way.
-
-**Fix:** none proposed.
-**Footprint:** `src/maintenance.rs`, `docs/maintenance.md`.
-
-## LAT-080 - A committed run without a quality is never looked at again
-
-**Sources:** swarm work on parent choice. **Evidence:** read in `settle`, `publish` and
-`Entry::is_unresolved`; inferred, not run. It may be intended.
-**When:** now.
-
-A run that committed but was stopped before its quality was known is journalled committed with no quality.
-Only `started` and `unknown` entries are reconciled, so it is never re-examined, and `is_good` is false, so it
-never becomes a parent or the last success.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs`, `src/journal.rs`.
-
-## LAT-082 - Nothing bounds a maintenance run against the client window
-
-**Sources:** swarm work on maintenance. **Evidence:** the settings are read; the effect is inferred.
-**When:** now.
-
-The unit has `TimeoutStartSec=infinity`, and `no-start-after` is only an admission check on the backup host.
-The sample timer starts at 04:00 and the README's sample window ends at 07:00. A run that outlasts the window
-leaves rest-server stopped while backups are admitted again; they would then fail at the probe.
-`docs/maintenance.md` asks the operator to bar new starts for the whole window but says nothing about a run
-that overruns it. `--apply` now reads all pack data, so runs are longer.
-
-**Fix:** none proposed.
-**Footprint:** `systemd/hodd-maintenance.service`, `docs/maintenance.md`, `README.md`.
-**Existing entries:** DEF-042 covers a backup that outlasts its allowance, the other direction.
 
 ## LAT-085 - Two backup diagnostics have default bodies
 
@@ -345,41 +266,114 @@ opened goes top-down and stops at reparse points; the path that succeeds does no
 **Footprint:** `crates/hodd-vss/src/win/volume.rs`.
 **Existing entries:** BUG-057.
 
-## LAT-092 - A file marked offline but without recall bits is opened and read
+## LAT-094 - A snapshot does not say which Windows directories were case-sensitive
 
-**Sources:** swarm work on uncaptured content. **Evidence:** read in source, not run. Whether it is intended was
-not established.
+**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 item 7. **Evidence:** read in source.
+**When:** when hodd has its own restore, or if the user accepts the cost below.
+
+NTFS has a case-sensitivity flag per directory. hodd does not read it, and the recorded names do not show it.
+Snapshots taken until this changes lose it for good.
+
+Not recorded for now: only a hodd generic attribute on those directories could hold it, stock restic would then ask
+for an upgrade on every restore of such a snapshot, and it cannot set the flag. An absent attribute would have to
+mean unknown, since older snapshots lack it too.
+**Footprint:** `source/source.rs`, `source/sys/windows.rs`, `source/attributes.rs`.
+
+## LAT-095 - A snapshot can appear after its run was recorded as not committed
+
+**Sources:** swarm work on the run journal (the implementer's partner). **Evidence:** read in source, not
+reproduced.
 **When:** now.
 
-`reparse::classify` decides on recall bits and reparse tags. `FILE_ATTRIBUTE_OFFLINE` alone on a file that is not
-a reparse point is not treated as a placeholder, so the file is opened and read.
+If the supervisor or the host's network dies while the worker's upload of the snapshot file is still
+outstanding, the server may finish that write later. If the next run lists the repository before that, it finds
+no snapshot with the run tag, `reconcile` records `not` with `reconciled`, and no later run looks at the entry
+again. The backup exists but is never the last success or a parent. It needs a write that outlives its client
+until after the next run's listing, which daily runs make unlikely.
+
+**Fix:** none decided. Possible: look at reconciled `not` entries again while the journal still holds them.
+**Footprint:** `src/supervisor.rs`, `src/journal.rs`.
+**Existing entries:** LAT-049 covers a forgotten snapshot, not a late one.
+
+## LAT-096 - A backup whose outcome cannot be journaled still exits 0
+
+**Sources:** swarm work on the run journal (scout and implementer). **Evidence:** read in source.
+**When:** now.
+
+If recording the outcome fails and the second attempt in `publish` fails too, the failure is put in status
+`errors` and the exit code is left alone, so Task Scheduler sees plain success. A status write that fails turns
+0 into 1. Whether this should change is undecided: the backup itself is good.
 
 **Fix:** none proposed.
-**Footprint:** `source/reparse.rs`.
+**Footprint:** `src/supervisor.rs`, `README.md`.
 
-## LAT-093 - Unix nodes record no user or group names
+## LAT-097 - An older hodd drops newer journal fields when it compacts
 
-**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 item 2. **Evidence:** read in source.
+**Sources:** swarm work on the run journal (scout). **Evidence:** read in source, not run.
 **When:** now.
 
-A node carries uid and gid but no user or group name. The report asked for the names together with the Linux
-extended attributes; the attributes are recorded now and the names are not.
+The journal reader accepts unknown fields on an entry and compaction rewrites entries from the parsed struct,
+so a rolled-back `hodd.exe` silently loses whatever a newer build added. A build from before the format version
+rule also skips a state it does not know and later drops the line.
 
-**Fix:** record them. Filing note: cover them in the interop comparison with a stock restic backup.
-**Footprint:** `source/source.rs`, `source/sys/unix.rs`, `crates/hodd/tests/rest_server.rs`.
+Filing note: check first against the module doc of `journal.rs`, which accepts the loss on purpose for optional
+fields and requires a format version for a new state or a changed meaning. Builds older than that rule cannot
+be changed.
 
-## LAT-094 - A snapshot records neither its source's naming rules nor full file ids
+**Fix:** none proposed.
+**Footprint:** `src/journal.rs`.
 
-**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 items 7 and 8. **Evidence:** read in
-the report and this file.
-**When:** now for capture. A reader needs it with hodd's own restore.
+## LAT-098 - The README says hodd is not ready for production use
 
-The source platform and its naming rules are not recorded, so a reader has to guess them from path shapes. File
-ids of 128 bits are folded to 64. The report calls the full id useful but not a gate for restore.
+**Sources:** swarm work on the run journal (scout). **Evidence:** read in `README.md` and `AGENTS.md`.
+**When:** now.
 
-**Fix:** record both. Filing note: stock restic warns about each unknown generic attribute, so weigh where they
-go.
-**Footprint:** `source/source.rs`, `source/sys/windows.rs`, `repo/repofile/snapshotfile.rs`.
+`README.md` says "Not ready for production use." while `AGENTS.md` says hodd runs on live servers. Which of the
+two should give way is the owner's call.
+
+**Fix:** none proposed.
+**Footprint:** `README.md`.
+
+## LAT-099 - An upgrade that changes the status format makes `status` fail until the next backup
+
+**Sources:** swarm work on the run journal (scout). **Evidence:** read in source, not run.
+**When:** now. It happens at the next upgrade that bumps `STATUS_VERSION`.
+
+`status`, and so `status --max-age`, refuses a status file of another version and exits 1. The old file stays
+until the next backup writes a new one. The README's "Upgrade" section covers the journal and says nothing
+about this.
+
+**Fix:** none proposed.
+**Footprint:** `README.md`, perhaps `src/status.rs`.
+
+## LAT-100 - An unreadable parent root goes unreported if the backup then fails
+
+**Sources:** swarm work on the backup warnings (implementer). **Evidence:** read in source, not reproduced.
+**When:** now.
+
+A failed read or decode of the parent's root tree is returned by `archive_with_parent_outcome` only with a
+successful snapshot. On a fatal archive error the worker sends just the warnings it already holds, so neither
+status nor the run log says the root could not be read. The counts of failed parent tree lookups and rejected
+parent nodes are lost the same way. It takes such damage and a later fatal error in the same run.
+
+**Fix:** none proposed.
+**Footprint:** `src/worker.rs`, `repo/commands/backup.rs`, `repo/archiver/parent.rs`.
+
+## LAT-101 - A mount stored under an alias of its volume's name is not crossed
+
+**Sources:** swarm work on VSS mounts (implementer). **Evidence:** read in source and in Microsoft's
+documentation, not seen on a machine.
+**When:** now.
+
+Windows can give one volume several volume GUID paths. `GetVolumeNameForVolumeMountPointW` returns the first in
+the mount manager's cache, while a mount's reparse point keeps the name it was created with. Planning captures
+the volume under the first and the walk looks it up by the second, so nothing matches and the run warns that
+the target's contents were not read. It takes a volume with more than one GUID path and a mount made under a
+name that is not the first. Planned-folder matching, which mount crossing used before, did not cross it either.
+
+**Fix:** none decided. Possible: record during planning which stored names led to which volume.
+**Footprint:** `crates/hodd-vss/src/win/volume.rs`, `crates/hodd-vss/src/path.rs`.
+**Existing entries:** BUG-057.
 
 # Part 2: waits on, or resolved by, new work
 
@@ -490,22 +484,6 @@ start and for maintenance it is an error (contract 11.2). Do not make the client
 rest-server also sends 404 for a directory that has files, when an upload is renamed while it lists.
 `src/rest.rs` retries a listing's 404 for that reason and then fails.
 **Footprint:** hodd's server (new). `src/rest.rs` keeps its behaviour.
-
-## LAT-053 - Temporary files left by killed uploads are never removed
-
-**Sources:** prune L5. **Evidence:** no mark in the report. hodd-repo's README states the hodd half.
-**When:** resolved by hodd's own server and store.
-
-A process killed during an upload leaves a temporary file. hodd ignores such files in listings and never
-deletes them from a local repository. rest-server can leave `<id>.rest-server-temp<n>` files. They take up
-space forever.
-
-**Fix:** the store keeps uploads in temporary files it owns and removes leftovers when it starts
-(contract 4.3 and 5.2). A backup to a local path holds the exclusive lock for its whole run (6.4), so it
-can clean up safely too. The report's link to sessions is no longer needed.
-**Footprint:** hodd's server and store (new), `repo/backends/local.rs`, `repo/backend/layout.rs`,
-`crates/hodd-repo/README.md`.
-**Existing entries:** DEF-004 covers the local half. HYG-044 covers the cache's own cleanup.
 
 ## LAT-054 - The server report contradicts itself on when a session is cut off
 

@@ -24,6 +24,37 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-212 - The Windows checks may no longer run on NTFS
+
+GitHub was reported to announce (actions/runner-images issue 15315, which covers `windows-2022`) that the
+hosted images' D: drive becomes ReFS from November 30, 2026; check that first, since no run shows it and
+nothing prints the file system. The checkout, `target/` and `windows-logs/` are on D:, `windows-e2e.ps1` takes
+its log directory there, and the hodd-vss tests put fixtures beside the test executable or in
+`CARGO_TARGET_TMPDIR`. Only the steps of `windows.yml` that set `HODD_TEST_SCRATCH` use C:. hodd's real sources
+are NTFS. A first step is to print the file system of the volumes in use, then move those fixtures to C:.
+(swarm work on CI)
+
+## VER-213 - The ISO readback test tests nothing on the Linux runner
+
+`linux.yml` installs no xorriso, and the `ubuntu-24.04` image inventory was not found to list it, so
+`iso_reads_back_real_media_before_publication` (`crates/hodd/src/iso.rs`) prints a SKIP line and passes.
+Installing the package in the workflow would run it. (swarm work on CI)
+
+## VER-214 - The Linux workflow and the new Windows workflow steps have never run
+
+`linux.yml`, and in `windows.yml` the source identity step, the greeting check and the ignored walker tests
+with 8.3 names turned on for C:, were written without a run on GitHub. A first run has to show that the
+identity script works under Git Bash, that C: then makes short names, and that the suite passes on
+`ubuntu-24.04` with `--all-features` and one test at a time. It is also the first run of the Windows code and
+of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outside the workflows. (swarm work
+on CI)
+
+## VER-215 - The index repair step in the maintenance guide has not been run
+
+`docs/maintenance.md` tells the operator to run `restic repair index --read-all-packs` for the backup warning
+about wrong chunk lengths. Nobody has run it against such an index, so that it clears the warning is unproven.
+(swarm work on the backup warnings)
+
 ## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
 
 The worker thread in `hodd_vss::win` logs teardown issues itself when the handle goes away before handoff or
