@@ -14,6 +14,12 @@ outage can hold an index from before prune and resume with missing data. Clients
 using rest-server will lose access to all repositories it serves until the
 server restarts. Schedule the service outside backup and restore windows.
 
+On a shared rest-server, require authentication and enable `--private-repos`
+alongside `--append-only`. Assign each host its own user and repository
+password. For example, user `db` can access `/db/` and its subdirectories.
+Without that restriction other clients can read and add repository files.
+Use the corresponding local directory on the NAS for maintenance.
+
 ## Preview and apply
 
 Stop the server with `sudo systemctl stop rest-server.service`. Run the
@@ -51,10 +57,11 @@ The time window is mandatory. Set `--keep-within` to a positive restic duration
 such as `30d` (default) or `1m7d` (one month and seven days). Units are years
 (`y`), months (`m`), days (`d`) and hours (`h`).
 
-An append-only client can still add bogus snapshots that displace good ones
-under count or calendar rules. Keeping every snapshot in the window gives
-you time to detect that before maintenance deletes the good copies. Older
-snapshots remain at risk. Restic measures the window from snapshot timestamps.
+A compromised append-only client can backdate snapshots to the end of each
+month to displace genuine monthly copies in the same group. Future dates
+can also consume monthly slots. If forged snapshots satisfy the count and
+calendar rules, **one maintenance run can forget and prune good history
+outside the window**. Restic measures the window from snapshot timestamps.
 Check the NAS clock, investigate unexpected timestamps or spikes in snapshot
 counts and suspend automatic deletion if a client may be compromised. See
 [restic's guidance for append-only mode](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode).
@@ -65,6 +72,49 @@ By default, the checks validate repository structure and pack presence.
 `--read-data` also reads and verifies every data pack during each check, which
 lengthens the maintenance window. `--restic` selects an executable when restic
 is outside the account's PATH.
+
+## If maintenance fails
+
+Suspend the timer and keep writers offline. Save the diagnostics, check the
+NAS mount, disk health and I/O logs, and resolve storage faults first. Preserve
+a complete offline copy of the repository before changing anything. Work on
+a separate writable copy.
+
+### A known password stops working
+
+An append-only client can upload extra files to `keys/`. Hodd stops after
+16 candidates and can report that files went untried. Restic normally tries
+up to 20. Both can miss the valid key. Record trusted key filenames off the
+NAS while the repository is healthy. Compare with a trusted inventory or
+backup. Try a known good full filename first with the repository password:
+
+```sh
+restic -r /path/to/working-copy --key-hint "$key_id" key list
+```
+
+Set `key_id` to the trusted filename before running this command. Move only
+confirmed spurious files outside the working repository. Preserve every
+legitimate key, including keys for other passwords. If uncertain, recover
+the key inventory from a trusted backup. Test normal access without the hint
+and investigate the client before restoring its access.
+
+### A snapshot fails the initial check
+
+Maintenance stops before forget, so waiting for the snapshot to age out
+cannot clear the failure. Retry the check on healthy storage. Recover missing
+or damaged files from a known good backup where possible. Review any repair
+suggestions on the working copy first:
+
+```sh
+restic -r /path/to/working-copy repair snapshots --dry-run
+```
+
+Even without `--forget`, an actual snapshot repair can delete a snapshot
+whose root tree cannot be loaded. `repair packs` can delete packs after a
+read failure. Keep the original for recovery and review any lost paths and
+snapshots before accepting a repair. Run `restic check --read-data` against
+the recovered repository, test restores and review a fresh maintenance
+preview before resuming automatic deletion.
 
 ## Install the systemd timer
 

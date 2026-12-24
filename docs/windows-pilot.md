@@ -30,8 +30,12 @@ throughout. Stop at each failed check. Run each block separately.
   `vssadmin list shadowstorage`.
 - [ ] Provision a **new, dedicated, append-only** rest-server directory
   on the NAS. Verify the backing directory with the NAS operator. Two
-  URLs can reach the same storage. Keep prune and other writers away
-  for the whole trial. Hodd takes no restic repository lock.
+  URLs can reach the same storage. On a shared rest-server, require
+  authentication and `--private-repos` with a separate user per host.
+  Use the pilot account name as the first path component
+  (`hodd-pilot-fs01` below). Verify another account cannot list this
+  repository. The examples omit HTTP credentials.
+  Keep prune and other writers away for the whole trial. Hodd takes no restic repository lock.
 - [ ] Confirm the selected data may be copied to that repository and
   agree how long to keep it. Store a unique repository password off
   the server. Keep any HTTP credentials separate from that password.

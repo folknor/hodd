@@ -113,6 +113,14 @@ and any `hodd-run=` tag there.
 
 ## Set up
 
+On a shared rest-server, enable authentication and run with `--append-only`
+and `--private-repos`. Give each backup host its own HTTP user and unique
+repository password. The first URL path component must match the HTTP user
+(`db` for `/db/`). Different paths alone let other clients read and add
+repository files. The examples omit HTTP credentials. For Basic authentication
+use `rest:https://db:HTTP_PASSWORD@nas.example.ts.net:8000/db/` in the protected
+config and protect the restore credentials too.
+
 Elevated pwsh:
 
 ```powershell
@@ -249,7 +257,35 @@ restic ls latest
 restic restore latest --target /restore --include '/C/Users/x/Documents'
 ```
 
-restic shows Windows paths as `/C/...`.
+**Restore into a fresh, empty directory on an isolated system.** Inspect the
+result before copying selected files back. With restic 0.20.0, observe these
+precautions:
+
+- Avoid `--delete`. A full restore of `C:\Users` to `C:\` puts the snapshot's
+  `/C/Users` under `C:\C\Users`. Restic can delete everything else on the
+  drive as extra. Even in a smaller target, restic can skip an out-of-order
+  entry in a damaged or hostile tree and delete the corresponding live file.
+- Check empty files against the cloud provider before replacing anything.
+  Hodd can record a cloud placeholder as an ordinary empty file without
+  downloading it. Restoring over the live file could truncate it.
+- On Linux, hodd omits extended attributes. A privileged restore can strip
+  ACLs and file capabilities even when file contents match. Removing SELinux
+  labels may also fail. Reapply security metadata from a trusted source.
+- Check parent directories too. For a backup root of `C:\Data\Shares`, hodd
+  supplies synthetic entries for `C` and `Data`. Restoring these can reset
+  timestamps and, on Linux, set mode 0755 and ownership to the backup user.
+- Even with `--overwrite never`, a restored hard link could point to an
+  existing file and change its metadata. On Windows, restoring a symlink's
+  creation time could change the target's creation time. Keep live targets
+  out of reach of the restore process.
+- After a failed restore, retry in a new directory or rerun in the staging
+  directory with `--overwrite always --verify` to compare contents and verify
+  restored files. A partial file can have the expected size and modification
+  time, causing `--overwrite if-changed` to skip it.
+
+Use `restic dump` tar output only for extraction where link identity and
+special files do not matter. Hard links become separate files. Special files
+at the top level can become empty regular files and nested ones can disappear.
 
 ## Bootable Linux recovery ISO
 
