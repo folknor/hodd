@@ -438,7 +438,8 @@ fn owner(work: &Path) -> Result<(Option<u32>, Option<u32>)> {
     reason = "same signature as the unix owner lookup"
 )]
 fn owner(_: &Path) -> Result<(Option<u32>, Option<u32>)> {
-    Ok((None, None))
+    // What a node without owners reads back as.
+    Ok((Some(0), Some(0)))
 }
 
 /// Walk what stock restic restored under `root`, matching every entry to the fixture

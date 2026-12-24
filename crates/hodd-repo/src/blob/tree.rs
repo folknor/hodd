@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use crate::{
     backend::{
         decrypt::DecryptReadBackend,
-        node::{Metadata, Node, NodeType, stored_name},
+        node::{GoFormatter, Metadata, Node, NodeType, stored_name},
     },
     blob::{BlobId, BlobType},
     crypto::hasher::hash,
@@ -237,7 +237,8 @@ impl Tree {
         self.nodes.push(node);
     }
 
-    /// Serializes the tree in JSON format like restic does.
+    /// Serializes the tree to the bytes restic would write for these nodes, which must be in
+    /// restic's order.
     ///
     /// # Returns
     ///
@@ -247,7 +248,10 @@ impl Tree {
     ///
     /// * If the tree could not be serialized. This should never happen.
     pub(crate) fn serialize(&self) -> TreeResult<(Vec<u8>, TreeId)> {
-        let mut chunk = serde_json::to_vec(&self).map_err(TreeErrorKind::SerializingTreeFailed)?;
+        let mut chunk = Vec::new();
+        let mut serializer = serde_json::Serializer::with_formatter(&mut chunk, GoFormatter);
+        Serialize::serialize(self, &mut serializer)
+            .map_err(TreeErrorKind::SerializingTreeFailed)?;
         // # COMPATIBILITY
         //
         // We add a newline to be compatible with `restic` here

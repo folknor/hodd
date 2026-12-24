@@ -7,16 +7,20 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    fmt::{self, Debug, Write},
+    fmt::{self, Debug},
     num::ParseIntError,
     path::Path,
 };
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::blob::{DataId, tree::TreeId};
+
+mod go;
+
+pub(crate) use go::GoFormatter;
 
 /// Deserializes `null` as the type's default, like an absent field with `#[serde(default)]`.
 fn deserialize_default_from_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -66,8 +70,10 @@ pub enum NodeErrorKind {
 
 pub(crate) type NodeResult<T> = Result<T, NodeErrorKind>;
 
-#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+#[derive(Default, Deserialize, Clone, Debug)]
 /// A node within the tree hierarchy
+///
+/// It is written as [`StoredNode`].
 pub struct Node {
     /// Name of the node: filename or dirname.
     ///
@@ -83,19 +89,13 @@ pub struct Node {
     #[serde(flatten)]
     /// Node Metadata
     pub meta: Metadata,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_default_from_null",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(default, deserialize_with = "deserialize_default_from_null")]
     /// restic's `generic_attributes`: OS-specific attributes (e.g. `windows.security_descriptor`).
     ///
     /// # Note
     ///
-    /// The values are kept as the raw JSON written by the creator, so they round-trip
-    /// unchanged through commands that deserialize and re-serialize trees. `null` and
-    /// absent both mean empty. rustic does not interpret them. Placed where restic
-    /// writes it (after `extended_attributes`, before `content`).
+    /// The values are kept as the raw JSON written by the creator and are not interpreted.
+    /// `null` and absent both mean empty.
     pub generic_attributes: BTreeMap<String, Box<RawValue>>,
     #[serde(default, deserialize_with = "deserialize_default_from_null")]
     /// Contents of the Node
@@ -104,13 +104,117 @@ pub struct Node {
     ///
     /// This should be only set for regular files.
     pub content: Option<Vec<DataId>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     /// Subtree of the Node.
     ///
     /// # Note
     ///
     /// This should be only set for directories. (TODO: Check if this is correct)
     pub subtree: Option<TreeId>,
+}
+
+/// A [`Node`] as restic writes it: the fields of its `data.Node` in order, empty ones left
+/// out where restic leaves them out.
+#[derive(Serialize)]
+struct StoredNode<'a> {
+    name: String,
+    r#type: &'static str,
+    #[serde(skip_serializing_if = "is_default")]
+    mode: u32,
+    #[serde(serialize_with = "go::time::serialize")]
+    mtime: Option<Timestamp>,
+    #[serde(serialize_with = "go::time::serialize")]
+    atime: Option<Timestamp>,
+    #[serde(serialize_with = "go::time::serialize")]
+    ctime: Option<Timestamp>,
+    uid: u32,
+    gid: u32,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    user: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    group: &'a str,
+    #[serde(skip_serializing_if = "is_default")]
+    inode: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    device_id: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    size: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    links: u64,
+    #[serde(skip_serializing_if = "is_default")]
+    linktarget: Cow<'a, str>,
+    /// Only for a target that is not UTF-8.
+    #[serde(
+        serialize_with = "crate::repofile::base64_bytes::serialize",
+        skip_serializing_if = "<[u8]>::is_empty"
+    )]
+    linktarget_raw: &'a [u8],
+    #[serde(skip_serializing_if = "<[ExtendedAttribute]>::is_empty")]
+    extended_attributes: &'a [ExtendedAttribute],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    generic_attributes: &'a BTreeMap<String, Box<RawValue>>,
+    #[serde(skip_serializing_if = "is_default")]
+    device: u64,
+    content: Option<&'a [DataId]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtree: Option<TreeId>,
+}
+
+impl<'a> StoredNode<'a> {
+    fn new(node: &'a Node) -> Self {
+        let meta = &node.meta;
+        let (r#type, target, device) = match &node.node_type {
+            NodeType::File => ("file", &[][..], 0),
+            NodeType::Dir => ("dir", &[][..], 0),
+            NodeType::Symlink {
+                linktarget,
+                linktarget_raw,
+            } => (
+                "symlink",
+                linktarget_raw.as_deref().unwrap_or(linktarget.as_bytes()),
+                0,
+            ),
+            NodeType::Dev { device } => ("dev", &[][..], *device),
+            NodeType::Chardev { device } => ("chardev", &[][..], *device),
+            NodeType::Fifo => ("fifo", &[][..], 0),
+            NodeType::Socket => ("socket", &[][..], 0),
+        };
+        let linktarget = go::lossy(target);
+        let linktarget_raw = match linktarget {
+            Cow::Borrowed(_) => &[],
+            Cow::Owned(_) => target,
+        };
+        Self {
+            // The stored spelling may be another writer's, so it is not copied.
+            name: go::quote(&node.name_bytes()),
+            r#type,
+            mode: meta.mode.unwrap_or_default(),
+            mtime: meta.mtime,
+            atime: meta.atime,
+            ctime: meta.ctime,
+            uid: meta.uid.unwrap_or_default(),
+            gid: meta.gid.unwrap_or_default(),
+            user: meta.user.as_deref().unwrap_or_default(),
+            group: meta.group.as_deref().unwrap_or_default(),
+            inode: meta.inode,
+            device_id: meta.device_id,
+            size: meta.size,
+            links: meta.links,
+            linktarget,
+            linktarget_raw,
+            extended_attributes: &meta.extended_attributes,
+            generic_attributes: &node.generic_attributes,
+            device,
+            content: node.content.as_deref(),
+            subtree: node.subtree,
+        }
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredNode::new(self).serialize(serializer)
+    }
 }
 
 impl PartialEq for Node {
@@ -144,7 +248,7 @@ impl Ord for Node {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "type", rename_all = "lowercase")]
 /// Types a [`Node`] can have with type-specific additional information
 #[derive(Default)]
@@ -162,9 +266,9 @@ pub enum NodeType {
         ///
         /// * This contains the target only if it is a valid unicode target.
         /// * Don't access this field directly, use the [`NodeType::to_link()`] method instead!
+        #[serde(default)]
         linktarget: String,
-        #[serde(with = "crate::repofile::optional_base64")]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, with = "crate::repofile::optional_base64")]
         /// The raw link target saved as bytes.
         ///
         /// This is only filled (and mandatory) if the link target is non-unicode.
@@ -210,7 +314,7 @@ impl NodeType {
         let (linktarget, linktarget_raw) = target.to_str().map_or_else(
             || {
                 (
-                    target.as_os_str().to_string_lossy().to_string(),
+                    go::lossy(target.as_os_str().as_bytes()).into_owned(),
                     Some(target.as_os_str().as_bytes().to_vec()),
                 )
             },
@@ -235,7 +339,7 @@ impl NodeType {
             Err(err) => {
                 let raw = err.into_bytes();
                 Self::Symlink {
-                    linktarget: String::from_utf8_lossy(&raw).into_owned(),
+                    linktarget: go::lossy(&raw).into_owned(),
                     linktarget_raw: Some(raw),
                 }
             }
@@ -281,49 +385,41 @@ impl NodeType {
 }
 
 /// Metadata of a [`Node`]
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Metadata {
     /// Unix file mode
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
     /// Unix mtime (last modification time)
-    #[serde(default, with = "crate::repofile::optional_timestamp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "go::time::deserialize")]
     pub mtime: Option<Timestamp>,
     /// Unix atime (last access time)
-    #[serde(default, with = "crate::repofile::optional_timestamp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "go::time::deserialize")]
     pub atime: Option<Timestamp>,
     /// Unix ctime (last status change time)
-    #[serde(default, with = "crate::repofile::optional_timestamp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "go::time::deserialize")]
     pub ctime: Option<Timestamp>,
     /// Unix uid (user id)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
     /// Unix gid (group id)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
     /// Unix user name
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// Unix group name
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Unix inode number
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub inode: u64,
     /// Unix device id
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub device_id: u64,
     /// Size of the node
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub size: u64,
     /// Number of hardlinks to this node
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub links: u64,
     /// Extended attributes of the node
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub extended_attributes: Vec<ExtendedAttribute>,
 }
 
@@ -528,60 +624,12 @@ fn windows_wide_from_bytes(mut bytes: &[u8]) -> Option<Vec<u16>> {
 
 #[cfg(windows)]
 fn escape_filename(name: &OsStr) -> String {
-    escape_filename_bytes(&windows_path_bytes(name.encode_wide()))
+    go::quote(&windows_path_bytes(name.encode_wide()))
 }
 
 #[cfg(not(windows))]
 fn escape_filename(name: &OsStr) -> String {
-    escape_filename_bytes(name.as_bytes())
-}
-
-// Quote raw filename bytes for restic's name field.
-fn escape_filename_bytes(mut input: &[u8]) -> String {
-    let mut s = String::with_capacity(input.len());
-
-    let push = |s: &mut String, p: &str| {
-        for c in p.chars() {
-            match c {
-                '\\' => s.push_str("\\\\"),
-                '\"' => s.push_str("\\\""),
-                '\u{7}' => s.push_str("\\a"),
-                '\u{8}' => s.push_str("\\b"),
-                '\u{c}' => s.push_str("\\f"),
-                '\n' => s.push_str("\\n"),
-                '\r' => s.push_str("\\r"),
-                '\t' => s.push_str("\\t"),
-                '\u{b}' => s.push_str("\\v"),
-                c => s.push(c),
-            }
-        }
-    };
-
-    loop {
-        match std::str::from_utf8(input) {
-            Ok(valid) => {
-                push(&mut s, valid);
-                break;
-            }
-            Err(error) => {
-                let (valid, after_valid) = input.split_at(error.valid_up_to());
-                push(&mut s, std::str::from_utf8(valid).unwrap());
-
-                if let Some(invalid_sequence_length) = error.error_len() {
-                    for b in &after_valid[..invalid_sequence_length] {
-                        write!(s, "\\x{b:02x}").unwrap();
-                    }
-                    input = &after_valid[invalid_sequence_length..];
-                } else {
-                    for b in after_valid {
-                        write!(s, "\\x{b:02x}").unwrap();
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    s
+    go::quote(name.as_bytes())
 }
 
 /// Unescape a filename
@@ -758,7 +806,7 @@ mod tests {
     #[test]
     #[allow(clippy::unnecessary_wraps)]
     fn escape_cases() -> anyhow::Result<()> {
-        let cases: [(&[u8], &str); 17] = [
+        let cases: [(&[u8], &str); 25] = [
             (b"\\", r#"\\"#),
             (b"\"", r#"\""#),
             (b"'", r#"'"#),
@@ -776,6 +824,15 @@ mod tests {
             (b"\xc3\x9f", "\u{00df}"),
             (b"\xe2\x9d\xa4", "\u{2764}"),
             (b"\xf0\x9f\x92\xaf", "\u{01f4af}"),
+            (b"\x01\x7f", r#"\x01\x7f"#),
+            (b"\xe2\x82", r#"\xe2\x82"#),
+            // Go prints no space but the ASCII one, and no format or private use character.
+            (b" ~", " ~"),
+            (b"\xc2\x85\xc2\xa0", r#"\u0085\u00a0"#),
+            (b"\xe2\x80\xaf\xe2\x80\x8d", r#"\u202f\u200d"#),
+            (b"\xef\xbf\xbd", "\u{fffd}"),
+            (b"\xee\x80\x80", r#"\ue000"#),
+            (b"\xf3\xa0\x80\x81", r#"\U000e0001"#),
         ];
         for (input, expected) in cases {
             let name = OsStr::from_bytes(input);
@@ -836,7 +893,9 @@ mod generic_attributes_tests {
     // A file node as restic writes it on Windows; the security descriptor is from
     // restic's `internal/fs/sd_windows_test_helpers.go` (`testFileSDs[0]`).
     const RESTIC_NODE: &str = concat!(
-        r#"{"name":"a.txt","type":"file","mode":438,"uid":0,"gid":0,"size":3,"#,
+        r#"{"name":"a.txt","type":"file","mode":438,"mtime":"2024-05-06T05:08:09.1234567Z","#,
+        r#""atime":"2024-05-06T05:08:09.1234567Z","ctime":"2024-05-06T05:08:09.1234567Z","#,
+        r#""uid":0,"gid":0,"size":3,"#,
         r#""generic_attributes":{"#,
         r#""windows.creation_time":{"LowDateTime":2309737967,"HighDateTime":19088743},"#,
         r#""windows.file_attributes":32,"#,
@@ -876,28 +935,59 @@ mod generic_attributes_tests {
         );
     }
 
+    /// The order, defaults and spelling are restic's, whatever the source node had.
     #[test]
-    fn symlink_wire_format_keeps_utc_times_base64_and_null_values() -> anyhow::Result<()> {
-        let node: Node = serde_json::from_str(concat!(
-            r#"{"name":"link","type":"symlink","linktarget":"","linktarget_raw":"/w","#,
-            r#""mtime":"2024-01-02T03:04:05.25+01:00","atime":null,"inode":0,"#,
-            r#""extended_attributes":[{"name":"user.attr","value":null}]}"#,
-        ))?;
-        assert_eq!(
-            serde_json::to_string(&node)?,
-            concat!(
-                r#"{"name":"link","type":"symlink","linktarget":"","linktarget_raw":"/w==","#,
-                r#""mtime":"2024-01-02T02:04:05.25Z","#,
-                r#""extended_attributes":[{"name":"user.attr","value":null}],"content":null}"#,
-            )
-        );
-        let null_link: Node = serde_json::from_str(
-            r#"{"name":"link","type":"symlink","linktarget":"target","linktarget_raw":null}"#,
-        )?;
-        assert_eq!(
-            serde_json::to_string(&null_link)?,
-            r#"{"name":"link","type":"symlink","linktarget":"target","content":null}"#,
-        );
+    fn nodes_are_written_as_restic_writes_them() -> anyhow::Result<()> {
+        const NO_TIME: &str = r#""0001-01-01T00:00:00Z""#;
+        for (source, stored) in [
+            (
+                concat!(
+                    r#"{"name":"\\x61\u00a0","type":"symlink","linktarget":"","linktarget_raw":"/w","#,
+                    r#""mode":0,"mtime":"2024-01-02T03:04:05.250+01:00","atime":null,"inode":0,"#,
+                    r#""ctime":"-000004-02-29T00:00:00Z","links":1,"#,
+                    r#""extended_attributes":[{"name":"user.attr","value":null}]}"#,
+                ),
+                [
+                    r#"{"name":"a\\u00a0","type":"symlink","mtime":"2024-01-02T02:04:05.25Z","#,
+                    r#""atime":NO_TIME,"ctime":"0000-02-29T00:00:00Z","uid":0,"gid":0,"links":1,"#,
+                    "\"linktarget\":\"\u{fffd}\",\"linktarget_raw\":\"/w==\",",
+                    r#""extended_attributes":[{"name":"user.attr","value":null}],"content":null}"#,
+                ]
+                .concat(),
+            ),
+            (
+                r#"{"name":"d","type":"chardev","device":7,"generic_attributes":{"x":1}}"#,
+                [
+                    r#"{"name":"d","type":"chardev","mtime":NO_TIME,"atime":NO_TIME,"#,
+                    r#""ctime":NO_TIME,"uid":0,"gid":0,"generic_attributes":{"x":1},"#,
+                    r#""device":7,"content":null}"#,
+                ]
+                .concat(),
+            ),
+            (
+                r#"{"name":"l","type":"symlink","linktarget":"unused","linktarget_raw":"YQ"}"#,
+                [
+                    r#"{"name":"l","type":"symlink","mtime":NO_TIME,"atime":NO_TIME,"#,
+                    r#""ctime":NO_TIME,"uid":0,"gid":0,"linktarget":"a","content":null}"#,
+                ]
+                .concat(),
+            ),
+            (
+                r#"{"name":"l","type":"symlink","linktarget":""}"#,
+                [
+                    r#"{"name":"l","type":"symlink","mtime":NO_TIME,"atime":NO_TIME,"#,
+                    r#""ctime":NO_TIME,"uid":0,"gid":0,"content":null}"#,
+                ]
+                .concat(),
+            ),
+        ] {
+            let node: Node = serde_json::from_str(source)?;
+            let stored = stored.replace("NO_TIME", NO_TIME);
+            assert_eq!(serde_json::to_string(&node)?, stored);
+            let again: Node = serde_json::from_str(&stored)?;
+            assert_eq!(again.meta.atime, None);
+            assert_eq!(serde_json::to_string(&again)?, stored);
+        }
         Ok(())
     }
 
@@ -921,7 +1011,7 @@ mod generic_attributes_tests {
 fn windows_names_keep_lone_surrogates_and_encode_pairs_as_utf8() {
     let wide = [0xd800, 0x0061, 0xdc00, 0xd83d, 0xde00];
     let bytes = windows_path_bytes(wide.into_iter());
-    let escaped = escape_filename_bytes(&bytes);
+    let escaped = go::quote(&bytes);
     assert_eq!(escaped, "\\xed\\xa0\\x80a\\xed\\xb0\\x80\u{1F600}");
     assert_eq!(
         &*unescape_filename_bytes(&escaped).unwrap(),
@@ -930,11 +1020,11 @@ fn windows_names_keep_lone_surrogates_and_encode_pairs_as_utf8() {
     assert_eq!(windows_wide_from_bytes(&bytes).unwrap(), wide);
     assert_eq!(windows_wide_from_bytes(b"\xff"), None);
     assert_eq!(
-        escape_filename_bytes(&windows_path_bytes("Data-\u{1F600}".encode_utf16())),
+        go::quote(&windows_path_bytes("Data-\u{1F600}".encode_utf16())),
         "Data-\u{1F600}",
     );
     assert_ne!(
         escaped,
-        escape_filename_bytes(&windows_path_bytes("�a�\u{1F600}".encode_utf16())),
+        go::quote(&windows_path_bytes("�a�\u{1F600}".encode_utf16())),
     );
 }

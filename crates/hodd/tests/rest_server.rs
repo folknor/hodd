@@ -546,6 +546,40 @@ globs = ["**/excluded.txt"]
             };
             assert_eq!(mtime(actual)?, mtime(expected)?, "{name}: mtime");
         }
+
+        // An operator can take a file out of the snapshot afterwards.
+        assert_nothing_to_repair(&restic, id)?;
+        let removed = data.join("a.txt");
+        restic.run(&["rewrite", "--exclude", utf8_path(&removed)?, id])?;
+        let snapshots = json_output(&restic, &["snapshots", "--json"])?;
+        let rewritten = snapshots
+            .as_array()
+            .context("snapshot list")?
+            .iter()
+            .find(|snapshot| snapshot["original"] == id)
+            .and_then(|snapshot| snapshot["id"].as_str())
+            .context("rewritten snapshot")?;
+        let tree_ref = format!("{rewritten}:{}", data.display());
+        let names = |tree: &Value| -> Result<Vec<Value>> {
+            let nodes = tree["nodes"].as_array().context("nodes")?;
+            Ok(nodes.iter().map(|node| node["name"].clone()).collect())
+        };
+        let mut expected = names(&tree)?;
+        expected.retain(|name| name != "a.txt");
+        let tree = json_output(&restic, &["cat", "tree", &tree_ref])?;
+        assert_eq!(names(&tree)?, expected);
+        Ok(())
+    }
+
+    /// Restic would encode every tree of the snapshot to the bytes hodd wrote, so `rewrite`
+    /// accepts it and `repair snapshots` leaves it alone.
+    fn assert_nothing_to_repair(restic: &Restic, id: &str) -> Result<()> {
+        let out = restic.run(&["repair", "snapshots", "--dry-run", id])?;
+        let report = String::from_utf8(out.stdout)?;
+        assert!(
+            report.contains("no snapshots would be modified"),
+            "{report}"
+        );
         Ok(())
     }
 
@@ -705,6 +739,7 @@ vss = "off"
             "{status}"
         );
         restic.run(&["check", "--read-data"])?;
+        assert_nothing_to_repair(&restic, &id)?;
         let tree = json_output(
             &restic,
             &["cat", "tree", &format!("{id}:{}", data.display())],
