@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     collections::BTreeSet,
     fmt::{self, Display},
     path::{Path, PathBuf},
@@ -378,8 +377,9 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 ///
 /// # Note
 ///
-/// [`SnapshotFile`] implements [`Eq`], [`PartialEq`], [`Ord`], [`PartialOrd`] by comparing only the `time` field.
-/// If you need another ordering, you have to implement that yourself.
+/// [`SnapshotFile`] deliberately has no equality and no order. Clients choose `time`, and two
+/// snapshots can share one, so only `id` tells whether two values are the same snapshot. Code
+/// that sorts names its key, with the id last where ties matter.
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
     #[serde(with = "crate::repofile::RusticTime")]
@@ -599,26 +599,6 @@ impl SnapshotFile {
         self.tags.add_all(tag_lists);
 
         old_tags != self.tags
-    }
-}
-
-// Keep equality aligned with the time ordering used to select snapshots.
-impl PartialEq<Self> for SnapshotFile {
-    fn eq(&self, other: &Self) -> bool {
-        self.time.eq(&other.time)
-    }
-}
-
-impl Eq for SnapshotFile {}
-
-impl PartialOrd for SnapshotFile {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for SnapshotFile {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.time.cmp(&other.time)
     }
 }
 

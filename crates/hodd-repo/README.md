@@ -74,6 +74,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Snapshot creation accepts a host, command and tags and takes its time from the clock.
   Stored label, description, time and retention metadata still decode from existing
   snapshots. `SnapshotFile::from_options` leaves an unset host or command empty.
+  `SnapshotFile` has no equality or order: upstream's compared only the time, which two
+  snapshots can share.
   Snapshot, summary and pack times come from one
   crate-private `now_utc`, the wall clock in UTC rather than `ZonedDateTime::now`'s system
   zone, and `SnapshotSummary::default` samples it once for both start and end.
@@ -85,7 +87,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   interrupted init can resume with the same password if exactly one usable key
   remains and there are no index or pack files. Both publications use
   `WriteBackend::write_new`, which accepts an existing file only when its bytes
-  match. Run one initializer at a time per repository.
+  match. The key comes first because a config whose key was never stored can be neither
+  opened nor resumed. Restic's development tree writes the config first, so that of two
+  inits at once the loser leaves no stray key. Here `init` lists the keys again before and
+  after writing its own, which narrows that race and does not close it. Run one initializer
+  at a time per repository.
 - Passwords are bytes: `Credentials::password` and `Repository::init` take
   `AsRef<[u8]>`, so plain password files preserve non-UTF-8 password bytes after
   restic-style trimming and BOM handling (done by hodd). Repository password credentials
@@ -221,7 +227,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   and is read once. After a pack failed both whole reads of a cache fill, later fills
   read it once each until one succeeds.
   A whole encrypted file (internal `get_file_at_most`, `read_encrypted_full`) that was read but cannot be
-  decrypted, decompressed or parsed is C009, and its errors name the file.
+  decrypted, decompressed or parsed is C009, and its errors name the file. A blob that
+  cannot be decrypted, or decompressed to the length its index entry gives, is C013, as is
+  an entry too short to hold an encrypted blob. The cause below it can carry C001.
 - Blob reads do not trust the index's sizes before the id check: the local backend and
   the cache refuse a range past the end of the file before allocating for it (a cache
   copy that is too short is replaced from the store), and a compressed blob decodes only

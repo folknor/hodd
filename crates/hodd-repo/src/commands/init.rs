@@ -24,9 +24,20 @@ use crate::{
 
 /// Initialize a new repository with a password.
 ///
-/// The key is published before the config. A retry can finish an interrupted init
-/// with the same password when exactly one usable key was left behind.
-/// Concurrent initialization of the same backend requires external serialization.
+/// The key is published before the config, so that an init that stops in between can be
+/// finished by a retry with the same password: the one usable key it left behind holds the
+/// master key. A config published first would be encrypted under a master key that is lost
+/// if the key file never arrives. Nobody could open that repository or resume the init, and
+/// the client of an append-only server could not remove the config.
+///
+/// The price is a race that config first does not have, since only one of two inits can
+/// create the config: two inits of one backend at the same time can both publish a key.
+/// Then either both see the other's key and give up, and every retry refuses the two keys,
+/// or one succeeds and the other leaves a stray key, possibly after the repository has been
+/// used. [`Repository::open`] tries further keys, but stock restic stops at the first key
+/// the password opens and fails if that is the stray one. Listing the keys again around the
+/// key write narrows the race and does not close it, so concurrent initialization of the
+/// same backend requires external serialization.
 ///
 /// # Errors
 ///
@@ -132,6 +143,20 @@ pub(crate) fn init<S>(
         FileType::Config.max_stored(),
     )?;
 
+    // Deriving a new key takes a while, and another init may have come first meanwhile. Its
+    // key shows here even if it is done, since the key is written before the config.
+    if !repo
+        .be
+        .list(FileType::Key)?
+        .iter()
+        .eq(keys.iter().map(|(id, _)| id))
+    {
+        return Err(RusticError::new(
+            ErrorKind::Configuration,
+            "The key files of `{name}` changed during init, so another init may be running. This one stopped before writing a key or config. Retry once no other init is running.",
+        )
+        .attach_context("name", repo.name.clone()));
+    }
     // Re-publish identical bytes on resume so the local backend repeats any failed
     // directory sync before we make the config visible.
     repo.be.write_new(FileType::Key, &key_id, key_data)?;
@@ -200,6 +225,33 @@ mod tests {
         assert_eq!(local.be.list(FileType::Config)?, Vec::<Id>::new());
         let _ = init(&local, b"pw", &opts, &config)?;
         let _open = local.open(&Credentials::password("pw"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn init_writes_nothing_once_another_key_has_appeared() -> anyhow::Result<()> {
+        use crate::backend::scripted::{Call, Reply, ScriptedBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let other = Id::random()?;
+        let listed = AtomicBool::new(false);
+        let racing = ScriptedBackend::new(move |call| match call {
+            Call::Create => Ok(Reply::Written),
+            Call::List(FileType::Key) if listed.swap(true, Ordering::Relaxed) => {
+                Ok(Reply::List(vec![(other, 1)]))
+            }
+            Call::List(_) => Ok(Reply::List(Vec::new())),
+            _ => panic!("unexpected backend call: {call:?}"),
+        });
+        let racing = Repository::new(&RepositoryOptions::default(), Arc::new(racing));
+        let err = init(
+            &racing,
+            b"pw",
+            &KeyOptions::cheap_kdf(),
+            &ConfigOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.display_log().contains("changed during init"), "{err}");
         Ok(())
     }
 

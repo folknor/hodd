@@ -428,8 +428,8 @@ impl KeyFilePayload {
 /// authenticates `config` (the stored config file).
 ///
 /// Up to 16 listed key files are considered, until one authenticates the config. A
-/// stray key (left by an interrupted or losing `init` of an older version, or written by
-/// another tool) can hold another master key. Key files are read checked against their id
+/// stray key (left by an `init` that lost to a concurrent one, or written by another tool)
+/// can hold another master key. Key files are read checked against their id
 /// (as restic does), with their listed size as a ceiling, itself capped by a fixed key-file
 /// ceiling. Unusable files (misnamed, malformed, over either ceiling, with unsupported
 /// parameters or an invalid master key) are skipped and reported. Other backend errors end

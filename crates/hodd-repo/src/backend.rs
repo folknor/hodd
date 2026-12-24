@@ -32,6 +32,8 @@ use crate::{
 pub const FILE_ID_MISMATCH: ErrorCode = ErrorCode::FileIdMismatch;
 /// Error code of a blob whose plaintext does not hash to its id.
 pub const BLOB_ID_MISMATCH: ErrorCode = ErrorCode::BlobIdMismatch;
+/// Error code of a blob that cannot be decoded as the index describes it.
+pub const BLOB_UNDECODABLE: ErrorCode = ErrorCode::BlobUndecodable;
 /// Error code of a no-replace write finding a different file under the name.
 pub const FILE_EXISTS: ErrorCode = ErrorCode::FileExists;
 /// Error code of a repository file that was read but cannot be decrypted, decompressed or

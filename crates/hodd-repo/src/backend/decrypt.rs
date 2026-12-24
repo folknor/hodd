@@ -21,8 +21,8 @@ use mzstd::{
 use crate::{
     BackendFile, BytesList, ReadWarningSink,
     backend::{
-        BLOB_ID_MISMATCH, FILE_ID_MISMATCH, FILE_TOO_LARGE, FILE_UNDECODABLE, FileSink, FileType,
-        ReadBackend, WriteBackend, check_at_most,
+        BLOB_ID_MISMATCH, BLOB_UNDECODABLE, FILE_ID_MISMATCH, FILE_TOO_LARGE, FILE_UNDECODABLE,
+        FileSink, FileType, ReadBackend, WriteBackend, check_at_most,
     },
     blob::BlobLocation,
     crypto::{CryptoKey, OVERHEAD, hasher::hash},
@@ -301,9 +301,10 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// # Errors
     ///
-    /// * If the location is shorter than the encryption overhead.
     /// * If the file could not be read.
-    /// * If the blob could not be decrypted or decompressed.
+    /// * If the location is shorter than the encryption overhead, or the blob could not be
+    ///   decrypted, or decompressed to the length the index gives (code
+    ///   [`BLOB_UNDECODABLE`]).
     /// * If the plaintext does not hash to `blob_id` (code [`BLOB_ID_MISMATCH`]).
     fn read_encrypted_partial(
         &self,
@@ -322,7 +323,8 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
             .attach_context("blob_id", blob_id.to_string())
             .attach_context("tpe", tpe.to_string())
             .attach_context("id", id.to_string())
-            .attach_context("location", format!("{location:?}")));
+            .attach_context("location", format!("{location:?}"))
+            .attach_error_code(BLOB_UNDECODABLE));
         }
         let check = |data: Bytes| -> RusticResult<Bytes> {
             if data.len() != location.length as usize {
@@ -340,13 +342,15 @@ pub(crate) trait DecryptReadBackend: ReadBackend + Clone + 'static {
                 .read_encrypted_from_partial(&data, location.uncompressed_length)
                 .map_err(|err| {
                     RusticError::with_source(
-                        err.kind(),
-                        "error processing {tpe}:{id} at {location}",
+                        ErrorKind::RepositoryDamage,
+                        "Blob {blob_id} in {tpe}:{id} at {location} could not be decoded as the index describes it. The data or the index may be damaged.",
                         err,
                     )
+                    .attach_context("blob_id", blob_id.to_string())
                     .attach_context("tpe", tpe.to_string())
                     .attach_context("id", id.to_string())
                     .attach_context("location", format!("{location:?}"))
+                    .attach_error_code(BLOB_UNDECODABLE)
                 })?;
             let actual = hash(&plain);
             if actual != *blob_id {
@@ -1519,6 +1523,11 @@ mod tests {
                         assert_eq!(err.kind(), ErrorKind::Backend);
                     } else if whole {
                         assert!(err.is_code(FILE_ID_MISMATCH), "{text}");
+                    } else {
+                        assert!(err.is_code(BLOB_UNDECODABLE), "{text}");
+                        assert_eq!(err.kind(), ErrorKind::RepositoryDamage);
+                        // The cause keeps the code of the failed authentication.
+                        assert!(text.contains("C001"), "{text}");
                     }
                 }
             }
@@ -1569,14 +1578,24 @@ mod tests {
             .unwrap_err();
         assert!(err.is_code(BLOB_ID_MISMATCH), "{err}");
 
+        // Index entries that cannot be right for this blob.
         let short = BlobLocation {
             length: 31,
             ..location
         };
-        assert!(
-            be.read_encrypted_partial(file, &pack, short, &hash(data))
-                .is_err()
-        );
+        let decoded = |length: usize| -> Result<BlobLocation> {
+            Ok(BlobLocation {
+                uncompressed_length: NonZeroU32::new(length.try_into()?),
+                ..location
+            })
+        };
+        for wrong in [short, decoded(data.len() - 1)?, decoded(data.len() + 1)?] {
+            let err = be
+                .read_encrypted_partial(file, &pack, wrong, &hash(data))
+                .unwrap_err();
+            assert!(err.is_code(BLOB_UNDECODABLE), "{err}");
+            assert_eq!(err.kind(), ErrorKind::RepositoryDamage);
+        }
         Ok(())
     }
 

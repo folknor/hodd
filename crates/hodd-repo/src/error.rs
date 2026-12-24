@@ -49,6 +49,10 @@ pub enum ErrorCode {
     RepositoryConfigMissing,
     /// A repository file ends before the range the index names.
     RangePastEnd,
+    /// A blob cannot be decoded as the index describes it: it does not decrypt or
+    /// decompress, its decoded length is another one, or the index gives it fewer bytes
+    /// than encryption adds.
+    BlobUndecodable,
 }
 
 impl ErrorCode {
@@ -68,6 +72,7 @@ impl ErrorCode {
             Self::FileTooLarge => "C010",
             Self::RepositoryConfigMissing => "C011",
             Self::RangePastEnd => "C012",
+            Self::BlobUndecodable => "C013",
         }
     }
 }
