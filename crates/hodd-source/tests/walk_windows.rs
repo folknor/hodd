@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::{OpenOptionsExt, symlink_file};
+use std::os::windows::fs::{OpenOptionsExt, symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -353,6 +353,42 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
         )),
         "{notes:?}"
     );
+    Ok(())
+}
+
+/// `odd` and `odd.` are different directories, but Win32 parsing reads the second name as the
+/// first. The recorded target must name the directory the link names, both as recorded and
+/// after a restore recreates the link from it.
+#[test]
+fn link_target_keeps_a_name_win32_parsing_would_change() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let root = fixture.path().join("LinkRoot");
+    fs::create_dir_all(root.join("odd"))?;
+    let wide = root
+        .join("odd.")
+        .as_os_str()
+        .encode_wide()
+        .collect::<Vec<_>>();
+    let dotted = hodd_vss::path::verbatim_disk_path(&wide).context("fixture is not on a drive")?;
+    let dotted = PathBuf::from(OsString::from_wide(&dotted));
+    fs::create_dir(&dotted)?;
+    fs::write(dotted.join("marker"), b"dotted")?;
+    symlink_dir(&dotted, root.join("Link"))?;
+
+    let (entries, _) = collect(
+        canonical_roots(&roots(std::slice::from_ref(&root))?)?,
+        LiveResolver,
+        &ExcludeRules::default(),
+    )?;
+    let link = entries
+        .iter()
+        .find(|entry| entry.path.file_name() == Some(OsStr::new("Link")))
+        .context("missing link")?;
+    let target = link.node.node_type.to_link().context("missing target")?;
+    assert_eq!(fs::read(target.join("marker"))?, b"dotted");
+    let restored = fixture.path().join("Restored");
+    symlink_dir(&target, &restored)?;
+    assert_eq!(fs::read(restored.join("marker"))?, b"dotted");
     Ok(())
 }
 

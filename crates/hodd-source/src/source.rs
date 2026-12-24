@@ -118,6 +118,12 @@ impl Notes {
                 "SACL access needs SeSecurityPrivilege, which is not held: SACLs are \
                  not backed up for the rest of this run",
             ),
+            WindowsMetadataNote::SaclDenied => self.warn(
+                WalkNoteKind::SaclDropped,
+                Some(path),
+                "access denied when requesting the SACL: the security descriptor was backed \
+                 up without it",
+            ),
             WindowsMetadataNote::AccessDenied => self.warn(
                 WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
                 Some(path),
@@ -1012,6 +1018,7 @@ mod tests {
             st.win.attrs.creation_time = Some(123);
             st.win.attrs.security_descriptor = Some(vec![1, 2, 3]);
             st.win.eas.push(("mount-ea".into(), vec![4, 5, 6]));
+            st.win.notes.push(WindowsMetadataNote::SaclDenied);
 
             let (source, notes) = recorded_source(MountResolver(resolution))?;
             let mut walk = source.entries();
@@ -1045,6 +1052,11 @@ mod tests {
             let entry = next_entry(item)?;
             assert_eq!(entry.path, original);
             assert_eq!(entry.node.node_type, expected);
+            // A link node has no descriptor, so it has no SACL to miss.
+            assert_eq!(
+                notes.of(WalkNoteKind::SaclDropped).len(),
+                usize::from(expected == NodeType::Dir)
+            );
             if expected == NodeType::Dir {
                 let mut directory_attrs = st.win.attrs.clone();
                 directory_attrs.file_attributes = Some(0x10);
@@ -1330,6 +1342,13 @@ mod tests {
         let sacl = recorded.of(WalkNoteKind::SaclDropped);
         assert_eq!(sacl.len(), 1);
         assert_eq!(sacl[0].0, None);
+
+        // One entry's denied SACL is the same kind, but names the entry and not the run.
+        notes.windows_metadata(path, &WindowsMetadataNote::SaclDenied);
+        let sacl = recorded.of(WalkNoteKind::SaclDropped);
+        assert_eq!(sacl.len(), 2);
+        assert_eq!(sacl[1].0.as_deref(), Some(path));
+        assert!(!sacl[1].1.contains("rest of this run"));
     }
 
     #[test]

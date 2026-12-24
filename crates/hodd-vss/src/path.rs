@@ -242,10 +242,39 @@ pub fn push_component(path: &mut Vec<u16>, component: &[u16]) {
 /// The NT object-manager prefix of a reparse point's substitute name.
 const NT_PREFIX: &[u16] = &[BACKSLASH, b'?' as u16, b'?' as u16, BACKSLASH];
 
-/// The substitute name without its NT object-manager prefix, if it has one.
+/// The Win32 spelling of a link's absolute substitute name, for programs that recreate the
+/// link: `\??\C:\dir` to `C:\dir`, `\??\UNC\server\share` to `\\server\share`, anything else
+/// in that namespace to its verbatim form (`\??\Volume{g}\` to `\\?\Volume{g}\`). A name
+/// without the NT prefix is returned as it is.
+///
+/// Go's `os.Readlink`, and so stock restic, gives the same spellings, except that this one
+/// stays verbatim where Win32 path parsing would turn the short spelling into another path:
+/// `C:\odd.` names `C:\odd`, `C:` alone is drive-relative, `aux.c` can be a device.
 #[must_use]
-pub fn strip_nt_prefix(name: &[u16]) -> Option<&[u16]> {
-    name.strip_prefix(NT_PREFIX)
+pub fn win32_link_target(substitute: &[u16]) -> Vec<u16> {
+    let Some(rest) = substitute.strip_prefix(NT_PREFIX) else {
+        return substitute.to_vec();
+    };
+    let verbatim = prefix_verbatim(rest);
+    match dos_spelling(&verbatim) {
+        Some(dos) if dos_parsing_keeps(&dos) => dos,
+        _ => verbatim,
+    }
+}
+
+/// Whether Win32 parsing reads a spelling from [`dos_spelling`] as the same components.
+/// Conservative: a refused name may still be harmless. Length does not count.
+fn dos_parsing_keeps(dos: &[u16]) -> bool {
+    // `X:\`, or the two separators before a UNC server.
+    let tail = &dos[if is_drive_absolute(dos) { 3 } else { 2 }..];
+    let components = tail.strip_suffix(&[BACKSLASH]).unwrap_or(tail);
+    tail.is_empty()
+        || components.split(|&c| c == BACKSLASH).all(|c| {
+            !c.is_empty()
+                && !c.contains(&SLASH)
+                && check_component(c).is_ok()
+                && !is_rare_device_name(c)
+        })
 }
 
 /// The length of `prefix` + `Volume{GUID}` at the start of `p` (the GUID in its 36-character
@@ -496,15 +525,7 @@ fn check_component(c: &[u16]) -> Result<(), PathError> {
 /// emulate all DOS parsing.
 #[must_use]
 pub fn is_reserved_name(c: &[u16]) -> bool {
-    let stem_end = c.iter().position(|&ch| ch == DOT).unwrap_or(c.len());
-    let stem = &c[..stem_end];
-    let stem_trimmed = {
-        let mut s = stem;
-        while let Some((&SPACE, head)) = s.split_last() {
-            s = head;
-        }
-        s
-    };
+    let stem_trimmed = device_stem(c);
     let reserved_plain = RESERVED.iter().any(|r| {
         let r: Vec<u16> = r.encode_utf16().collect();
         eq_ascii_ci(stem_trimmed, &r)
@@ -513,6 +534,29 @@ pub fn is_reserved_name(c: &[u16]) -> bool {
         && (starts_with_ascii_ci(stem_trimmed, "COM") || starts_with_ascii_ci(stem_trimmed, "LPT"))
         && (u16::from(b'0')..=u16::from(b'9')).contains(&stem_trimmed[3]);
     reserved_plain || reserved_numbered
+}
+
+/// The part of a name DOS device matching looks at: before the first dot, without trailing
+/// spaces.
+fn device_stem(c: &[u16]) -> &[u16] {
+    let end = c.iter().position(|&ch| ch == DOT).unwrap_or(c.len());
+    let mut stem = &c[..end];
+    while let Some((&SPACE, head)) = stem.split_last() {
+        stem = head;
+    }
+    stem
+}
+
+/// The device names [`is_reserved_name`] leaves out: `CONIN$`, `CONOUT$`, and `COM` or `LPT`
+/// with a superscript 1, 2 or 3. They matter only for a name that goes through DOS parsing.
+fn is_rare_device_name(c: &[u16]) -> bool {
+    let stem = device_stem(c);
+    let is = |name: &str| stem.len() == name.len() && starts_with_ascii_ci(stem, name);
+    is("CONIN$")
+        || is("CONOUT$")
+        || (stem.len() == 4
+            && (starts_with_ascii_ci(stem, "COM") || starts_with_ascii_ci(stem, "LPT"))
+            && matches!(stem[3], 0xB9 | 0xB2 | 0xB3))
 }
 
 /// Why a subtree may not be read through the shadow.
@@ -1368,7 +1412,51 @@ mod tests {
         assert!(is_nt_volume_root(&w(&format!(r"{root}\"))));
         assert!(!is_nt_volume_root(&w(&format!(r"{root}\x"))));
         assert!(!is_nt_volume_root(&w(&root.replace("??", "?\\"))));
-        assert_eq!(strip_nt_prefix(&w(r"\??\C:\x")), Some(&w(r"C:\x")[..]));
+    }
+
+    #[test]
+    fn link_targets_stay_absolute_and_name_the_same_object() {
+        for (substitute, target) in [
+            (r"\??\C:\x", r"C:\x"),
+            (r"\??\C:\", r"C:\"),
+            (r"\??\c:\a b\x.y\", r"c:\a b\x.y\"),
+            (r"\??\UNC\server\share", r"\\server\share"),
+            (r"\??\UNC\server\c$\dir\", r"\\server\c$\dir\"),
+            (
+                r"\??\Volume{11111111-0000-0000-0000-000000000000}\",
+                r"\\?\Volume{11111111-0000-0000-0000-000000000000}\",
+            ),
+            (r"\??\GLOBALROOT\Device\X\a", r"\\?\GLOBALROOT\Device\X\a"),
+            // The short spelling would be relative or name something else.
+            (r"\??\C:", r"\\?\C:"),
+            (r"\??\C:x", r"\\?\C:x"),
+            (r"\??\UNC\server", r"\\?\UNC\server"),
+            (r"\??\C:\odd.", r"\\?\C:\odd."),
+            (r"\??\C:\odd.\x", r"\\?\C:\odd.\x"),
+            (r"\??\C:\trail ", r"\\?\C:\trail "),
+            (r"\??\C:\a\..\b", r"\\?\C:\a\..\b"),
+            (r"\??\C:\a\\b", r"\\?\C:\a\\b"),
+            (r"\??\C:\\", r"\\?\C:\\"),
+            (r"\??\C:\a/b", r"\\?\C:\a/b"),
+            (r"\??\C:\aux.c", r"\\?\C:\aux.c"),
+            (r"\??\C:\conin$", r"\\?\C:\conin$"),
+            ("\\??\\C:\\com\u{b2}.log", "\\\\?\\C:\\com\u{b2}.log"),
+            (r"\??\UNC\server\share\odd.", r"\\?\UNC\server\share\odd."),
+            // No NT prefix: as stored.
+            (r"C:\odd.", r"C:\odd."),
+            (r"..\x", r"..\x"),
+        ] {
+            assert_eq!(
+                String::from_utf16_lossy(&win32_link_target(&w(substitute))),
+                target,
+                "{substitute}"
+            );
+        }
+        let long = "d".repeat(300);
+        assert_eq!(
+            win32_link_target(&w(&format!(r"\??\C:\{long}"))),
+            w(&format!(r"C:\{long}"))
+        );
     }
 
     /// A mount below a directory name the root grammar refuses is still crossed: walker

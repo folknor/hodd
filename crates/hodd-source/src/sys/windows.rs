@@ -76,7 +76,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
-use windows_sys::Win32::System::SystemServices::ACCESS_SYSTEM_SECURITY;
+use windows_sys::Win32::System::SystemServices::{ACCESS_SYSTEM_SECURITY, FILE_PERSISTENT_ACLS};
 
 use super::{
     Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
@@ -344,6 +344,28 @@ fn legacy_id_volume(f: &File) -> io::Result<bool> {
         .any(|known| fs.eq_ignore_ascii_case(known)))
 }
 
+/// Whether the handle's volume stores access control lists.
+fn persistent_acls(f: &File) -> io::Result<bool> {
+    let mut flags = 0u32;
+    // SAFETY: only the flags are requested, into a live local.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            f.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
 fn info_ex<T: Default>(f: &File, class: i32) -> io::Result<T> {
     let mut out = T::default();
     let size = u32::try_from(size_of::<T>()).map_err(io::Error::other)?;
@@ -485,8 +507,9 @@ const LOW_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
 enum SdAccess {
     /// `READ_CONTROL | ACCESS_SYSTEM_SECURITY | FILE_READ_EA`: full SD and EAs.
     High,
-    /// `READ_CONTROL | FILE_READ_EA`: SD without SACL, EAs.
-    Low,
+    /// `READ_CONTROL | FILE_READ_EA`: SD without SACL, EAs. `sacl_denied`: this entry's own
+    /// open with SACL access was denied, rather than the walk lacking the privilege.
+    Low { sacl_denied: bool },
     /// `FILE_READ_ATTRIBUTES` only: neither.
     None,
 }
@@ -522,13 +545,15 @@ fn nt_error(op: &str, status: NTSTATUS) -> io::Error {
 ///
 /// Once SACL access fails with `ERROR_PRIVILEGE_NOT_HELD`, SDs are read without the SACL
 /// for the rest of the walk (`policy`), like restic's `lowerPrivileges`. The switch is
-/// recorded on `policy` for the walker to report, not in `notes`.
+/// recorded on `policy` for the walker to report, not in `notes`. `ERROR_ACCESS_DENIED`
+/// lowers this entry only, and the result says so.
 fn open_meta(
     open: &dyn Fn(u32) -> io::Result<File>,
     policy: &SdPolicy,
     notes: &mut Vec<WindowsMetadataNote>,
 ) -> io::Result<(File, SdAccess)> {
     let base = FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL;
+    let mut sacl_denied = false;
     if !policy.low.load(Ordering::Relaxed) {
         match open(base | ACCESS_SYSTEM_SECURITY) {
             Ok(f) => return Ok((f, SdAccess::High)),
@@ -539,12 +564,12 @@ fn open_meta(
             }
             // restic: retry without the SACL, but don't switch for good (removable media
             // report access denied instead of a privilege error).
-            Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => {}
+            Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => sacl_denied = true,
             Err(e) => return Err(e),
         }
     }
     match open(base) {
-        Ok(f) => Ok((f, SdAccess::Low)),
+        Ok(f) => Ok((f, SdAccess::Low { sacl_denied })),
         Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => {
             let f = open(FILE_READ_ATTRIBUTES)?;
             notes.push(WindowsMetadataNote::AccessDenied);
@@ -714,7 +739,17 @@ fn stat_full(
             LOW_SECURITY_INFO
         };
         match security_descriptor(&f, info) {
-            Ok(sd) => win.attrs.security_descriptor = sd,
+            Ok(sd) => {
+                // FAT and exFAT deny SACL access too, but have no SACL to lose. If the
+                // volume cannot say, report the loss.
+                if sd.is_some()
+                    && access == (SdAccess::Low { sacl_denied: true })
+                    && persistent_acls(&f).unwrap_or(true)
+                {
+                    notes.push(WindowsMetadataNote::SaclDenied);
+                }
+                win.attrs.security_descriptor = sd;
+            }
             Err(e) => notes.push(WindowsMetadataNote::SecurityDescriptor(e.to_string())),
         }
         match extended_attributes(&f) {
@@ -1012,6 +1047,38 @@ mod tests {
         wrong.index ^= 1;
         assert!(reopen_content(&original, wrong, tag).is_err());
         assert!(reopen_content(&original, stat.id, Some(IO_REPARSE_TAG_DEDUP)).is_err());
+        Ok(())
+    }
+
+    /// A denied SACL is reported for each entry it hits and lowers no other entry's read.
+    #[test]
+    fn denied_sacl_access_is_noted_per_entry() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let policy = SdPolicy::default();
+        for name in ["first", "second"] {
+            let path = fixture.path().join(name);
+            std::fs::write(&path, b"")?;
+            let sacl_requests = std::cell::Cell::new(0);
+            let st = stat_full(
+                &|access| {
+                    if access & ACCESS_SYSTEM_SECURITY != 0 {
+                        sacl_requests.set(sacl_requests.get() + 1);
+                        return Err(win32_error(ERROR_ACCESS_DENIED));
+                    }
+                    path_open(&path, access, FILE_FLAG_OPEN_NO_RECALL)
+                },
+                false,
+                &policy,
+            )?;
+            assert_eq!(sacl_requests.get(), 1, "{name}");
+            assert!(st.win.attrs.security_descriptor.is_some(), "{name}");
+            assert!(
+                matches!(st.win.notes.as_slice(), [WindowsMetadataNote::SaclDenied]),
+                "{name}: {:?}",
+                st.win.notes
+            );
+        }
+        assert!(!policy.take_sacl_dropped());
         Ok(())
     }
 

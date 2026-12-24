@@ -87,7 +87,10 @@ impl WindowsAttributes {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone)]
 pub(crate) enum WindowsMetadataNote {
+    /// SeSecurityPrivilege is not held: no SACL for the rest of the walk.
     SaclDropped,
+    /// Access to this entry's SACL was denied; its descriptor was read without it.
+    SaclDenied,
     AccessDenied,
     SecurityDescriptor(String),
     ExtendedAttributes(String),

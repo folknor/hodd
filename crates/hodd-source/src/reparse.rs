@@ -2,8 +2,11 @@
 
 use hodd_vss::path::{
     IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, is_nt_volume_root, parse_reparse_link,
-    strip_nt_prefix,
+    win32_link_target,
 };
+
+/// `SYMLINK_FLAG_RELATIVE` ([MS-FSCC] 2.1.2.4): the substitute name is relative to the link.
+const SYMLINK_FLAG_RELATIVE: u32 = 1;
 
 /// `IO_REPARSE_TAG_CLOUD` .. `IO_REPARSE_TAG_CLOUD_F`: `0x9000_x01A`.
 const CLOUD_MASK: u32 = 0xFFFF_0FFF;
@@ -146,20 +149,30 @@ pub struct Link {
 }
 
 /// Parses the target from a symlink or mount point returned by `FSCTL_GET_REPARSE_POINT`.
-/// Uses the print name if present, otherwise the substitute name with a leading
-/// `\??\` removed.
+///
+/// The target is the substitute name, which Windows follows. The print name is display text
+/// that can differ from it, so it is never used, not even where the substitute is empty.
+/// An empty substitute, or one with a NUL (which no Win32 call can recreate), is `None`.
+///
+/// Restic's node has one target and no link kind, so a junction and a directory symlink to
+/// the same place are recorded alike, and so are some malformed absolute and relative
+/// symlinks. Extra generic attributes could tell them apart, but stock restic would then ask
+/// for an upgrade on every restore, and it recreates both kinds as symlinks in any case.
 #[must_use]
 pub fn parse_link(buf: &[u8]) -> Option<Link> {
     let link = parse_reparse_link(buf)?;
-    let is_volume_mount = link.symlink_flags.is_none() && is_nt_volume_root(&link.substitute_name);
     let sub = link.substitute_name;
-    let target = if link.print_name.is_empty() {
-        match strip_nt_prefix(&sub) {
-            Some(target) => target.to_vec(),
-            None => sub,
-        }
+    if sub.is_empty() || sub.contains(&0) {
+        return None;
+    }
+    let is_volume_mount = link.symlink_flags.is_none() && is_nt_volume_root(&sub);
+    let is_relative = link
+        .symlink_flags
+        .is_some_and(|flags| flags & SYMLINK_FLAG_RELATIVE != 0);
+    let target = if is_relative {
+        sub
     } else {
-        link.print_name
+        win32_link_target(&sub)
     };
     Some(Link {
         target,
@@ -243,7 +256,7 @@ mod tests {
                 r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
                 "",
                 None,
-                r"Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
                 true,
             ),
         ];
@@ -276,16 +289,22 @@ mod tests {
     }
 
     #[test]
-    fn symlink_print_name() {
-        let b = buf(
-            IO_REPARSE_TAG_SYMLINK,
-            r"\??\C:\target",
-            r"C:\target",
-            Some(0),
-        );
-        let t = parse_link(&b).expect("link parses");
-        assert_eq!(s(&t.target), r"C:\target");
-        assert!(!t.is_volume_mount);
+    fn print_name_is_never_the_target() {
+        for (tag, flags) in [
+            (IO_REPARSE_TAG_SYMLINK, Some(0)),
+            (IO_REPARSE_TAG_MOUNT_POINT, None),
+        ] {
+            let b = buf(tag, r"\??\C:\target", r"D:\display", flags);
+            let t = parse_link(&b).expect("link parses");
+            assert_eq!(s(&t.target), r"C:\target");
+            assert!(!t.is_volume_mount);
+            for unusable in ["", "C:\\a\0b"] {
+                assert_eq!(parse_link(&buf(tag, unusable, r"D:\display", flags)), None);
+            }
+        }
+        let relative = buf(IO_REPARSE_TAG_SYMLINK, r"..\x", r"D:\display", Some(1));
+        let t = parse_link(&relative).expect("link parses");
+        assert_eq!(s(&t.target), r"..\x");
     }
 
     #[test]
@@ -330,7 +349,8 @@ mod tests {
             let link =
                 parse_link(&buf(tag, &substitute, r"D:\display", flags)).expect("link parses");
             assert_eq!(link.is_volume_mount, expected, "{substitute}");
-            assert_eq!(s(&link.target), r"D:\display");
+            // Only the prefix changes, from the NT to the verbatim one.
+            assert_eq!(s(&link.target), substitute.replacen("??", r"\?", 1));
         }
     }
 
