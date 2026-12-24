@@ -71,7 +71,7 @@ struct Fixture {
     dir: TestDir,
     repo: PathBuf,
     password: PathBuf,
-    file: PathBuf,
+    source: PathBuf,
     restic: Restic,
     /// Every snapshot ID, sorted.
     all: Vec<String>,
@@ -137,7 +137,7 @@ fn five_snapshots() -> Result<Fixture> {
         dir,
         repo,
         password,
-        file,
+        source,
         restic,
         all,
     })
@@ -309,7 +309,7 @@ fn maintenance_applies_retention_and_stock_restic_restores() -> Result<()> {
         dir,
         repo,
         password,
-        file,
+        source,
         restic,
         ..
     } = five_snapshots()?;
@@ -337,15 +337,18 @@ fn maintenance_applies_retention_and_stock_restic_restores() -> Result<()> {
                     .is_some_and(|time| time.starts_with("2026-01-02"))
         })
         .context("genuine recent snapshot retained alongside the newer empty snapshot")?;
+    // Restore the fixture subtree so restic never has to reproduce ownership of
+    // host ancestors such as /home, whose IDs can be unmapped in a user namespace.
+    let id = recent["id"].as_str().context("snapshot ID")?;
+    let subtree = format!("{id}:{}", source.to_str().context("UTF-8 source path")?);
     let target = dir.path().join("restore");
     restic.run(&[
         "restore",
-        recent["id"].as_str().context("snapshot ID")?,
+        &subtree,
         "--target",
         target.to_str().context("UTF-8 restore target")?,
     ])?;
-    let absolute_file = file.canonicalize()?;
-    let restored = target.join(absolute_file.strip_prefix("/")?);
+    let restored = target.join("file.txt");
     assert_eq!(fs::read_to_string(restored)?, "new backup");
     Ok(())
 }
