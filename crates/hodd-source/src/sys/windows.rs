@@ -49,10 +49,11 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MR_MID_NOT_FOUND,
-    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
-    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_MR_MID_NOT_FOUND, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    NTSTATUS, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+    STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -68,32 +69,38 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_ID_INFO,
     FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FindClose, FindFirstFileW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, ReOpenFile,
-    SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FileAttributeTagInfo,
+    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStreamInfo,
+    FindClose, FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    READ_CONTROL, ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
-use windows_sys::Win32::System::SystemServices::{ACCESS_SYSTEM_SECURITY, FILE_PERSISTENT_ACLS};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_SYSTEM_SECURITY, FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS,
+};
 
 use super::{
     Entry, FileId, IdScheme, IdentityChanged, Kind, SdPolicy, Stat, append_resolved_ancestors,
     verify,
 };
+use crate::attributes::{ExtendedAttributes, MetadataNote, RawAttribute};
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
     EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, Link, PROVIDER_STATE, classify, parse_link,
+    FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_WOF, Link, PROVIDER_STATE, classify, parse_link,
 };
-use crate::winattrs::{self, WinMeta, WindowsMetadataNote};
+use crate::streams;
+use crate::winattrs::{self, WindowsAttributes};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_BUFFER_WORDS: usize = 8192;
 const INITIAL_EA_BUFFER_BYTES: usize = 1024;
 const MAX_EA_BUFFER_BYTES: usize = 1 << 20;
+const INITIAL_STREAM_BUFFER_BYTES: usize = 1024;
+const MAX_STREAM_BUFFER_BYTES: usize = 1 << 24;
 const INITIAL_FINAL_PATH_UNITS: usize = 512;
 const FILESYSTEM_NAME_UNITS: usize = 64;
 const LEGACY_ID_FILESYSTEMS: [&str; 3] = ["FAT", "FAT32", "exFAT"];
@@ -129,6 +136,17 @@ const _: () = {
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes) == dirinfo::FILE_ATTRIBUTES);
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength) == dirinfo::FILE_NAME_LENGTH);
     assert!(std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName) == dirinfo::FILE_NAME);
+};
+
+const _: () = {
+    assert!(std::mem::offset_of!(FILE_STREAM_INFO, NextEntryOffset) == 0);
+    assert!(std::mem::offset_of!(FILE_STREAM_INFO, StreamNameLength) == 4);
+    assert!(std::mem::offset_of!(FILE_STREAM_INFO, StreamSize) == 8);
+    assert!(
+        std::mem::offset_of!(FILE_STREAM_INFO, StreamAllocationSize)
+            == streams::STREAM_ALLOCATION_SIZE
+    );
+    assert!(std::mem::offset_of!(FILE_STREAM_INFO, StreamName) == streams::STREAM_NAME);
 };
 
 /// An opened directory: children are stat'ed and opened relative to its handle.
@@ -344,8 +362,8 @@ fn legacy_id_volume(f: &File) -> io::Result<bool> {
         .any(|known| fs.eq_ignore_ascii_case(known)))
 }
 
-/// Whether the handle's volume stores access control lists.
-fn persistent_acls(f: &File) -> io::Result<bool> {
+/// The capability flags of the handle's volume.
+fn volume_flags(f: &File) -> io::Result<u32> {
     let mut flags = 0u32;
     // SAFETY: only the flags are requested, into a live local.
     let ok = unsafe {
@@ -363,7 +381,7 @@ fn persistent_acls(f: &File) -> io::Result<bool> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+    Ok(flags)
 }
 
 fn info_ex<T: Default>(f: &File, class: i32) -> io::Result<T> {
@@ -471,7 +489,9 @@ fn stat_basic(f: &File, recall_on_open: bool) -> io::Result<(Stat, FILE_BASIC_IN
         uid: None,
         gid: None,
         links: u64::from(bh.nNumberOfLinks),
-        win: WinMeta::default(),
+        win: WindowsAttributes::default(),
+        xattrs: ExtendedAttributes::default(),
+        notes: Vec::new(),
     };
     Ok((st, basic))
 }
@@ -550,7 +570,7 @@ fn nt_error(op: &str, status: NTSTATUS) -> io::Error {
 fn open_meta(
     open: &dyn Fn(u32) -> io::Result<File>,
     policy: &SdPolicy,
-    notes: &mut Vec<WindowsMetadataNote>,
+    notes: &mut Vec<MetadataNote>,
 ) -> io::Result<(File, SdAccess)> {
     let base = FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL;
     let mut sacl_denied = false;
@@ -572,7 +592,7 @@ fn open_meta(
         Ok(f) => Ok((f, SdAccess::Low { sacl_denied })),
         Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => {
             let f = open(FILE_READ_ATTRIBUTES)?;
-            notes.push(WindowsMetadataNote::AccessDenied);
+            notes.push(MetadataNote::AccessDenied);
             Ok((f, SdAccess::None))
         }
         Err(e) => Err(e),
@@ -617,7 +637,7 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Extended attributes via `NtQueryEaFile` (port of restic's `fgetEA`).
-fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
+fn extended_attributes(f: &File) -> io::Result<Vec<RawAttribute>> {
     query_extended_attributes(|buf, len| {
         let mut iosb = IO_STATUS_BLOCK::default();
         // SAFETY: `buf` is writable for `len` bytes; no EA list, no index.
@@ -640,7 +660,7 @@ fn extended_attributes(f: &File) -> io::Result<Vec<(String, Vec<u8>)>> {
 
 fn query_extended_attributes(
     mut query: impl FnMut(&mut [u32], u32) -> (NTSTATUS, usize),
-) -> io::Result<Vec<(String, Vec<u8>)>> {
+) -> io::Result<Vec<RawAttribute>> {
     let mut len = INITIAL_EA_BUFFER_BYTES;
     loop {
         // u32 elements: FILE_FULL_EA_INFORMATION needs 4-byte alignment.
@@ -667,13 +687,64 @@ fn query_extended_attributes(
     }
 }
 
+/// The raw `FILE_STREAM_INFO` chain of a handle, `None` where it has no streams at all.
+fn stream_info(f: &File) -> io::Result<Option<Vec<u8>>> {
+    let mut len = INITIAL_STREAM_BUFFER_BYTES;
+    loop {
+        // u64 elements: FILE_STREAM_INFO needs 8-byte alignment.
+        let mut buf = vec![0u64; len / size_of::<u64>()];
+        let bytes_len = size_of_val(buf.as_slice());
+        let size = u32::try_from(bytes_len).map_err(io::Error::other)?;
+        // SAFETY: `buf` is writable for `size` bytes and suitably aligned.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                f.as_raw_handle(),
+                FileStreamInfo,
+                buf.as_mut_ptr().cast::<c_void>(),
+                size,
+            )
+        };
+        if ok != 0 {
+            // SAFETY: plain bytes view of the initialised u64 buffer.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_len) };
+            return Ok(Some(bytes.to_vec()));
+        }
+        let e = io::Error::last_os_error();
+        if is_os_error(&e, ERROR_HANDLE_EOF) {
+            return Ok(None);
+        }
+        let short = is_os_error(&e, ERROR_MORE_DATA) || is_os_error(&e, ERROR_INSUFFICIENT_BUFFER);
+        if !short || len >= MAX_STREAM_BUFFER_BYTES {
+            return Err(e);
+        }
+        len *= 2;
+    }
+}
+
+/// Notes about the alternate data streams of the handle's object, which are not backed up.
+/// A failed query is reported unless the volume says it has no named streams.
+fn handle_stream_notes(f: &File, wof: bool, object: &str) -> Vec<MetadataNote> {
+    match stream_info(f) {
+        Ok(None) => Vec::new(),
+        Ok(Some(info)) => streams::notes(&info, wof, object),
+        Err(_) if volume_flags(f).is_ok_and(|flags| flags & FILE_NAMED_STREAMS == 0) => Vec::new(),
+        Err(e) => vec![MetadataNote::StreamsUnchecked(format!("{object}{e}"))],
+    }
+}
+
+/// [`handle_stream_notes`] for an opened directory. `object` says which object at the
+/// reported path it is.
+pub fn stream_notes(dir: &Dir, object: &str) -> Vec<MetadataNote> {
+    handle_stream_notes(&dir.0, false, object)
+}
+
 fn record_timestamp<T>(
     value: Option<T>,
     field: &'static str,
-    notes: &mut Vec<WindowsMetadataNote>,
+    notes: &mut Vec<MetadataNote>,
 ) -> Option<T> {
     if value.is_none() {
-        notes.push(WindowsMetadataNote::Timestamp(field));
+        notes.push(MetadataNote::Timestamp(field));
     }
     value
 }
@@ -691,7 +762,7 @@ fn stat_full(
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
     let (mut st, basic) = stat_basic(&f, recall_on_open)?;
-    let mut win = WinMeta::default();
+    let mut win = WindowsAttributes::default();
     st.mtime = record_timestamp(
         filetime_to_system_time(basic.LastWriteTime),
         "mtime",
@@ -702,7 +773,7 @@ fn stat_full(
         "ctime",
         &mut notes,
     );
-    win.attrs.creation_time = record_timestamp(
+    win.creation_time = record_timestamp(
         u64::try_from(basic.CreationTime).ok(),
         "creation",
         &mut notes,
@@ -719,7 +790,7 @@ fn stat_full(
     } else {
         attrs
     };
-    win.attrs.file_attributes = Some(recorded);
+    win.file_attributes = Some(recorded);
     // A mount can be emitted as a directory. Read its metadata through the same
     // no-follow handle used for its stat. SD and EA reads on this kind of handle
     // still need runtime verification on Windows.
@@ -744,21 +815,28 @@ fn stat_full(
                 // volume cannot say, report the loss.
                 if sd.is_some()
                     && access == (SdAccess::Low { sacl_denied: true })
-                    && persistent_acls(&f).unwrap_or(true)
+                    && volume_flags(&f).map_or(true, |flags| flags & FILE_PERSISTENT_ACLS != 0)
                 {
-                    notes.push(WindowsMetadataNote::SaclDenied);
+                    notes.push(MetadataNote::SaclDenied);
                 }
-                win.attrs.security_descriptor = sd;
+                win.security_descriptor = sd;
             }
-            Err(e) => notes.push(WindowsMetadataNote::SecurityDescriptor(e.to_string())),
+            Err(e) => notes.push(MetadataNote::SecurityDescriptor(e.to_string())),
         }
         match extended_attributes(&f) {
-            Ok(eas) => win.eas = eas,
-            Err(e) => notes.push(WindowsMetadataNote::ExtendedAttributes(e.to_string())),
+            Ok(list) => st.xattrs.list = list,
+            Err(e) => {
+                st.xattrs.incomplete = true;
+                notes.push(MetadataNote::ExtendedAttributes(e.to_string()));
+            }
         }
+    } else if with_sd {
+        st.xattrs.incomplete = true;
     }
-    win.notes = notes;
+    let wof = st.kind == Kind::FilterFile(IO_REPARSE_TAG_WOF);
+    notes.extend(handle_stream_notes(&f, wof, ""));
     st.win = win;
+    st.notes = notes;
     Ok(st)
 }
 
@@ -1007,7 +1085,7 @@ mod tests {
     // and post-open checks directly even when the walk would see a plain file.
     #[test]
     fn reopen_wof_content_checks_identity_and_class() -> anyhow::Result<()> {
-        use crate::reparse::{IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
+        use crate::reparse::IO_REPARSE_TAG_DEDUP;
         use std::io::Read;
         use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
 
@@ -1071,11 +1149,11 @@ mod tests {
                 &policy,
             )?;
             assert_eq!(sacl_requests.get(), 1, "{name}");
-            assert!(st.win.attrs.security_descriptor.is_some(), "{name}");
+            assert!(st.win.security_descriptor.is_some(), "{name}");
             assert!(
-                matches!(st.win.notes.as_slice(), [WindowsMetadataNote::SaclDenied]),
+                matches!(st.notes.as_slice(), [MetadataNote::SaclDenied]),
                 "{name}: {:?}",
-                st.win.notes
+                st.notes
             );
         }
         assert!(!policy.take_sacl_dropped());

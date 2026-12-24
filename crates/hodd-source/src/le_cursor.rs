@@ -35,6 +35,10 @@ impl<'a> LeCursor<'a> {
         Some(u32::from_le_bytes(self.array()?))
     }
 
+    pub(super) fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.array()?))
+    }
+
     pub(super) fn wide(&mut self, len: usize) -> Option<Vec<u16>> {
         let (pairs, remainder) = self.take(len)?.as_chunks::<{ size_of::<u16>() }>();
         remainder

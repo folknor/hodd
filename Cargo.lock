@@ -381,6 +381,7 @@ dependencies = [
  "hodd-repo",
  "hodd-test-fixture",
  "hodd-vss",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -390,6 +391,9 @@ dependencies = [
 [[package]]
 name = "hodd-test-fixture"
 version = "0.0.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "hodd-verify"

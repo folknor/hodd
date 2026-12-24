@@ -8,6 +8,7 @@
 //! Portable parts (excludes, roots, reparse buffer parsing, the walk itself) are tested on
 //! Linux; the `sys` module holds the per-OS file system calls.
 
+mod attributes;
 #[cfg(any(windows, test))]
 mod dirinfo;
 pub mod excludes;
@@ -20,9 +21,12 @@ mod reparse;
 mod resolve;
 pub(crate) mod roots;
 pub(crate) mod source;
+#[cfg(any(windows, test))]
+mod streams;
 mod sys;
 mod winattrs;
 
+pub use attributes::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES};
 pub use excludes::{
     ExcludeError, ExcludeHostPaths, ExcludeRules, ExcludeSet, RejectedAnchor, ValidatedExcludes,
     WINDOWS_SYSTEM_PRESET,

@@ -9,7 +9,8 @@
 //! - `windows.file_attributes`: `uint32` → a JSON number;
 //! - `windows.security_descriptor`: `[]byte` → standard padded base64 of the self-relative SD.
 //!
-//! Windows extended attributes go into the ordinary `extended_attributes` list; the
+//! Windows extended attributes go into the ordinary `extended_attributes` list, except for
+//! what that list cannot hold ([`crate::attributes`]). The
 //! `FILE_FULL_EA_INFORMATION` buffer parser here follows restic's `ea_windows.go` (which
 //! uses go-winio's decoder). Everything here is portable and tested on Linux; the Windows
 //! calls that fill it live in `sys/windows.rs`.
@@ -18,10 +19,11 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use hodd_repo::repofile::ExtendedAttribute;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+#[cfg(any(windows, test))]
+use crate::attributes::RawAttribute;
 #[cfg(any(windows, test))]
 use crate::le_cursor::LeCursor;
 
@@ -51,8 +53,8 @@ struct Filetime {
     high_date_time: u32,
 }
 
-fn raw<T: Serialize>(v: &T) -> Option<Box<RawValue>> {
-    // Serialising a u32, a two-u32 struct or a string can't fail.
+pub(crate) fn raw<T: Serialize>(v: &T) -> Option<Box<RawValue>> {
+    // Serialising numbers, strings and structs of them can't fail.
     serde_json::value::to_raw_value(v).ok()
 }
 
@@ -84,57 +86,19 @@ impl WindowsAttributes {
     }
 }
 
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone)]
-pub(crate) enum WindowsMetadataNote {
-    /// SeSecurityPrivilege is not held: no SACL for the rest of the walk.
-    SaclDropped,
-    /// Access to this entry's SACL was denied; its descriptor was read without it.
-    SaclDenied,
-    AccessDenied,
-    SecurityDescriptor(String),
-    ExtendedAttributes(String),
-    Timestamp(&'static str),
-}
-
-/// Windows metadata collected for one entry, beyond what the plain stat has.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct WinMeta {
-    pub attrs: WindowsAttributes,
-    /// Extended attributes, in the order the file system returned them.
-    pub eas: Vec<(String, Vec<u8>)>,
-    /// Collection warnings (e.g. a security descriptor that could not be read).
-    #[cfg(any(windows, test))]
-    pub notes: Vec<WindowsMetadataNote>,
-}
-
-impl WinMeta {
-    /// The extended attributes to store on the node.
-    #[must_use]
-    pub fn extended_attributes(&self) -> Vec<ExtendedAttribute> {
-        self.eas
-            .iter()
-            .map(|(name, value)| ExtendedAttribute {
-                name: name.clone(),
-                value: Some(value.clone()),
-            })
-            .collect()
-    }
-}
-
 /// Parses a chain of `FILE_FULL_EA_INFORMATION` records (`NtQueryEaFile` output):
 /// `NextEntryOffset: u32, Flags: u8, EaNameLength: u8, EaValueLength: u16`, then the name,
-/// a NUL and the value. Non-UTF-8 names are converted lossily, as Go's JSON encoder would.
+/// a NUL and the value. Names stay raw bytes: they are in no known encoding.
 /// `None` if a record is truncated, its name terminator is missing, or the chain
 /// overlaps a record or points outside the buffer.
 #[cfg(any(windows, test))]
 #[must_use]
-pub(crate) fn parse_full_ea(mut record: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn parse_full_ea(mut record: &[u8]) -> Option<Vec<RawAttribute>> {
     let mut out = Vec::new();
     while !record.is_empty() {
         let mut cursor = LeCursor::new(record);
         let next = usize::try_from(cursor.u32()?).ok()?;
-        cursor.take(1)?; // Flags.
+        let flags = cursor.u8()?;
         let name_len = usize::from(cursor.u8()?);
         let value_len = usize::from(cursor.u16()?);
         let name = cursor.take(name_len)?;
@@ -142,7 +106,11 @@ pub(crate) fn parse_full_ea(mut record: &[u8]) -> Option<Vec<(String, Vec<u8>)>>
             return None;
         }
         let value = cursor.take(value_len)?;
-        out.push((String::from_utf8_lossy(name).into_owned(), value.to_vec()));
+        out.push(RawAttribute {
+            name: name.to_vec(),
+            flags,
+            value: value.to_vec(),
+        });
         if next == 0 {
             break;
         }
@@ -195,6 +163,14 @@ mod tests {
         assert!(WindowsAttributes::default().to_generic().is_empty());
     }
 
+    fn ea(name: &[u8], flags: u8, value: &[u8]) -> RawAttribute {
+        RawAttribute {
+            name: name.to_vec(),
+            flags,
+            value: value.to_vec(),
+        }
+    }
+
     fn ea_record(next: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
         let mut r = next.to_le_bytes().to_vec();
         r.push(0);
@@ -218,7 +194,7 @@ mod tests {
                     \0\0\0\0\0\x02\x01\0BC\0\x42";
         assert_eq!(
             parse_full_ea(buf),
-            Some(vec![("A".into(), vec![1, 0, 255]), ("BC".into(), vec![66])])
+            Some(vec![ea(b"A", 0, &[1, 0, 255]), ea(b"BC", 0, &[66])])
         );
     }
 
@@ -227,10 +203,7 @@ mod tests {
         for len in 1..=128 {
             let value = vec![0x55; len];
             let last = ea_record(0, b"X", &value);
-            assert_eq!(
-                parse_full_ea(&last),
-                Some(vec![("X".into(), value.clone())])
-            );
+            assert_eq!(parse_full_ea(&last), Some(vec![ea(b"X", 0, &value)]));
             for end in 1..last.len() {
                 assert!(parse_full_ea(&last[..end]).is_none());
             }
@@ -241,7 +214,7 @@ mod tests {
             chain.extend(&last);
             assert_eq!(
                 parse_full_ea(&chain),
-                Some(vec![("X".into(), value.clone()), ("X".into(), value)])
+                Some(vec![ea(b"X", 0, &value), ea(b"X", 0, &value)])
             );
             let overlap = u32::try_from(last.len() - 1).expect("test EA fits u32");
             chain[..4].copy_from_slice(&overlap.to_le_bytes());
@@ -259,32 +232,20 @@ mod tests {
         let next = u32::try_from(first.len())?;
         first[0..4].copy_from_slice(&next.to_le_bytes());
         let mut buf = first;
-        buf.extend(ea_record(0, b"B\xff", b""));
+        let mut flagged = ea_record(0, b"B\xff", b"");
+        flagged[4] = 0x80;
+        buf.extend(flagged);
         // Trailing zeros (an over-sized buffer) are ignored after the last record.
         buf.extend([0; 16]);
         assert_eq!(
             parse_full_ea(&buf).ok_or_else(|| anyhow::anyhow!("EA chain parses"))?,
-            [
-                ("USER.A".to_owned(), b"hello".to_vec()),
-                ("B\u{fffd}".to_owned(), Vec::new()),
-            ]
+            [ea(b"USER.A", 0, b"hello"), ea(b"B\xff", 0x80, b""),]
         );
         assert_eq!(
             parse_full_ea(&[]).ok_or_else(|| anyhow::anyhow!("empty chain parses"))?,
             []
         );
         assert!(parse_full_ea(&buf[..10]).is_none());
-        let meta = WinMeta {
-            eas: parse_full_ea(&buf).ok_or_else(|| anyhow::anyhow!("EA chain parses"))?,
-            ..WinMeta::default()
-        };
-        let attributes = meta.extended_attributes();
-        assert_eq!(attributes[0].value.as_deref(), Some(&b"hello"[..]));
-        assert_eq!(attributes[1].value.as_deref(), Some(&[][..]));
-        assert_eq!(
-            serde_json::to_string(&attributes)?,
-            "[{\"name\":\"USER.A\",\"value\":\"aGVsbG8=\"},{\"name\":\"B\u{fffd}\",\"value\":\"\"}]"
-        );
         Ok(())
     }
 }

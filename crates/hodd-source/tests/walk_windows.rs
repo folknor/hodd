@@ -4,7 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{OpenOptionsExt, symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle;
@@ -15,17 +15,18 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, ensure};
 use hodd_repo::{ReadSource, ReadSourceEntry, ReadSourceOpen};
 use hodd_source::{
-    BackupFile, CREATION_TIME, ExcludeRules, ExcludeSet, FILE_ATTRIBUTES, LiveResolver, NoteSink,
-    Resolved, Resolver, RootError, Roots, SECURITY_DESCRIPTOR, ShadowSource, WalkNoteKind,
-    canonical_roots, check_aliases,
+    BackupFile, CREATION_TIME, EXTENDED_ATTRIBUTES, ExcludeRules, ExcludeSet, FILE_ATTRIBUTES,
+    LiveResolver, NoteSink, Resolved, Resolver, RootError, Roots, SECURITY_DESCRIPTOR,
+    ShadowSource, WalkNoteKind, canonical_roots, check_aliases,
 };
 use hodd_test_fixture::TestDir;
 use hodd_vss::{OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
 use windows_sys::Wdk::Storage::FileSystem::NtSetEaFile;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_EA, FileAttributeTagInfo,
-    GetCompressedFileSizeW, GetFileInformationByHandleEx, GetShortPathNameW, INVALID_FILE_SIZE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_EA,
+    FileAttributeTagInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx, GetShortPathNameW,
+    INVALID_FILE_SIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_WOF;
@@ -205,6 +206,7 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     let wof = root.join("WofFile");
     let logical = b"Windows Overlay Filter test data\n".repeat(8192);
     fs::write(&wof, &logical)?;
+    fs::write(root.join("WofFile:user"), b"mine")?;
     let output = Command::new("compact.exe")
         .args(["/c", "/exe:xpress4k", "WofFile"])
         .current_dir(&root)
@@ -337,7 +339,9 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The `.nobackup` marker drops Omit with one note; SaclDropped is the only other kind.
+    // The `.nobackup` marker drops Omit with one note. The user's stream on the WOF file is
+    // reported. The filter's own backing stream is not, unless the filter hides the tag that
+    // identifies it and still shows the stream.
     let markers = notes
         .iter()
         .filter(|(kind, _, _)| *kind == WalkNoteKind::ExcludedByMarker)
@@ -349,8 +353,163 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     assert!(
         notes.iter().all(|(kind, _, _)| matches!(
             kind,
-            WalkNoteKind::SaclDropped | WalkNoteKind::ExcludedByMarker
+            WalkNoteKind::SaclDropped
+                | WalkNoteKind::ExcludedByMarker
+                | WalkNoteKind::AlternateDataStreams
         )),
+        "{notes:?}"
+    );
+    let streams = stream_notes(&notes);
+    let [(path, detail)] = streams.as_slice() else {
+        anyhow::bail!("expected one stream note, got {streams:?}");
+    };
+    assert_eq!(*path, label.join("WofFile"));
+    let user = "`user` (4 bytes)";
+    let with_backing = tag != IO_REPARSE_TAG_WOF
+        && detail.starts_with("`WofCompressedData` (")
+        && detail.ends_with(&format!(", {user}"));
+    assert!(detail == user || with_backing, "tag {tag:#x}: {detail}");
+    Ok(())
+}
+
+fn stream_notes(notes: &[Note]) -> Vec<(PathBuf, String)> {
+    notes
+        .iter()
+        .filter(|(kind, _, _)| *kind == WalkNoteKind::AlternateDataStreams)
+        .filter_map(|(_, path, detail)| Some((path.clone()?, detail.clone())))
+        .collect()
+}
+
+/// Each object is asked for its own streams: a link for the link's, and a crossed mount for
+/// those of the mount folder and of the directory mounted there.
+#[test]
+fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let root = fixture.path();
+    let target = root.join("Target");
+    fs::create_dir(&target)?;
+    fs::write(target.join("Probe"), b"content")?;
+    fs::write(target.join("Probe:first"), b"1")?;
+    fs::write(target.join("Probe:second"), b"22")?;
+    junction(root)?;
+    for (path, name, bytes) in [
+        (&target, "of-target", &b"333"[..]),
+        (&root.join("Junction"), "of-junction", b"4444"),
+    ] {
+        let mut stream = path.clone().into_os_string();
+        stream.push(format!(":{name}"));
+        let mut stream = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(stream)?;
+        stream.write_all(bytes)?;
+    }
+
+    let roots = roots(&[root.to_owned()])?;
+    let label = roots.as_paths()[0].clone();
+    let (target, edge) = (label.join("Target"), label.join("Junction"));
+    let rules = ExcludeRules::default();
+    let of_target = "`of-target` (3 bytes)";
+    let of_junction = "`of-junction` (4 bytes)";
+    let of_probe = "`first` (1 bytes), `second` (2 bytes)";
+    let expected = |notes: &[(&PathBuf, String)]| {
+        notes
+            .iter()
+            .map(|(path, detail)| ((*path).clone(), detail.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let (_, notes) = collect(roots.clone(), LiveResolver, &rules)?;
+    let notes = notes
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        stream_notes(&notes),
+        expected(&[
+            (&edge, of_junction.into()),
+            (&target, of_target.into()),
+            (&target.join("Probe"), of_probe.into()),
+        ])
+    );
+
+    let mapping = MountMapping {
+        edge: edge.clone(),
+        resolution: LiveResolver.resolve(&target),
+    };
+    let (_, notes) = collect(roots.clone(), mapping, &rules)?;
+    let notes = notes
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        stream_notes(&notes),
+        expected(&[
+            (&edge, format!("mounted directory: {of_target}")),
+            (&edge, of_junction.into()),
+            (&edge.join("Probe"), of_probe.into()),
+            (&target, of_target.into()),
+            (&target.join("Probe"), of_probe.into()),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn extended_attribute_flags_are_kept_beside_the_ordinary_list() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let file = fixture.path().join("Payload");
+    fs::write(&file, b"data")?;
+    // FILE_FULL_EA_INFORMATION with FILE_NEED_EA, u32-aligned: name "ONE", value 0x42.
+    let record = [0, 0x0001_0380, u32::from_le_bytes(*b"ONE\0"), 0x42];
+    let handle = OpenOptions::new().access_mode(FILE_WRITE_EA).open(&file)?;
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: handle is live, iosb is writable and record is aligned and readable.
+    let status = unsafe {
+        NtSetEaFile(
+            handle.as_raw_handle(),
+            &raw mut iosb,
+            record.as_ptr().cast(),
+            u32::try_from(size_of_val(&record))?,
+        )
+    };
+    ensure!(status == 0, "NtSetEaFile returned {status:#010x}");
+    drop(handle);
+
+    let (entries, notes) = collect(
+        roots(&[fixture.path().to_owned()])?,
+        LiveResolver,
+        &ExcludeRules::default(),
+    )?;
+    let [_, entry] = entries.as_slice() else {
+        anyhow::bail!("expected the root and one file");
+    };
+    let [ea] = entry.node.meta.extended_attributes.as_slice() else {
+        anyhow::bail!("expected one extended attribute");
+    };
+    assert_eq!(
+        (ea.name.as_str(), ea.value.as_deref()),
+        ("ONE", Some(&[0x42][..]))
+    );
+    assert_eq!(
+        entry
+            .node
+            .generic_attributes
+            .get(EXTENDED_ATTRIBUTES)
+            .map(|value| value.get()),
+        Some(r#"{"attributes":[{"name":"T05F","flags":128}]}"#)
+    );
+    let notes = notes
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        notes.iter().any(|(kind, path, _)| {
+            *kind == WalkNoteKind::ExtendedAttributesNotRestorable
+                && path.as_ref() == Some(&entry.path)
+        }),
         "{notes:?}"
     );
     Ok(())

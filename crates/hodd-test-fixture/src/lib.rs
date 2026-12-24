@@ -5,9 +5,12 @@
 //! named by `HODD_TEST_SCRATCH` at run time (for a binary run away from that checkout).
 //! `cargo clean` and Cargo's build-directory layout do not touch it.
 //!
-//! [`interop`] locates and runs the pinned stock restic and rest-server releases.
+//! [`interop`] locates and runs the pinned stock restic and rest-server releases. `xattr` sets
+//! and lists Linux extended attributes.
 
 pub mod interop;
+#[cfg(target_os = "linux")]
+pub mod xattr;
 
 use std::{
     fs::{self, DirBuilder},

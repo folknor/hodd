@@ -13,8 +13,10 @@
 //!
 //! A custom source lets the walker switch volumes while retaining the original paths,
 //! open Windows entries with backup intent and attach metadata from the handles it opened.
-//! Alternate data streams are outside the walk. Nodes record link counts without encoding
-//! hard-link relationships between paths.
+//! Alternate data streams are not backed up: the walk reports each entry that has them.
+//! Storing them as `name:stream` files would restore as the wrong thing off NTFS, and blobs
+//! named only in a generic attribute would be deleted by restic's prune, which follows file
+//! content. Nodes record link counts without encoding hard-link relationships between paths.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -30,12 +32,12 @@ use hodd_repo::{
     RusticResult,
 };
 
+use crate::attributes::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES, MetadataNote, Unread};
 use crate::excludes::ExcludeSet;
 use crate::resolve::{Resolved, Resolver};
 use crate::roots::Roots;
 use crate::sys::{self, FileId, Kind, Stat};
-#[cfg(any(windows, test))]
-use crate::winattrs::WindowsMetadataNote;
+use crate::winattrs;
 
 use self::reader::BackupReader;
 
@@ -47,7 +49,10 @@ pub enum WalkNoteKind {
     SecurityDescriptor,
     ExtendedAttributes,
     SecurityDescriptorAndExtendedAttributes,
+    ExtendedAttributesNotRestorable,
     SaclDropped,
+    AlternateDataStreams,
+    AlternateDataStreamsUnchecked,
     Timestamp,
     ExcludedByGlob,
     ExcludedByMarker,
@@ -67,7 +72,12 @@ impl WalkNoteKind {
             Self::SecurityDescriptorAndExtendedAttributes => {
                 "security descriptors and extended attributes not read"
             }
+            Self::ExtendedAttributesNotRestorable => {
+                "extended attributes stock restic cannot fully restore"
+            }
             Self::SaclDropped => "SACLs not backed up",
+            Self::AlternateDataStreams => "alternate data streams not backed up",
+            Self::AlternateDataStreamsUnchecked => "alternate data streams not checked",
             Self::Timestamp => "timestamps omitted",
             Self::ExcludedByGlob => "entries excluded by glob",
             Self::ExcludedByMarker => "directories excluded by if-present",
@@ -108,36 +118,43 @@ impl Notes {
         );
     }
 
-    #[cfg(any(windows, test))]
-    fn windows_metadata(&self, path: &Path, note: &WindowsMetadataNote) {
+    fn metadata(&self, path: &Path, note: &MetadataNote) {
         match note {
-            WindowsMetadataNote::Timestamp(field) => self.omitted_timestamp(path, field),
-            WindowsMetadataNote::SaclDropped => self.warn(
+            MetadataNote::Timestamp(field) => self.omitted_timestamp(path, field),
+            MetadataNote::SaclDropped => self.warn(
                 WalkNoteKind::SaclDropped,
                 None,
                 "SACL access needs SeSecurityPrivilege, which is not held: SACLs are \
                  not backed up for the rest of this run",
             ),
-            WindowsMetadataNote::SaclDenied => self.warn(
+            MetadataNote::SaclDenied => self.warn(
                 WalkNoteKind::SaclDropped,
                 Some(path),
                 "access denied when requesting the SACL: the security descriptor was backed \
                  up without it",
             ),
-            WindowsMetadataNote::AccessDenied => self.warn(
+            MetadataNote::AccessDenied => self.warn(
                 WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
                 Some(path),
                 "security descriptor and EAs not readable (access denied)",
             ),
-            WindowsMetadataNote::SecurityDescriptor(error) => self.warn(
+            MetadataNote::SecurityDescriptor(error) => self.warn(
                 WalkNoteKind::SecurityDescriptor,
                 Some(path),
                 &format!("security descriptor not read: {error}"),
             ),
-            WindowsMetadataNote::ExtendedAttributes(error) => self.warn(
+            MetadataNote::ExtendedAttributes(error) => self.warn(
                 WalkNoteKind::ExtendedAttributes,
                 Some(path),
                 &format!("extended attributes not read: {error}"),
+            ),
+            MetadataNote::Streams(streams) => {
+                self.warn(WalkNoteKind::AlternateDataStreams, Some(path), streams);
+            }
+            MetadataNote::StreamsUnchecked(error) => self.warn(
+                WalkNoteKind::AlternateDataStreamsUnchecked,
+                Some(path),
+                error,
             ),
         }
     }
@@ -346,21 +363,29 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     // existing link metadata policy for junctions and mounts left as links.
     #[cfg(any(windows, test))]
     let mount_link = matches!(st.kind, Kind::MountPoint { .. });
-    #[cfg(any(windows, test))]
-    for note in &st.win.notes {
+    #[cfg(not(any(windows, test)))]
+    let mount_link = false;
+    for note in &st.notes {
         if !mount_link
             || matches!(
                 note,
-                WindowsMetadataNote::AccessDenied | WindowsMetadataNote::Timestamp(_)
+                MetadataNote::AccessDenied
+                    | MetadataNote::Timestamp(_)
+                    | MetadataNote::Streams(_)
+                    | MetadataNote::StreamsUnchecked(_)
             )
         {
-            notes.windows_metadata(original, note);
+            notes.metadata(original, note);
         }
     }
     let name = original.file_name().unwrap_or(original.as_os_str());
     let mtime = timestamp(st.mtime, original, "mtime", notes);
     let meta = Metadata {
-        extended_attributes: st.win.extended_attributes(),
+        extended_attributes: if mount_link {
+            Vec::new()
+        } else {
+            st.xattrs.ordinary()
+        },
         mode: Some(st.mode),
         mtime,
         // Match restic's default: reading files and listing directories can change atime.
@@ -376,15 +401,31 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     };
     let mut node = Node::new_node(name, node_type, meta);
     // Encode Windows metadata in restic's node format (crate::winattrs).
-    node.generic_attributes = st.win.attrs.to_generic();
-    #[cfg(any(windows, test))]
+    node.generic_attributes = st.win.to_generic();
     if mount_link {
-        node.meta.extended_attributes.clear();
         _ = node
             .generic_attributes
-            .remove(crate::winattrs::SECURITY_DESCRIPTOR);
+            .remove(winattrs::SECURITY_DESCRIPTOR);
+    } else {
+        for detail in st.xattrs.restore_limits() {
+            notes.warn(
+                WalkNoteKind::ExtendedAttributesNotRestorable,
+                Some(original),
+                &detail,
+            );
+        }
+        if let Some(remainder) = st.xattrs.remainder() {
+            attach(&mut node, EXTENDED_ATTRIBUTES, &remainder);
+        }
     }
     node
+}
+
+/// Adds one of hodd's own generic attributes ([`crate::attributes`]).
+fn attach(node: &mut Node, key: &str, value: &impl serde::Serialize) {
+    if let Some(value) = winattrs::raw(value) {
+        _ = node.generic_attributes.insert(key.to_owned(), value);
+    }
 }
 
 impl<R: Resolver> ShadowWalk<R> {
@@ -466,6 +507,18 @@ impl<R: Resolver> ShadowWalk<R> {
                 Err(e) => Some(failed(&original, e)),
                 Ok(None) => None,
                 Ok(Some((dir, names))) => {
+                    // The entry's own streams were noted from its stat. A volume root has no
+                    // stat, and a crossed mount's stat describes the mount folder.
+                    let object = match st {
+                        None => Some("volume root: "),
+                        Some(st) if Some(st.id) != expect => Some("mounted directory: "),
+                        Some(_) => None,
+                    };
+                    if let Some(object) = object {
+                        for note in sys::stream_notes(&dir, object) {
+                            self.shared.notes.metadata(&original, &note);
+                        }
+                    }
                     let item = emit(st);
                     self.stack.push(Frame {
                         original,
@@ -491,7 +544,12 @@ impl<R: Resolver> ShadowWalk<R> {
                     Some(&original),
                     &format!("not read ({reason})"),
                 );
-                emit(st)
+                emit(st).map(|item| {
+                    item.map(|mut entry| {
+                        attach(&mut entry.node, CONTENT_NOT_CAPTURED, &Unread::BlockedMount);
+                        entry
+                    })
+                })
             }
             Resolved::Outside => Some(failed(
                 &original,
@@ -515,7 +573,7 @@ impl<R: Resolver> ShadowWalk<R> {
         if self.sd.take_sacl_dropped() {
             self.shared
                 .notes
-                .windows_metadata(original, &WindowsMetadataNote::SaclDropped);
+                .metadata(original, &MetadataNote::SaclDropped);
         }
         st.map_err(|e| io_error(original, read, "stat", e))
     }
@@ -567,7 +625,7 @@ impl<R: Resolver> ShadowWalk<R> {
             #[cfg(any(windows, test))]
             Kind::OpaqueDir(why) => {
                 if is_root {
-                    return Some(unread_root(&original, why));
+                    return Some(unread_root(&original, &why.to_string()));
                 }
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
@@ -632,7 +690,7 @@ impl<R: Resolver> ShadowWalk<R> {
             }
             Kind::MetadataOnly(why) => {
                 if is_root {
-                    return Some(unread_root(&original, why));
+                    return Some(unread_root(&original, &why.to_string()));
                 }
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
@@ -650,6 +708,12 @@ impl<R: Resolver> ShadowWalk<R> {
             // node says size 0: stat, read and the parent's node then agree, the archiver
             // reports no size change, and an unchanged entry matches its parent next run.
             node.meta.size = 0;
+        }
+        match &st.kind {
+            Kind::MetadataOnly(why) => attach(&mut node, CONTENT_NOT_CAPTURED, why),
+            #[cfg(any(windows, test))]
+            Kind::OpaqueDir(why) => attach(&mut node, CONTENT_NOT_CAPTURED, why),
+            _ => {}
         }
         Some(Ok(ReadSourceEntry {
             node,
@@ -957,6 +1021,8 @@ mod tests {
         let shadow = fixture.path().join("shadow");
         std::fs::create_dir(&shadow)?;
         std::fs::write(shadow.join("file"), b"shadow data")?;
+        let empty = fixture.path().join("empty");
+        std::fs::create_dir(&empty)?;
         let link = PathBuf::from("must-not-open-this-target");
         std::os::unix::fs::symlink(&link, &mount)?;
         let st = sys::stat(&mount, &sys::SdPolicy::default())?;
@@ -1006,6 +1072,13 @@ mod tests {
                 true,
                 None,
             ),
+            (
+                true,
+                Resolved::Read(empty.clone()),
+                Some(NodeType::Dir),
+                false,
+                None,
+            ),
             (true, Resolved::Outside, None, false, None),
         ] {
             let mut st = st.clone();
@@ -1014,11 +1087,15 @@ mod tests {
                 is_volume_mount,
                 recall: false,
             };
-            st.win.attrs.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
-            st.win.attrs.creation_time = Some(123);
-            st.win.attrs.security_descriptor = Some(vec![1, 2, 3]);
-            st.win.eas.push(("mount-ea".into(), vec![4, 5, 6]));
-            st.win.notes.push(WindowsMetadataNote::SaclDenied);
+            st.win.file_attributes = Some(0x10 | crate::reparse::PROVIDER_STATE);
+            st.win.creation_time = Some(123);
+            st.win.security_descriptor = Some(vec![1, 2, 3]);
+            st.xattrs.list = vec![crate::attributes::RawAttribute {
+                name: b"mount-ea".to_vec(),
+                flags: 0x80,
+                value: vec![4, 5, 6],
+            }];
+            st.notes.push(MetadataNote::SaclDenied);
 
             let (source, notes) = recorded_source(MountResolver(resolution))?;
             let mut walk = source.entries();
@@ -1058,9 +1135,22 @@ mod tests {
                 usize::from(expected == NodeType::Dir)
             );
             if expected == NodeType::Dir {
-                let mut directory_attrs = st.win.attrs.clone();
+                let mut directory_attrs = st.win.clone();
                 directory_attrs.file_attributes = Some(0x10);
-                let expected_attrs = directory_attrs.to_generic();
+                let mut expected_attrs = directory_attrs.to_generic();
+                let mut add = |key: &str, json: &str| -> anyhow::Result<()> {
+                    let value = serde_json::value::RawValue::from_string(json.to_owned())?;
+                    _ = expected_attrs.insert(key.to_owned(), value);
+                    Ok(())
+                };
+                add(
+                    EXTENDED_ATTRIBUTES,
+                    r#"{"attributes":[{"name":"bW91bnQtZWE=","flags":128}]}"#,
+                )?;
+                // A crossed mount that is empty looks the same but was read.
+                if note.is_some() {
+                    add(CONTENT_NOT_CAPTURED, r#"{"reason":"blocked-mount"}"#)?;
+                }
                 for (key, value) in &expected_attrs {
                     assert_eq!(
                         entry.node.generic_attributes.get(key).map(|raw| raw.get()),
@@ -1085,6 +1175,9 @@ mod tests {
                 );
             } else {
                 assert!(entry.node.meta.extended_attributes.is_empty());
+                for key in [EXTENDED_ATTRIBUTES, CONTENT_NOT_CAPTURED] {
+                    assert!(!entry.node.generic_attributes.contains_key(key), "{key}");
+                }
                 assert!(
                     !entry
                         .node
@@ -1237,10 +1330,14 @@ mod tests {
         let mut walk = source.entries();
 
         let mut st = sys::stat(&dir, &sys::SdPolicy::default())?;
-        st.kind = Kind::OpaqueDir("cloud placeholder (not hydrated)".into());
+        st.kind = Kind::OpaqueDir(Unread::CloudPlaceholder);
         let original = PathBuf::from("/original/dir");
         let entry = next_entry(walk.visit_stat(original.clone(), &dir, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::Dir);
+        assert_eq!(
+            entry.node.generic_attributes[CONTENT_NOT_CAPTURED].get(),
+            r#"{"reason":"cloud-placeholder"}"#
+        );
         assert!(entry.open.is_none());
         assert!(walk.next().is_none());
         assert!(matches!(
@@ -1256,12 +1353,15 @@ mod tests {
             next_entry(walk.visit_stat(PathBuf::from("/original/file"), &file, None, false, &st))?;
         assert_eq!(entry.node.node_type, NodeType::File);
         assert_eq!(entry.node.meta.size, 12);
+        assert!(entry.node.generic_attributes.is_empty());
         let mut content = String::new();
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "file content");
 
         let mut st = sys::stat(&file, &sys::SdPolicy::default())?;
-        st.kind = Kind::MetadataOnly("unsupported reparse tag 0xc0000004".into());
+        st.kind = Kind::MetadataOnly(Unread::UnsupportedReparseTag {
+            tag: Some(0xc000_0004),
+        });
         assert!(
             matches!(
                 walk.visit_stat(PathBuf::from("/original/file"), &file, None, true, &st),
@@ -1275,6 +1375,10 @@ mod tests {
         assert_eq!(
             entry.node.meta.size, 0,
             "the size of the empty content stored"
+        );
+        assert_eq!(
+            entry.node.generic_attributes[CONTENT_NOT_CAPTURED].get(),
+            r#"{"reason":"unsupported-reparse-tag","tag":3221225476}"#
         );
         let mut content = String::new();
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
@@ -1319,16 +1423,10 @@ mod tests {
         let recorded = Arc::new(Recorded::default());
         let notes = Notes(Arc::clone(&recorded) as Arc<dyn NoteSink>);
         let path = Path::new("/original/file");
-        notes.windows_metadata(path, &WindowsMetadataNote::AccessDenied);
-        notes.windows_metadata(
-            path,
-            &WindowsMetadataNote::SecurityDescriptor("SD error".into()),
-        );
-        notes.windows_metadata(
-            path,
-            &WindowsMetadataNote::ExtendedAttributes("EA error".into()),
-        );
-        notes.windows_metadata(path, &WindowsMetadataNote::SaclDropped);
+        notes.metadata(path, &MetadataNote::AccessDenied);
+        notes.metadata(path, &MetadataNote::SecurityDescriptor("SD error".into()));
+        notes.metadata(path, &MetadataNote::ExtendedAttributes("EA error".into()));
+        notes.metadata(path, &MetadataNote::SaclDropped);
 
         for kind in [
             WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
@@ -1344,7 +1442,7 @@ mod tests {
         assert_eq!(sacl[0].0, None);
 
         // One entry's denied SACL is the same kind, but names the entry and not the run.
-        notes.windows_metadata(path, &WindowsMetadataNote::SaclDenied);
+        notes.metadata(path, &MetadataNote::SaclDenied);
         let sacl = recorded.of(WalkNoteKind::SaclDropped);
         assert_eq!(sacl.len(), 2);
         assert_eq!(sacl[1].0.as_deref(), Some(path));
@@ -1356,7 +1454,7 @@ mod tests {
         let recorded = Arc::new(Recorded::default());
         let notes = Notes(Arc::clone(&recorded) as Arc<dyn NoteSink>);
         let path = Path::new("original");
-        notes.windows_metadata(path, &WindowsMetadataNote::Timestamp("creation"));
+        notes.metadata(path, &MetadataNote::Timestamp("creation"));
         assert_eq!(
             recorded.of(WalkNoteKind::Timestamp),
             vec![(

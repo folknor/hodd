@@ -17,12 +17,15 @@ use std::time::SystemTime;
 #[cfg(not(windows))]
 use hodd_repo::repofile::NodeType;
 
+use crate::attributes::{ExtendedAttributes, MetadataNote, Unread};
+use crate::winattrs::WindowsAttributes;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
     Dir, entry_name, identity_chain, open, open_at, open_dir, open_dir_at, path_identity, read_dir,
-    stat, stat_at,
+    stat, stat_at, stream_notes,
 };
 
 #[cfg(not(windows))]
@@ -30,6 +33,7 @@ mod unix;
 #[cfg(not(windows))]
 pub use self::unix::{
     Dir, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
+    stream_notes,
 };
 
 /// Per-walk state of the security-descriptor privilege fallback (restic's
@@ -155,9 +159,9 @@ pub enum Kind {
     #[cfg(any(windows, test))]
     FilterFile(u32),
     Dir,
-    /// A directory recorded with no children and never listed. The string says why.
+    /// A directory recorded with no children and never listed, and why.
     #[cfg(any(windows, test))]
-    OpaqueDir(String),
+    OpaqueDir(Unread),
     /// A symbolic link.
     Symlink(PathBuf),
     /// A Windows junction or mount folder. The resolver decides whether to cross it, unless
@@ -168,8 +172,8 @@ pub enum Kind {
         is_volume_mount: bool,
         recall: bool,
     },
-    /// A file recorded with empty content, never opened. The string says why.
-    MetadataOnly(String),
+    /// A file recorded with empty content, never opened, and why.
+    MetadataOnly(Unread),
     /// Unix special files (only seen in Linux runs).
     #[cfg(not(windows))]
     Special(NodeType),
@@ -187,9 +191,13 @@ pub struct Stat {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub links: u64,
-    /// Windows generic attributes, EAs and collection warnings (empty on Unix and for
-    /// handles opened only to check a directory's identity).
-    pub win: crate::winattrs::WinMeta,
+    /// Restic's Windows generic attributes (empty on Unix). Like the two fields below, empty
+    /// where an entry is opened only to check its identity.
+    pub win: WindowsAttributes,
+    /// Linux extended attributes or Windows EAs.
+    pub xattrs: ExtendedAttributes,
+    /// Problems met while collecting the metadata.
+    pub notes: Vec<MetadataNote>,
 }
 
 #[cfg(any(windows, test))]
@@ -198,7 +206,7 @@ impl Stat {
     pub fn blocked_mount(mut self) -> Self {
         self.kind = Kind::Dir;
         self.mode = crate::mode::windows_mode(crate::mode::ModeKind::Dir, 0);
-        if let Some(attrs) = &mut self.win.attrs.file_attributes {
+        if let Some(attrs) = &mut self.win.file_attributes {
             *attrs &= !crate::reparse::PROVIDER_STATE;
         }
         self

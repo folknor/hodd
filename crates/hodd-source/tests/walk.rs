@@ -319,3 +319,81 @@ fn source_entries_keep_original_labels_and_open_mapped_files() -> anyhow::Result
     assert_eq!(bytes, b"one");
     Ok(())
 }
+
+/// ACLs and file capabilities are extended attributes on Linux, so all three are recorded
+/// alike. Links are read themselves, not through to their target.
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_attributes_are_recorded() -> anyhow::Result<()> {
+    use hodd_test_fixture::xattr;
+
+    let fix = hodd_test_fixture::TestDir::new()?;
+    let root = fix.path().join("root");
+    let file = root.join("file");
+    fs::create_dir(&root)?;
+    fs::write(&file, b"content")?;
+    std::os::unix::fs::symlink("file", root.join("link"))?;
+    let acl = xattr::acl_for_user(12345);
+    xattr::set(&root, b"system.posix_acl_default", &acl)?;
+    xattr::set(&file, b"system.posix_acl_access", &acl)?;
+    xattr::set(&file, b"user.empty", b"")?;
+    xattr::set(&file, b"user.raw-\xff", b"raw value")?;
+    let capable = match xattr::set_file_capability(&file) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("file capability fixture skipped: {e}");
+            false
+        }
+    };
+
+    let label = root
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 fixture path"))?;
+    let (notes, sink) = notes();
+    let src = ShadowSource::new(
+        parse_roots(&[label])?,
+        hodd_source::LiveResolver,
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
+        sink,
+    );
+    let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
+    let [root_entry, file_entry, link_entry] = entries.as_slice() else {
+        anyhow::bail!("expected the root, the file and the link");
+    };
+    let value = |entry: &hodd_repo::ReadSourceEntry<_>, name: &str| {
+        entry
+            .node
+            .meta
+            .extended_attributes
+            .iter()
+            .find(|ea| ea.name == name)
+            .and_then(|ea| ea.value.clone())
+    };
+    assert_eq!(
+        value(root_entry, "system.posix_acl_default"),
+        Some(acl.clone())
+    );
+    assert_eq!(value(file_entry, "system.posix_acl_access"), Some(acl));
+    assert_eq!(value(file_entry, "user.empty"), Some(Vec::new()));
+    assert_eq!(value(file_entry, "security.capability").is_some(), capable);
+    assert!(value(link_entry, "user.empty").is_none());
+    let names: Vec<_> = file_entry
+        .node
+        .meta
+        .extended_attributes
+        .iter()
+        .map(|ea| ea.name.as_str())
+        .collect();
+    assert!(names.is_sorted(), "{names:?}");
+    assert!(names.iter().all(|name| !name.starts_with("user.raw")));
+    assert_eq!(
+        file_entry.node.generic_attributes[hodd_source::EXTENDED_ATTRIBUTES].get(),
+        r#"{"attributes":[{"name":"dXNlci5yYXct/w==","value":"cmF3IHZhbHVl"}]}"#
+    );
+    assert!(root_entry.node.generic_attributes.is_empty());
+    assert_eq!(
+        notes.kinds_and_paths(),
+        [(WalkNoteKind::ExtendedAttributesNotRestorable, Some(file))]
+    );
+    Ok(())
+}

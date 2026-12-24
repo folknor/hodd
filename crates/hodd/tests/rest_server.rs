@@ -18,7 +18,7 @@ mod linux {
     use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +26,15 @@ mod linux {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use anyhow::{Context, Result};
+    use hodd_repo::repofile::{Metadata, Node, NodeType};
     use hodd_repo::{
-        ByteSize, ConfigOptions, KeyOptions, Repository, RepositoryOptions, backends::LocalBackend,
+        BackupDiagnostics, BackupOptions, ByteSize, ConfigOptions, KeyOptions, ReadSource,
+        ReadSourceEntry, ReadSourceError, Repository, RepositoryOptions, SnapshotOptions,
+        SourceStage, backends::LocalBackend,
     };
+    use hodd_source::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES};
     use hodd_test_fixture::interop::{self, Restic};
+    use hodd_test_fixture::xattr;
     use serde_json::Value;
     use ureq::Agent;
     use ureq::http::StatusCode;
@@ -601,6 +606,291 @@ vss = "off"
         let target = d.join("restore");
         stock.run(&["restore", id, "--target", utf8_path(&target)?])?;
         assert!(fs::read(target.join(source.strip_prefix("/")?))? == input);
+        Ok(())
+    }
+
+    /// Backs up `data` with hodd into a new local repository and returns the snapshot id, the
+    /// status and stock restic for that repository.
+    fn local_backup(d: &Path, data: &Path) -> Result<(String, Value, Restic)> {
+        let (repo, password, config) = (d.join("repo"), d.join("pw"), d.join("hodd.toml"));
+        fs::write(&password, b"secret\n")?;
+        init_pack_repository(&repo, None)?;
+        fs::write(
+            &config,
+            format!(
+                r#"
+version = 1
+
+[repository]
+url = "local:{repo}"
+password-file = "{password}"
+password-format = "plain"
+host = "interop"
+
+[backup]
+paths = ["{data}"]
+vss = "off"
+"#,
+                repo = repo.display(),
+                password = password.display(),
+                data = data.display(),
+            ),
+        )?;
+        back_up_with_hodd(&config)?;
+        let status: Value = serde_json::from_slice(&fs::read(d.join("status.json"))?)?;
+        let id = status["snapshot_id"].as_str().context("snapshot ID")?;
+        Ok((
+            id.to_owned(),
+            status.clone(),
+            Restic::new(repo.into_os_string(), &password)?,
+        ))
+    }
+
+    fn only_snapshot(restic: &Restic) -> Result<String> {
+        let snapshots = json_output(restic, &["snapshots", "--json"])?;
+        assert_eq!(snapshots.as_array().context("snapshot list")?.len(), 1);
+        Ok(snapshots[0]["id"]
+            .as_str()
+            .context("snapshot ID")?
+            .to_owned())
+    }
+
+    /// The node's extended attributes as `(name, base64 value)`, in name order.
+    fn node_xattrs(tree: &Value, name: &str) -> Result<Vec<(String, String)>> {
+        let mut xattrs = tree_node(tree, name)?["extended_attributes"]
+            .as_array()
+            .with_context(|| format!("{name}: extended attributes"))?
+            .iter()
+            .map(|ea| {
+                Ok((
+                    ea["name"].as_str().context("name")?.to_owned(),
+                    ea["value"].as_str().context("value")?.to_owned(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        xattrs.sort();
+        Ok(xattrs)
+    }
+
+    /// ACLs, file capabilities and user attributes are recorded as stock restic records them,
+    /// and it restores them. A name that is not UTF-8 is not restored, does not disturb an
+    /// attribute whose real name looks like its replacement, and stays whole in the snapshot.
+    #[test]
+    fn restic_restores_extended_attributes_hodd_recorded() -> Result<()> {
+        const GENUINE: &str = "user.\u{fffd}";
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let data = d.join("data");
+        fs::create_dir_all(data.join("dir"))?;
+        let acl = xattr::acl_for_user(12345);
+        xattr::set(&data.join("dir"), b"system.posix_acl_default", &acl)?;
+        for name in ["acl", "raw", "capable"] {
+            fs::write(data.join(name), name)?;
+        }
+        xattr::set(&data.join("acl"), b"system.posix_acl_access", &acl)?;
+        xattr::set(&data.join("acl"), b"user.note", b"kept \0 bytes")?;
+        let raw = data.join("raw");
+        xattr::set(&raw, b"user.\xfe", b"first")?;
+        xattr::set(&raw, GENUINE.as_bytes(), b"genuine")?;
+        xattr::set(&raw, b"user.\xff", b"second")?;
+        let capable = xattr::set_file_capability(&data.join("capable"));
+        if let Err(e) = &capable {
+            eprintln!("file capability fixture skipped: {e}");
+        }
+
+        let (id, status, restic) = local_backup(d, &data)?;
+        let warnings = status["warnings"].to_string();
+        assert!(
+            warnings.contains("extended attributes stock restic cannot fully restore"),
+            "{status}"
+        );
+        restic.run(&["check", "--read-data"])?;
+        let tree = json_output(
+            &restic,
+            &["cat", "tree", &format!("{id}:{}", data.display())],
+        )?;
+        for name in ["acl", "dir", "capable"] {
+            assert!(tree_node(&tree, name)?.get("generic_attributes").is_none());
+        }
+        assert_eq!(
+            tree_node(&tree, "raw")?["generic_attributes"][EXTENDED_ATTRIBUTES],
+            serde_json::json!({"attributes": [
+                {"name": "dXNlci7+", "value": "Zmlyc3Q="},
+                {"name": "dXNlci7/", "value": "c2Vjb25k"},
+            ]})
+        );
+
+        let stock = Restic::new(d.join("stock").into_os_string(), d.join("pw"))?;
+        stock.run(&["init"])?;
+        stock.run(&["backup", utf8_path(&data)?])?;
+        let stock_tree = json_output(
+            &stock,
+            &[
+                "cat",
+                "tree",
+                &format!("{}:{}", only_snapshot(&stock)?, data.display()),
+            ],
+        )?;
+        let mut same = vec!["acl", "dir"];
+        if capable.is_ok() {
+            same.push("capable");
+        }
+        for name in same {
+            assert_eq!(
+                node_xattrs(&tree, name)?,
+                node_xattrs(&stock_tree, name)?,
+                "{name}"
+            );
+        }
+
+        // Setting a capability or a security label takes privileges this test lacks.
+        let target = d.join("restore");
+        let restored = restic.run(&[
+            "restore",
+            &id,
+            "--exclude-xattr",
+            "security.*",
+            "--target",
+            utf8_path(&target)?,
+        ])?;
+        let stderr = String::from_utf8_lossy(&restored.stderr).into_owned();
+        assert_eq!(stderr.matches(EXTENDED_ATTRIBUTES).count(), 1, "{stderr}");
+        let restored = target.join(data.strip_prefix("/")?);
+        for name in ["acl", "dir"] {
+            assert_eq!(
+                xattr::all(&restored.join(name))?,
+                xattr::all(&data.join(name))?,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            xattr::all(&restored.join("raw"))?,
+            [(GENUINE.as_bytes().to_vec(), b"genuine".to_vec())].into()
+        );
+        Ok(())
+    }
+
+    /// A source with one directory: a file whose content was not captured, as the walk records
+    /// a cloud placeholder (which Linux cannot create), beside an ordinary file.
+    struct PlaceholderSource([PathBuf; 1]);
+
+    impl ReadSource for PlaceholderSource {
+        type Open = io::Cursor<&'static [u8]>;
+        type Iter = std::vec::IntoIter<Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &self.0
+        }
+
+        fn entries(&self) -> Self::Iter {
+            let entry = |path: PathBuf, node_type, mode, content: Option<&'static [u8]>| {
+                let time = Some(hodd_repo::jiff::Timestamp::UNIX_EPOCH);
+                let meta = Metadata {
+                    mode: Some(mode),
+                    mtime: time,
+                    atime: time,
+                    ctime: time,
+                    size: content.map_or(0, |bytes| bytes.len() as u64),
+                    ..Metadata::default()
+                };
+                let name = path.file_name().unwrap_or_default();
+                ReadSourceEntry {
+                    node: Node::new_node(name, node_type, meta),
+                    open: content.map(io::Cursor::new),
+                    path,
+                }
+            };
+            let root = &self.0[0];
+            let mut placeholder = entry(root.join("placeholder"), NodeType::File, 0o640, Some(b""));
+            _ = placeholder.node.generic_attributes.insert(
+                CONTENT_NOT_CAPTURED.into(),
+                serde_json::value::RawValue::from_string(
+                    r#"{"reason":"cloud-placeholder"}"#.into(),
+                )
+                .expect("valid JSON"),
+            );
+            vec![
+                Ok(entry(root.clone(), NodeType::Dir, 0x8000_01ed, None)),
+                Ok(entry(
+                    root.join("ordinary"),
+                    NodeType::File,
+                    0o640,
+                    Some(b"content"),
+                )),
+                Ok(placeholder),
+            ]
+            .into_iter()
+        }
+    }
+
+    struct NoDiagnostics;
+
+    impl BackupDiagnostics for NoDiagnostics {
+        fn source_error(&self, path: &Path, _: SourceStage, message: &str) {
+            panic!("{}: {message}", path.display());
+        }
+
+        fn file_size_changed(&self, path: &Path, _: u64, _: u64) {
+            panic!("{}: size changed", path.display());
+        }
+    }
+
+    /// Stock restic names the mark in one warning and restores everything else, including the
+    /// rest of the marked entry's metadata. Without a marked entry it prints nothing.
+    #[test]
+    fn restic_restores_beside_an_entry_marked_not_captured() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let (repo, password) = (d.join("repo"), d.join("pw"));
+        fs::write(&password, b"secret\n")?;
+        let backend = Arc::new(LocalBackend::new(utf8_path(&repo)?));
+        let opened = Repository::new(&RepositoryOptions::default(), backend).init(
+            "secret",
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+        fs::create_dir_all(repo.join("locks"))?;
+        let _ = opened.to_indexed_ids()?.archive_with_parent_outcome(
+            &BackupOptions::default(),
+            None,
+            &PlaceholderSource([PathBuf::from("/data")]),
+            SnapshotOptions::default()
+                .host("interop".to_owned())
+                .to_snapshot()?,
+            &NoDiagnostics,
+        )?;
+
+        let restic = Restic::new(repo.into_os_string(), &password)?;
+        restic.run(&["check", "--read-data"])?;
+        let id = only_snapshot(&restic)?;
+        let tree = json_output(&restic, &["cat", "tree", &format!("{id}:/data")])?;
+        assert_eq!(
+            tree_node(&tree, "placeholder")?["generic_attributes"],
+            serde_json::json!({CONTENT_NOT_CAPTURED: {"reason": "cloud-placeholder"}})
+        );
+        for (exclude, warnings) in [("/none", 1), ("/data/placeholder", 0)] {
+            let target = d.join(format!("restore-{warnings}"));
+            let out = restic.run(&[
+                "restore",
+                "latest",
+                "--exclude",
+                exclude,
+                "--target",
+                utf8_path(&target)?,
+            ])?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.matches(CONTENT_NOT_CAPTURED).count(),
+                warnings,
+                "{stderr}"
+            );
+            assert_eq!(fs::read(target.join("data/ordinary"))?, b"content");
+            if warnings > 0 {
+                let restored = fs::metadata(target.join("data/placeholder"))?;
+                assert_eq!((restored.len(), restored.mode() & 0o777), (0, 0o640));
+                assert_eq!(restored.mtime(), 0);
+            }
+        }
         Ok(())
     }
 

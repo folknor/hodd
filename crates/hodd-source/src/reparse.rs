@@ -5,6 +5,8 @@ use hodd_vss::path::{
     win32_link_target,
 };
 
+use crate::attributes::Unread;
+
 /// `SYMLINK_FLAG_RELATIVE` ([MS-FSCC] 2.1.2.4): the substitute name is relative to the link.
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
 
@@ -78,12 +80,12 @@ pub enum EntryClass {
     MountPoint {
         recall: bool,
     },
-    /// A file recorded with empty content, never opened. The string says why.
-    MetadataOnly(String),
+    /// A file recorded with empty content, never opened, and why.
+    MetadataOnly(Unread),
     /// A directory recorded with no children, never listed: a cloud placeholder directory
     /// (listing it can make the provider populate the namespace) or a directory under an
-    /// unknown tag. The string says why.
-    OpaqueDir(String),
+    /// unknown tag, and why.
+    OpaqueDir(Unread),
 }
 
 impl std::fmt::Display for EntryClass {
@@ -114,14 +116,14 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
     let attributes = attributes & !FILE_ATTRIBUTE_RECALL_ON_OPEN;
     let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     let recall = recall_on_open || attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0;
-    let unread = |why: String| {
+    let unread = |why: Unread| {
         if is_dir {
             EntryClass::OpaqueDir(why)
         } else {
             EntryClass::MetadataOnly(why)
         }
     };
-    let placeholder = || unread("cloud placeholder (not hydrated)".into());
+    let placeholder = || unread(Unread::CloudPlaceholder);
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return match (recall, is_dir) {
             (true, _) => placeholder(),
@@ -137,8 +139,7 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
         Some(t @ (IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)) if !is_dir => {
             EntryClass::FilterFile(t)
         }
-        Some(t) => unread(format!("unsupported reparse tag {t:#010x}")),
-        None => unread("unsupported reparse tag (none reported)".into()),
+        tag => unread(Unread::UnsupportedReparseTag { tag }),
     }
 }
 
@@ -375,9 +376,10 @@ mod tests {
         const CLOUD: u32 = 0x9000_601A;
         const HSM: u32 = 0xC000_0004;
         let file = || EntryClass::File;
-        let meta = |why: &str| EntryClass::MetadataOnly(why.into());
-        let opaque = |why: &str| EntryClass::OpaqueDir(why.into());
-        let cloud = "cloud placeholder (not hydrated)";
+        let meta = EntryClass::MetadataOnly;
+        let opaque = EntryClass::OpaqueDir;
+        let cloud = Unread::CloudPlaceholder;
+        let unsupported = |tag| Unread::UnsupportedReparseTag { tag };
         for (attributes, tag, expected) in [
             (0x20, None, file()),
             (D, None, EntryClass::Dir),
@@ -417,7 +419,7 @@ mod tests {
             (
                 R | D,
                 Some(IO_REPARSE_TAG_DEDUP),
-                opaque("unsupported reparse tag 0x80000013"),
+                opaque(unsupported(Some(IO_REPARSE_TAG_DEDUP))),
             ),
             // Cloud placeholders: files and directories alike are not read.
             (R, Some(CLOUD), meta(cloud)),
@@ -426,14 +428,10 @@ mod tests {
             (ROD, None, meta(cloud)),
             (D | ROD, None, opaque(cloud)),
             // Unknown tags, recall or not.
-            (R, Some(HSM), meta("unsupported reparse tag 0xc0000004")),
-            (
-                R | D,
-                Some(HSM),
-                opaque("unsupported reparse tag 0xc0000004"),
-            ),
+            (R, Some(HSM), meta(unsupported(Some(HSM)))),
+            (R | D, Some(HSM), opaque(unsupported(Some(HSM)))),
             (R | D | ROD, Some(HSM), opaque(cloud)),
-            (R, None, meta("unsupported reparse tag (none reported)")),
+            (R, None, meta(unsupported(None))),
         ] {
             assert_eq!(
                 classify(attributes, tag, false),
