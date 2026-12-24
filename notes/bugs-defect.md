@@ -140,14 +140,6 @@ effective value, but nothing documents the defaults. Its recommendation was to f
 derivation and the reserve, and to document the defaults. (binary-control;
 earlier hygiene: supervisor, operator)
 
-## DEF-061 - last_success can name a snapshot that has been pruned
-
-Journal compaction with a complete listing deliberately keeps the newest good run even when it is
-not in the listing, so `last_success` can name a snapshot stock restic has pruned, and `--max-age`
-counts a backup that no longer exists as fresh. Nothing claims otherwise explicitly, but
-`LastSuccess`'s "Discovery of an old snapshot must not make it look fresh" is in the same spirit.
-Flagged as not clearly a defect. (binary-reporting)
-
 ## DEF-063 - last_success.time may not be the newest good time
 
 `Journal::latest` picks the newest good run by first-appearance order, and `publish_status` uses
@@ -155,13 +147,6 @@ the same order for `last_success`. A run whose `started` line is older but whose
 reconciled later sorts by its start: correct for lineage, but `last_success.time` may then not be
 the maximum time among good entries. Harmless while runs are serialised by the run lock.
 (binary-reporting)
-
-## DEF-064 - A failed final journal append leaves status claiming a success the journal lacks
-
-In `publish`, when the final journal append fails, `last_success` in status.json is computed from
-in-memory entries that include this run, so status.json claims a success the journal does not
-hold. The next run reconciles it from the `started` line and the run tag, so it self-heals, but in
-between the two records disagree. (binary-reporting)
 
 ## DEF-066 - Event message sizing measures the pretty JSON first
 

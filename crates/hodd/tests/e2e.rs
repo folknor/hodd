@@ -960,9 +960,63 @@ fn initial_journal_append_failure_publishes_status() -> Result<()> {
             .context("status errors should be an array")?
             .iter()
             .filter_map(Value::as_str)
-            .any(|error| error.contains("cannot write the run journal")),
+            .any(|error| error.contains("cannot read the run journal")
+                || error.contains("cannot write the run journal")),
         "{status}"
     );
+    Ok(())
+}
+
+/// A journal of a format this build does not know is refused before anything is written.
+#[test]
+fn journal_of_another_format_is_left_alone() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let journal = e.path("state/runs.jsonl");
+    let text = fs::read_to_string(&journal)?.replacen('{', r#"{"version":2,"#, 1);
+    fs::write(&journal, &text)?;
+    let status = e.status()?;
+    let (code, log) = e.hodd(&["backup"])?;
+    assert_eq!(code, 1, "{log}");
+    assert!(log.contains("names a format version (line 1)"), "{log}");
+    assert_eq!(fs::read_to_string(&journal)?, text);
+    assert_eq!(e.status()?, status);
+    Ok(())
+}
+
+/// A forgotten backup stops being the last success once a run lists the repository without
+/// it, even if that run commits nothing, and later runs that list nothing remember.
+#[test]
+fn forgotten_backup_is_no_longer_the_last_success() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let first = e.status()?["last_success"].clone();
+    let second = e.backup()?;
+    let id = second["snapshot_id"].as_str().context("snapshot_id")?;
+    let file = e.path("repo/snapshots").join(id);
+    let kept = fs::read(&file)?;
+    fs::remove_file(&file)?;
+
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 0);
+    let s = e.status()?;
+    assert_eq!(s["last_success"], first, "{s}");
+    let warned = |s: &Value| {
+        s["warnings"]
+            .to_string()
+            .contains("no longer in the repository")
+    };
+    assert!(warned(&s), "{s}");
+
+    let password = fs::read(e.path("pw"))?;
+    fs::write(e.path("pw"), b"wrong\n")?;
+    assert_eq!(e.hodd(&["backup"])?.0, 12);
+    assert_eq!(e.status()?["last_success"], first);
+    fs::write(e.path("pw"), password)?;
+
+    // The file comes back, for example from a copy of the repository.
+    fs::write(&file, kept)?;
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 0);
+    let s = e.status()?;
+    assert_eq!(s["last_success"], second["last_success"], "{s}");
+    assert!(!warned(&s), "{s}");
     Ok(())
 }
 
@@ -1379,6 +1433,48 @@ command = ["/bin/sh", "-c", 'touch "{success}"']
     Ok(())
 }
 
+/// The outcome is journaled before the after hooks, so a run killed during them keeps it.
+#[test]
+fn kill_during_an_after_hook_keeps_the_outcome() -> Result<()> {
+    let e = Env::initialized()?;
+    let started = e.path("cleanup-started");
+    let marker = shell_path(&started);
+    let command = hook_command(
+        &format!("touch {marker}; sleep 60"),
+        &format!("[IO.File]::WriteAllText({marker}, ''); Start-Sleep 60"),
+    );
+    e.write_config(
+        "off",
+        &format!("[[hook]]\nname = \"cleanup\"\nwhen = \"always-after\"\ntimeout = \"90s\"\ncommand = {command}\n"),
+    )?;
+    let mut child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    wait_for_file(&started, "the cleanup hook's start marker");
+    child.kill()?;
+    _ = child.wait()?;
+    assert!(!e.path("state/status.json").exists());
+    // Read before another run could reconcile it.
+    let recorded = e.journal()?.pop().context("empty journal")?;
+    assert_eq!(recorded["state"], "committed", "{recorded}");
+    assert_eq!(recorded["quality"], "complete", "{recorded}");
+    assert!(recorded["snapshot_id"].is_string(), "{recorded}");
+
+    // A run that never lists the repository still knows of it.
+    e.write_config("off", "")?;
+    fs::write(e.path("pw"), b"wrong\n")?;
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 12);
+    let s = e.status()?;
+    assert_eq!(
+        s["last_success"]["snapshot_id"], recorded["snapshot_id"],
+        "{s}"
+    );
+    assert_eq!(s["last_success"]["time"], recorded["time"], "{s}");
+    Ok(())
+}
+
 /// SIGINT while an always-after hook runs: the hook is not stopped, and the settled
 /// exit and `HODD_RESULT` are kept.
 #[cfg(unix)]
@@ -1406,6 +1502,7 @@ fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
         .stderr(std::process::Stdio::piped())
         .spawn()?;
     wait_for_file(&started, "the cleanup hook's start marker");
+    let recorded = e.journal()?.pop().context("empty journal")?;
     let k = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
@@ -1423,6 +1520,8 @@ fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
     assert_eq!(fs::read_to_string(&done)?, "ok");
     let s = e.status()?;
     assert_eq!(s["hooks"][0]["ok"], true);
+    // Freshness dates from the commit, not from the end of the hooks.
+    assert_eq!(s["last_success"]["time"], recorded["time"]);
     Ok(())
 }
 

@@ -7,6 +7,16 @@
 //! every later run refuses a repository with another id. The binding lives in the
 //! journal itself so the two are lost or restored together: a journal without a
 //! binding holds only runs that never got past the repository open.
+//!
+//! Format. The lines described here are format 1, and a file in it names no version, since
+//! builds from before this rule cannot read a journal whose binding does. A line with a
+//! top-level `version` marks any other format, and [`Journal::latest`] refuses the whole
+//! file with [`UnsupportedFormat`] before the run writes anything. An optional entry field
+//! that an older build may ignore, and drop when it compacts, needs no new format. A new
+//! state, or a changed meaning, does. The binding of such a format must carry `version`,
+//! be the only binding, and fail to decode as a format 1 binding or entry, and no other
+//! line may decode as a format 1 binding: the builds from before this rule then refuse to
+//! bind the journal, though only after appending their own `started` line.
 
 use crate::status::limits::{MESSAGE_BYTES, WARNING_SAMPLE, bounded};
 
@@ -78,6 +88,10 @@ pub struct Entry {
     /// Set when the state was found by looking up the run tag after the fact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconciled: bool,
+    /// The last complete listing that looked did not hold this good run's snapshot (see
+    /// [`presence_changes`]). Such a run is not `last_success`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_missing: bool,
 }
 
 impl Entry {
@@ -97,6 +111,7 @@ impl Entry {
             snapshot_id: None,
             quality: None,
             reconciled: false,
+            snapshot_missing: false,
         }
     }
 
@@ -106,6 +121,98 @@ impl Entry {
 
     pub fn is_good(&self) -> bool {
         self.state == State::Committed && self.quality == Some(Quality::Complete)
+    }
+
+    fn is_listed(&self, listed: &BTreeSet<String>) -> bool {
+        self.snapshot_id
+            .as_ref()
+            .is_some_and(|id| listed.contains(id))
+    }
+}
+
+/// The newest good run whose snapshot is not known to be gone.
+pub fn last_success(entries: &[Entry]) -> Option<&Entry> {
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.is_good() && !e.snapshot_missing)
+}
+
+/// The entries whose [`Entry::snapshot_missing`] a complete listing corrects, oldest first.
+///
+/// Only the good runs down to the newest listed one are looked at. A flag behind that one
+/// may be out of date, but nothing reads it: that run stops being the last success only
+/// through a later complete listing, which then looks further back.
+///
+/// Append them in this order and stop at the first failure. A journal that holds only the
+/// first few then still names the newest run, as before, never an older one that is just
+/// as gone.
+pub fn presence_changes(entries: &[Entry], listed: &BTreeSet<String>) -> Vec<Entry> {
+    let mut changes = Vec::new();
+    for e in entries.iter().rev().filter(|e| e.is_good()) {
+        let present = e.is_listed(listed);
+        if e.snapshot_missing == present {
+            changes.push(Entry {
+                snapshot_missing: !present,
+                ..e.clone()
+            });
+        }
+        if present {
+            break;
+        }
+    }
+    changes.reverse();
+    changes
+}
+
+/// The journal is in a format this build does not know, so it may not be written or
+/// interpreted.
+#[derive(Debug)]
+pub struct UnsupportedFormat {
+    path: PathBuf,
+    line: usize,
+}
+
+impl std::fmt::Display for UnsupportedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "journal {} names a format version (line {}) that this hodd cannot read; use the hodd that wrote it or a newer one",
+            self.path.display(),
+            self.line
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedFormat {}
+
+/// Whether a JSON object has a top-level `version`. Its values are skipped rather than
+/// decoded, so one this build could not represent (a number out of range, deep nesting)
+/// does not pass the line off as damaged.
+struct NamesVersion(bool);
+
+impl<'de> Deserialize<'de> for NamesVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = NamesVersion;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<NamesVersion, A::Error> {
+                let mut found = false;
+                while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    found |= key == "version";
+                }
+                Ok(NamesVersion(found))
+            }
+        }
+        deserializer.deserialize_map(Keys)
     }
 }
 
@@ -261,7 +368,9 @@ impl<'a> Journal<'a> {
     }
 
     /// Latest entry per run id, in order of first appearance, and diagnostics for skipped
-    /// lines. An I/O failure still fails the read.
+    /// lines. An I/O failure still fails the read, and so does a line that names a format
+    /// version ([`UnsupportedFormat`]), at once: nothing after it can be interpreted, and a
+    /// later I/O failure must not hide it.
     pub fn latest(&self) -> Result<JournalRead> {
         let f = match std::fs::File::open(&self.path) {
             Ok(f) => f,
@@ -309,6 +418,13 @@ impl<'a> Journal<'a> {
             if text.trim().is_empty() {
                 continue;
             }
+            if let Ok(NamesVersion(true)) = serde_json::from_str(text) {
+                return Err(UnsupportedFormat {
+                    path: self.path.clone(),
+                    line: n + 1,
+                }
+                .into());
+            }
             match serde_json::from_str::<Line>(text) {
                 Ok(Line::Binding(b)) => {
                     if !repositories.contains(&b.repository) {
@@ -344,11 +460,12 @@ impl<'a> Journal<'a> {
     ///
     /// `listed` holds the ids of the bound repository's snapshots when this run's listing
     /// was complete. A good run whose own snapshot is not in it, even if a rewritten copy
-    /// with the run's tag is, has no snapshot left to be a parent,
-    /// so only the newest good run (`last_success`) and `current` (whose snapshot the
-    /// listing predates) are kept beside the listed ones. Without a complete listing
-    /// every good run is kept. An unbound journal with an unreadable line is left as it
-    /// is.
+    /// with the run's tag is, has no snapshot left to be a parent. It is dropped once a
+    /// newer good run is listed. Until then it is kept, so that a snapshot whose file comes
+    /// back counts again. `current` is kept too, since the listing predates its snapshot,
+    /// but does not count as listed. So if no complete backup is ever listed again, every
+    /// good run stays. Without a complete listing every good run is kept. An unbound
+    /// journal with an unreadable line is left as it is.
     pub fn compact(&mut self, listed: Option<&BTreeSet<String>>, current: &str) -> Result<bool> {
         let read = self.latest()?;
         // An unreadable line in an unbound journal may be its lost binding: keep it, so
@@ -356,19 +473,24 @@ impl<'a> Journal<'a> {
         if read.repositories.is_empty() && read.damaged() {
             return Ok(false);
         }
-        let newest_good = read.entries.iter().rev().find(|e| e.is_good());
+        let newest_listed = listed.and_then(|l| {
+            read.entries
+                .iter()
+                .rposition(|e| e.is_good() && e.is_listed(l))
+        });
         // Keep all unresolved entries: dropping one loses the ability to reconcile its run.
         let kept: Vec<&Entry> = read
             .entries
             .iter()
-            .filter(|e| {
+            .enumerate()
+            .filter(|(n, e)| {
                 e.is_unresolved()
                     || e.is_good()
-                        && (listed.is_none_or(|l| {
-                            e.snapshot_id.as_ref().is_some_and(|id| l.contains(id))
-                        }) || e.run_id == current
-                            || newest_good.is_some_and(|n| std::ptr::eq(n, *e)))
+                        && (listed.is_none_or(|l| e.is_listed(l))
+                            || e.run_id == current
+                            || newest_listed.is_none_or(|newest| *n > newest))
             })
+            .map(|(_, e)| e)
             .collect();
         let dropped = read.lines - kept.len() - read.repositories.len();
         if dropped < COMPACT_SLACK.max(kept.len()) {
@@ -607,8 +729,8 @@ mod tests {
         Ok(())
     }
 
-    /// With a complete listing, a good run whose snapshot is gone is dropped unless it
-    /// is the newest good run or the current one.
+    /// With a complete listing, a good run whose snapshot is gone is dropped unless it is
+    /// newer than every listed good run, or the current one.
     #[test]
     fn compaction_prunes_good_runs_missing_from_a_complete_listing() -> Result<()> {
         let d = hodd_test_fixture::TestDir::new()?;
@@ -622,7 +744,7 @@ mod tests {
             e.snapshot_id = Some(format!("snapshot-{id}"));
             e
         };
-        for id in ["forgotten", "listed", "current", "newest"] {
+        for id in ["current", "forgotten", "listed", "gone-1", "gone-2"] {
             j.append(&good(id))?;
         }
         for n in 0..COMPACT_SLACK {
@@ -632,8 +754,76 @@ mod tests {
         assert!(j.compact(Some(&listed), "current")?);
         let read = j.latest()?;
         let ids: Vec<_> = read.entries.iter().map(|e| e.run_id.as_str()).collect();
-        assert_eq!(ids, ["listed", "current", "newest"]);
+        assert_eq!(ids, ["current", "listed", "gone-1", "gone-2"]);
         assert_eq!(read.repositories, ["repo-a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn last_success_follows_what_complete_listings_hold() {
+        let good = |id: &str| {
+            let mut e = Entry::at(id, State::Committed, Timestamp::UNIX_EPOCH);
+            e.quality = Some(Quality::Complete);
+            e.snapshot_id = Some(id.into());
+            e
+        };
+        let mut entries = vec![
+            good("a"),
+            good("b"),
+            good("c"),
+            Entry::at("open", State::Started, Timestamp::UNIX_EPOCH),
+        ];
+        // Applies a listing; returns the changed runs in order and the last success.
+        let mut check = |listed: &[&str]| {
+            let listed = listed.iter().map(|id| (*id).to_string()).collect();
+            let changes = presence_changes(&entries, &listed);
+            let changed: Vec<String> = changes.iter().map(|e| e.run_id.clone()).collect();
+            for change in changes {
+                if let Some(slot) = entries.iter_mut().find(|e| e.run_id == change.run_id) {
+                    *slot = change;
+                }
+            }
+            (
+                changed.join(" "),
+                last_success(&entries).map(|e| e.run_id.clone()),
+            )
+        };
+        assert_eq!(check(&["a", "b", "c"]), (String::new(), Some("c".into())));
+        assert_eq!(check(&["a"]), ("b c".into(), Some("a".into())));
+        assert_eq!(check(&["a"]), (String::new(), Some("a".into())));
+        // One comes back. The flag behind it is corrected once it is gone again.
+        assert_eq!(check(&["b", "c"]), ("c".into(), Some("c".into())));
+        assert_eq!(check(&["b"]), ("b c".into(), Some("b".into())));
+        assert_eq!(check(&[]), ("a b".into(), None));
+    }
+
+    /// Any top-level `version` is another format, whatever else the line or the file holds.
+    #[test]
+    fn a_line_naming_a_version_refuses_the_journal() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let p = StateDir::new(d.path().into()).journal();
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
+        let mut j = Journal::new(&mut lock);
+        let nested = format!(
+            r#"{{"x":{}{},"version":2}}"#,
+            "[".repeat(1000),
+            "]".repeat(1000)
+        );
+        for line in [
+            r#"{"version":2,"repository":"repo-a"}"#,
+            r#"{"version":"x"}"#,
+            r#"{"version":1e400,"version":2}"#,
+            r#"{"run_id":"r","state":"not","time":"2026-01-01T00:00:00Z","version":null}"#,
+            &nested,
+        ] {
+            let text = format!("{}{line}\n\n", "garbage\n".repeat(WARNING_SAMPLE + 1));
+            std::fs::write(&p, &text)?;
+            let err = j.latest().err().context("read must fail")?;
+            assert!(err.is::<UnsupportedFormat>(), "{err:#}");
+            assert!(j.compact(None, "r").is_err());
+            assert_eq!(std::fs::read_to_string(&p)?, text);
+        }
         Ok(())
     }
 

@@ -16,8 +16,8 @@
 //! received CTRL_CLOSE_EVENT. The worker died before the supervisor observed its own
 //! close. A missing report before any commit then gives exit 1 in status. If the
 //! supervisor sees its interrupt before settling the worker outcome, it reports 130.
-//! A later close cannot revise that decision. Termination before publication can leave
-//! a started journal entry for the next run to reconcile. The job object takes the worker
+//! A later close cannot revise that decision. Termination before the outcome is recorded
+//! leaves a started journal entry for the next run to reconcile. The job object takes the worker
 //! and process exit releases the VSS set.
 //!
 //! The worker installs nothing: it dies with the default handling and the supervisor treats
@@ -153,9 +153,10 @@ impl Registration {
         const HARD_STOP: libc::c_int = crate::exit::Exit::Interrupted.code() as libc::c_int;
 
         extern "C" fn on_signal(_sig: libc::c_int) {
-            // A second SIGINT/SIGTERM (any mix) is a hard stop: the journal entry stays
-            // `started` for the next run to reconcile. On Linux the worker and hook
-            // leaders carry a parent-death SIGKILL (`prepare`), so they go too.
+            // A second SIGINT/SIGTERM (any mix) is a hard stop: without a recorded outcome
+            // the journal entry stays `started` for the next run to reconcile. On Linux the
+            // worker and hook leaders carry a parent-death SIGKILL (`prepare`), so they go
+            // too.
             // Preserve the interrupted thread's errno around the wakeup write.
             // SAFETY: errno points to this thread's errno storage.
             let errno = unsafe { libc::__errno_location() };

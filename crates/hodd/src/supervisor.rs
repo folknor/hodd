@@ -8,7 +8,8 @@
 //! Before starting the worker, bind the journal to the opened repository and reconcile
 //! outstanding runs. Run the before-snapshot hooks, then create VSS if configured. Leave
 //! cleanup time by stopping the worker at the soft deadline. Confirm its exit before
-//! releasing VSS, then run eligible after hooks and publish the final status.
+//! releasing VSS, record the outcome in the journal, then run eligible after hooks and
+//! publish the final status.
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
@@ -28,7 +29,7 @@ use crate::deadline::{Cutoff, Deadline};
 use crate::exit::Exit;
 use crate::hooks;
 use crate::interrupt;
-use crate::journal::{Entry, Journal, Quality, State};
+use crate::journal::{self, Entry, Journal, Quality, State, UnsupportedFormat};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
 use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_tag};
@@ -610,35 +611,38 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         Err(OpenLog::Failed(warning)) => (None, Some(warning)),
     };
     let mut journal = Journal::new(&mut lock);
-    let start_error = journal.append(&Entry::new(&run_id, State::Started)).err();
-    if start_error.is_none() {
-        log::info!("started");
-    }
-    // History is read here, before any step that can fail, so every status this run
+    // Read before the first append, which must not touch a journal of another format. The
+    // status file is left alone then too: the hodd that wrote the journal wrote it.
+    //
+    // Reading before any step that can fail also means every status this run
     // writes keeps `last_success` and `unresolved_runs`: a repository that cannot be
     // reached says nothing about earlier runs. Reconciliation and parent selection
     // still wait for a usable snapshot listing.
-    let history = journal.latest();
-    let journal_intact = start_error.is_none() && history.is_ok();
-    let (history_clean, entries, journal_warnings, omitted_journal_lines, repositories) =
-        match history {
-            Ok(read) => (
-                !read.damaged(),
-                read.entries,
-                read.warnings,
-                read.omitted_warnings,
-                read.repositories,
-            ),
-            Err(e) => (
-                false,
-                Vec::new(),
-                vec![format!(
-                    "reading journal failed; run history is unavailable and the repository cannot be checked against the state directory: {e:#}"
-                )],
-                0,
-                Vec::new(),
-            ),
-        };
+    let (mut history, read_error) = match journal.latest() {
+        Ok(read) => (read, None),
+        Err(e) if e.is::<UnsupportedFormat>() => {
+            return refuse(cfg, Exit::Fatal, Some(&run_id), &format!("{e:#}"));
+        }
+        Err(e) => (
+            journal::JournalRead::default(),
+            Some(format!(
+                "cannot read the run journal; run history is unavailable: {e:#}"
+            )),
+        ),
+    };
+    let history_clean = read_error.is_none() && !history.damaged();
+    // An unread journal may be of another format, so nothing is appended to it.
+    let start_error = read_error.or_else(|| {
+        let started = Entry::new(&run_id, State::Started);
+        match journal.append(&started) {
+            Ok(()) => {
+                log::info!("started");
+                history.entries.push(started);
+                None
+            }
+            Err(e) => Some(format!("cannot write the run journal: {e:#}")),
+        }
+    });
     // Admission against the registered task limit, before the host lookup
     // and the roots are touched: a refused run does nothing but publish its status.
     let refusal = args.task_time_limit_minutes.and_then(|registered| {
@@ -679,9 +683,9 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         hooks: Vec::new(),
         artifacts: Vec::new(),
         manifest_failed: false,
-        entries,
-        journal_intact,
-        repositories,
+        entries: history.entries,
+        journal_intact: start_error.is_none(),
+        repositories: history.repositories,
         history_clean,
         listed_snapshots: None,
         vss_set: None,
@@ -690,19 +694,20 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         writer_findings: Vec::new(),
         worker: Worker::NotSpawned,
     };
-    for warning in log_warning.into_iter().chain(journal_warnings) {
+    for warning in log_warning.into_iter().chain(history.warnings) {
         run.diagnostics.warn(warning);
     }
-    run.diagnostics.journal_lines_omitted(omitted_journal_lines);
+    run.diagnostics
+        .journal_lines_omitted(history.omitted_warnings);
     if let Some(err) = start_error {
-        run.diagnostics
-            .error(format!("cannot write the run journal: {err:#}"));
+        run.diagnostics.error(err);
         return run.publish_status(Exit::Fatal);
     }
     if let Some(refusal) = refusal {
         // No after hooks: they are budgeted to the max-runtime the task cannot hold.
         run.diagnostics.error(refusal);
-        return run.publish(Exit::Fatal);
+        let unrecorded = run.record_outcome();
+        return run.publish(Exit::Fatal, unrecorded);
     }
     if let Err(e) = host {
         run.diagnostics.error(format!("{e:#}"));
@@ -1042,7 +1047,9 @@ impl Run<'_> {
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
             if snaps.is_complete() {
-                self.listed_snapshots = Some(snaps.snapshots.iter().map(hex_id).collect());
+                let listed = snaps.snapshots.iter().map(hex_id).collect();
+                self.check_presence(&listed);
+                self.listed_snapshots = Some(listed);
             }
         }
         let parent = snaps
@@ -1374,8 +1381,10 @@ impl Run<'_> {
     /// Every `started`/`unknown` run is looked up by its run tag (see
     /// [`published_snapshot`]). A run whose snapshot cannot be told for certain stays
     /// unresolved, and a later run tries again. A run no snapshot claims is recorded as
-    /// `not`: if its snapshot was forgotten, or lost its run tag, before this lookup,
-    /// nothing in the repository shows that it committed. A match supplies
+    /// `not` with `reconciled` set, which says what this listing held and no more: if the
+    /// snapshot was forgotten, or lost its run tag, before this lookup, nothing in the
+    /// repository shows that the run committed. `record_outcome` keeps that rare by
+    /// recording an outcome as soon as the snapshot set is released. A match supplies
     /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
     /// verification is not replayed: a snapshot whose job carried artifact checks
     /// ([`ARTIFACT_CHECKS_TAG`]) reconciles as partial, since only the worker's final
@@ -1409,6 +1418,41 @@ impl Run<'_> {
             if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == id) {
                 *slot = e;
             }
+        }
+    }
+
+    /// Records which of the newest complete backups are gone from the repository, so that
+    /// `last_success` names one that a complete listing held, also in the status of a later
+    /// run that fails before it lists anything. A backup forgotten after the listing is
+    /// noticed by the next run that lists. A copy restic rewrote does not stand in for its
+    /// original, since it cannot show that the backup was complete.
+    fn check_presence(&mut self, listed: &BTreeSet<String>) {
+        for e in journal::presence_changes(&self.entries, listed) {
+            // After a failure the rest is only kept in memory; `presence_changes` says why.
+            if self.journal_intact
+                && let Err(err) = self.journal.append(&e)
+            {
+                self.journal_intact = false;
+                self.diagnostics.warn(format!(
+                    "recording whether the snapshot of run {} still exists: {err:#}",
+                    e.run_id
+                ));
+            }
+            if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == e.run_id) {
+                *slot = e;
+            }
+        }
+        let newest = self.entries.iter().rev().find(|e| e.is_good());
+        if let Some(gone) = newest.filter(|e| e.snapshot_missing) {
+            let left = match journal::last_success(&self.entries) {
+                Some(e) => format!("the newest one left is from {}", e.time),
+                None => "none is left".into(),
+            };
+            self.diagnostics.warn(format!(
+                "the last complete backup, snapshot {} from {}, is no longer in the repository; {left}",
+                gone.snapshot_id.as_deref().unwrap_or("-"),
+                gone.time
+            ));
         }
     }
 
@@ -1874,12 +1918,13 @@ impl Run<'_> {
         }
     }
 
-    /// Runs after hooks, then publishes the final journal state and status. `exit` is the
+    /// Records the outcome, runs after hooks, then publishes the status. `exit` is the
     /// backup's settled ending and the hooks' `HODD_RESULT`; nothing after it changes
     /// either. `after-success` needs a complete committed snapshot (a dry run commits
     /// nothing); `always-after` runs on every ending, an interrupt included (the phase
     /// contract is in the `hooks` module doc).
     fn finish(mut self, exit: Exit) -> Exit {
+        let unrecorded = self.record_outcome();
         let result = exit.outcome().hook_result();
         if exit == Exit::Ok && self.commit == Commit::Committed {
             _ = self.run_hooks(HookWhen::AfterSuccess, result, None);
@@ -1887,12 +1932,15 @@ impl Run<'_> {
         // No roots: the ending may come before they were validated, and config allows a
         // manifest only on before-snapshot hooks.
         _ = self.run_hooks(HookWhen::AlwaysAfter, result, None);
-        self.publish(exit)
+        self.publish(exit, unrecorded)
     }
 
-    /// Publishes journal, status and event, then handles housekeeping. `finish`
-    /// ends here, and so does a run refused before any of its work.
-    fn publish(mut self, exit: Exit) -> Exit {
+    /// Appends the settled outcome to the journal, and returns the entry if that failed.
+    ///
+    /// Nothing after the worker changes the outcome, so it is recorded before the after
+    /// hooks: a run killed during them has not lost its result. It waits for the snapshot
+    /// set's release, so that a stalled state disk cannot hold up the VSS writers.
+    fn record_outcome(&mut self) -> Option<Entry> {
         let mut e = Entry::new(
             &self.run_id,
             match self.commit {
@@ -1903,14 +1951,34 @@ impl Run<'_> {
         );
         e.snapshot_id.clone_from(&self.snapshot_id);
         e.quality = self.quality;
-        if let Err(err) = self.journal.append(&e) {
-            self.journal_intact = false;
-            self.diagnostics.error(format!("journal: {err:#}"));
-        }
+        let appended = self.journal.append(&e);
         if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == self.run_id) {
             *slot = e.clone();
         } else {
-            self.entries.push(e);
+            self.entries.push(e.clone());
+        }
+        let err = appended.err()?;
+        self.journal_intact = false;
+        log::warn!("recording the outcome in the journal failed, trying again later: {err:#}");
+        Some(e)
+    }
+
+    /// Tries once more to record an outcome `record_outcome` could not, then publishes
+    /// status and event. `finish` ends here, and so does a run refused before any of its
+    /// work. The same entry twice is harmless: the last line of a run wins.
+    ///
+    /// If that fails too, status still reports this run's success, also as `last_success`:
+    /// it is first-hand, and hiding a backup that exists would raise a false alarm. Unless
+    /// only the sync failed and the entry is there after all, the journal then disagrees
+    /// until a later run looks the snapshot up by its run tag, and that may find it partial
+    /// (artifact checks cannot be replayed) or gone.
+    fn publish(mut self, exit: Exit, unrecorded: Option<Entry>) -> Exit {
+        if let Some(e) = unrecorded
+            && let Err(err) = self.journal.append(&e)
+        {
+            self.diagnostics.error(format!(
+                "cannot confirm this run's outcome in the journal; a later run may have to look it up in the repository, and may not find it complete: {err:#}"
+            ));
         }
         self.publish_status(exit)
     }
@@ -1927,15 +1995,10 @@ impl Run<'_> {
             self.entries.clear();
         }
 
-        let last_success = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.is_good())
-            .map(|e| LastSuccess {
-                time: e.time,
-                snapshot_id: e.snapshot_id.clone(),
-            });
+        let last_success = journal::last_success(&self.entries).map(|e| LastSuccess {
+            time: e.time,
+            snapshot_id: e.snapshot_id.clone(),
+        });
         let (unresolved_runs, omitted_unresolved_runs) =
             unresolved_run_sample(&self.entries, &self.run_id);
         let result = self.result.take().unwrap_or_default();

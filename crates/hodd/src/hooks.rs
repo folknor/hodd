@@ -15,7 +15,7 @@
 //! interrupted runs included, within what is left of `max-runtime` and of a console
 //! close's grace. An interrupt neither skips nor stops it (see [`runs_on_interrupt`]);
 //! the other phases start nothing after one. A run refused before its work (task time
-//! limit, run journal not writable, the admission refusals before that) ran no hook and
+//! limit, run journal not usable, the admission refusals before that) ran no hook and
 //! runs none. A hard kill, a repeated interrupt or a panic can prevent or truncate the
 //! pass, so a cleanup hook is idempotent, touches only what its run owns, and does not
 //! assume the work it cleans up after has stopped (a SQL `BACKUP` handed to the server

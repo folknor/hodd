@@ -157,6 +157,9 @@ pub struct WriterStatus {
     pub consistency_unverified: bool,
 }
 
+/// The newest complete backup not known to be gone: a run that lists the whole repository
+/// passes over those whose snapshot it no longer holds. What was forgotten since the last
+/// such run is not known here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LastSuccess {

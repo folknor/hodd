@@ -114,7 +114,8 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
 /// even if a later attempt failed. It exits 0 when the record is within the limit,
 /// 30 (stale) when the record is absent or older, and 1 when freshness cannot be judged
 /// (unreadable or missing status file, config error, unsupported status version,
-/// malformed or future time).
+/// malformed or future time). A backup whose snapshot was forgotten counts until a run
+/// that lists the whole repository notices.
 /// Age is measured from `last_success.time`: when the run recorded its commit, or, for a
 /// run reconciled later, the snapshot's own time. The report prints before the verdict.
 /// The config supplies the status location. The configured repository's identity is

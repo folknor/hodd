@@ -466,7 +466,8 @@ timeout = "15s"
             if (-not $timedOut -and ($elapsed -lt 50 -or $elapsed -gt 120)) {
                 throw "No timeout event, and the run ended after $elapsed s, not at the task limit"
             }
-        } elseif ($stalledLast.state -ne 'started') {
+        } elseif ($stalledLast.state -notin 'started', 'not') {
+            # The outcome is journaled before status is written, so `not` can stand alone.
             throw "Stopped before publishing, yet the journal says $($stalledLast.state)"
         } elseif (-not $timedOut) {
             throw 'Stopped before publishing, yet the scheduler logged no timeout event'
@@ -483,7 +484,7 @@ timeout = "15s"
         }
         $previousRun = Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object run_id -eq $stalledId | Select-Object -Last 1
-        # A run stopped before publishing is left for the next run to reconcile.
+        # A run stopped before its outcome was journaled is left for the next run to reconcile.
         $needsReconcile = $stalledLast.state -eq 'started'
         if ($status.run_id -eq $stalledId -or $previousRun.state -ne 'not' -or
             ($needsReconcile -and -not $previousRun.reconciled)) {
