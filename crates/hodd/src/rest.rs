@@ -1599,9 +1599,9 @@ impl RestBackend {
     ///   since a server may acknowledge an upload whose name is already taken; only
     ///   different bytes or a missing file fail (a failed readback is logged, the
     ///   acknowledgement stands).
-    ///   This holds after an earlier 5xx too: rest-server syncs a file before its 2xx and
-    ///   answers 403 for a name already taken, so a later 2xx means that attempt wrote and
-    ///   synced the file.
+    ///   rest-server 0.15.0 attempts to sync blobs before acknowledging them. For config
+    ///   it closes without syncing. A failed body copy can leave a partial config that
+    ///   blocks another creation with 403, even after a 5xx.
     /// * The sequence ends in error after any attempt the server said it failed at
     ///   ([`upload_failed`]): the error stands even if the bytes are now readable.
     /// * It ends because of an interrupt, the budget, or a wait the server asked for: the

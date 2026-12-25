@@ -661,6 +661,18 @@ impl ShadowMap {
             .collect()
     }
 
+    /// Original root, volume name and shadow device for each registered root, for display.
+    pub fn mappings(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
+        self.roots.iter().map(|root| {
+            let volume = &self.volumes[root.volume];
+            (
+                String::from_utf16_lossy(&spell_original(root.drive, &root.original)),
+                String::from_utf16_lossy(&volume.name),
+                String::from_utf16_lossy(&volume.device),
+            )
+        })
+    }
+
     /// The shadow path of a registered root, or `None` for any other path. Components match
     /// exactly. Valid only while the snapshot set lives: the device disappears when the set
     /// is completed or aborted.

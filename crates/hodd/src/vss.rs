@@ -129,7 +129,12 @@ impl Failure {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn from_error(e: &hodd_vss::Error) -> Self {
         Self {
-            message: e.to_string(),
+            message: match &e.kind {
+                hodd_vss::ErrorKind::RootBelowPartlyPresent { .. } => format!(
+                    "{e}. A preferred backup falls back to live files. A required backup uses the shadow copy and reports the root as an error."
+                ),
+                _ => e.to_string(),
+            },
             findings: match &e.kind {
                 hodd_vss::ErrorKind::Writers { findings, .. } => {
                     findings.iter().map(ToString::to_string).collect()

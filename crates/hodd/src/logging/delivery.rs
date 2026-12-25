@@ -229,6 +229,17 @@ impl Delivery {
     }
 
     fn write(&self, sink: Sink, mut out: impl Write) {
+        let mut torn = false;
+        let mut write_line = |line: &[u8]| {
+            let result = (|| {
+                if torn {
+                    out.write_all(b"\n")?;
+                }
+                out.write_all(line)
+            })();
+            torn = result.is_err();
+            self.wrote(sink, result);
+        };
         let mut batch = Vec::new();
         loop {
             batch.clear();
@@ -237,11 +248,11 @@ impl Delivery {
             };
             self.progress.notify_all();
             for line in batch.split_inclusive(|&b| b == b'\n') {
-                self.wrote(sink, out.write_all(line));
+                write_line(line);
             }
             if dropped > 0 {
                 let notice = (self.notice)(dropped);
-                self.wrote(sink, out.write_all(notice.as_bytes()));
+                write_line(notice.as_bytes());
             }
         }
     }
@@ -597,9 +608,12 @@ mod tests {
         struct FailsOnce(bool, Shared);
         impl Write for FailsOnce {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                if std::mem::replace(&mut self.0, true) {
+                if self.0 {
                     self.1.write(buf)
+                } else if buf == b"lost\n" {
+                    self.1.write(b"lo")
                 } else {
+                    self.0 = true;
                     Err(io::Error::other("disk full"))
                 }
             }
@@ -617,7 +631,7 @@ mod tests {
             delivery.loss().as_deref(),
             Some("the run log is incomplete: a write to it failed: disk full")
         );
-        assert_eq!(text(&file.0), "kept\n");
+        assert_eq!(text(&file.0), "lo\nkept\n");
         Ok(())
     }
 }

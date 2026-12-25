@@ -249,7 +249,7 @@ fn snapshots(path: &Path, json: bool) -> Result<Exit> {
         .map_err(|e| anyhow!(e.display_log()))?;
     let complete = listing.is_complete();
     let mut snaps = listing.snapshots;
-    snaps.sort_by_key(|s| s.time.timestamp());
+    snaps.sort_by_key(|s| (s.time.timestamp(), s.id));
     report::snapshots(&snaps, json)?;
     // The readable ones are printed; unreadable files fail the command.
     for (id, e) in &listing.unreadable {
@@ -299,7 +299,7 @@ fn vss_test_inner(cfg: &Config, provider: &dyn crate::vss::Provider) -> Result<E
         writers,
         deadline: crate::deadline::Deadline::never(),
     };
-    let set = match provider.create(&roots, &opts) {
+    let set = match provider.create_for(&roots, &opts, hodd_vss::BelowPartlyPresent::Refuse) {
         Ok(s) => s,
         Err(f) => {
             report::vss_failure(&f);

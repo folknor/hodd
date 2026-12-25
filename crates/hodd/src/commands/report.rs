@@ -251,11 +251,9 @@ pub(super) fn vss_created(c: &Created) -> io::Result<()> {
     writeln!(out, "created     {}", c.label())?;
     match &c.resolver {
         ResolverSpec::Shadow { map } => {
-            writeln!(
-                out,
-                "shadow map  {}",
-                serde_json::to_string(map).map_err(io::Error::other)?
-            )?;
+            for (root, volume, device) in map.mappings() {
+                writeln!(out, "shadow map  {root} -> {volume} -> {device}")?;
+            }
         }
         ResolverSpec::Live => writeln!(out, "resolver    live files")?,
     }

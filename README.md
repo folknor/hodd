@@ -358,6 +358,9 @@ restic restore latest --target /restore --include '/C/Users/x/Documents'
 result before copying selected files back. With restic 0.20.0, observe these
 precautions:
 
+- If a directory contains names that differ only in case, such as `A` and `a`,
+  restore to a case-sensitive destination. On ordinary Windows directories
+  both names refer to the same path and you may lose one file.
 - Avoid `--delete`. A full restore of `C:\Users` to `C:\` puts the snapshot's
   `/C/Users` under `C:\C\Users`. Restic can delete everything else on the
   drive as extra. Even in a smaller target, restic can skip an out-of-order
