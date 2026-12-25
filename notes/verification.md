@@ -24,6 +24,18 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-228 - Four corrected tests await a Windows run
+
+Windows run 51694045963 tested 443cdf4. No later changes have run on Windows, including the
+fixes in fca763c for these four failures. Start the Windows workflow by hand to verify them.
+
+- `deduplicating_against_a_wrong_index_length_is_reported`
+- `a_later_backup_opens_exactly_the_changed_files`
+- `alternate_data_streams_are_reported_at_the_object_that_has_them`
+- `volume_mounts_are_crossed_by_target_and_junctions_are_not`
+
+(swarm work on Windows tests)
+
 ## VER-227 - A maintenance test runs close to the test time limit
 
 `maintenance_never_lets_partial_snapshots_displace_complete_ones` in `crates/hodd/tests/maintenance.rs` takes a
@@ -37,13 +49,6 @@ repositories, would give it room. (swarm work on maintenance guards)
 
 Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
 devices have no test with a real node. (swarm work on interop coverage)
-
-## VER-225 - That a shadow copy reports the live volume's serial is unproven
-
-A host that goes from live reads to a shadow copy, as backup paths in cloud folders now do, keeps its parent matching
-only if Windows reports the same volume serial and file ids on the shadow. The file ids are relied on already; the
-serial is assumed. If it differs, the first such run reads every file again. Only a Windows run can show it. (upgrade
-review of 0b9ecf0 to 3016f7e)
 
 ## VER-223 - The full restore test asserts nothing about the synthesised ancestors
 
@@ -74,20 +79,6 @@ accepts the tag, but if Windows does not open names through such a directory on 
 the whole snapshot set. That `vss = "preferred"` falls back to live reads for a root below a partly present cloud
 directory. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file` takes from
 Microsoft's documentation. (swarm work on cloud files)
-
-## VER-214 - The Linux workflow and the new Windows workflow steps have never run
-
-Start both workflows by hand.
-
-`linux.yml`, and in `windows.yml` the source identity step, the greeting check, the file system check and the
-ignored walker tests with 8.3 names turned on for the scratch volume, were written without a run on GitHub. A
-first run has to show that the identity script works under Git Bash, that C: is NTFS and then makes short
-names, that xorriso installs and the ISO readback test passes with it, and that the suite passes on
-`ubuntu-24.04` with `--all-features` and one test at a time. It also prints the file system of the checkout
-volume, which no log shows so far. It is also the first run of the Windows code and
-of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outside the workflows. The lifecycle
-cases `cleanup-interrupt-twice` and `repository-interrupt` in `windows-lifecycle.ps1` are among what has not run.
-(swarm work on CI)
 
 ## VER-215 - The index repair step for wrong chunk lengths has not been run
 
@@ -223,12 +214,11 @@ of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, 
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
 
-## VER-013 - Incremental reuse on Windows awaits its first run
+## VER-013 - Which files a later Windows backup opens is unproven
 
-`crates/hodd-source/tests/round_trip.rs` asserts the exact set of files a later backup opens and compares every
-stored node with the walked one, on Linux and Windows. It has only been linted for Windows. Its first run there
-has to show that inode, device id and change time stay the same between two backups of an unchanged NTFS
-directory, directories included. (repo-pipeline)
+In Windows run 51694045963 a scheduled backup over VSS reused all five files from the previous
+backup and added no bytes. The exact set of files opened still awaits a passing run of the
+corrected test in `crates/hodd-source/tests/round_trip.rs`. (repo-pipeline)
 
 ## VER-039 - Multi-root walk order on Windows is unproven
 
@@ -244,12 +234,6 @@ crossing into a child shadow by the mount's target remain unproven: run the opt-
 provider takes all three volumes in one set, or add a one-hop case to hosted CI once a fixture is
 shown to work there. A real-shadow case for a planned mount replaced by an ordinary directory is
 still missing. (source, vss, windows-scripts)
-
-## VER-045 - The VSS drop cleanup test has not run on Windows
-
-`dropping_the_set_deletes_its_snapshots` (hodd-vss library test, run by `windows-vss.ps1`) asks VSS
-for each snapshot id before the drop and after the worker has ended. It has only been lint-checked:
-that a second requester with `VSS_CTX_ALL` sees the set needs a Windows run. (vss, windows-scripts)
 
 ## VER-069 - The cache replacement case repairs the cache for later cases
 
@@ -268,7 +252,8 @@ unit tests. (vss, binary-control)
 
 `crates/hodd-source/tests/walk_windows.rs` now walks real NTFS trees (links, junctions, hard
 links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). Run 51465912829 passed the
-non-ignored cases at b47c179, before the volume mount cases existed. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
+non-ignored cases at b47c179, before the volume mount cases existed. The junction
+and volume mount test failed in run 51694045963. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
 volume mount traversal and alias detection, and legacy FAT ids. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers
@@ -348,7 +333,7 @@ injecting close state. (binary-control)
 ## VER-054 - The VSS retry test leaves gaps
 
 `create_retries_after_deleting_the_failed_snapshot` injects a retryable error after a real
-snapshot and checks the retry. `windows-vss.ps1` now selects it, but it has not run there yet. Its
+snapshot and checks the retry. It passed in Windows run 51694045963. Its
 elapsed-time check includes teardown so it does not isolate the sleep, and terminal
 `Error.attempts` and hodd's status warnings for a retried create are still unasserted on Windows.
 (vss)
@@ -357,6 +342,8 @@ elapsed-time check includes teardown so it does not isolate the sleep, and termi
 
 `windows-lifecycle.ps1` now covers `cmd /c` and `pwsh -File` hook logs under `CREATE_NO_WINDOW`,
 a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cutting a cleanup
-hook. These passed in run 51465912829 at b47c179. `cleanup-interrupt` has no direct acknowledgement that the
+hook. These passed in run 51465912829 at b47c179. Run 51694045963 passed
+`cleanup-interrupt`, `cleanup-close` and `cleanup-interrupt-close` again. `cleanup-interrupt`
+has no direct acknowledgement that the
 handler ran before release, and the close cases need a classic console window, so pseudoconsole
 behaviour is uncovered. (binary-control)

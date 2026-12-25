@@ -113,13 +113,6 @@ serialised by the run lock. (binary-reporting)
 always loses, so the first check only saves a parse for small statuses; the trimming arithmetic is
 done on the compact form, which is what is sent. Noted as fine by the hunter. (binary-reporting)
 
-## DEF-214 - The hard stop on a second Ctrl-C has not run on Windows
-
-A second Ctrl-C or Ctrl-Break now ends hodd with 130 through `TerminateProcess`, as the README
-says. The case `cleanup-interrupt-twice` in `windows-lifecycle.ps1` checks the exit code, the
-missing status and that the hook is gone, but it has not run yet: the Windows workflow starts
-by hand. Remove this entry once that run is green. (operator)
-
 ## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 
 The scheduled backstop and outgrown-registration refusal cases in `windows-e2e.ps1` now pass on

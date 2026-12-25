@@ -47,13 +47,11 @@ destination (verbatim disk and UNC forms, unrun on mapped drives and shares). Th
 workflow's NTFS atomic-write tests pass, but power-loss durability is still untested. (spar
 of the status write, storage)
 
-## BUG-057 - Mount planning and crossing have not run on Windows
+## BUG-057 - Mount planning and crossing need more Windows coverage
 
-The walker now crosses a volume mount by looking up the captured volume that its target names, so a
-rename between planning and the snapshot no longer loses it. The Windows code is only linted. A
-Windows run must confirm the mount-folder normalization, the scope proof for folders that cannot be
-opened, and the two walk tests whose fixture lets `mklink /j` store the name of a volume that does
-not exist. On a host with a mount fixture: a mount below a folder renamed after planning, two
+The walker looks up a captured volume by mount target so a rename between planning and the
+snapshot no longer loses it. Windows refuses to create a junction with `mklink /j` when the
+target volume is absent. The junction and volume mount test still needs to pass. On a host with a mount fixture: a mount below a folder renamed after planning, two
 sibling mounts of one volume, and a mount back to the volume of the root, whose warning must name
 the root. (vss-tooling)
 

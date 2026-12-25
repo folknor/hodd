@@ -407,6 +407,19 @@ repeated warnings.
 **Fix:** none proposed.
 **Footprint:** `crates/hodd-source/src/sys/owners.rs`.
 
+## LAT-141 - Console close can falsely report an incomplete run log
+
+**Sources:** WIN-TESTS. **Evidence:** status and uploaded logs from Windows run 51694045963.
+**When:** now, on console close, logoff or shutdown while an after hook runs.
+
+In both `cleanup-close` and `cleanup-interrupt-close`, status warned that one line was still
+unwritten. Each uploaded `hodd.log` held every line, including that warning and the final record.
+The hook warning came in the same millisecond. The cleanup hook had used up the close deadline,
+so `Delivery::loss` gave `settle` no time to confirm delivery of that line.
+
+**Fix:** none proposed.
+**Footprint:** `crates/hodd/src/logging/delivery.rs`.
+
 # Part 2: waits on, or resolved by, new work
 
 ## LAT-004 - Reconciliation cannot prove who wrote the only snapshot with a run's tag
