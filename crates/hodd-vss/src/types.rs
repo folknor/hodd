@@ -232,9 +232,21 @@ impl fmt::Display for CancelResult {
     }
 }
 
+/// What a create does about a source root that lies below a partly present cloud directory in
+/// the shadow ([`crate::path::Ancestor::PartlyPresent`]). The walker cannot read such a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BelowPartlyPresent {
+    /// Hand out the set. The walker reports the root as an error and reads the others.
+    #[default]
+    Accept,
+    /// Fail the set, for a caller that can then read the roots live.
+    Refuse,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotOptions {
     writers: WriterPolicy,
+    below_partly_present: BelowPartlyPresent,
     /// Test hooks for this snapshot request, including retries.
     #[cfg(feature = "fault-injection")]
     fault_injection: crate::fault::FaultInjection,
@@ -244,9 +256,20 @@ impl SnapshotOptions {
     pub fn new(writers: WriterPolicy) -> Self {
         SnapshotOptions {
             writers,
+            below_partly_present: BelowPartlyPresent::default(),
             #[cfg(feature = "fault-injection")]
             fault_injection: crate::fault::FaultInjection::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_below_partly_present(mut self, below: BelowPartlyPresent) -> Self {
+        self.below_partly_present = below;
+        self
+    }
+
+    pub fn below_partly_present(&self) -> BelowPartlyPresent {
+        self.below_partly_present
     }
 
     #[cfg(feature = "fault-injection")]

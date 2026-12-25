@@ -13,6 +13,9 @@
 //!   Before returning a set, the requester checks each root's shadow path for reparse
 //!   points other than cloud ones, which redirect no names, and requires its filesystem file
 //!   ID to match the one read during discovery.
+//! - Before opening a root in the shadow, check each directory above it with [`probe_ancestor`].
+//!   The requester uses the same probe. [`BelowPartlyPresent`] says whether a root the walker
+//!   would refuse for a partly present cloud directory fails the set.
 //! - Read roots from [`path::ShadowMap::root`] and never fall back to the live path.
 //! - At a volume mount point in the shadow, ask [`path::ShadowMap::mounted_volume`] for the
 //!   volume its target names and continue there. Mounts can form a cycle, so do not enter a
@@ -27,8 +30,8 @@
 //!
 //! The process must run as Administrator or Backup Operator, natively (not under WOW64).
 //!
-//! The requester API ([`SnapshotSet`]) exists only on Windows; paths, errors, options and the
-//! writer policy are portable.
+//! The requester API ([`SnapshotSet`]) and [`probe_ancestor`] exist only on Windows; paths,
+//! errors, options and the writer policy are portable.
 
 mod error;
 mod hresult_names;
@@ -54,4 +57,4 @@ pub use writer::{OtherWriters, WriterFinding, WriterPolicy, WriterSelector};
 
 // The requester and its in-flight create and release handles.
 #[cfg(windows)]
-pub use win::{Creating, Finishing, SnapshotSet};
+pub use win::{Creating, Finishing, SnapshotSet, probe_ancestor};

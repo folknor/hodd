@@ -1633,6 +1633,15 @@ fn interrupt_does_not_wait_for_a_repository_request() -> Result<()> {
         s["warnings"].to_string().contains("the repository probe"),
         "{s}"
     );
+    // The process ends without the thread only once everything is written, the logs included.
+    let run_log = fs::read_to_string(s["log"].as_str().context("no run log")?)?;
+    for log in [&*log, &*run_log] {
+        let finished = log.find("finished: exit 130").context("no last line")?;
+        assert!(
+            log[finished..].contains("ending the process without its thread"),
+            "{log}"
+        );
+    }
     assert_eq!(
         e.journal()?.last().context("empty journal")?["state"],
         "not"

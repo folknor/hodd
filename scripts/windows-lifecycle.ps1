@@ -131,11 +131,11 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
 
 # Writes a case config and returns hodd's facts for it: the case's state paths come from
 # there, never from a file name spelled here.
-function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '') {
+function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '', [string]$Url = $repo) {
     @"
 version = 1
 [repository]
-url = '$repo'
+url = '$Url'
 password-file = '$(Join-Path $fixture 'password')'
 password-format = "plain"
 [backup]
@@ -243,6 +243,41 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
             'interrupt' { Send-Interrupt; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
+    }
+}
+
+# The server takes the connection and never answers TLS. A Ctrl-C then gives up on the step, and
+# the process has to end without the thread that is still in it.
+Invoke-LifecycleCase 'repository-interrupt' {
+    Assert-PrivateConsole
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $client = $null
+    try {
+        $url = "rest:https://127.0.0.1:$($listener.LocalEndpoint.Port)/repo/"
+        $facts = Write-FixtureConfig $cfg '60s' -Url $url
+        $supervisor = Start-Supervisor $Exe
+        $null = Wait-Ready $supervisor { $listener.Pending() }
+        $client = $listener.AcceptTcpClient()
+        # The first bytes of the handshake show that the step is waiting for the answer.
+        $null = Wait-Ready $supervisor { $client.Available -gt 0 }
+        Send-Interrupt
+        Assert-Exit 'interrupted'
+        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+        if (-not ($status.warnings -match 'the repository probe: still running')) {
+            throw "Expected the probe to be given up - $($status | ConvertTo-Json -Depth 10 -Compress)"
+        }
+        $log = Get-Content -LiteralPath $status.log -Raw
+        if (-not $log.Contains('ending the process without its thread')) {
+            throw 'The run log does not say that the process ends without the thread'
+        }
+        $entry = Get-Content -LiteralPath $facts.state.journal | Select-Object -Last 1 | ConvertFrom-Json
+        if ($entry.run_id -ne $status.run_id -or $entry.state -ne 'not') {
+            throw "The journal does not hold the outcome - $($entry | ConvertTo-Json -Compress)"
+        }
+    } finally {
+        if ($client) { $client.Dispose() }
+        $listener.Stop()
     }
 }
 

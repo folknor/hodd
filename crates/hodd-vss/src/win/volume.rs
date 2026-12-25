@@ -11,11 +11,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo,
-    FindFirstVolumeMountPointW, FindNextVolumeMountPointW, FindVolumeMountPointClose,
-    GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_OPENED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, FileIdInfo, FindFirstVolumeMountPointW, FindNextVolumeMountPointW,
+    FindVolumeMountPointClose, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
@@ -23,10 +24,11 @@ use super::com::Budget;
 use super::sys::IVssBackupComponents;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
-    BACKSLASH, ParsedPath, is_cloud_tag, is_extended_unc_path, mount_folder_components,
-    push_component, split_components, split_volume_path,
+    Ancestor, BACKSLASH, ParsedPath, classify_ancestor, is_cloud_tag, is_extended_unc_path,
+    mount_folder_components, push_component, split_components, split_volume_path,
 };
 use crate::plan::{MountFolders, SourceRoot, Topology, Unlocated};
+use crate::types::BelowPartlyPresent;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -67,7 +69,10 @@ pub(crate) unsafe fn from_pwstr(p: *const u16) -> Vec<u16> {
 }
 
 fn win32_err(op: &'static str, path: &[u16]) -> Error {
-    let source = io::Error::last_os_error();
+    win32_error(op, path, io::Error::last_os_error())
+}
+
+fn win32_error(op: &'static str, path: &[u16], source: io::Error) -> Error {
     Error::new(ErrorKind::Win32 {
         op,
         path: Some(to_path(path)),
@@ -88,6 +93,19 @@ impl Drop for Handle {
 fn open_no_follow(path: &[u16], access: u32, budget: &Budget) -> Result<Handle, Error> {
     const OP: &str = "CreateFileW";
     budget.check(OP)?;
+    open_with(path, access, 0).map_err(|source| win32_error(OP, path, source))
+}
+
+/// Classifies the directory `path` above a source root in a shadow copy
+/// ([`classify_ancestor`]). Follows no final reparse point and recalls nothing. The walker and
+/// [`verify_root`] both ask here, so they make the same calls and apply the same rule.
+pub fn probe_ancestor(path: &[u16]) -> io::Result<Ancestor> {
+    let handle = open_with(path, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;
+    let info = tag_info(&handle)?;
+    Ok(classify_ancestor(info.FileAttributes, info.ReparseTag))
+}
+
+fn open_with(path: &[u16], access: u32, flags: u32) -> io::Result<Handle> {
     let z = nul_terminated(path);
     // SAFETY: NUL-terminated path; null security attributes and template.
     let h = unsafe {
@@ -97,14 +115,31 @@ fn open_no_follow(path: &[u16], access: u32, budget: &Budget) -> Result<Handle, 
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | flags,
             std::ptr::null_mut(),
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        return Err(win32_err(OP, path));
+        return Err(io::Error::last_os_error());
     }
     Ok(Handle(h))
+}
+
+fn tag_info(h: &Handle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: buffer of the declared size for this information class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h.0,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            TAG_INFO_SIZE,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
 }
 
 /// The no-follow open tests the final component, and Windows resolves any ancestor
@@ -162,23 +197,12 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
 
 /// The handle's reparse tag, unless it is a cloud one: any other tag may lead names
 /// elsewhere, or is one hodd cannot read through. A cloud directory is an ordinary place for
-/// a root to be or to lie under. Recall attributes are left to the walker, which fails the
-/// one root they concern instead of the whole snapshot set.
+/// a root to be or to lie under. The root's own recall attribute is left to the walker, which
+/// judges the root from its own handle and can fail it alone.
 fn redirecting_tag(h: &Handle, path: &[u16], budget: &Budget) -> Result<Option<u32>, Error> {
-    budget.check("GetFileInformationByHandleEx")?;
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: buffer of the declared size for this information class.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            h.0,
-            FileAttributeTagInfo,
-            (&raw mut info).cast(),
-            TAG_INFO_SIZE,
-        )
-    };
-    if ok == 0 {
-        return Err(win32_err("GetFileInformationByHandleEx", path));
-    }
+    const OP: &str = "GetFileInformationByHandleEx";
+    budget.check(OP)?;
+    let info = tag_info(h).map_err(|source| win32_error(OP, path, source))?;
     let tagged = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     Ok((tagged && !is_cloud_tag(info.ReparseTag)).then_some(info.ReparseTag))
 }
@@ -207,9 +231,13 @@ fn file_id(h: &Handle, path: &[u16], budget: &Budget) -> Result<[u8; 16], Error>
 /// Validate the discovered location before handing out any map. A no-follow open
 /// only protects its final component, so check each ancestor before opening the next.
 /// The device came from this root's planned volume and the shadow is read-only.
+///
+/// The check is made in the shadow, where the walker will look: the live directory can have
+/// changed since, and may show other attributes with its provider attached.
 pub(crate) fn verify_root(
     source: &SourceRoot,
     device: &[u16],
+    below: BelowPartlyPresent,
     budget: &Budget,
 ) -> Result<(), Error> {
     let changed = |shadow: &[u16]| {
@@ -225,7 +253,17 @@ pub(crate) fn verify_root(
         source.rel.iter().map(Vec::as_slice),
         FILE_READ_ATTRIBUTES,
         budget,
-        changed,
+        |path, ancestor| match (ancestor, below) {
+            (Ancestor::Passable, _) | (Ancestor::PartlyPresent, BelowPartlyPresent::Accept) => {
+                Ok(())
+            }
+            (Ancestor::PartlyPresent, BelowPartlyPresent::Refuse) => {
+                Err(Error::new(ErrorKind::RootBelowPartlyPresent {
+                    paths: Box::new((to_path(&source.original.original()), to_path(path))),
+                }))
+            }
+            (Ancestor::Refused, _) => Err(changed(path)),
+        },
     )?;
     if redirecting_tag(&handle, &path, budget)?.is_some()
         || file_id(&handle, &path, budget)? != source.file_id
@@ -235,23 +273,24 @@ pub(crate) fn verify_root(
     Ok(())
 }
 
-/// Walk the immutable shadow top-down. A [`redirecting_tag`] is allowed at the leaf
-/// so the caller can inspect its metadata without crossing it.
+/// Walk the immutable shadow top-down. `admit` decides on each ancestor before anything below
+/// it is opened. The leaf is not judged, so the caller can inspect its metadata.
 fn open_shadow_leaf<'a>(
     device: &[u16],
     mut components: impl DoubleEndedIterator<Item = &'a [u16]>,
     access: u32,
     budget: &Budget,
-    reparse_ancestor: impl FnOnce(&[u16]) -> Error,
+    admit: impl Fn(&[u16], Ancestor) -> Result<(), Error>,
 ) -> Result<(Handle, Vec<u16>), Error> {
+    const OP: &str = "probing a shadow ancestor";
     let mut path = device.to_vec();
     if let Some(leaf) = components.next_back() {
         for component in components {
             push_component(&mut path, component);
-            let handle = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget)?;
-            if redirecting_tag(&handle, &path, budget)?.is_some() {
-                return Err(reparse_ancestor(&path));
-            }
+            budget.check(OP)?;
+            let ancestor =
+                probe_ancestor(&path).map_err(|source| win32_error(OP, &path, source))?;
+            admit(&path, ancestor)?;
         }
         push_component(&mut path, leaf);
     }
@@ -464,9 +503,11 @@ mod tests {
         let parsed = parse(&wide)?;
         let budget = Budget::until(Instant::now() + Duration::from_secs(30));
         let mut source = discover(&parsed, &budget)?;
-        verify_root(&source, &source.volume, &budget)?;
+        // Ordinary directories lie above the executable, so refusing changes nothing here.
+        let below = BelowPartlyPresent::Refuse;
+        verify_root(&source, &source.volume, below, &budget)?;
         source.file_id[0] ^= 1;
-        let error = verify_root(&source, &source.volume, &budget).expect_err("ID mismatch");
+        let error = verify_root(&source, &source.volume, below, &budget).expect_err("ID mismatch");
         assert!(matches!(error.kind, ErrorKind::ShadowRootChanged { .. }));
         Ok(())
     }
@@ -494,11 +535,12 @@ mod tests {
             .encode_wide()
             .collect();
         let budget = Budget::until(Instant::now() + Duration::from_secs(30));
-        let reject = |path: &[u16]| {
-            Error::new(ErrorKind::RootIsReparsePoint {
+        let reject = |path: &[u16], ancestor: Ancestor| {
+            assert_eq!(ancestor, Ancestor::Refused);
+            Err(Error::new(ErrorKind::RootIsReparsePoint {
                 root: to_path(path),
                 tag: 0,
-            })
+            }))
         };
         let (handle, alias_path) = open_shadow_leaf(
             &device,

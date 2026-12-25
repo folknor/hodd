@@ -241,6 +241,8 @@ struct Run<'a> {
     writer_findings: Vec<String>,
     /// Whether a worker process may still read through the snapshot set.
     worker: Worker,
+    /// A repository step gave no result, so its thread may still run when the process ends.
+    step_lost: &'a mut bool,
 }
 
 /// The worker's liveness, as far as the set's release is concerned. It turns
@@ -504,8 +506,9 @@ enum StepEnd {
 ///
 /// Repository access blocks in ways nothing can cancel: name resolution, a connect to a
 /// server that is off, the system's certificate check, a share that does not answer, key
-/// derivation. So the wait is given up instead, and the thread is never joined: process
-/// exit ends it. A step may therefore only do what is harmless after the run moved on.
+/// derivation. So the wait is given up instead, and the thread is never joined: [`backup`]
+/// ends the process without it. A step may therefore only do what is harmless after the run
+/// moved on.
 fn wait_for_step<T: Send + 'static>(
     by: Deadline,
     step: impl FnOnce() -> T + Send + 'static,
@@ -591,9 +594,19 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
         }
     };
     interrupt::install();
-    let exit = backup_inner(cfg, args);
+    let mut step_lost = false;
+    let exit = backup_inner(cfg, args, &mut step_lost);
+    if step_lost {
+        log::info!("a repository step gave no result: ending the process without its thread");
+    }
     // Before `take`: a closing console ends the process once it returns.
     log.flush();
+    if step_lost {
+        // Everything the run has to say is written. The ordinary end of a process on Windows
+        // can block on the thread, which may be anywhere in a system library. Before `take`
+        // too, so that a closing console cannot replace the exit code.
+        crate::platform::end_process(exit.code());
+    }
     interrupt::take();
     exit
 }
@@ -618,7 +631,9 @@ fn refuse(cfg: &Config, exit: Exit, run_id: Option<&str>, reason: &str) -> Exit 
 /// `release_action`, `task_time_limit_minutes`, `TimeWindow::intersects`) with unit tests,
 /// and the wiring is tested end to end with the environment-selected fakes.
 /// A new decision follows the same rule.
-fn backup_inner(cfg: &Config, args: Args) -> Exit {
+///
+/// Sets `step_lost` if a repository step ended without its result ([`Run::step_lost`]).
+fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
     // A held lock or a maintenance-window refusal leaves the journal and last status
     // untouched. Admissions beyond this point need a synced started record.
     let mut lock = match lock::acquire(&cfg.state) {
@@ -794,6 +809,7 @@ fn backup_inner(cfg: &Config, args: Args) -> Exit {
         writers: Vec::new(),
         writer_findings: Vec::new(),
         worker: Worker::NotSpawned,
+        step_lost,
     };
     for warning in log_warning.into_iter().chain(history.warnings) {
         run.diagnostics.warn(warning);
@@ -1062,6 +1078,8 @@ impl Run<'_> {
     ) -> Result<T, Exit> {
         wait_for_step(self.soft_bound(), step).map_err(|end| {
             preflight.budget.abandon();
+            // On a failure too: the wait can fail after the thread started.
+            *self.step_lost = true;
             self.absorb(preflight);
             match end {
                 StepEnd::GaveUp => self

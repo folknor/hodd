@@ -161,29 +161,6 @@ pub fn classify(attributes: u32, tag: Option<u32>, recall_on_open: bool) -> Entr
     }
 }
 
-/// Whether a root in a shadow copy may be reached by name through this ancestor, given its
-/// handle's attributes and tag. An untagged directory always passes. A tagged one passes only
-/// where the walk itself would list it: a cloud directory without a recall attribute. Links
-/// would lead out of the shadow.
-///
-/// Refusing a partly present cloud directory also keeps the root's stat from querying it for
-/// the root's name, which can make the provider fetch entries. An untagged directory with a
-/// recall attribute does pass, and is queried: Windows can hide the cloud tag from a process,
-/// and refusing there would lose roots that can be read. An enumeration-only
-/// `FILE_ATTRIBUTE_RECALL_ON_OPEN` on the ancestor is not seen.
-#[cfg_attr(
-    not(any(windows, test)),
-    allow(dead_code, reason = "called only by the Windows stat")
-)]
-#[must_use]
-pub fn passable_ancestor(attributes: u32, tag: Option<u32>) -> bool {
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-    } else {
-        classify(attributes, tag, false) == EntryClass::Dir
-    }
-}
-
 /// The attributes to record for an entry of class `class` whose handle reports
 /// `attributes`. What is recorded as an ordinary file or directory but is something else at
 /// the source (filter-backed, not read, under a cloud tag) loses its [`PROVIDER_STATE`]. An
@@ -550,30 +527,34 @@ mod tests {
         }
     }
 
+    /// A tagged ancestor passes exactly where the walk itself would list the directory.
     #[test]
-    fn shadow_ancestors_pass_unless_they_redirect_or_are_partly_present() {
+    fn tagged_shadow_ancestors_pass_where_the_walk_would_list_them() {
+        use hodd_vss::path::{Ancestor, classify_ancestor};
+
         const R: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
         const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
-        const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-        const CLOUD: u32 = 0x9000_601A;
-        for (attributes, tag, expected) in [
-            (D, None, true),
-            (D | ROD, None, true),
-            (0x20, None, false),
-            (R | D, Some(CLOUD), true),
-            (R | D | FILE_ATTRIBUTE_PINNED, Some(CLOUD), true),
-            (R | D | ROD, Some(CLOUD), false),
-            (R, Some(CLOUD), false),
-            (R | D, Some(IO_REPARSE_TAG_MOUNT_POINT), false),
-            (R | D, Some(IO_REPARSE_TAG_SYMLINK), false),
-            (R | D, Some(0x9000_001C), false),
-            (R | D, None, false),
+        for attributes in [
+            R | D,
+            R | D | FILE_ATTRIBUTE_PINNED,
+            R | D | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            // FILE_ATTRIBUTE_EA on a handle.
+            R | D | FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            R,
         ] {
-            assert_eq!(
-                passable_ancestor(attributes, tag),
-                expected,
-                "{attributes:#x} {tag:x?}"
-            );
+            for tag in [
+                0x9000_601A,
+                0x9000_001C,
+                IO_REPARSE_TAG_MOUNT_POINT,
+                IO_REPARSE_TAG_SYMLINK,
+                IO_REPARSE_TAG_DEDUP,
+            ] {
+                assert_eq!(
+                    classify_ancestor(attributes, tag) == Ancestor::Passable,
+                    classify(attributes, Some(tag), false) == EntryClass::Dir,
+                    "{attributes:#x} {tag:#x}"
+                );
+            }
         }
     }
 

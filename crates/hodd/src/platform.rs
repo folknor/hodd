@@ -447,6 +447,27 @@ pub(crate) fn reset_retry_wake() -> io::Result<()> {
     Ok(())
 }
 
+/// Ends the process at once with `code`, whatever its other threads are in. Nothing is flushed
+/// or dropped, so what must last is written before. Async-signal-safe on Linux.
+///
+/// On Windows this is not `ExitProcess`, which returning from `main` ends in: that stops the
+/// other threads where they stand and then runs every DLL's detach code, which can block on
+/// what a stopped thread held. Closing the job handles takes the worker and hooks along, and
+/// process exit releases a VSS set. It returns only if Windows refused.
+pub fn end_process(code: u8) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: _exit is async-signal-safe and does not return.
+    unsafe {
+        libc::_exit(libc::c_int::from(code));
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the pseudo handle of this process is always valid.
+        unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
+    }
+}
+
 /// The child of [`run_graceful`], or 0. Whoever swaps the pid out owns its one SIGTERM.
 #[cfg(target_os = "linux")]
 static GRACEFUL_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

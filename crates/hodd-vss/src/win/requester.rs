@@ -289,7 +289,12 @@ fn steps(
         devices.push(device);
     }
     for (source, root) in sources.iter().zip(&plan.roots) {
-        volume::verify_root(source, &devices[root.volume], budget)?;
+        volume::verify_root(
+            source,
+            &devices[root.volume],
+            opts.below_partly_present(),
+            budget,
+        )?;
     }
     let map = ShadowMap::from_plan(&plan, |i| std::mem::take(&mut devices[i]));
 

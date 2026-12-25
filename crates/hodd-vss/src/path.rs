@@ -714,9 +714,53 @@ pub const fn is_cloud_tag(tag: u32) -> bool {
     tag & CLOUD_MASK == CLOUD_BASE
 }
 
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// What a directory above a source root in a shadow copy means for reaching the root by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ancestor {
+    /// Names below it can be opened.
+    Passable,
+    /// A cloud directory with a recall attribute: some of its entries exist only at the
+    /// provider. Looking a name up in it can make the provider fetch entries, so the walker
+    /// does not, and a root below it is an entry error.
+    PartlyPresent,
+    /// A link, which would lead out of the shadow, another tag hodd does not read through, or
+    /// no directory.
+    Refused,
+}
+
+/// The one rule for ancestors, for the walker and for the requester's root verification,
+/// given the attributes and the reparse tag of the ancestor's handle.
+///
+/// An untagged directory passes even with a recall attribute: Windows can hide the cloud tag
+/// from a process, and refusing there would lose roots that can be read. On a handle
+/// `0x40000` is `FILE_ATTRIBUTE_EA`, so an enumeration-only `FILE_ATTRIBUTE_RECALL_ON_OPEN`
+/// is not seen here.
+#[must_use]
+pub const fn classify_ancestor(attributes: u32, tag: u32) -> Ancestor {
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        Ancestor::Refused
+    } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        Ancestor::Passable
+    } else if !is_cloud_tag(tag) {
+        Ancestor::Refused
+    } else if attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
+        Ancestor::PartlyPresent
+    } else {
+        Ancestor::Passable
+    }
+}
+
 #[cfg(windows)]
 const _: () = {
+    use windows_sys::Win32::Storage::FileSystem as fs;
     use windows_sys::Win32::System::SystemServices as ss;
+    assert!(FILE_ATTRIBUTE_DIRECTORY == fs::FILE_ATTRIBUTE_DIRECTORY);
+    assert!(FILE_ATTRIBUTE_REPARSE_POINT == fs::FILE_ATTRIBUTE_REPARSE_POINT);
+    assert!(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == fs::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
     assert!(IO_REPARSE_TAG_MOUNT_POINT == ss::IO_REPARSE_TAG_MOUNT_POINT);
     assert!(IO_REPARSE_TAG_SYMLINK == ss::IO_REPARSE_TAG_SYMLINK);
     assert!(CLOUD_MASK == !ss::IO_REPARSE_TAG_CLOUD_MASK);
@@ -1269,6 +1313,38 @@ mod tests {
             0,
         ] {
             assert!(!is_cloud_tag(tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn shadow_ancestors_pass_unless_they_redirect_or_are_partly_present() {
+        const R: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        const D: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const ROD: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        const PINNED: u32 = 0x0008_0000;
+        /// `FILE_ATTRIBUTE_EA` on a handle.
+        const EA: u32 = 0x0004_0000;
+        const CLOUD: u32 = 0x9000_601A;
+        for (attributes, tag, expected) in [
+            (D, 0, Ancestor::Passable),
+            (D | ROD, 0, Ancestor::Passable),
+            (0x20, 0, Ancestor::Refused),
+            (R | D, CLOUD, Ancestor::Passable),
+            (R | D | PINNED, CLOUD, Ancestor::Passable),
+            (R | D | EA, CLOUD, Ancestor::Passable),
+            (R | D | ROD, CLOUD, Ancestor::PartlyPresent),
+            (R | D | ROD | PINNED, CLOUD, Ancestor::PartlyPresent),
+            (R | ROD, CLOUD, Ancestor::Refused),
+            (R | D, IO_REPARSE_TAG_MOUNT_POINT, Ancestor::Refused),
+            (R | D | ROD, IO_REPARSE_TAG_SYMLINK, Ancestor::Refused),
+            (R | D, 0x9000_001C, Ancestor::Refused),
+            (R | D, 0, Ancestor::Refused),
+        ] {
+            assert_eq!(
+                classify_ancestor(attributes, tag),
+                expected,
+                "{attributes:#x} {tag:#x}"
+            );
         }
     }
 

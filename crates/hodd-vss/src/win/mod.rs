@@ -21,6 +21,7 @@ use crate::types::{Completion, Guid, Snapshot, SnapshotOptions, WriterIdentity, 
 use crate::writer::WriterFinding;
 use com::Budget;
 use requester::Created;
+pub use volume::probe_ancestor;
 use worker::Command;
 
 fn worker_panic(payload: &(dyn Any + Send)) -> ErrorKind {

@@ -85,6 +85,15 @@ pub enum ErrorKind {
     RootIsReparsePoint { root: PathBuf, tag: u32 },
     #[error("source root {} changed before the snapshot (shadow path {})", root.display(), shadow.display())]
     ShadowRootChanged { root: PathBuf, shadow: PathBuf },
+    #[error(
+        "source root {} is below a cloud directory that is not fully local, and hodd does not look names up in one on a shadow copy ({})",
+        paths.0.display(),
+        paths.1.display()
+    )]
+    RootBelowPartlyPresent {
+        /// The root and the cloud directory's shadow path, boxed to keep `ErrorKind` small.
+        paths: Box<(PathBuf, PathBuf)>,
+    },
     #[error("source root {} is not on a local volume", root.display())]
     NotLocal { root: PathBuf },
     #[error("mount cycle through volume {volume}")]

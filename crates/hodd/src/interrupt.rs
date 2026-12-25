@@ -171,8 +171,7 @@ impl Registration {
             let saved = unsafe { *errno };
             match request() {
                 Request::First => platform::notify_interrupt(),
-                // SAFETY: _exit is async-signal-safe.
-                Request::Repeat => unsafe { libc::_exit(libc::c_int::from(HARD_STOP)) },
+                Request::Repeat => platform::end_process(HARD_STOP),
                 Request::Inactive => {}
             }
             // SAFETY: restore this thread's errno.
@@ -241,13 +240,7 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
                 1
             }
             Request::Repeat => {
-                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-
-                // Not ExitProcess, which first runs every DLL's detach code and can block
-                // there. Closing the job handles takes the worker and hooks along, and
-                // process exit releases the VSS set.
-                // SAFETY: the pseudo handle of this process is always valid.
-                unsafe { TerminateProcess(GetCurrentProcess(), u32::from(HARD_STOP)) };
+                platform::end_process(HARD_STOP);
                 // Only if that failed: the default handler ends the process, with the
                 // system's own exit code.
                 0

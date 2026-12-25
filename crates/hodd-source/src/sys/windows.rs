@@ -92,7 +92,7 @@ use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
     EntryClass, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_WOF, Link, classify, parse_link,
-    passable_ancestor, recorded_attributes,
+    recorded_attributes,
 };
 use crate::streams;
 use crate::winattrs::{self, WindowsAttributes};
@@ -890,10 +890,10 @@ fn enumerated_recall(path: &Path) -> bool {
 
 /// Check the mapped shadow path from the volume down before any lookup of the leaf.
 /// Each no-follow open checks one more component. The VSS volume is read-only, so a
-/// checked ancestor cannot be replaced between this check and the leaf open.
-/// [`passable_ancestor`] is the rule.
+/// checked ancestor cannot be replaced between this check and the leaf open. The probe is the
+/// one the requester verified the root with, so what it was told to refuse does not get here.
 fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
-    use hodd_vss::path::{ShadowPath, classify_shadow_path};
+    use hodd_vss::path::{Ancestor, ShadowPath, classify_shadow_path};
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let device_len = match classify_shadow_path(&wide) {
@@ -910,9 +910,8 @@ fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
     let depth = below.saturating_sub(1);
     let ancestors: Vec<_> = path.ancestors().skip(1).take(depth).collect();
     for ancestor in ancestors.into_iter().rev() {
-        let f = path_open(ancestor, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;
-        let attrs = by_handle(&f)?.dwFileAttributes;
-        if !passable_ancestor(attrs, reparse_tag(&f, attrs)?) {
+        let name: Vec<u16> = ancestor.as_os_str().encode_wide().collect();
+        if hodd_vss::probe_ancestor(&name)? != Ancestor::Passable {
             return Err(io::Error::other(format!(
                 "shadow ancestor is not a directory that can be passed through (a link, or a cloud directory that is not fully local?): {}",
                 ancestor.display()

@@ -4,7 +4,9 @@
 //! `hodd_vss::SnapshotSet` directly, so the `required | preferred | off` semantics, the
 //! complete/abort choice and bounded release are exercised on Linux. Off skips creation,
 //! required fails the run on creation failure, and preferred warns and falls back to
-//! live reads.
+//! live reads. Preferred also does that for a set in which the walker could not read a root,
+//! because it lies below a partly present cloud directory. Live reads can. Required keeps such
+//! a set, and that root is an error of the run.
 //!
 //! - Windows: [`system`] is `hodd_vss::SnapshotSet::start_with_notify` with
 //!   the local requester COM profile and the configured writer policy.
@@ -17,8 +19,8 @@
 use std::time::{Duration, Instant};
 
 use hodd_vss::{
-    Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport, WriterFinding,
-    WriterPolicy, WriterSelector, path::ShadowMap,
+    BelowPartlyPresent, Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport,
+    WriterFinding, WriterPolicy, WriterSelector, path::ShadowMap,
 };
 
 use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
@@ -149,8 +151,22 @@ impl Failure {
 }
 
 pub trait Provider {
-    fn create(&self, roots: &ValidatedRoots, opts: &Options)
-    -> Result<Box<dyn ShadowSet>, Failure>;
+    /// `below` says whether a root the walker cannot read in the set fails the create.
+    fn create_for(
+        &self,
+        roots: &ValidatedRoots,
+        opts: &Options,
+        below: BelowPartlyPresent,
+    ) -> Result<Box<dyn ShadowSet>, Failure>;
+
+    /// A set for a caller that does not fall back to live reads.
+    fn create(
+        &self,
+        roots: &ValidatedRoots,
+        opts: &Options,
+    ) -> Result<Box<dyn ShadowSet>, Failure> {
+        self.create_for(roots, opts, BelowPartlyPresent::Accept)
+    }
 }
 
 /// What the run reads from.
@@ -176,7 +192,7 @@ pub fn start(
             Ok(s) => Start::Shadow(s),
             Err(e) => Start::Failed(e),
         },
-        VssMode::Preferred => match provider.create(roots, opts) {
+        VssMode::Preferred => match provider.create_for(roots, opts, BelowPartlyPresent::Refuse) {
             Ok(s) => Start::Shadow(s),
             Err(e) => Start::Fallback(e),
         },
@@ -420,7 +436,12 @@ struct Unavailable(String);
 
 #[cfg(not(windows))]
 impl Provider for Unavailable {
-    fn create(&self, _: &ValidatedRoots, _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+    fn create_for(
+        &self,
+        _: &ValidatedRoots,
+        _: &Options,
+        _: BelowPartlyPresent,
+    ) -> Result<Box<dyn ShadowSet>, Failure> {
         Err(Failure::new(self.0.clone()))
     }
 }
@@ -432,7 +453,7 @@ mod win {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use hodd_vss::{Finishing, SnapshotOptions, SnapshotSet};
+    use hodd_vss::{BelowPartlyPresent, Finishing, SnapshotOptions, SnapshotSet};
 
     use super::{
         Created, Failure, Finished, Options, Pending, Provider, ShadowSet, created_from_snapshot,
@@ -444,14 +465,15 @@ mod win {
     pub struct System;
 
     impl Provider for System {
-        fn create(
+        fn create_for(
             &self,
             roots: &ValidatedRoots,
             opts: &Options,
+            below: BelowPartlyPresent,
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             // The library ends the create at the earlier of this deadline and its own
             // default budget; this wait also ends at a console close.
-            let o = SnapshotOptions::new(opts.writers.clone());
+            let o = SnapshotOptions::new(opts.writers.clone()).with_below_partly_present(below);
             let wake = Arc::new(
                 Wake::new()
                     .map_err(|e| Failure::new(format!("creating VSS readiness event: {e}")))?,
@@ -610,10 +632,11 @@ mod fake {
     }
 
     impl Provider for Fake {
-        fn create(
+        fn create_for(
             &self,
             _roots: &crate::config::ValidatedRoots,
             _opts: &Options,
+            _below: hodd_vss::BelowPartlyPresent,
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             if self.mode == FakeVssMode::Fail {
                 note(self.log.as_deref(), "create-failed");
@@ -806,6 +829,8 @@ mod tests {
     struct TestProvider {
         log: Log,
         fail: bool,
+        /// A root lies below a partly present cloud directory.
+        partly_present: bool,
     }
 
     fn created() -> Created {
@@ -819,9 +844,14 @@ mod tests {
     }
 
     impl Provider for TestProvider {
-        fn create(&self, _: &ValidatedRoots, _: &Options) -> Result<Box<dyn ShadowSet>, Failure> {
+        fn create_for(
+            &self,
+            _: &ValidatedRoots,
+            _: &Options,
+            below: BelowPartlyPresent,
+        ) -> Result<Box<dyn ShadowSet>, Failure> {
             self.log.push("create");
-            if self.fail {
+            if self.fail || (self.partly_present && below == BelowPartlyPresent::Refuse) {
                 return Err(Failure::new("boom"));
             }
             Ok(Box::new(TestSet {
@@ -846,10 +876,17 @@ mod tests {
         let ok = TestProvider {
             log: log.clone(),
             fail: false,
+            partly_present: false,
         };
         let bad = TestProvider {
             log: log.clone(),
             fail: true,
+            partly_present: false,
+        };
+        let below_cloud = TestProvider {
+            log: log.clone(),
+            fail: false,
+            partly_present: true,
         };
         assert!(matches!(
             start(VssMode::Off, &ok, roots, &opts()),
@@ -871,6 +908,16 @@ mod tests {
         assert!(matches!(
             start(VssMode::Preferred, &bad, roots, &opts()),
             Start::Fallback(e) if e.message == "boom"
+        ));
+        // A root the walker cannot read in the shadow: preferred reads it live, required keeps
+        // the set for the others.
+        assert!(matches!(
+            start(VssMode::Preferred, &below_cloud, roots, &opts()),
+            Start::Fallback(_)
+        ));
+        assert!(matches!(
+            start(VssMode::Required, &below_cloud, roots, &opts()),
+            Start::Shadow(_)
         ));
         Ok(())
     }
