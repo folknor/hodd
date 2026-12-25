@@ -822,9 +822,26 @@ try {
             # to the next, under another account.
             $counts = $status.summary
             if (-not $backup.snapshot_id -or $status.parent_id -ne $backup.snapshot_id -or
-                $counts.files_new -ne 0 -or $counts.files_changed -ne 0 -or $counts.data_added -ne 0 -or
+                $counts.files_new -ne 0 -or $counts.files_changed -ne 0 -or
                 $counts.files_unmodified -ne $backup.summary.total_files_processed) {
                 throw "Expected every file reused from $($backup.snapshot_id), got parent $($status.parent_id) and $($counts | ConvertTo-Json -Compress)"
+            }
+            # The folder above the source is recorded too, and this script writes to it between the
+            # backups. So some data is added, but the tree of the source has to be the same one.
+            Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
+            try {
+                $parent = '/' + $root.Substring(0, 1) + $root.Substring(2).Replace('\', '/')
+                $name = [IO.Path]::GetFileName($source)
+                $trees = foreach ($id in $backup.snapshot_id, $status.snapshot_id) {
+                    $nodes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+                    Read-FixtureNodes $url "${id}:$parent" '' $name $nodes
+                    $nodes["/$name"].subtree
+                }
+            } finally {
+                Remove-Item -LiteralPath $resticPasswordFile -Force
+            }
+            if ($trees.Count -ne 2 -or $trees[0] -cne $trees[1]) {
+                throw "The unchanged source has different trees - $($trees -join ', ')"
             }
             # The production action records its finish in the run log.
             $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")

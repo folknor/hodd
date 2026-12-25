@@ -48,26 +48,23 @@ devices have no test with a real node. (swarm work on interop coverage)
 ## VER-229 - The metadata of directories above a root is unproven on Windows
 
 The code that reads them there, `pin_top` and `pin_at` in `sys/windows.rs` and the drive lookup in the VSS requester,
-has only been linted. `walk_windows.rs` has tests for live reads: an ordinary parent, a parent behind a junction, and an
-empty `subst` drive as a root. They have not run. Not covered by any Windows test: the lookup through a shadow copy, a
+is only partly tested. In `walk_windows.rs` the test with an empty `subst` drive as a root passes in CI. The one with an
+ordinary parent and a parent behind a junction failed in its own setup, which is corrected but has not run since. Not covered by any Windows test: the lookup through a shadow copy, a
 `subst` drive under VSS, a volume with several GUID names, a drive letter moved during discovery (tested with made-up
 lookups on Linux), a parent in a partly present cloud directory, one that denies `FILE_TRAVERSE`, and what stock restic
 restores for the drive's folder. The Windows e2e compares nodes with stock restic only from the root down.
 (spar work on ancestor metadata)
 
-## VER-231 - Inheritance marks from the second DACL read are unproven on Windows
+## VER-231 - What the second DACL read rests on is only partly known
 
-`recorded_descriptor` in `sys/windows.rs` has only been linted. The e2e script has a fixture for it through VSS with the
-SACL, `permissions_without_marks_on_disk_are_recorded_with_them` one for live reads without it. Neither has run. That a
-SACL marked auto-inherited is what stops Windows from working out the marks is inferred from a few measurements, and
+The fix passes on Windows Server 2022 in CI: through VSS with the SACL and a stock restic restore, and for live reads
+without it. The single read showed the defect in both. It has not run on Server 2019, where most affected files were
+found. That a SACL marked auto-inherited is what stops Windows from working out the marks is inferred from a few measurements, and
 Microsoft documents none of it. Also open:
 
 - Whether Windows looks up the parent in the shadow copy or on the live volume. The two agree in the fixture. A
   parent changed after the snapshot would tell: the marks would then be wrong without a warning. What Windows returns
-  when it finds no parent is not known either. If both reads then lack the marks, nothing warns.
-- Whether `SetKernelObjectSecurity` writes the fixture as intended, and whether the single read shows the defect on the
-  CI runner. Both tests fail if not.
-- Whether the marks can be missing from a SACL in the same way, with an old-style SACL beside a modern DACL. A restore
+  when it finds no parent is not known either. If both reads then lack the marks, nothing warns.- Whether the marks can be missing from a SACL in the same way, with an old-style SACL beside a modern DACL. A restore
   would then add the new parent's audit entries. The SACL is recorded as the full read gives it. Compare that with a
   read of the SACL alone, for absent, NULL, empty and filled ones, before changing anything.
 - Whether Windows ever reorders or merges entries when it works out the marks. hodd would then warn and record the

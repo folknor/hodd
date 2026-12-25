@@ -182,7 +182,11 @@ fn set_eas(path: &Path, large: &[u8; 1536]) -> anyhow::Result<()> {
     bytes[..16].copy_from_slice(b"\x10\0\0\0\0\x03\x01\0ONE\0\x42\0\0\0");
     bytes[16..28].copy_from_slice(b"\0\0\0\0\0\x03\0\x06BIG\0");
     bytes[28..].copy_from_slice(large);
-    let file = OpenOptions::new().access_mode(FILE_WRITE_EA).open(path)?;
+    let file = OpenOptions::new()
+        .access_mode(FILE_WRITE_EA)
+        // A directory is not opened without it.
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
     let mut iosb = IO_STATUS_BLOCK::default();
     // SAFETY: file is live, iosb is writable and bytes is aligned and readable.
     let status = unsafe {
