@@ -109,7 +109,9 @@ file.
 hodd maintenance --repository /srv/restic/repo --password-file /path/to/password
 ```
 
-Before a full read, hodd parses a trial retention plan. After the integrity
+With `--apply` or `--read-data`, hodd tries the retention plan before the first check.
+A stale lock or an unreadable snapshot file can stop the run here under
+`snapshot retention`. Nothing has been deleted yet. After the integrity
 check succeeds, it plans snapshot retention again and reports the result. It shows
 what a prune could reclaim from the current repository, with
 all snapshots still present. Pass `--apply` to remove
@@ -297,7 +299,7 @@ When you find a failed run:
    check or the retention plan failed. After a later failure, some may be gone.
 3. If you can tell that the repository is not the cause, for example because the time limit
    was too short and the journal shows no errors, correct the cause and enable the timer
-   again. The server can keep running, and the next run starts with a check. If a lock is
+   again. The server can keep running, and the next full read starts with a trial plan. If a lock is
    left, see [below](#restic-reports-a-repository-lock).
 4. Otherwise stop the server with `sudo systemctl stop rest-server.service`, and name
    `rest-server.socket` too if you use it. Every repository on this server is then

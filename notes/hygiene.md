@@ -70,10 +70,10 @@ explicit context object, under `Set-StrictMode -Version 3`. `ps/` ships to serve
 lift functions out of the smoke and e2e scripts by name.
 
 **Pins.** `interop-versions.env` is read by `fetch-interop-bins.sh`, `go-printable.py`,
-`hodd_test_fixture::interop`, twice by `windows-e2e.ps1` and once, unfiltered, by `windows-vss.ps1`, each with its
-own rules. Release download and verification exists in `release-assets.sh`, `Get-ReleaseTool` and
-`Save-ResticWindowsTree`. The SQL Chocolatey pin is inline in `windows-sql.ps1`. Proposed: a stated strict grammar,
-one PowerShell reader, and the SQL pin in the file.
+`hodd_test_fixture::interop`, `maintenance.rs`, twice by `windows-e2e.ps1` and once, unfiltered, by
+`windows-vss.ps1`, each with its own rules. Release download and verification exists in `release-assets.sh`,
+`Get-ReleaseTool` and `Save-ResticWindowsTree`. The SQL Chocolatey pin is inline in `windows-sql.ps1`. Proposed: a
+stated strict grammar, one PowerShell reader, and the SQL pin in the file.
 
 **Scraped text.** The scripts match the debug line `worker: running job for run` (as does `e2e.rs`) and
 `using no cache`.
@@ -107,18 +107,15 @@ results into strings at the boundary: `vss::Created` carries `findings: Vec<Stri
 `warnings: Vec<String>`, `Failure` carries `message: String` and `findings: Vec<String>`,
 `Finished` carries `ok: bool, messages: Vec<String>`, and `writer_status` stringifies `state`,
 `phase` and `failure`. The `Snapshot` list (volume, shadow id, device, creation time) is logged at
-info in the Windows provider and dropped, so `vss-test` can show the shadow map only as a JSON dump
-of `u16` arrays (`report::vss_created`), and `Finished::ok` is a hand-computed conjunction
+info in the Windows provider and dropped. `Finished::ok` is a hand-computed conjunction
 (`notify.is_ok() && deleted && cleanup.is_empty()`) the supervisor turns into
 `Cleanup::Warnings`. Anything wanting to act on VSS outcomes (exit codes, status.json fields, an
-event log category per cause, a supervisor retry decision) has to parse English, the shadow device
-per volume (what an operator debugging a VSS run wants from `vss-test`) is not in the result type,
+event log category per cause, a supervisor retry decision) has to parse English,
 and the fake provider mirrors the strings, so tests assert on text. Proposed: keep the structure to
 the rendering edge (`Created` carries `Vec<Snapshot>` and typed findings; `Finished` carries
 `Completion`-shaped data, notify result, deletion outcome and cleanup issues, with `ok()` a
 method); since the provider trait exists only so the supervisor's mode logic runs on Linux, its
-types can be hodd-vss's portable types directly; render to strings only in `status`/`report`; give
-`ShadowMap` a human `Display` (root to volume to device, edges with state) for `vss-test`. Reach:
+types can be hodd-vss's portable types directly; render to strings only in `status`/`report`. Reach:
 hodd `vss.rs`, `report.rs`, the supervisor. Binary-reporting: `WriterStatus.state` and `phase`
 are `String` with documented closed sets (`prepare | snapshot | complete`), produced by `vss.rs`
 (which imports `status::WriterStatus`, so status types flow into the VSS layer) and rendered by

@@ -24,6 +24,15 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-227 - A maintenance test runs close to the test time limit
+
+`maintenance_never_lets_partial_snapshots_displace_complete_ones` in `crates/hodd/tests/maintenance.rs` takes a
+large part of brokkr's limit of 20 seconds for one test. It took 14.4 s alone after opening the repository with the
+master key, and before that change it passed the limit once in a full `brokkr check`, which stops the whole run.
+Most of the time should be the password derivation in each restic call (inferred, not profiled), so a slower or
+busier machine can fail it again. Splitting its two `--apply` runs into two tests, or a cheaper key in the test
+repositories, would give it room. (swarm work on maintenance guards)
+
 ## VER-226 - No test backs up a real block device
 
 Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
@@ -68,6 +77,8 @@ Microsoft's documentation. (swarm work on cloud files)
 
 ## VER-214 - The Linux workflow and the new Windows workflow steps have never run
 
+Start both workflows by hand.
+
 `linux.yml`, and in `windows.yml` the source identity step, the greeting check, the file system check and the
 ignored walker tests with 8.3 names turned on for the scratch volume, were written without a run on GitHub. A
 first run has to show that the identity script works under Git Bash, that C: is NTFS and then makes short
@@ -78,11 +89,12 @@ of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outs
 cases `cleanup-interrupt-twice` and `repository-interrupt` in `windows-lifecycle.ps1` are among what has not run.
 (swarm work on CI)
 
-## VER-215 - The index repair step in the maintenance guide has not been run
+## VER-215 - The index repair step for wrong chunk lengths has not been run
 
 `docs/maintenance.md` tells the operator to run `restic repair index --read-all-packs` for the backup warning
 about wrong chunk lengths. Nobody has run it against such an index, so that it clears the warning is unproven.
-(swarm work on the backup warnings)
+Tests run `repair index` against a damaged index and against null lengths, not against wrong ones. (swarm work on
+the backup warnings)
 
 ## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
 
@@ -117,8 +129,8 @@ The `hodd-test` driver's fake VSS set hands the worker `ResolverSpec::Live` (the
 `vss_release_is_bounded`, `worker_deadline_stop`, `stalled_worker_stdin_is_supervised` and
 `expired_hook_budget_skips_vss_and_worker` prove the supervisor's side only (modes, complete
 after commit, abort otherwise, bounded release). The production path, `ShadowMap` serde through
-the job, `validate` on decode, "never fall back to the live path" and mount crossing by target, is observed only on the Windows happy path: one root on C:, no
-mounts, default `MountPolicy::Include` and `UnsupportedVolume::Fail`. Never
+the job, `validate` on decode, "never fall back to the live path" and mount crossing by target, is
+observed only on the Windows happy path: one root on C:, no mounts. Never
 against real VSS: `required` failure exiting 22, `preferred` falling back, a hung release giving
 `vss-unfinished`, a deadline stop releasing with abort. A real `ShadowMap` cannot stand in on
 Linux: its roots carry a drive letter, the read path it builds is backslash-spelled, and a Unix
@@ -151,7 +163,7 @@ and `m\` are two distinct edges. On default NTFS they are the same directory, an
 `normalized_mount_folder` reads the handle's spelling, so the case arises only on case-sensitive
 directories. The test is correct about the planner's exact-component rule but reflects no
 topology the Windows CI produces, and `LiveTopology` (`win/volume.rs`), which does the
-normalisation, has no test at all. `normalized_mount_preserves_scope_and_case_sensitive_siblings`
+normalisation, has no test at all. `mount_folder_names_come_from_the_parent_volume_only`
 covers only the pure `mount_folder_components` helper, not the handle-based path. (vss)
 
 ## VER-064 - Assert-Reaped identifies processes by PID only
@@ -187,9 +199,8 @@ shape AGENTS.md warns about. (binary-reporting)
   thread-per-server for each reply variant, about 40 in total: cheap enough, but
   `read_full_takes_only_the_file` and `read_full_into_streams...` cover the broken-body retry
   twice with identical replies.
-- `rest_server.rs` spawns a real rest-server and restic for two tests, each repeating the setup.
-  The cost is justified, but a shared server per test binary would halve start-up, and the saving
-  should go into the extra interop shapes.
+- The tests in `rest_server.rs` that need a real rest-server each start their own and repeat the
+  setup. The cost is justified, but a shared server per test binary would save start-up time.
 
 (binary-reporting)
 

@@ -101,11 +101,11 @@ index batches are saved during the walk, and the client can sleep between the li
 
 ## DEF-063 - last_success.time may not be the newest good time
 
-`Journal::latest` picks the newest good run by first-appearance order, and `publish_status` uses
-the same order for `last_success`. A run whose `started` line is older but whose commit was
-reconciled later sorts by its start: correct for lineage, but `last_success.time` may then not be
-the maximum time among good entries. Harmless while runs are serialised by the run lock.
-(binary-reporting)
+`journal::last_success` takes the last good run that is not known to be gone, in the
+first-appearance order of `Journal::latest`, not the one with the greatest time. A run whose
+`started` line is older but whose commit was reconciled later sorts by its start, so
+`last_success.time` may not be the maximum time among good entries. Harmless while runs are
+serialised by the run lock. (binary-reporting)
 
 ## DEF-066 - Event message sizing measures the pretty JSON first
 
@@ -117,8 +117,8 @@ done on the compact form, which is what is sent. Noted as fine by the hunter. (b
 
 A second Ctrl-C or Ctrl-Break now ends hodd with 130 through `TerminateProcess`, as the README
 says. The case `cleanup-interrupt-twice` in `windows-lifecycle.ps1` checks the exit code, the
-missing status and that the hook is gone, but it has not run yet: the Windows workflow runs on
-a push. Remove this entry once that run is green. (operator)
+missing status and that the hook is gone, but it has not run yet: the Windows workflow starts
+by hand. Remove this entry once that run is green. (operator)
 
 ## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 

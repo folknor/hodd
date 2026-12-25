@@ -1,12 +1,13 @@
 # Findings from the restic replacement research
 
-Every lateral finding from the five reports in `notes/replace-restic/`, merged and ordered for
-`orchestrate resolve swarm` to take from one by one. The reports hold 81 laterals. The coverage
-table at the end maps each one to its entry.
+Open findings for `orchestrate resolve swarm` to take from one by one. They started as the
+lateral findings of the five reports in `notes/replace-restic/`, merged; later work adds its own.
+The coverage table at the end maps each lateral of the reports to its entry. A number there with
+no entry in this file has been resolved.
 
-The owner has ruled that all of these are taken at face value and queued. Nothing here was
-filtered or downgraded. The reports came from reading source: nothing was built, run or
-reproduced. The evidence line of each entry says what the implementer should check first.
+The owner has ruled that all of these are taken at face value and queued. Nothing is filtered or
+downgraded. The five reports came from reading source: nothing was built, run or reproduced for
+them. The evidence line of an entry says what is behind it.
 
 ```
 1. An entry is removed entirely when completely resolved. No historical record
@@ -32,7 +33,8 @@ How to read an entry:
 
 - **Sources** name a report and its lateral number: `server`, `restore`, `prune` and `check` stand
   for `research-<name>.md`, and `contract` for `contract.md`. "Swarm work on" a subject names findings met
-  while working other entries; the coverage table does not list those.
+  while working other entries, and "upgrade review" a review of the commits it names; the coverage table
+  lists neither.
 - **Evidence.** Verified: read in source by the report's author. Confirmed: a second reader (codex)
   also found it in source. Corrected: the second reader changed the first draft, and the text here
   is the corrected version. Inferred: a conclusion nobody has tested.
@@ -45,40 +47,11 @@ How to read an entry:
   exist yet.
 - **Existing entries** are findings in other `notes/` files that cover related ground.
 
-Order: Part 1 can be worked now, live defects and data-loss risks first. Part 2 waits on new work.
-Within each part, prerequisites come first. Several entries share a file, most often
-`docs/maintenance.md`, `README.md` and `src/rest.rs`, and cannot run side by side.
+Order: Part 1 does not depend on new work, though an entry there may wait on an owner's decision or a
+try on Windows, as its text says. Part 2 waits on new work. Within each part, entries are mostly in ID order.
+Several entries share files, so compare footprints before running two side by side.
 
-# Part 1: can be worked now
-
-## LAT-004 - Reconciliation cannot prove who wrote the only snapshot with a run's tag
-
-**Sources:** prune L13, contract L4. **Evidence:** read in source; a forged snapshot was not tried.
-**When:** waits on hodd's own server.
-
-A run whose result was lost is looked up by its run tag. `published_snapshot` refuses every case where
-the repository shows a conflict: an incomplete listing, several untouched snapshots with the tag, or a
-rewritten copy whose original is missing. It cannot see a conflict that is gone. If the real snapshot
-was forgotten before the next run and a client with the repository key wrote another with the same tag,
-host and paths, that one is recorded as the run's snapshot and can become the parent.
-
-**Fix:** use the run query of hodd's server, which returns the exact id (contract 6.1).
-**Footprint:** `src/supervisor.rs`; hodd's server (new).
-**Existing entries:** DES-050 (where these rules live), LAT-049.
-
-## LAT-008 - A snapshot does not say whether a directory is complete
-
-**Sources:** restore L4. **When:** with hodd's own restore.
-
-An entry recorded empty without being read now carries `hodd.content_not_captured`. Entries that
-are missing from a directory, because they were excluded or failed to read, leave no trace in it.
-Record that a directory's membership is complete, bound to its subtree id, and the same for the root
-in a snapshot field (`research-restore.md` 2.2). A mark on every directory would make stock restic
-warn on every restore, so this waits until hodd restores by itself. Hodd's own restore must never
-replace a live file, or delete below a live directory, from an entry marked as not captured. Absence
-of the mark means unknown.
-**Footprint:** `repo/archiver.rs`, `repo/archiver/tree_archiver.rs`,
-`repo/repofile/snapshotfile.rs`.
+# Part 1: does not depend on new work
 
 ## LAT-009 - Capture real metadata above backup roots
 
@@ -90,21 +63,6 @@ must never apply synthesised metadata to an existing directory.
 **Footprint:** `repo/archiver/tree.rs`, `source/source.rs`, `source/roots.rs`,
 `crates/hodd-repo/README.md`, `crates/hodd/tests/rest_server.rs`.
 **Existing entries:** DES-017 proposes the same capture change.
-
-## LAT-012 - A snapshot does not say whether a link was a junction or a symlink
-
-**Sources:** restore L2. **Evidence:** verified.
-**When:** when hodd has its own restore, or if the user accepts the cost below.
-
-A junction and a directory symlink to the same target give the same node. The raw substitute name
-and the symlink's relative flag are not recorded either. The target itself is right, and
-`windows.file_attributes` still tells a directory link from a file link. Snapshots taken until this
-changes lose the difference for good.
-
-Not recorded for now: the node format has no field for it, extra generic attributes make stock restic
-ask for an upgrade on every restore, and restic recreates both kinds as symlinks whatever is recorded.
-The reason is stated at `parse_link`, and the README's restore section tells the operator.
-**Footprint:** `source/reparse.rs`, `source/source.rs`, `source/winattrs.rs`.
 
 ## LAT-038 - Index parsing may be slower than it needs to be
 
@@ -145,19 +103,6 @@ opened goes top-down and stops at reparse points; the path that succeeds does no
 **Fix:** none proposed.
 **Footprint:** `crates/hodd-vss/src/win/volume.rs`.
 **Existing entries:** BUG-057.
-
-## LAT-094 - A snapshot does not say which Windows directories were case-sensitive
-
-**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 item 7. **Evidence:** read in source.
-**When:** when hodd has its own restore, or if the user accepts the cost below.
-
-NTFS has a case-sensitivity flag per directory. hodd does not read it, and the recorded names do not show it.
-Snapshots taken until this changes lose it for good.
-
-Not recorded for now: only a hodd generic attribute on those directories could hold it, stock restic would then ask
-for an upgrade on every restore of such a snapshot, and it cannot set the flag. An absent attribute would have to
-mean unknown, since older snapshots lack it too.
-**Footprint:** `source/source.rs`, `source/sys/windows.rs`, `source/attributes.rs`.
 
 ## LAT-097 - An older hodd drops newer journal fields when it compacts
 
@@ -396,7 +341,118 @@ so a next run could for a moment share the cache with it.
 **Footprint:** `src/supervisor.rs`, `src/repo.rs`.
 **Existing entries:** BUG-011.
 
+## LAT-136 - A failed look-up of an artifact is reported as a missing file
+
+**Sources:** swarm work on artifact results (the implementer's spar partner). **Evidence:** read in source, not run.
+**When:** now. It takes a store that stops answering right after the snapshot was saved.
+
+After the commit the worker reloads the index and reads each manifest file's entry back from the snapshot
+(`check_artifacts` in `src/worker.rs`). If the index cannot be reloaded or a tree cannot be read, the artifacts get
+`in_snapshot: false`, and `Run::judge` writes "artifact X missing from the snapshot: could not reload the repository
+index: ...". The partial verdict is right, since hooks that delete a stage act on it, but the word "missing" is not:
+the snapshot's own count can say that the file is there.
+
+**Fix:** say that the file could not be verified when the look-up failed, and keep "missing" for confirmed absence.
+Keep the partial verdict.
+**Footprint:** `src/worker.rs`, `src/supervisor.rs`; `status.json` carries the artifact fields.
+
+## LAT-137 - A stopped backup that cannot save its index says so only at debug level
+
+**Sources:** swarm work on unindexed packs (the implementer's spar partner). **Evidence:** read in source, not run.
+**When:** now. It takes a backup stopped by an error, a deadline or an interrupt whose final index save then fails.
+
+`PreparedArchive::run` saves the index of the packs already written when the walk or a later step fails. A failure of
+that save goes to `log::debug!` alone, and the run reports the first error. The next backup then uploads those packs'
+blobs again, and nothing at the default level says why.
+
+Filing note: `brokkr.toml` bans `warn!` in the archiver, so a report has to go through `BackupDiagnostics`.
+
+**Fix:** none proposed.
+**Footprint:** `repo/archiver.rs`, `repo/diagnostics.rs`, `src/worker.rs`.
+**Existing entries:** HYG-210.
+
+## LAT-138 - Yesterday's dump can pass the artifact check
+
+**Sources:** upgrade review follow-up. **Evidence:** read in source, not run.
+**When:** now. A hook leaves an old dump or another file of the promised size at the promised path.
+
+`ExpectedFiles::saw` and `check_artifacts` both accept a regular file of that size there. Neither checks
+which dump it is. With no other errors the backup counts as complete for retention too.
+
+**Fix:** none proposed.
+**Footprint:** `repo/archiver/expected.rs`, `src/worker.rs`.
+**Existing entries:** LAT-062.
+
+## LAT-139 - A queued upload counts as stored
+
+**Sources:** upgrade review follow-up. **Evidence:** read in source, not run.
+**When:** now, behind a proxy that answers 202 Accepted and later loses the upload.
+
+`Reply::acknowledged` accepts every 2xx. For `Publication::Bytes`, `publish` takes that reply without
+reading back the file. A lost pack can leave a successful backup with missing data. Rest-server itself
+answers 200.
+
+**Fix:** none proposed.
+**Footprint:** `src/rest.rs`.
+
+## LAT-140 - Linux owner names can vary between backups
+
+**Sources:** upgrade review 3, finding 7. **Evidence:** read in source, not run.
+**When:** now, with many owners and a slow account directory.
+
+One walk waits 60 seconds in total for user and group lookups. Where time runs out can change each
+night. Numeric ids stay, but names can disappear and return, changing directory metadata and causing
+repeated warnings.
+
+**Fix:** none proposed.
+**Footprint:** `crates/hodd-source/src/sys/owners.rs`.
+
 # Part 2: waits on, or resolved by, new work
+
+## LAT-004 - Reconciliation cannot prove who wrote the only snapshot with a run's tag
+
+**Sources:** prune L13, contract L4. **Evidence:** read in source; a forged snapshot was not tried.
+**When:** waits on hodd's own server.
+
+A run that never recorded its snapshot id is looked up by its run tag. `published_snapshot` refuses every
+case where the repository shows a conflict: an incomplete listing, several untouched snapshots with the
+tag, or a rewritten copy whose original is missing. It cannot see a conflict that is gone. If the real
+snapshot was forgotten before the next run and a client with the repository key wrote another with the
+same tag, host and paths, that one is recorded as the run's snapshot and, if it shows itself as complete,
+can become the parent.
+
+**Fix:** use the run query of hodd's server, which returns the exact id (contract 6.1).
+**Footprint:** `src/supervisor.rs`; hodd's server (new).
+**Existing entries:** DES-050 (where these rules live), LAT-049.
+
+## LAT-008 - A snapshot does not say whether a directory is complete
+
+**Sources:** restore L4. **When:** with hodd's own restore.
+
+An entry recorded empty without being read now carries `hodd.content_not_captured`. Entries that
+are missing from a directory, because they were excluded or failed to read, leave no trace in it.
+Record that a directory's membership is complete, bound to its subtree id, and the same for the root
+in a snapshot field (`research-restore.md` 2.2). A mark on every directory would make stock restic
+warn on every restore, so this waits until hodd restores by itself. Hodd's own restore must never
+replace a live file, or delete below a live directory, from an entry marked as not captured. Absence
+of the mark means unknown.
+**Footprint:** `repo/archiver.rs`, `repo/archiver/tree_archiver.rs`,
+`repo/repofile/snapshotfile.rs`.
+
+## LAT-012 - A snapshot does not say whether a link was a junction or a symlink
+
+**Sources:** restore L2. **Evidence:** verified.
+**When:** when hodd has its own restore, or if the user accepts the cost below.
+
+A junction and a directory symlink to the same target give the same node. The raw substitute name
+and the symlink's relative flag are not recorded either. The target itself is right, and
+`windows.file_attributes` still tells a directory link from a file link. Snapshots taken until this
+changes lose the difference for good.
+
+Not recorded for now: the node format has no field for it, extra generic attributes make stock restic
+ask for an upgrade on every restore, and restic recreates both kinds as symlinks whatever is recorded.
+The reason is stated at `parse_link`, and the README's restore section tells the operator.
+**Footprint:** `source/reparse.rs`, `source/source.rs`, `source/winattrs.rs`.
 
 ## LAT-045 - hodd cannot set an unreadable index file aside itself
 
@@ -541,8 +597,9 @@ power loss is inferred.
 **When:** resolved by hodd's own store. Must be in place before prune and repair.
 
 `LocalBackend::remove` deletes a file without syncing its directory, while writes do sync. After a power
-loss, packs may be gone while the old indexes that name them are back. No hodd code deletes from a
-repository today, so it does no harm yet.
+loss, packs may be gone while the old indexes that name them are back. The only files hodd deletes from
+a repository today are leftover temporaries, in maintenance and not through `remove`, so it does no harm
+yet.
 
 **Fix:** the store does all removing: link into the trash, sync, unlink, sync, with every directory synced
 in a fixed order (contract 4.9). The backend's own durable delete, proposed in the prune report, is not
@@ -762,6 +819,19 @@ To revise: `crates/hodd-repo/README.md`, the comment on `Repository::get_tree`,
 **Fix:** revise them, but keep a stock restic restore in the tests, since it proves the repository format.
 **Footprint:** the files above, with `repo/repository.rs` for the first comment and `src/repo.rs` for the
 second.
+
+## LAT-094 - A snapshot does not say which Windows directories were case-sensitive
+
+**Sources:** swarm work on uncaptured content; `research-restore.md` 2.2 item 7. **Evidence:** read in source.
+**When:** when hodd has its own restore, or if the user accepts the cost below.
+
+NTFS has a case-sensitivity flag per directory. hodd does not read it, and the recorded names do not show it.
+Snapshots taken until this changes lose it for good.
+
+Not recorded for now: only a hodd generic attribute on those directories could hold it, stock restic would then ask
+for an upgrade on every restore of such a snapshot, and it cannot set the flag. An absent attribute would have to
+mean unknown, since older snapshots lack it too.
+**Footprint:** `source/source.rs`, `source/sys/windows.rs`, `source/attributes.rs`.
 
 # Coverage
 

@@ -1,8 +1,8 @@
 # TODO
 
 The VSS requester's contracts are documented in the code (`hodd_vss::SnapshotSet` and
-the `win` requester modules). `.github/workflows/windows.yml` (on pushes to
-`main`, and by hand) builds `hodd.exe` and runs the native tests, the elevated VSS tests and
+the `win` requester modules). `.github/workflows/windows.yml` (started by hand)
+ builds `hodd.exe` and runs the native tests, the elevated VSS tests and
 `scripts/windows-e2e.ps1` on a GitHub Windows Server 2022 runner; it passes. Proven
 there: VSS backup with a locked file, DPAPI, stock restic check and restore with owner,
 DACL, SACL, attributes, times and EAs, junction encoding, the scheduled task as SYSTEM,
@@ -108,7 +108,7 @@ Open laterals:
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
 - Stale statements in the notes files, read at cec0817: DES-017 in `design.md` says the synthesised ancestors have
   mode 0755 "and nothing else", but on Unix they carry a uid and gid; DES-019 says `SharedIndexer` is an `Arc<RwLock>`,
-  but it is an `Arc` with mutexes inside; VER-047 names `MountPolicy` and `UnsupportedVolume`, which were removed. In
+  but it is an `Arc` with mutexes inside. In
   `pinky.md` (on hold), OWN-013 records the target volume root's metadata for a crossed mount where the code keeps the
   mount folder's own, assigns a `reference/snapshot-fields.md` that does not exist, and the table still lists VER-005,
   VER-006 and VER-078, which are closed.

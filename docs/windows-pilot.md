@@ -14,10 +14,8 @@ throughout. Stop at each failed check. Run each block separately.
 - [ ] Record the Git commit. Run `brokkr check` on Linux with the
   [interop binaries](../scripts/fetch-interop-bins.sh) installed.
 - [ ] Find the [Windows testing](../.github/workflows/windows.yml) run for
-  that commit. A push to main starts one for the last commit pushed,
-  without the SQL job. If there is none, or for a SQL trial, dispatch
-  one on a branch that ends at that commit. From a workstation with GitHub
-  CLI, use `gh workflow run windows.yml --ref main -f sql=true` for main.
+  that commit. To start the Windows tests by hand, run `gh workflow run windows.yml`
+  with `--ref` naming a branch at that commit. Add `-f sql=true` for the SQL job.
   Verify the run's actual SHA and results. Require a green Windows job.
   Require the SQL job too for a SQL trial.
 - [ ] Download `hodd-x86_64-pc-windows-msvc` from that run. Take the

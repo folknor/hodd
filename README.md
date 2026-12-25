@@ -210,6 +210,10 @@ $h = 'C:\Program Files\hodd\hodd.exe'; $c = 'C:\ProgramData\hodd\hodd.toml'
 & $h backup --config $c
 ```
 
+`vss-test` exits 22 if the shadow set fails or a backup path lies below a partly downloaded
+cloud folder. In the latter case `backup` can read live files with `preferred` or finish
+partial with exit 3 under `required`.
+
 `backup --dry-run` reads and chunks the backup data without writing it to the
 repository. It skips the checks against a committed snapshot. Configured
 `before-snapshot` and `always-after` hooks still execute normally, and on Windows
@@ -287,7 +291,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 12 | `wrong_password` | No key matches the password |
 | 20 | `timeout` | `max-runtime` cut the run; `commit` in status says whether a snapshot landed |
 | 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
-| 22 | `vss_failed` | The required VSS snapshot set failed for `backup` or `image` |
+| 22 | `vss_failed` | Required VSS failed for `backup` or `image`, or `vss-test` could not use the set |
 | 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (reported by `check-config --task-time-limit`), or the system time zone could not be determined (checked after the run lock) |
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
@@ -456,29 +460,17 @@ schedule for each host, including seasonal clock changes. Synchronous work in fl
 
 ## Upgrade
 
-Replace the executable while no backup is running, on Linux too: a backup starts its worker
-from the same file, sometimes hours in, and fails if that has changed. Then run
-`check-config`. Keep the old executable. On Windows, replace the whole `ps` directory along
-with `hodd.exe`, since the scripts and the executable belong together. The scheduled task needs
-no new registration unless you raise `max-runtime`.
+Try one server for a few days first. Servers and the NAS can be upgraded in either order.
 
-Take `hodd.exe` only from a green run of the Windows workflow. Try a new version on one server
-for a few days first. Servers and the NAS can be upgraded in either order.
+### Before replacing hodd
 
-An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
-version only if the format changed. A hodd that does not know that version refuses to back
-up, with exit 1, and leaves the journal and `status.json` as they are.
+For Windows, run `gh workflow run windows.yml --ref BRANCH` with the branch at the chosen
+commit. Verify the run's commit and take `hodd.exe` from that run only if it passed.
+For the NAS and Linux hosts, run `brokkr build hodd --release` on Linux in a clean checkout
+of that commit. Use the file at the printed path. Brokkr stamps it with a digest of selected
+working-tree files.
 
-`status.json` names its version too. If you go back to an older hodd that does not know the
-version, its `status`, with or without `--max-age`, exits 1 until one of its own backups
-writes the file again. A backup refused because of the journal does not.
-
-### From a version without `http-user`
-
-The rest of this section is for servers whose hodd does not know `http-user` in
-`[repository]` yet.
-
-Before the upgrade:
+If upgrading from a version without `http-user` in `[repository]`, check these first:
 
 - For SQL Server, use a green Windows run started with `-f sql=true` and check that the SQL
   job passed. The default run skips it.
@@ -498,19 +490,46 @@ Before the upgrade:
   `fallback`. With `vss = "required"`, that path fails with "shadow ancestor is not a directory
   that can be passed through", and the backup is partial on every run. `vss = "preferred"` or
   `"off"` avoids that, without a point-in-time view.
-- On the NAS, suspend the maintenance timer and follow
-  [Before the first timer run after an upgrade](docs/maintenance.md#before-the-first-timer-run-after-an-upgrade).
-  With `--apply`, every maintenance run now reads the whole repository while rest-server is
-  stopped. Do the timed preview outside the backup hours, for the same reason. Restic must be
-  0.20.0. Installed systemd units are not replaced.
-- `hodd maintenance` now fails, previews included, if a repository directory is missing or if
-  there is data but no snapshot, as after an interrupted first backup. In a unit with several
-  repositories the later ones are then skipped. See
-  [Missing directories and missing snapshots](docs/maintenance.md#missing-directories-and-missing-snapshots).
+
+### On the NAS
+
+Suspend the maintenance timer. Wait for maintenance to finish, save the old executable
+and install the new Linux build. Outside backup hours, follow
+[Before the first timer run after an upgrade](docs/maintenance.md#before-the-first-timer-run-after-an-upgrade).
+Restart the timer only after the timed preview passes.
+
+With `--apply`, every run reads the whole repository while rest-server is stopped.
+Use restic 0.20.0. Installed units are not replaced. Even a preview fails if a repository
+directory is missing or there is data but no snapshot. Later repositories in the unit
+are then skipped. See
+[Missing directories and missing snapshots](docs/maintenance.md#missing-directories-and-missing-snapshots).
+
+### On each backup host
+
+Wait for backups to finish. A running backup can fail if its executable changes.
+Keep the old executable and its Windows `ps` directory together. Replace the executable
+and on Windows the whole `ps` directory. Run `check-config`. Register the task again
+only if you raised `max-runtime`.
+
+Check the first backup's exit code and review `vss`, `parent_id`, `warnings` and
+`unresolved_runs` in `status.json`. A null `parent_id` means no earlier snapshot was used.
+For a volume mounted in a folder below a backup path, check with `restic ls` that the
+first snapshot contains files inside that folder. A skipped mount can leave only a
+warning ("recorded as a link; target contents not read") even on a complete backup.
 
 The first backup uploads every directory's metadata once more. Unchanged files are not read
 again, unless one of the cases above applies. Do not upgrade all servers in one night if the
 link is slow. `restic diff` across the upgrade can list nearly everything as changed.
+
+An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
+version only if the format changed. A hodd that does not know that version refuses to back
+up, with exit 1, and leaves the journal and `status.json` as they are.
+
+`status.json` names its version too. If you go back to an older hodd that does not know the
+version, its `status`, with or without `--max-age`, exits 1 until one of its own backups
+writes the file again. A backup refused because of the journal does not.
+
+### Monitoring
 
 In monitoring, alert on the exit code or the event id, and on `status --max-age`. These have
 changed:
@@ -524,6 +543,8 @@ changed:
   longer in the repository. `status --max-age` can then exit 30 without a failed backup.
 - Check expected Windows volume mounts separately. A mount removed or replaced between
   planning and the snapshot no longer triggers a warning just for that change.
+- Watch `unresolved_runs`. Even a partial backup can clear an undecided run from the list
+  with just one warning.
 - `warnings` is filled more often, for example by files with alternate data streams.
 - A server that is shut down during the first seconds of a backup now usually reports that run,
   with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
@@ -533,9 +554,17 @@ changed:
 - `hodd snapshots` prints `errors=?` for snapshots that restic rewrote or made.
 - `hodd maintenance` reports its retention decisions on stderr. Restic's table is gone.
 
-Going back works by putting the old executable back, as long as the config does not use
+### Going back
+
+Leave the new hodd on the NAS. It works with old hosts. To downgrade the NAS, first remove
+`--apply` from the units and reload systemd. The old policy can delete the last complete
+backup when partial backups take its place.
+
+Restore the old executable and its matching Windows scripts on each host. The config must omit
 `http-user` and `http-password-file`, which the old one refuses. Adopt them only when you are
-sure to stay. Before going back, check `last_success` against an untouched complete snapshot.
+sure to stay. The old build ignores the mark that a snapshot is gone. Until it makes a new
+complete backup, `last_success` and `status --max-age` can count a deleted backup again.
+Check `last_success` against the listing from `hodd snapshots` until then.
 The old hodd skips committed runs with null quality and can count a rewritten snapshot as
 complete when resolving an open run. It uploads the directory metadata once more. It can
 list a run under `unresolved_runs` again that the new one had closed. Its
@@ -547,8 +576,7 @@ Backup paths in cloud folders fail again with `vss = "required"`.
 For a first live trial, follow the [Windows deployment and test checklist](docs/windows-pilot.md).
 It verifies a small restore before backing up real shares.
 
-The Windows workflow runs on pushes to `main`, and `gh workflow run windows.yml` starts
-it by hand. The Windows end-to-end job backs up to an append-only
+Run `gh workflow run windows.yml` to start the Windows tests. The Windows end-to-end job backs up to an append-only
 rest-server, checks the repository data with stock restic, and restores a fixture with
 long Unicode paths, links and NTFS metadata. Start it by hand with `-f sql=true` to also install SQL Server
 2022 Express: that job verifies that the required SqlServerWriter completes a VSS backup,
