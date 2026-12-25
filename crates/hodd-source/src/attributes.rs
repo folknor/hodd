@@ -65,6 +65,9 @@ pub enum MetadataNote {
     SaclDenied,
     AccessDenied,
     SecurityDescriptor(String),
+    /// The descriptor is recorded, but which of its permissions are inherited may be missing,
+    /// and why.
+    Inheritance(String),
     ExtendedAttributes(String),
     Timestamp(&'static str),
     /// The user or group name of an id that is not recorded, and why.

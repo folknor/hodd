@@ -197,10 +197,11 @@ function Get-ComparableNode($Node) {
     $descriptor = $generic.'windows.security_descriptor'
     $sddl = if ($descriptor) {
         $sd = [Security.AccessControl.RawSecurityDescriptor]::new([Convert]::FromBase64String($descriptor), 0)
-        $sd.GetSddlForm([Security.AccessControl.AccessControlSections]::All)
+        $sd.GetSddlForm([Security.AccessControl.AccessControlSections]'Owner, Group, Audit')
     }
     # Stock restic's Windows stat truncates mtime and atime to seconds and uses
-    # mtime as ctime. Compare Windows metadata by value and the SD in SDDL.
+    # mtime as ctime. Compare Windows metadata by value and the SD in SDDL. The DACL is
+    # compared with the live object instead, since restic can lack its inheritance marks.
     [ordered]@{
         type = $Node.type
         size = [long]$Node.size
@@ -215,6 +216,15 @@ function Get-ComparableNode($Node) {
         extended_attributes = @($Node.extended_attributes | Sort-Object -CaseSensitive name |
             ForEach-Object { [ordered]@{ name = $_.name; value = $_.value } })
     }
+}
+
+# The recorded DACL, in the form Get-Acl gives for the same descriptor.
+function Get-NodeAccess($Node) {
+    $descriptor = $Node.generic_attributes.'windows.security_descriptor'
+    if (-not $descriptor) { return }
+    $sd = [Security.AccessControl.CommonSecurityDescriptor]::new(
+        $Node.type -eq 'dir', $false, [Convert]::FromBase64String($descriptor), 0)
+    $sd.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
 }
 
 function Compare-StockResticTree {
@@ -246,6 +256,7 @@ function Compare-StockResticTree {
     if (-not $actual.ContainsKey($payload) -or @($actual[$payload].content).Count -lt 2) {
         throw 'Expected the hodd payload node to reference multiple data blobs'
     }
+    $unmarked = [Collections.Generic.List[string]]::new()
     $differences = foreach ($path in (@($actual.Keys) + @($expected.Keys) | Sort-Object -CaseSensitive -Unique)) {
         if (-not $actual.ContainsKey($path) -or -not $expected.ContainsKey($path)) {
             "$path is missing from one tree"
@@ -261,7 +272,28 @@ function Compare-StockResticTree {
             $right = ConvertTo-Json -InputObject $b[$key] -Depth 6 -Compress
             if ($left -cne $right) { "$path $key differs (hodd $left, restic $right)" }
         }
+        # Neither records a descriptor for a link.
+        if ($a.type -ne 'symlink') {
+            $recorded = Get-NodeAccess $actual[$path]
+            $live = (Get-Acl -LiteralPath (Join-Path $root $path)).GetSecurityDescriptorSddlForm('Access')
+            if ($recorded -cne $live) { "$path DACL differs (hodd $recorded, live $live)" }
+            if ((Get-NodeAccess $expected[$path]) -cne $live) { $unmarked.Add($path) }
+        }
     }
+    # Get-NodeAccess can merge entries. These are the recorded ones as they are.
+    foreach ($fixture in @(
+            @('unmarked', '^D:P(AI)?\(A;OICI;FA;;;SY\)\(A;OICI;0x1301bf;;;BA\)$'),
+            @('unmarked/file.txt', '^D:(AI)?\(A;ID;FA;;;SY\)\(A;ID;0x1301bf;;;BA\)$'))) {
+        $descriptor = $actual["/$name/$($fixture[0])"].generic_attributes.'windows.security_descriptor'
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new([Convert]::FromBase64String($descriptor), 0)
+        $sddl = $raw.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+        if ($sddl -notmatch $fixture[1]) { throw "Unexpected recorded DACL for $($fixture[0]) - $sddl" }
+        # Restic reads once, as hodd used to. If that is enough here, the fixture proves nothing.
+        if ("/$name/$($fixture[0])" -cnotin $unmarked) {
+            throw "Stock restic recorded the inheritance marks of $($fixture[0]), so the defect was not reproduced"
+        }
+    }
+    Write-Host "Stock restic's DACL differs from the live one at $($unmarked.Count) paths: $($unmarked -join ', ')"
     if ($differences) {
         $differences | Set-Content -LiteralPath (Join-Path $logs 'tree-differences.txt')
         throw "Node metadata differs at $(@($differences).Count) fields or paths. See tree-differences.txt"
@@ -615,6 +647,11 @@ try {
         [IO.File]::SetCreationTimeUtc($probe, [datetime]'2001-02-03T04:05:06Z')
         [IO.File]::SetLastWriteTimeUtc($probe, [datetime]'2004-05-06T07:08:09Z')
         [IO.File]::SetLastAccessTimeUtc($probe, [datetime]'2011-12-13T14:15:16Z')
+    }
+
+    Test-Case 'create permissions without inheritance marks on disk' {
+        . (Join-Path $PSScriptRoot 'windows-acl.ps1')
+        New-UnmarkedAclFixture (Join-Path $source 'unmarked')
     }
 
     Test-Case 'set and read a real NTFS extended attribute' {

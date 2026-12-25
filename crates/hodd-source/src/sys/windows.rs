@@ -88,6 +88,7 @@ use super::{
     Entry, FileId, IdScheme, IdentityChanged, Kind, Stat, append_resolved_ancestors, verify,
 };
 use crate::attributes::{ExtendedAttributes, MetadataNote, RawAttribute};
+use crate::descriptor;
 use crate::dirinfo;
 use crate::mode::{ModeKind, windows_mode};
 use crate::reparse::{
@@ -558,7 +559,7 @@ const HIGH_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
     | UNPROTECTED_DACL_SECURITY_INFORMATION
     | UNPROTECTED_SACL_SECURITY_INFORMATION;
 
-/// restic's `lowBackupSecurityFlags`: no SACL.
+/// restic's `lowBackupSecurityFlags`: of the SACL only label, attribute and scope entries.
 const LOW_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
     | GROUP_SECURITY_INFORMATION
     | DACL_SECURITY_INFORMATION
@@ -567,6 +568,11 @@ const LOW_SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION
     | SCOPE_SECURITY_INFORMATION
     | PROTECTED_DACL_SECURITY_INFORMATION
     | UNPROTECTED_DACL_SECURITY_INFORMATION;
+
+/// What [`recorded_descriptor`] reads again. Asking for label, attribute and scope parts too was
+/// seen to lose the marks it is after. Which of them does it is not known.
+const ACCESS_INFO: u32 =
+    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
 /// What the metadata handle was opened with.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -680,6 +686,38 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
         bytes
     };
     Ok(Some(bytes))
+}
+
+/// The security descriptor to record: `info`, with the inheritance marks of the DACL that a
+/// read of owner, group and DACL alone gives ([`descriptor`]). Restic reads once and lacks
+/// them for the same objects.
+///
+/// Reads of a live object can fall on either side of a change, so a pair that does not fit is
+/// read once more. After that the descriptor is recorded as `info` gave it, with a note.
+fn recorded_descriptor(
+    f: &File,
+    info: u32,
+    notes: &mut Vec<MetadataNote>,
+) -> io::Result<Option<Vec<u8>>> {
+    let marked = |full: &[u8]| match security_descriptor(f, ACCESS_INFO) {
+        Ok(Some(access)) => descriptor::with_inheritance(full, &access).map_err(str::to_owned),
+        Ok(None) => Err("no DACL when read by itself".to_owned()),
+        Err(e) => Err(format!("DACL not read by itself: {e}")),
+    };
+    let Some(mut full) = security_descriptor(f, info)? else {
+        return Ok(None);
+    };
+    let mut result = marked(&full);
+    if result.is_err()
+        && let Ok(Some(again)) = security_descriptor(f, info)
+    {
+        result = marked(&again);
+        full = again;
+    }
+    Ok(Some(result.unwrap_or_else(|why| {
+        notes.push(MetadataNote::Inheritance(why));
+        full
+    })))
 }
 
 /// Extended attributes via `NtQueryEaFile` (port of restic's `fgetEA`).
@@ -856,7 +894,7 @@ fn stat_open(
         } else {
             LOW_SECURITY_INFO
         };
-        match security_descriptor(&f, info) {
+        match recorded_descriptor(&f, info, &mut notes) {
             Ok(sd) => {
                 // FAT and exFAT deny SACL access too, but have no SACL to lose. If the
                 // volume cannot say, report the loss.
@@ -1267,6 +1305,58 @@ mod tests {
             );
         }
         assert!(policy.take_notes().is_empty());
+        Ok(())
+    }
+
+    /// Permissions without inheritance marks on disk are recorded with those Windows works
+    /// out, also where the SACL is not read. The e2e script covers the read with it. The
+    /// fixture needs an elevated process.
+    #[test]
+    fn permissions_without_marks_on_disk_are_recorded_with_them() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let folder = fixture.path().join("folder");
+        let output = std::process::Command::new("pwsh.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(
+                "$ErrorActionPreference = 'Stop'
+                . $env:HODD_TEST_ACL_SCRIPT
+                New-UnmarkedAclFixture $env:HODD_TEST_ACL_FOLDER",
+            )
+            .env(
+                "HODD_TEST_ACL_SCRIPT",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/windows-acl.ps1"),
+            )
+            .env("HODD_TEST_ACL_FOLDER", &folder)
+            .output()?;
+        anyhow::ensure!(output.status.success(), "ACL fixture failed: {output:?}");
+
+        // Protected and explicit, and unprotected and inherited from that folder.
+        for (path, expected) in [
+            (folder.clone(), (true, vec![false, false])),
+            (folder.join("file.txt"), (false, vec![true, true])),
+        ] {
+            // The single read has to show the defect, or the rest proves nothing.
+            let f = path_open(&path, READ_CONTROL, FILE_FLAG_OPEN_NO_RECALL)?;
+            let single = security_descriptor(&f, LOW_SECURITY_INFO)?.unwrap_or_default();
+            assert_eq!(
+                descriptor::dacl_marks(&single),
+                Some((false, vec![false, false])),
+                "{path:?}: this Windows gives the marks at once"
+            );
+            let st = stat_full(
+                &|access| {
+                    if access & ACCESS_SYSTEM_SECURITY != 0 {
+                        return Err(win32_error(ERROR_PRIVILEGE_NOT_HELD));
+                    }
+                    path_open(&path, access, FILE_FLAG_OPEN_NO_RECALL)
+                },
+                false,
+                &WalkState::default(),
+            )?;
+            let sd = st.win.security_descriptor.as_deref().unwrap_or_default();
+            assert_eq!(descriptor::dacl_marks(sd), Some(expected), "{path:?}");
+            assert!(st.notes.is_empty(), "{path:?}: {:?}", st.notes);
+        }
         Ok(())
     }
 

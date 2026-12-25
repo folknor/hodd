@@ -414,6 +414,15 @@ precautions:
   that starts. Restoring them can reset an existing directory. In
   `restic cat tree`, a parent with an `inode` was read from a real directory. One without
   it was made up, or in rare cases has an id that hodd records as zero.
+- On Windows, snapshots from older hodd versions and from stock restic can lack the marks that
+  tell inherited permissions from explicit ones and protected folders from others. It
+  happens to objects whose permissions were set without automatic inheritance, often in
+  user profiles and IIS folders. Restored elsewhere, such an object also gets the permissions its new
+  parent passes on, which can give more accounts access. A restored
+  parent can pass on permissions too, so an empty destination is no protection. Restore to a place others cannot
+  reach, and check the permissions (`Get-Acl`) before giving access or moving the files. A run warns where
+  hodd's read of the marks failed or did not fit the rest of the permissions. It cannot tell when Windows
+  itself reports none.
 - Even with `--overwrite never`, a restored hard link could point to an
   existing file and change its metadata. On Windows, restoring a symlink's
   creation time could change the target's creation time. Keep live targets

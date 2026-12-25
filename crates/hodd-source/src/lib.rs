@@ -10,6 +10,8 @@
 
 mod attributes;
 #[cfg(any(windows, test))]
+mod descriptor;
+#[cfg(any(windows, test))]
 mod dirinfo;
 pub mod excludes;
 pub mod fntb;

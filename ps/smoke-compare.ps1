@@ -92,6 +92,9 @@ function Compare-SmokeTree {
             $sections = [Security.AccessControl.AccessControlSections]'Owner, Group, Access'
             $a = (Get-Acl -LiteralPath $original.FullName).GetSecurityDescriptorSddlForm($sections)
             $b = (Get-Acl -LiteralPath $copy.FullName).GetSecurityDescriptorSddlForm($sections)
+            # Restic's restore turns automatic inheritance on, also where it was off. The
+            # protected flag and the inherited marks still have to match.
+            $a, $b = $a, $b -creplace 'D:(P?)(?:AR)?(?:AI)?', 'D:$1'
             if ($a -cne $b) { throw "Owner, group or DACL differs at $relative - source $a, restore $b" }
         }
     }

@@ -53,6 +53,7 @@ pub enum WalkNoteKind {
     BlockedMount,
     MetadataOnly,
     SecurityDescriptor,
+    InheritanceUnknown,
     ExtendedAttributes,
     SecurityDescriptorAndExtendedAttributes,
     ExtendedAttributesNotRestorable,
@@ -78,6 +79,7 @@ impl WalkNoteKind {
             Self::BlockedMount => "mount points or junctions not followed",
             Self::MetadataOnly => "entries backed up as metadata only",
             Self::SecurityDescriptor => "security descriptors not read",
+            Self::InheritanceUnknown => "permissions whose inheritance may not be recorded",
             Self::ExtendedAttributes => "extended attributes not read",
             Self::SecurityDescriptorAndExtendedAttributes => {
                 "security descriptors and extended attributes not read"
@@ -172,6 +174,11 @@ impl Notes {
                 WalkNoteKind::SecurityDescriptor,
                 Some(path),
                 &format!("security descriptor not read: {error}"),
+            ),
+            MetadataNote::Inheritance(error) => self.warn(
+                WalkNoteKind::InheritanceUnknown,
+                Some(path),
+                &format!("{error}: a restore may add permissions of the folder it restores into"),
             ),
             MetadataNote::ExtendedAttributes(error) => self.warn(
                 WalkNoteKind::ExtendedAttributes,
@@ -1541,12 +1548,14 @@ mod tests {
         let path = Path::new("/original/file");
         notes.metadata(path, &MetadataNote::AccessDenied);
         notes.metadata(path, &MetadataNote::SecurityDescriptor("SD error".into()));
+        notes.metadata(path, &MetadataNote::Inheritance("DACL error".into()));
         notes.metadata(path, &MetadataNote::ExtendedAttributes("EA error".into()));
         notes.metadata(path, &MetadataNote::SaclDropped);
 
         for kind in [
             WalkNoteKind::SecurityDescriptorAndExtendedAttributes,
             WalkNoteKind::SecurityDescriptor,
+            WalkNoteKind::InheritanceUnknown,
             WalkNoteKind::ExtendedAttributes,
         ] {
             let of = recorded.of(kind);
