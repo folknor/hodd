@@ -367,7 +367,9 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 }
             });
             // handle beginning and ending of trees
-            let iter = TreeIterator::new(iter);
+            let order_cancel = cancel.clone();
+            let iter = TreeIterator::new(iter)
+                .map_while(move |item| item.map_err(|err| order_cancel.fail(err.into())).ok());
 
             // Parent follows the walk before file reads. TreeArchiver follows the
             // same markers after file reads, when it can assemble completed nodes.
@@ -568,6 +570,16 @@ mod tests {
     static SRC: std::sync::LazyLock<[PathBuf; 1]> =
         std::sync::LazyLock::new(|| [PathBuf::from("/src")]);
 
+    type Items<O> = Box<dyn Iterator<Item = Result<ReadSourceEntry<O>, ReadSourceError>> + Send>;
+
+    /// The root's own entry, then `items`, which lie below it.
+    fn below_src<O: Send + 'static>(
+        items: impl Iterator<Item = Result<ReadSourceEntry<O>, ReadSourceError>> + Send + 'static,
+    ) -> Items<O> {
+        let root = ReadSourceEntry::synthesised_directories(&SRC[0]);
+        Box::new(root.into_iter().map(Ok).chain(items))
+    }
+
     use crate::{
         ArchiveCancellation, BackendFile, BackupOptions, BytesList, ConfigOptions, FileType, Id,
         KeyOptions, ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
@@ -685,7 +697,7 @@ mod tests {
         fn entries(&self) -> Self::Iter {
             let (len, distinct, pulled) = (self.len, self.distinct, self.pulled.clone());
             let wait_for_cancel = self.wait_for_cancel.clone();
-            Box::new((0..self.files).map(move |i| {
+            below_src((0..self.files).map(move |i| {
                 _ = pulled.fetch_add(1, Ordering::SeqCst);
                 let name = OsString::from(format!("f{i:05}"));
                 let path = PathBuf::from("/src").join(&name);
@@ -930,7 +942,7 @@ mod tests {
 
         fn entries(&self) -> Self::Iter {
             let files = self.0.clone();
-            Box::new(files.into_iter().enumerate().map(|(i, (stat, len))| {
+            below_src(files.into_iter().enumerate().map(|(i, (stat, len))| {
                 let meta = Metadata {
                     size: stat,
                     ..Metadata::default()
@@ -1212,7 +1224,7 @@ mod tests {
 
         fn entries(&self) -> Self::Iter {
             let files = self.0.clone();
-            Box::new(files.into_iter().enumerate().map(|(i, open)| {
+            below_src(files.into_iter().enumerate().map(|(i, open)| {
                 let meta = Metadata {
                     size: 3,
                     ..Metadata::default()
@@ -1318,6 +1330,33 @@ mod tests {
         Ok(())
     }
 
+    /// A source that leaves out a directory stops the backup, before anything is stored in
+    /// the wrong place.
+    #[test]
+    fn an_entry_without_its_directory_stops_the_backup() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let repo = new_repo(&dir);
+        let source = GatedSource {
+            paths: vec!["a.f", "missing/x.f"],
+            gate: None,
+            opened: Arc::default(),
+        };
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let err = repo
+            .archive(
+                &BackupOptions::default(),
+                None,
+                &source,
+                SnapshotOptions::default().to_snapshot()?,
+                &diagnostics,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal, "{err}");
+        assert!(err.to_string().contains("without its directory"), "{err}");
+        assert_eq!(repo.get_all_snapshots()?.snapshots.len(), 0);
+        Ok(())
+    }
+
     /// The files at these paths, each with the bytes `x`, under a listed directory where
     /// the path has one. Before the entry at `gate.0` the walk waits for `gate.1`.
     struct GatedSource {
@@ -1339,7 +1378,7 @@ mod tests {
             let gate = self.gate.clone();
             let opened = self.opened.clone();
             let paths = self.paths.clone();
-            Box::new(paths.into_iter().enumerate().map(move |(i, path)| {
+            below_src(paths.into_iter().enumerate().map(move |(i, path)| {
                 if let Some((at, gate)) = &gate
                     && *at == i
                     && gate

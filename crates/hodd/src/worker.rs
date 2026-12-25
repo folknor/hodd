@@ -181,6 +181,13 @@ impl Resolver for AnyResolver {
         }
     }
 
+    fn top(&self, original: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Live(r) => r.top(original),
+            Self::Shadow(m) => Resolver::top(m, original),
+        }
+    }
+
     fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
         match self {
             Self::Live(r) => r.mounted_volume(target),
@@ -921,8 +928,10 @@ mod tests {
         }
 
         fn entries(&self) -> Self::Iter {
-            (0..8)
-                .map(|i| {
+            let root = ReadSourceEntry::synthesised_directories(Path::new("/src"));
+            root.into_iter()
+                .map(Ok)
+                .chain((0..8).map(|i| {
                     let name = OsString::from(format!("f{i}"));
                     let meta = Metadata {
                         size: if i == 7 { 3 } else { 10 },
@@ -933,7 +942,7 @@ mod tests {
                         node: Node::new_node(&name, NodeType::File, meta),
                         open: Some(Cursor::new(*b"abc")),
                     })
-                })
+                }))
                 .collect::<Vec<_>>()
                 .into_iter()
         }

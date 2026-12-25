@@ -1,40 +1,26 @@
 use std::{
-    ffi::OsString,
-    path::{Component, PathBuf},
+    borrow::Cow,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
 };
 
 use crate::{
-    backend::node::{Metadata, Node, NodeType},
-    blob::tree::comp_to_osstr,
+    backend::node::Node,
+    blob::tree::stored_names,
+    error::{ErrorKind, RusticError},
 };
 
-fn ancestor_metadata() -> Metadata {
-    #[cfg(unix)]
-    let (uid, gid) = effective_owner();
-    Metadata {
-        // Synthetic directories must be traversable. On Unix their owner is the
-        // backup process, as with a directory it creates. Without explicit IDs,
-        // restic restores them as UID and GID 0, which may be unmapped.
-        mode: Some(0o755),
-        #[cfg(unix)]
-        uid: Some(uid),
-        #[cfg(unix)]
-        gid: Some(gid),
-        ..Metadata::default()
-    }
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn effective_owner() -> (u32, u32) {
-    // SAFETY: These functions have no arguments or caller preconditions.
-    unsafe { (libc::geteuid(), libc::getegid()) }
-}
-
-/// `TreeIterator` turns an Iterator yielding items with paths and Nodes into an
-/// Iterator which ensures that all subdirectories are visited and closed.
-/// The resulting Iterator yields a `TreeType` which either contains the original
-/// item, a new tree to be inserted or a pseudo item which indicates that a tree is finished.
+/// `TreeIterator` turns an iterator of items with paths and nodes into one that says where
+/// each directory begins and ends.
+///
+/// It only opens and closes. The source gives every directory, those above its roots included,
+/// because only the source can tell what they are. An item whose directory is not the open one
+/// is [`Misplaced`]: storing it anyway would put it under another directory or lose it.
+///
+/// Paths are compared by the names their components are stored under. So `C:\` is the
+/// directory `C`, and the Unix `/` stands for the snapshot's root tree and is no directory.
+/// Opening a directory again after it was closed is not noticed here. It gives its parent two
+/// nodes of one name, which the tree archiver refuses.
 ///
 /// # Type Parameters
 ///
@@ -43,11 +29,10 @@ fn effective_owner() -> (u32, u32) {
 pub(crate) struct TreeIterator<T, I> {
     /// The original Iterator.
     iter: I,
-    /// The current path.
-    path: PathBuf,
+    /// The stored names of the open directories, outermost first.
+    open: Vec<OsString>,
     /// The current item.
     item: Option<T>,
-    ancestor_metadata: Metadata,
 }
 
 impl<T, I> TreeIterator<T, I>
@@ -58,25 +43,8 @@ where
         let item = iter.next();
         Self {
             iter,
-            path: PathBuf::new(),
+            open: Vec::new(),
             item,
-            ancestor_metadata: ancestor_metadata(),
-        }
-    }
-
-    // like self.path.pop(), but does also pop path prefixes (on windows; like "C:\")
-    fn pop(&mut self) -> bool {
-        let mut comps = self.path.components();
-        loop {
-            let comp = comps.next_back();
-            match comp {
-                Some(Component::Prefix(_) | Component::Normal(_)) => {
-                    self.path = comps.collect();
-                    return true;
-                }
-                Some(Component::RootDir | Component::ParentDir | Component::CurDir) => {}
-                None => return false,
-            }
         }
     }
 }
@@ -100,139 +68,150 @@ pub(crate) enum TreeType<T, U> {
     Other((PathBuf, Node, T)),
 }
 
+/// A directory, or the directory of another entry, that the source gave out of place: its
+/// parent is not open, it has no name of its own, or its node has another name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Misplaced(PathBuf);
+
+impl From<Misplaced> for Box<RusticError> {
+    fn from(misplaced: Misplaced) -> Self {
+        RusticError::new(
+            ErrorKind::Internal,
+            "The backup source gave an entry at `{path}` without its directory.",
+        )
+        .attach_context("path", misplaced.0.display().to_string())
+        .ask_report()
+    }
+}
+
 impl<I, O> Iterator for TreeIterator<(PathBuf, Node, O), I>
 where
     I: Iterator<Item = (PathBuf, Node, O)>,
 {
-    type Item = TreeType<O, OsString>;
+    type Item = Result<TreeType<O, OsString>, Misplaced>;
+
     fn next(&mut self) -> Option<Self::Item> {
-        match &self.item {
-            None => self.pop().then_some(TreeType::EndTree),
-            Some((path, node, _)) => {
-                match path.strip_prefix(&self.path) {
-                    Err(_) => {
-                        _ = self.pop();
-                        Some(TreeType::EndTree)
-                    }
-                    Ok(missing_dirs) => {
-                        for comp in missing_dirs.components() {
-                            self.path.push(comp);
-                            // process next normal path component - other components are simply ignored
-                            if let Some(p) = comp_to_osstr(comp).ok().flatten() {
-                                if node.is_dir() && path == &self.path {
-                                    let (path, node, _) = self.item.take().unwrap();
-                                    self.item = self.iter.next();
-                                    let name = node.name().into_owned();
-                                    return Some(TreeType::NewTree((path, node, name)));
-                                }
-                                let node = Node::new_node(
-                                    &p,
-                                    NodeType::Dir,
-                                    self.ancestor_metadata.clone(),
-                                );
-                                return Some(TreeType::NewTree((
-                                    self.path.clone(),
-                                    node,
-                                    p.into_owned(),
-                                )));
-                            }
-                        }
-                        // there wasn't any normal path component to process - return current item
-                        let item = self.item.take().unwrap();
-                        self.item = self.iter.next();
-                        Some(TreeType::Other(item))
-                    }
-                }
-            }
+        let Some((path, node, open)) = self.item.take() else {
+            return self.open.pop().map(|_| Ok(TreeType::EndTree));
+        };
+        let mut names: Vec<Cow<'_, OsStr>> = stored_names(&path).collect();
+        // A directory's own name. What is left are the directories the item belongs under.
+        let name = if node.is_dir() { names.pop() } else { None };
+        let inside = self.open.len() <= names.len()
+            && self
+                .open
+                .iter()
+                .zip(&names)
+                .all(|(open, name)| **open == **name);
+        if !inside {
+            _ = self.open.pop();
+            self.item = Some((path, node, open));
+            return Some(Ok(TreeType::EndTree));
         }
+        let placed = self.open.len() == names.len()
+            && (!node.is_dir() || name.as_deref() == Some(&*node.name()));
+        let name = name.map(Cow::into_owned);
+        self.item = self.iter.next();
+        if !placed {
+            return Some(Err(Misplaced(path)));
+        }
+        Some(Ok(match name {
+            Some(name) => {
+                self.open.push(name.clone());
+                TreeType::NewTree((path, node, name))
+            }
+            None => TreeType::Other((path, node, open)),
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::node::{Metadata, NodeType};
     use std::path::Path;
 
-    fn test_tree_iter(paths: &[&str], expected: &[Option<(&str, &str)>]) {
-        let paths = paths.iter().map(|path| {
-            let path = Path::new(path);
-            let node = Node::new_node(
-                path.file_name().unwrap(),
-                NodeType::Dir,
-                Metadata::default(),
-            );
-            (path.to_path_buf(), node, ())
-        });
-        let result: Vec<_> = TreeIterator::new(paths).collect();
-        let events: Vec<_> = result
-            .iter()
-            .map(|item| match item {
-                TreeType::NewTree((path, node, name)) => {
-                    assert_eq!(&*node.name(), name.as_os_str());
-                    Some((path.to_str().unwrap(), name.to_str().unwrap()))
-                }
-                TreeType::EndTree => None,
-                TreeType::Other(item) => panic!("unexpected file event: {item:?}"),
-            })
-            .collect();
-        assert_eq!(events, expected);
+    fn dir(path: &str) -> (PathBuf, Node, ()) {
+        let name = stored_names(Path::new(path)).last().unwrap_or_default();
+        let node = Node::new_node(&name, NodeType::Dir, Metadata::default());
+        (PathBuf::from(path), node, ())
     }
 
-    #[cfg(not(windows))]
+    /// A file item, which carries the path of its directory.
+    fn file(directory: &str) -> (PathBuf, Node, ()) {
+        let node = Node::new_node("file".as_ref(), NodeType::File, Metadata::default());
+        (PathBuf::from(directory), node, ())
+    }
+
+    /// `+name` for each directory entered, `-` for each left, `.` for a file and `!path` for
+    /// a misplaced item.
+    fn events(items: Vec<(PathBuf, Node, ())>) -> String {
+        TreeIterator::new(items.into_iter())
+            .map(|item| match item {
+                Ok(TreeType::NewTree((_, _, name))) => format!("+{}", name.display()),
+                Ok(TreeType::EndTree) => "-".to_owned(),
+                Ok(TreeType::Other(_)) => ".".to_owned(),
+                Err(Misplaced(path)) => format!("!{}", path.display()),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     #[test]
-    fn tree_iter_enters_and_leaves_ancestors() {
+    fn directories_are_entered_and_left() {
         for prefix in ["", "/", "./"] {
-            let pa = format!("{prefix}a");
-            let pb = format!("{prefix}a/b");
-            let pc = format!("{prefix}a/b/c");
-            let pd = format!("{prefix}a/b/d");
-            let pf = format!("{prefix}f");
-            test_tree_iter(
-                &[&pa, &pb, &pc],
-                &[
-                    Some((&pa, "a")),
-                    Some((&pb, "b")),
-                    Some((&pc, "c")),
-                    None,
-                    None,
-                    None,
-                ],
+            let dir = |path: &str| dir(&format!("{prefix}{path}"));
+            let file = |path: &str| file(&format!("{prefix}{path}"));
+            assert_eq!(
+                events(vec![dir("a"), dir("a/b"), file("a/b"), dir("a/b/c")]),
+                "+a +b . +c - - -"
             );
-            test_tree_iter(
-                &[&pb, &pc, &pd, &pf],
-                &[
-                    Some((&pa, "a")),
-                    Some((&pb, "b")),
-                    Some((&pc, "c")),
-                    None,
-                    Some((&pd, "d")),
-                    None,
-                    None,
-                    None,
-                    Some((&pf, "f")),
-                    None,
-                ],
+            assert_eq!(
+                events(vec![
+                    dir("a"),
+                    dir("a/b"),
+                    dir("a/b/c"),
+                    dir("a/b/d"),
+                    file("a"),
+                    dir("f")
+                ]),
+                "+a +b +c - +d - - . - +f -"
             );
         }
+        // Files may lie directly in the root tree.
+        assert_eq!(events(vec![file("/"), dir("/a")]), ". +a -");
+    }
+
+    #[test]
+    fn an_item_without_its_open_directory_is_misplaced() {
+        assert_eq!(events(vec![dir("/a/b")]), "!/a/b");
+        assert_eq!(events(vec![file("/a")]), "!/a");
+        assert_eq!(events(vec![dir("/a"), dir("/a/b/c")]), "+a !/a/b/c -");
+        assert_eq!(
+            events(vec![dir("/a"), dir("/b"), file("/a")]),
+            "+a - +b - !/a"
+        );
+        // The root tree is not a directory, and must not become an extra level.
+        assert_eq!(events(vec![dir("/"), dir("/a")]), "!/ +a -");
+        let mut renamed = dir("/a");
+        renamed.1.name = "b".into();
+        assert_eq!(events(vec![renamed]), "!/a");
     }
 
     #[cfg(windows)]
     #[test]
-    fn tree_iter_enters_and_leaves_windows_drive_roots() {
-        test_tree_iter(
-            &[r"C:\a", r"C:\a\b", r"D:\a"],
-            &[
-                Some(("C:", "C")),
-                Some((r"C:\a", "a")),
-                Some((r"C:\a\b", "b")),
-                None,
-                None,
-                None,
-                Some(("D:", "D")),
-                Some((r"D:\a", "a")),
-                None,
-                None,
-            ],
+    fn a_drive_root_is_the_directory_of_its_letter() {
+        assert_eq!(
+            events(vec![
+                dir(r"C:\"),
+                file(r"C:\"),
+                dir(r"C:\a"),
+                dir(r"C:\a\b"),
+                dir(r"D:\"),
+                dir(r"D:\a"),
+            ]),
+            "+C . +a +b - - - +D +a - -"
         );
+        assert_eq!(events(vec![dir(r"C:\"), dir(r"D:\a")]), r"+C - !D:\a");
     }
 }

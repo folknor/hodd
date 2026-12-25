@@ -48,10 +48,18 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 ## Nodes and snapshot metadata
 
-- Synthetic directories above selected backup paths use mode 0755. Unix backups
-  record the backup process's effective user and group IDs for these directories so
-  stock restic can restore them where UID and GID 0 are unmapped. They carry no user or
-  group name.
+- The source gives every directory, those above the selected backup paths included.
+  `TreeIterator` no longer makes up missing ones: an entry whose directory is not open
+  stops the backup with an internal error.
+
+- `ReadSourceEntry::synthesised_directory` is the entry for a directory the source could not
+  read. It has mode 0755 and no times. Unix backups record the backup process's effective
+  user and group IDs for it so stock restic can restore it where UID and GID 0 are unmapped. It
+  carries no user or group name. It has no inode, and that is the record: a nonzero inode
+  means that a directory's metadata was read from a real one. Without one that is not known, so a
+  restore must leave the metadata of an existing directory alone. A real
+  directory whose id is recorded as zero loses out by this. An attribute that said it outright
+  would make stock restic warn on every restore.
 
 - `Node::generic_attributes` carries restic's generic attributes, including Windows
   security descriptors and file attributes. Node comparisons include it between `meta`

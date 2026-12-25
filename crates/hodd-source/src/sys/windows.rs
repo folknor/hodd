@@ -54,8 +54,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_MR_MID_NOT_FOUND, ERROR_NO_MORE_FILES,
     ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    NTSTATUS, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
-    STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -71,11 +71,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_ID_INFO,
     FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FileAttributeTagInfo,
-    FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStreamInfo,
-    FindClose, FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
-    READ_CONTROL, ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE,
+    FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FileIdInfo, FileStreamInfo, FindClose, FindFirstFileW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, READ_CONTROL, ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -189,8 +190,20 @@ fn path_open(path: &Path, access: u32, flags: u32) -> io::Result<File> {
         .open(path)
 }
 
-/// `NtCreateFile(parent, name)`: no follow, backup intent, synchronous I/O.
+/// [`open_relative_as`] with the exact name that was enumerated.
 fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
+    open_relative_as(&parent.0, name, access, options, 0)
+}
+
+/// `NtCreateFile(parent, name)`: no follow, backup intent, synchronous I/O. `attributes` say
+/// how the name is matched.
+fn open_relative_as(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    options: u32,
+    attributes: u32,
+) -> io::Result<File> {
     let mut wide: Vec<u16> = name.encode_wide().collect();
     if wide.is_empty() || wide.contains(&u16::from(b'\\')) {
         return Err(io::Error::other("not a single path component"));
@@ -203,10 +216,9 @@ fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::R
     };
     let attrs = OBJECT_ATTRIBUTES {
         Length: OBJECT_ATTRIBUTES_LENGTH,
-        RootDirectory: parent.0.as_raw_handle(),
+        RootDirectory: parent.as_raw_handle(),
         ObjectName: &raw const uname,
-        // Case-sensitive: the name is the exact one enumerated.
-        Attributes: 0,
+        Attributes: attributes,
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
@@ -260,7 +272,7 @@ fn listable(f: File, expect: Option<FileId>) -> io::Result<Dir> {
 }
 
 /// Opens a directory by path (a root, a crossed mount's target). `expect` is the id its
-/// path stat saw; only a synthesised volume root has none.
+/// path stat saw; only a volume root as a backup root has none.
 pub fn open_dir(path: &Path, expect: Option<FileId>) -> io::Result<Dir> {
     listable(
         path_open(
@@ -793,6 +805,19 @@ fn stat_full(
     recall_on_open: bool,
     policy: &WalkState,
 ) -> io::Result<Stat> {
+    let (f, mut st) = stat_open(open, recall_on_open, policy)?;
+    let wof = st.kind == Kind::FilterFile(IO_REPARSE_TAG_WOF);
+    st.notes.extend(handle_stream_notes(&f, wof, ""));
+    Ok(st)
+}
+
+/// [`stat_full`] without a look at alternate data streams, and the handle all of it was read
+/// from.
+fn stat_open(
+    open: &dyn Fn(u32) -> io::Result<File>,
+    recall_on_open: bool,
+    policy: &WalkState,
+) -> io::Result<(File, Stat)> {
     let mut notes = Vec::new();
     let (f, access) = open_meta(open, policy, &mut notes)?;
     let (mut st, basic, recorded) = stat_basic(&f, recall_on_open)?;
@@ -855,11 +880,66 @@ fn stat_full(
     } else if with_sd {
         st.xattrs.incomplete = true;
     }
-    let wof = st.kind == Kind::FilterFile(IO_REPARSE_TAG_WOF);
-    notes.extend(handle_stream_notes(&f, wof, ""));
     st.win = win;
     st.notes = notes;
-    Ok(st)
+    Ok((f, st))
+}
+
+/// A directory above a root, held open by the handle its metadata was read from.
+#[derive(Debug)]
+pub struct Pinned(File);
+
+/// Opens with the right to pass through the directory, or without it where that is denied. A
+/// process with the usual bypass of traverse checks can still open names below.
+fn with_traverse(open: impl Fn(u32) -> io::Result<File>, access: u32) -> io::Result<File> {
+    match open(access | FILE_TRAVERSE) {
+        Err(e) if is_os_error(&e, ERROR_ACCESS_DENIED) => open(access),
+        opened => opened,
+    }
+}
+
+/// Opens the root directory of a drive (for a `subst` drive, the directory it stands for).
+/// `None` if it is no plain directory.
+///
+/// Its stat has the mode and the times only, as stock restic records a volume root. The rest
+/// belongs to the volume: with its attributes, a folder restored in its place would be hidden
+/// and a system folder.
+pub fn pin_top(path: &Path) -> io::Result<Option<(Pinned, Stat)>> {
+    check_shadow_ancestors(path)?;
+    let f = with_traverse(
+        |access| path_open(path, access, FILE_FLAG_OPEN_NO_RECALL),
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    )?;
+    let (mut st, basic, _) = stat_basic(&f, false)?;
+    if st.kind != Kind::Dir {
+        return Ok(None);
+    }
+    st.mtime = filetime_to_system_time(basic.LastWriteTime);
+    st.ctime = filetime_to_system_time(basic.ChangeTime);
+    Ok(Some((Pinned(f), st)))
+}
+
+/// Opens the directory `name` in `parent` and reads its metadata from that same handle.
+/// `None` if it is a link, an entry only partly present, or no directory. Where an open is
+/// repeated with less access, the object that open found is judged from the start.
+///
+/// The name comes from a configured path, so it is matched as Win32 matches one.
+pub fn pin_at(
+    parent: &Pinned,
+    name: &OsStr,
+    policy: &WalkState,
+) -> io::Result<Option<(Pinned, Stat)>> {
+    let open = |access| {
+        open_relative_as(
+            &parent.0,
+            name,
+            access,
+            FILE_OPEN_NO_RECALL,
+            OBJ_CASE_INSENSITIVE,
+        )
+    };
+    let (f, st) = stat_open(&|access| with_traverse(open, access), false, policy)?;
+    Ok((st.kind == Kind::Dir).then_some((Pinned(f), st)))
 }
 
 /// The enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for a path's final component, read

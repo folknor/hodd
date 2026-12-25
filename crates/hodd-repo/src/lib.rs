@@ -85,7 +85,7 @@ pub use crate::{
     backend::{
         BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, RANGE_PAST_END,
         ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend,
-        check_at_most, existing_file_conflict, range_past_end,
+        check_at_most, existing_file_conflict, range_past_end, stored_name,
     },
     blob::{BlobType, DataId, packer::ArchiveCancellation, tree::TreeId},
     commands::{

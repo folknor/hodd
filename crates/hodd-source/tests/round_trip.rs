@@ -164,6 +164,10 @@ impl Fixture {
         let mut nodes = BTreeMap::new();
         for entry in self.source()?.entries() {
             let entry = entry.map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            // Other tests change the directories above the root meanwhile.
+            if !entry.path.starts_with(&source.roots()[0]) {
+                continue;
+            }
             let path = entry.path.to_str().context("non-Unicode path")?;
             let stored = repo.node_from_snapshot_and_path(&snapshot, path)?;
             // The archive adds only what the content and the children are.
@@ -326,7 +330,8 @@ fn a_later_backup_opens_exactly_the_changed_files() -> anyhow::Result<()> {
 
     let second = fixture.back_up(Some(&first.snapshot))?;
     assert!(second.opened.is_empty(), "{:?}", second.opened);
-    assert_eq!(second.snapshot.tree, first.snapshot.tree);
+    let subtree = |run: &Backup| run.nodes[Path::new("")].subtree;
+    assert_eq!(subtree(&second), subtree(&first));
     let summary = second.snapshot.summary.as_ref().context("summary")?;
     let counts = (summary.files_new, summary.files_changed);
     assert_eq!((counts, summary.files_unmodified), ((0, 0), 5));

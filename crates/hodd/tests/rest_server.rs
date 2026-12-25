@@ -504,12 +504,32 @@ globs = ["**/excluded.txt"]
         );
         assert_index_layout(&restic, chunks)?;
 
-        // The exact ID exercises the synthetic ancestors used by an operator's full restore.
+        // An operator's full restore brings the directories above the roots too.
         let target = d.join("restore");
         restic.run(&["restore", id, "--sparse", "--target", utf8_path(&target)?])?;
         let restored_parent = target.join(d.strip_prefix("/")?);
         let restored_data = restored_parent.join("data");
         assert_restored_entry(&data, &restored_data)?;
+        for above in directories_above(&data) {
+            // Other tests change some of these meanwhile, so the snapshot is what to compare
+            // with. That it holds what is on disk is tested beside stock restic's own backup.
+            let node = directory_node(&restic, id, above)?;
+            let found = fs::metadata(target.join(above.strip_prefix("/")?))?;
+            let mode = node["mode"].as_u64().context("mode")?;
+            assert_eq!(u64::from(found.mode() & 0o777), mode & 0o777, "{node}");
+            let time: hodd_repo::jiff::Timestamp = serde_json::from_value(node["mtime"].clone())?;
+            assert_eq!(
+                (found.mtime(), found.mtime_nsec()),
+                (time.as_second(), i64::from(time.subsec_nanosecond())),
+                "{node}"
+            );
+            // Restic can give a directory away only as root.
+            if unprivileged() {
+                assert_eq!(found.uid(), fs::metadata(d)?.uid(), "{node}");
+            } else {
+                assert_eq!(node["uid"], found.uid(), "{node}");
+            }
+        }
         assert_restored_entry(
             &d.join("file-root.txt"),
             &restored_parent.join("file-root.txt"),
@@ -542,6 +562,29 @@ globs = ["**/excluded.txt"]
         let tree = json_output(&restic, &["cat", "tree", &tree_ref])?;
         assert_eq!(names(&tree)?, expected);
         Ok(())
+    }
+
+    /// The directories above `path` that a snapshot has nodes for.
+    fn directories_above(path: &Path) -> impl Iterator<Item = &Path> {
+        path.ancestors().skip(1).filter(|p| p.parent().is_some())
+    }
+
+    /// The snapshot's node of the directory `path`.
+    fn directory_node(restic: &Restic, id: &str, path: &Path) -> Result<Value> {
+        let parent = path.parent().context("parent")?;
+        let tree = json_output(
+            restic,
+            &["cat", "tree", &format!("{id}:{}", parent.display())],
+        )?;
+        let name = path.file_name().and_then(|n| n.to_str()).context("name")?;
+        Ok(tree_node(&tree, name)?.clone())
+    }
+
+    /// Whether the tests run without root's rights to change owners.
+    #[allow(unsafe_code)]
+    fn unprivileged() -> bool {
+        // SAFETY: the function has no arguments or preconditions.
+        unsafe { libc::geteuid() != 0 }
     }
 
     /// Restic would encode every tree of the snapshot to the bytes hodd wrote, so `rewrite`
@@ -601,6 +644,22 @@ globs = ["**/excluded.txt"]
         assert_eq!(null(&id)?["type"], "chardev");
         assert_eq!(null(&id)?["device"], device.metadata()?.rdev());
         assert_eq!(null(&id)?, null(&stock_id)?);
+
+        for above in directories_above(&data) {
+            let found = fs::metadata(above)?;
+            let mut ours = directory_node(&restic, &id, above)?;
+            let mut stock = directory_node(&restic, &stock_id, above)?;
+            assert_eq!(ours["inode"], found.ino(), "{ours}");
+            assert_eq!(ours["uid"], found.uid(), "{ours}");
+            for node in [&mut ours, &mut stock] {
+                let node = node.as_object_mut().context("node")?;
+                // Other tests create directories in some of these between the two backups.
+                for changing in ["mtime", "atime", "ctime", "links", "subtree"] {
+                    _ = node.remove(changing);
+                }
+            }
+            assert_eq!(ours, stock, "{}", above.display());
+        }
 
         let mut kinds = std::collections::BTreeSet::new();
         let mut dirs = vec![data];
@@ -1105,17 +1164,19 @@ vss = "off"
                 )
                 .expect("valid JSON"),
             );
-            vec![
-                Ok(entry(root.clone(), NodeType::Dir, 0x8000_01ed, None)),
-                Ok(entry(
+            let above = root.parent().expect("the root is below another directory");
+            let mut entries = ReadSourceEntry::synthesised_directories(above);
+            entries.extend([
+                entry(root.clone(), NodeType::Dir, 0x8000_01ed, None),
+                entry(
                     root.join("ordinary"),
                     NodeType::File,
                     0o640,
                     Some(b"content"),
-                )),
-                Ok(placeholder),
-            ]
-            .into_iter()
+                ),
+                placeholder,
+            ]);
+            entries.into_iter().map(Ok).collect::<Vec<_>>().into_iter()
         }
     }
 

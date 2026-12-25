@@ -9,7 +9,6 @@ use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
 use hodd_repo::backends::LocalBackend;
-use hodd_repo::repofile::{Metadata, Node, NodeType};
 use hodd_repo::{
     BackupDiagnostics, BackupOptions, Credentials, ErrorKind, FileType, IndexLengthMismatch,
     ReadSource, ReadSourceEntry, ReadSourceError, Repository, RepositoryOptions, RusticError,
@@ -209,12 +208,8 @@ impl ReadSource for Source {
 
     fn entries(&self) -> Self::Iter {
         let [root] = &self.root;
-        let name = root.file_name().unwrap_or_default();
-        let mut entries = vec![Ok(ReadSourceEntry {
-            path: root.clone(),
-            node: Node::new_node(name, NodeType::Dir, Metadata::default()),
-            open: None,
-        })];
+        let directories = ReadSourceEntry::synthesised_directories(root);
+        let mut entries: Vec<_> = directories.into_iter().map(Ok).collect();
         if self.partial {
             entries.push(Err(ReadSourceError {
                 path: root.join("locked"),

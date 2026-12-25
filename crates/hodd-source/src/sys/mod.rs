@@ -7,6 +7,11 @@
 //! the parent was validated. Path-based calls are used for roots and where the resolver
 //! moves to another volume (a crossed mount in a shadow copy); a path-opened directory is
 //! still checked against the file id its stat saw, where there was a stat.
+//!
+//! The directories above a root are not walked, only recorded. Each is opened once, as a
+//! [`Pinned`] handle from which its metadata is read and the next one is opened, so a
+//! directory replaced meanwhile cannot lend its metadata to another. That handle needs no
+//! right to list the directory: many can be passed through and not listed.
 
 use std::ffi::OsString;
 use std::io;
@@ -23,8 +28,8 @@ use crate::winattrs::WindowsAttributes;
 mod windows;
 #[cfg(windows)]
 pub use self::windows::{
-    Dir, WalkState, entry_name, identity_chain, open, open_at, open_dir, open_dir_at,
-    path_identity, read_dir, stat, stat_at, stream_notes,
+    Dir, Pinned, WalkState, entry_name, identity_chain, open, open_at, open_dir, open_dir_at,
+    path_identity, pin_at, pin_top, read_dir, stat, stat_at, stream_notes,
 };
 
 #[cfg(not(windows))]
@@ -33,8 +38,8 @@ mod owners;
 mod unix;
 #[cfg(not(windows))]
 pub use self::unix::{
-    Dir, WalkState, identity_chain, open, open_at, open_dir, open_dir_at, read_dir, stat, stat_at,
-    stream_notes,
+    Dir, Pinned, WalkState, identity_chain, open, open_at, open_dir, open_dir_at, pin_at, pin_top,
+    read_dir, stat, stat_at, stream_notes,
 };
 
 /// Identity of a file: volume serial / device and file id / inode.

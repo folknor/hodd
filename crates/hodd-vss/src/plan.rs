@@ -18,6 +18,50 @@ pub(crate) struct SourceRoot {
     pub file_id: [u8; 16],
 }
 
+/// The drive roots that two discoveries, one before and one after that of the source roots,
+/// found to be the same directory, and a warning for each drive where they did not. A letter
+/// moved in between would put another volume's directories above a root.
+#[cfg(any(windows, test))]
+pub(crate) fn stable_drives<E: std::fmt::Display>(
+    before: Vec<(ParsedPath, Result<SourceRoot, E>)>,
+    mut again: impl FnMut(&ParsedPath) -> Result<SourceRoot, E>,
+) -> (Vec<SourceRoot>, Vec<String>) {
+    let mut drives = Vec::new();
+    let mut warnings = Vec::new();
+    for (path, found) in before {
+        let why = match (found, again(&path)) {
+            (Ok(a), Ok(b)) if a.same_place(&b) => {
+                drives.push(b);
+                continue;
+            }
+            (Ok(_), Ok(_)) => "it changed while the backup roots were looked up".to_owned(),
+            (Err(e), _) | (_, Err(e)) => e.to_string(),
+        };
+        warnings.push(drive_warning(&path, &why));
+    }
+    (drives, warnings)
+}
+
+/// The status warning for a drive whose directories above the roots will not be read.
+#[cfg(any(windows, test))]
+pub(crate) fn drive_warning(path: &ParsedPath, why: &str) -> String {
+    format!(
+        "directories above the backup roots on {} are recorded without their metadata: {why}",
+        String::from_utf16_lossy(&path.drive_root())
+    )
+}
+
+#[cfg(any(windows, test))]
+impl SourceRoot {
+    fn same_place(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.file_id != other.file_id {
+            return false;
+        }
+        crate::path::wide_eq_ascii_ci(&self.volume, &other.volume) && self.rel == other.rel
+    }
+}
+
 /// The mount folders of one volume, as enumerated.
 pub(crate) struct MountFolders<E> {
     /// Normalized volume-relative components.
@@ -96,12 +140,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    fn volume_index(&mut self, name: &[u16]) -> usize {
-        if let Some(i) = self
-            .volumes
+    /// The index of the planned volume `name`, if it is part of the plan.
+    pub(crate) fn captured(&self, name: &[u16]) -> Option<usize> {
+        self.volumes
             .iter()
             .position(|v| crate::path::wide_eq_ascii_ci(&v.name, name))
-        {
+    }
+
+    fn volume_index(&mut self, name: &[u16]) -> usize {
+        if let Some(i) = self.captured(name) {
             return i;
         }
         self.volumes.push(PlannedVolume {
@@ -317,7 +364,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn source_root(original: &str, volume: &str, rel: &str) -> SourceRoot {
+    pub(crate) fn source_root(original: &str, volume: &str, rel: &str) -> SourceRoot {
         SourceRoot {
             original: parse(&w(original)).expect("test root parses"),
             volume: w(volume),
@@ -339,6 +386,46 @@ pub(crate) mod tests {
     const V1: &str = r"\\?\Volume{1}\";
     const V2: &str = r"\\?\Volume{2}\";
     const V3: &str = r"\\?\Volume{3}\";
+
+    /// Only a drive found twice in the same place is used. The others cost a warning each,
+    /// never the backup.
+    #[test]
+    fn a_drive_that_moves_or_fails_during_discovery_is_dropped() {
+        let drive = |letter: char| parse(&w(&format!(r"{letter}:\"))).expect("drive root");
+        let at = |letter: char, volume: &str, rel: &str| -> Result<SourceRoot, String> {
+            Ok(source_root(&format!(r"{letter}:\"), volume, rel))
+        };
+        let before = vec![
+            (drive('C'), at('C', V1, "")),
+            (drive('D'), at('D', V1, "")),
+            (drive('E'), at('E', V1, "Sub")),
+            (drive('F'), Err("gone before".to_owned())),
+            (drive('G'), at('G', V1, "")),
+        ];
+        let (drives, warnings) = stable_drives(before, |path| {
+            match u8::try_from(path.drive()).map(char::from) {
+                Ok('C') => at('C', V1, ""),
+                Ok('D') => at('D', V2, ""),
+                Ok('E') => at('E', V1, "Other"),
+                Ok('F') => at('F', V1, ""),
+                _ => Err("gone after".to_owned()),
+            }
+        });
+        let kept: Vec<_> = drives.iter().map(|d| d.original.drive()).collect();
+        assert_eq!(kept, [u16::from(b'C')]);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for (warning, (drive, why)) in warnings.iter().zip([
+            (r"D:\", "it changed"),
+            (r"E:\", "it changed"),
+            (r"F:\", "gone before"),
+            (r"G:\", "gone after"),
+        ]) {
+            assert!(
+                warning.contains(drive) && warning.contains(why),
+                "{warning}"
+            );
+        }
+    }
 
     #[test]
     fn dedup_and_scope_filter() {

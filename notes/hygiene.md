@@ -35,7 +35,8 @@ per-run sink. Thread one through those paths before linting them. The standalone
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 
-Residue: run the updated lifecycle, server smoke and E2E scripts on Windows. The lifecycle
+Residue: run all steps of `ps/server-smoke.ps1` on Windows. CI passes the lifecycle and E2E
+scripts, but runs the smoke only with `-FixtureOnly` (small backup and restore). The lifecycle
 assertions now read the named `exit_codes` from `check-config --json`. Each scheduler script
 names the Windows task results locally so `ps/` can still ship on its own.
 (supervisor, operator, tooling)

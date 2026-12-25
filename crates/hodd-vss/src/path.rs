@@ -106,6 +106,15 @@ impl ParsedPath {
         out
     }
 
+    /// The root of this path's drive.
+    #[cfg(windows)]
+    pub(crate) fn drive_path(&self) -> Self {
+        Self {
+            drive: self.drive,
+            components: Vec::new(),
+        }
+    }
+
     /// `X:\`, for `GetDriveTypeW`.
     pub fn drive_root(&self) -> Vec<u16> {
         vec![self.drive, COLON, BACKSLASH]
@@ -520,6 +529,17 @@ struct RootEntry {
     rel: Vec<Vec<u16>>,
 }
 
+/// The directory a drive letter named at discovery. `rel` is empty for an ordinary drive and
+/// the substituted directory for a `subst` drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+struct DriveEntry {
+    drive: u16,
+    volume: usize,
+    rel: Vec<Vec<u16>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -543,6 +563,10 @@ struct VolumeEntry {
 /// not a root lies on it. [`ShadowMap::validate`] checks structure only. That the devices
 /// belong to one verified snapshot set is the word of the requester that built the map.
 ///
+/// Drives are listed apart from the roots, for the directories above a root. A root reached
+/// through a junction is read somewhere else entirely, so the parents of its read path are not
+/// the parents of its name. [`ShadowMap::drive`] says where to look those up instead.
+///
 /// With the `serde` feature the map can be serialised and handed to another process.
 /// Deserialisation runs [`ShadowMap::validate`] and refuses an inconsistent map, since
 /// [`ShadowMap::root`] indexes its tables and would panic on one.
@@ -551,6 +575,7 @@ struct VolumeEntry {
 #[cfg_attr(feature = "serde", serde(try_from = "UncheckedShadowMap"))]
 pub struct ShadowMap {
     roots: Vec<RootEntry>,
+    drives: Vec<DriveEntry>,
     volumes: Vec<VolumeEntry>,
 }
 
@@ -560,6 +585,7 @@ pub struct ShadowMap {
 #[serde(deny_unknown_fields)]
 struct UncheckedShadowMap {
     roots: Vec<RootEntry>,
+    drives: Vec<DriveEntry>,
     volumes: Vec<VolumeEntry>,
 }
 
@@ -570,6 +596,7 @@ impl TryFrom<UncheckedShadowMap> for ShadowMap {
     fn try_from(raw: UncheckedShadowMap) -> Result<Self, String> {
         let map = ShadowMap {
             roots: raw.roots,
+            drives: raw.drives,
             volumes: raw.volumes,
         };
         map.validate()?;
@@ -579,10 +606,12 @@ impl TryFrom<UncheckedShadowMap> for ShadowMap {
 
 impl ShadowMap {
     /// Builds the map from a plan; `device(i)` gives the shadow device of planned volume `i`
-    /// (with one trailing `\`).
+    /// (with one trailing `\`). `drives` are discovered drive roots. One whose volume was
+    /// not captured is left out.
     #[cfg(any(windows, test))]
     pub(crate) fn from_plan(
         plan: &crate::plan::Plan,
+        drives: &[crate::plan::SourceRoot],
         mut device: impl FnMut(usize) -> Vec<u16>,
     ) -> Self {
         let volumes = plan
@@ -604,7 +633,21 @@ impl ShadowMap {
                 rel: r.rel.clone(),
             })
             .collect();
-        ShadowMap { roots, volumes }
+        let drives = drives
+            .iter()
+            .filter_map(|d| {
+                Some(DriveEntry {
+                    drive: d.original.drive(),
+                    volume: plan.captured(&d.volume)?,
+                    rel: d.rel.clone(),
+                })
+            })
+            .collect();
+        ShadowMap {
+            roots,
+            drives,
+            volumes,
+        }
     }
 
     /// Checks the internal consistency a map built by this crate always has: every volume
@@ -629,6 +672,20 @@ impl ShadowMap {
                 .any(|o| o.drive == r.drive && o.original == r.original)
             {
                 return Err(format!("root {i}: listed twice"));
+            }
+        }
+        for (i, d) in self.drives.iter().enumerate() {
+            if d.volume >= n {
+                return Err(format!("drive {i}: volume index {} out of range", d.volume));
+            }
+            if !(u16::from(b'A')..=u16::from(b'Z')).contains(&d.drive) {
+                return Err(format!("drive {i}: not an upper-case letter"));
+            }
+            if !d.rel.iter().all(|c| is_map_component(c)) {
+                return Err(format!("drive {i}: invalid path component"));
+            }
+            if self.drives[..i].iter().any(|o| o.drive == d.drive) {
+                return Err(format!("drive {i}: listed twice"));
             }
         }
         for (i, v) in self.volumes.iter().enumerate() {
@@ -690,6 +747,24 @@ impl ShadowMap {
             .find(|r| r.drive == path.drive && r.original == path.components)?;
         let mut out = self.volumes[root.volume].device.clone();
         join_into(&mut out, &root.rel);
+        Some(out)
+    }
+
+    /// The shadow path of the directory that the drive of `path` names, to look up the
+    /// directories above a root by their own names. `None` if that volume was not captured or
+    /// the drive could not be tied to it.
+    ///
+    /// The drive letter was resolved at discovery, as the roots were, and what is read there
+    /// is the state of the snapshot. This relies on the drive mapping being stable during
+    /// discovery: a letter that changes and changes back between two lookups goes unseen. A
+    /// letter that changes afterwards makes no difference, since the roots' own data comes
+    /// from the volume found at discovery too.
+    #[must_use]
+    pub fn drive(&self, path: &[u16]) -> Option<Vec<u16>> {
+        let path = parse(path).ok()?;
+        let drive = self.drives.iter().find(|d| d.drive == path.drive)?;
+        let mut out = self.volumes[drive.volume].device.clone();
+        join_into(&mut out, &drive.rel);
         Some(out)
     }
 
@@ -851,7 +926,7 @@ pub(crate) fn mount_folder_components(volume: &[u16], path: &[u16]) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::tests::{FakeTopo, plan_for};
+    use crate::plan::tests::{FakeTopo, plan_for, source_root};
 
     pub(crate) fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -1069,8 +1144,53 @@ mod tests {
     }
 
     fn map(topo: &mut FakeTopo, roots: &[(&str, &str, &str)]) -> ShadowMap {
+        map_with_drives(topo, roots, &[])
+    }
+
+    fn map_with_drives(
+        topo: &mut FakeTopo,
+        roots: &[(&str, &str, &str)],
+        drives: &[(&str, &str, &str)],
+    ) -> ShadowMap {
         let plan = plan_for(topo, roots).expect("plan");
-        ShadowMap::from_plan(&plan, dev)
+        let drives: Vec<_> = drives
+            .iter()
+            .map(|(original, volume, rel)| source_root(original, volume, rel))
+            .collect();
+        ShadowMap::from_plan(&plan, &drives, dev)
+    }
+
+    #[test]
+    fn drives_lead_to_the_directory_they_named_at_discovery() {
+        let m = map_with_drives(
+            &mut FakeTopo::default(),
+            // `C:\p\jump` is a junction to the volume of D.
+            &[(r"C:\p\jump\job", V2, r"other\job"), (r"D:\x", V2, "x")],
+            &[
+                (r"C:\", V1, ""),
+                (r"D:\", &V2.to_ascii_uppercase(), ""),
+                (r"W:\", V2, r"Sub\Dir"),
+            ],
+        );
+        assert_eq!(m.validate(), Ok(()));
+        let drive = |p: &str| m.drive(&w(p)).map(|p| String::from_utf16_lossy(&p));
+        let device = String::from_utf16_lossy(&dev(0));
+        // The volume of C was not captured: the root's data is elsewhere.
+        assert_eq!(drive(r"C:\"), None);
+        assert_eq!(drive(r"D:\"), Some(device.clone()));
+        assert_eq!(drive(r"d:\x"), Some(device.clone()));
+        assert_eq!(drive(r"W:\"), Some(format!(r"{device}Sub\Dir")));
+        assert_eq!(drive(r"E:\"), None);
+
+        let rejects = |why: &str, damage: &dyn Fn(&mut ShadowMap)| {
+            let mut bad = m.clone();
+            damage(&mut bad);
+            assert!(bad.validate().is_err(), "{why}");
+        };
+        rejects("volume index", &|m| m.drives[0].volume = 99);
+        rejects("drive case", &|m| m.drives[0].drive = u16::from(b'd'));
+        rejects("component", &|m| m.drives[1].rel.push(w("..")));
+        rejects("listed twice", &|m| m.drives.push(m.drives[0].clone()));
     }
 
     #[test]
@@ -1240,10 +1360,10 @@ mod tests {
     fn serde_is_strict_at_every_level() -> Result<(), serde_json::Error> {
         let mut topo = FakeTopo::default();
         topo.mount(V1, r"Data\m1\", V2);
-        let m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+        let m = map_with_drives(&mut topo, &[(r"C:\Data", V1, "Data")], &[(r"C:\", V1, "")]);
         let value = serde_json::to_value(&m)?;
         assert_eq!(serde_json::from_value::<ShadowMap>(value.clone())?, m);
-        for at in ["", "/roots/0", "/volumes/0"] {
+        for at in ["", "/roots/0", "/drives/0", "/volumes/0"] {
             let mut extra = value.clone();
             if let Some(object) = extra.pointer_mut(at).and_then(|v| v.as_object_mut()) {
                 object.insert("unknown".into(), serde_json::Value::Bool(true));

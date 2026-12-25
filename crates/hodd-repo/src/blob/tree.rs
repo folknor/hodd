@@ -422,6 +422,13 @@ pub(crate) fn comp_to_osstr(p: Component<'_>) -> TreeResult<Option<Cow<'_, OsStr
     Ok(s)
 }
 
+/// The node names under which a path is stored, outermost first. A Windows drive is stored
+/// under its letter. The root directory, `.` and `..` have no name.
+pub(crate) fn stored_names(path: &Path) -> impl Iterator<Item = Cow<'_, OsStr>> {
+    path.components()
+        .filter_map(|component| comp_to_osstr(component).ok().flatten())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

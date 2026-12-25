@@ -35,9 +35,170 @@ impl Resolver for PrefixResolver {
         Some(self.to.join(rel))
     }
 
+    /// Only known if everything is mapped, like a drive whose volume was not captured.
+    fn top(&self, original: &Path) -> Option<PathBuf> {
+        self.root(original)
+    }
+
     fn mounted_volume(&self, _: &Path) -> Option<PathBuf> {
         None
     }
+}
+
+/// The entries at and below `root`, without the directories above it.
+fn within<O>(
+    entries: Vec<hodd_repo::ReadSourceEntry<O>>,
+    root: &Path,
+) -> Vec<hodd_repo::ReadSourceEntry<O>> {
+    let mut entries = entries;
+    entries.retain(|entry| entry.path.starts_with(root));
+    entries
+}
+
+/// What is recorded of a directory above a root depends on its own path only: not on which
+/// root comes first, how that root is reached or whether it can be read.
+#[test]
+fn directories_above_roots_are_recorded_by_their_own_path() -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fix = hodd_test_fixture::TestDir::new()?;
+    let p = fix.path().join("p");
+    // Everything below `jump` is really in `other`, and has metadata there.
+    fs::create_dir_all(fix.path().join("other/sub"))?;
+    for name in ["other/sub/x", "other/sub/y"] {
+        fs::write(fix.path().join(name), b"")?;
+    }
+    fs::create_dir_all(p.join("zone"))?;
+    fs::write(p.join("zone/z"), b"")?;
+    fs::write(p.join("a"), b"")?;
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o2751))?;
+    std::os::unix::fs::symlink("../other", p.join("jump"))?;
+
+    // (roots, entries, the first directory of each made-up stretch)
+    let cases: [(&[&str], &[&str], &[&str]); 7] = [
+        (&["/p/zone/z"], &["/p", "/p/zone", "/p/zone/z"], &[]),
+        (
+            &["/p/jump/sub/x", "/p/jump/sub/y", "/p/zone/z"],
+            &[
+                "/p",
+                "/p/jump",
+                "/p/jump/sub",
+                "/p/jump/sub/x",
+                "/p/jump/sub/y",
+                "/p/zone",
+                "/p/zone/z",
+            ],
+            &["/p/jump"],
+        ),
+        // The linked root fails, first or last, and so does one of two below the link.
+        (
+            &["/p/jump/sub/gone", "/p/zone/z"],
+            &["/p", "/p/zone", "/p/zone/z"],
+            &[],
+        ),
+        (
+            &["/p/jump/sub/gone", "/p/jump/sub/y"],
+            &["/p", "/p/jump", "/p/jump/sub", "/p/jump/sub/y"],
+            &["/p/jump"],
+        ),
+        (
+            &["/p/jump/sub/x", "/p/zone/gone"],
+            &["/p", "/p/jump", "/p/jump/sub", "/p/jump/sub/x"],
+            &["/p/jump"],
+        ),
+        (
+            &["/p/a", "/other/sub"],
+            &[
+                "/other",
+                "/other/sub",
+                "/other/sub/x",
+                "/other/sub/y",
+                "/p",
+                "/p/a",
+            ],
+            &[],
+        ),
+        (&["/p/gone", "/p/zone/gone"], &[], &[]),
+    ];
+    for (roots, expected, made_up) in cases {
+        let (notes, sink) = notes();
+        let source = ShadowSource::new(
+            parse_roots(roots)?,
+            PrefixResolver::new("/", fix.path()),
+            ExcludeSet::compile(&ExcludeRules::default())?.0,
+            sink,
+        );
+        let entries: Vec<_> = source.entries().filter_map(Result::ok).collect();
+        let paths: Vec<_> = entries.iter().filter_map(|e| e.path.to_str()).collect();
+        assert_eq!(paths, expected, "{roots:?}");
+        for entry in &entries {
+            let path = fix.path().join(entry.path.strip_prefix("/")?);
+            let meta = &entry.node.meta;
+            if entry.node.is_dir() && entry.path.starts_with("/p/jump") {
+                // It must not look read, whatever is found there through the link.
+                assert_eq!((meta.inode, meta.mtime), (0, None), "{entry:?}");
+                assert_eq!(meta.mode, Some(0o755));
+            } else {
+                let found = path.metadata()?;
+                assert_eq!(meta.inode, found.ino(), "{entry:?}");
+                assert_eq!((meta.uid, meta.gid), (Some(found.uid()), Some(found.gid())));
+                let mtime = meta.mtime.map(hodd_repo::jiff::Timestamp::as_second);
+                assert_eq!(mtime, Some(found.mtime()));
+            }
+            if entry.path == Path::new("/p") {
+                // Go's bits for a directory and for setgid above the permissions.
+                assert_eq!(meta.mode, Some((1 << 31) | (1 << 22) | 0o751));
+            }
+        }
+        let made_up: Vec<_> = made_up
+            .iter()
+            .map(|path| (WalkNoteKind::ParentSynthesised, Some(PathBuf::from(path))))
+            .collect();
+        assert_eq!(notes.kinds_and_paths(), made_up, "{roots:?}");
+    }
+    Ok(())
+}
+
+/// A directory above a root that cannot be looked up costs a warning, not the root.
+#[test]
+fn an_unreadable_directory_above_a_root_is_a_warning() -> anyhow::Result<()> {
+    /// Reads the roots from one place and what is above them from another.
+    #[derive(Debug)]
+    struct Split(PathBuf, PathBuf);
+
+    impl Resolver for Split {
+        fn root(&self, original: &Path) -> Option<PathBuf> {
+            Some(self.0.join(original.strip_prefix("/").ok()?))
+        }
+        fn top(&self, _: &Path) -> Option<PathBuf> {
+            Some(self.1.clone())
+        }
+        fn mounted_volume(&self, _: &Path) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let fix = hodd_test_fixture::TestDir::new()?;
+    let (data, above) = (fix.path().join("data"), fix.path().join("above"));
+    fs::create_dir_all(data.join("a/b/c"))?;
+    fs::create_dir_all(above.join("a"))?;
+    let (notes, sink) = notes();
+    let source = ShadowSource::new(
+        parse_roots(&["/a/b/c"])?,
+        Split(data, above),
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
+        sink,
+    );
+    let entries = ok(source.entries().collect::<Result<Vec<_>, _>>())?;
+    let read: Vec<_> = entries.iter().map(|e| e.node.meta.inode != 0).collect();
+    assert_eq!(read, [true, false, true]);
+    assert_eq!(
+        notes.kinds_and_paths(),
+        [(WalkNoteKind::ParentNotRead, Some("/a/b".into()))]
+    );
+    assert!(!WalkNoteKind::ParentNotRead.log_only());
+    assert!(WalkNoteKind::ParentSynthesised.log_only());
+    Ok(())
 }
 
 #[derive(Default)]
@@ -135,6 +296,7 @@ fn walk_order_and_excludes() -> anyhow::Result<()> {
         .map(|e| e.map(|e| (e.path.display().to_string(), e.node.node_type.to_string())))
         .collect::<Result<Vec<(String, String)>, _>>())?;
     let expect: Vec<(String, String)> = [
+        ("/orig", "dir"),
         ("/orig/data", "dir"),
         ("/orig/data/A.txt", "file"),
         ("/orig/data/a", "dir"),
@@ -157,6 +319,8 @@ fn walk_order_and_excludes() -> anyhow::Result<()> {
             excluded(WalkNoteKind::ExcludedByGlob, "/orig/data/skipme"),
             excluded(WalkNoteKind::ExcludedByMarker, "/orig/data/marked"),
             excluded(WalkNoteKind::ExcludedBySize, "/orig/data/b/big.bin"),
+            // The resolver knows nothing above `/orig`.
+            excluded(WalkNoteKind::ParentSynthesised, "/"),
         ]
     );
     Ok(())
@@ -272,7 +436,7 @@ fn source_entries_keep_original_labels_and_open_mapped_files() -> anyhow::Result
     );
 
     let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
-    let mut entries = entries.into_iter();
+    let mut entries = within(entries, Path::new("/orig/data")).into_iter();
     let root = entries
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing directory root"))?;
@@ -328,7 +492,7 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
         ExcludeSet::compile(&ExcludeRules::default())?.0,
         sink,
     );
-    let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
+    let entries = within(ok(src.entries().collect::<Result<Vec<_>, _>>())?, &root);
     let [root_entry, file_entry, link_entry] = entries.as_slice() else {
         anyhow::bail!("expected the root, the file and the link");
     };
@@ -396,7 +560,7 @@ fn a_file_capability_is_recorded_last() -> anyhow::Result<()> {
         ExcludeSet::compile(&ExcludeRules::default())?.0,
         notes().1,
     );
-    let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
+    let entries = within(ok(src.entries().collect::<Result<Vec<_>, _>>())?, &file);
     let [entry] = entries.as_slice() else {
         anyhow::bail!("expected one file");
     };

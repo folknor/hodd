@@ -50,10 +50,29 @@ pub(crate) fn create(
     warnings: Vec<String>,
     #[cfg(all(test, feature = "fault-injection"))] mut after_snapshot: AfterSnapshot<'_>,
 ) -> Result<(Session, Created), Error> {
+    // The drives' own directories, for the metadata of what lies above a root. Failing to
+    // find one only costs that metadata. The lookups do share the budget, so with little of
+    // it left they can still be what makes a later mandatory step run out.
+    let mut letters = Vec::new();
+    for root in roots {
+        let drive = root.drive_path();
+        if !letters.contains(&drive) {
+            letters.push(drive);
+        }
+    }
+    let before = letters
+        .into_iter()
+        .map(|drive| {
+            let found = volume::discover(&drive, &budget);
+            (drive, found)
+        })
+        .collect();
     let sources = roots
         .iter()
         .map(|root| volume::discover(root, &budget))
         .collect::<Result<Vec<_>, _>>()?;
+    let (drives, drive_warnings) =
+        plan::stable_drives(before, |drive| volume::discover(drive, &budget));
     let retried = retry::run(
         CREATE_RETRIES,
         || budget.remaining(),
@@ -68,6 +87,7 @@ pub(crate) fn create(
         || {
             attempt(
                 &sources,
+                &drives,
                 opts,
                 &budget,
                 #[cfg(all(test, feature = "fault-injection"))]
@@ -76,7 +96,9 @@ pub(crate) fn create(
         },
     )?;
     let (session, mut created) = retried.value;
-    created.warnings = warnings;
+    created
+        .warnings
+        .splice(0..0, warnings.into_iter().chain(drive_warnings));
     created.attempts = retried.attempts;
     created.prior_failures = retried.prior;
     Ok((session, created))
@@ -104,13 +126,14 @@ pub(crate) fn new_components(budget: &Budget) -> Result<IVssBackupComponents, Er
 
 fn attempt(
     sources: &[SourceRoot],
+    drives: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
     #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
 ) -> Result<(Session, Created), Error> {
     // An initialized requester has nothing to clean up yet beyond its release.
     let mut session = Session::new(new_components(budget)?);
-    let result = steps(&mut session, sources, opts, budget);
+    let result = steps(&mut session, sources, drives, opts, budget);
     #[cfg(all(test, feature = "fault-injection"))]
     let result = result.and_then(|created| {
         if let Some(inject) = after_snapshot {
@@ -152,6 +175,7 @@ fn apply_status(
 fn steps(
     session: &mut Session,
     sources: &[SourceRoot],
+    drives: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
 ) -> Result<Created, Error> {
@@ -296,7 +320,20 @@ fn steps(
             budget,
         )?;
     }
-    let map = ShadowMap::from_plan(&plan, |i| std::mem::take(&mut devices[i]));
+    // A drive must lead to the same directory in the shadow, like a root, but only its
+    // ancestors' metadata depends on it.
+    let mut warnings = Vec::new();
+    let mut verified = Vec::new();
+    for drive in drives {
+        let Some(volume) = plan.captured(&drive.volume) else {
+            continue;
+        };
+        match volume::verify_root(drive, &devices[volume], opts.below_partly_present(), budget) {
+            Ok(()) => verified.push(drive.clone()),
+            Err(e) => warnings.push(plan::drive_warning(&drive.original, &e.to_string())),
+        }
+    }
+    let map = ShadowMap::from_plan(&plan, &verified, |i| std::mem::take(&mut devices[i]));
 
     let unverified = crate::writer::warned_instances(&writer_warnings);
     // A failed phase leaves even writers first seen in the other phase unverified.
@@ -314,7 +351,7 @@ fn steps(
         inventory,
         writers,
         writer_warnings,
-        warnings: Vec::new(),
+        warnings,
         attempts: 1,
         prior_failures: Vec::new(),
     })

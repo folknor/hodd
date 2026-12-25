@@ -24,17 +24,12 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
-## VER-228 - Four corrected tests await a Windows run
+## VER-230 - A log delivery test fails now and then
 
-Windows run 51694045963 tested 443cdf4. No later changes have run on Windows, including the
-fixes in fca763c for these four failures. Start the Windows workflow by hand to verify them.
-
-- `deduplicating_against_a_wrong_index_length_is_reported`
-- `a_later_backup_opens_exactly_the_changed_files`
-- `alternate_data_streams_are_reported_at_the_object_that_has_them`
-- `volume_mounts_are_crossed_by_target_and_junctions_are_not`
-
-(swarm work on Windows tests)
+`a_revoked_relay_wakes_and_adds_nothing` in `crates/hodd/src/logging/delivery.rs` failed once in a full `brokkr check`
+and in 1 of 50 runs by itself: stderr had `dropped 1` where `relay 1` was expected. It relays right after the setup, and
+the limit is 16 bytes. Most likely the stderr writer had not yet taken `first` from its queue, so the relayed line did not
+fit (inferred). Waiting for `first` on stderr before the relay should settle it. (spar work on ancestor metadata)
 
 ## VER-227 - A maintenance test runs close to the test time limit
 
@@ -50,10 +45,15 @@ repositories, would give it room. (swarm work on maintenance guards)
 Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
 devices have no test with a real node. (swarm work on interop coverage)
 
-## VER-223 - The full restore test asserts nothing about the synthesised ancestors
+## VER-229 - The metadata of directories above a root is unproven on Windows
 
-`restic_reads_what_hodd_wrote` restores the whole snapshot for the sake of the synthetic directories above the backup
-root, but checks nothing about their restored mode, owner or time. (swarm work on ancestor metadata, scout)
+The code that reads them there, `pin_top` and `pin_at` in `sys/windows.rs` and the drive lookup in the VSS requester,
+has only been linted. `walk_windows.rs` has tests for live reads: an ordinary parent, a parent behind a junction, and an
+empty `subst` drive as a root. They have not run. Not covered by any Windows test: the lookup through a shadow copy, a
+`subst` drive under VSS, a volume with several GUID names, a drive letter moved during discovery (tested with made-up
+lookups on Linux), a parent in a partly present cloud directory, one that denies `FILE_TRAVERSE`, and what stock restic
+restores for the drive's folder. The Windows e2e compares nodes with stock restic only from the root down.
+(spar work on ancestor metadata)
 
 ## VER-222 - The journal retry of a closing console is untested
 
@@ -213,12 +213,6 @@ of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, 
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
 
-## VER-013 - Which files a later Windows backup opens is unproven
-
-In Windows run 51694045963 a scheduled backup over VSS reused all five files from the previous
-backup and added no bytes. The exact set of files opened still awaits a passing run of the
-corrected test in `crates/hodd-source/tests/round_trip.rs`. (repo-pipeline)
-
 ## VER-039 - Multi-root walk order on Windows is unproven
 
 A Windows-only unit test now sorts roots whose native component order differs from raw string
@@ -250,9 +244,9 @@ unit tests. (vss, binary-control)
 ## VER-030 - Windows walker coverage gaps
 
 `crates/hodd-source/tests/walk_windows.rs` now walks real NTFS trees (links, junctions, hard
-links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). Run 51465912829 passed the
-non-ignored cases at b47c179, before the volume mount cases existed. The junction
-and volume mount test failed in run 51694045963. Still uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
+links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). All but
+`shadow_walk_crosses_two_volume_mounts`, which needs a mount fixture, pass in Windows CI. Still
+uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
 volume mount traversal and alias detection, and legacy FAT ids. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers

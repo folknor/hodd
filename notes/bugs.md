@@ -50,8 +50,8 @@ of the status write, storage)
 ## BUG-057 - Mount planning and crossing need more Windows coverage
 
 The walker looks up a captured volume by mount target so a rename between planning and the
-snapshot no longer loses it. Windows refuses to create a junction with `mklink /j` when the
-target volume is absent. The junction and volume mount test still needs to pass. On a host with a mount fixture: a mount below a folder renamed after planning, two
+snapshot no longer loses it. The junction and volume mount test passes in Windows CI. What remains
+needs a host with a mount fixture: a mount below a folder renamed after planning, two
 sibling mounts of one volume, and a mount back to the volume of the root, whose warning must name
 the root. (vss-tooling)
 

@@ -55,7 +55,20 @@ fn roots(paths: &[PathBuf]) -> anyhow::Result<Roots> {
     Ok(Roots::parse(&labels)?)
 }
 
+/// The entries at and below the roots, and every note.
 fn collect<R: Resolver>(
+    roots: Roots,
+    resolver: R,
+    rules: &ExcludeRules,
+) -> anyhow::Result<(Vec<Entry>, Arc<Notes>)> {
+    let selected = roots.as_paths().to_vec();
+    let (mut entries, notes) = collect_all(roots, resolver, rules)?;
+    entries.retain(|entry| selected.iter().any(|r| entry.path.starts_with(r)));
+    Ok((entries, notes))
+}
+
+/// [`collect`] with the directories above the roots.
+fn collect_all<R: Resolver>(
     roots: Roots,
     resolver: R,
     rules: &ExcludeRules,
@@ -764,9 +777,126 @@ impl Resolver for Mounted {
         LiveResolver.root(original)
     }
 
+    fn top(&self, original: &Path) -> Option<PathBuf> {
+        LiveResolver.top(original)
+    }
+
     fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
         (target == Path::new(MOUNTED)).then(|| self.0.clone())
     }
+}
+
+/// A drive letter that stands for a directory, until dropped.
+struct Subst(String);
+
+impl Subst {
+    fn new(dir: &Path) -> anyhow::Result<Self> {
+        for letter in ('G'..='Z').rev() {
+            let drive = format!("{letter}:");
+            if Path::new(&format!(r"{drive}\")).exists() {
+                continue;
+            }
+            let output = Command::new("subst.exe").arg(&drive).arg(dir).output()?;
+            if output.status.success() {
+                return Ok(Self(drive));
+            }
+        }
+        anyhow::bail!("no drive letter for subst")
+    }
+}
+
+impl Drop for Subst {
+    fn drop(&mut self) {
+        _ = Command::new("subst.exe").args([&self.0, "/d"]).status();
+    }
+}
+
+/// The directories above a root carry their own metadata, the drive only its times. Behind a
+/// junction they are made up.
+#[test]
+fn directories_above_a_root_are_read() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let above = fixture.path().join("Target");
+    fs::create_dir_all(above.join("Root"))?;
+    set_eas(&above, &[0x5a; 1536])?;
+    junction(fixture.path())?;
+    let rules = ExcludeRules::default();
+
+    let (entries, notes) = collect_all(roots(&[above.join("Root")])?, LiveResolver, &rules)?;
+    let drive = &entries[0];
+    assert_eq!(drive.path.parent(), None);
+    assert_eq!(drive.node.name.len(), 1, "{:?}", drive.node.name);
+    assert!(drive.node.is_dir() && drive.node.meta.mtime.is_some());
+    assert_ne!(drive.node.meta.inode, 0);
+    assert!(drive.node.generic_attributes.is_empty());
+    let (listed, _) = collect(roots(&[fixture.path().to_owned()])?, LiveResolver, &rules)?;
+    let walked = listed
+        .iter()
+        .find(|entry| entry.path == above)
+        .context("the walk lists the directory")?;
+    let read = &entries[entries.len() - 2];
+    assert_eq!(read.path, above);
+    assert_eq!(read.node, walked.node);
+    assert_eq!(read.node.meta.extended_attributes.len(), 2);
+    assert!(
+        read.node
+            .generic_attributes
+            .contains_key(SECURITY_DESCRIPTOR)
+    );
+    let made_up = |notes: &Notes| {
+        let notes = notes
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        notes
+            .iter()
+            .filter(|(kind, ..)| {
+                matches!(
+                    kind,
+                    WalkNoteKind::ParentSynthesised | WalkNoteKind::ParentNotRead
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(made_up(&notes), []);
+
+    let link = fixture.path().join("Junction");
+    let (entries, notes) = collect_all(roots(&[link.join("Root")])?, LiveResolver, &rules)?;
+    let [.., parent, behind, root] = entries.as_slice() else {
+        anyhow::bail!("expected the root and what is above it");
+    };
+    assert_ne!(parent.node.meta.inode, 0);
+    assert_eq!((&behind.path, behind.node.meta.inode), (&link, 0));
+    assert!(behind.node.is_dir() && behind.node.generic_attributes.is_empty());
+    assert_ne!(root.node.meta.inode, 0);
+    let notes = made_up(&notes);
+    assert!(
+        matches!(notes.as_slice(), [(WalkNoteKind::ParentSynthesised, Some(path), _)] if *path == link),
+        "{notes:?}"
+    );
+    Ok(())
+}
+
+/// An empty drive as a root still has its node. A `subst` drive is the directory it stands
+/// for, with the metadata of a drive.
+#[test]
+fn an_empty_drive_root_is_recorded() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let drive = Subst::new(fixture.path())?;
+    let root = PathBuf::from(format!(r"{}\", drive.0));
+    let rules = ExcludeRules::default();
+    let (entries, _) = collect_all(roots(std::slice::from_ref(&root))?, LiveResolver, &rules)?;
+    let [entry] = entries.as_slice() else {
+        anyhow::bail!("expected the drive alone");
+    };
+    assert_eq!(entry.path, root);
+    assert_eq!(entry.node.name, drive.0[..1]);
+    assert!(entry.node.is_dir());
+    assert!(entry.node.generic_attributes.is_empty());
+    let (listed, _) = collect(roots(&[fixture.path().to_owned()])?, LiveResolver, &rules)?;
+    assert_eq!(entry.node.meta.inode, listed[0].node.meta.inode);
+    Ok(())
 }
 
 fn live(path: &Path) -> anyhow::Result<PathBuf> {

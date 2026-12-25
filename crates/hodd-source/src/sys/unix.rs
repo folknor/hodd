@@ -1,11 +1,14 @@
 //! Unix implementation (Linux tests and runs). It is path-based: a
 //! [`Dir`] is the directory's path, and the `*_at` calls join the name onto it. The
-//! Windows side opens relative to a directory handle instead. Extended attributes are read
+//! Windows side opens relative to a directory handle instead. Only the directories above a
+//! root go through handles here too ([`Pinned`]). Extended attributes are read
 //! on Linux only.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,6 +111,62 @@ pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
     let resolved = fs::canonicalize(path)
         .and_then(|resolved| append_resolved_ancestors(chain, &resolved, identity));
     lexical.and(resolved)
+}
+
+/// A directory above a root, held open. On Linux the handle is `O_PATH`, which needs no
+/// permission on the directory itself.
+#[derive(Debug)]
+pub struct Pinned(File);
+
+#[cfg(target_os = "linux")]
+const PIN_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(not(target_os = "linux"))]
+const PIN_ACCESS: libc::c_int = libc::O_RDONLY;
+
+/// Opens the topmost directory. `None` if `path` is no directory. Its stat has neither owner
+/// names nor extended attributes, since on Unix the topmost directory is not recorded.
+pub fn pin_top(path: &Path) -> io::Result<Option<(Pinned, Stat)>> {
+    pin(libc::AT_FDCWD, path.as_os_str())
+}
+
+/// Opens the directory `name` in `parent` and reads its metadata from that same handle.
+/// `None` if it is a link or no directory.
+pub fn pin_at(
+    parent: &Pinned,
+    name: &OsStr,
+    walk: &WalkState,
+) -> io::Result<Option<(Pinned, Stat)>> {
+    let Some((dir, mut st)) = pin(parent.0.as_raw_fd(), name)? else {
+        return Ok(None);
+    };
+    if let (Some(uid), Some(gid)) = (st.uid, st.gid) {
+        (st.user, st.group) = walk.names.of(uid, gid);
+    }
+    // The kernel refuses to read attributes through an `O_PATH` descriptor, but not through
+    // its link in /proc. The dot makes the directory the last component: the attributes are
+    // read without following a final link, which would be the one in /proc.
+    let through = format!("/proc/self/fd/{}/.", dir.0.as_raw_fd());
+    (st.xattrs, st.notes) = xattrs::collect(Path::new(&through));
+    Ok(Some((dir, st)))
+}
+
+#[allow(unsafe_code)]
+fn pin(parent: RawFd, name: &OsStr) -> io::Result<Option<(Pinned, Stat)>> {
+    let name = CString::new(name.as_bytes())?;
+    let flags = PIN_ACCESS | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is NUL-terminated and `parent` is a live descriptor or `AT_FDCWD`.
+    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENOTDIR | libc::ELOOP) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    // SAFETY: openat succeeded, so `fd` is an open descriptor that nothing else owns.
+    let dir = unsafe { File::from_raw_fd(fd) };
+    let st = stat_of(&dir.metadata()?, Kind::Dir, MODE_DIR);
+    Ok(Some((Pinned(dir), st)))
 }
 
 fn time(secs: i64, nsecs: i64) -> Option<SystemTime> {
@@ -434,12 +493,16 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         // Preserve metadata for types outside the recognized Unix file kinds.
         (Kind::MetadataOnly(Unread::UnknownFileType), 0)
     };
-    Ok(Stat {
+    Ok(stat_of(&m, kind, go_type))
+}
+
+fn stat_of(m: &fs::Metadata, kind: Kind, go_type: u32) -> Stat {
+    Stat {
         size: if kind == Kind::File { m.size() } else { 0 },
         kind,
         mtime: time(m.mtime(), m.mtime_nsec()),
         ctime: time(m.ctime(), m.ctime_nsec()),
-        id: file_id(&m),
+        id: file_id(m),
         mode: go_type | unix_permissions(m.mode()),
         uid: Some(m.uid()),
         gid: Some(m.gid()),
@@ -449,7 +512,7 @@ fn lstat(path: &Path) -> io::Result<Stat> {
         win: WindowsAttributes::default(),
         xattrs: ExtendedAttributes::default(),
         notes: Vec::new(),
-    })
+    }
 }
 
 /// Opens for reading and checks the opened file is the one that was enumerated. The Unix
@@ -487,6 +550,75 @@ mod tests {
 
         assert_eq!(lstat(&executable)?.mode, 0x0080_01ed);
         assert_eq!(lstat(&shared)?.mode, 0x8050_01f8);
+        Ok(())
+    }
+
+    /// Replacing the name of a pinned directory changes neither what is read of it nor where
+    /// the next one is looked up.
+    #[test]
+    fn a_pinned_directory_outlives_its_name() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let walk = WalkState::default();
+        let (above, below) = (fixture.path().join("above"), "below".as_ref());
+        fs::create_dir_all(above.join("below"))?;
+        fs::set_permissions(above.join("below"), fs::Permissions::from_mode(0o711))?;
+        let other = fixture.path().join("other");
+        fs::create_dir_all(other.join("below"))?;
+        let expected = lstat(&above.join("below"))?.id;
+        #[cfg(target_os = "linux")]
+        for (dir, value) in [(&above, b"right"), (&other, b"wrong")] {
+            hodd_test_fixture::xattr::set(&dir.join("below"), b"user.which", value)?;
+        }
+
+        let pinned = |name: &str| -> anyhow::Result<_> {
+            let (top, _) = pin_top(fixture.path())?.expect("a directory");
+            Ok(pin_at(&top, name.as_ref(), &walk)?)
+        };
+        let (dir, _) = pinned("above")?.expect("a directory");
+        fs::rename(&above, fixture.path().join("moved"))?;
+        std::os::unix::fs::symlink(&other, &above)?;
+        let (_, st) = pin_at(&dir, below, &walk)?.expect("a directory");
+        assert_eq!(st.id, expected);
+        assert_eq!(st.mode, MODE_DIR | 0o711);
+        #[cfg(target_os = "linux")]
+        {
+            let which = st.xattrs.list.iter().find(|a| a.name == b"user.which");
+            assert_eq!(which.map(|a| a.value.as_slice()), Some(&b"right"[..]));
+            assert!(!st.xattrs.incomplete, "{:?}", st.notes);
+        }
+
+        // By its name it is a link now, and a file is no directory either.
+        assert!(pinned("above")?.is_none());
+        fs::write(fixture.path().join("file"), b"")?;
+        assert!(pinned("file")?.is_none());
+        assert!(pinned("missing").is_err());
+        Ok(())
+    }
+
+    /// A directory that can be passed through and not listed is recorded like any other.
+    #[test]
+    fn pinning_needs_no_right_to_list() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let walk = WalkState::default();
+        let dir = fixture.path().join("dir");
+        fs::create_dir_all(dir.join("below"))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o311))?;
+        let (top, _) = pin_top(fixture.path())?.expect("a directory");
+        let found = pin_at(&top, "dir".as_ref(), &walk);
+        let below = found
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(dir, _)| pin_at(dir, "below".as_ref(), &walk));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        #[cfg(target_os = "linux")]
+        {
+            let (_, st) = found?.expect("a directory");
+            assert_eq!(st.mode, MODE_DIR | 0o311);
+            assert!(matches!(below, Some(Ok(Some(_)))));
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop((found, below));
         Ok(())
     }
 

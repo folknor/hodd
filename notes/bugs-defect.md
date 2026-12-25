@@ -133,18 +133,14 @@ directories `password set` or the status write create can still be lost in a cra
 write-through rename covers only the file and Windows documents no directory flush; the README
 now says to provision those directories beforehand. (found with the shared temporary-file writer)
 
-Windows run 51465912829 skipped the SQL job, so it gives no evidence for the two SQL cases below.
+## DEF-069 - Short-name and link spellings of an artifact path are unproven on Windows
 
-## DEF-069 - Artifact path resolution is unproven on Windows
+The SQL job passes with a differently cased `-Stage` for the root and a directory below it, and
+the recorded path is the on-disk one. Short-name and link spellings of `-Stage` are still not
+exercised. (windows-scripts)
 
-`windows-sql.ps1` now passes a differently cased `-Stage` for the root and a directory below it
-and checks the exact recorded path, and `server-smoke.ps1` restores with `--include`. None of it
-has run on Windows yet, and short-name and link spellings of `-Stage` are still not exercised.
-(windows-scripts)
+## DEF-077 - The SQL log chain and the hook's SYSTEM login are unproven
 
-## DEF-077 - The SQL history assertion has not run, and SYSTEM stays unproven
-
-`windows-sql.ps1` now asserts the snapshot adds no msdb backup history row, or exactly one with
-`is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
-checked, and the hook still runs as the runner's admin, so the SYSTEM login with the documented database permissions is
-unproven. (vss, windows-scripts)
+The SQL job passes its msdb history assertion: the snapshot added no backup row for the test database.
+Log-chain continuity is not checked, and the hook still runs as the runner's admin, so the SYSTEM login
+with the documented database permissions is unproven. (vss, windows-scripts)

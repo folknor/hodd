@@ -991,6 +991,64 @@ pub struct ReadSourceEntry<O> {
     pub open: Option<O>,
 }
 
+impl<O> ReadSourceEntry<O> {
+    /// A directory entry for `path` with made-up metadata, for a source that cannot read the
+    /// directory. `None` for the Unix root directory, which has no node.
+    ///
+    /// The directory must be traversable. On Unix its owner is the backup process, as with a
+    /// directory it creates: without explicit ids, restic restores it as UID and GID 0, which
+    /// may be unmapped.
+    ///
+    /// Nothing here may look read. The node has no inode and no times. A nonzero inode is the
+    /// evidence that a directory's metadata was read from a real one, so a restore must leave
+    /// the metadata of an existing directory alone where the node has none.
+    #[must_use]
+    pub fn synthesised_directory(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let (uid, gid) = effective_owner();
+        let meta = node::Metadata {
+            mode: Some(0o755),
+            #[cfg(unix)]
+            uid: Some(uid),
+            #[cfg(unix)]
+            gid: Some(gid),
+            ..node::Metadata::default()
+        };
+        let name = stored_name(path)?;
+        Some(Self {
+            path: path.to_path_buf(),
+            node: Node::new_node(&name, node::NodeType::Dir, meta),
+            open: None,
+        })
+    }
+
+    /// [`Self::synthesised_directory`] for each directory from the top down to `path`, for
+    /// sources that make up their entries.
+    #[must_use]
+    pub fn synthesised_directories(path: &Path) -> Vec<Self> {
+        let mut entries: Vec<_> = path
+            .ancestors()
+            .filter_map(Self::synthesised_directory)
+            .collect();
+        entries.reverse();
+        entries
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_owner() -> (u32, u32) {
+    // SAFETY: These functions have no arguments or caller preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// The name of the node that stores `path`: its last component, or a Windows drive's letter.
+/// `None` for the Unix root directory, whose entries are the snapshot's root tree.
+#[must_use]
+pub fn stored_name(path: &Path) -> Option<std::borrow::Cow<'_, std::ffi::OsStr>> {
+    crate::blob::tree::stored_names(path).last()
+}
+
 /// Trait for backends that can read and open sources.
 /// This trait is implemented by all backends that can read data and open from a source.
 pub trait ReadSourceOpen {
@@ -1041,7 +1099,9 @@ pub trait ReadSource: Sync + Send {
     fn roots(&self) -> &[PathBuf];
 
     /// Entries must be unique logical paths, depth-first with each directory preceding
-    /// its descendants and each subtree contiguous. Sibling order is free: the parent
+    /// its descendants and each subtree contiguous. That includes the directories above the
+    /// roots: an entry whose directory did not come before it stops the backup. Sibling
+    /// order is free: the parent
     /// looks nodes up by name, and tree serialization orders decoded names by bytes.
     fn entries(&self) -> Self::Iter;
 }

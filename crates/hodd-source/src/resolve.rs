@@ -4,12 +4,18 @@ use std::path::{Path, PathBuf};
 
 use hodd_vss::path::ShadowMap;
 
-/// Answers the two questions the walk has about read paths. Everything else is read where
+/// Answers the questions the walk has about read paths. Everything else is read where
 /// its parent directory led.
 pub trait Resolver: Send + Sync + std::fmt::Debug + 'static {
     /// The path a root (`C:\...`) is read from. `None` for a path that is not one of the
     /// resolver's roots, which the walk treats as a bug.
     fn root(&self, original: &Path) -> Option<PathBuf>;
+
+    /// The path that the topmost directory of the original paths (`C:\`, or `/` on Unix) is
+    /// read from, to read the directories above a root. They are looked up from there by
+    /// their own names, never as the parents of [`Resolver::root`]'s answer: a root reached
+    /// through a link is read somewhere else. `None` if the drive cannot be read.
+    fn top(&self, original: &Path) -> Option<PathBuf>;
 
     /// The root directory to read a mounted volume from, given the target of a volume mount
     /// point the walk met (`\\?\Volume{g}\`). `None` leaves the mount a link.
@@ -27,6 +33,10 @@ pub struct LiveResolver;
 impl Resolver for LiveResolver {
     fn root(&self, original: &Path) -> Option<PathBuf> {
         // `Roots` admits only drive-absolute paths on Windows.
+        verbatim(original)
+    }
+
+    fn top(&self, original: &Path) -> Option<PathBuf> {
         verbatim(original)
     }
 
@@ -57,6 +67,10 @@ fn verbatim(original: &Path) -> Option<PathBuf> {
 impl Resolver for ShadowMap {
     fn root(&self, original: &Path) -> Option<PathBuf> {
         ShadowMap::root(self, &to_wide(original)).map(|read| from_wide(&read))
+    }
+
+    fn top(&self, original: &Path) -> Option<PathBuf> {
+        ShadowMap::drive(self, &to_wide(original)).map(|read| from_wide(&read))
     }
 
     fn mounted_volume(&self, target: &Path) -> Option<PathBuf> {
@@ -131,6 +145,7 @@ mod tests {
                 "volume": 0,
                 "rel": [w("Data")],
             }],
+            "drives": [{ "drive": u16::from(b'C'), "volume": 0, "rel": [] }],
             "volumes": [
                 { "name": volume(1), "device": w(&device(1)) },
                 { "name": volume(2), "device": w(&device(2)) },
@@ -141,6 +156,11 @@ mod tests {
             Some(from_wide(&w(&format!("{}Data", device(1)))))
         );
         assert_eq!(Resolver::root(&map, Path::new(r"C:\Data\x")), None);
+        assert_eq!(
+            Resolver::top(&map, Path::new(r"C:\")),
+            Some(from_wide(&w(&device(1))))
+        );
+        assert_eq!(Resolver::top(&map, Path::new(r"D:\")), None);
 
         for (n, expected) in [(2, Some(device(2))), (3, None)] {
             // A mount-point reparse buffer: tag, data length, reserved, then the substitute

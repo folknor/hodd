@@ -10,7 +10,7 @@ the Application event rendering the status JSON, cache link refusal, the NTFS at
 write tests, and every worker and hook lifecycle case (hard kill, deadline, interrupt).
 The scripts have since moved to `check-config --json` for state paths, render every e2e
 config from its inputs, and run the five hook lifecycle cases on the release `hodd.exe`
-(the `hodd-test` driver only for the worker-hang cases); run 51465912829 passed at b47c179 on 2026-12-23.
+(the `hodd-test` driver only for the worker-hang cases); run 51764786420 passed at a11e9f6 on 2026-12-25, SQL job included.
 The SQL job (`-f sql=true`) passes too: on SQL Server 2022 Express the hook's
 `COPY_ONLY` backup lands verified in the snapshot, restores through stock restic and
 passes `DBCC CHECKDB`. SQL Server writes no msdb history for hodd's non-component
@@ -106,8 +106,7 @@ Open laterals:
   `brokkr check` would be expected to fail here. Read, not run.
 - For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
-- Stale statements in the notes files, read at cec0817: DES-017 in `design.md` says the synthesised ancestors have
-  mode 0755 "and nothing else", but on Unix they carry a uid and gid; DES-019 says `SharedIndexer` is an `Arc<RwLock>`,
+- Stale statements in the notes files, read at cec0817: DES-019 in `design.md` says `SharedIndexer` is an `Arc<RwLock>`,
   but it is an `Arc` with mutexes inside. In
   `pinky.md` (on hold), OWN-013 records the target volume root's metadata for a crossed mount where the code keeps the
   mount folder's own, assigns a `reference/snapshot-fields.md` that does not exist, and the table still lists VER-005,

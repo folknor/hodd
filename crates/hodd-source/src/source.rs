@@ -8,8 +8,14 @@
 //! Original paths control excludes, tree placement and scan diagnostics. Read paths are
 //! resolved for roots and for volume mounts, which are crossed into the captured volume
 //! their target names. Everything else is read where its parent led.
-//! A selected subdirectory root is emitted with its metadata; a drive root is synthesized
-//! by the archiver. Explicit roots are exempt from the child exclusion rules.
+//! Explicit roots are exempt from the child exclusion rules.
+//!
+//! The directories above a root are emitted too, once each and with their own metadata, ahead
+//! of the first root below them that can be read. What is recorded of one depends on its own
+//! path alone, never on the root that needs it or on how that root is reached. From the top
+//! down, the first that is a link, is not in the snapshot or cannot be read, and all below
+//! it, get made-up metadata ([`ReadSourceEntry::synthesised_directory`]). Excludes and
+//! alternate data streams are not looked at there, since nobody selected these directories.
 //!
 //! A custom source lets the walker switch volumes while retaining the original paths,
 //! open Windows entries with backup intent and attach metadata from the handles it opened.
@@ -29,7 +35,7 @@ use hodd_repo::jiff::Timestamp;
 use hodd_repo::repofile::{Metadata, Node, NodeType};
 use hodd_repo::{
     ErrorKind, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, RusticError,
-    RusticResult,
+    RusticResult, stored_name,
 };
 
 use crate::attributes::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES, MetadataNote};
@@ -60,6 +66,8 @@ pub enum WalkNoteKind {
     ExcludedByMarker,
     ExcludedBySize,
     MarkerNameNotUnicode,
+    ParentNotRead,
+    ParentSynthesised,
 }
 
 impl WalkNoteKind {
@@ -87,15 +95,17 @@ impl WalkNoteKind {
             Self::ExcludedByMarker => "directories excluded by if-present",
             Self::ExcludedBySize => "files excluded by larger-than",
             Self::MarkerNameNotUnicode => "non-Unicode names skipped by if-present",
+            Self::ParentNotRead => "directories above a backup root whose metadata was not read",
+            Self::ParentSynthesised => "directories above a backup root recorded without metadata",
         }
     }
 
     /// Whether the note is only worth a line in the log. A mark that Windows puts on every
-    /// download would otherwise raise a warning on each run of most file servers, and teach
-    /// their operators to skip warnings.
+    /// download, or a root configured through a link, would otherwise raise a warning on each
+    /// run, and teach operators to skip warnings.
     #[must_use]
     pub const fn log_only(self) -> bool {
-        matches!(self, Self::ZoneIdentifier)
+        matches!(self, Self::ZoneIdentifier | Self::ParentSynthesised)
     }
 }
 
@@ -225,6 +235,8 @@ impl<R: Resolver> ReadSource for ShadowSource<R> {
         ShadowWalk {
             shared: Arc::clone(&self.shared),
             roots: self.shared.roots.as_paths().to_vec().into(),
+            above: Vec::new(),
+            ready: VecDeque::new(),
             stack: Vec::new(),
             state: sys::WalkState::default(),
         }
@@ -337,10 +349,23 @@ struct Frame {
 /// or nothing for a root or a crossed mount's target (path access).
 type At<'a> = Option<(&'a sys::Dir, &'a sys::Entry)>;
 
+/// An emitted directory above a root.
+struct Above {
+    original: PathBuf,
+    /// `None` where the metadata was made up. Nothing below is looked up then, also not for a
+    /// later root: it might lie behind a link.
+    dir: Option<sys::Pinned>,
+}
+
 /// The iterator behind [`ShadowSource::entries`].
 pub struct ShadowWalk<R> {
     shared: Arc<Shared<R>>,
     roots: VecDeque<PathBuf>,
+    /// The directories above the last root emitted, topmost first. Roots are sorted, so a
+    /// later root shares a leading part of it or nothing.
+    above: Vec<Above>,
+    /// A root's entry and the directories above it, to be emitted before the walk goes on.
+    ready: VecDeque<ReadSourceEntry<BackupFile>>,
     stack: Vec<Frame>,
     /// What this walk's stats share.
     state: sys::WalkState,
@@ -402,7 +427,7 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
             notes.metadata(original, note);
         }
     }
-    let name = original.file_name().unwrap_or(original.as_os_str());
+    let name = stored_name(original).unwrap_or(original.as_os_str().into());
     let mtime = timestamp(st.mtime, original, "mtime", notes);
     let meta = Metadata {
         extended_attributes: if mount_link {
@@ -424,7 +449,7 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
         size: st.size,
         links: st.links,
     };
-    let mut node = Node::new_node(name, node_type, meta);
+    let mut node = Node::new_node(&name, node_type, meta);
     // Encode Windows metadata in restic's node format (crate::winattrs).
     node.generic_attributes = st.win.to_generic();
     if mount_link {
@@ -457,7 +482,7 @@ impl<R: Resolver> ShadowWalk<R> {
     /// Opens and lists a directory to be descended into. `Ok(None)` = excluded by
     /// `if-present`. A child is opened relative to its parent (`at`), a root or a crossed
     /// mount's target by path. Either open must find the directory that was stat'ed
-    /// (`expect`); only a synthesised volume root has no stat.
+    /// (`expect`); only a volume root as a backup root has no stat.
     fn list(
         &self,
         read: &Path,
@@ -504,8 +529,8 @@ impl<R: Resolver> ShadowWalk<R> {
         Ok(Some((dir, names)))
     }
 
-    /// Lists and pushes a directory and returns its entry when it has its own node.
-    /// Hodd-repo synthesises volume roots. `at` is the parent directory and the name, for
+    /// Lists and pushes a directory and returns its entry. A volume root (no `st`) gets its
+    /// entry from [`Self::place`], and nothing is returned. `at` is the parent directory and the name, for
     /// a child read where its parent led. `expect` identifies the directory being listed,
     /// which for a mount is a different object from the node described by `st`.
     fn dir(
@@ -772,7 +797,7 @@ impl<R: Resolver> ShadowWalk<R> {
         self.dir(original, Some(&st), Some(target.id), read, false, None)
     }
 
-    fn root(&mut self, original: PathBuf) -> Option<Item> {
+    fn root(&mut self, original: &Path) -> Option<Item> {
         // `Roots` admits only unprefixed drive-absolute paths on Windows.
         #[cfg(windows)]
         debug_assert!(
@@ -787,18 +812,108 @@ impl<R: Resolver> ShadowWalk<R> {
         );
         // VSS discovery refuses reparse-point roots. With live reads, the resolver leaves
         // the path as is and the no-follow stat lets `visit_stat` reject a link root.
-        let Some(read) = self.shared.resolver.root(&original) else {
+        let Some(read) = self.shared.resolver.root(original) else {
             let e = RusticError::new(ErrorKind::Internal, "root `{path}` has no read path")
                 .attach_context("path", original.display().to_string())
                 .ask_report();
-            return Some(failed(&original, e));
+            return Some(failed(original, e));
         };
+        // The root comes first: one that fails leaves no directories behind.
         if original.parent().is_none() {
-            // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node without
-            // reading metadata from the volume root.
-            return self.dir(original, None, None, read, true, None);
+            // Volume root (`C:\`, or `/` on Unix).
+            if let Some(failed) = self.dir(original.into(), None, None, read, true, None) {
+                return Some(failed);
+            }
+            self.place(original, None);
+            return None;
         }
-        self.visit(original, &read, None, true)
+        match self.visit(original.into(), &read, None, true)? {
+            Ok(entry) => {
+                self.place(original, Some(entry));
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Queues the root's `entry` behind the directories above it that no earlier root has
+    /// brought. A volume root is itself the topmost directory and has no `entry`.
+    fn place(&mut self, root: &Path, entry: Option<ReadSourceEntry<BackupFile>>) {
+        let skip = usize::from(entry.is_some());
+        let mut above: Vec<&Path> = root.ancestors().skip(skip).collect();
+        above.reverse();
+        let shared = self
+            .above
+            .iter()
+            .zip(&above)
+            .take_while(|(known, path)| known.original == **path)
+            .count();
+        self.above.truncate(shared);
+        for path in &above[shared..] {
+            let (dir, entry) = self.directory_above(path);
+            self.above.push(Above {
+                original: path.to_path_buf(),
+                dir,
+            });
+            // The Unix root directory has no node.
+            self.ready.extend(entry);
+        }
+        self.ready.extend(entry);
+    }
+
+    /// The entry of a directory above a root, and its handle if its metadata was read. It is
+    /// looked up in the directory that `self.above` ends with.
+    fn directory_above(
+        &self,
+        path: &Path,
+    ) -> (Option<sys::Pinned>, Option<ReadSourceEntry<BackupFile>>) {
+        let notes = &self.shared.notes;
+        let found = match self.above.last() {
+            None => match self.shared.resolver.top(path) {
+                Some(read) => sys::pin_top(&read),
+                None => {
+                    notes.warn(
+                        WalkNoteKind::ParentSynthesised,
+                        Some(path),
+                        "the backup does not read this drive; the directories from here down to \
+                         the root have made-up metadata",
+                    );
+                    return (None, ReadSourceEntry::synthesised_directory(path));
+                }
+            },
+            Some(Above { dir: None, .. }) => {
+                return (None, ReadSourceEntry::synthesised_directory(path));
+            }
+            Some(Above { dir: Some(dir), .. }) => match path.file_name() {
+                Some(name) => sys::pin_at(dir, name, &self.state),
+                None => Err(io::Error::other("a directory without a name")),
+            },
+        };
+        for note in self.state.take_notes() {
+            notes.metadata(path, &note);
+        }
+        match found {
+            Ok(Some((dir, st))) => {
+                let entry = stored_name(path).is_some().then(|| ReadSourceEntry {
+                    path: path.to_path_buf(),
+                    node: node(path, &st, NodeType::Dir, notes),
+                    open: None,
+                });
+                return (Some(dir), entry);
+            }
+            Ok(None) => notes.warn(
+                WalkNoteKind::ParentSynthesised,
+                Some(path),
+                "a link or not a plain directory; the directories from here down to the root \
+                 have made-up metadata",
+            ),
+            Err(e) => notes.warn(
+                WalkNoteKind::ParentNotRead,
+                Some(path),
+                &format!("{e}; the directories from here down to the root have made-up metadata"),
+            ),
+        }
+        (None, ReadSourceEntry::synthesised_directory(path))
     }
 }
 
@@ -807,6 +922,9 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
 
     fn next(&mut self) -> Option<Item> {
         loop {
+            if let Some(entry) = self.ready.pop_front() {
+                return Some(Ok(entry));
+            }
             if let Some(frame) = self.stack.last_mut() {
                 match frame.names.next() {
                     Some(entry) => {
@@ -847,7 +965,7 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
                 }
             } else {
                 let root = self.roots.pop_front()?;
-                if let Some(item) = self.root(root) {
+                if let Some(item) = self.root(&root) {
                     return Some(item);
                 }
             }
@@ -994,6 +1112,10 @@ mod tests {
     #[cfg(unix)]
     impl Resolver for Volumes {
         fn root(&self, _: &Path) -> Option<PathBuf> {
+            None
+        }
+
+        fn top(&self, _: &Path) -> Option<PathBuf> {
             None
         }
 

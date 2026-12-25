@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 const ROOT: &str = "/ancestor/data";
+const ROOT_INODE: u64 = 77;
 const WINDOWS_TREE: &str = include_str!("fixtures/restic_windows_tree.json");
 
 type Entry = (PathBuf, Node, Option<Vec<u8>>);
@@ -48,14 +49,15 @@ impl ReadSource for Source {
     }
 
     fn entries(&self) -> Self::Iter {
+        let above = self.roots[0].parent();
+        let above = above.map_or_else(Vec::new, ReadSourceEntry::synthesised_directories);
         let entries = self.entries.clone().into_iter();
-        Box::new(entries.map(|(path, node, content)| {
-            Ok(ReadSourceEntry {
-                path,
-                node,
-                open: content.map(Cursor::new),
-            })
-        }))
+        let entries = entries.map(|(path, node, content)| ReadSourceEntry {
+            path,
+            node,
+            open: content.map(Cursor::new),
+        });
+        Box::new(above.into_iter().chain(entries).map(Ok))
     }
 }
 
@@ -215,6 +217,7 @@ fn source() -> Result<Source> {
     };
     let file = |name: &str| Node::new_node(name.as_ref(), NodeType::File, Metadata::default());
     dir(&mut entries, ROOT);
+    entries[0].1.meta.inode = ROOT_INODE;
     add_file(&mut entries, ROOT, "empty", file("empty"), b"");
     add_file(&mut entries, ROOT, "keep", file("keep"), b"kept");
     add_file(&mut entries, ROOT, "secret", file("secret"), b"removed");
@@ -339,6 +342,25 @@ fn stock_restic_rewrites_hodd_trees_and_finds_nothing_to_repair() -> Result<()> 
     expected.retain(|node| node["name"] != "secret");
     assert_eq!(expected.len(), before - 1);
     assert_eq!(fixture.nodes(rewritten)?, expected);
+
+    // A directory whose metadata was read has an inode, a made-up one has none, and the
+    // rewrite, which encodes both again, keeps it so.
+    let node = |id: &str, dir: &str, name: &str| -> Result<Value> {
+        let tree = fixture.json(&["cat", "tree", &format!("{id}:{dir}")])?;
+        let nodes = tree["nodes"].as_array().context("tree nodes")?;
+        let node = nodes.iter().find(|node| node["name"] == name);
+        Ok(node.context("directory node")?.clone())
+    };
+    for id in [&id, rewritten] {
+        let made_up = node(id, "/", "ancestor")?;
+        assert_eq!(made_up.get("inode"), None, "{made_up}");
+        let read = node(id, "/ancestor", "data")?;
+        assert_eq!(read["inode"], ROOT_INODE, "{read}");
+    }
+    assert_ne!(
+        node(&id, "/", "ancestor")?["subtree"],
+        node(rewritten, "/", "ancestor")?["subtree"]
+    );
     Ok(())
 }
 

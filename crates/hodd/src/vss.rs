@@ -951,6 +951,7 @@ mod tests {
         let shadow = ResolverSpec::Shadow {
             map: serde_json::from_value(serde_json::json!({
                 "roots": [{"drive": 67, "original": [], "volume": 0, "rel": []}],
+                "drives": [],
                 "volumes": [{
                     "name": r"\\?\Volume{11111111-0000-0000-0000-000000000000}\"
                         .encode_utf16()

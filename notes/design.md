@@ -393,15 +393,8 @@ node kind. (The hunter's companion point, that Parent's frame stack and TreeArch
 stack are two stacks tracking one nesting and should be one frame type, is recorded with the
 nesting-invariant entry in `hygiene.md`.) (repo-pipeline)
 
-## DES-017 - Ancestor directories of a root are invented by the tree iterator
+## DES-017 - The path prefix guard sits in hodd-repo
 
-`TreeIterator` synthesizes a `Dir` node with `mode: 0o755` and nothing else for every path
-component above a root (`C:` and `C:\Users` for root `C:\Users\x`). On Windows the ancestors of
-every root are therefore recorded without ACLs, attributes or times, and a restic restore
-recreates them that way. Whether ancestor metadata is wanted is a source decision (the source
-has the real directories through the shadow copy); the archiver manufacturing POSIX-mode
-placeholders is the wrong layer. Right shape: hodd-source emits real ancestor entries (it
-already knows the roots) and the iterator only opens and closes. Related:
 `check_path_prefix` is a hodd-source invariant (shadow paths are resolved to logical drive
 paths) enforced in hodd-repo, and `comp_to_osstr` still maps `Verbatim`/`UNC`/`DeviceNS`
 prefixes the guard has already rejected; those branches are dead. (repo-pipeline)

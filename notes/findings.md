@@ -53,17 +53,6 @@ Several entries share files, so compare footprints before running two side by si
 
 # Part 1: does not depend on new work
 
-## LAT-009 - Capture real metadata above backup roots
-
-**Sources:** restore L3. **When:** now.
-
-Replace the defaults from `ancestor_metadata` with real metadata for ancestors and volume roots.
-Record whether a directory is real or synthesised (`research-restore.md` 2.2). Hodd's own restore
-must never apply synthesised metadata to an existing directory.
-**Footprint:** `repo/archiver/tree.rs`, `source/source.rs`, `source/roots.rs`,
-`crates/hodd-repo/README.md`, `crates/hodd/tests/rest_server.rs`.
-**Existing entries:** DES-017 proposes the same capture change.
-
 ## LAT-038 - Index parsing may be slower than it needs to be
 
 **Sources:** check L14. **Evidence:** inferred. Measure it before changing anything.
@@ -236,18 +225,6 @@ changes the tree ids of the next backup once, with no effect on reuse of file co
 **Fix:** none decided.
 **Footprint:** `source/source.rs`, `crates/hodd/tests/rest_server.rs`.
 
-## LAT-123 - An empty configured volume root leaves no node in the snapshot
-
-**Sources:** swarm work on ancestor metadata (scout). **Evidence:** read in source, not run.
-**When:** now. It takes a configured root that is a volume root and is empty, or has every entry excluded.
-
-`dir` emits no item for a volume root, which has no stat, and `TreeIterator` only makes ancestors of items, so the
-snapshot tree would have nothing at all for that root.
-
-**Fix:** none proposed.
-**Footprint:** `source/source.rs`, `repo/archiver/tree.rs`.
-**Existing entries:** LAT-009.
-
 ## LAT-125 - A run without a worker result reports a summary of zeros
 
 **Sources:** swarm work on run results (scout). **Evidence:** read in source, not run.
@@ -409,7 +386,8 @@ repeated warnings.
 
 ## LAT-141 - Console close can falsely report an incomplete run log
 
-**Sources:** WIN-TESTS. **Evidence:** status and uploaded logs from Windows run 51694045963.
+**Sources:** WIN-TESTS. **Evidence:** status and uploaded logs from Windows run 51694045963. Run 51764786420
+gave the same warning in both cases.
 **When:** now, on console close, logoff or shutdown while an after hook runs.
 
 In both `cleanup-close` and `cleanup-interrupt-close`, status warned that one line was still

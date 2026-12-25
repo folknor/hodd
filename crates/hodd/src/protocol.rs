@@ -799,6 +799,7 @@ pub(crate) mod strict_tests {
             "kind": "shadow",
             "map": {
                 "roots": [{ "drive": 67, "original": [[68]], "volume": 0, "rel": [] }],
+                "drives": [{ "drive": 67, "volume": 0, "rel": [] }],
                 "volumes": [{
                     "name": volume_name(),
                     "device": shadow_device(),
@@ -853,6 +854,7 @@ pub(crate) mod strict_tests {
         value["resolver"] = serde_json::json!({
             "kind": "shadow",
             "map": { "roots": [{ "drive": 67, "original": [], "volume": 0, "rel": [] }],
+                     "drives": [],
                      "volumes": [{ "name": volume_name(), "device": shadow_device() }] },
         });
         let shadow: Job = serde_json::from_value(value)?;

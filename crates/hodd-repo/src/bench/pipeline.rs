@@ -130,16 +130,22 @@ impl ReadSource for Source {
         let sizes = self.sizes.clone();
         let head_delay = self.head_delay;
         let nested = self.nested;
-        Box::new((0..self.files).map(move |i| {
+        let root = ReadSourceEntry::synthesised_directories(&ROOT[0]);
+        let files = (0..self.files).flat_map(move |i| {
             let name = OsString::from(format!("f{i:06}"));
             let length = sizes[i % sizes.len()];
             let mut path = ROOT[0].clone();
+            let mut entries = Vec::new();
             if nested {
                 path.push(format!("g{:04}", i / LEAVES_PER_GROUP));
+                if i % LEAVES_PER_GROUP == 0 {
+                    entries.extend(ReadSourceEntry::synthesised_directory(&path));
+                }
                 path.push(format!("d{:02}", i % LEAVES_PER_GROUP));
+                entries.extend(ReadSourceEntry::synthesised_directory(&path));
             }
             path.push(&name);
-            Ok(ReadSourceEntry {
+            entries.push(ReadSourceEntry {
                 path,
                 node: Node::new_node(
                     &name,
@@ -156,8 +162,10 @@ impl ReadSource for Source {
                     length,
                     delay: if i == 0 { head_delay } else { Duration::ZERO },
                 }),
-            })
-        }))
+            });
+            entries
+        });
+        Box::new(root.into_iter().chain(files).map(Ok))
     }
 }
 

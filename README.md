@@ -402,9 +402,18 @@ precautions:
   restore some extended attributes as they were: a name is not UTF-8, a Windows
   attribute has flags, or hodd could not read them all. The backup's run log
   names them, and the snapshot holds what hodd read.
-- Check parent directories too. For a backup root of `C:\Data\Shares`, hodd
-  supplies synthetic entries for `C` and `Data`. Restoring these can reset
-  timestamps and, on Linux, set mode 0755 and ownership to the backup user.
+- Check parent directories too. For a backup root of `C:\Data\Shares`, the
+  snapshot also holds `C` and `Data`, and a restore of the whole snapshot sets
+  their metadata. `Data` has its own permissions, attributes and times. `C` has
+  the times of the drive only, since a folder with a drive's attributes would be hidden.
+  On Linux, root in a user namespace cannot restore parents whose owner is not mapped there.
+  Restore the subtree (`<id>:/path`) instead.
+- Some parents have made-up metadata, with mode 0755, the backup user as owner on
+  Linux, and no times: all parents in snapshots from older hodd versions, and in newer ones those from the
+  first link, unread drive or unreadable directory downwards. The run log names where
+  that starts. Restoring them can reset an existing directory. In
+  `restic cat tree`, a parent with an `inode` was read from a real directory. One without
+  it was made up, or in rare cases has an id that hodd records as zero.
 - Even with `--overwrite never`, a restored hard link could point to an
   existing file and change its metadata. On Windows, restoring a symlink's
   creation time could change the target's creation time. Keep live targets
