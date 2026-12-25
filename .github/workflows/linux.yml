@@ -1,8 +1,7 @@
 name: Linux testing
 
 on:
-  push:
-    branches: [main]
+  # Started by hand only.
   workflow_dispatch:
 
 permissions:

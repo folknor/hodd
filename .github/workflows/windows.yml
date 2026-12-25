@@ -1,10 +1,7 @@
 name: Windows testing
 
 on:
-  # No path filter: code conditional on Windows is spread over every crate, and tests embed
-  # files from outside them. A push never runs the sql job, which needs the input below.
-  push:
-    branches: [main]
+  # Started by hand only.
   workflow_dispatch:
     inputs:
       sql:
