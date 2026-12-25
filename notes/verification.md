@@ -24,17 +24,28 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
+## VER-226 - No test backs up a real block device
+
+Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
+devices have no test with a real node. (swarm work on interop coverage)
+
+## VER-225 - That a shadow copy reports the live volume's serial is unproven
+
+A host that goes from live reads to a shadow copy, as backup paths in cloud folders now do, keeps its parent matching
+only if Windows reports the same volume serial and file ids on the shadow. The file ids are relied on already; the
+serial is assumed. If it differs, the first such run reads every file again. Only a Windows run can show it. (upgrade
+review of 0b9ecf0 to 3016f7e)
+
+## VER-223 - The full restore test asserts nothing about the synthesised ancestors
+
+`restic_reads_what_hodd_wrote` restores the whole snapshot for the sake of the synthetic directories above the backup
+root, but checks nothing about their restored mode, owner or time. (swarm work on ancestor metadata, scout)
+
 ## VER-222 - The journal retry of a closing console is untested
 
 When the append of a run's outcome fails and the console is closing, `publish` leaves the retry to `publish_status`,
 which makes it after the status is written. No test covers that path, since nothing outside Windows records a close
 deadline. (swarm work on interrupts)
-
-## VER-219 - The journal retry and a failed status write are untested
-
-No test was found in which the append of a run's outcome fails and the retry in `publish` succeeds, or in which a
-failed status write turns exit 0 into 1. `unrecorded_outcome_keeps_the_exit_and_is_reconciled` covers only the case
-where both appends fail. (swarm work on the run journal)
 
 ## VER-220 - The two-hop mount test passes without its fixture
 
@@ -43,12 +54,6 @@ success if `HODD_VSS_MOUNT_FIXTURE` is not set. The harness hides the output of 
 test and `windows-vss.ps1` skips it by name without the fixture, so only a plain `--ignored` run is misled.
 `shadow_walk_crosses_two_volume_mounts` fails in the same case. Whether the Linux workflow can set the file
 capability that two tests now require shows on its first run. (swarm work on CI)
-
-## VER-221 - The frozen status report test does not check the printed version
-
-`status_reads_reports_from_before_an_upgrade` in `crates/hodd/tests/e2e.rs` compares several keys of
-`status --json` with the frozen report but not `version`, so a later build could print a converted report under the
-wrong version number and pass. (swarm work on status versions)
 
 ## VER-216 - Nothing about cloud files has been run on Windows
 

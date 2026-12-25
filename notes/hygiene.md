@@ -25,14 +25,6 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-211 - Reconciliation and retention each judge a snapshot's completeness
-
-`recorded_quality` in `crates/hodd/src/supervisor.rs` (complete or partial) and `Evidence::of` in
-`crates/hodd/src/maintenance/retention.rs` (complete, partial or unknown) read the same counts and tags. A new tag or
-count that marks a backup as partial has to be added to both, and nothing checks that. One function with the three
-answers would do, with reconciliation taking unknown as partial. DES-047 in `design.md` records another copy of the
-rule. (swarm work on retention)
-
 ## HYG-210 - Temporary file cleanup warnings can bypass backup diagnostics
 
 `backends/local.rs` is covered by `backup-write-warnings`. Its `write_atomically` uses

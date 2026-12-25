@@ -928,7 +928,7 @@ Shape now (binary-control). One run's ending is described by `status::Commit` (C
 Unknown), `journal::State` (Started, Committed, Not, Unknown), `Quality` (separate, an
 `Option`), `Exit`, `exit::Outcome` (derived from `Exit` for after-hook `HODD_RESULT` and
 `eventlog::event_for`), `supervisor::Ending` and the worker report returned by `settle`.
-`Run::judge` evaluates the live report and reconciliation uses `recorded_quality` on stored snapshots.
+`Run::judge` evaluates the live report and reconciliation uses `Evidence::of` on stored snapshots.
 
 Shape now (binary-reporting). `journal::Quality` is defined in the journal but is mainly a status
 field (`Status.quality: Option<journal::Quality>`). `Status` is a flat bag: `exit_code: u8`,

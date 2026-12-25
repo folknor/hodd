@@ -129,68 +129,6 @@ which is 0.32 GB less for 40 million blobs held with full locations. Today only 
 **Fix:** use a `u32` pack number.
 **Footprint:** `repo/index/binarysorted.rs`.
 
-## LAT-040 - A backup can leave finished packs out of the index for hours
-
-**Sources:** contract L1. **Evidence:** the behaviour is confirmed. The lost reuse after a crash is
-inferred.
-**When:** now. hodd's prune is already designed for it.
-
-The indexer saves its pending index after 5 minutes, but looks at the clock only when a pack is added.
-If a backup finds nothing new to store, the last packs can stay unindexed for hours. If the process
-then dies, the next backup cannot reuse them and uploads their data again. A normal end, and some
-failures, do save the rest.
-
-**Fix:** none proposed. For prune, the contract's barrier covers it, and an age limit on unindexed
-packs would not (4.6). Filing note: a timer in the indexer would reduce the lost work.
-**Footprint:** `repo/index/indexer.rs`, perhaps `repo/blob/packer.rs`.
-**Existing entries:** HYG-006 notes the same age check.
-
-## LAT-087 - A log write that fails partway glues the next line onto it
-
-**Sources:** swarm work on log delivery. **Evidence:** read in source, not reproduced.
-**When:** now.
-
-The log writer writes each line with `write_all`. If part of a line reaches the file before the error (a full disk
-that is then freed), the next line starts on the same text line, so its timestamp and run tag sit in the middle of
-it. Status already reports the first failed write.
-
-**Fix:** none proposed.
-**Footprint:** `src/logging/delivery.rs`.
-
-## LAT-089 - Indexes hodd already wrote hold a null length that restic's development tree refuses
-
-**Sources:** swarm work on damaged reads (scout and implementer). **Evidence:** read in restic's source, not
-reproduced.
-**When:** before the restic on any host is upgraded past the pinned version. With the next entry, on the
-index size limit, it decides when that can happen.
-
-hodd wrote `"uncompressed_length":null` for uncompressed blobs (compression off, version 1 repositories, empty
-blobs) until it began omitting the field. restic's `decodeJSONUint` in
-`internal/repository/index/index_decode_go127.go` (commit 1f76eb6a2, used when built with go1.27) accepts only a
-number. No tag in the local restic clone contains that commit, and the pinned 0.20.0 reads these indexes. Index
-files are immutable, so existing ones stay as they are. If a release ships that decoder, a repository holding one
-fails to load in it. rustic writes `null` too.
-
-**Fix:** none decided. Possible: report it to restic before a release, or rebuild the affected indexes with a
-restic that still reads them (not tried). Keep restic at the pinned version until this is settled.
-**Footprint:** `scripts/interop-versions.env`, `docs/maintenance.md`; perhaps `repo/repofile/indexfile.rs`.
-
-## LAT-090 - hodd accepts indexes of twice the size restic's development tree will read
-
-**Sources:** check L11, swarm work on the small items. **Evidence:** read in source.
-**When:** before the restic on any host is upgraded past the pinned version, with the entry above.
-
-`FileType::max_stored` allows 256 MiB for an index. restic 0.20.0 has no limit. Development commit 00b2f19c3 caps
-indexes at 128 MiB (keys, locks and config at 1 MiB, snapshots uncapped). The comment at `max_stored` says so
-already; the ceiling itself was left alone and is an open question.
-
-Filing note: the indexer saves at `INDEX_BATCH_BLOB_THRESHOLD` (50,000 blobs), so by reading, the indexes hodd
-writes stay far below 128 MiB. Check first whether this limit can affect any real repository at all, and so
-whether it has any say in the upgrade.
-
-**Fix:** none proposed. Filing note: lower the index ceiling, or record why it stays.
-**Footprint:** `repo/backend.rs`, `repo/index/indexer.rs`.
-
 ## LAT-091 - A mount folder's name can be taken from another directory if a parent becomes a junction
 
 **Sources:** swarm work on VSS mounts (the implementer's partner). **Evidence:** read in source, not run.
@@ -282,83 +220,6 @@ root is read, and `enumerated_recall` queries the partly present parent for the 
 **Fix:** none decided. First find out whether Windows can list only the local entries.
 **Footprint:** `source/reparse.rs`, `source/sys/windows.rs`, `source/source.rs`.
 
-## LAT-108 - Nothing warns about names that differ only in case
-
-**Sources:** swarm work on uncaptured content (implementer). **Evidence:** inferred from how Windows looks up names,
-not run.
-**When:** now.
-
-A case-sensitive Windows directory, or a Linux one, can hold `A` and `a`. Restored with stock restic to an ordinary
-case-insensitive Windows directory, one would be expected to replace the other. Neither the backup nor the restore
-section of `README.md` says so.
-
-**Fix:** none proposed.
-**Footprint:** `README.md`, perhaps `source/source.rs`.
-**Existing entries:** LAT-094 (which directories were case-sensitive), LAT-069.
-
-## LAT-109 - Snapshots carry no username, uid or gid
-
-**Sources:** swarm work on uncaptured content and on names (implementer and scout). **Evidence:** read in source.
-**When:** now. It happens on every backup.
-
-Stock restic fills `username`, `uid` and `gid` of a snapshot from the user that ran the backup. hodd's
-`SnapshotOptions` has no setting for them and `SnapshotFile::from_options` leaves them empty. Whether that is
-deliberate was not established. The names now recorded on Unix nodes are a different thing.
-
-**Fix:** none proposed.
-**Footprint:** `repo/repofile/snapshotfile.rs`, `src/worker.rs`, `src/supervisor.rs`.
-
-## LAT-110 - The NAS cannot see whether a backup's artifact checks passed
-
-**Sources:** swarm work on retention (implementer and its partner). **Evidence:** read in source.
-**When:** now, on a host with a manifest hook.
-
-The worker checks the manifest artifacts after the snapshot is written, and the result goes only to the journal and
-`status.json` on the backup host. The snapshot's `hodd-artifact-checks` tag says only that there were checks, so
-`hodd maintenance` treats every such snapshot as of unknown completeness and spares only the newest of them beyond
-the policy. A run with no source errors but a missing or wrong-sized artifact, for example because an exclude covers
-it, can then push out an earlier good one of the same day, week or month. `docs/maintenance.md` states the limit.
-
-**Fix:** have the run leave the result where the NAS can read it, for example by checking the artifacts before the
-snapshot is written.
-**Footprint:** `src/worker.rs`, `src/maintenance/retention.rs`, `docs/maintenance.md`.
-
-## LAT-111 - A killed worker takes its warning counts with it
-
-**Sources:** swarm work on parent warnings (implementer). **Evidence:** read in source.
-**When:** now. It takes such damage or notes in a run that is stopped at the deadline or on an interrupt.
-
-The worker sends the per-kind summaries of walk notes and repository damage (`note_warnings`) and the counts of failed
-parent tree lookups and rejected parent nodes only when the archive returns. A killed run has none of them in status.
-The walk notes, changed files, wrong index lengths and undecodable parent trees are still in the run log line by
-line. The two parent counts are nowhere, since the library writes those failures as `debug!`.
-
-**Fix:** none proposed.
-**Footprint:** `src/worker.rs` (`execute`, `parent_warnings`), `repo/archiver/parent.rs`.
-
-## LAT-112 - A journal failure that the retry recovers from is only in the log
-
-**Sources:** swarm work on the run journal (scout and implementer). **Evidence:** read in source, not run.
-**When:** now. It takes a transient write failure of `runs.jsonl` at the end of a run.
-
-When `record_outcome` fails to append and the second attempt in `publish` succeeds, one `log::warn!` line is the only
-trace. Status has no warning about a state disk that failed a write, and the run also skips compaction.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs`.
-
-## LAT-113 - Snapshots with the same time have no fixed order
-
-**Sources:** swarm work on snapshot equality (implementer). **Evidence:** read in source.
-**When:** now. It takes two snapshots with exactly the same time.
-
-`select_parent` picks with `max_by_key` on the time, and `hodd snapshots` sorts by the time alone, so equal times come
-out in the arbitrary order of the listing. Retention orders by time and then id. Either candidate is a valid parent,
-and the listing prints both, so the only effect is a choice or an order that can differ from one call to the next.
-
-**Fix:** order by time and then id in both places.
-**Footprint:** `src/supervisor.rs` (`select_parent`), `src/commands.rs`.
-
 ## LAT-114 - A root's recall-on-open veto is lost without a word when its parent cannot be queried
 
 **Sources:** swarm work on cloud roots (implementer and its spar partner). **Evidence:** read in source, not run.
@@ -400,31 +261,150 @@ run.
 **Fix:** none proposed.
 **Footprint:** `src/interrupt.rs` (`request`, `on_console`), `src/supervisor.rs` (`publish_status`).
 
-## LAT-120 - rest-server neither removes a failed config upload nor syncs a good one
+## LAT-121 - The content-defined chunker rebuilds its tables for every file
 
-**Sources:** swarm work on snapshot equality and init (scout). **Evidence:** read in the source of the clone in
-`research/rest-server`, which is newer than the pinned release. The pinned release was not checked, nothing was
-reproduced.
-**When:** now. It takes a failure or power loss during `init`.
+**Sources:** swarm work on interop coverage (implementer). **Evidence:** measured in a debug build only, about 1 ms per
+file with three reader threads loaded. The release cost was not measured.
+**When:** now. It takes a first backup, or any backup that reads many small files.
 
-`saveConfig` creates the config exclusively and, if copying the body fails, answers 500 and leaves the partial file, so
-later uploads get 403 and the repository has a config that cannot be read. It also never calls `syncFile`, unlike
-`saveBlob`. hodd takes an acknowledged config as stored without reading it back, and the doc of `publish` says that
-rest-server syncs a file before its 2xx, which does not hold for the config.
+`RabinChunkIter::new` calls `Rabin64::new_with_polynom`, which computes two tables of 256 entries, one with 63
+polynomial reductions per entry. `file_archiver.rs` makes one chunk iterator for each file it reads, also for a file
+shorter than the minimum chunk, which is never hashed. The tables depend only on the repository's polynomial.
 
-**Fix:** none proposed. Check the pinned release first.
-**Footprint:** `src/rest.rs` (`publish`).
+**Fix:** build the tables once per repository or archive and share them. Measure a release build first.
+**Footprint:** `repo/chunker/rabin.rs`, `repo/chunker/rolling.rs`, `repo/archiver/file_archiver.rs`.
+
+## LAT-122 - hodd records a link count for directories and named pipes, restic does not
+
+**Sources:** swarm work on interop coverage (implementer). **Evidence:** found by comparing every node field with stock
+restic 0.20.0 on Linux; `hodd_records_the_nodes_stock_restic_records` in `crates/hodd/tests/rest_server.rs` asserts the
+difference. Sockets were not compared.
+**When:** now.
+
+`node()` in `source/source.rs` stores `links` for every type, restic for files, symlinks and devices only. A
+directory's tree id therefore differs from the one restic would store, so the first stock backup into a hodd repository
+stores such trees again. Restores were not affected in the tests.
+
+Filing note: the work that found it recorded it as a known difference and did not change it. Leaving the count out
+changes the tree ids of the next backup once, with no effect on reuse of file content.
+
+**Fix:** none decided.
+**Footprint:** `source/source.rs`, `crates/hodd/tests/rest_server.rs`.
+
+## LAT-123 - An empty configured volume root leaves no node in the snapshot
+
+**Sources:** swarm work on ancestor metadata (scout). **Evidence:** read in source, not run.
+**When:** now. It takes a configured root that is a volume root and is empty, or has every entry excluded.
+
+`dir` emits no item for a volume root, which has no stat, and `TreeIterator` only makes ancestors of items, so the
+snapshot tree would have nothing at all for that root.
+
+**Fix:** none proposed.
+**Footprint:** `source/source.rs`, `repo/archiver/tree.rs`.
+**Existing entries:** LAT-009.
+
+## LAT-125 - A run without a worker result reports a summary of zeros
+
+**Sources:** swarm work on run results (scout). **Evidence:** read in source, not run.
+**When:** now. It takes a worker that ends without sending its result.
+
+`publish_status` takes the result with `unwrap_or_default()`, so status shows a summary of all zeros, no artifacts
+and no file error samples, even when the snapshot was committed with real counts.
+
+Filing note: the warning counts no longer depend on the result, since the worker sends them as they change. The
+summary and the file error samples still do.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs`.
+
+## LAT-126 - A state disk fault at the end of a run can show only in the log
+
+**Sources:** swarm work on the run journal (scout). **Evidence:** read in source.
+**When:** now. It takes a status write that is not durable, or a failed journal compaction.
+
+`status::write` returns success on `ReplaceError::NotDurable` after one `log::warn!`, and a failed compaction is also
+only a `log::warn!`, after status is written. Neither reaches `status.json` or the event.
+
+Filing note: the code documents both as deliberate. Check those reasons first.
+
+**Fix:** none proposed.
+**Footprint:** `src/status.rs`, `src/supervisor.rs`.
+
+## LAT-127 - The pipeline's input lock also covers the source walk
+
+**Sources:** swarm work on index and parent performance (scout). **Evidence:** read in source; the cost was not
+measured.
+**When:** now.
+
+No readahead sits before `ordered_map`, so the walk itself (`src.entries()`, attribute and stream collection,
+`TreeIterator`) runs under its input lock, not only the parent tree reads. A slow source directory stalls workers
+asking for their next file.
+
+**Fix:** none proposed.
+**Footprint:** `repo/archiver.rs`, `repo/pipeline.rs`.
+**Existing entries:** DEF-010 names only the parent tree reads.
+
+## LAT-129 - A backup drops VSS release messages when the release counts as ok
+
+**Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
+**When:** now. It takes a writer status that cannot be read after BackupComplete.
+
+`release_vss` in the supervisor records `Finished.messages` only if `!f.ok`. `finished()` adds "after BackupComplete:
+writer status unavailable" while leaving `ok` true, so a backup loses that message. `image` logs all messages.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs` (`release_vss`), `src/vss.rs`.
+**Existing entries:** HYG-050.
+
+## LAT-130 - The COM security warning is lost when snapshot creation fails
+
+**Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
+**When:** now. It takes COM security already set by the process and a failed create.
+
+The VSS worker collects "writer callbacks may fail with access-denied events" into `warnings`, which
+`requester::create` attaches only to a successful result. On a failed create, the case it would explain, it is neither
+returned nor logged.
+
+**Fix:** none proposed.
+**Footprint:** `crates/hodd-vss/src/win/worker.rs`, `crates/hodd-vss/src/win/requester.rs`.
+**Existing entries:** HYG-050.
+
+## LAT-134 - A console close can leave a false journal warning and no upkeep
+
+**Sources:** upgrade review of 0b9ecf0 to 3016f7e. **Evidence:** read in commits, not run.
+**When:** now. It takes a console close or a Task Scheduler stop.
+
+In a closing console the second try at the journal append comes after the status, so status can say the outcome cannot
+be confirmed in the journal although the retry then succeeds. A host whose runs all end in a console close never
+compacts its journal or prunes run directories, which are left to the next ordinary end.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs`.
+**Existing entries:** LAT-117, VER-222.
+
+## LAT-135 - What a given-up repository step does afterwards is not in status
+
+**Sources:** upgrade review of 0b9ecf0 to 3016f7e. **Evidence:** read in commits, not run.
+**When:** now. It takes a repository that does not answer before the worker starts.
+
+The supervisor stops waiting for the probe, open or listing and the thread goes on until the process ends. Warnings it
+raises then are in the run log but not in `status.json`. The time budget is only checked for REST, so a listing of a
+local or share repository goes on regardless; it only reads. The run lock is released shortly before the process ends,
+so a next run could for a moment share the cache with it.
+
+**Fix:** none proposed.
+**Footprint:** `src/supervisor.rs`, `src/repo.rs`.
+**Existing entries:** BUG-011.
 
 # Part 2: waits on, or resolved by, new work
 
-## LAT-045 - One unreadable index file stops every backup
+## LAT-045 - hodd cannot set an unreadable index file aside itself
 
 **Sources:** restore L10, prune L3, contract L3. **Evidence:** verified in all three; confirmed.
 **When:** waits on hodd's own repair, under the contract's rules.
 
-`GlobalIndex::load` fails if any listed index cannot be read from the server or the cache. One damaged
-file, or one uploaded by a faulty or hostile client, stops all backups to that repository. Listing
-snapshots still works. Refusing is right for safety, but there is no way out.
+One index file that is damaged, or uploaded by a faulty or hostile client, stops all backups to that
+repository, on purpose. Today the way out is stock restic by hand, as `docs/maintenance.md` describes.
 
 **Fix:** a repair command that sets the file aside. The contract leaves it out of the first version
 and says it should follow soon. Setting an index aside must end all sessions first and mark the
@@ -570,16 +550,16 @@ needed. Filing note: remove `remove` from `LocalBackend` or document it as not d
 **Footprint:** hodd's store (new), `repo/backends/local.rs`.
 **Existing entries:** DES-003 proposes to drop `remove`. BUG-058 covers directory syncs on Windows.
 
-## LAT-057 - A missing local directory lists as empty
+## LAT-057 - hodd's own server, prune and repair need the guard against missing directories
 
 **Sources:** check L5. **Evidence:** confirmed.
 **When:** waits on hodd's own prune, repair and server. Must be in place before they remove anything.
 
-`RepoLayout::list` returns an empty list when a type directory does not exist. That is right for a new
-repository. For prune or repair, an unmounted volume would look like a repository without snapshots or
-packs, and everything could be deleted.
+`RepoLayout::list` returns an empty list when a type directory does not exist. `hodd maintenance` guards
+restic's prune against that with `has_snapshots`, but restic lists again itself, so a volume that goes away
+in between is not caught. hodd's own prune can check the same listing that it deletes by.
 
-**Fix:** for the server's start and for maintenance, a missing directory is an error (contract 11.2).
+**Fix:** for the server's start and for its maintenance, a missing directory is an error (contract 11.2).
 "Packs but no snapshots" also stops destruction unless nothing was ever published (6.3).
 **Footprint:** `repo/backend/layout.rs`, `repo/backends/local.rs`; hodd's store and prune (new).
 

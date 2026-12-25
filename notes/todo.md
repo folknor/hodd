@@ -27,8 +27,6 @@ history or log chain.
 - Abrupt power-loss durability of the write-through publication.
 - The event source after a PowerShell upgrade (the message file lives in the
   PowerShell installation).
-- `vss-test` prints the shadow map's paths as raw UTF-16 code unit arrays; print them as
-  strings.
 - Open VSS questions: does a timed-out async op settle cleanly when its interfaces are
   released; can the minimum toolchain (`cast_signed`/`cast_unsigned` need Rust 1.87)
   build `hodd-vss` on Windows.
@@ -40,9 +38,10 @@ history or log chain.
   `error_count` among them. Require a `summary` with `error_count` and `unrepaired_trees`
   absent or zero and the `hodd-run` tag. Refuse `hodd-manifest-failed`,
   `hodd-unrepaired-trees` and an `original` that differs from the snapshot's id: restic
-  rewrote that snapshot and dropped the counts, so their absence proves nothing. Check
-  the expected artifacts in the tree of that exact id (`restic ls`); `hodd-artifact-checks`
-  only says that the run had some to check.
+  rewrote that snapshot and dropped the counts, so their absence proves nothing. With
+  `hodd-artifact-checks`, require `expected_files` in the summary and `expected_files_missing`
+  absent or zero. Older snapshots have neither count: check the expected artifacts in the tree
+  of that exact id (`restic ls`).
 
 ## Dependency removal queue
 
@@ -107,6 +106,14 @@ Open laterals:
   `brokkr check` would be expected to fail here. Read, not run.
 - For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
+- Stale statements in the notes files, read at cec0817: DES-017 in `design.md` says the synthesised ancestors have
+  mode 0755 "and nothing else", but on Unix they carry a uid and gid; DES-019 says `SharedIndexer` is an `Arc<RwLock>`,
+  but it is an `Arc` with mutexes inside; VER-047 names `MountPolicy` and `UnsupportedVolume`, which were removed. In
+  `pinky.md` (on hold), OWN-013 records the target volume root's metadata for a crossed mount where the code keeps the
+  mount folder's own, assigns a `reference/snapshot-fields.md` that does not exist, and the table still lists VER-005,
+  VER-006 and VER-078, which are closed.
+- `notes/benchmarking.md` says `brokkr bench --commit` builds the revisions in git worktrees, which the owner's rules
+  forbid. Settle that before comparing two commits with it.
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
