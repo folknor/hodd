@@ -435,7 +435,8 @@ fn derive_test_config(
         .parent()
         .context("test config path has no parent directory")?
         .to_path_buf();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::platform::create_private_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     if std::fs::read_dir(&dir)?.next().is_some() {
         bail!(
             "{} is not empty; derive a test config into a fresh directory",

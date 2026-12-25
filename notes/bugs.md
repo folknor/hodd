@@ -34,7 +34,7 @@ interrupted a repository request. (hodd-run)
 ## BUG-058 - Local repository writes are not made durable on Windows
 
 Files `hodd-repo` publishes on Windows now go through a write-through rename
-(`hodd_repo::durable`), but `layout::sync_dir` is still a no-op there, so nothing makes
+(`hodd_repo::durable`), but `durable::sync_dir` is still a no-op there, so nothing makes
 durable: `LocalBackend::create`'s type and shard directories and the root's ancestors, a type
 or shard directory a write creates lazily, and, on the `AlreadyExists` path, the entry of an
 identical file another writer (possibly restic, without write-through) published, which the

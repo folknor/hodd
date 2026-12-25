@@ -248,19 +248,6 @@ two should give way is the owner's call.
 **Fix:** none proposed.
 **Footprint:** `README.md`.
 
-## LAT-100 - `archive_with_parent_outcome` is left for two tests
-
-**Sources:** swarm work on parent warnings (implementer). **Evidence:** read in source.
-**When:** now, once nobody else is editing the two test files.
-
-`Repository::archive_with_parent_outcome` only wraps `prepare_archive` and `PreparedArchive::run`, and drops the
-parent's outcome on an error. Its callers are one test each in `rest_server.rs` and `restic_rewrite.rs`, and
-neither uses the outcome.
-
-**Fix:** call `Repository::archive` in both tests and delete the method.
-**Footprint:** `repo/commands/backup.rs`, `crates/hodd/tests/rest_server.rs`,
-`crates/hodd-repo/tests/restic_rewrite.rs`.
-
 ## LAT-101 - A mount stored under an alias of its volume's name is not crossed
 
 **Sources:** swarm work on VSS mounts (implementer). **Evidence:** read in source and in Microsoft's
@@ -287,25 +274,13 @@ an empty directory with a warning and the `hodd.content_not_captured` mark. File
 including ones never uploaded, are not backed up and are not named one by one. Listing the directory could make the
 provider fetch entries.
 
-With VSS, the same goes for a backup root below such a directory, where hodd sees its cloud tag: the walk refuses
-the root as an error (`passable_ancestor`), even if the root itself is all local. Where Windows hides the tag, the
+With `vss = "required"`, the same goes for a backup root below such a directory, where hodd sees its cloud tag: the walk
+refuses the root as an error (`classify_ancestor`), even if the root itself is all local. With `preferred`, the
+snapshot set is refused instead and every root is read live. Where Windows hides the tag, the
 root is read, and `enumerated_recall` queries the partly present parent for the root's name.
 
 **Fix:** none decided. First find out whether Windows can list only the local entries.
 **Footprint:** `source/reparse.rs`, `source/sys/windows.rs`, `source/source.rs`.
-
-## LAT-107 - Maintenance leaves config temporaries, and the guide does not say so
-
-**Sources:** swarm work on leftover uploads (implementer). **Evidence:** read in source.
-**When:** now.
-
-A killed write of the repository config by hodd leaves `config-tmp-<random>` in the repository root.
-`LocalBackend::leftover_uploads` looks only where files other than the config are written. Its doc comment says so;
-"Temporary files of interrupted uploads" in `docs/maintenance.md` names the directories covered and does not
-mention the root file among those to delete by hand.
-
-**Fix:** none proposed.
-**Footprint:** `repo/backends/leftovers.rs`, `docs/maintenance.md`.
 
 ## LAT-108 - Nothing warns about names that differ only in case
 
@@ -392,7 +367,7 @@ that denies listing or whose query fails. No provider is known to set that attri
 
 `enumerated_recall` asks `FindFirstFileW` for the root's entry in its parent and answers false when that fails. Only
 enumeration reports the attribute, so the root is then listed or read as local, with no warning. The same hint is not
-looked up for the ancestors of a shadow root (`passable_ancestor`). Since roots below cloud directories are accepted
+looked up for the ancestors of a shadow root (`classify_ancestor`). Since roots below cloud directories are accepted
 under VSS, this parent query is also reached for a cloud-tagged root under an untagged parent that has a recall
 attribute, which was refused at discovery before.
 
@@ -411,18 +386,6 @@ as text (`state::normalize` is lexical). An alias into production's cache, run d
 **Fix:** none proposed.
 **Footprint:** `src/state.rs`, `src/config.rs`.
 
-## LAT-116 - `derive-test-config` creates its output directory with inherited permissions
-
-**Sources:** swarm work on the test login and config paths (scout). **Evidence:** read in source.
-**When:** now.
-
-The command makes the directory with `std::fs::create_dir_all`, not `platform::create_private_dir_all`, before it
-checks that it is empty. The config file in it is private, but the directory takes whatever it inherits, and
-`password set` then writes the test password file there.
-
-**Fix:** none proposed.
-**Footprint:** `src/commands.rs` (`derive_test_config`).
-
 ## LAT-117 - A console close can still be cut short of its last steps
 
 **Sources:** swarm work on interrupts (scout). **Evidence:** read in source, not run.
@@ -436,31 +399,6 @@ run.
 
 **Fix:** none proposed.
 **Footprint:** `src/interrupt.rs` (`request`, `on_console`), `src/supervisor.rs` (`publish_status`).
-
-## LAT-118 - The README's exit table does not say that a scheduler stop can record exit 1
-
-**Sources:** swarm work on interrupts (scout). **Evidence:** the Windows Server 2022 time limit test recorded in the
-pilot guide and in `interrupt.rs`.
-**When:** now.
-
-The table gives 130 for "console close". Task Scheduler's time limit stop delivers a console close, and when the worker
-dies before the supervisor sees it, the status records exit 1. `docs/windows-pilot.md` and the module doc of
-`interrupt.rs` say so, the README does not.
-
-**Fix:** say it under the README's exit codes.
-**Footprint:** `README.md`.
-
-## LAT-119 - The README's account of a link as a backup path holds only for live reads
-
-**Sources:** swarm work on cloud roots (scout). **Evidence:** read in source, not run.
-**When:** now.
-
-"Configure" says that a backup path that is a symlink, junction or volume mount is recorded as an error. With
-`vss = "required"`, discovery refuses it and the whole run exits 22. With `preferred`, the one root fails the snapshot
-set and every root is read live, and the walker then records the link root as an error.
-
-**Fix:** describe all three modes, or change what VSS does with a link root.
-**Footprint:** `README.md`, `vss/win/volume.rs`.
 
 ## LAT-120 - rest-server neither removes a failed config upload nor syncs a good one
 

@@ -94,70 +94,19 @@ Open laterals:
   --hotpath` refuses it.
 - hodd#13 (move to straumr) is still open although f9bd555 landed the move. What
   remains may only be the Windows runs under item 5, which is a guess.
-- Stale statements in the notes files, found by swarm work.
-  DES-006 (`design.md`) counts `ErrorKind` variants that include `ExternalCommand` and
-  `Other`, which no longer exist, and omits that `listed_result` also matches
-  `FILE_TOO_LARGE`.
-  VER-031 and VER-044 (`verification.md`) record largely the same unproven mount
-  crossing.
-- The swarm's session ledger (`data/replace-restic/ledger.md`, the orchestrator's file)
-  still queues VER-066 although it landed, and names
-  `notes/replace-restic/items.md`, which does not exist.
-- More stale statements in the notes files. `design.md`: DES-047 says no compatibility is
-  owed for the status and journal shapes, DES-023 calls the status.json schema "explicitly
-  not stable" (both against `AGENTS.md`), DES-050 says `publish_status` finds the newest
-  good run and `compact` re-derives it (the rule is now `journal::last_success`, and
-  `compact` keeps good runs newer than the newest listed one), DES-018 names
-  `EntriesVariants::Ids` (now `Data`, with a length per blob that parent reuse needs, which
-  the proposed shape drops), DES-012 names `Tree::parent_from_backend` (now on
-  `StoredTree`).
-  Section 8.3 of `replace-restic/research-check.md` cites `reusable_node` (now
-  `reusable_content`, which also checks lengths). HYG-048 (`hygiene.md`) says a pinned
-  `actionlint` is in `interop-bin/`; only restic and rest-server are, and the fetch script
-  knows no other.
-- The two documents on the design on hold disagree on how long a forgotten backup stays
-  recoverable: `hodd-2.0.md` says 30 days, `replace-restic/contract.md` (U2) a grace time
-  of 14 days.
 - `brokkr test` always includes ignored tests and limits each to 20 s, so a filter that
   matches `rest_transfer_speed` (`rest.rs`, a measurement run by hand) fails on the time
   limit.
-- Further stale statements in the notes files, found by swarm work. `design.md`: DES-047
-  names `Settled { commit, ending, partial }` (`settle` now returns the worker's result),
-  and its proposed `Committed { snapshot, quality }` cannot express a run that committed
-  and is not judged yet, now a normal journal state; DES-048 has `run_worker` interpret
-  the result, which `Run::judge` now does; DES-052 and DES-059 say `register-task.ps1`
-  gets the event source from `check-config --event-source` (it reads `check-config
-  --json`); DES-061 says `sql-backup.ps1` requires SYSTEM to be sysadmin, and DEF-077
-  (`bugs-defect.md`) speaks of a SYSTEM-must-be-sysadmin path (the hook says no sysadmin
-  is needed). BUG-058 (`bugs.md`) names `layout::sync_dir` (now `durable::sync_dir`).
-  OWN-011 (`pinky.md`) says README states that Linux backups record no extended
-  attributes or ACLs, and it no longer does.
 - `crates/hodd-repo/README.md` ("Local storage and cache") ends the Windows limitations
   with "not yet run on Windows", while the module doc of `durable.rs` says native Windows
   CI exercises no-replace publication through the local backend. The sentence may mean
   only the durability limitations.
-- The swarm's session ledger still lists as in flight or queued work that it also records
-  as landed, in its "In flight" and "Still editing" sentences and the accountant 1 queue.
-- The swarm's scout report directory (`data/replace-restic/swarm/`) holds agents' working
-  files (`edit_lat032*.py`, `spar-prompt-LAT-032*.md`) that no accounting step deletes.
-  Agents also share one scratchpad, where one overwrote a `churn.py` that was possibly
-  another's.
 - For the kvakk project, not hodd, and not filed in bz: the `script_check` in its
   `brokkr.toml` that runs `reporters/windows/test/compat.ps1` calls
   `/opt/microsoft/powershell/7/pwsh`, which does not exist on this host, so its
   `brokkr check` would be expected to fail here. Read, not run.
-- For the swarm's orchestrator: agents started from a session that began before the commit stating that hodd runs on
-  live servers are still handed the old `AGENTS.md` text ("no live hosts and no deployments", "break things") in their
-  context. The file at HEAD is right.
 - For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
-- More stale statements in the notes files, found by swarm work. VER-057 (`verification.md`) calls console close
-  delivery and the close deadline uncovered, while VER-178 records a passing case where a console close cuts a cleanup
-  hook; logoff, shutdown and the VSS leave-set path may still be uncovered. DES-029 (`design.md`) places the
-  `PROVIDER_STATE` masking in `stat_full` (now `reparse::recorded_attributes`) and names `SdPolicy` (now `WalkState`).
-  DES-039 cites a link-root defect in `bugs-defect.md` that is gone, and says the reparse-root check never runs on
-  live reads, while the walker now rejects link roots there.
-
 ## Later
 
 - M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune

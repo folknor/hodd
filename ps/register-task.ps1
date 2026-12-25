@@ -24,7 +24,7 @@
 #
 # The Windows end-to-end checks (scripts/windows-e2e.ps1) register the task with this script
 # and run it as SYSTEM. Their time-limit backstop case, where Task Scheduler ends the run
-# and the next timed trigger still starts, needs a Windows run to prove it.
+# and the next timed trigger still starts, passed on Windows CI.
 
 #Requires -Version 7.2
 #Requires -RunAsAdministrator

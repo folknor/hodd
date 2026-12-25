@@ -25,11 +25,6 @@ ruling; the fix pass decides.
    inline instead.
 ```
 
-## HYG-212 - The task registration script still calls its backstop case unproven
-
-The header of `ps/register-task.ps1` says that the time limit backstop case of `windows-e2e.ps1` needs a Windows run to
-prove it. DEF-071 in `bugs-defect.md` records that the case passes on Windows CI. (swarm work on interrupts)
-
 ## HYG-211 - Reconciliation and retention each judge a snapshot's completeness
 
 `recorded_quality` in `crates/hodd/src/supervisor.rs` (complete or partial) and `Evidence::of` in
@@ -38,12 +33,13 @@ count that marks a backup as partial has to be added to both, and nothing checks
 answers would do, with reconciliation taking unknown as partial. DES-047 in `design.md` records another copy of the
 rule. (swarm work on retention)
 
-## HYG-210 - The backup-write warning lint misses two files on the write path
+## HYG-210 - Temporary file cleanup warnings can bypass backup diagnostics
 
-The `backup-write-warnings` textlint in `brokkr.toml` covers `crates/hodd-repo/src/backend/**` and other modules,
-but not `crates/hodd-repo/src/backends/local.rs` or `durable.rs`, both on the backup write path. `durable.rs` calls
-`log::warn!`. Whether those calls should go to the warning sink was not established. (swarm work on leftover
-uploads)
+`backends/local.rs` is covered by `backup-write-warnings`. Its `write_atomically` uses
+`durable::TempFile`. Failed discard after no-replace publication or a collision, and failed
+removal in Drop, can log during a backup. The shared file and backend interfaces carry no
+per-run sink. Thread one through those paths before linting them. The standalone
+`remove_leftovers` sweep also logs outside the write path. (swarm work on leftover uploads)
 
 ## HYG-011 - Exit codes are restated and the classification differs per command
 

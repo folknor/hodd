@@ -178,14 +178,13 @@ hodd-source tests and the archiver tests. (repo-storage)
 ## DES-006 - Error codes on a string-template error are used as control flow
 
 Shape now. Program decisions match on the `ErrorCode` attached to `RusticError`:
-`listed_result` turns `FILE_ID_MISMATCH` and `FILE_UNDECODABLE` into `ListedFile::Unreadable`
+`listed_result` turns `FILE_ID_MISMATCH`, `FILE_TOO_LARGE` and `FILE_UNDECODABLE` into `ListedFile::Unreadable`
 and propagates everything else; `read_key_file` turns `FILE_ID_MISMATCH` and `FILE_TOO_LARGE`
 into "unusable key" strings; the binary's `repo.rs` branches on `is_incorrect_password()`.
 Whether a failure means "bad bytes" or "could not fetch" is therefore decided by whether some
 layer remembered `.attach_error_code(...)`. `undecodable_file` re-wraps decrypt errors to add
 C009, and the cache's `with_cached_failure` re-wraps errors and keeps the code only because it
-appends rather than replaces. `ErrorKind` has 15 variants (`ExternalCommand` and `Other` are
-rustic remnants). The `error.rs` module doc prescribes local error types for `pub(crate)`
+appends rather than replaces. The `error.rs` module doc prescribes local error types for `pub(crate)`
 functions and nothing in the crate follows it (the stale doc itself is also recorded with the
 stale-doctrine entry in `hygiene.md`).
 
@@ -304,7 +303,7 @@ same question and belongs in the same sink, not the tree archiver (DES-012). (re
 ## DES-012 - Live-read repair is smeared across Parent, Tree, TreeArchiver and the index
 
 The invariant "a listed tree we could not read must be rewritten" is implemented by
-`Tree::parent_from_backend` plus `LiveRead` (`blob/tree.rs`, which therefore knows about marked
+`StoredTree::parent_from_backend` plus `LiveRead` (`blob/tree.rs`, which therefore knows about marked
 packs and backup parents), `load_parent_tree` plus `LiveReadFailures` (`parent.rs`, shared via
 `Arc<Mutex>` into the tree archiver), `TreeArchiver::{failures, rewritten, skipped,
 skipped_bytes, repair_skipped_failures}` with the 64 MiB retention budget, the `unrepaired` list
@@ -409,13 +408,14 @@ prefixes the guard has already rejected; those branches are dead. (repo-pipeline
 
 ## DES-018 - The index's in-memory representation picks its shape at runtime
 
-`EntriesVariants::{Ids, FullEntries}` is chosen per `BlobType` at construction and matched on
+`EntriesVariants::{Data, FullEntries}` stores data ids with optional plaintext lengths for
+parent reuse or full tree locations. The variant is chosen per `BlobType` at construction and matched on
 every `has` and `get_ids`; `get_ids(BlobType::Data, ..)` silently returns empty. `ReadIndex` is
 a trait with one real implementation (`Index`, wrapped by `GlobalIndex`, wrapped again by
 `ReadGlobalIndex: Clone + Send + Sync + 'static`), and every pipeline type is generic over `I:
 ReadGlobalIndex` and `BE: DecryptFullBackend` for that. Right shape: `struct Index { trees:
-Vec<TreeEntry>, tree_packs: Vec<PackId>, data: Vec<BlobId>, sizes: BlobTypeMap<u64> }` with
-`has_tree`, `tree_locations`, `has_data`, and no `has(tpe, ..)` or `get_ids(tpe, ..)`. Drop the
+Vec<TreeEntry>, tree_packs: Vec<PackId>, data: Vec<DataEntry>, sizes: BlobTypeMap<u64> }` with
+`has_tree`, `tree_locations`, `has_data` and a length lookup for `reusable_content`, and no `has(tpe, ..)` or `get_ids(tpe, ..)`. Drop the
 `ReadIndex`/`ReadGlobalIndex` generics in the pipeline in favour of `&Index` (or `Arc<Index>`),
 removing a type parameter from `Archiver`, `FileArchiver`, `TreeArchiver` and `Parent`.
 `read_first`/`IndexEntry::read_data` (blob reading with fallback and warnings) is a repository
@@ -522,7 +522,7 @@ binary-level status file to confirm a seed exists (`mutate` and `summarize` read
 `state/status.json` and the repository layout).
 
 Cost. A repository-library test depends on a CLI-benchmark script, on Python 3.11 at test time,
-on the hodd binary's status.json schema (explicitly not stable) and on a filename convention.
+on the hodd binary's status.json schema (preserved across upgrades) and on a filename convention.
 Changing `status.json` breaks the verifier through a Python script. The generator is a bench
 artifact versioned with `brokkr.d` changelogs, and the verifier silently rides on it.
 
@@ -615,8 +615,8 @@ modules under one name.
 Shape now. What hodd does with an entry is decided in three places. `reparse::classify` turns
 attributes and tag into an `EntryClass` (Windows only, called from `sys/windows.rs`).
 `sys/windows.rs::stat_full` then makes recording policy: which kinds get a security descriptor
-and EAs (`with_sd`), and which kinds have `PROVIDER_STATE` masked out of the recorded
-attributes; `stat_basic` decides `size` is zero for non-files. `sys/mod.rs::Stat::crossed_mount`
+and EAs (`with_sd`). `reparse::recorded_attributes` masks provider state for selected classes.
+`stat_basic` decides `size` is zero for non-files. `sys/mod.rs::Stat::crossed_mount`
 repeats the `PROVIDER_STATE` mask and rewrites `mode` for a crossed mount, recorded as a
 directory. `source.rs::visit_stat` maps `Kind` to `NodeType`, decides descend, cross,
 emit-empty or error-for-root, and emits notes. `EntryClass` and `Kind` are nearly the same enum
@@ -659,8 +659,8 @@ with a `sys` backend trait (stat_at, open_at, read_dir, open_dir) plus a scripte
 backend returning raw `FILE_BASIC_INFO`-style attributes, reparse tags, reparse buffers and EA
 buffers, so the real `stat_basic`, `stat_full`, `classify` and masking code runs on Linux and only
 the thin syscall layer stays Windows-only. The portable logic trapped in `sys/windows.rs` today
-(the classify-to-Kind mapping, the `PROVIDER_STATE` mask in `stat_full`, the `with_sd` kind list,
-the High/Low/None SD fallback in `open_meta`, the `SdPolicy` one-shot report, the EA buffer-growth
+(the classify-to-Kind mapping, the `PROVIDER_STATE` mask in `recorded_attributes`, the `with_sd` kind list,
+the High/Low/None SD fallback in `open_meta`, the `WalkState` one-shot report, the EA buffer-growth
 loop) has no test and is logic, not syscalls. The `source.rs` module doc describes handle-relative
 traversal, verified mount crossings and a replaced mount folder read from its parent volume, all
 Windows behaviour whose only evidence is the Linux simulation; the hunter thinks the code is
@@ -791,9 +791,8 @@ Cost. Each layer has its own idea of the root: hodd-source's alias detection use
 hodd-vss's uses handle-derived volume paths, the map uses textual originals; they agree only by
 convention. A root hodd-source canonicalised to one spelling and hodd-vss discovered under
 another produces a map whose `original` components do not match what the walker queries, and
-the symptom is a root without a read path (an internal error) at run time. The reparse-root and
-remote-drive checks live only in the VSS path, so `vss = "off"` and `preferred` fallback runs
-never perform them (the link-root defect in `bugs-defect.md` is one consequence).
+the symptom is a root without a read path (an internal error) at run time. VSS discovery rejects link roots before planning. With VSS off or after preferred fallback,
+the live walker rejects each link root during the walk.
 
 Right shape. One root-discovery step, run once in the supervisor before the VSS mode is
 decided, producing a `DiscoveredRoot { original: ParsedPath, volume, rel, file_id }` list. The
@@ -928,13 +927,8 @@ Both the binary-control and the binary-reporting hunter report this.
 Shape now (binary-control). One run's ending is described by `status::Commit` (Committed, Not,
 Unknown), `journal::State` (Started, Committed, Not, Unknown), `Quality` (separate, an
 `Option`), `Exit`, `exit::Outcome` (derived from `Exit` for after-hook `HODD_RESULT` and
-`eventlog::event_for`), `supervisor::Ending` and `Settled { commit, ending, partial }`. `publish`
-maps `Commit` to `State` by a manual `match`. The "complete or partial" rule is written twice:
-in `run_worker` (`error_count > 0 || unrepaired > 0`, plus artifact checks) and in `reconcile`
-(`error_count == 0 && unrepaired_trees == 0 && !tags.contains(UNREPAIRED_TREES_TAG)`), and they
-differ, since reconcile also checks the tag; dry-run has a third version. A snapshot with the tag
-but zero `unrepaired_trees` in its summary would be Complete live and Partial on reconcile;
-whether that can happen depends on the archiver, and one function would remove the question.
+`eventlog::event_for`), `supervisor::Ending` and the worker report returned by `settle`.
+`Run::judge` evaluates the live report and reconciliation uses `recorded_quality` on stored snapshots.
 
 Shape now (binary-reporting). `journal::Quality` is defined in the journal but is mainly a status
 field (`Status.quality: Option<journal::Quality>`). `Status` is a flat bag: `exit_code: u8`,
@@ -949,36 +943,32 @@ problem: `is_good()` needs both `state == Committed` and `quality == Complete`, 
 `"b"` for timestamps), and every other field is assigned one by one in `publish_status`.
 
 Cost. A new ending (for example "committed but VSS left") needs edits across all these types,
-and drift between the two quality rules is already visible. The supervisor alone keeps the
-status fields consistent, through mutable fields (`self.commit`, `self.snapshot_id`,
-`self.quality`) that several message handlers update independently (`Committed` with an id is
-set in two places around worker-message handling). Every consumer re-derives what counts as a
-good run: `Entry::is_good`, `compact`'s `newest_good`, `publish_status`'s `last_success`.
+and the supervisor keeps the status fields consistent through independent updates.
+`publish_status` calls `journal::last_success` for the newest good run without a missing snapshot.
 `run_id`, `started`, `finished` and `time` are `String`, so `status --max-age` re-parses
 `last_success.time` at read time and can fail with a parse error (exit 1 through `anyhow`) on a
 file hodd wrote itself.
 
 Right shape. One outcome type, owned by neither status nor journal (a small `outcome.rs`):
-`enum Commit { Committed { snapshot: SnapshotId, quality: Quality }, Not, Unknown }`, plus an
-`Ending`. `Exit`, the journal `Entry`, `Status`'s commit, quality and snapshot id, and
+`enum Commit { Committed { snapshot: SnapshotId, quality: Option<Quality> }, Not, Unknown }`, plus an
+`Ending`. A committed run awaiting judgment has no quality yet. `Exit`, the journal `Entry`, `Status`'s commit, quality and snapshot id, and
 `HODD_RESULT` are all projections of it, written once. Quality-from-summary is one function on
 the snapshot summary, used by the live path and reconciliation. The journal's `State` becomes
-`Started | Settled(Commit)`. `Status` embeds `Commit` and drops its separate `snapshot_id` and
+`Started | Settled(Commit)`. `Status` embeds `Commit` and internally drops its separate `snapshot_id` and
 `quality`. VSS becomes `enum Vss { Off, Fallback{..}, Used { release, writers, findings } }`, so
 the release state exists only when a set did. Times are `jiff::Timestamp` (serde supports it) and
-ids `RunId`/`Id`. `LastSuccess` carries a required snapshot id. Serde shapes can stay close to
-today's (tagged enums flatten fine); no compatibility is owed. The reporting hunter calls it a
+ids `RunId`/`Id`. `LastSuccess` carries a required snapshot id. Preserve the existing status and journal formats across upgrades. The reporting hunter calls it a
 medium-sized rewrite that removes a class of bugs instead of guarding against them. Reach:
 `exit.rs`, `status.rs`, `journal.rs`, the supervisor's state fields and
 `publish`/`publish_status`, `report::status`, and the e2e assertions on `status.json`. (The
 `Exit::Interrupted` to `Outcome::Failed` mapping, which the two hunts read differently, is
 recorded with the exit-code entry in `hygiene.md`.) (binary-control, binary-reporting)
 
-## DES-048 - run_worker mixes transport, supervision and verdict, and the transcript is scattered
+## DES-048 - run_worker mixes transport and supervision, and the transcript is scattered
 
 `run_worker` (about 260 lines) encodes the job, spawns, starts a handoff thread for stdin and a
 reader thread for stdout, runs the supervision loop, runs a second join and drain loop, then
-interprets the result. What the worker said is stored partly in locals (`started`, `fatal`,
+calls `Run::judge` to interpret the worker report. What the worker said is stored partly in locals (`started`, `fatal`,
 `exit_status`, `stop`, `report_complete`) and partly on `self` (`commit`, `snapshot_id`,
 `result`, `diagnostics`), because `drain` writes into `Run` directly; `settle` then gets a
 `WorkerOutcome` rebuilt from both. The protocol's central rule ("`not` needs a complete
@@ -1024,7 +1014,7 @@ beside `protocol.rs`. (binary-control)
 Both the binary-control and the binary-reporting hunter report this.
 
 Shape now (binary-control). `check_binding`, `reconcile`, `root_strings`, the
-`attributable` rule, `last_success` and `unresolved_runs` in `publish_status`, and the
+`attributable` rule and `unresolved_runs` in `publish_status`, and the
 journal-compaction gate are all methods on `Run`, which carries `entries`, `repositories`,
 `history_clean`, `journal_intact` and `listed_snapshots` for them; `select_parent` is a free
 function beside them. The journal module offers
@@ -1034,10 +1024,10 @@ rules for what they mean.
 Shape now (binary-reporting). `journal.rs` returns raw material, `JournalRead { entries,
 warnings, omitted_warnings, lines, repositories }`, and `supervisor::publish_status` applies the
 policy: whether the history is attributable (`repositories.len() == 1`, or a clean unbound
-journal), clearing the entries if not, finding the newest good entry for `last_success`,
+journal), clearing the entries if not, calling `journal::last_success`,
 filtering unresolved runs minus the current one, choosing `repository_id`. `Journal::compact`
-re-derives "newest good" and part of the attribution rule on its own ("an unbound journal with
-an unreadable line is left as it is"). The supervisor holds a copy of the entries
+keeps listed good runs and good runs newer than the newest listed good run. If none is listed,
+it keeps all good runs. The supervisor holds a copy of the entries
 (`self.entries`) and patches the current run's entry in place after appending it (`publish`), so
 the journal file and the in-memory list are two sources of truth during a run.
 
@@ -1106,7 +1096,7 @@ block loses the event export on a broken config, exactly when the events matter.
 `task_time_limit_minutes` belongs to scheduling but lives in `supervisor.rs`. Right shape: the
 event source answered without a config; the task limit with its `--task-max-runtime` override
 moved into a scheduling module (or into `hodd schedule install`, DES-059), and the single-value
-flags retired once `register-task.ps1` and `windows-e2e.ps1` read the JSON. Reach: `commands.rs`,
+flags retired once callers use JSON for the remaining queries. Registration already reads the event source from JSON. Reach: `commands.rs`,
 `cli.rs`, `register-task.ps1`, `server-smoke.ps1`, `windows-e2e.ps1`. (binary-control,
 windows-scripts)
 
@@ -1251,8 +1241,8 @@ PowerShell owns the actions and re-derives or scrapes the facts back out through
 one-off probes and regex parsing.
 
 Shape now. `ps/register-task.ps1` registers the task, but every value it needs comes from hodd:
-`check-config --task-time-limit` (optionally `--task-max-runtime`) for the limit and
-`check-config --event-source` for the source name. It hand-quotes the config path with its own
+`check-config --json` for the source name and default limit, and `check-config --task-time-limit`
+with `--task-max-runtime` for an override. It hand-quotes the config path with its own
 `Quote-WindowsCommandLineArgument` (a reimplementation of the MSVCRT argv rules that Rust's
 `std::process` already implements and that `platform::spawn_hook` on Windows must also get right),
 builds the action string, and registers the event source through .NET
@@ -1266,9 +1256,8 @@ re-registering with a hand-edited action) desynchronises the argument from the r
 hodd cannot see it; the comment in `register-task.ps1` and the README ("until then, backups
 refuse to start") describe a guarantee that holds only while nobody touches the task. "Lowering
 max-runtime leaves the old, looser backstop in place" is an accepted imprecision existing only
-because the limit is frozen at registration. Three CLI flags (`--task-time-limit`,
-`--task-max-runtime`, `--event-source`) and the `Report` enum in `commands.rs` exist purely to
-feed this script; `--task-max-runtime` is an override whose only validation ("at least
+because the limit is frozen at registration. Registration uses two CLI flags for the override
+(`--task-time-limit`, `--task-max-runtime`); `--task-max-runtime` is an override whose only validation ("at least
 max-runtime") lives in `check_config`, far from the formula. The event source registration
 depends on the PowerShell install's message file (the script itself warns a PowerShell upgrade
 can break rendering, and `eventlog.rs` documents the dependency on the script), so the Rust event
@@ -1332,12 +1321,12 @@ hook phase, `status.rs`; the `sql-backup.ps1` manifest shape. (windows-scripts, 
 
 ## DES-061 - The SQL hook's central promises are not what CI proves
 
-`sql-backup.ps1` states it runs as SYSTEM, requires SYSTEM to be sysadmin, and relies on the SQL
+`sql-backup.ps1` states it runs as SYSTEM, needs database creation rights without requiring sysadmin, and relies on the SQL
 service account writing `-Stage`. The SQL CI job (`windows-e2e.ps1 -Sql` dot-sourcing
 `windows-sql.ps1`) runs `hodd backup` from the runner's elevated interactive account, not SYSTEM,
 with a 2 minute timeout, one database, and Express, so the `COMPRESSION` branch never runs. It
 also skips the scheduled-task case entirely, because that sits in the non-SQL `else` branch. The
-privilege model the hook documents (SYSTEM sysadmin, service-account write on the stage) is the
+privilege model the hook documents (SYSTEM with database creation rights, service-account write on the stage) is the
 most likely first-deployment failure and is untested, while the README presents the hook as if
 proven; the compression branch and the multi-database loop (including partial cleanup on a
 mid-loop failure) are unexercised. Right shape: run the SQL hook case through the scheduled

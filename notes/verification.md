@@ -36,14 +36,13 @@ No test was found in which the append of a run's outcome fails and the retry in 
 failed status write turns exit 0 into 1. `unrecorded_outcome_keeps_the_exit_and_is_reconciled` covers only the case
 where both appends fail. (swarm work on the run journal)
 
-## VER-220 - Some tests skip part of their coverage and still pass
+## VER-220 - The two-hop mount test passes without its fixture
 
-`crates/hodd-source/tests/walk.rs` and `crates/hodd/tests/rest_server.rs` print "file capability fixture skipped"
-and go on without it when the capability cannot be set, as for an ordinary user. A directory sync test in
-`rest_server.rs` skips when the process can read mode 0300 directories, and the two-hop mount test in
-`crates/hodd-vss/tests/windows.rs` returns success with a SKIP line without its fixture. The harness hides the output
-of a passing test, so neither `brokkr check` nor a workflow shows it. Which of these happen on the GitHub runners is
-unknown. (swarm work on CI)
+`two_hop_mount_resolves_to_child_shadow` in `crates/hodd-vss/tests/windows.rs` prints a SKIP line and returns
+success if `HODD_VSS_MOUNT_FIXTURE` is not set. The harness hides the output of a passing test. It is an ignored
+test and `windows-vss.ps1` skips it by name without the fixture, so only a plain `--ignored` run is misled.
+`shadow_walk_crosses_two_volume_mounts` fails in the same case. Whether the Linux workflow can set the file
+capability that two tests now require shows on its first run. (swarm work on CI)
 
 ## VER-221 - The frozen status report test does not check the printed version
 
@@ -58,8 +57,9 @@ returns the whole content, and that both hold on a shadow copy, with and without
 fixture creates a cloud file. The rule rests on Microsoft's "Handling placeholders" page and on attribute values
 reported by others. Also unproven: that a backup root in or below a cloud directory is captured with VSS. hodd
 accepts the tag, but if Windows does not open names through such a directory on a shadow copy, `verify_root` fails
-the whole snapshot set. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file`
-takes from Microsoft's documentation. (swarm work on cloud files)
+the whole snapshot set. That `vss = "preferred"` falls back to live reads for a root below a partly present cloud
+directory. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file` takes from
+Microsoft's documentation. (swarm work on cloud files)
 
 ## VER-214 - The Linux workflow and the new Windows workflow steps have never run
 
@@ -69,8 +69,9 @@ first run has to show that the identity script works under Git Bash, that C: is 
 names, that xorriso installs and the ISO readback test passes with it, and that the suite passes on
 `ubuntu-24.04` with `--all-features` and one test at a time. It also prints the file system of the checkout
 volume, which no log shows so far. It is also the first run of the Windows code and
-of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outside the workflows. (swarm work
-on CI)
+of the `windows-e2e.ps1` changes not yet pushed, so it can fail for reasons outside the workflows. The lifecycle
+cases `cleanup-interrupt-twice` and `repository-interrupt` in `windows-lifecycle.ps1` are among what has not run.
+(swarm work on CI)
 
 ## VER-215 - The index repair step in the maintenance guide has not been run
 
@@ -90,13 +91,6 @@ The interop test compares `security.capability` with a stock restic backup at ca
 needs privileges. That stock restic restores the capability from a hodd snapshot is unproven. User attributes and
 ACLs are restored in the test. (swarm work on Linux extended attributes)
 
-## VER-207 - The Windows tree fixture is not a tree restic would write
-
-`crates/hodd-repo/tests/fixtures/restic_windows_tree.json` lists "Shares", "report.docx", "plain.txt", which
-is not strictly increasing byte order; restic 0.20.0 restore rejects such a tree. The test decodes node by
-node, so nothing notices. VER-034 covers that the fixture is transcribed, not this. (swarm work on tree
-decoding and parent reuse)
-
 ## VER-018 - Bench contract tests echo their stubs
 
 `benches/tests/bench-contracts.lua` are honest contract tests of argv and ordering with stubbed
@@ -105,15 +99,6 @@ only echo the stub. The real correctness gates live in `backup-v1.py summarize` 
 `run_pipeline`, which the contracts never exercise. The positional checks
 (`origins[7] == "input"`, `argv[3] == "8"`) are tied to argument order, so a reordering breaks
 them with no behaviour change. (repo-verify)
-
-## VER-027 - No test drives a damaged cached file through the real read stack
-
-Cache tests use `cached()`, a scripted store serving arbitrary bytes; cache verification is
-`hash(content) == id`, the real check, so they are sound for what the cache does. What they do
-not reach: in production the cache sits over a `DecryptBackend`, and no test drives a real
-`Repository` read through cache plus decrypt plus `LocalBackend` with a damaged cached file.
-`index_load_evicts_cached_packs_no_index_names` in `repository.rs` is the only stacked test. The
-hunter rates it low risk, noted for completeness. (repo-storage)
 
 ## VER-042 - source.rs and walk.rs define the same ok() helper
 
@@ -203,12 +188,6 @@ shape AGENTS.md warns about. (binary-reporting)
 
 (binary-reporting)
 
-## VER-078 - The two backends' "missing repository" semantics are never compared
-
-`repo.rs::local_probe_distinguishes...` is good, but the local `probe` treats an empty
-`list(Config)` as missing while REST relies on a 404. The two backends' "missing" semantics are
-tested separately and never compared against each other. (binary-reporting)
-
 ## VER-080 - The smoke's production guard is endpoint equality, not repository identity
 
 `hodd derive-test-config` (`config::derive_test_config`, `RepoLocation::same_endpoint`) refuses
@@ -228,14 +207,12 @@ of the CI comparison). It does not compare SACL, attributes, timestamps or EAs, 
 checks. The README claims no more, so this is consistent, but a real-server run proves less than
 CI on exactly the metadata that differs between hosts. (windows-scripts)
 
-## VER-013 - Incremental reuse is proven only partly in brokkr check
+## VER-013 - Incremental reuse on Windows awaits its first run
 
-`e2e.rs` and `rest_server.rs` now assert exact parent, unmodified and changed counts. What
-remains: the one check of the exact set of opened files is hodd-verify's `incremental` case, which
-does not run in `brokkr check`; Windows
-parent reuse (the values hodd-source fills into inode, device id and ctime there) is untested
-anywhere automated; and the hodd-source walk fixture no longer round-trips through a repository,
-so its exact tree equality and zero-changed-files assertions are gone with it. (repo-pipeline)
+`crates/hodd-source/tests/round_trip.rs` asserts the exact set of files a later backup opens and compares every
+stored node with the walked one, on Linux and Windows. It has only been linted for Windows. Its first run there
+has to show that inode, device id and change time stay the same between two backups of an unchanged NTFS
+directory, directories included. (repo-pipeline)
 
 ## VER-039 - Multi-root walk order on Windows is unproven
 
@@ -245,11 +222,12 @@ Windows e2e has a single root. (source)
 
 ## VER-044 - Mount crossing through a real shadow is unproven
 
-The two-hop VSS test is now opt-in (`HODD_VSS_MOUNT_FIXTURE`), fails on VSS errors when enabled,
+The walker test `shadow_walk_crosses_two_volume_mounts` is opt-in (`HODD_VSS_MOUNT_FIXTURE`), fails on VSS errors when enabled,
 and the default run no longer builds the VHDX fixture. Real mount discovery and
 crossing into a child shadow by the mount's target remain unproven: run the opt-in case on a host whose
 provider takes all three volumes in one set, or add a one-hop case to hosted CI once a fixture is
-shown to work there. (vss, windows-scripts)
+shown to work there. A real-shadow case for a planned mount replaced by an ordinary directory is
+still missing. (source, vss, windows-scripts)
 
 ## VER-045 - The VSS drop cleanup test has not run on Windows
 
@@ -269,21 +247,6 @@ The pure hook tests now compile on Windows. The run-directory pruning test still
 directory handles and the artifact-path test Unix root syntax, and the wider gap stands: the
 commands tests are unix-only and `platform.rs`'s Windows process, job and console code has no
 unit tests. (vss, binary-control)
-
-## VER-005 - Interop shapes still missing
-
-`restic_reads_what_hodd_wrote` now backs up about 24 MiB of varied data with small packs and
-several index files, and restores empty entries, a FIFO, symlink, hard link, non-UTF-8 name,
-sparse file and file root. Still not covered: index rollover by count or age, duplicate-tree
-repair, a tree large enough to matter, and socket or device nodes (restic recognises sockets but
-does not recreate them on restore, so they need a decode assertion). (repo-storage,
-repo-pipeline)
-
-## VER-006 - Node metadata parity with stock restic is partial
-
-The interop test now compares restored mode, uid, gid, mtime and link target with the source, and
-selected `cat tree` fields of a file, directory and symlink with a stock-restic backup. Full
-node-field parity and atime and ctime are not compared. (repo-pipeline, source)
 
 ## VER-030 - Windows walker coverage gaps
 
@@ -335,12 +298,6 @@ None of it runs as `LocalSystem` in its real profile, which is how the scheduled
 ACL test under SYSTEM, or inspect a published file's DACL in the SYSTEM-run server smoke.
 (repo-storage)
 
-## VER-031 - Mount crossing through a real shadow needs a compatible host
-
-`shadow_walk_crosses_two_volume_mounts` walks a real `ShadowMap` across two mounts, but runs only
-when `HODD_VSS_MOUNT_FIXTURE` is supplied, which the hosted runner cannot provide. A real-shadow
-case for a planned mount replaced by an ordinary directory is still missing. (source)
-
 ## VER-032 - Restored owner and group for a caller-supplied smoke folder
 
 The CI e2e and the built-in smoke fixture now compare owner, group and DACL against a restore
@@ -366,13 +323,11 @@ The SQL repository is now checked with stock restic, and the native `.bak` is re
 `DBCC CHECKDB`. Recovery from the VSS-captured MDF and LDF is unproven; it would need the live
 data files under the root, restored into an isolated location and attached. (vss, windows-scripts)
 
-## VER-057 - Windows interrupt delivery is untested
+## VER-057 - Windows session interrupt coverage is incomplete
 
-SIGTERM, a process-group SIGINT and the second-signal hard stop now have Linux e2e tests. On
-Windows, `CTRL_CLOSE`, `CTRL_LOGOFF` and `CTRL_SHUTDOWN` delivery, the close deadline and the
-VSS leave-set path are uncovered, as is the worker-first interrupt fallback: a Windows session
-fixture that delivers real events, or a driver seam injecting close state, would reach them.
-(binary-control)
+VER-178 covers console close cutting a cleanup hook. Verify logoff, shutdown, the VSS leave-set
+path and the worker-first interrupt fallback with a Windows session fixture or a driver seam
+injecting close state. (binary-control)
 
 ## VER-054 - The VSS retry test leaves gaps
 

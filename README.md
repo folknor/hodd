@@ -65,8 +65,13 @@ file = 'C:\ProgramData\hodd\status.json'
 event-log = true
 ```
 
-A backup path that is itself a symlink, junction or volume mount is not followed: the run
-records it as an error, so configure the target path instead. A user glob may not end in a
+Configure the target path of a symlink, junction or volume mount. If the link itself
+is a backup path, `vss = "required"` rejects the whole run during discovery (exit 22).
+With `preferred`, discovery fails for the whole set and hodd reads all roots live.
+On live reads (`off` or fallback), the walker records an error for the link root
+and continues with the other roots.
+
+A user glob may not end in a
 path separator: to exclude a directory and everything under it, write the TOML string
 `'D:\Shares\Data\Temp'`, without the final backslash of `'D:\Shares\Data\Temp\'`. Glob wildcards
 count encoded bytes, not characters. A Windows filename holding a lone surrogate keeps
@@ -286,6 +291,11 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
 
+When Task Scheduler stops a run at its time limit, it sends a console close.
+If the worker dies before the supervisor sees the close, hodd can record exit 1
+for the missing worker report. If the supervisor sees the interrupt first, it
+can record 130.
+
 A run refused before the journal admits it (11, 23, a run directory that already exists,
 a journal written by a newer hodd in a format this one does not know) leaves the previous
 `status.json` in place. When `event-log` is enabled, hodd still
@@ -472,11 +482,11 @@ Before the upgrade:
   are `cloud placeholder (not hydrated)` in the last run log, exit code 22, or `vss` showing
   `fallback` in the status. Hodd now backs up what is stored locally in such folders, so the
   first run can read and upload far more than before. Check the excludes, and raise
-  `max-runtime` if needed and register the task again. With `vss = "preferred"`, run
-  `backup --dry-run` after the upgrade: if a folder above a backup path is only partly
-  downloaded, that path can now fail with "shadow ancestor is not a directory that can be
-  passed through", and the backup is then partial on every run. `vss = "off"` avoids that,
-  without a point-in-time view.
+  `max-runtime` if needed and register the task again. If a folder above a backup path is only
+  partly downloaded, `vss = "preferred"` keeps reading live files, with `vss` showing
+  `fallback`. With `vss = "required"`, that path fails with "shadow ancestor is not a directory
+  that can be passed through", and the backup is partial on every run. `vss = "preferred"` or
+  `"off"` avoids that, without a point-in-time view.
 - On the NAS, suspend the maintenance timer and follow
   [Before the first timer run after an upgrade](docs/maintenance.md#before-the-first-timer-run-after-an-upgrade).
   With `--apply`, every maintenance run now reads the whole repository while rest-server is

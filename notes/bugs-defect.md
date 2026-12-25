@@ -153,5 +153,5 @@ has run on Windows yet, and short-name and link spellings of `-Stage` are still 
 
 `windows-sql.ps1` now asserts the snapshot adds no msdb backup history row, or exactly one with
 `is_copy_only = 1`. The assertion has not run on Windows yet, log-chain continuity is not
-checked, and the hook still runs as the runner's admin, so the SYSTEM-must-be-sysadmin path is
+checked, and the hook still runs as the runner's admin, so the SYSTEM login with the documented database permissions is
 unproven. (vss, windows-scripts)

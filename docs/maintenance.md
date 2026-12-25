@@ -89,6 +89,10 @@ them: a 64-digit file ID followed by `.rest-server-temp` and up to 19 decimal di
 or by `-tmp-` and either up to 19 decimal digits or 32 hexadecimal digits. Do not
 give files of your own such names, also where one of these directories is a link.
 
+Maintenance skips the repository root. If a local config write was interrupted,
+check that the repository has a valid `config` before deleting any
+`config-tmp-<32 hexadecimal digits>` by hand while the repository is idle.
+
 The command exists only on Linux. In a repository on another system, or for
 `-tmp-` files with six random characters from early hodd versions, delete the files
 by hand while nothing uses the repository.
