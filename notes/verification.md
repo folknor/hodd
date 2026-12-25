@@ -66,8 +66,7 @@ deadline. (swarm work on interrupts)
 `two_hop_mount_resolves_to_child_shadow` in `crates/hodd-vss/tests/windows.rs` prints a SKIP line and returns
 success if `HODD_VSS_MOUNT_FIXTURE` is not set. The harness hides the output of a passing test. It is an ignored
 test and `windows-vss.ps1` skips it by name without the fixture, so only a plain `--ignored` run is misled.
-`shadow_walk_crosses_two_volume_mounts` fails in the same case. Whether the Linux workflow can set the file
-capability that two tests now require shows on its first run. (swarm work on CI)
+`shadow_walk_crosses_two_volume_mounts` fails in the same case. (swarm work on CI)
 
 ## VER-216 - Nothing about cloud files has been run on Windows
 
