@@ -170,6 +170,12 @@ impl Fixture {
             let mut walked = entry.node;
             walked.content.clone_from(&stored.content);
             walked.subtree = stored.subtree;
+            // Windows has no numeric owners. The tree format has no way to say so, and like
+            // restic hodd writes zeros.
+            if cfg!(windows) {
+                assert_eq!((walked.meta.uid, walked.meta.gid), (None, None), "{path}");
+                (walked.meta.uid, walked.meta.gid) = (Some(0), Some(0));
+            }
             assert_eq!(stored, walked, "{path}");
             assert_eq!(stored.content.is_some(), stored.is_file(), "{path}");
             assert_eq!(stored.subtree.is_some(), stored.is_dir(), "{path}");

@@ -1166,7 +1166,8 @@ fn outcome_journaled_on_the_second_try_is_a_warning() -> Result<()> {
 #[test]
 fn failed_status_write_turns_success_into_exit_1() -> Result<()> {
     let e = Env::initialized()?;
-    fs::create_dir(e.path("state/status.json"))?;
+    // No system replaces a directory that holds something by a file.
+    fs::create_dir_all(e.path("state/status.json/entry"))?;
     let result = e.path("cleanup-result");
     e.write_config("off", &record_result_hook(&result))?;
     let (code, log) = e.hodd(&["backup"])?;

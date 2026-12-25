@@ -781,6 +781,14 @@ try {
             $status = Read-Status
             if (-not $status.run_id -or $status.run_id -eq $previousRunId) { throw 'Expected fresh scheduled status' }
             $script:scheduled = Assert-Backup $status
+            # Nothing changed since the first backup, so its files are reused from one shadow copy
+            # to the next, under another account.
+            $counts = $status.summary
+            if (-not $backup.snapshot_id -or $status.parent_id -ne $backup.snapshot_id -or
+                $counts.files_new -ne 0 -or $counts.files_changed -ne 0 -or $counts.data_added -ne 0 -or
+                $counts.files_unmodified -ne $backup.summary.total_files_processed) {
+                throw "Expected every file reused from $($backup.snapshot_id), got parent $($status.parent_id) and $($counts | ConvertTo-Json -Compress)"
+            }
             # The production action records its finish in the run log.
             $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
             if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {

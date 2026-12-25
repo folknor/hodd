@@ -4,7 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{OpenOptionsExt, symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle;
@@ -28,7 +28,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx, GetShortPathNameW,
     INVALID_FILE_SIZE,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_WOF;
 
 type Entry = ReadSourceEntry<BackupFile>;
@@ -103,20 +104,41 @@ fn junction(parent: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// No volume has this GUID, so nothing but the test resolver can answer for it.
-const MOUNTED: &str = r"\\?\Volume{5ca1ab1e-0000-4000-8000-000000000001}\";
+/// The volume that [`volume_mount`] names. It is not a real one, so nothing but the test
+/// resolver can answer for it.
+const MOUNTED: &str = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
 
-/// Makes `Mount` a mount point whose target is the volume [`MOUNTED`]. This assumes that
-/// `mklink /j` accepts a volume that does not exist and stores its name unchanged, which
-/// Microsoft does not document, so the stored target is checked.
-fn volume_mount(parent: &Path) -> anyhow::Result<()> {
-    let output = Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/j", "Mount", MOUNTED])
-        .current_dir(parent)
-        .output()?;
-    ensure!(output.status.success(), "mklink /j failed: {output:?}");
-    let stored = fs::read_link(parent.join("Mount"))?;
-    ensure!(stored == Path::new(MOUNTED), "mklink /j stored {stored:?}");
+/// Makes the empty directory `folder` a mount point whose target is the volume [`MOUNTED`].
+/// `mklink /j` refuses a volume that does not exist. The reparse point is therefore set
+/// directly, for which Microsoft documents no check of the target.
+fn volume_mount(folder: &Path) -> anyhow::Result<()> {
+    let point = include_bytes!("fixtures/reparse_volume_mount.bin");
+    let handle = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(folder)
+        .context("opening the mount folder")?;
+    let mut returned = 0u32;
+    // SAFETY: handle is live, point is readable for the length given, nothing is written but
+    // returned, and the I/O is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            point.as_ptr().cast(),
+            u32::try_from(point.len())?,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error()).context("FSCTL_SET_REPARSE_POINT");
+    }
+    drop(handle);
+    let stored = fs::read_link(folder).context("reading the mount point back")?;
+    ensure!(stored == Path::new(MOUNTED), "stored {stored:?}");
     Ok(())
 }
 
@@ -410,21 +432,12 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
     fs::write(target.join("Probe:second"), b"22")?;
     fs::write(target.join("Marked"), b"content")?;
     fs::write(target.join("Marked:Zone.Identifier"), b"[ZoneTransfer]")?;
-    volume_mount(root)?;
-    for (path, name, bytes) in [
-        (&target, "of-target", &b"333"[..]),
-        (&root.join("Mount"), "of-mount", b"4444"),
-    ] {
-        let mut stream = path.clone().into_os_string();
-        stream.push(format!(":{name}"));
-        let mut stream = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(stream)?;
-        stream.write_all(bytes)?;
-    }
+    let mount = root.join("Mount");
+    fs::create_dir(&mount)?;
+    fs::write(root.join("Target:of-target"), b"333")?;
+    // Once the folder is a mount point, this name leads to the mounted volume.
+    fs::write(root.join("Mount:of-mount"), b"4444")?;
+    volume_mount(&mount)?;
 
     let roots = roots(&[root.to_owned()])?;
     let label = roots.as_paths()[0].clone();
@@ -451,7 +464,8 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
             (&mount, of_mount.into()),
             (&target, of_target.into()),
             (&target.join("Probe"), of_probe.into()),
-        ])
+        ]),
+        "{notes:?}"
     );
     let marked = notes
         .iter()
@@ -476,7 +490,8 @@ fn alternate_data_streams_are_reported_at_the_object_that_has_them() -> anyhow::
             (&mount.join("Probe"), of_probe.into()),
             (&target, of_target.into()),
             (&target.join("Probe"), of_probe.into()),
-        ])
+        ]),
+        "{notes:?}"
     );
     Ok(())
 }
@@ -772,7 +787,8 @@ fn volume_mounts_are_crossed_by_target_and_junctions_are_not() -> anyhow::Result
     fs::create_dir_all(source.join("Target"))?;
     fs::write(source.join("Target/Probe"), b"junction content")?;
     junction(&source)?;
-    volume_mount(&source)?;
+    fs::create_dir(source.join("Mount"))?;
+    volume_mount(&source.join("Mount"))?;
 
     let roots = roots(&[source])?;
     let label = &roots.as_paths()[0];
@@ -823,7 +839,7 @@ fn volume_mounts_are_crossed_by_target_and_junctions_are_not() -> anyhow::Result
         } else {
             &[Some(mount.as_path())]
         };
-        assert_eq!(warned, expected);
+        assert_eq!(warned, expected, "{notes:?}");
     }
     Ok(())
 }

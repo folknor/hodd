@@ -550,7 +550,7 @@ mod tests {
     use std::{
         ffi::OsString,
         io::Cursor,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Arc, Mutex,
             atomic::AtomicUsize,
@@ -1151,20 +1151,14 @@ mod tests {
             .iter()
             .map(|(path, m)| {
                 let indexed = m.indexed.map(std::num::NonZeroU32::get);
-                (
-                    path.to_str().unwrap(),
-                    m.chunks,
-                    m.offset,
-                    m.length,
-                    indexed,
-                )
+                (path.as_path(), m.chunks, m.offset, m.length, indexed)
             })
             .collect();
         assert_eq!(
             found,
             [
-                ("/src/f0", 2, 0, CHUNK as u64, Some(7)),
-                ("/src/f1", 1, 0, 5, None),
+                (Path::new("/src/f0"), 2, 0, CHUNK as u64, Some(7)),
+                (Path::new("/src/f1"), 1, 0, 5, None),
             ]
         );
         assert_eq!(second.tree, first.tree);
