@@ -85,6 +85,13 @@ impl PendingIndex {
         }
     }
 
+    /// Checked when a pack is added, not by a timer. Once both pack writers have drained, a
+    /// backup that finds nothing new leaves the last packs pending until it ends, which can
+    /// take hours. A crash then costs what it can cost during steady writing: at most the
+    /// batches the entry limit allows are missing from the index. The next backup stores
+    /// again what it needs of them, and prune removes the unindexed packs. Waiting makes
+    /// that more likely, not larger. A periodic save would add repository writes to an idle
+    /// walk, which could then stall or fail while the server is away for a while.
     fn should_save(&self) -> bool {
         self.count >= INDEX_BATCH_BLOB_THRESHOLD || self.created.elapsed() >= PERSISTENCE_STAGE_AGE
     }
@@ -163,6 +170,38 @@ mod tests {
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?;
         Ok((Indexer::new(repo.dbe().clone()), backend))
+    }
+
+    /// Restic's development tree refuses an index file over 128 MiB.
+    ///
+    /// The bound is the one `parallelism::budget` gives: an upload that failed, merged with
+    /// what was added meanwhile, each over the threshold by at most a pack from each writer.
+    /// It cannot grow by a third batch, since a writer whose save fails ends (`Actor::new` in
+    /// `blob::packer`). With more writers, or writers that go on after a failed save, this
+    /// bound is wrong.
+    #[test]
+    fn the_largest_index_is_far_below_the_limit_of_coming_restic_releases() -> anyhow::Result<()> {
+        use crate::{blob::packer::PACK_BLOB_LIMIT, units::MIB_USIZE};
+
+        let blobs = 2 * (INDEX_BATCH_BLOB_THRESHOLD - 1 + 2 * usize::try_from(PACK_BLOB_LIMIT)?);
+        // Every blob in a pack of its own, with the longest numbers and timestamp.
+        let mut pack = IndexPack {
+            time: Some("2026-12-31T23:59:59.999999999Z".parse()?),
+            size: Some(u32::MAX),
+            ..IndexPack::default()
+        };
+        let max = std::num::NonZeroU32::MAX;
+        pack.add(
+            BlobId::default(),
+            BlobType::Data,
+            max.get(),
+            max.get(),
+            Some(max),
+        );
+        let entry = serde_json::to_vec(&pack)?.len() + 1;
+        // The other half is left for the frame, encryption and data that does not compress.
+        assert!(blobs * entry < 64 * MIB_USIZE, "{blobs} entries of {entry}");
+        Ok(())
     }
 
     #[test]

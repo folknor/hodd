@@ -2,6 +2,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -244,6 +245,8 @@ fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<(
     restic.run(&["init"])?;
 
     let mut ids = Vec::new();
+    // The master key opens the repository without the slow password derivation.
+    let mut credentials = Credentials::password("maintenance-test-password");
     for (time, partial) in [
         ("2025-01-10T00:00:00+00:00[UTC]", false),
         ("2025-01-20T00:00:00+00:00[UTC]", false),
@@ -260,19 +263,18 @@ fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<(
             .to_snapshot()?;
         snapshot.time = time.parse()?;
         let backend = std::sync::Arc::new(LocalBackend::new(&repo));
-        let saved = Repository::new(&RepositoryOptions::default(), backend)
-            .open(&Credentials::password("maintenance-test-password"))?
-            .to_indexed_ids()?
-            .archive(
-                &BackupOptions::default(),
-                None,
-                &Source {
-                    root: [PathBuf::from("/data")],
-                    partial,
-                },
-                snapshot,
-                &IgnoreDiagnostics,
-            )?;
+        let opened = Repository::new(&RepositoryOptions::default(), backend).open(&credentials)?;
+        credentials = Credentials::Masterkey(opened.master_key());
+        let saved = opened.to_indexed_ids()?.archive(
+            &BackupOptions::default(),
+            None,
+            &Source {
+                root: [PathBuf::from("/data")],
+                partial,
+            },
+            snapshot,
+            &IgnoreDiagnostics,
+        )?;
         ids.push(saved.id.to_hex().as_str().to_owned());
     }
     let expect = |kept: &[usize]| -> Result<()> {
@@ -372,6 +374,181 @@ fn maintenance_stops_at_a_missing_pack() -> Result<()> {
     // With the pack back, the same repository passes.
     fs::rename(&parked, &pack)?;
     let _ = require_success(maintain(&repo, &password, &["--apply"])?)?;
+    Ok(())
+}
+
+/// Every file of the repository with its content, without restic's locks.
+fn contents(repo: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![repo.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                files.insert(entry.path(), fs::read(entry.path())?);
+            } else if entry.file_name() != "locks" {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Runs maintenance, expects it to fail, and returns its log.
+fn refused(repo: &Path, password: &Path, options: &[&str]) -> Result<String> {
+    let output = maintain(repo, password, options)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(!output.status.success(), "maintenance succeeded\n{stderr}");
+    Ok(stderr)
+}
+
+/// Stock restic would prune all data in the first two cases: to it, a repository without
+/// snapshots passes a check.
+#[test]
+fn maintenance_refuses_data_without_snapshots_and_missing_directories() -> Result<()> {
+    let Fixture {
+        dir,
+        repo,
+        password,
+        ..
+    } = five_snapshots()?;
+    let before = contents(&repo)?;
+    let parked = dir.path().join("parked");
+    let snapshots = repo.join(FileType::Snapshot.dirname());
+
+    fs::rename(&snapshots, &parked)?;
+    let held = contents(&repo)?;
+    let err = refused(&repo, &password, &["--apply"])?;
+    assert!(err.contains("no usable directory"), "{err}");
+    fs::create_dir(&snapshots)?;
+    for options in [&["--apply"][..], &[]] {
+        let err = refused(&repo, &password, options)?;
+        assert!(err.contains("no snapshots"), "{err}");
+    }
+    assert!(contents(&repo)? == held);
+    fs::remove_dir(&snapshots)?;
+    fs::rename(&parked, &snapshots)?;
+
+    for tpe in [FileType::Key, FileType::Index, FileType::Pack] {
+        let path = repo.join(tpe.dirname());
+        fs::rename(&path, &parked)?;
+        let err = refused(&repo, &password, &["--apply"])?;
+        assert!(err.contains("no usable directory"), "{tpe:?}: {err}");
+        fs::rename(&parked, &path)?;
+    }
+    assert!(contents(&repo)? == before);
+    let _ = require_success(maintain(&repo, &password, &[])?)?;
+    Ok(())
+}
+
+/// The volume goes away during the check, which can take hours.
+#[test]
+fn maintenance_does_not_prune_once_the_snapshots_are_gone() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (gone, reason) in [
+        (&[FileType::Snapshot][..], "no snapshots"),
+        (&[FileType::Snapshot, FileType::Pack][..], "disappeared"),
+    ] {
+        let dir = TestDir::new()?;
+        let repo = dir.path().join("repo");
+        let password = dir.path().join("password");
+        let source = dir.path().join("source");
+        fs::write(&password, "maintenance-test-password\n")?;
+        fs::write(&source, "backup")?;
+        let restic = Restic::new(&repo, &password)?;
+        restic.run(&["init"])?;
+        // Without hodd's tag the retention plan is empty before and after.
+        restic.run(&["backup", source.to_str().context("UTF-8 source path")?])?;
+
+        let fake = dir.path().join("restic");
+        let log = dir.path().join("log");
+        let mut script = format!(
+            "#!/bin/sh\n[ \"$1\" = version ] && exit 0\necho \"$6\" >> '{}'\n[ \"$6\" = check ] || exit 0\n",
+            log.display()
+        );
+        for tpe in gone {
+            let path = repo.join(tpe.dirname());
+            script += &format!("mv '{0}' '{0}.gone' && mkdir '{0}'\n", path.display());
+        }
+        fs::write(&fake, script)?;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+
+        let output = Command::new(env!("CARGO_BIN_EXE_hodd"))
+            .args(["maintenance", "--apply", "--restic"])
+            .arg(&fake)
+            .arg("--repository")
+            .arg(&repo)
+            .arg("--password-file")
+            .arg(&password)
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(fs::read_to_string(&log)?, "forget\ncheck\nforget\n");
+    }
+    Ok(())
+}
+
+/// The procedure docs/maintenance.md gives for an index file that cannot be used.
+#[test]
+fn a_damaged_index_stops_backups_until_restic_repairs_it() -> Result<()> {
+    let dir = TestDir::new()?;
+    let repo = dir.path().join("repo");
+    let password = dir.path().join("password");
+    let source = dir.path().join("source");
+    fs::write(&password, "maintenance-test-password\n")?;
+    fs::create_dir(&source)?;
+    let source = source.to_str().context("UTF-8 source path")?;
+    let restic = Restic::new(&repo, &password)?;
+    restic.run(&["init"])?;
+    for text in ["one", "two"] {
+        fs::write(Path::new(source).join("file.txt"), text)?;
+        restic.run(&["backup", "--tag", text, source])?;
+    }
+    let load = || {
+        Repository::new(
+            &RepositoryOptions::default(),
+            std::sync::Arc::new(LocalBackend::new(&repo)),
+        )
+        .open(&Credentials::password("maintenance-test-password"))?
+        .to_indexed_ids()
+        .map(|_| ())
+    };
+    load()?;
+    // Each backup wrote its own index, so only this one names the packs in it.
+    let index = fs::read_dir(repo.join(FileType::Index.dirname()))?
+        .next()
+        .context("index")??
+        .path();
+    let id = index
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("index name")?;
+    let mut bytes = fs::read(&index)?;
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::remove_file(&index)?;
+    fs::write(&index, bytes)?;
+
+    let err = load().err().context("the damaged index was loaded")?;
+    let err = err.display_log();
+    assert!(err.contains(id) && err.contains("restic check"), "{err}");
+    let before = contents(&repo)?;
+    let err = refused(&repo, &password, &["--apply"])?;
+    assert!(err.contains("pre-maintenance integrity check"), "{err}");
+    assert!(contents(&repo)? == before);
+
+    restic.run(&["repair", "index"])?;
+    load()?;
+    restic.run(&["check", "--read-data"])?;
+    for text in ["one", "two"] {
+        let target = dir.path().join(text);
+        let latest = format!("latest:{source}");
+        let to = target.to_str().context("UTF-8 restore target")?;
+        restic.run(&["restore", &latest, "--tag", text, "--target", to])?;
+        assert_eq!(fs::read_to_string(target.join("file.txt"))?, text);
+    }
     Ok(())
 }
 

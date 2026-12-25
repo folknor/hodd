@@ -203,4 +203,88 @@ mod tests {
         assert!(serde_json::from_str::<IndexBlob>(&json.to_string()).is_err());
         Ok(())
     }
+
+    /// Older hodd builds wrote `null` for uncompressed blobs. Stock restic reads that up to
+    /// 0.20.0, and its development tree refuses it when built with Go 1.27. If this fails after the pinned restic
+    /// changed, repositories with such indexes need the rebuild shown here, by the old
+    /// restic, before the new one can be used (docs/maintenance.md). The pin covers the official
+    /// binary only: which decoder a restic has also depends on the Go release it is built with.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn restic_reads_null_lengths_and_a_rebuild_removes_them() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use serde_json::Value;
+
+        use crate::{
+            Credentials, ReadBackend, Repository, RepositoryOptions, WriteBackend,
+            backend::decrypt::{DecryptReadBackend, DecryptWriteBackend},
+            backends::LocalBackend,
+        };
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = dir.path().join("repo");
+        let password = dir.path().join("password");
+        let source = dir.path().join("source");
+        std::fs::write(&password, "test\n")?;
+        std::fs::write(&source, "uncompressed")?;
+        let restic = hodd_test_fixture::interop::Restic::new(&path, &password)?;
+        _ = restic.run(&["init"])?;
+        let source = source.to_str().context("UTF-8 path")?;
+        _ = restic.run(&["backup", "--compression", "off", source])?;
+        // Restic's word for the file type is the name of its directory.
+        let index_word = FileType::Index.dirname();
+        // The field of every blob in every index, `None` where it is missing.
+        let lengths = || -> anyhow::Result<Vec<Option<Value>>> {
+            let ids = String::from_utf8(restic.run(&["list", index_word])?.stdout)?;
+            let mut found = Vec::new();
+            for id in ids.lines() {
+                let index: Value =
+                    serde_json::from_slice(&restic.run(&["cat", index_word, id])?.stdout)?;
+                for pack in index["packs"].as_array().context("packs")? {
+                    for blob in pack["blobs"].as_array().context("blobs")? {
+                        found.push(blob.get("uncompressed_length").cloned());
+                    }
+                }
+            }
+            Ok(found)
+        };
+
+        let open = || {
+            Repository::new(
+                &RepositoryOptions::default(),
+                std::sync::Arc::new(LocalBackend::new(&path)),
+            )
+            .open(&Credentials::password("test"))
+        };
+        let repo = open()?;
+        let be = repo.dbe();
+        for (id, size) in be.list_with_size(FileType::Index)? {
+            let data = be.read_encrypted_full(FileType::Index, &id, size)?;
+            let mut index: Value = serde_json::from_slice(&data)?;
+            for pack in index["packs"].as_array_mut().context("packs")? {
+                for blob in pack["blobs"].as_array_mut().context("blobs")? {
+                    // Restic compresses the trees all the same.
+                    if blob.get("uncompressed_length").is_none() {
+                        blob["uncompressed_length"] = Value::Null;
+                    }
+                }
+            }
+            _ = be.hash_write_full(FileType::Index, &serde_json::to_vec(&index)?)?;
+            be.remove(FileType::Index, &id)?;
+        }
+        let written = lengths()?;
+        assert!(written.contains(&Some(Value::Null)));
+        assert!(!written.contains(&None));
+
+        // `check` decodes the index, which `cat` does not.
+        _ = restic.run(&["check", "--read-data"])?;
+        _ = open()?.to_indexed_ids()?;
+        _ = restic.run(&["repair", index_word, "--read-all-packs"])?;
+        let rebuilt = lengths()?;
+        assert_eq!(rebuilt.len(), written.len());
+        assert!(rebuilt.contains(&None));
+        assert!(!rebuilt.contains(&Some(Value::Null)));
+        _ = restic.run(&["check", "--read-data"])?;
+        Ok(())
+    }
 }

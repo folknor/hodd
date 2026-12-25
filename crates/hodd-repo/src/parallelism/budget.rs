@@ -45,7 +45,8 @@ pub(crate) const MAX_SKIPPED_TREE_BYTES: usize = 64 * MIB_USIZE;
 /// Pack assembly and index publication get the same age allowance. They
 /// check it on blob and pack admission respectively. Under continued admission
 /// their nominal allowances add to ten minutes. Idle periods and slow I/O can
-/// extend elapsed time, and a crash before index publication can orphan packs.
+/// extend elapsed time without limit, and a crash before index publication can
+/// orphan packs. The entry limits bound how many, whatever the time.
 pub(crate) const PERSISTENCE_STAGE_AGE: Duration = Duration::from_mins(5);
 
 #[cfg(test)]

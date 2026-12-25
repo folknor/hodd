@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args as ClapArgs;
 
 use hodd_repo::backends::LocalBackend;
+use hodd_repo::{FileType, ReadBackend};
 
 use crate::config::PasswordFormat;
 use crate::repo::RepoTarget;
@@ -109,6 +110,8 @@ pub fn run(args: &Args) -> Result<Exit> {
         .try_lock()
         .context("lock repository directory for hodd maintenance")?;
 
+    let had_snapshots = has_snapshots(&args.repository)?;
+
     if args.apply {
         log::info!(
             "Before deleting anything, maintenance will read every indexed pack. This can take hours."
@@ -141,6 +144,14 @@ pub fn run(args: &Args) -> Result<Exit> {
 
     plan(false)?;
 
+    // The steps above can take hours, and retention keeps a snapshot of every group. Restic
+    // lists the directories once more itself, so this cannot rule out a volume that goes
+    // away right now.
+    ensure!(
+        has_snapshots(&args.repository)? || !had_snapshots,
+        "all snapshots in {} disappeared during maintenance. Check that its volumes are mounted. Nothing was pruned.",
+        args.repository.display()
+    );
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
         // Reading here can only report damage, no longer prevent it, and costs a second pass
@@ -149,6 +160,48 @@ pub fn run(args: &Args) -> Result<Exit> {
     }
 
     Ok(Exit::Ok)
+}
+
+/// Whether the repository lists any snapshot file, readable or not. Fails if prune would take
+/// a part of the repository that is not there for an empty one.
+///
+/// Restic and hodd both list a missing directory as empty. Without snapshots every pack is
+/// unused, so prune would delete all data, and the check before it finds nothing wrong. An
+/// unmounted volume can look like that, with the directory missing or empty. So can a
+/// repository whose first backup never finished. The two cannot be told apart, and keeping
+/// the data is right for both.
+fn has_snapshots(repository: &Path) -> Result<bool> {
+    for tpe in [
+        FileType::Key,
+        FileType::Snapshot,
+        FileType::Index,
+        FileType::Pack,
+    ] {
+        let dir = repository.join(tpe.dirname());
+        let meta = std::fs::metadata(&dir).with_context(|| {
+            format!(
+                "the repository has no usable directory {}. Check that its volume is mounted",
+                dir.display()
+            )
+        })?;
+        ensure!(meta.is_dir(), "{} is not a directory", dir.display());
+    }
+    let backend = LocalBackend::new(repository);
+    let is_empty = |tpe| -> Result<bool> {
+        let files = backend
+            .list_with_size(tpe)
+            .map_err(|err| anyhow!(err.display_log()))?;
+        Ok(files.is_empty())
+    };
+    if !is_empty(FileType::Snapshot)? {
+        return Ok(true);
+    }
+    ensure!(
+        is_empty(FileType::Pack)?,
+        "{} holds backup data but no snapshots, so prune would delete all of it. Check that every volume of the repository is mounted. If no backup has finished yet, run maintenance after the first one has",
+        repository.display()
+    );
+    Ok(false)
 }
 
 /// Deletes the snapshots that restic's policy removes, without those that [`retention`]

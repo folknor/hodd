@@ -548,8 +548,10 @@ impl FileType {
     /// - Index and snapshot files are read whole into memory, several at once during
     ///   enumeration. Restic 0.20.0 has no limit for either. Development commit
     ///   00b2f19c3 caps indexes at 128 MiB and keys, locks and config at 1 MiB,
-    ///   leaving snapshots uncapped. Our 256 MiB ceiling permits indexes that
-    ///   those readers reject.
+    ///   leaving snapshots uncapped. The ceiling for reading stays higher on purpose:
+    ///   lowering it could stop backups to a repository whose indexes another tool
+    ///   wrote. The indexes hodd writes stay far below 128 MiB, which a test in
+    ///   `index::indexer` checks.
     /// - Pack offsets and listed sizes are `u32`, so no addressable pack is longer.
     ///   Pack size itself is bounded by the pack target ceiling in the packer.
     #[must_use]

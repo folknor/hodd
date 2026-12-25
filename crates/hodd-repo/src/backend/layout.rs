@@ -102,7 +102,9 @@ fn entries(dir: &Path, rd: fs::ReadDir) -> RusticResult<Vec<DirEntry>> {
 /// only in the shard of its id, which is where it is read from.
 ///
 /// The listing is strict: errors propagate instead of shortening the list. A missing `dir`
-/// is an empty list (a type nothing was written to). Any other failure to read `dir` or a
+/// is an empty list (a type nothing was written to). It can also be an unmounted volume, so
+/// whoever deletes files because a listing is empty must look for signs of that first, as
+/// `hodd maintenance` does before prune. Any other failure to read `dir` or a
 /// shard, a canonical id in the wrong shard, a shard name that is not a real directory or
 /// is spelled in uppercase, or a file whose type or size cannot be read or whose size does
 /// not fit `u32` is an error. The one exception: a file that vanishes between the directory

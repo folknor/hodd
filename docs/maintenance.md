@@ -2,7 +2,9 @@
 
 Run `hodd maintenance` on the machine that stores the repository directory. The
 command uses stock restic for retention, prune and integrity checks. Install
-restic 0.20.0, the release used by hodd's interoperability tests. Supply the
+restic 0.20.0, the release used by hodd's interoperability tests, and read
+[Before you install another restic release](#before-you-install-another-restic-release)
+before you change it. Supply the
 absolute path to one repository directory, which contains restic's `config`
 file. Maintenance needs write access, including to the repository's lock
 directory, and the repository password in a file.
@@ -52,6 +54,49 @@ The samples allow 2 h 30 min per command or 30 min with the five-repository
 drop-in. Check the combined downtime against every client's schedule, reload
 systemd with `sudo systemctl daemon-reload` and restart the timer.
 
+## Before you install another restic release
+
+Restic's development version, not yet released when this was written, refuses two kinds of
+index file that restic 0.20.0 reads. The first depends on the build, and is refused when restic
+is built with Go 1.27:
+
+- Older versions of hodd wrote `"uncompressed_length":null` for data stored without
+  compression. That is all data in a repository of format version 1 or with compression
+  turned off. `hodd init` creates neither.
+- An index file over 128 MiB. Hodd does not write any that large, but another tool might
+  have.
+
+With such an index, `check`, `prune`, `backup` and `restore` of that restic fail while they load
+the index and change nothing, and restic 0.20.0 can still use the repository. Do not run
+`repair index` with the newer restic to get past the error. It would treat those index files as
+damaged.
+
+Before you install a newer restic on the NAS or on a computer you restore with, stop the
+server as for maintenance, make sure that the whole repository is mounted, and look at every
+index with restic 0.20.0, in an empty directory outside the repository:
+
+```sh
+export RESTIC_REPOSITORY=/srv/restic/repo RESTIC_PASSWORD_FILE=/path/to/password
+restic list index > ids && wc -l ids && ls "$RESTIC_REPOSITORY/index" | wc -l
+while read -r id; do
+  restic cat index "$id" < /dev/null > index.json || { echo "FAILED at $id"; break; }
+  grep -Eq '"uncompressed_length"[[:space:]]*:[[:space:]]*null' index.json && echo "null in $id"
+done < ids
+find "$RESTIC_REPOSITORY/index/" -type f -size +128M
+```
+
+The two counts must be the same and nothing may fail, or the result means nothing. If no
+index is printed, the repository is ready. Otherwise make a complete copy, and rebuild the
+index of the copy with restic 0.20.0. This reads the header of every pack:
+
+```sh
+restic -r /path/to/working-copy repair index --read-all-packs
+restic -r /path/to/working-copy --no-cache check --read-data
+```
+
+Look at the indexes of the copy in the same way and test a restore from it before it takes the
+place of the repository. Look again if an older hodd has written to the repository since.
+
 ## Preview and apply
 
 Stop the server with `sudo systemctl stop rest-server.service`. If the NAS
@@ -75,6 +120,20 @@ If a step fails after retention or prune has begun, earlier changes can already
 be on disk. Start the server again with
 `sudo systemctl start rest-server.service` once maintenance exits, and check
 that the socket unit is active again if you use one.
+
+### Missing directories and missing snapshots
+
+If the volume with `snapshots/` is not mounted, restic sees a repository without snapshots.
+Its check passes, and its prune would delete all data. Maintenance, previews included,
+therefore fails if `keys/`, `snapshots/`, `index/` or `data/` is missing, or if there is data
+but no snapshot. It looks at the start and again right before prune. Restic then lists the
+files itself, so keep the volumes mounted until maintenance has ended.
+
+A repository whose first backup was interrupted can also have data and no snapshot. Maintenance
+then fails until a backup finishes, and that backup can use the data already indexed. In a unit
+with several repositories, the ones after it are skipped for as long, so add a repository to the
+unit once it has a backup. If you deleted all snapshots on purpose, run `restic prune`
+yourself.
 
 ### Temporary files of interrupted uploads
 
@@ -124,10 +183,10 @@ partial snapshots can push the oldest period out. The report names each snapshot
 the policy, whether it is complete, and why it is kept.
 
 Hodd goes by what the snapshot itself shows. A snapshot counts as partial if it records
-source errors, trees that could not be repaired or a failed manifest hook. For some
-snapshots nothing on the NAS shows whether they are complete: backups with artifact
-checks, whose result only the backup host has, snapshots that restic rewrote, and
-snapshots made with restic. If the newest of these is newer than the last complete
+source errors, trees that could not be repaired, a failed manifest hook or files of a hook
+manifest that are not in it. For some snapshots nothing on the NAS shows whether they are
+complete: backups with artifact checks from a hodd that did not record the result yet,
+snapshots that restic rewrote, and snapshots made with restic. If the newest of these is newer than the last complete
 snapshot, or there is no complete one, hodd keeps it too, for the group and for each
 period. Older ones of this kind can be forgotten, even if the newest one turns out to be
 bad.
@@ -307,6 +366,61 @@ read failure. Keep the original for recovery and review any lost paths and
 snapshots before accepting a repair. Run `restic check --read-data` against
 the recovered repository, test restores and review a fresh maintenance
 preview before resuming automatic deletion.
+
+### Backups fail on an index file
+
+A backup needs every index file. If one cannot be used, every backup to the repository fails
+with `Index file ID cannot be used`. If the file on the NAS is damaged, the first check of
+maintenance fails too, and restic cannot restore until the index is repaired. `hodd
+snapshots` still works. Hodd does not go on without the file, since it would store again
+whatever only that file lists.
+
+Stop the server and all backups, and look at the repository on the NAS:
+
+```sh
+restic -r /srv/restic/repo --no-cache check
+```
+
+If the check passes, the file on the NAS is readable. Try a backup again. If hodd still
+refuses the same file with code C010, look at the size of that file on the NAS. If it is over the
+256 MiB that hodd reads, rebuild the index as below, but with `repair index
+--read-all-packs`. In any other case look for the fault
+between the NAS and the backup host first, such as a proxy or bad memory.
+
+If the check reports the file, follow the steps under
+[If maintenance fails](#if-maintenance-fails) first: make sure that all of the repository is
+mounted and the storage is sound, and keep a complete copy. An index repaired while `data/` is missing
+loses all its entries. Then repair the working copy:
+
+```sh
+restic -r /path/to/working-copy repair index
+restic -r /path/to/working-copy --no-cache check --read-data
+```
+
+Restic deletes the index files it cannot read, and reads the packs that no other index lists or
+that have another size than listed. It leaves out packs it cannot read, and a later prune can
+delete those, so do not run
+maintenance with `--apply` until the check passes and a test restore is good. If the
+damage did not come from the storage, find out which client wrote the file.
+
+### `hodd init` fails and the repository has a partial config
+
+Rest-server 0.15.0 writes `config` directly under its name and does not sync it. If the upload
+breaks off, or the NAS loses power soon after, a partial or empty `config` can stay behind.
+Further uploads of it get HTTP 403, and the next `hodd init` says that the repository
+already holds `config` files. An append-only client cannot remove it.
+
+Stop everything that writes to the repository and look at it on the server. Check first that
+all of it is mounted, since a missing volume makes a used repository look new.
+
+- If you know that this was the first `hodd init` for it, and `snapshots/`, `index/` and
+  `data/` hold no files, keep a copy of the directory, move `config` out of the repository and
+  run `hodd init` again with the same password. Hodd goes on with the key file that the first
+  attempt left in `keys/`. If there is more than one key file, use a new, empty path for the
+  repository instead.
+- If it holds backups, or you are not sure, do not create a new `config`. Together with a new
+  key it can make the existing backups unreadable. Restore the original `config` from a good
+  copy of this repository.
 
 ### A backup warns about chunk lengths in the index
 

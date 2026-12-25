@@ -210,6 +210,10 @@ impl GlobalIndex {
 
     /// Load the index with full tree entries, and data IDs with lengths. Remove every pack named
     /// by an index file from `unreferenced`.
+    ///
+    /// # Errors
+    ///
+    /// * If the index files cannot be listed, or any one of them cannot be used.
     pub(crate) fn load(
         be: &impl DecryptReadBackend,
         unreferenced: &mut HashSet<Id>,
@@ -218,8 +222,16 @@ impl GlobalIndex {
         for index in be.stream_all::<IndexFile>()? {
             let index = match index? {
                 ListedFile::Read(_, file) => file,
-                // Missing index entries can change which blobs are trusted for backup.
-                ListedFile::Unreadable(_, err) => return Err(err),
+                // Going on without the file would store again whatever only it lists, and a
+                // damaged one also keeps stock restic from restoring. Repair can lose
+                // entries, so it is left to a person who has first ruled out a storage fault.
+                ListedFile::Unreadable(id, err) => {
+                    return Err(err
+                        .prepend_guidance_line(
+                            "Index file {index_file} cannot be used, and a backup needs every index file. If this happens again, run `restic check` where the repository is stored. The maintenance guide describes the repair.",
+                        )
+                        .attach_context("index_file", id.to_hex().as_str()));
+                }
             };
             for pack in index
                 .packs
