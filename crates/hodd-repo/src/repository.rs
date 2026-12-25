@@ -605,6 +605,121 @@ mod tests {
         Ok(())
     }
 
+    struct OneDir([PathBuf; 1]);
+
+    impl ReadSource for OneDir {
+        type Open = std::io::Cursor<&'static [u8]>;
+        type Iter =
+            std::vec::IntoIter<Result<crate::ReadSourceEntry<Self::Open>, crate::ReadSourceError>>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &self.0
+        }
+
+        fn entries(&self) -> Self::Iter {
+            let path = self.0[0].clone();
+            let name = path.file_name().unwrap().to_owned();
+            let node = Node::new_node(
+                &name,
+                crate::backend::node::NodeType::Dir,
+                crate::backend::node::Metadata::default(),
+            );
+            let open = None;
+            vec![Ok(crate::ReadSourceEntry { path, node, open })].into_iter()
+        }
+    }
+
+    /// Through the whole read stack of an open repository, a sound cached file serves the read
+    /// even if the store's copy is damaged, and a damaged one is replaced from the store. Only
+    /// if both are damaged does the read fail.
+    #[test]
+    fn a_damaged_cached_file_is_replaced_from_the_store() -> anyhow::Result<()> {
+        use crate::backend::layout::RepoLayout;
+        use std::sync::{Mutex, PoisonError};
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let cache_root = hodd_test_fixture::TestDir::new()?;
+        let backend = Arc::new(LocalBackend::new(dir.path().to_str().unwrap()));
+        let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let snapshot = repo.archive(
+            &BackupOptions::default(),
+            None,
+            &OneDir([PathBuf::from("/src")]),
+            crate::SnapshotOptions::default().to_snapshot()?,
+            &crate::diagnostics::Recorded::default(),
+        )?;
+
+        // Opens the repository afresh and reads one file of each cached type.
+        let read = || -> (RusticResult<()>, Vec<String>) {
+            let recovered = Arc::new(Mutex::new(Vec::new()));
+            let sink = recovered.clone();
+            let warnings: ReadWarningSink = Arc::new(move |warning| {
+                let RepositoryWarning::RecoveredRead { message } = warning else {
+                    panic!("unexpected warning: {warning:?}");
+                };
+                sink.lock().unwrap().push(message);
+            });
+            let options = RepositoryOptions::default().cache_dir(cache_root.path());
+            let result = (|| {
+                let repo = Repository::new(&options, backend.clone())
+                    .open_with_read_warnings(&Credentials::password("test"), warnings)?;
+                assert_eq!(repo.get_snapshot(&snapshot.id)?.tree, snapshot.tree);
+                let tree = repo.to_indexed_ids()?.get_tree(&snapshot.tree)?;
+                assert_eq!(tree.nodes().len(), 1);
+                assert_eq!(tree.nodes()[0].name, "src");
+                Ok(())
+            })();
+            let recovered =
+                std::mem::take(&mut *recovered.lock().unwrap_or_else(PoisonError::into_inner));
+            (result, recovered)
+        };
+        let (result, recovered) = read();
+        result?;
+        assert!(recovered.is_empty(), "{recovered:?}");
+
+        let cache = cache_root.path().join(repo.config().id.to_hex().as_str());
+        for tpe in [FileType::Snapshot, FileType::Index, FileType::Pack] {
+            let ids: Vec<Id> = backend.list(tpe)?;
+            assert_eq!(ids.len(), 1, "{tpe}");
+            let id = ids[0];
+            let stored = RepoLayout::Local.file_path(dir.path(), tpe, &id);
+            let cached = RepoLayout::Cache.file_path(&cache, tpe, &id);
+            let good = std::fs::read(&stored)?;
+            assert_eq!(std::fs::read(&cached)?, good, "{tpe}");
+            let inverted: Vec<u8> = good.iter().map(|byte| !byte).collect();
+
+            // A listing drops a cached file of another size without reading it, and only the
+            // index is listed here.
+            for (bad, reported) in [(&inverted[..], true), (&good[..10], tpe != FileType::Index)] {
+                std::fs::write(&cached, bad)?;
+                let (result, recovered) = read();
+                result?;
+                assert_eq!(recovered.len(), usize::from(reported), "{recovered:?}");
+                if reported {
+                    assert!(
+                        recovered[0].contains(&format!("{tpe}:{id}")),
+                        "{recovered:?}"
+                    );
+                }
+                assert_eq!(std::fs::read(&cached)?, good, "{tpe}");
+            }
+
+            std::fs::write(&stored, &inverted)?;
+            let (result, recovered) = read();
+            result?;
+            assert!(recovered.is_empty(), "{recovered:?}");
+            std::fs::write(&cached, &inverted)?;
+            let err = read().0.unwrap_err().display_log();
+            assert!(err.contains(id.to_hex().as_str()), "{err}");
+
+            std::fs::write(&stored, &good)?;
+            read().0?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn open_rejects_hot_only_repository() -> anyhow::Result<()> {
         let mut config = ConfigFile::new(2, RepositoryId::from(Id::random()?), POLY);

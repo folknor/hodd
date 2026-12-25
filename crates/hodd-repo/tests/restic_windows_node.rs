@@ -22,6 +22,7 @@ const UTC_TIME: &str = "2024-05-06T05:08:09.1234567Z";
 fn transcribed_windows_nodes_round_trip() -> anyhow::Result<()> {
     let tree: Tree<'_> = serde_json::from_str(TREE)?;
     assert_eq!(tree.nodes.len(), 3);
+    let mut names = Vec::new();
     for raw in tree.nodes {
         let raw = raw.get();
         let node: Node = serde_json::from_str(raw)?;
@@ -31,6 +32,9 @@ fn transcribed_windows_nodes_round_trip() -> anyhow::Result<()> {
         assert_eq!(out, raw.replace(FIXTURE_TIME, UTC_TIME));
         let again: Node = serde_json::from_str(&out)?;
         assert_eq!(again, node);
+        names.push(node.name);
     }
+    // Restic writes, and restores, only strictly increasing names.
+    assert!(names.is_sorted_by(|a, b| a.as_bytes() < b.as_bytes()));
     Ok(())
 }

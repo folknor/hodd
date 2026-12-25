@@ -32,6 +32,9 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 - The interop tests need release binaries of restic and rest-server in `interop-bin/` (gitignored). Fetch them with `scripts/fetch-interop-bins.sh`.
 - On Linux the ISO readback test needs `xorriso` and `xorrisofs`, usually one `xorriso` package. It fails
   without them.
+- On Linux two tests need a file capability, which an ordinary user sets from a new user namespace. They fail
+  where that is refused, such as under Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`. In a sandbox
+  that cannot allow it, `HODD_TEST_NO_FILE_CAPABILITIES=1` leaves them out.
 - The script checks need PowerShell 7.2, PSScriptAnalyzer and actionlint in `lint-bin/` (gitignored), pinned in `scripts/lint-versions.env`. Fetch them with `scripts/fetch-lint-tools.sh`.
 
 ## Invariants

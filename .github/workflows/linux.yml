@@ -31,6 +31,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends xorriso
+      - name: Allow user namespaces, in which the tests set file capabilities
+        # Ubuntu's AppArmor policy gives an ordinary process no privileges in its own namespace.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Workspace tests, stock restic interop included
         # The interop tests are spread over several files and fail without the binaries, so run
         # them all. One at a time: some of them are timing-sensitive and the runner is small.

@@ -511,6 +511,21 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_windows_tree_is_read() {
+        let data = include_bytes!("../../tests/fixtures/restic_windows_tree.json");
+        let tree = StoredTree::from_json(data).unwrap();
+        assert!(tree.rejected().is_empty());
+        for (name, mode, size) in [
+            ("Shares", 0x8000_01ff, 0),
+            ("plain.txt", 0o444, 0),
+            ("report.docx", 0o666, 11),
+        ] {
+            let meta = &tree.get(OsStr::new(name)).unwrap().meta;
+            assert_eq!((meta.mode, meta.size), (Some(mode), size), "{name}");
+        }
+    }
+
+    #[test]
     fn a_tree_that_is_not_json_or_has_no_node_list_is_damaged() {
         for data in ["", "{}", r#"{"nodes":[{]}"#, r#"{"nodes":7}"#] {
             let err = StoredTree::from_json(data.as_bytes()).unwrap_err();

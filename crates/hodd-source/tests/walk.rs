@@ -297,12 +297,13 @@ fn source_entries_keep_original_labels_and_open_mapped_files() -> anyhow::Result
     Ok(())
 }
 
-/// ACLs and file capabilities are extended attributes on Linux, so all three are recorded
-/// alike. Links are read themselves, not through to their target.
+/// ACLs are extended attributes on Linux, so both are recorded alike. Links are read
+/// themselves, not through to their target.
 #[cfg(target_os = "linux")]
 #[test]
 fn extended_attributes_are_recorded() -> anyhow::Result<()> {
     use hodd_test_fixture::xattr;
+    use std::os::unix::fs::MetadataExt as _;
 
     let fix = hodd_test_fixture::TestDir::new()?;
     let root = fix.path().join("root");
@@ -310,18 +311,12 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
     fs::create_dir(&root)?;
     fs::write(&file, b"content")?;
     std::os::unix::fs::symlink("file", root.join("link"))?;
-    let acl = xattr::acl_for_user(12345);
+    // The kernel refuses an ACL for an id the user namespace of the test does not map.
+    let acl = xattr::acl_for_user(root.metadata()?.uid());
     xattr::set(&root, b"system.posix_acl_default", &acl)?;
     xattr::set(&file, b"system.posix_acl_access", &acl)?;
     xattr::set(&file, b"user.empty", b"")?;
     xattr::set(&file, b"user.raw-\xff", b"raw value")?;
-    let capable = match xattr::set_file_capability(&file) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("file capability fixture skipped: {e}");
-            false
-        }
-    };
 
     let label = root
         .to_str()
@@ -352,7 +347,6 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
     );
     assert_eq!(value(file_entry, "system.posix_acl_access"), Some(acl));
     assert_eq!(value(file_entry, "user.empty"), Some(Vec::new()));
-    assert_eq!(value(file_entry, "security.capability").is_some(), capable);
     assert!(value(link_entry, "user.empty").is_none());
     let names: Vec<_> = file_entry
         .node
@@ -363,13 +357,7 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
         // The host labels files by itself where SELinux is on.
         .filter(|name| *name != "security.selinux")
         .collect();
-    // An ordinary user's restore stops at the first attribute it may not set.
-    let expected = [
-        "user.empty",
-        "system.posix_acl_access",
-        "security.capability",
-    ];
-    assert_eq!(names, expected[..if capable { 3 } else { 2 }]);
+    assert_eq!(names, ["user.empty", "system.posix_acl_access"]);
     assert_eq!(
         file_entry.node.generic_attributes[hodd_source::EXTENDED_ATTRIBUTES].get(),
         r#"{"attributes":[{"name":"dXNlci5yYXct/w==","value":"cmF3IHZhbHVl"}]}"#
@@ -378,6 +366,56 @@ fn extended_attributes_are_recorded() -> anyhow::Result<()> {
     assert_eq!(
         notes.kinds_and_paths(),
         [(WalkNoteKind::ExtendedAttributesNotRestorable, Some(file))]
+    );
+    Ok(())
+}
+
+/// A file capability is an extended attribute too. An ordinary user's restore stops at the
+/// first attribute it may not set, so the capability comes after the others.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_capability_is_recorded_last() -> anyhow::Result<()> {
+    use hodd_test_fixture::xattr;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fix = hodd_test_fixture::TestDir::new()?;
+    let file = fix.path().join("file");
+    fs::write(&file, b"content")?;
+    let acl = xattr::acl_for_user(file.metadata()?.uid());
+    xattr::set(&file, b"system.posix_acl_access", &acl)?;
+    xattr::set(&file, b"user.note", b"kept")?;
+    if !xattr::file_capability(&file)? {
+        return Ok(());
+    }
+    let label = file
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 fixture path"))?;
+    let src = ShadowSource::new(
+        parse_roots(&[label])?,
+        hodd_source::LiveResolver,
+        ExcludeSet::compile(&ExcludeRules::default())?.0,
+        notes().1,
+    );
+    let entries = ok(src.entries().collect::<Result<Vec<_>, _>>())?;
+    let [entry] = entries.as_slice() else {
+        anyhow::bail!("expected one file");
+    };
+    let names: Vec<_> = entry
+        .node
+        .meta
+        .extended_attributes
+        .iter()
+        .map(|ea| ea.name.as_str())
+        // The host labels files by itself where SELinux is on.
+        .filter(|name| *name != "security.selinux")
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "user.note",
+            "system.posix_acl_access",
+            "security.capability"
+        ]
     );
     Ok(())
 }

@@ -520,42 +520,6 @@ globs = ["**/excluded.txt"]
             "the restored names share an inode"
         );
 
-        let stock = Restic::new(d.join("stock").into_os_string(), &password)?;
-        stock.run(&["init"])?;
-        let backup = stock.run(&["backup", "--json", utf8_path(&data)?])?;
-        let stock_summary = String::from_utf8(backup.stdout)?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .find(|line| line["message_type"] == "summary")
-            .context("stock backup summary")?;
-        let stock_id = stock_summary["snapshot_id"]
-            .as_str()
-            .context("stock snapshot ID")?;
-        let stock_ref = format!("{stock_id}:{}", data.display());
-        let stock_tree = json_output(&stock, &["cat", "tree", &stock_ref])?;
-        for name in ["a.txt", "sub", "symlink"] {
-            let actual = tree_node(&tree, name)?;
-            let expected = tree_node(&stock_tree, name)?;
-            for key in [
-                "type",
-                "mode",
-                "uid",
-                "gid",
-                "user",
-                "group",
-                "size",
-                "linktarget",
-            ] {
-                assert_eq!(actual[key], expected[key], "{name}: {key}");
-            }
-            let mtime = |node: &Value| -> Result<hodd_repo::jiff::Timestamp> {
-                Ok(node["mtime"].as_str().context("node mtime")?.parse()?)
-            };
-            assert_eq!(mtime(actual)?, mtime(expected)?, "{name}: mtime");
-        }
-
         // An operator can take a file out of the snapshot afterwards.
         assert_nothing_to_repair(&restic, id)?;
         let removed = data.join("a.txt");
@@ -590,6 +554,232 @@ globs = ["**/excluded.txt"]
             "{report}"
         );
         Ok(())
+    }
+
+    /// Every node hodd records of a directory tree is the one stock restic records, key by key.
+    /// Both back up into one repository, so equal content has equal ids.
+    #[test]
+    fn hodd_records_the_nodes_stock_restic_records() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let data = d.join("data");
+        make_node_kinds(&data)?;
+        fs::write(data.join("setuid"), b"setuid")?;
+        fs::set_permissions(data.join("setuid"), Permissions::from_mode(0o4751))?;
+        symlink(
+            Path::new(std::ffi::OsStr::from_bytes(b"gone-\xff")),
+            data.join("odd-link"),
+        )?;
+        fs::write(data.join("old"), b"before 1970")?;
+        File::open(data.join("old"))?.set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH - Duration::new(1_000_000, 123_456_789)),
+        )?;
+        xattr::set(&data.join("a.txt"), b"user.note", b"kept")?;
+
+        // Stock restic backs up no socket, so it gets a root of its own.
+        let special = d.join("special");
+        fs::create_dir(&special)?;
+        fs::write(special.join("beside"), b"beside the socket")?;
+        make_node(&special.join("socket"), libc::S_IFSOCK)?;
+        let device = Path::new("/dev/null");
+
+        let (id, _, restic) = local_backup(d, &[&data, &special, device])?;
+        assert_nothing_to_repair(&restic, &id)?;
+        restic.run(&["check", "--read-data"])?;
+        let stock_id = stock_backup(&restic, &[&data, device])?;
+        assert_ne!(stock_id, id);
+
+        let nodes = |id: &str, dir: &Path| {
+            json_output(
+                &restic,
+                &["cat", "tree", &format!("{id}:{}", dir.display())],
+            )
+        };
+        let null = |id: &str| -> Result<Value> {
+            Ok(tree_node(&nodes(id, Path::new("/dev"))?, "null")?.clone())
+        };
+        assert_eq!(null(&id)?["type"], "chardev");
+        assert_eq!(null(&id)?["device"], device.metadata()?.rdev());
+        assert_eq!(null(&id)?, null(&stock_id)?);
+
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut dirs = vec![data];
+        while let Some(dir) = dirs.pop() {
+            let (mut ours, stock) = (nodes(&id, &dir)?, nodes(&stock_id, &dir)?);
+            let mut stock = stock;
+            let count = |tree: &Value| tree["nodes"].as_array().map(Vec::len);
+            assert_eq!(count(&ours), Some(fs::read_dir(&dir)?.count()));
+            assert_eq!(count(&ours), count(&stock));
+            let ours = ours["nodes"].as_array_mut().context("nodes")?;
+            let stock = stock["nodes"].as_array_mut().context("nodes")?;
+            for (ours, stock) in ours.iter_mut().zip(stock) {
+                let (ours, stock) = (
+                    ours.as_object_mut().context("node")?,
+                    stock.as_object_mut().context("node")?,
+                );
+                let kind = ours["type"].as_str().context("type")?.to_owned();
+                if kind == "dir" || kind == "fifo" {
+                    // Restic records link counts of other types only. Nothing reads these.
+                    let path = dir.join(ours["name"].as_str().context("name")?);
+                    let links = ours.remove("links").context("links")?;
+                    assert_eq!(links, path.symlink_metadata()?.nlink());
+                    assert!(!stock.contains_key("links"));
+                }
+                if kind == "dir" {
+                    // The link counts change the ids up to the root. The trees behind them
+                    // are compared instead.
+                    for node in [&mut *ours, &mut *stock] {
+                        assert!(node.remove("subtree").is_some_and(|id| id.is_string()));
+                    }
+                    dirs.push(dir.join(ours["name"].as_str().context("name")?));
+                }
+                assert_eq!(ours, stock, "{}", dir.display());
+                kinds.insert(kind);
+            }
+        }
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            ["dir", "fifo", "file", "symlink"]
+        );
+
+        let tree = nodes(&id, &special)?;
+        let socket = tree_node(&tree, "socket")?;
+        let meta = special.join("socket").symlink_metadata()?;
+        assert_eq!(socket["type"], "socket");
+        assert_eq!(socket["inode"], meta.ino());
+        assert_eq!(socket["uid"], meta.uid());
+        // Go's mode bit for a socket above the permissions.
+        assert_eq!(socket["mode"], (1 << 24) | (meta.mode() & 0o777));
+        // Restic passes over the socket and restores what is beside it.
+        let target = d.join("restore");
+        restic.run(&[
+            "restore",
+            &format!("{id}:{}", special.display()),
+            "--target",
+            utf8_path(&target)?,
+        ])?;
+        assert_eq!(fs::read(target.join("beside"))?, b"beside the socket");
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        Ok(())
+    }
+
+    /// The same storage, served by a real rest-server and opened as a local repository, is
+    /// missing over both or over neither, and every command exits alike.
+    #[test]
+    fn both_backends_agree_on_what_a_missing_repository_is() -> Result<()> {
+        const MISSING: i32 = 10;
+        const FATAL: i32 = 1;
+        type Make = fn(&Path) -> Result<()>;
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let served = d.join("server");
+        fs::create_dir(&served)?;
+        fs::write(d.join("pw"), b"secret\n")?;
+        fs::write(d.join("a.txt"), b"alpha")?;
+        let (_server, url) = start_server(&served)?;
+        let cases: [(&str, i32, Make); 11] = [
+            ("valid", 0, |repo| init_pack_repository(repo, None)),
+            ("absent", MISSING, |_| Ok(())),
+            ("empty", MISSING, |repo| Ok(fs::create_dir(repo)?)),
+            ("no-config", MISSING, |repo| {
+                init_pack_repository(repo, None)?;
+                Ok(fs::remove_file(repo.join("config"))?)
+            }),
+            ("dangling-config", MISSING, |repo| {
+                fs::create_dir(repo)?;
+                Ok(symlink("gone", repo.join("config"))?)
+            }),
+            ("directory-config", FATAL, |repo| {
+                Ok(fs::create_dir_all(repo.join("config"))?)
+            }),
+            ("empty-config", FATAL, |repo| {
+                init_pack_repository(repo, None)?;
+                fs::remove_file(repo.join("config"))?;
+                Ok(fs::write(repo.join("config"), b"")?)
+            }),
+            ("garbage-config", FATAL, |repo| {
+                init_pack_repository(repo, None)?;
+                fs::remove_file(repo.join("config"))?;
+                Ok(fs::write(repo.join("config"), [7; 200])?)
+            }),
+            ("unreadable-config", FATAL, |repo| {
+                init_pack_repository(repo, None)?;
+                let config = repo.join("config");
+                fs::set_permissions(&config, Permissions::from_mode(0o000))?;
+                refused(File::open(config).map(drop))
+            }),
+            ("file", FATAL, |repo| Ok(fs::write(repo, b"a file")?)),
+            ("unsearchable", FATAL, |repo| {
+                init_pack_repository(repo, None)?;
+                fs::set_permissions(repo, Permissions::from_mode(0o600))?;
+                refused(repo.join("config").metadata().map(drop))
+            }),
+        ];
+        for (name, expected, make) in cases {
+            let repo = served.join(name);
+            make(&repo)?;
+            let rest = url.replace("/repo/", &format!("/{name}/"));
+            let local = format!("local:{}", repo.display());
+            // Only REST takes options. A server error is not worth waiting for again.
+            let retry = "[repository.options]\nretry = \"off\"";
+            for (backend, url, options) in [("rest", rest, retry), ("local", local, "")] {
+                let state = format!("{name}-{backend}");
+                let config = d.join(format!("{state}.toml"));
+                fs::write(
+                    &config,
+                    format!(
+                        r#"
+version = 1
+
+[repository]
+url = "{url}"
+password-file = "{pw}"
+password-format = "plain"
+host = "interop"
+
+{options}
+
+[backup]
+paths = ["{source}"]
+state-dir = "{state}"
+vss = "off"
+"#,
+                        pw = d.join("pw").display(),
+                        source = d.join("a.txt").display(),
+                    ),
+                )?;
+                for command in ["snapshots", "backup"] {
+                    let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
+                        .env_clear()
+                        .args([command, "--config"])
+                        .arg(&config)
+                        .output()?;
+                    assert_eq!(
+                        out.status.code(),
+                        Some(expected),
+                        "{command}, {name} over {backend}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+            if name == "absent" {
+                assert!(!repo.exists(), "a failed run created the repository");
+            }
+            if name == "unsearchable" {
+                fs::set_permissions(&repo, Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails unless the permissions a case relies on really keep this user out.
+    fn refused(access: io::Result<()>) -> Result<()> {
+        match access {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(()) => anyhow::bail!("permissions do not apply: running as root?"),
+        }
     }
 
     #[test]
@@ -652,11 +842,15 @@ vss = "off"
         Ok(())
     }
 
-    /// Backs up `data` with hodd into a new local repository and returns the snapshot id, the
+    /// Backs up `roots` with hodd into a new local repository and returns the snapshot id, the
     /// status and stock restic for that repository.
-    fn local_backup(d: &Path, data: &Path) -> Result<(String, Value, Restic)> {
+    fn local_backup(d: &Path, roots: &[&Path]) -> Result<(String, Value, Restic)> {
         let (repo, password, config) = (d.join("repo"), d.join("pw"), d.join("hodd.toml"));
         fs::write(&password, b"secret\n")?;
+        let roots = roots
+            .iter()
+            .map(|root| utf8_path(root))
+            .collect::<Result<Vec<_>>>()?;
         init_pack_repository(&repo, None)?;
         fs::write(
             &config,
@@ -671,12 +865,11 @@ password-format = "plain"
 host = "interop"
 
 [backup]
-paths = ["{data}"]
+paths = {roots:?}
 vss = "off"
 "#,
                 repo = repo.display(),
                 password = password.display(),
-                data = data.display(),
             ),
         )?;
         back_up_with_hodd(&config)?;
@@ -687,6 +880,21 @@ vss = "off"
             status.clone(),
             Restic::new(repo.into_os_string(), &password)?,
         ))
+    }
+
+    /// Backs up `roots` with stock restic, reading every file, and returns the snapshot id.
+    fn stock_backup(restic: &Restic, roots: &[&Path]) -> Result<String> {
+        let mut args = vec!["backup", "--force", "--json"];
+        for root in roots {
+            args.push(utf8_path(root)?);
+        }
+        String::from_utf8(restic.run(&args)?.stdout)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .find_map(|line| line["snapshot_id"].as_str().map(str::to_owned))
+            .context("stock snapshot ID")
     }
 
     fn only_snapshot(restic: &Restic) -> Result<String> {
@@ -715,7 +923,7 @@ vss = "off"
         Ok(xattrs)
     }
 
-    /// ACLs, file capabilities and user attributes are recorded as stock restic records them,
+    /// ACLs and user attributes are recorded as stock restic records them,
     /// and it restores them. A name that is not UTF-8 is not restored, does not disturb an
     /// attribute whose real name looks like its replacement, and stays whole in the snapshot.
     #[test]
@@ -728,23 +936,17 @@ vss = "off"
         use std::os::unix::fs::MetadataExt as _;
         let acl = xattr::acl_for_user(data.metadata()?.uid());
         xattr::set(&data.join("dir"), b"system.posix_acl_default", &acl)?;
-        for name in ["acl", "raw", "capable"] {
+        for name in ["acl", "raw"] {
             fs::write(data.join(name), name)?;
         }
         xattr::set(&data.join("acl"), b"system.posix_acl_access", &acl)?;
         xattr::set(&data.join("acl"), b"user.note", b"kept \0 bytes")?;
-        xattr::set(&data.join("capable"), b"system.posix_acl_access", &acl)?;
-        xattr::set(&data.join("capable"), b"user.note", b"beside")?;
         let raw = data.join("raw");
         xattr::set(&raw, b"user.\xfe", b"first")?;
         xattr::set(&raw, GENUINE.as_bytes(), b"genuine")?;
         xattr::set(&raw, b"user.\xff", b"second")?;
-        let capable = xattr::set_file_capability(&data.join("capable"));
-        if let Err(e) = &capable {
-            eprintln!("file capability fixture skipped: {e}");
-        }
 
-        let (id, status, restic) = local_backup(d, &data)?;
+        let (id, status, restic) = local_backup(d, &[&data])?;
         let warnings = status["warnings"].to_string();
         assert!(
             warnings.contains("extended attributes stock restic cannot fully restore"),
@@ -756,7 +958,7 @@ vss = "off"
             &restic,
             &["cat", "tree", &format!("{id}:{}", data.display())],
         )?;
-        for name in ["acl", "dir", "capable"] {
+        for name in ["acl", "dir"] {
             assert!(tree_node(&tree, name)?.get("generic_attributes").is_none());
         }
         assert_eq!(
@@ -778,29 +980,12 @@ vss = "off"
                 &format!("{}:{}", only_snapshot(&stock)?, data.display()),
             ],
         )?;
-        let mut same = vec!["acl", "dir"];
-        if capable.is_ok() {
-            same.push("capable");
-        }
-        for name in same {
+        for name in ["acl", "dir"] {
             assert_eq!(
                 node_xattrs(&tree, name)?,
                 node_xattrs(&stock_tree, name)?,
                 "{name}"
             );
-        }
-
-        // Setting a capability or a security label takes privileges an ordinary user lacks.
-        // Restic then says nothing, succeeds and skips the attributes the node lists after it,
-        // so hodd lists the others first.
-        if capable.is_ok() && fs::metadata("/proc/self")?.uid() != 0 {
-            let target = d.join("unprivileged");
-            restic.run(&["restore", &id, "--target", utf8_path(&target)?])?;
-            let restored = target.join(data.strip_prefix("/")?).join("capable");
-            assert_eq!(xattr::all(&restored)?, xattr::all(&data.join("capable"))?);
-            assert_eq!(xattr::all(&restored)?.len(), 2);
-            assert!(xattr::has(&data.join("capable"), c"security.capability")?);
-            assert!(!xattr::has(&restored, c"security.capability")?);
         }
 
         let target = d.join("restore");
@@ -826,6 +1011,58 @@ vss = "off"
             xattr::all(&restored.join("raw"))?,
             [(GENUINE.as_bytes().to_vec(), b"genuine".to_vec())].into()
         );
+        Ok(())
+    }
+
+    /// Setting a capability takes privileges an ordinary user lacks. Restic then says nothing,
+    /// succeeds and skips the attributes the node lists after it, so hodd lists the others first.
+    #[test]
+    fn restic_restores_the_attributes_beside_a_file_capability() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let data = d.join("data");
+        fs::create_dir(&data)?;
+        let file = data.join("capable");
+        fs::write(&file, b"capable")?;
+        let acl = xattr::acl_for_user(file.metadata()?.uid());
+        xattr::set(&file, b"system.posix_acl_access", &acl)?;
+        xattr::set(&file, b"user.note", b"beside")?;
+        if !xattr::file_capability(&file)? {
+            return Ok(());
+        }
+
+        let (id, _, restic) = local_backup(d, &[&data])?;
+        let stock_id = stock_backup(&restic, &[&data])?;
+        let tree = |id: &str| {
+            json_output(
+                &restic,
+                &["cat", "tree", &format!("{id}:{}", data.display())],
+            )
+        };
+        let ours = tree(&id)?;
+        assert_eq!(
+            node_xattrs(&ours, "capable")?,
+            node_xattrs(&tree(&stock_id)?, "capable")?
+        );
+        let listed = tree_node(&ours, "capable")?["extended_attributes"]
+            .as_array()
+            .context("extended attributes")?;
+        let position = |name: &str| listed.iter().position(|ea| ea["name"] == name);
+        let capability = position("security.capability").context("no capability recorded")?;
+        for name in ["user.note", "system.posix_acl_access"] {
+            assert!(position(name).context(name)? < capability, "{listed:?}");
+        }
+
+        let target = d.join("restore");
+        restic.run(&["restore", &id, "--target", utf8_path(&target)?])?;
+        let restored = target.join(file.strip_prefix("/")?);
+        assert!(xattr::has(&file, c"security.capability")?);
+        assert!(
+            !xattr::has(&restored, c"security.capability")?,
+            "the restore could set a capability: running as root?"
+        );
+        assert_eq!(xattr::all(&restored)?, xattr::all(&file)?);
+        assert_eq!(xattr::all(&restored)?.len(), 2);
         Ok(())
     }
 
@@ -921,7 +1158,7 @@ vss = "off"
             &ConfigOptions::default(),
         )?;
         fs::create_dir_all(repo.join("locks"))?;
-        let _ = opened.to_indexed_ids()?.archive_with_parent_outcome(
+        let _ = opened.to_indexed_ids()?.archive(
             &BackupOptions::default(),
             None,
             &PlaceholderSource([PathBuf::from("/data")]),
@@ -1058,7 +1295,18 @@ vss = "off"
         Ok(())
     }
 
-    fn make_restore_fixture(data: &Path) -> Result<()> {
+    /// Creates a node of a type an ordinary user may create.
+    fn make_node(path: &Path, kind: libc::mode_t) -> Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: path is NUL-terminated for the duration of the call.
+        if unsafe { libc::mknod(path.as_ptr(), kind | 0o600, 0) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// Small entries of every kind stock restic backs up and an ordinary user can create.
+    fn make_node_kinds(data: &Path) -> Result<()> {
         fs::create_dir_all(data.join("sub/deep/empty-dir"))?;
         fs::set_permissions(data.join("sub"), Permissions::from_mode(0o750))?;
         fs::write(data.join("a.txt"), b"alpha")?;
@@ -1066,16 +1314,16 @@ vss = "off"
         fs::write(data.join("sub/stable.txt"), b"linked data")?;
         fs::hard_link(data.join("sub/stable.txt"), data.join("hard-link"))?;
         symlink("sub/deep/empty-dir", data.join("symlink"))?;
-        let fifo = CString::new(data.join("fifo").as_os_str().as_bytes())?;
-        // SAFETY: fifo points to a NUL-terminated path for the duration of mkfifo.
-        if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        fs::write(data.join("excluded.txt"), b"must not be backed up")?;
+        make_node(&data.join("fifo"), libc::S_IFIFO)?;
         fs::write(data.join("sub/deep/empty-file"), b"")?;
         let odd_name = OsString::from_vec(b"odd-\\\"-\xff".to_vec());
         fs::write(data.join(odd_name), b"odd name")?;
+        Ok(())
+    }
 
+    fn make_restore_fixture(data: &Path) -> Result<()> {
+        make_node_kinds(data)?;
+        fs::write(data.join("excluded.txt"), b"must not be backed up")?;
         let random = splitmix_bytes(10 << 20);
         fs::write(data.join("random.bin"), &random)?;
         fs::write(data.join("copy.bin"), &random)?;
@@ -1390,7 +1638,7 @@ vss = "off"
         fs::create_dir_all(&data)?;
         fs::write(data.join("a.txt"), b"alpha")?;
         // This run also binds the journal to the repository.
-        let (_, _, restic) = local_backup(d, &data)?;
+        let (_, _, restic) = local_backup(d, &[&data])?;
         for (run_id, extra) in [
             ("clean", "other"),
             ("tagged", hodd_repo::UNREPAIRED_TREES_TAG),
@@ -1496,21 +1744,16 @@ vss = "off"
         fs::set_permissions(&indexes, Permissions::from_mode(0o300))?;
         let result = (|| -> Result<_> {
             match File::open(&indexes) {
-                Ok(_) => Ok(None),
+                Ok(_) => anyhow::bail!("a mode 0300 directory is readable: running as root?"),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     let status = client.post(&object).send(INDEX_UPLOAD)?.status();
-                    Ok(Some((status, download(&client, &object)?)))
+                    Ok((status, download(&client, &object)?))
                 }
                 Err(err) => Err(err.into()),
             }
         })();
         fs::set_permissions(&indexes, permissions)?;
-        let Some((status, stored)) = result? else {
-            eprintln!(
-                "directory sync failure fixture skipped: process can read mode 0300 directories"
-            );
-            return Ok(());
-        };
+        let (status, stored) = result?;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(stored, INDEX_UPLOAD.as_bytes());
         assert_eq!(

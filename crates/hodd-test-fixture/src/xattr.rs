@@ -126,13 +126,48 @@ pub fn acl_for_user(uid: u32) -> Vec<u8> {
     acl
 }
 
-/// Gives `path`, owned by this process's user, a file capability. Without the privilege it is
-/// set from a new user namespace, which the kernel records in the attribute.
+/// Set to `1` where the kernel refuses this process a file capability, as in a sandbox that
+/// allows no ids in a nested user namespace.
+pub const NO_CAPABILITIES_VAR: &str = "HODD_TEST_NO_FILE_CAPABILITIES";
+
+/// Gives `path` a file capability for a test that needs one. `false` means that the
+/// environment declares it impossible with [`NO_CAPABILITIES_VAR`], and that the kernel did
+/// refuse it. Without the declaration a refusal is an error, so no test loses its coverage
+/// unnoticed.
 ///
 /// # Errors
 ///
-/// Returns the system's error, such as where user namespaces are not allowed.
-pub fn set_file_capability(path: &Path) -> io::Result<()> {
+/// Returns an error if the capability cannot be set, or if the declaration is wrong.
+pub fn file_capability(path: &Path) -> io::Result<bool> {
+    let set = set_file_capability(path);
+    match std::env::var_os(NO_CAPABILITIES_VAR) {
+        None => set.map(|()| true).map_err(|e| {
+            io::Error::other(format!(
+                "cannot set a file capability: {e}. Where the kernel refuses it, set \
+                 {NO_CAPABILITIES_VAR}=1 to leave out what needs one"
+            ))
+        }),
+        Some(value) if value != "1" => Err(io::Error::other(format!(
+            "{NO_CAPABILITIES_VAR} takes only the value 1"
+        ))),
+        Some(_) => match set {
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && !has(path, c"security.capability")? =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+            Ok(()) => Err(io::Error::other(format!(
+                "{NO_CAPABILITIES_VAR} is set, but file capabilities work here"
+            ))),
+        },
+    }
+}
+
+/// Gives `path`, owned by this process's user, a file capability. Without the privilege it is
+/// set from a new user namespace, which the kernel records in the attribute.
+fn set_file_capability(path: &Path) -> io::Result<()> {
     let path = c_path(path)?;
     let name = c"security.capability";
     match set_raw(&path, name, &NET_RAW) {
@@ -153,8 +188,10 @@ pub fn set_file_capability(path: &Path) -> io::Result<()> {
         for (file, text) in &maps {
             // SAFETY: the path is NUL-terminated and text is readable for its length.
             let written = unsafe {
-                let fd = libc::open(file.as_ptr(), libc::O_WRONLY);
-                libc::write(fd, text.as_ptr().cast(), text.len())
+                match libc::open(file.as_ptr(), libc::O_WRONLY) {
+                    -1 => -1,
+                    fd => libc::write(fd, text.as_ptr().cast(), text.len()),
+                }
             };
             if written < 0 {
                 return Err(io::Error::last_os_error());

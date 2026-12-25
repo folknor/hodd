@@ -108,30 +108,6 @@ impl Repository<IndexedIdsStatus> {
         });
         prepare_archive(self, opts, parent, observer, Parallelism::host())
     }
-
-    /// Prepares and runs an archive, returning the parent's outcome with the snapshot.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::prepare_archive`] and [`PreparedArchive::run`].
-    pub fn archive_with_parent_outcome<S>(
-        &self,
-        opts: &BackupOptions,
-        parent: Option<&SnapshotFile>,
-        src: &S,
-        snap: SnapshotFile,
-        diagnostics: &dyn BackupDiagnostics,
-    ) -> RusticResult<(SnapshotFile, ParentOutcome)>
-    where
-        S: ReadSource + 'static,
-        S::Open: Send,
-        S::Iter: Send,
-    {
-        let (snap, outcome) = self
-            .prepare_archive(opts, parent)?
-            .run(src, snap, diagnostics);
-        Ok((snap?, outcome))
-    }
 }
 
 /// [`Repository::prepare_archive`], with this archive watched by `observer` and run at

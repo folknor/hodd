@@ -938,6 +938,99 @@ mod tests {
         }
     }
 
+    /// A backup saves its index once 50,000 blobs are pending and goes on with a new one. Stock
+    /// restic reads both, and the one large directory that needs them.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stock_restic_reads_a_large_tree_and_an_index_that_rolled_over() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use serde_json::Value;
+
+        const INDEX_BLOBS: usize = 50_000;
+        // A pack holds at most 10,000 blobs, so the pack that fills the first index leaves
+        // some to the next.
+        const FILES: usize = INDEX_BLOBS + 10_500;
+
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = dir.path().join("repo");
+        let backend = Arc::new(LocalBackend::new(path.to_str().unwrap()));
+        // The Rabin chunker builds its tables for every file, which takes too long here.
+        let config = ConfigOptions {
+            set_chunker: Some(Chunker::FixedSize),
+            set_chunk_size: Some(ByteSize::kib(16)),
+            ..ConfigOptions::default()
+        };
+        let source = CountingSource {
+            files: FILES,
+            distinct: FILES,
+            len: size_of::<usize>(),
+            pulled: Arc::default(),
+            wait_for_cancel: None,
+        };
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let snapshot = Repository::new(&RepositoryOptions::default(), backend)
+            .init("test", &KeyOptions::cheap_kdf(), &config)?
+            .to_indexed_ids()?
+            .archive(
+                &BackupOptions::default(),
+                None,
+                &source,
+                SnapshotOptions::default().to_snapshot()?,
+                &diagnostics,
+            )?;
+        assert_eq!(diagnostics.source_errors(), []);
+
+        let password = dir.path().join("pw");
+        std::fs::write(&password, "test")?;
+        std::fs::create_dir(path.join("locks"))?;
+        let restic = hodd_test_fixture::interop::Restic::new(path, password)?;
+        let json = |args: &[&str]| -> anyhow::Result<Value> {
+            Ok(serde_json::from_slice(&restic.run(args)?.stdout)?)
+        };
+        // Restic names the types in its commands as it does their directories.
+        let (index_type, snapshot_type) = (FileType::Index.dirname(), FileType::Snapshot.dirname());
+        let mut counts = Vec::new();
+        let mut data = std::collections::HashSet::new();
+        for id in String::from_utf8(restic.run(&["list", index_type])?.stdout)?.lines() {
+            let index = json(&["cat", index_type, id])?;
+            let mut count = 0;
+            for pack in index["packs"].as_array().context("packs")? {
+                for blob in pack["blobs"].as_array().context("blobs")? {
+                    count += 1;
+                    if blob["type"] == serde_json::json!(BlobType::Data) {
+                        let id = blob["id"].as_str().context("blob id")?.to_owned();
+                        assert!(data.insert(id), "listed twice: {blob}");
+                    }
+                }
+            }
+            counts.push(count);
+        }
+        counts.sort_unstable();
+        assert_eq!(counts.len(), 2, "{counts:?}");
+        assert!(counts[0] > 0 && counts[1] >= INDEX_BLOBS, "{counts:?}");
+        assert_eq!(data.len(), FILES);
+
+        let id = snapshot.id.to_hex();
+        let tree = json(&["cat", "tree", &format!("{}:/src", id.as_str())])?;
+        let nodes = tree["nodes"].as_array().context("nodes")?;
+        assert_eq!(nodes.len(), FILES);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node["name"], format!("f{i:05}"));
+            // The blob of eight bytes that holds the file's number.
+            let expected = crate::crypto::hasher::hash(&i.to_le_bytes());
+            assert_eq!(node["content"], serde_json::json!([expected]), "{node}");
+            assert!(data.remove(expected.to_hex().as_str()), "{node}");
+        }
+        _ = restic.run(&["check", "--read-data"])?;
+        let repair = restic.run(&["repair", snapshot_type, "--dry-run", id.as_str()])?;
+        let report = String::from_utf8(repair.stdout)?;
+        assert!(
+            report.contains("no snapshots would be modified"),
+            "{report}"
+        );
+        Ok(())
+    }
+
     /// A file node's size is the bytes read, not the stat size, whether the file shrank
     /// or grew after its stat, and each differing file is reported by its own path.
     #[test]

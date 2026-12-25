@@ -1,4 +1,5 @@
-//! Stock restic must encode every tree hodd writes to the bytes hodd wrote.
+//! Stock restic against repositories hodd-repo wrote from synthetic sources. Above all it must
+//! encode every tree hodd writes to the bytes hodd wrote.
 //!
 //! `restic rewrite` decodes each tree, encodes it again and refuses the snapshot if the id
 //! differs. Without that, nobody can remove a file from a hodd snapshot. `repair snapshots`
@@ -232,7 +233,7 @@ fn source() -> Result<Source> {
 }
 
 struct Fixture {
-    _dir: TestDir,
+    dir: TestDir,
     backend: Arc<LocalBackend>,
     restic: Restic,
 }
@@ -254,15 +255,15 @@ impl Fixture {
         Ok(Self {
             backend,
             restic: Restic::new(path.into_os_string(), password)?,
-            _dir: dir,
+            dir,
         })
     }
 
     fn back_up(&self, source: &Source, parent: Option<&SnapshotFile>) -> Result<SnapshotFile> {
-        let (snapshot, _) = Repository::new(&RepositoryOptions::default(), self.backend.clone())
+        let snapshot = Repository::new(&RepositoryOptions::default(), self.backend.clone())
             .open(&Credentials::password("secret"))?
             .to_indexed_ids()?
-            .archive_with_parent_outcome(
+            .archive(
                 &BackupOptions::default(),
                 parent,
                 source,
@@ -282,6 +283,31 @@ impl Fixture {
         let tree = self.json(&["cat", "tree", &format!("{id}:{ROOT}")])?;
         Ok(tree["nodes"].as_array().context("tree nodes")?.clone())
     }
+
+    /// The packs of each index file, as stock restic reads them.
+    fn indexes(&self) -> Result<Vec<Vec<Value>>> {
+        let ids = String::from_utf8(self.restic.run(&["list", "index"])?.stdout)?;
+        ids.lines()
+            .map(|id| {
+                let index = self.json(&["cat", "index", id])?;
+                Ok(index["packs"].as_array().context("packs")?.clone())
+            })
+            .collect()
+    }
+
+    fn assert_nothing_to_repair(&self, id: &str) -> Result<()> {
+        let repair = self.restic.run(&["repair", "snapshots", "--dry-run", id])?;
+        let report = String::from_utf8(repair.stdout)?;
+        ensure!(
+            report.contains("no snapshots would be modified"),
+            "{report}"
+        );
+        Ok(())
+    }
+}
+
+fn blobs(pack: &Value) -> Result<&Vec<Value>> {
+    pack["blobs"].as_array().context("blobs")
 }
 
 #[test]
@@ -291,14 +317,7 @@ fn stock_restic_rewrites_hodd_trees_and_finds_nothing_to_repair() -> Result<()> 
     let id = snapshot.id.to_hex().as_str().to_owned();
     _ = fixture.restic.run(&["check", "--read-data"])?;
 
-    let repair = fixture
-        .restic
-        .run(&["repair", "snapshots", "--dry-run", &id])?;
-    let report = String::from_utf8(repair.stdout)?;
-    ensure!(
-        report.contains("no snapshots would be modified"),
-        "{report}"
-    );
+    fixture.assert_nothing_to_repair(&id)?;
 
     let secret: OsString = format!("{ROOT}/secret").into();
     _ = fixture.restic.run(&[
@@ -337,4 +356,111 @@ fn a_file_without_timestamps_matches_its_parent() -> Result<()> {
     // one that stands for no date.
     assert_eq!((summary.files_new, summary.files_changed), (0, 6));
     Ok(())
+}
+
+/// A backup that cannot read a tree of its parent writes the tree again, so the index lists a
+/// bad copy and a good one. Stock restic restores the new snapshot as it is, and both
+/// snapshots once the damaged pack is repaired.
+#[test]
+fn stock_restic_reads_a_tree_hodd_wrote_again() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new()?;
+    let scratch = fixture.dir.path().to_path_buf();
+    // `repair packs` saves copies of the packs it is given in the working directory.
+    fixture.restic = fixture.restic.working_dir(&scratch);
+    let owner = fs::metadata(&scratch)?;
+    let meta = |mode| Metadata {
+        mode: Some(mode),
+        uid: Some(owner.uid()),
+        gid: Some(owner.gid()),
+        mtime: Some(Timestamp::UNIX_EPOCH),
+        ..Metadata::default()
+    };
+    // Go's directory bit above the permissions.
+    let dir = |path: &str| {
+        let name = Path::new(path).file_name().unwrap_or_default();
+        let node = Node::new_node(name, NodeType::Dir, meta(0x8000_01ed));
+        (PathBuf::from(path), node, None)
+    };
+    let mut entries = vec![dir(ROOT)];
+    for name in ["damaged", "sound"] {
+        let path = format!("{ROOT}/{name}");
+        entries.push(dir(&path));
+        let node = Node::new_node("file".as_ref(), NodeType::File, meta(0o644));
+        add_file(&mut entries, &path, "file", node, name.as_bytes());
+    }
+    let source = Source {
+        roots: [PathBuf::from(ROOT)],
+        entries,
+    };
+    let first = fixture.back_up(&source, None)?;
+    let first_id = first.id.to_hex().as_str().to_owned();
+    let nodes = fixture.nodes(&first_id)?;
+    let tree = nodes[0]["subtree"].as_str().context("subtree")?.to_owned();
+    assert_eq!(nodes[0]["name"], "damaged");
+
+    // Where the index lists the tree: pack, offset and length.
+    let copies = |fixture: &Fixture| -> Result<Vec<(String, usize, usize)>> {
+        let mut copies = Vec::new();
+        for pack in fixture.indexes()?.iter().flatten() {
+            for blob in blobs(pack)?.iter().filter(|blob| blob["id"] == *tree) {
+                let number = |key: &str| -> Result<usize> {
+                    Ok(usize::try_from(blob[key].as_u64().context("number")?)?)
+                };
+                let id = pack["id"].as_str().context("pack id")?.to_owned();
+                copies.push((id, number("offset")?, number("length")?));
+            }
+        }
+        Ok(copies)
+    };
+    let found = copies(&fixture)?;
+    let [(bad_pack, offset, length)] = &found[..] else {
+        anyhow::bail!("expected one copy: {found:?}");
+    };
+    let path = scratch
+        .join("repo/data")
+        .join(&bad_pack[..2])
+        .join(bad_pack);
+    let mut bytes = fs::read(&path)?;
+    for byte in &mut bytes[*offset..offset + length] {
+        *byte = !*byte;
+    }
+    fs::write(&path, &bytes)?;
+    let damaged_dir = format!("{first_id}:{ROOT}/damaged");
+    ensure!(
+        fixture.restic.run(&["cat", "tree", &damaged_dir]).is_err(),
+        "the damage does not reach the tree"
+    );
+
+    let second = fixture.back_up(&source, Some(&first))?;
+    let summary = second.summary.as_ref().context("summary")?;
+    assert_eq!(summary.parent_tree_read_failures, 1);
+    assert_eq!(summary.unrepaired_trees, 0);
+    assert_eq!(second.tree, first.tree);
+    let found = copies(&fixture)?;
+    assert_eq!(found.len(), 2);
+    ensure!(found.iter().any(|(pack, ..)| pack != bad_pack), "{found:?}");
+    ensure!(fs::read(&path)? == bytes, "the damaged pack was changed");
+
+    let restores = |id: &str, target: &str| -> Result<()> {
+        let target = scratch.join(target);
+        _ = fixture.restic.run(&[
+            OsStr::new("restore"),
+            OsStr::new(id),
+            OsStr::new("--target"),
+            target.as_os_str(),
+        ])?;
+        for name in ["damaged", "sound"] {
+            let file = target.join(&ROOT[1..]).join(name).join("file");
+            assert_eq!(fs::read(file)?, name.as_bytes());
+        }
+        Ok(())
+    };
+    let second_id = second.id.to_hex().as_str().to_owned();
+    restores(&second_id, "before")?;
+    _ = fixture.restic.run(&["repair", "packs", bad_pack])?;
+    _ = fixture.restic.run(&["check", "--read-data"])?;
+    restores(&second_id, "after")?;
+    restores(&first_id, "first")
 }

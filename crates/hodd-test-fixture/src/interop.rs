@@ -85,6 +85,7 @@ pub struct Restic {
     password_file: PathBuf,
     /// The rest-server login, as user name and password.
     login: Option<(String, String)>,
+    working_dir: Option<PathBuf>,
 }
 
 impl Restic {
@@ -100,6 +101,7 @@ impl Restic {
             repo: repo.into(),
             password_file: password_file.into(),
             login: None,
+            working_dir: None,
         })
     }
 
@@ -110,11 +112,19 @@ impl Restic {
         self
     }
 
+    /// Run restic in `dir`, where `repair packs` leaves copies of the packs it replaces.
+    #[must_use]
+    pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
     /// Run `restic <args>` and return its output.
     ///
     /// The environment is cleared but for [`Self::login`], so no inherited `RESTIC_*` setting can redirect the
     /// repository, the password or the features, and `--no-cache` keeps restic from needing a
-    /// home directory. Stdin is closed.
+    /// home directory. The time zone is UTC: restic records file times with the local offset,
+    /// and hodd records them in UTC. Stdin is closed.
     ///
     /// # Errors
     ///
@@ -122,7 +132,10 @@ impl Restic {
     /// be started or exits unsuccessfully.
     pub fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> io::Result<Output> {
         let mut command = Command::new(&self.binary);
-        let _ = command.env_clear();
+        let _ = command.env_clear().env("TZ", "UTC");
+        if let Some(dir) = &self.working_dir {
+            let _ = command.current_dir(dir);
+        }
         if let Some((user, password)) = &self.login {
             let _ = command
                 .env("RESTIC_REST_USERNAME", user)
