@@ -1,4 +1,4 @@
-//! Interrupts during `hodd iso`, against fake ReaR and xorriso programs on PATH.
+//! Publication and interrupts of `hodd iso`, against fake ReaR and xorriso programs on PATH.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -25,6 +25,8 @@ echo ready >>"$STATE/log"
 until released; do sleep 0.05; done
 "#;
 
+const OUTPUT: &str = "host copy.iso";
+
 struct Capture {
     child: Child,
     dir: TestDir,
@@ -35,6 +37,7 @@ impl Drop for Capture {
         _ = fs::write(self.state("release"), "");
         _ = self.child.kill();
         _ = self.child.wait();
+        eprint!("{}", self.stderr());
     }
 }
 
@@ -54,7 +57,8 @@ impl Capture {
         path.push(std::env::var_os("PATH").context("PATH")?);
         let mut hodd = Command::new(env!("CARGO_BIN_EXE_hodd"));
         hodd.args(["iso", "--output"])
-            .arg(dir.path().join("out/host.iso"))
+            .arg(dir.path().join("out").join(OUTPUT))
+            .stderr(fs::File::create(dir.path().join("state/stderr"))?)
             .env("PATH", path)
             .env("STATE", dir.path().join("state"))
             .process_group(0);
@@ -87,6 +91,10 @@ impl Capture {
 
     fn log(&self) -> String {
         fs::read_to_string(self.state("log")).unwrap_or_default()
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.state("stderr")).unwrap_or_default()
     }
 
     /// The value the fake ReaR logged after `name`.
@@ -227,5 +235,78 @@ sleep 30
     send(capture.pid(), libc::SIGTERM)?;
     assert_eq!(capture.wait()?.code(), Some(130));
     assert_eq!(capture.outputs()?, 0);
+    Ok(())
+}
+
+/// The fake ISO is the embedded archive itself, and the fake xorriso reads it back.
+#[test]
+fn iso_is_read_back_before_publication() -> Result<()> {
+    let rear = r#"#!/bin/bash
+set -e
+[[ $1 = -v && $2 = -c && $4 = mkbackup ]]
+CONFIG_DIR=$3 WORKFLOW=mkbackup
+source "$CONFIG_DIR/local.conf"
+[[ $OUTPUT = ISO && $OUTPUT_URL = null && $ISO_DEFAULT = manual && $ISO_VOLID = REAR-ISO ]]
+[[ $BACKUP = NETFS && $BACKUP_URL = iso:///backup ]]
+[[ $ISO_DIR = "$TMPDIR" && $ISO_DIR = "${BACKUP_PROG_EXCLUDE[0]}" ]]
+[[ $ISO_MKISOFS_BIN = */bin/xorrisofs ]]
+iso=$ISO_DIR/$ISO_PREFIX.iso
+tar czf "$iso" -C "$CONFIG_DIR" local.conf
+chmod 644 "$iso"
+case @CASE@ in
+    corrupt) echo bad >"$iso" ;;
+    race) echo keep >"$ISO_DIR/../host copy.iso" ;;
+esac
+"#;
+    let xorriso = r#"#!/bin/bash
+[[ " $* " = *" -assert_volid REAR-ISO FAILURE -indev "*"/hodd.iso "* ]] || exit 9
+while [[ $1 != -indev ]]; do shift; done
+iso=$2
+case " $* " in
+    *" -report_el_torito plain "*)
+        echo "El Torito boot img :   1  BIOS  y   none  0x0000  0x00      4         225"
+        echo "El Torito boot img :   2  UEFI  y   none  0x0000  0x00      4         229"
+        [[ @CASE@ != catalog ]]
+        ;;
+    *" -osirrox on -concat overwrite - /backup/backup.tar.gz -- "*)
+        cat "$iso"
+        [[ @CASE@ != truncated ]]
+        ;;
+    *) exit 9 ;;
+esac
+"#;
+    for (case, refusal) in [
+        ("corrupt", Some("failed readback")),
+        // The archive is whole, but xorriso reports a failure after writing it.
+        ("truncated", Some("failed readback")),
+        ("catalog", Some("reading ISO boot catalog")),
+        ("race", Some("without overwrite")),
+        ("good", None),
+    ] {
+        let rear = rear.replace("@CASE@", case);
+        let xorriso = xorriso.replace("@CASE@", case);
+        let mut capture = Capture::start(
+            &[
+                ("rear", &rear),
+                ("xorriso", &xorriso),
+                ("xorrisofs", "#!/bin/bash\nexit 9\n"),
+            ],
+            false,
+        )?;
+        let status = capture.wait()?;
+        let stderr = capture.stderr();
+        assert_eq!(status.success(), refusal.is_none(), "{case}: {stderr}");
+        if let Some(refusal) = refusal {
+            assert!(stderr.contains(refusal), "{case}: {stderr}");
+        }
+        let target = capture.dir.path().join("out").join(OUTPUT);
+        match case {
+            "race" => assert_eq!(fs::read(&target)?, b"keep\n"),
+            "good" => assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600),
+            _ => {}
+        }
+        let expected = usize::from(matches!(case, "race" | "good"));
+        assert_eq!(capture.outputs()?, expected, "{case}");
+    }
     Ok(())
 }

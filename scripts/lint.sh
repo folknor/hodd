@@ -15,9 +15,26 @@ require_tool() {
     fi
 }
 
+# without_host_mounts COMMAND [ARGUMENT...]: run with only the system directories and the
+# checkout mounted. PowerShell queries every mounted filesystem at startup and has no switch
+# for it, so one network mount whose server is down stalls each start until it times out.
+without_host_mounts() {
+    bwrap --die-with-parent \
+        --ro-bind /usr /usr --ro-bind /etc /etc \
+        --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --proc /proc --dev /dev --tmpfs /tmp --setenv TMPDIR /tmp \
+        --bind "$root" "$root" --chdir "$root" \
+        "$@"
+}
+
 run_pwsh() {
-    POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off NO_COLOR=1 \
-        "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
+    # A host without bwrap, or one that refuses it, runs PowerShell directly.
+    if without_host_mounts "$pwsh_dir/pwsh" -Version >/dev/null 2>&1; then
+        set -- without_host_mounts "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
+    else
+        set -- "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
+    fi
+    POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off NO_COLOR=1 "$@"
 }
 
 # run_script SCRIPT LAST_LINE [ARGUMENT...]: a fresh process each, since the tests replace

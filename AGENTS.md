@@ -30,8 +30,8 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 ### Host setup
 
 - The interop tests need release binaries of restic and rest-server in `interop-bin/` (gitignored). Fetch them with `scripts/fetch-interop-bins.sh`.
-- On Linux the ISO readback test needs `xorriso` and `xorrisofs`, usually one `xorriso` package. It fails
-  without them.
+- Tests must not need programs installed on the host beyond a base system. Put a fake on `PATH` instead, as
+  `crates/hodd/tests/iso.rs` does for ReaR and xorriso.
 - On Linux two tests need a file capability, which an ordinary user sets from a new user namespace. They fail
   where that is refused, such as under Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`. In a sandbox
   that cannot allow it, `HODD_TEST_NO_FILE_CAPABILITIES=1` leaves them out.

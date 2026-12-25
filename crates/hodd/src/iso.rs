@@ -71,6 +71,17 @@ impl Firmware {
             Self::Uefi => "UEFI",
         }
     }
+
+    /// Whether xorriso's plain El Torito report lists a bootable image for this firmware.
+    fn boots(self, report: &str) -> bool {
+        report.lines().any(|line| {
+            line.strip_prefix("El Torito boot img :")
+                .is_some_and(|fields| {
+                    let mut fields = fields.split_whitespace().skip(1);
+                    fields.next() == Some(self.platform()) && fields.next() == Some("y")
+                })
+        })
+    }
 }
 
 pub fn run(output: &Path) -> Result<Exit> {
@@ -280,16 +291,10 @@ fn verify(iso: &Path, stage: &Path, firmware: Firmware) -> Result<()> {
     )?;
     finish(report, "xorriso", Deadline::never()).context("reading ISO boot catalog")?;
     let report = fs::read(&catalog).with_context(|| format!("reading {}", catalog.display()))?;
-    let platform = firmware.platform();
     ensure!(
-        String::from_utf8_lossy(&report).lines().any(|line| {
-            line.strip_prefix("El Torito boot img :")
-                .is_some_and(|fields| {
-                    let mut fields = fields.split_whitespace().skip(1);
-                    fields.next() == Some(platform) && fields.next() == Some("y")
-                })
-        }),
-        "the ISO has no bootable {platform} entry, which this host's firmware needs"
+        firmware.boots(&String::from_utf8_lossy(&report)),
+        "the ISO has no bootable {} entry, which this host's firmware needs",
+        firmware.platform()
     );
 
     // Stream directly from the ISO. Waiting for tar first relies on xorriso starting no
@@ -425,86 +430,25 @@ mod tests {
     }
 
     #[test]
-    fn iso_reads_back_real_media_before_publication() -> Result<()> {
-        // Exercise the real ISO tools without imaging the test host. Name a missing one here:
-        // most cases below expect a refusal, and the script would only report that it failed.
-        for tool in ["xorriso", "xorrisofs"] {
-            let output = Command::new(tool)
-                .arg("-version")
-                .output()
-                .with_context(|| format!("this test needs {tool}"))?;
-            assert!(output.status.success(), "{tool} cannot run");
-        }
-        let dir = TestDir::new()?;
-        let target = dir.path().join("host copy.iso");
-        let script = r#"
-            [[ $1 = -v && $2 = -c && $4 = mkbackup ]]
-            CONFIG_DIR=$3 WORKFLOW=mkbackup
-            source "$CONFIG_DIR/local.conf"
-            [[ $OUTPUT = ISO && $OUTPUT_URL = null && $ISO_DEFAULT = manual ]]
-            [[ $BACKUP = NETFS && $BACKUP_URL = iso:///backup ]]
-            [[ $ISO_DIR = "$TMPDIR" && $ISO_DIR = "${BACKUP_PROG_EXCLUDE[0]}" ]]
-            cd "$TMPDIR"
-            mkdir -p tree/backup
-            trap 'rm -rf tree' EXIT
-            truncate -s 2048 tree/boot.bin tree/efi.bin
-            tar czf tree/backup/backup.tar.gz -C tree boot.bin
-            boot=(-b boot.bin -no-emul-boot)
-            efi=(-eltorito-alt-boot -e efi.bin -no-emul-boot)
-            case $CASE in
-                corrupt) echo bad >tree/backup/backup.tar.gz ;;
-                unbootable) boot=() ;;
-                label) ISO_VOLID=OTHER ;;
-                race) echo keep >"$TARGET" ;;
-                uefi|uefi-off) boot+=("${efi[@]}") ;;
-            esac
-            "$ISO_MKISOFS_BIN" -quiet -V "$ISO_VOLID" -o "$ISO_PREFIX.iso" "${boot[@]}" -R -iso-level 3 tree
-            if [[ $CASE = uefi-off ]]; then
-                # xorrisofs 1.5.6 lacks -no-boot. The El Torito catalog starts with
-                # three 32-byte records (validation, BIOS, section header), then
-                # the UEFI entry. Clear its boot indicator from 0x88 to 0x00.
-                catalog=$(xorriso -no_rc -indev "$ISO_PREFIX.iso" -report_el_torito plain |
-                    awk '/^El Torito catalog/ {print $5}')
-                [[ $catalog =~ ^[0-9]+$ ]]
-                printf '\000' | dd of="$ISO_PREFIX.iso" bs=1 seek=$((catalog * 2048 + 96)) conv=notrunc status=none
-                xorriso -no_rc -indev "$ISO_PREFIX.iso" -report_el_torito plain | grep -Eq 'UEFI +n '
-            fi
-        "#;
-        // The expected error proves that each fixture got as far as the check it targets.
-        for (case, firmware, refusal) in [
-            ("corrupt", Firmware::Bios, Some("failed readback")),
-            ("unbootable", Firmware::Bios, Some("no bootable BIOS entry")),
-            ("label", Firmware::Bios, Some("reading ISO boot catalog")),
-            ("race", Firmware::Bios, Some("without overwrite")),
-            ("bios", Firmware::Uefi, Some("no bootable UEFI entry")),
-            ("uefi-off", Firmware::Uefi, Some("no bootable UEFI entry")),
-            ("uefi", Firmware::Uefi, None),
-            ("bios", Firmware::Bios, None),
+    fn iso_needs_a_bootable_entry_for_the_host_firmware() {
+        const HEADER: &str = "El Torito catalog  : 33  1\n\
+            El Torito images   :   N  Pltf  B   Emul  Ld_seg  Hdpt  Ldsiz         LBA\n";
+        const BIOS: &str =
+            "El Torito boot img :   1  BIOS  y   none  0x0000  0x00      4         225\n";
+        const UEFI: &str =
+            "El Torito boot img :   2  UEFI  y   none  0x0000  0x00      4         229\n";
+        const UEFI_OFF: &str =
+            "El Torito boot img :   2  UEFI  n   none  0x0000  0x00      4         229\n";
+        for (images, bios, uefi) in [
+            (String::new(), false, false),
+            (BIOS.to_owned(), true, false),
+            (UEFI.to_owned(), false, true),
+            (format!("{BIOS}{UEFI}"), true, true),
+            (format!("{BIOS}{UEFI_OFF}"), true, false),
         ] {
-            let mut rear = backend(script);
-            rear.env("CASE", case).env("TARGET", &target);
-            match (
-                capture(&target, &mut rear, Command::status, firmware),
-                refusal,
-            ) {
-                (Ok(exit), None) => {
-                    assert_eq!(exit.code(), Exit::Ok.code());
-                    assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
-                    fs::remove_file(&target)?;
-                }
-                (Err(error), Some(refusal)) => {
-                    let error = format!("{error:#}");
-                    assert!(error.contains(refusal), "{case}: {error}");
-                    if case == "race" {
-                        assert_eq!(fs::read(&target)?, b"keep\n");
-                        fs::remove_file(&target)?;
-                    }
-                }
-                (Ok(_), Some(_)) => panic!("{case} was published"),
-                (Err(error), None) => return Err(error.context(case)),
-            }
-            assert_eq!(fs::read_dir(dir.path())?.count(), 0, "{case}");
+            let report = format!("{HEADER}{images}");
+            assert_eq!(Firmware::Bios.boots(&report), bios, "{report}");
+            assert_eq!(Firmware::Uefi.boots(&report), uefi, "{report}");
         }
-        Ok(())
     }
 }
