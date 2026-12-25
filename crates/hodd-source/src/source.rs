@@ -794,8 +794,8 @@ impl<R: Resolver> ShadowWalk<R> {
             return Some(failed(&original, e));
         };
         if original.parent().is_none() {
-            // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node; like restic,
-            // volume roots get no metadata of their own.
+            // Volume root (`C:\`, or `/` on Unix): hodd-repo synthesises its node without
+            // reading metadata from the volume root.
             return self.dir(original, None, None, read, true, None);
         }
         self.visit(original, &read, None, true)

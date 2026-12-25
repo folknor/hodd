@@ -73,7 +73,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 - Snapshot creation accepts a host, command and tags and takes its time from the clock.
   Stored label, description, time and retention metadata still decode from existing
-  snapshots. `SnapshotFile::from_options` leaves an unset host or command empty.
+  snapshots. `SnapshotFile::from_options` leaves an unset host or command empty. It
+  never fills in the user name and ids, which restic takes from the user running the
+  backup.
   `SnapshotFile` has no equality or order: upstream's compared only the time, which two
   snapshots can share.
   Snapshot, summary and pack times come from one
@@ -434,9 +436,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - Backups record the number of distinct unrepaired tree references in
   `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`. The
   count is omitted when zero.
+- `BackupOptions::expected_files` names files by tree path and size. The tree archiver
+  ticks off those it adds, and the summary records `expected_files` and
+  `expected_files_missing`, each omitted when zero. Restic drops both in a rewrite, like
+  hodd's other counts.
 - `Repository::prepare_archive` loads the comparison parent's root tree before anything is
   written, and `PreparedArchive::run` archives. Its `ParentOutcome` says whether the root
-  could be read and holds the two counts below, also when the archive fails. Snapshot
+  could be read and holds the two counts below, also when the archive fails.
+  `PreparedArchive::parent_counts` lets the caller read them while it runs. Snapshot
   summaries count parent tree lookups that could
   not read and decode a live copy (including lookups recovered from a marked pack) and
   parent nodes that could not be used: entries rejected in each parent tree loaded,
@@ -498,9 +505,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   returns the original error; a failure of that save is only logged.
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
-  the packer thread, not the writer. Packer and archiver construction is infallible, and
-  packer and shared-indexer locks recover poisoned guards. Each packer alone decides
-  whether a blob is already stored in this backup: a hash set of every id it admitted,
+  the packer thread, not the writer. Packer and archiver construction can fail if a
+  worker thread cannot start. Packer and shared-indexer locks recover poisoned guards. Each packer
+  alone decides whether a blob is already stored in this backup: a hash set of every id it admitted,
   kept across pack boundaries, replaces upstream's check of the current pack plus the
   shared indexer's set of written ids. Upstream left a window (a pack handed to the
   writer but not yet indexed) where a blob was stored twice, and its indexer set ignored

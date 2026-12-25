@@ -140,10 +140,11 @@ budget and checks its listed artifacts in the committed snapshot. If the hook or
 fails under
 `on-failure = "warn"`, the backup can still commit, but it reports `partial`,
 skips `after-success` hooks, and does not advance `status --max-age` freshness. Such a
-snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run checked artifacts
-carries `hodd-artifact-checks`: if that run ended before reporting the checks, the next
-run looks for the snapshot and records a match as `partial`, since the checks were never
-reported.
+snapshot carries the tag `hodd-manifest-failed`. A snapshot whose run had artifacts
+to check carries `hodd-artifact-checks`, and its summary counts them in `expected_files` and
+those not in the snapshot in `expected_files_missing`. If that run ended before reporting the
+checks, the next run judges the snapshot by these counts. A snapshot from an older hodd has no
+counts and is recorded as `partial`.
 A run that committed but ended before its result was known has a null `quality` in its
 status. The next run looks up the snapshot it recorded and judges it `complete` or
 `partial`. If that snapshot is gone, the run stays without a quality.
@@ -316,7 +317,8 @@ cleanup and whatever was not yet published, usually the status and the event.
 | `interrupted` | 1002 | 130 |
 
 A backup whose outcome cannot be written to the run journal keeps its exit code, 0 for a
-complete one, and the status and the event list the failure under `errors`. If the journal
+complete one, and the status and the event list the failure under `errors`. If a second try
+succeeds, it is only a warning. Check the disk that holds the state directory. If the journal
 then still shows the run as unfinished, the next backup looks it up in the repository. It
 may record it as `partial`, as not committed if its snapshot was forgotten, or leave it
 unresolved. If the journal stays unwritable, the next backup exits 1.
@@ -334,7 +336,8 @@ run log, `status.json` gives its path in `log` (`null` when the log could not be
 in which case the details are on stderr). If a log stops accepting writes, hodd drops lines
 rather than stall the backup. Each log reports its dropped lines when it can, and the
 status warnings report known losses and say when worker output may be missing, up to the
-time status is built. A run refused before its run log opens (lock held, `no-start-after`,
+time status is built. If the worker is stopped, the status keeps the warning counts it last
+sent and says that they can be too low. A run refused before its run log opens (lock held, `no-start-after`,
 a config that does not load) logs to stderr; the first two also send the refusal event
 described above when `event-log` is enabled.
 `-v` adds hodd's debug lines, `-vv` its trace lines.
@@ -477,6 +480,11 @@ The rest of this section is for servers whose hodd does not know `http-user` in
 
 Before the upgrade:
 
+- For SQL Server, use a green Windows run started with `-f sql=true` and check that the SQL
+  job passed. The default run skips it.
+- Pipe only one line to `password set`. It rejects extra data buffered after the newline.
+- Check proxies that return HTTP 503. Hodd now honours `Retry-After` waits up to an hour per
+  attempt, which can exhaust `max-runtime`.
 - If restic's `tag`, `rewrite` or `repair snapshots` replaced snapshots of a server, take one
   complete backup with the old hodd after that, and leave its snapshot as it is. The new one
   does not build on a rewritten snapshot. If no older complete one is left untouched either, it
@@ -495,6 +503,10 @@ Before the upgrade:
   With `--apply`, every maintenance run now reads the whole repository while rest-server is
   stopped. Do the timed preview outside the backup hours, for the same reason. Restic must be
   0.20.0. Installed systemd units are not replaced.
+- `hodd maintenance` now fails, previews included, if a repository directory is missing or if
+  there is data but no snapshot, as after an interrupted first backup. In a unit with several
+  repositories the later ones are then skipped. See
+  [Missing directories and missing snapshots](docs/maintenance.md#missing-directories-and-missing-snapshots).
 
 The first backup uploads every directory's metadata once more. Unchanged files are not read
 again, unless one of the cases above applies. Do not upgrade all servers in one night if the
@@ -503,9 +515,15 @@ link is slow. `restic diff` across the upgrade can list nearly everything as cha
 In monitoring, alert on the exit code or the event id, and on `status --max-age`. These have
 changed:
 
+- After a snapshot is written, a timeout or interrupt can still leave a `complete` backup
+  that advances `last_success`, even with exit 20 or 130. A later repository check can
+  change a recent run from `not` to `committed`.
+- If you match log text for damaged blobs, include `C013` for decoding failures.
 - `quality` can be null with exit code 3, where it was `partial`.
 - `last_success` can move back to an older backup, or become null, when the newest one is no
   longer in the repository. `status --max-age` can then exit 30 without a failed backup.
+- Check expected Windows volume mounts separately. A mount removed or replaced between
+  planning and the snapshot no longer triggers a warning just for that change.
 - `warnings` is filled more often, for example by files with alternate data streams.
 - A server that is shut down during the first seconds of a backup now usually reports that run,
   with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
@@ -517,8 +535,9 @@ changed:
 
 Going back works by putting the old executable back, as long as the config does not use
 `http-user` and `http-password-file`, which the old one refuses. Adopt them only when you are
-sure to stay. The old hodd reads the repository, the journal and the status as they are now and
-continues from the newest complete backup. It uploads the directory metadata once more. It can
+sure to stay. Before going back, check `last_success` against an untouched complete snapshot.
+The old hodd skips committed runs with null quality and can count a rewritten snapshot as
+complete when resolving an open run. It uploads the directory metadata once more. It can
 list a run under `unresolved_runs` again that the new one had closed. Its
 snapshots again lack local cloud files, and on Linux owner names and extended attributes.
 Backup paths in cloud folders fail again with `vss = "required"`.

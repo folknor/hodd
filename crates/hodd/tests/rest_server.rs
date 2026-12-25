@@ -826,11 +826,7 @@ vss = "off"
                 for blob in pack["blobs"].as_array().context("pack blobs")? {
                     if blob["type"] == "data" {
                         data_blobs += 1;
-                        assert!(
-                            blob["uncompressed_length"].is_null()
-                                || blob["uncompressed_length"] == 0,
-                            "{blob}"
-                        );
+                        assert!(blob.get("uncompressed_length").is_none(), "{blob}");
                     }
                 }
             }

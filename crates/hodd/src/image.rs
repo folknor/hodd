@@ -174,6 +174,9 @@ pub(crate) fn export(
     set: Box<dyn vss::ShadowSet>,
     capture: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Exit> {
+    for finding in &set.created().findings {
+        log::warn!("{finding}");
+    }
     for warning in &set.created().warnings {
         log::warn!("{warning}");
     }

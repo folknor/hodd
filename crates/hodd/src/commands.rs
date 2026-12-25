@@ -313,8 +313,10 @@ fn vss_test_inner(cfg: &Config, provider: &dyn crate::vss::Provider) -> Result<E
     }
     let output = report::vss_created(set.created());
     let release = abort(set, cfg);
+    // A failed write of the set may still leave stdout able to report cleanup.
+    let outcome = report::vss_release(release, &label, cfg.vss_cleanup_timeout)?;
     output?;
-    report::vss_release(release, &label, cfg.vss_cleanup_timeout)
+    Ok(outcome)
 }
 
 /// Aborts `set`, waiting at most `vss-cleanup-timeout`.
