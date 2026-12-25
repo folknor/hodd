@@ -137,6 +137,9 @@ fn history_and_lineage_continue() -> Result<()> {
     let shown: Value =
         serde_json::from_str(&server.hodd(&["status", "--json", "--max-age", "876000h"])?)?;
     assert_eq!(shown["last_success"]["snapshot_id"], ETC);
+    // A report is printed in the current shape, whichever version it was read from.
+    let current: Value = serde_json::from_str(include_str!("../src/status.golden.json"))?;
+    assert_eq!(shown["version"], current["version"]);
     _ = server.hodd(&["check-config"])?;
 
     let first = server.backup()?;

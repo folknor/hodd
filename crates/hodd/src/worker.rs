@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use hodd_repo::{
     ArchiveCancellation, BackupDiagnostics, BackupOptions, Id, IndexLengthMismatch,
@@ -482,8 +484,14 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
             }
         }
     };
+    let expected = job
+        .artifacts
+        .iter()
+        .map(|a| (PathBuf::from(&a.path), a.size))
+        .collect();
     let opts = BackupOptions::default()
         .dry_run(job.dry_run)
+        .expected_files(expected)
         .cancellation(SUPERVISOR_OUTPUT.cancellation.clone());
     // The backup bench's report counts this archive's source work.
     let source_work = std::sync::Arc::new(hodd_repo::SourceWork::default());
@@ -521,19 +529,42 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     if let Err(e) = seams.hang(seams::HangPoint::AfterStarted) {
         return report_fatal(e);
     }
-    // The supervisor records and logs warnings from the result. If archiving
-    // fails, send the warnings already known to the worker before the fatal message,
-    // so they reach status without a result.
-    let (archived, parent_outcome) = prepared.run(&src, snap, &*diagnostics);
-    // Parent diagnostics precede the walk notes, which have one line per kind.
-    let mut warnings = parent_warnings(&parent_outcome);
-    warnings.extend(diagnostics.note_warnings());
+    // The supervisor records and logs the last list it got.
+    let early = prepared.parent_outcome();
+    let counts = prepared.parent_counts();
+    let warnings = || {
+        let parent = ParentOutcome {
+            tree_read_failures: counts.tree_read_failures(),
+            nodes_rejected: counts.nodes_rejected(),
+            ..early.clone()
+        };
+        // What the parent lacked precedes the notes, which have one line per kind.
+        let mut warnings = parent_warnings(&parent);
+        warnings.extend(diagnostics.note_warnings());
+        warnings
+            .into_iter()
+            .map(|message| bounded(message, MESSAGE_BYTES))
+            .collect::<Vec<_>>()
+    };
+    let (archived, _) = while_reporting(
+        NOTES_INTERVAL,
+        &warnings,
+        &|warnings| {
+            send(&Msg::Notes {
+                warnings,
+                last: false,
+            });
+        },
+        || prepared.run(&src, snap, &*diagnostics),
+    );
+    let last_notes = Msg::Notes {
+        warnings: warnings(),
+        last: true,
+    };
     let snap = match archived {
         Ok(snap) => snap,
         Err(e) => {
-            for message in warnings {
-                send_warning(message);
-            }
+            send(&last_notes);
             return report_fatal(e.display_log());
         }
     };
@@ -550,6 +581,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         }
         return Exit::Fatal;
     }
+    send(&last_notes);
     if SUPERVISOR_OUTPUT.failed() {
         return Exit::Fatal;
     }
@@ -559,7 +591,10 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     }
 
     // Manifest files must be regular files of the stated size in the committed
-    // tree. The index loaded above predates the backup, so it is reloaded.
+    // tree. The snapshot's summary already says whether they went into it. Reading them
+    // back adds that the trees above them can be read, before an after-success hook deletes
+    // a stage or truncates a log. It comes after the commit, so a store that does not answer
+    // cannot cost the backup. The index loaded above predates the backup, so it is reloaded.
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
         Vec::new()
     } else {
@@ -567,7 +602,7 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     };
 
     let s = snap.summary.clone().unwrap_or_default();
-    let result = build_result(&snap, &s, snapshot_id, warnings, artifacts, &diagnostics);
+    let result = build_result(&snap, &s, snapshot_id, artifacts, &diagnostics);
     // A measurement never changes the run's outcome: the snapshot may already be committed,
     // and the benchmark harness fails on its own when the report is missing.
     if let Some(path) = &seams.bench_report
@@ -588,6 +623,42 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         Err(ReportError::Frame(e)) => report_fatal(format!("reporting the worker result: {e}")),
         Err(ReportError::Write) => Exit::Fatal,
     }
+}
+
+/// How often the counted warnings go to the supervisor while the archive runs. A killed
+/// worker loses what was counted since the last list got through.
+const NOTES_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Runs `work`. Until it returns, `send` gets the `current` list every `interval` if it
+/// changed. No list is sent after this returns.
+fn while_reporting<T>(
+    interval: Duration,
+    current: &(impl Fn() -> Vec<String> + Sync),
+    send: &(impl Fn(Vec<String>) + Sync),
+    work: impl FnOnce() -> T,
+) -> T {
+    // Dropped when `work` returns or panics, which ends the thread.
+    let (working, ended) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let reporter = thread::Builder::new().spawn_scoped(scope, move || {
+            let mut sent = Vec::new();
+            while ended.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let warnings = current();
+                if warnings != sent {
+                    send(warnings.clone());
+                    sent = warnings;
+                }
+            }
+        });
+        if let Err(e) = reporter {
+            log::warn!(
+                "starting the thread that reports warning counts: {e}; they are sent at the end only"
+            );
+        }
+        let result = work();
+        drop(working);
+        result
+    })
 }
 
 /// The counts of what the archive could not use of its parent, one warning each. An
@@ -615,7 +686,6 @@ fn build_result(
     snap: &SnapshotFile,
     s: &SnapshotSummary,
     snapshot_id: Option<String>,
-    warnings: Vec<String>,
     artifacts: Vec<ArtifactCheck>,
     diagnostics: &EntryDiagnostics,
 ) -> WorkerResult {
@@ -641,10 +711,6 @@ fn build_result(
         },
         errors: sample.messages,
         omitted_errors: sample.omitted,
-        warnings: warnings
-            .into_iter()
-            .map(|message| bounded(message, MESSAGE_BYTES))
-            .collect(),
         artifacts,
     }
 }
@@ -819,6 +885,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn changed_warnings_are_reported_until_the_work_ends() {
+        let warnings = Mutex::new(vec!["1".to_owned()]);
+        let (tx, reports) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let lock =
+            |list: &Mutex<Vec<String>>| list.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let result = while_reporting(
+            Duration::from_millis(1),
+            &|| lock(&warnings),
+            &|list| _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(list),
+            || {
+                let next = || reports.recv_timeout(Duration::from_secs(30));
+                assert_eq!(next(), Ok(vec!["1".to_owned()]));
+                *warnings.lock().unwrap_or_else(PoisonError::into_inner) = vec!["2".to_owned()];
+                assert_eq!(next(), Ok(vec!["2".to_owned()]));
+                7
+            },
+        );
+        assert_eq!(result, 7);
+        assert!(reports.try_recv().is_err(), "an unchanged list was sent");
+    }
+
     struct ChangedFiles;
 
     impl ReadSource for ChangedFiles {
@@ -851,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_file_reads_are_counted_and_sampled_in_worker_result() -> anyhow::Result<()> {
+    fn changed_file_reads_are_counted_and_sampled() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let location = dir.path().join("repo");
         let backend = Arc::new(LocalBackend::new(
@@ -870,22 +959,16 @@ mod tests {
             &diagnostics,
         )?;
         let summary = snap.summary.as_ref().context("missing snapshot summary")?;
-        let result = build_result(
-            &snap,
-            summary,
-            None,
-            diagnostics.note_warnings(),
-            vec![],
-            &diagnostics,
-        );
+        let result = build_result(&snap, summary, None, vec![], &diagnostics);
+        let warnings = diagnostics.note_warnings();
 
         assert_eq!(result.summary.total_files_processed, 8);
         assert_eq!(result.summary.total_bytes_processed, 24);
         assert_eq!(result.summary.error_count, 0);
         assert!(result.errors.is_empty());
         assert_eq!(result.omitted_errors, 0);
-        assert_eq!(result.warnings.len(), 1);
-        let warning = &result.warnings[0];
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
         assert!(
             warning.starts_with("files changed while being read: 7 (e.g. "),
             "{warning}"

@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -28,6 +31,38 @@ use crate::{
 /// * `O` - The type of the `TreeType`.
 pub(crate) type ItemWithParent<O> = TreeType<(O, ParentResult<()>), ParentResult<TreeId>>;
 
+/// What a backup could not use of its parent, counted as it happens. A clone reads the same
+/// counts, so a caller can report them while the archive runs.
+#[derive(Clone, Debug, Default)]
+pub struct ParentCounts(Arc<(AtomicU64, AtomicU64)>);
+
+impl ParentCounts {
+    /// As in [`SnapshotSummary::parent_tree_read_failures`], an unreadable root included.
+    ///
+    /// [`SnapshotSummary::parent_tree_read_failures`]: crate::repofile::SnapshotSummary::parent_tree_read_failures
+    #[must_use]
+    pub fn tree_read_failures(&self) -> u64 {
+        self.0.0.load(Ordering::Relaxed)
+    }
+
+    /// As in [`SnapshotSummary::parent_nodes_rejected`].
+    ///
+    /// [`SnapshotSummary::parent_nodes_rejected`]: crate::repofile::SnapshotSummary::parent_nodes_rejected
+    #[must_use]
+    pub fn nodes_rejected(&self) -> u64 {
+        self.0.1.load(Ordering::Relaxed)
+    }
+
+    fn tree_loaded(&self, degraded: bool) {
+        _ = self.0.0.fetch_add(degraded.into(), Ordering::Relaxed);
+    }
+
+    fn reject_nodes(&self, nodes: usize) {
+        let nodes = u64::try_from(nodes).unwrap_or(u64::MAX);
+        _ = self.0.1.fetch_add(nodes, Ordering::Relaxed);
+    }
+}
+
 /// The `Parent` follows the walk through the parent snapshot's trees and matches each
 /// entry against the parent's node of the same name.
 #[derive(Debug)]
@@ -42,11 +77,10 @@ pub struct Parent {
     failures: LiveReadFailures,
     /// Why the requested snapshot's root could not supply a baseline.
     pub(crate) root_error: Option<String>,
-    /// Lookups that could not use a readable, decoded live tree.
-    pub(crate) tree_read_failures: u64,
-    /// Entries of the parent that could not be used: those rejected in each loaded
-    /// tree, and matched ones that could not supply reusable data.
-    pub(crate) nodes_rejected: u64,
+    /// Lookups that could not use a readable, decoded live tree, and entries that could not
+    /// be used: those rejected in each loaded tree, and matched ones that could not supply
+    /// reusable data.
+    pub(crate) counts: ParentCounts,
 }
 
 /// Tree ids the live index lists but whose every listed copy failed to read
@@ -143,10 +177,6 @@ fn reusable_content<'n>(node: &'n Node, index: &impl ReadGlobalIndex) -> Option<
     (total == node.meta.size).then_some(ids)
 }
 
-fn count(entries: usize) -> u64 {
-    u64::try_from(entries).unwrap_or(u64::MAX)
-}
-
 /// The result of a parent search.
 ///
 /// # Type Parameters
@@ -199,14 +229,13 @@ impl Parent {
     ) -> Self {
         let failures = LiveReadFailures::default();
         let mut root_error = None;
-        let mut parent_tree_read_failures = 0;
-        let mut nodes_rejected = 0;
+        let counts = ParentCounts::default();
         let loaded = root.and_then(|id| {
             let (tree, degraded) = load_parent_tree(be, index, &failures, id);
-            parent_tree_read_failures += u64::from(degraded);
+            counts.tree_loaded(degraded);
             match tree {
                 Ok(tree) => {
-                    nodes_rejected += count(tree.rejected().len());
+                    counts.reject_nodes(tree.rejected().len());
                     Some((id, tree))
                 }
                 Err(err) => {
@@ -222,8 +251,7 @@ impl Parent {
             stack: Vec::new(),
             failures,
             root_error,
-            tree_read_failures: parent_tree_read_failures,
-            nodes_rejected,
+            counts,
         }
     }
 
@@ -292,7 +320,7 @@ impl Parent {
         if let Some(node) = self.p_node(name).filter(|node| node.is_dir()) {
             if let Some(id) = node.subtree {
                 let (tree, degraded) = load_parent_tree(be, index, &self.failures, id);
-                self.tree_read_failures += u64::from(degraded);
+                self.counts.tree_loaded(degraded);
                 match tree {
                     Ok(tree) => {
                         if degraded {
@@ -302,7 +330,7 @@ impl Parent {
                                 path.display()
                             );
                         }
-                        self.nodes_rejected += count(tree.rejected().len());
+                        self.counts.reject_nodes(tree.rejected().len());
                         loaded = Some((id, tree));
                     }
                     Err(err) if is_undecodable(&err) => {
@@ -316,7 +344,7 @@ impl Parent {
                     ),
                 }
             } else {
-                self.nodes_rejected += 1;
+                self.counts.reject_nodes(1);
                 debug!("parent directory {} has no subtree", path.display());
             }
         }
@@ -386,7 +414,7 @@ impl Parent {
                             node.content = Some(content.to_vec());
                             ParentResult::Matched(())
                         } else {
-                            self.nodes_rejected += 1;
+                            self.counts.reject_nodes(1);
                             debug!(
                                 "parent file {} has unusable content references; re-reading file",
                                 // `path` is the file's directory: the walk carries files
@@ -584,8 +612,7 @@ mod tests {
             stack: Vec::new(),
             failures: LiveReadFailures::default(),
             root_error: None,
-            tree_read_failures: 0,
-            nodes_rejected: 0,
+            counts: ParentCounts::default(),
         }
     }
 
@@ -647,8 +674,8 @@ mod tests {
                 .unwrap();
         }
         assert!(parent.current.is_none());
-        assert_eq!(parent.nodes_rejected, 1);
-        assert_eq!(parent.tree_read_failures, 0);
+        assert_eq!(parent.counts.nodes_rejected(), 1);
+        assert_eq!(parent.counts.tree_read_failures(), 0);
         for _ in 0..2 {
             let _ = parent
                 .process::<()>(be, index, TreeType::EndTree, &diagnostics)
@@ -729,7 +756,7 @@ mod tests {
                 found,
                 TreeType::NewTree((_, _, ParentResult::NotFound))
             ));
-            assert_eq!(parent.tree_read_failures, 1);
+            assert_eq!(parent.counts.tree_read_failures(), 1);
             let trees = diagnostics.undecodable_trees.lock().unwrap();
             assert_eq!(trees.len(), usize::from(reported));
             for (at, tree, message) in &*trees {

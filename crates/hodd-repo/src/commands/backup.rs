@@ -1,11 +1,14 @@
 //! `backup` subcommand
 use log::debug;
 
-use std::{sync::Arc, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use crate::{
     ArchiveCancellation, ReadSource,
-    archiver::{Archiver, parent::Parent},
+    archiver::{
+        Archiver,
+        parent::{Parent, ParentCounts},
+    },
     backend::dry_run::DryRunBackend,
     blob::packer::Cancel,
     diagnostics::BackupDiagnostics,
@@ -27,6 +30,8 @@ pub struct BackupOptions {
     source_work: Option<Arc<SourceWork>>,
 
     cancellation: Option<ArchiveCancellation>,
+
+    expected_files: Vec<(PathBuf, u64)>,
 }
 
 impl BackupOptions {
@@ -44,6 +49,19 @@ impl BackupOptions {
     #[must_use]
     pub fn cancellation(mut self, cancellation: ArchiveCancellation) -> Self {
         self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// Has the snapshot say whether its tree holds these files: each by its path in the tree
+    /// (`C/dir/file` for a Windows drive) as a regular file of the given size. The counts are
+    /// [`SnapshotSummary::expected_files`] and [`SnapshotSummary::expected_files_missing`]. A
+    /// missing file does not fail the backup.
+    ///
+    /// [`SnapshotSummary::expected_files`]: crate::repofile::SnapshotSummary::expected_files
+    /// [`SnapshotSummary::expected_files_missing`]: crate::repofile::SnapshotSummary::expected_files_missing
+    #[must_use]
+    pub fn expected_files(mut self, files: Vec<(PathBuf, u64)>) -> Self {
+        self.expected_files = files;
         self
     }
 
@@ -85,6 +103,7 @@ pub struct PreparedArchive<'a> {
     /// The parent snapshot the caller supplied.
     snapshot: Option<SnapshotId>,
     parent: Parent,
+    expected_files: Vec<(PathBuf, u64)>,
 }
 
 impl Repository<IndexedIdsStatus> {
@@ -136,6 +155,7 @@ pub(crate) fn prepare_archive<'a>(
         started,
         snapshot: parent.map(|parent| parent.id),
         parent: Parent::new(repo.dbe(), repo.index(), parent.map(|parent| parent.tree)),
+        expected_files: opts.expected_files.clone(),
     })
 }
 
@@ -145,9 +165,15 @@ impl PreparedArchive<'_> {
     pub fn parent_outcome(&self) -> ParentOutcome {
         ParentOutcome {
             unreadable_root: self.snapshot.zip(self.parent.root_error.clone()),
-            tree_read_failures: self.parent.tree_read_failures,
-            nodes_rejected: self.parent.nodes_rejected,
+            tree_read_failures: self.parent.counts.tree_read_failures(),
+            nodes_rejected: self.parent.counts.nodes_rejected(),
         }
+    }
+
+    /// The counts of [`Self::parent_outcome`], to be read while [`Self::run`] works.
+    #[must_use]
+    pub fn parent_counts(&self) -> ParentCounts {
+        self.parent.counts.clone()
     }
 
     /// Archives a source. The outcome of the parent comparison is returned with an error
@@ -227,7 +253,7 @@ impl PreparedArchive<'_> {
 
         let be = DryRunBackend::new(self.repo.dbe().clone(), self.dry_run);
         debug!("starting to backup {backup_paths:?} ...");
-        Archiver::with_cancel(
+        let mut archiver = Archiver::with_cancel(
             be,
             self.repo.index(),
             self.repo.config(),
@@ -236,7 +262,8 @@ impl PreparedArchive<'_> {
             self.started,
             self.cancel.clone(),
             self.widths,
-        )?
-        .archive(src, diagnostics)
+        )?;
+        archiver.expect_files(&self.expected_files);
+        archiver.archive(src, diagnostics)
     }
 }

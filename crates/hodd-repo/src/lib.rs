@@ -81,6 +81,7 @@ pub mod verify;
 pub use jiff;
 
 pub use crate::{
+    archiver::parent::ParentCounts,
     backend::{
         BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, RANGE_PAST_END,
         ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend,

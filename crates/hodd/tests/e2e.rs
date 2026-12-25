@@ -209,6 +209,18 @@ presets = ["pst"]
         )?)?)
     }
 
+    /// The summary of the newest snapshot, as anyone who reads the repository sees it.
+    fn newest_summary(&self) -> Result<Value> {
+        let out = hodd_command()
+            .args(["snapshots", "--json", "--config"])
+            .arg(self.config())
+            .output()?;
+        let snapshots: Vec<Value> = serde_json::from_slice(&out.stdout)?;
+        let id = &self.status()?["snapshot_id"];
+        let snapshot = snapshots.iter().find(|s| s["id"] == *id);
+        Ok(snapshot.context("snapshot of the last run")?["summary"].clone())
+    }
+
     fn append_started(&self, run_id: &str) -> Result<()> {
         let entry = serde_json::json!({
             "run_id": run_id,
@@ -474,6 +486,9 @@ fn manifest_artifact_is_committed() -> Result<()> {
     let snap1 = s1["snapshot_id"].as_str().context("expected a string")?;
     assert_eq!(s1["last_success"]["snapshot_id"], snap1);
     assert_eq!(s1["summary"]["error_count"], 0);
+    let summary = e.newest_summary()?;
+    assert_eq!(summary["expected_files"], 1, "{summary}");
+    assert!(summary.get("expected_files_missing").is_none(), "{summary}");
     Ok(())
 }
 
@@ -679,9 +694,12 @@ fn status_reports_a_fresh_complete_backup() -> Result<()> {
 /// here and never edits one.
 #[test]
 fn status_reads_reports_from_before_an_upgrade() -> Result<()> {
-    for frozen in [include_str!("../src/status.v5.json")] {
+    // A report is printed in the current shape, whichever version it was read from.
+    let current: Value = serde_json::from_str(include_str!("../src/status.golden.json"))?;
+    for (version, frozen) in [(5, include_str!("../src/status.v5.json"))] {
         let reports: Vec<Value> = serde_json::from_str(frozen)?;
         for (report, exit) in reports.iter().zip([0, 30]) {
+            assert_eq!(report["version"], version);
             let e = Env::new()?;
             fs::write(e.path("state/status.json"), report.to_string())?;
             let out = hodd_command()
@@ -691,6 +709,7 @@ fn status_reads_reports_from_before_an_upgrade() -> Result<()> {
             let log = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(exit), "{log}");
             let shown: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(shown["version"], current["version"]);
             for key in ["run_id", "exit_code", "commit", "quality", "last_success"] {
                 assert_eq!(shown[key], report[key], "{key}");
             }
@@ -843,6 +862,7 @@ command = {}
     assert_eq!(s["quality"], "partial");
     assert_artifact_path(&e, &s["artifacts"][0]["path"], &bak)?;
     assert_eq!(s["artifacts"][0]["in_snapshot"], false);
+    assert_eq!(e.newest_summary()?["expected_files_missing"], 1);
     assert!(s["last_success"].is_null());
     assert!(!success.exists(), "after-success ran on a partial backup");
     assert_eq!(fs::read_to_string(&cleanup)?, "partial");
@@ -1103,6 +1123,59 @@ fn unrecorded_outcome_keeps_the_exit_and_is_reconciled() -> Result<()> {
     assert_eq!(entry["quality"], "complete", "{entry}");
     assert_eq!(entry["reconciled"], true, "{entry}");
     assert_eq!(entry["snapshot_id"], status["snapshot_id"], "{entry}");
+    Ok(())
+}
+
+/// An outcome that is journaled only on the second try costs a warning, not an error.
+#[cfg(unix)]
+#[test]
+fn outcome_journaled_on_the_second_try_is_a_warning() -> Result<()> {
+    let e = Env::initialized()?;
+    let journal = shell_path(&e.path("state/runs.jsonl"));
+    // The first try comes between the two hooks, and must have failed.
+    e.write_config(
+        "off",
+        &format!(
+            "[[hook]]\nname = \"freeze\"\nwhen = \"before-snapshot\"\ncommand = {}\n\
+             [[hook]]\nname = \"thaw\"\nwhen = \"always-after\"\ncommand = {}\n",
+            hook_command(&format!("chmod 0444 {journal}"), ""),
+            hook_command(
+                &format!("if (echo >> {journal}); then exit 1; fi; chmod 0600 {journal}"),
+                ""
+            ),
+        ),
+    )?;
+    let status = e.backup()?;
+    assert_eq!(status["hooks"][1]["ok"], true, "{status}");
+    assert_eq!(status["quality"], "complete", "{status}");
+    assert_eq!(status["errors"], serde_json::json!([]), "{status}");
+    assert!(
+        status["warnings"].to_string().contains("on the second try"),
+        "{status}"
+    );
+    let entry = e.journal()?.pop().context("empty journal")?;
+    assert_eq!(entry["run_id"], status["run_id"], "{entry}");
+    assert_eq!(entry["state"], "committed", "{entry}");
+    assert_eq!(entry["quality"], "complete", "{entry}");
+    assert_eq!(entry["snapshot_id"], status["snapshot_id"], "{entry}");
+    Ok(())
+}
+
+/// Without a status file the exit is the only report left, so it is no longer 0. The hooks
+/// have been told how the backup went, and the journal keeps that.
+#[test]
+fn failed_status_write_turns_success_into_exit_1() -> Result<()> {
+    let e = Env::initialized()?;
+    fs::create_dir(e.path("state/status.json"))?;
+    let result = e.path("cleanup-result");
+    e.write_config("off", &record_result_hook(&result))?;
+    let (code, log) = e.hodd(&["backup"])?;
+    assert_eq!(code, 1, "{log}");
+    assert!(log.contains("writing status"), "{log}");
+    assert_eq!(fs::read_to_string(&result)?, "ok");
+    let entry = e.journal()?.pop().context("empty journal")?;
+    assert_eq!(entry["state"], "committed", "{entry}");
+    assert_eq!(entry["quality"], "complete", "{entry}");
     Ok(())
 }
 
@@ -1999,6 +2072,11 @@ fn worker_deadline_stop() -> Result<()> {
         assert_eq!(s["commit"], commit, "{point}: {s}");
         assert_eq!(s["vss_release"], "aborted", "{point}: {s}");
         assert_eq!(s["cleanup"], "ok", "{point}: {s}");
+        assert_eq!(
+            s["warnings"].to_string().contains("last warning counts"),
+            point == "after-started",
+            "{point}: {s}"
+        );
         assert_eq!(e.vss_log(), vec!["create", "abort"], "{point}");
         assert_eq!(
             e.journal()?.last().context("empty list")?["state"],
@@ -2010,7 +2088,8 @@ fn worker_deadline_stop() -> Result<()> {
 }
 
 /// A stop after the commit still ends the run with exit 20. A result that arrived counts at
-/// once; without one the next run judges the snapshot, which can then be its parent.
+/// once; without one the next run judges the snapshot, which can then be its parent. The
+/// snapshot says itself that it holds the manifest's file.
 #[cfg(all(not(windows), feature = "test-seams"))]
 #[test]
 fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
@@ -2019,6 +2098,7 @@ fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
         ("after-result", Value::from("complete")),
     ] {
         let e = Env::initialized()?;
+        e.write_config("off", &manifest_hook(&e.path("data/stage/db.bak"))?)?;
         let cfg = fs::read_to_string(e.config())?;
         let short = cfg
             .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
@@ -2036,6 +2116,10 @@ fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
         let stopped = e.status()?;
         assert_eq!(stopped["commit"], "committed", "{point}: {stopped}");
         assert_eq!(stopped["quality"], quality, "{point}: {stopped}");
+        // The final counts are there without the worker's result.
+        let warnings = stopped["warnings"].to_string();
+        assert!(warnings.contains("excluded by glob: 1"), "{stopped}");
+        assert!(!warnings.contains("last warning counts"), "{stopped}");
         assert_eq!(
             stopped["last_success"].is_null(),
             quality.is_null(),

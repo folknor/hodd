@@ -1,3 +1,4 @@
+pub(crate) mod expected;
 pub(crate) mod file_archiver;
 pub(crate) mod parent;
 pub(crate) mod tree;
@@ -15,6 +16,7 @@ use crate::{
 
 use crate::{
     archiver::{
+        expected::ExpectedFiles,
         file_archiver::{FileArchiver, FileError},
         parent::Parent,
         tree::TreeIterator,
@@ -259,6 +261,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         })
     }
 
+    /// Has the summary say how many of `files` the snapshot's tree does not hold.
+    pub(crate) fn expect_files(&mut self, files: &[(std::path::PathBuf, u64)]) {
+        self.tree_archiver.expected = ExpectedFiles::new(files);
+    }
+
     /// Archives the given source.
     ///
     /// This will archive all files and trees in the given source.
@@ -485,8 +492,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         };
         stats.apply(&mut summary, BlobType::Data);
         summary.error_count = error_count.load(Ordering::Relaxed);
-        summary.parent_tree_read_failures = self.parent.tree_read_failures;
-        summary.parent_nodes_rejected = self.parent.nodes_rejected;
+        summary.parent_tree_read_failures = self.parent.counts.tree_read_failures();
+        summary.parent_nodes_rejected = self.parent.counts.nodes_rejected();
         summary.unrepaired_trees = unrepaired.len() as u64;
         self.snap.tree = id;
 
@@ -1486,7 +1493,7 @@ mod tests {
         Ok(())
     }
 
-    /// A parent whose root tree cannot be read is not recorded as the parent, and an
+    /// A parent whose root tree cannot be read is not recorded as the parent, and the
     /// backup publishes a new snapshot and rewrites the root.
     #[test]
     fn a_parent_whose_root_cannot_be_read_is_not_the_parent() -> anyhow::Result<()> {

@@ -128,9 +128,10 @@ pub(crate) mod tags {
     /// Marks a snapshot whose run had a failed required manifest hook under warn, so
     /// journal reconciliation keeps the run partial.
     pub const MANIFEST_FAILURE_TAG: &str = "hodd-manifest-failed";
-    /// Marks a snapshot whose job carried manifest artifact checks. Only the worker's
-    /// final result reports those checks, so reconciliation, which finds the snapshot
-    /// without that result, keeps such a run partial instead of replaying the checks.
+    /// Marks a snapshot whose job carried manifest artifacts. Its summary counts them and
+    /// those that are not in the tree. A snapshot with this tag and no count is from an
+    /// older hodd and does not show how the checks went. Those builds read every
+    /// snapshot with the tag as partial, so it stays although the counts say more.
     pub const ARTIFACT_CHECKS_TAG: &str = "hodd-artifact-checks";
 
     pub fn run_tag(id: &str) -> String {
@@ -374,8 +375,6 @@ pub struct WorkerResult {
     pub errors: Vec<String>,
     /// Number of additional scan/read messages omitted from the sample.
     pub omitted_errors: u64,
-    /// The parent warning, if any, then one line per kind of walk note (count, samples).
-    pub warnings: Vec<String>,
     pub artifacts: Vec<ArtifactCheck>,
 }
 
@@ -390,6 +389,11 @@ pub enum Msg {
     Started {},
     /// A warning that should survive a run that ends without a final report.
     Warning { message: String },
+    /// The worker's counted warnings so far: what it could not use of the parent, then one
+    /// line per kind of note (count, samples). Each list replaces the one before. It is
+    /// sent now and then while the archive runs, so that a killed worker does not take the
+    /// counts with it, and with `last` once they are final.
+    Notes { warnings: Vec<String>, last: bool },
     /// A repository event, sent immediately so it can survive worker termination.
     RepositoryWarning {
         warning: hodd_repo::RepositoryWarning,
@@ -410,7 +414,7 @@ mod tests {
 
     #[test]
     fn artifact_charge_covers_json_escaping_and_result_overhead() -> Result<()> {
-        use crate::status::limits::{MAX_FILE_ERRORS, MAX_WARNINGS, MESSAGE_BYTES};
+        use crate::status::limits::{MAX_FILE_ERRORS, MESSAGE_BYTES};
 
         let artifact = Artifact {
             path: "\u{0000}".repeat(4096),
@@ -428,8 +432,7 @@ mod tests {
         let mut report = WorkerResult {
             snapshot_id: Some("a".repeat(64)),
             parent_id: Some("b".repeat(64)),
-            errors: vec![message.clone(); MAX_FILE_ERRORS],
-            warnings: vec![message; MAX_WARNINGS],
+            errors: vec![message; MAX_FILE_ERRORS],
             ..WorkerResult::default()
         };
         assert!(serde_json::to_vec(&Msg::Result(report.clone()))?.len() <= RESULT_RESERVE);
@@ -653,6 +656,10 @@ mod tests {
             Msg::Committed {
                 snapshot_id: "abc".into(),
             },
+            Msg::Notes {
+                warnings: vec!["w".into()],
+                last: true,
+            },
             Msg::Result(WorkerResult::default()),
             Msg::Fatal {
                 message: "x".into(),
@@ -872,7 +879,6 @@ pub(crate) mod strict_tests {
             },
             errors: vec!["e".into()],
             omitted_errors: 1,
-            warnings: vec!["w".into()],
             artifacts: vec![
                 ArtifactCheck {
                     path: "a".into(),
@@ -922,6 +928,10 @@ pub(crate) mod strict_tests {
             },
             Msg::Committed {
                 snapshot_id: "abc".into(),
+            },
+            Msg::Notes {
+                warnings: vec!["w".into()],
+                last: true,
             },
             Msg::Result(worker_result()),
             Msg::Fatal {

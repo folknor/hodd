@@ -10,6 +10,7 @@ use log::{debug, trace};
 
 use crate::{
     archiver::{
+        expected::ExpectedFiles,
         parent::{LiveReadFailures, ParentResult},
         tree::TreeType,
     },
@@ -62,6 +63,8 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     skipped_bytes: usize,
     #[cfg(test)]
     pub(super) skipped_tree_budget: usize,
+    /// Files the caller wants to know to be in the tree; none unless set after `new`.
+    pub(super) expected: ExpectedFiles,
     /// The backup's stop signal, for its observer.
     cancel: Cancel,
 }
@@ -124,6 +127,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             skipped_bytes: 0,
             #[cfg(test)]
             skipped_tree_budget: MAX_SKIPPED_TREE_BYTES,
+            expected: ExpectedFiles::default(),
             cancel,
         })
     }
@@ -195,6 +199,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         }
         self.summary.total_files_processed += 1;
         self.summary.total_bytes_processed += size;
+        self.expected.saw(path, &node);
         self.tree.add(node);
     }
 
@@ -342,6 +347,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         let unrepaired = self.repair_skipped_failures()?;
         let stats = self.tree_packer.finalize()?;
         stats.apply(&mut self.summary, BlobType::Tree);
+        self.summary.expected_files = self.expected.count();
+        self.summary.expected_files_missing = self.expected.missing();
 
         Ok((id, self.summary, unrepaired))
     }

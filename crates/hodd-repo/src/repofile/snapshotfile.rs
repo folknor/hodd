@@ -272,6 +272,16 @@ pub struct SnapshotSummary {
     /// replacement was written during this backup.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub unrepaired_trees: u64,
+
+    /// Number of files the caller expected in the snapshot
+    /// ([`BackupOptions::expected_files`](crate::BackupOptions::expected_files)).
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub expected_files: u64,
+
+    /// Number of expected files that the snapshot's tree does not hold as a regular file of
+    /// the expected size.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub expected_files_missing: u64,
 }
 
 /// Tag on a snapshot whose tree still references trees no read of this backup could
@@ -328,6 +338,8 @@ impl Default for SnapshotSummary {
             parent_tree_read_failures: Default::default(),
             parent_nodes_rejected: Default::default(),
             unrepaired_trees: Default::default(),
+            expected_files: Default::default(),
+            expected_files_missing: Default::default(),
         }
     }
 }
@@ -417,7 +429,10 @@ pub struct SnapshotFile {
     #[serde(default)]
     pub hostname: String,
 
-    /// The username that started the backup run
+    /// The username that started the backup run.
+    ///
+    /// Hodd's own snapshots leave this and the two ids empty on purpose, see
+    /// [`Self::from_options`].
     #[serde(default)]
     pub(crate) username: String,
 
@@ -436,7 +451,7 @@ pub struct SnapshotFile {
     /// The snapshot this one was rewritten from. An archive never writes it; restic's
     /// `rewrite`, `repair snapshots`, `tag` and `copy` always leave it set. Those
     /// commands also drop the summary fields restic does not know (`error_count`,
-    /// `unrepaired_trees`), and some of them drop content, so a zero count in a
+    /// `unrepaired_trees`, `expected_files_missing`), and some of them drop content, so a zero count in a
     /// snapshot with this field says nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original: Option<SnapshotId>,
@@ -499,6 +514,10 @@ impl SnapshotFile {
     pub fn from_options(opts: &SnapshotOptions) -> RusticResult<Self> {
         // No ambient defaults: the caller names the host and the command. Unset stays
         // empty rather than reading the machine's name or this process's argv.
+        // Restic also records the user that ran the backup. Hodd does not: it runs as a
+        // service account, restic groups and selects by host, paths and tags, and it
+        // reads the empty values as absent ones. They are written all the same, since
+        // `hodd snapshots --json` prints this type and scripts may expect the fields.
         let hostname = opts.host.clone().unwrap_or_default();
 
         let command = opts.command.clone().unwrap_or_default();
@@ -933,6 +952,8 @@ mod tests {
         assert!(json.get("parent_tree_read_failures").is_none());
         assert!(json.get("parent_nodes_rejected").is_none());
         assert!(json.get("unrepaired_trees").is_none());
+        assert!(json.get("expected_files").is_none());
+        assert!(json.get("expected_files_missing").is_none());
 
         let decoded: SnapshotSummary = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.parent_tree_read_failures, 0);

@@ -26,6 +26,7 @@ use hodd_source::ValidatedExcludes;
 
 use crate::config::{Config, HookWhen, OnFailure, ValidatedRoots, VssMode};
 use crate::deadline::{Cutoff, Deadline};
+use crate::evidence::Evidence;
 use crate::exit::Exit;
 use crate::hooks;
 use crate::interrupt;
@@ -218,6 +219,8 @@ struct Run<'a> {
     parent_id: Option<String>,
     vss: Vss,
     result: Option<WorkerResult>,
+    /// The latest of the worker's counted warnings, and whether they are its final ones.
+    worker_notes: (Vec<String>, bool),
     diagnostics: Diagnostics,
     hooks: Vec<crate::status::HookStatus>,
     artifacts: Vec<Artifact>,
@@ -794,6 +797,7 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         parent_id: None,
         vss: Vss::Off,
         result: None,
+        worker_notes: Default::default(),
         diagnostics: Diagnostics::default(),
         hooks: Vec::new(),
         artifacts: Vec::new(),
@@ -947,7 +951,11 @@ fn reconciled_entry(
             // Freshness uses the snapshot time even if we discover it much later.
             let mut e = Entry::at(&open.run_id, State::Committed, s.time.timestamp());
             e.snapshot_id = Some(hex_id(s));
-            e.quality = Some(recorded_quality(s));
+            // Without proof that the backup is complete it does not count as one.
+            e.quality = Some(match Evidence::of(s) {
+                Evidence::Complete => Quality::Complete,
+                Evidence::Partial | Evidence::Unknown => Quality::Partial,
+            });
             e
         }
         None if committed => Entry {
@@ -960,30 +968,14 @@ fn reconciled_entry(
     Ok(e)
 }
 
-/// The quality that a snapshot no restic command rewrote shows by itself. Whether its
-/// artifact checks passed is not in it, so one that had any counts as partial.
-fn recorded_quality(s: &SnapshotFile) -> Quality {
-    match &s.summary {
-        Some(sum)
-            if sum.error_count == 0
-                && sum.unrepaired_trees == 0
-                && !s.tags.contains(MANIFEST_FAILURE_TAG)
-                && !s.tags.contains(ARTIFACT_CHECKS_TAG)
-                && !s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG) =>
-        {
-            Quality::Complete
-        }
-        _ => Quality::Partial,
-    }
-}
-
 /// Selects the newest snapshot that the journal records, by exact id, as the result of a
 /// committed-complete run, with the same host and recorded paths. The archiver reuses a
 /// parent's content references where the metadata matches (inode zero matches any), so a
 /// parent from another producer could carry wrong content into the backup. The run tag is
 /// no provenance: copies and forgeries carry it too. A rewritten snapshot is refused even
 /// if recorded, since no run publishes one. Changing the recorded spelling of a root
-/// starts a new lineage.
+/// starts a new lineage. Of two with the same time the one with the larger id is taken, as
+/// in retention.
 fn select_parent(
     entries: &[Entry],
     snaps: &[SnapshotFile],
@@ -1000,7 +992,7 @@ fn select_parent(
         .filter(|s| s.original.is_none() && s.hostname == host)
         .filter(|s| good.contains(s.id.to_hex().as_str()))
         .filter(|s| s.paths.iter().eq(paths))
-        .max_by_key(|s| s.time.timestamp())
+        .max_by_key(|s| (s.time.timestamp(), s.id))
         .map(hex_id)
 }
 
@@ -1565,10 +1557,8 @@ impl Run<'_> {
     /// the snapshot was forgotten, or lost its run tag, before the lookup, nothing in the
     /// repository shows that the run committed. `record_outcome` keeps that rare by
     /// recording an outcome as soon as the snapshot set is released. A match supplies
-    /// the snapshot timestamp, summary and any recorded manifest failure. Artifact
-    /// verification is not replayed: a snapshot whose job carried artifact checks
-    /// ([`ARTIFACT_CHECKS_TAG`]) reconciles as partial, since only the worker's final
-    /// result, which this run never recorded, says whether they passed.
+    /// the snapshot timestamp and what [`Evidence`] finds in it. The run's artifacts are
+    /// not read back again: the summary says whether they are in the snapshot.
     fn reconcile(&mut self, listing: &SnapshotListing) {
         let Some(host) = self.host.as_deref() else {
             log::info!("open runs left unresolved: the backup host name is unknown");
@@ -2018,9 +2008,17 @@ impl Run<'_> {
             }
         });
         if let Err(gap) = relayed {
-            self.diagnostics.log_gap(gap);
+            self.diagnostics.notice(gap);
         }
         self.worker = Worker::from(gone);
+        let (notes, last) = std::mem::take(&mut self.worker_notes);
+        self.diagnostics.worker_notes(notes);
+        if started && !last {
+            self.diagnostics.notice(
+                "the worker ended before its last warning counts: those shown here can be too low, and others can be missing"
+                    .into(),
+            );
+        }
 
         let Settled {
             commit,
@@ -2075,10 +2073,6 @@ impl Run<'_> {
     /// it, and returns the exit it stands for.
     fn judge(&mut self, r: &WorkerResult) -> Exit {
         self.parent_id.clone_from(&r.parent_id);
-        // The worker does not log the warnings it returns; recording them logs them.
-        for warning in &r.warnings {
-            self.diagnostics.warn(warning.clone());
-        }
         let unrepaired = r.summary.unrepaired_trees;
         if unrepaired > 0 {
             self.diagnostics.error(format!(
@@ -2120,6 +2114,7 @@ impl Run<'_> {
             match m {
                 Msg::Started {} => *started = true,
                 Msg::Warning { message } => self.diagnostics.warn(message),
+                Msg::Notes { warnings, last } => self.worker_notes = (warnings, last),
                 Msg::RepositoryWarning { warning } => self.diagnostics.repository_warning(warning),
                 Msg::Committed { snapshot_id } => {
                     log::info!("snapshot {snapshot_id} saved");
@@ -2202,13 +2197,17 @@ impl Run<'_> {
     /// it is first-hand, and hiding a backup that exists would raise a false alarm. Unless
     /// only the sync failed and the entry is there after all, the journal then disagrees
     /// until a later run looks the snapshot up by its run tag, and that may find it partial
-    /// (artifact checks cannot be replayed) or gone.
+    /// or gone.
     ///
     /// It does not change the exit either. The exit says how the backup ended, the after
     /// hooks have already been told, and 1 would claim that nothing is known to be
     /// committed. The error is in the report. A journal that stays unwritable fails the
     /// next run at its `started` line. A status write that fails does change the exit,
     /// because then the exit is the only report left.
+    ///
+    /// If the second try works, status still warns: a state disk that fails a write needs
+    /// someone to look at it. The journal is then not rewritten in this run, so compaction
+    /// and closing undecided runs wait for the next one.
     ///
     /// In a closing console the second try comes after the status, which then reports the
     /// first failure: a journal that stalls must not use up the time the status needs.
@@ -2222,6 +2221,9 @@ impl Run<'_> {
                 error = err;
                 true
             } else {
+                self.diagnostics.notice(format!(
+                    "writing this run's outcome to the journal failed at first and worked on the second try; check the disk of the state directory: {error:#}"
+                ));
                 false
             };
             if failed {
@@ -2257,7 +2259,7 @@ impl Run<'_> {
         // Only failures before this point can reach status; later lines (housekeeping,
         // the final record) are written after it.
         if let Some(loss) = crate::logging::loss() {
-            self.diagnostics.log_gap(loss);
+            self.diagnostics.notice(loss);
         }
         #[expect(
             clippy::disallowed_methods,
@@ -2379,7 +2381,8 @@ mod diagnostics {
         warnings: Vec<String>,
         omitted_warnings: u64,
         omitted_journal_lines: u64,
-        log_gaps: Vec<String>,
+        notices: Vec<String>,
+        worker_notes: Vec<String>,
         cache_write_failures: u64,
         rest_retries: u64,
     }
@@ -2457,11 +2460,21 @@ mod diagnostics {
             }
         }
 
-        /// Why the run log may be incomplete. Kept outside the warning cap: status sends
-        /// the reader to the run log for whatever the cap left out.
-        pub(super) fn log_gap(&mut self, message: String) {
+        /// A short warning about the report itself, the run log or the journal. A run has a
+        /// few at most, and they are kept outside the warning cap: status sends the reader
+        /// to the run log for whatever the cap left out.
+        pub(super) fn notice(&mut self, message: String) {
             log::warn!("{message}");
-            self.log_gaps.push(bounded(message, MESSAGE_BYTES));
+            self.notices.push(bounded(message, MESSAGE_BYTES));
+        }
+
+        /// The worker's counted warnings, one per kind, so few enough to need no cap. They come
+        /// first in status, where the event log shortens last. The worker does not log them.
+        pub(super) fn worker_notes(&mut self, warnings: Vec<String>) {
+            for warning in warnings {
+                log::warn!("{warning}");
+                self.worker_notes.push(bounded(warning, MESSAGE_BYTES));
+            }
         }
 
         /// Unreadable journal lines the read counted without describing. Reported on a
@@ -2489,7 +2502,7 @@ mod diagnostics {
             self.rest_retries += batch.rest_retries;
         }
 
-        /// Returns how many counter and log gap lines it appended after the samples, so the
+        /// Returns how many counter and notice lines it appended after the samples, so the
         /// event log can keep them when it shortens without recognising their wording.
         pub(super) fn write_status(
             mut self,
@@ -2530,7 +2543,7 @@ mod diagnostics {
                     self.omitted_journal_lines
                 ));
             }
-            self.warnings.append(&mut self.log_gaps);
+            self.warnings.append(&mut self.notices);
             if self.cache_write_failures > 0 {
                 self.warnings.push(format!(
                     "Repository cache write failures: {}. {details}",
@@ -2548,7 +2561,8 @@ mod diagnostics {
                 warnings: self.warnings.len() - samples,
                 status_failed: false,
             };
-            status.warnings = self.warnings;
+            status.warnings = self.worker_notes;
+            status.warnings.append(&mut self.warnings);
             tail
         }
     }
@@ -2877,9 +2891,19 @@ mod tests {
         assert_eq!(entry.time, recorded.time.timestamp());
 
         let mut checked = recorded.clone();
-        checked.tags = ARTIFACT_CHECKS_TAG.parse()?;
-        let entry = lookup(&listing(vec![checked], 0)).map_err(anyhow::Error::msg)?;
-        assert_eq!(entry.quality, Some(Quality::Partial));
+        checked.tags = format!("{},{ARTIFACT_CHECKS_TAG}", run_tag("run")).parse()?;
+        // From a hodd that did not record how the checks went, then from this one.
+        for (expected, missing, quality) in [
+            (0, 0, Quality::Partial),
+            (1, 1, Quality::Partial),
+            (1, 0, Quality::Complete),
+        ] {
+            let summary = checked.summary.as_mut().expect("summary");
+            summary.expected_files = expected;
+            summary.expected_files_missing = missing;
+            let entry = lookup(&listing(vec![checked.clone()], 0)).map_err(anyhow::Error::msg)?;
+            assert_eq!(entry.quality, Some(quality), "{expected} {missing}");
+        }
 
         let err = lookup(&listing(vec![twin.clone()], 1)).expect_err("incomplete");
         assert!(err.contains("incomplete"), "{err}");
@@ -2913,6 +2937,17 @@ mod tests {
         let entries = [good(&recorded)];
         let parent = select_parent(&entries, &snaps, "local", &paths);
         assert_eq!(parent, Some(hex_id(&recorded)));
+
+        // Of two with one time the larger id, whatever the order of the listing.
+        let twin = snapshot('d', None, "2026-01-01T00:00:00+00:00[UTC]")?;
+        let both = [good(&recorded), good(&twin)];
+        for snaps in [
+            [recorded.clone(), twin.clone()],
+            [twin.clone(), recorded.clone()],
+        ] {
+            let parent = select_parent(&both, &snaps, "local", &paths);
+            assert_eq!(parent, Some(hex_id(&twin)));
+        }
 
         // Gone from the repository: its tag on other snapshots is not enough.
         assert_eq!(select_parent(&entries, &snaps[1..], "local", &paths), None);
@@ -2990,7 +3025,8 @@ mod tests {
         d.repository_warning(hodd_repo::RepositoryWarning::RestRetry {
             message: "retry".into(),
         });
-        d.log_gap("the run log is incomplete: x".into());
+        d.notice("the run log is incomplete: x".into());
+        d.worker_notes(vec!["notes: 3".into()]);
         let mut st = Status::new(
             Some("h".into()),
             "r".into(),
@@ -3002,6 +3038,8 @@ mod tests {
         st.log = Some("runs/r/hodd.log".into());
         let tail = d.write_status(&mut st, Vec::new(), 0);
         assert_eq!(tail.warnings, 3);
+        // Beside the cap, and before everything it can cut.
+        assert_eq!(st.warnings.remove(0), "notes: 3");
         assert_eq!(st.warnings.len(), status::limits::MAX_WARNINGS + 3);
         assert_eq!(
             st.warnings[status::limits::MAX_WARNINGS],

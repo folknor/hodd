@@ -11,7 +11,8 @@ use hodd_repo::SnapshotListing;
 use hodd_repo::repofile::SnapshotFile;
 use serde::Deserialize;
 
-use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_id_of};
+use crate::evidence::Evidence;
+use crate::protocol::tags::HODD_TAG;
 
 /// A calendar period that the policy can keep a number of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,47 +47,6 @@ impl Period {
             }
             Self::Month => (date.year(), date.month().into()),
             Self::Year => (date.year(), 0),
-        }
-    }
-}
-
-/// What a snapshot itself shows about its backup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evidence {
-    Complete,
-    Partial,
-    /// Restic wrote or rewrote it, which drops hodd's counts, or the backup had artifact
-    /// checks, whose result only the backup host has.
-    Unknown,
-}
-
-impl Evidence {
-    fn of(s: &SnapshotFile) -> Self {
-        let counted = s
-            .summary
-            .as_ref()
-            .is_some_and(|sum| sum.error_count > 0 || sum.unrepaired_trees > 0);
-        if counted
-            || s.tags.contains(MANIFEST_FAILURE_TAG)
-            || s.tags.contains(hodd_repo::UNREPAIRED_TREES_TAG)
-        {
-            Self::Partial
-        } else if s.summary.is_some()
-            && s.original.is_none()
-            && s.tags.iter().any(|tag| run_id_of(tag).is_some())
-            && !s.tags.contains(ARTIFACT_CHECKS_TAG)
-        {
-            Self::Complete
-        } else {
-            Self::Unknown
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Unknown => "completeness unknown",
         }
     }
 }
@@ -127,7 +87,11 @@ impl Decision<'_> {
     }
 
     pub(super) fn quality(&self) -> &'static str {
-        Evidence::of(self.snapshot).label()
+        match Evidence::of(self.snapshot) {
+            Evidence::Complete => "complete",
+            Evidence::Partial => "partial",
+            Evidence::Unknown => "completeness unknown",
+        }
     }
 }
 
@@ -141,8 +105,8 @@ fn id_of(snapshot: &SnapshotFile) -> String {
 /// complete one of the group, and not the last complete one of a period that restic
 /// selected. A snapshot of unknown completeness cannot stand in for a complete one, and may
 /// be the only good one, so the newest of those is spared too if it is newer. Sparing every
-/// unknown one would be the only full guarantee, but on a host whose backups all have
-/// artifact checks that keeps everything forever.
+/// unknown one would be the only full guarantee, but on a host whose snapshots restic keeps
+/// rewriting that keeps everything forever.
 ///
 /// Fails if the plan and the listing do not hold the same snapshots, or if restic's reasons
 /// are not the known ones, since the protection would then silently be missing.
@@ -326,29 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn evidence_comes_from_the_snapshot_itself() -> Result<()> {
-        let time = "2026-01-01T00:00:00+00:00[UTC]";
-        for evidence in [COMPLETE, PARTIAL, UNKNOWN] {
-            assert_eq!(Evidence::of(&snapshot('a', time, evidence)?), evidence);
-        }
-        // A rewrite can keep a tag that says partial.
-        for (tag, original, expected) in [
-            (MANIFEST_FAILURE_TAG, false, PARTIAL),
-            (MANIFEST_FAILURE_TAG, true, PARTIAL),
-            (hodd_repo::UNREPAIRED_TREES_TAG, true, PARTIAL),
-            (ARTIFACT_CHECKS_TAG, false, UNKNOWN),
-        ] {
-            let mut s = snapshot('a', time, if original { UNKNOWN } else { COMPLETE })?;
-            s.tags = format!("{HODD_TAG},{},{tag}", run_tag("run")).parse()?;
-            assert_eq!(Evidence::of(&s), expected, "{tag} {original}");
-        }
-        let mut manual = snapshot('a', time, COMPLETE)?;
-        manual.tags = HODD_TAG.parse()?;
-        assert_eq!(Evidence::of(&manual), UNKNOWN);
-        Ok(())
-    }
-
-    #[test]
     fn last_complete_snapshot_survives_later_partial_ones() -> Result<()> {
         let all = listing(vec![
             snapshot('1', "2025-01-01T00:00:00+00:00[UTC]", COMPLETE)?,
@@ -390,7 +331,7 @@ mod tests {
         Ok(())
     }
 
-    /// As on a host whose backups all have artifact checks.
+    /// As on a host whose snapshots restic rewrote.
     #[test]
     fn without_a_complete_snapshot_the_last_unknown_ones_are_spared() -> Result<()> {
         let all = listing(vec![

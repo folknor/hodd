@@ -451,7 +451,7 @@ mod tests {
         status.writer_findings = vec!["f".into()];
         status.summary = report.summary;
         status.errors = report.errors;
-        status.warnings = report.warnings;
+        status.warnings = vec!["w".into()];
         status.hooks = vec![HookStatus {
             name: "sql".into(),
             ok: false,
@@ -549,7 +549,7 @@ mod tests {
         s.writer_findings = vec!["f".into()];
         s.summary = report.summary;
         s.errors = report.errors;
-        s.warnings = report.warnings;
+        s.warnings = vec!["w".into()];
         s.hooks = vec![HookStatus {
             name: "sql".into(),
             ok: false,

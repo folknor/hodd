@@ -17,6 +17,7 @@ mod commands;
 mod config;
 mod deadline;
 mod eventlog;
+mod evidence;
 mod exit;
 mod hooks;
 #[cfg(any(windows, test))]

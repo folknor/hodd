@@ -587,7 +587,8 @@ mod tests {
         // As a backup's parent the same tree is a baseline, and the entry is counted.
         let parent = crate::archiver::parent::Parent::new(repo.dbe(), repo.index(), Some(id));
         assert_eq!(parent.loaded_root(), Some(id));
-        assert_eq!((parent.tree_read_failures, parent.nodes_rejected), (0, 1));
+        assert_eq!(parent.counts.tree_read_failures(), 0);
+        assert_eq!(parent.counts.nodes_rejected(), 1);
         Ok(())
     }
 }
