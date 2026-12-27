@@ -793,6 +793,9 @@ impl Transient for RequestError {
     fn permanent(&self) -> bool {
         match self.failure {
             Failure::Status(status) => permanent_status(status),
+            // ureq reports unsupported transfer codings as BadHeader before check_codings
+            // sees the reply. A bad header is a permanent refusal either way.
+            Failure::Transport(ureq::Error::Protocol(ureq_proto::Error::BadHeader(_))) => true,
             Failure::Transport(_) => false,
             Failure::TooManyRedirects | Failure::InvalidUrl | Failure::Abandoned => true,
         }

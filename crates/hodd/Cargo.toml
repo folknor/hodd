@@ -16,6 +16,7 @@ toml.workspace = true
 anyhow.workspace = true
 log.workspace = true
 ureq.workspace = true
+ureq-proto.workspace = true
 straumr-tls.workspace = true
 url.workspace = true
 bytes.workspace = true
