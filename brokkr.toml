@@ -21,6 +21,8 @@ features = [
     "hodd-repo/verify-pipelines",
 ]
 harness = "nextest"
+# Report every failing test in one run instead of stopping at the first.
+fail_fast = false
 
 [bin]
 # Dev profile for `brokkr run`, so it builds quickly.
@@ -52,12 +54,14 @@ include = ["**/*.ps1", "**/*.psd1", "**/*.env", "**/*.lua", "**/*.cs"]
 
 # The tools are pinned in scripts/lint-versions.env and fetched by scripts/fetch-lint-tools.sh.
 # A missing one fails its check. lint-powershell.ps1 says what the PowerShell lint covers.
+# Both PowerShell checks need `writes`: .NET does not start on a read-only file system.
 [[script_check]]
 name = "powershell-lint"
 command = "scripts/lint.sh powershell"
 expect = "powershell lint ok"
 match = "exact"
 stage = "background"
+writes = true
 
 # The mock tests that need no Windows, at PowerShell 7.2, and the tests of the lint itself.
 [[script_check]]
@@ -66,13 +70,16 @@ command = "scripts/lint.sh powershell-tests"
 expect = "powershell tests ok"
 match = "exact"
 stage = "background"
+writes = true
 
+# Reads only the workflow files and the pinned actionlint, so it need not wait for the lock.
 [[script_check]]
 name = "workflow-lint"
 command = "scripts/lint.sh workflows"
 expect = "workflow lint ok"
 match = "exact"
 stage = "background"
+needs_lock = false
 
 # No companion rule for drive offsets (`[..2]`, `[2..]`, `len() > 3`): no code outside
 # hodd-vss's path.rs slices at a drive offset today, and a literal rule for those offsets
