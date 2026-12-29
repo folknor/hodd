@@ -45,7 +45,7 @@ anyhow = "1.0.101"
 # windows-msvc lint sweep) and needs no particular CPU features, which VM hosts can hide.
 ureq = { version = "3.6", default-features = false }
 ureq-proto = { version = "0.7.3", default-features = false }
-straumr-tls = { version = "0.0.1", default-features = false, features = ["ureq", "system-trust"] }
+straumr-tls = { version = "0.0.2", default-features = false, features = ["ureq", "system-trust"] }
 url = "2"
 bytes = "1"
 hodd-test-fixture = { path = "crates/hodd-test-fixture" }

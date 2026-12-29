@@ -33,7 +33,7 @@ use hodd_repo::{
 use log::{trace, warn};
 use percent_encoding::percent_decode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use straumr_tls::tls::{ClientConfig, ClientPolicy};
+use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
 use straumr_tls::{SystemTrust, TlsConnector};
 use ureq::http::header::{
     ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, HeaderMap,
@@ -63,8 +63,7 @@ fn tls_connector() -> RusticResult<TlsConnector> {
     CONNECTOR
         .get_or_init(|| {
             let trust = SystemTrust::new().map_err(|e| e.to_string())?;
-            let config = ClientConfig::builder(ClientPolicy::public())
-                .system_trust(&trust)
+            let config = ClientConfig::builder(ClientPolicy::public(), Trust::system(&trust))
                 .build()
                 .map_err(|e| e.to_string())?;
             TlsConnector::new(&config).map_err(|e| e.to_string())
