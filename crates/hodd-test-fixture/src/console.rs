@@ -43,8 +43,8 @@ fn ended(process: &OwnedHandle, limit: Duration) -> io::Result<bool> {
     }
 }
 
-/// Leaves this process's console for that of `pid`, and checks that nothing else is in it.
-fn join_console(pid: u32) -> io::Result<OwnedHandle> {
+/// Leaves this process's console for that of `pid`, and checks that exactly `others` are in it too.
+fn join_console(pid: u32, others: &[u32]) -> io::Result<OwnedHandle> {
     // SAFETY: no preconditions.
     let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if process.is_null() {
@@ -74,25 +74,31 @@ fn join_console(pid: u32) -> io::Result<OwnedHandle> {
     if count == 0 {
         return Err(io::Error::last_os_error());
     }
-    if count != 2
-        || ![pid, std::process::id()]
-            .iter()
-            .all(|id| members.contains(id))
-    {
+    // A count past the array leaves it unfilled.
+    let mut actual = usize::try_from(count)
+        .ok()
+        .and_then(|count| members.get(..count))
+        .unwrap_or_default()
+        .to_vec();
+    let mut expected = [&[pid, std::process::id()], others].concat();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    if actual != expected {
         return Err(io::Error::other(format!(
-            "expected only process {pid} in its console, got {count} processes: {members:?}"
+            "expected processes {expected:?} in the console of {pid}, got {count}: {actual:?}"
         )));
     }
     Ok(process)
 }
 
-/// Sends Ctrl-C to the process, which must be alone in its console. Returns once it is sent.
+/// Sends Ctrl-C to the console of the process, which must hold exactly it and `others`, such as
+/// hodd's worker. They get it too. Returns once it is sent.
 ///
 /// # Errors
 ///
-/// Returns an error if the console cannot be joined, has other processes, or refuses the event.
-pub fn interrupt(pid: u32) -> io::Result<()> {
-    let _process = join_console(pid)?;
+/// Returns an error if the console cannot be joined, has other members, or refuses the event.
+pub fn interrupt(pid: u32, others: &[u32]) -> io::Result<()> {
+    let _process = join_console(pid, others)?;
     // The event goes to every process in the console, this one too. Attaching resets the
     // handlers, so this comes after it.
     // SAFETY: a null handler with 1 makes this process ignore Ctrl-C.
@@ -109,7 +115,7 @@ pub fn interrupt(pid: u32) -> io::Result<()> {
 /// Returns an error if the window cannot be closed, or if the process ends too early to have
 /// handled the close or later than Windows should allow.
 pub fn close(pid: u32) -> io::Result<()> {
-    let process = join_console(pid)?;
+    let process = join_console(pid, &[])?;
     // SAFETY: no preconditions.
     let window = unsafe { GetConsoleWindow() };
     let mut class = [0; 64];

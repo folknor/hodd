@@ -37,7 +37,7 @@ mod windows {
     use hodd_test_fixture::{acl, console, ea};
 
     const USAGE: &str = "usage: hodd-fixture unmarked-acl FOLDER | ea-set PATH | ea-check PATH | \
-                         console-interrupt PID | console-close PID | \
+                         console-interrupt PID [OTHER-PID...] | console-close PID | \
                          run-with-ctrl-c PROGRAM [ARGUMENT...]";
     const PROBE_NAME: &str = "HODD.PROBE";
     const PROBE_VALUE: &[u8] = b"extended attribute bytes";
@@ -59,7 +59,13 @@ mod windows {
                 check_probe(path)?;
             }
             (Some("ea-check"), []) => check_probe(path)?,
-            (Some("console-interrupt"), []) => console::interrupt(pid(target)?)?,
+            (Some("console-interrupt"), others) => {
+                let others = others
+                    .iter()
+                    .map(|other| pid(other))
+                    .collect::<io::Result<Vec<_>>>()?;
+                console::interrupt(pid(target)?, &others)?;
+            }
             (Some("console-close"), []) => console::close(pid(target)?)?,
             (Some("run-with-ctrl-c"), arguments) => return with_ctrl_c(target, arguments),
             _ => return Err(io::Error::other(USAGE)),

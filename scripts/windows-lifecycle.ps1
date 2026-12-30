@@ -28,11 +28,12 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-hook-probe.ps1') -Desti
 
 # Sends console-interrupt or console-close to the supervisor, which has a console of its own. A
 # process of its own does it, so this harness keeps its console and gets no event. It checks
-# that nothing else is in the supervisor's console.
-function Send-ConsoleEvent([string]$Command) {
+# that nothing is in the supervisor's console but the supervisor and $Others. A worker is in it,
+# a hook is not.
+function Send-ConsoleEvent([string]$Command, [int[]]$Others = @()) {
     $script:consoleEvent++
     $log = Join-Path $caseLogs "$Command-$script:consoleEvent"
-    $helper = Start-Process -FilePath $FixtureExe -ArgumentList $Command, $supervisor.Id -NoNewWindow -PassThru `
+    $helper = Start-Process -FilePath $FixtureExe -ArgumentList (@($Command, $supervisor.Id) + $Others) -NoNewWindow -PassThru `
         -RedirectStandardOutput "$log.stdout.txt" -RedirectStandardError "$log.stderr.txt"
     try {
         # Its own waits end before this, so it is stuck otherwise. The next cases must still run.
@@ -206,7 +207,7 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
         switch ($mode) {
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
             'deadline' { Assert-Exit 'timeout' }
-            'interrupt' { Send-ConsoleEvent 'console-interrupt'; Assert-Exit 'interrupted' }
+            'interrupt' { Send-ConsoleEvent 'console-interrupt' $observed; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
     }
