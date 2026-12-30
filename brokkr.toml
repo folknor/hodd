@@ -50,7 +50,7 @@ target = "x86_64-pc-windows-msvc"
 
 # The gremlin scan reads no other script or pin format on its own.
 [gremlins]
-include = ["**/*.ps1", "**/*.psd1", "**/*.env", "**/*.lua", "**/*.cs"]
+include = ["**/*.ps1", "**/*.psd1", "**/*.env", "**/*.lua"]
 
 # The tools are pinned in scripts/lint-versions.env and fetched by scripts/fetch-lint-tools.sh.
 # A missing one fails its check. lint-powershell.ps1 says what the PowerShell lint covers.

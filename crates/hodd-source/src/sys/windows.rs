@@ -1315,20 +1315,7 @@ mod tests {
     fn permissions_without_marks_on_disk_are_recorded_with_them() -> anyhow::Result<()> {
         let fixture = hodd_test_fixture::TestDir::new()?;
         let folder = fixture.path().join("folder");
-        let output = std::process::Command::new("pwsh.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(
-                "$ErrorActionPreference = 'Stop'
-                . $env:HODD_TEST_ACL_SCRIPT
-                New-UnmarkedAclFixture $env:HODD_TEST_ACL_FOLDER",
-            )
-            .env(
-                "HODD_TEST_ACL_SCRIPT",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/windows-acl.ps1"),
-            )
-            .env("HODD_TEST_ACL_FOLDER", &folder)
-            .output()?;
-        anyhow::ensure!(output.status.success(), "ACL fixture failed: {output:?}");
+        hodd_test_fixture::acl::unmarked(&folder)?;
 
         // Protected and explicit, and unprotected and inherited from that folder.
         for (path, expected) in [

@@ -350,7 +350,8 @@ elapsed-time check includes teardown so it does not isolate the sleep, and termi
 `windows-lifecycle.ps1` now covers `cmd /c` and `pwsh -File` hook logs under `CREATE_NO_WINDOW`,
 a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cutting a cleanup
 hook. These passed in run 51465912829 at b47c179. Run 51694045963 passed
-`cleanup-interrupt`, `cleanup-close` and `cleanup-interrupt-close` again. `cleanup-interrupt`
+`cleanup-interrupt`, `cleanup-close` and `cleanup-interrupt-close` again. The events have since
+moved from the harness to `hodd-fixture`, which has not run on Windows yet. `cleanup-interrupt`
 has no direct acknowledgement that the
 handler ran before release, and the close cases need a classic console window, so pseudoconsole
 behaviour is uncovered. (binary-control)

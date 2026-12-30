@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     # The hodd-test driver (test-seams build), for the worker-hang lifecycle cases only.
     [string]$DriverExe,
+    # hodd-fixture, for permissions, extended attributes and console events. Not used with -Sql.
+    [string]$FixtureExe,
     [Parameter(Mandatory)][string]$LogDirectory,
     [switch]$Sql
 )
@@ -649,18 +651,20 @@ try {
         [IO.File]::SetLastAccessTimeUtc($probe, [datetime]'2011-12-13T14:15:16Z')
     }
 
-    Test-Case 'create permissions without inheritance marks on disk' {
-        . (Join-Path $PSScriptRoot 'windows-acl.ps1')
-        New-UnmarkedAclFixture (Join-Path $source 'unmarked')
-    }
-
-    Test-Case 'set and read a real NTFS extended attribute' {
-        Add-Type -Path (Join-Path $PSScriptRoot 'windows-ea.cs')
-        [HoddSmokeEa]::Set($probe)
-        if (-not [HoddSmokeEa]::HasProbe($probe)) { throw 'EA fixture did not round trip' }
-    }
-
     if (-not $Sql) {
+        Test-Case 'resolve hodd-fixture executable' {
+            if (-not $FixtureExe) { throw 'Supply -FixtureExe, the hodd-fixture program' }
+            $script:fixtureTool = (Resolve-Path -LiteralPath $FixtureExe).Path
+        }
+
+        Test-Case 'create permissions without inheritance marks on disk' {
+            Invoke-Native $fixtureTool @('unmarked-acl', (Join-Path $source 'unmarked'))
+        }
+
+        Test-Case 'set and read a real NTFS extended attribute' {
+            Invoke-Native $fixtureTool @('ea-set', $probe)
+        }
+
         Test-Case 'create long Unicode paths, multi-blob payload and links' {
             $unicode = 'unicode-' + [char]0x00F8 + [char]::ConvertFromUtf32(0x1F642)
             $deep = Join-Path $source (Join-Path ($unicode + ('a' * 100)) ('b' * 120))
@@ -799,10 +803,8 @@ try {
             if ($actual -cne $auditSddl) { throw "SACL differs - source $auditSddl, restore $actual" }
         }
         Test-Case 'restored extended attribute' {
-            if (-not $restoredSource -or -not [HoddSmokeEa]::HasProbe(
-                    (Join-Path $restoredSource 'nested\deeper\metadata.txt'))) {
-                throw 'Expected HODD.PROBE EA with the original bytes'
-            }
+            if (-not $restoredSource) { throw 'No restored tree' }
+            Invoke-Native $fixtureTool @('ea-check', (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
         }
 
         Test-Case 'register and run scheduled backup as SYSTEM' {
@@ -912,30 +914,27 @@ timeout = "15s"
             }
         }
 
-        # A close case leaves its harness without a console, so each runs in a harness of
-        # its own, with its own fixture root.
-        foreach ($harnessMode in 'Normal', 'Close', 'InterruptClose') {
-            Test-Case "worker and hook process lifecycle ($harnessMode)" {
-                # The hook cases run the release exe; only the worker-hang cases need the driver.
-                if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
-                $driver = (Resolve-Path -LiteralPath $DriverExe).Path
-                $ps = Join-Path $PSHOME 'pwsh.exe'
-                $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
-                $harnessRoot = (New-Item -ItemType Directory -Force (Join-Path $root "lifecycle-$harnessMode")).FullName
-                $arguments = "-NoProfile -NonInteractive -File `"$scriptFile`" -Exe `"$hodd`" -DriverExe `"$driver`" " +
-                    "-Root `"$harnessRoot`" -Logs `"$logs`" -Harness $harnessMode"
-                $output = Join-Path $logs "lifecycle-$harnessMode.txt"
-                $harness = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru `
-                    -RedirectStandardOutput $output `
-                    -RedirectStandardError (Join-Path $logs "lifecycle-$harnessMode.stderr.txt")
-                try {
-                    if (-not $harness.WaitForExit(240000)) { throw 'Lifecycle harness timed out' }
-                    Get-Content -LiteralPath $output
-                    if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
-                } finally {
-                    if (-not $harness.HasExited) { $harness.Kill($true) }
-                    $harness.Dispose()
-                }
+        Test-Case 'worker and hook process lifecycle' {
+            # The hook cases run the release exe; only the worker-hang cases need the driver.
+            if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
+            if (-not $fixtureTool) { throw 'No hodd-fixture executable' }
+            $driver = (Resolve-Path -LiteralPath $DriverExe).Path
+            $ps = Join-Path $PSHOME 'pwsh.exe'
+            $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
+            # Whatever started this script may ignore Ctrl-C, which the supervisors would inherit.
+            $arguments = "run-with-ctrl-c `"$ps`" -NoProfile -NonInteractive -File `"$scriptFile`" " +
+                "-Exe `"$hodd`" -DriverExe `"$driver`" -FixtureExe `"$fixtureTool`" -Root `"$root`" -Logs `"$logs`""
+            $output = Join-Path $logs 'lifecycle.txt'
+            $harness = Start-Process -FilePath $fixtureTool -ArgumentList $arguments -PassThru `
+                -RedirectStandardOutput $output -RedirectStandardError (Join-Path $logs 'lifecycle.stderr.txt')
+            try {
+                $finished = $harness.WaitForExit(480000)
+                Get-Content -LiteralPath $output
+                if (-not $finished) { throw 'Lifecycle harness timed out' }
+                if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
+            } finally {
+                if (-not $harness.HasExited) { $harness.Kill($true) }
+                $harness.Dispose()
             }
         }
 

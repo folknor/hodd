@@ -4,17 +4,17 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     # The hodd-test driver (test-seams build): only the worker-hang cases need it.
     [Parameter(Mandatory)][string]$DriverExe,
+    # hodd-fixture, which sends the console events. Start this harness through its
+    # run-with-ctrl-c, or the supervisors can inherit that Ctrl-C is ignored.
+    [Parameter(Mandatory)][string]$FixtureExe,
     [Parameter(Mandatory)][string]$Root,
-    [Parameter(Mandatory)][string]$Logs,
-    # A close case detaches this harness from its console for good, so each runs in a
-    # harness of its own: Normal runs every other case, Close and InterruptClose one each.
-    # Not named Mode: PowerShell names are case-insensitive and the case loops use $mode.
-    [ValidateSet('Normal', 'Close', 'InterruptClose')][string]$Harness = 'Normal'
+    [Parameter(Mandatory)][string]$Logs
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $script:failed = $false
+$script:consoleEvent = 0
 . (Join-Path $PSScriptRoot 'hodd-facts.ps1')
 $fixture = Join-Path $Root 'lifecycle'
 $repo = Join-Path $fixture 'repo'
@@ -26,34 +26,21 @@ Set-Content -LiteralPath (Join-Path $fixture 'password') -Value 'disposable fixt
 $hook = Join-Path $fixture 'hook probe.ps1'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-hook-probe.ps1') -Destination $hook
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class HoddTestConsole {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint GetConsoleProcessList([Out] uint[] processes, uint count);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool AttachConsole(uint processId);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool FreeConsole();
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-}
-'@
-
-function Assert-PrivateConsole([uint[]]$Expected = @($PID)) {
-    $attached = [uint[]]::new(32)
-    $count = [HoddTestConsole]::GetConsoleProcessList($attached, $attached.Length)
-    if ($count -ne $Expected.Count -or ($Expected | Where-Object { $_ -notin $attached })) {
-        throw "Expected only PIDs $Expected in the private console, got $count attached processes"
+# Sends console-interrupt or console-close to the supervisor, which has a console of its own. A
+# process of its own does it, so this harness keeps its console and gets no event. It checks
+# that nothing else is in the supervisor's console.
+function Send-ConsoleEvent([string]$Command) {
+    $script:consoleEvent++
+    $log = Join-Path $caseLogs "$Command-$script:consoleEvent"
+    $helper = Start-Process -FilePath $FixtureExe -ArgumentList $Command, $supervisor.Id -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$log.stdout.txt" -RedirectStandardError "$log.stderr.txt"
+    try {
+        # Its own waits end before this, so it is stuck otherwise. The next cases must still run.
+        if (-not $helper.WaitForExit(30000)) { throw "$Command did not finish" }
+        if ($helper.ExitCode -ne 0) { throw "$Command failed - $(Get-Content -LiteralPath "$log.stderr.txt" -Raw)" }
+    } finally {
+        if (-not $helper.HasExited) { $helper.Kill() }
+        $helper.Dispose()
     }
 }
 
@@ -62,15 +49,6 @@ function Wait-HookMarker([string]$Name) {
         if (Test-Path -LiteralPath $facts.state.runs) {
             Get-ChildItem -LiteralPath $facts.state.runs -Recurse -Filter $Name | Select-Object -First 1
         }
-    }
-}
-
-function Send-Interrupt {
-    if (-not [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)) {
-        throw "Could not ignore Ctrl-C in the harness - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-    }
-    if (-not [HoddTestConsole]::GenerateConsoleCtrlEvent(0, 0)) {
-        throw "Could not send Ctrl-C to the private console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
 }
 
@@ -93,16 +71,6 @@ function Assert-Reaped([int[]]$Ids) {
 }
 
 function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
-    $selected = switch ($Harness) {
-        'Close' { 'cleanup-close' }
-        'InterruptClose' { 'cleanup-interrupt-close' }
-        default { $null }
-    }
-    if ($selected) {
-        if ($Name -cne $selected) { return }
-    } elseif ($Name -cin 'cleanup-close', 'cleanup-interrupt-close') {
-        return
-    }
     $dir = (New-Item -ItemType Directory (Join-Path $fixture $Name)).FullName
     $cfg = Join-Path $dir 'hodd.toml'
     $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
@@ -119,7 +87,6 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
         foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         if ($supervisor) { $supervisor.Dispose() }
-        $null = [HoddTestConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
         Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
         if ($facts) {
             foreach ($item in $facts.state.status_file, $facts.state.runs) {
@@ -223,12 +190,11 @@ foreach ($access in 'Read', 'ReadWrite') {
 
 foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
     Invoke-LifecycleCase "worker-$mode" {
-        if ($mode -eq 'interrupt') { Assert-PrivateConsole }
         $globs = @(0..2047 | ForEach-Object { '"**/' + ('x' * 500) + "-$_.skip`"" })
         $facts = Write-FixtureConfig $cfg '14s' ("[exclude]`nglobs = [" + ($globs -join ',') + ']')
         $env:HODD_FAKE_WORKER_HANG = 'before-read'
         $env:HODD_FAKE_WORKER_MARKER = Join-Path $dir 'before-read'
-        $supervisor = Start-Supervisor $DriverExe
+        $supervisor = Start-Supervisor $DriverExe -NewConsole:($mode -eq 'interrupt')
         $observed = @(Wait-Ready $supervisor {
             if (Test-Path -LiteralPath $env:HODD_FAKE_WORKER_MARKER) {
                 $text = Get-Content -LiteralPath $env:HODD_FAKE_WORKER_MARKER -Raw
@@ -240,7 +206,7 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
         switch ($mode) {
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
             'deadline' { Assert-Exit 'timeout' }
-            'interrupt' { Send-Interrupt; Assert-Exit 'interrupted' }
+            'interrupt' { Send-ConsoleEvent 'console-interrupt'; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
     }
@@ -249,19 +215,18 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
 # The server takes the connection and never answers TLS. A Ctrl-C then gives up on the step, and
 # the process has to end without the thread that is still in it.
 Invoke-LifecycleCase 'repository-interrupt' {
-    Assert-PrivateConsole
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     $client = $null
     try {
         $url = "rest:https://127.0.0.1:$($listener.LocalEndpoint.Port)/repo/"
         $facts = Write-FixtureConfig $cfg '60s' -Url $url
-        $supervisor = Start-Supervisor $Exe
+        $supervisor = Start-Supervisor $Exe -NewConsole
         $null = Wait-Ready $supervisor { $listener.Pending() }
         $client = $listener.AcceptTcpClient()
         # The first bytes of the handshake show that the step is waiting for the answer.
         $null = Wait-Ready $supervisor { $client.Available -gt 0 }
-        Send-Interrupt
+        Send-ConsoleEvent 'console-interrupt'
         Assert-Exit 'interrupted'
         $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
         if (-not ($status.warnings -match 'the repository probe: still running')) {
@@ -284,7 +249,6 @@ Invoke-LifecycleCase 'repository-interrupt' {
 $env:HODD_TEST_PRIVATE = 'must not reach hook'
 foreach ($mode in 'argv', 'normal', 'hard-kill', 'timeout', 'interrupt') {
     Invoke-LifecycleCase "hook-$mode" {
-        if ($mode -eq 'interrupt') { Assert-PrivateConsole }
         $expected = @('two words', '', 'a"b', 'space and slash\', ('snow ' + [char]0x2603))
         $command = @((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
         switch ($mode) {
@@ -302,7 +266,7 @@ command = $argv
 on-failure = "abort"
 timeout = "$timeout"
 "@
-        $supervisor = Start-Supervisor $Exe
+        $supervisor = Start-Supervisor $Exe -NewConsole:($mode -eq 'interrupt')
         if ($mode -eq 'argv') {
             Assert-Exit 'ok'
             $stderr = Get-Content -LiteralPath (Join-Path $caseLogs 'stderr.txt') -Raw
@@ -354,8 +318,7 @@ timeout = "$timeout"
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
             'timeout' { Assert-Exit 'hook_abort' }
             'interrupt' {
-                Assert-PrivateConsole @($PID, $supervisor.Id)
-                Send-Interrupt
+                Send-ConsoleEvent 'console-interrupt'
                 Assert-Exit 'interrupted'
                 $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
                 if ($status.hooks.Count -ne 1 -or $status.hooks[0].ok -ne $false -or
@@ -391,16 +354,12 @@ timeout = "15s"
     }
 }
 
-# A close case detaches the harness before closing the target window so Windows can
-# terminate the supervisor without terminating the verifier. The harness cannot get a
-# usable console back, so each close case runs alone in its own harness (-Harness).
 foreach ($mode in 'interrupt', 'interrupt-twice', 'close', 'interrupt-close') {
     Invoke-LifecycleCase "cleanup-$mode" {
         $close = $mode -cin 'close', 'interrupt-close'
         # The before hook is stopped by a Ctrl-C, so a cleanup hook told `interrupted` proves
         # that hodd handled it before the second event is sent.
         $interruptFirst = $mode -cin 'interrupt-twice', 'interrupt-close'
-        if (-not $close) { Assert-PrivateConsole }
         $pwsh = Join-Path $PSHOME 'pwsh.exe'
         $argv = ConvertTo-Json -InputObject @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook, 'cleanup') -Compress
         $before = ''
@@ -423,28 +382,13 @@ when = "always-after"
 command = $argv
 timeout = "20s"
 "@
-        $supervisor = Start-Supervisor $Exe -NewConsole:$close
-        if ($close) {
-            if (-not [HoddTestConsole]::FreeConsole()) {
-                throw "Could not leave the harness console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-            }
-            # The new console may not accept clients the moment the process exists.
-            $attachTimer = [Diagnostics.Stopwatch]::StartNew()
-            while (-not [HoddTestConsole]::AttachConsole($supervisor.Id)) {
-                $attachError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                if ($supervisor.HasExited -or $attachTimer.Elapsed.TotalSeconds -ge 10) {
-                    throw "Could not attach to the supervisor's console - $attachError (exited: $($supervisor.HasExited))"
-                }
-                Start-Sleep -Milliseconds 50
-            }
-        }
+        $supervisor = Start-Supervisor $Exe -NewConsole
 
         $ending = 'ok'
         if ($interruptFirst) {
             $beforeReady = Wait-HookMarker 'ready'
             $observed = [int[]]((Get-Content -LiteralPath $beforeReady.FullName -Raw).Trim().Split(','))
-            Assert-PrivateConsole @($PID, $supervisor.Id)
-            Send-Interrupt
+            Send-ConsoleEvent 'console-interrupt'
             $ending = 'interrupted'
         }
 
@@ -452,10 +396,9 @@ timeout = "20s"
         $hookId, $result = (Get-Content -LiteralPath $ready.FullName -Raw).Trim().Split(',')
         $observed += [int]$hookId
         if ($result -cne $ending) { throw "Expected cleanup to start with result $ending, got $result" }
-        Assert-PrivateConsole @($PID, $supervisor.Id)
         $done = Join-Path $ready.DirectoryName 'cleanup-done'
         if ($mode -eq 'interrupt-twice') {
-            Send-Interrupt
+            Send-ConsoleEvent 'console-interrupt'
             $expected = Get-ExitCode $facts 'interrupted'
             if (-not $supervisor.WaitForExit(10000)) { throw 'The second Ctrl-C did not end the supervisor' }
             if ($supervisor.ExitCode -ne $expected) { throw "Expected exit $expected, got $($supervisor.ExitCode)" }
@@ -465,7 +408,7 @@ timeout = "20s"
             return
         }
         if (-not $close) {
-            Send-Interrupt
+            Send-ConsoleEvent 'console-interrupt'
             # Leave the live hook gated while the supervisor handles the asynchronous event.
             Start-Sleep -Seconds 1
             New-Item -ItemType File (Join-Path $ready.DirectoryName 'cleanup-release') | Out-Null
@@ -474,22 +417,8 @@ timeout = "20s"
                 throw 'Cleanup did not finish with the settled backup result'
             }
         } else {
-            $window = [HoddTestConsole]::GetConsoleWindow()
-            $class = [Text.StringBuilder]::new(64)
-            if ($window -eq [IntPtr]::Zero -or
-                [HoddTestConsole]::GetClassName($window, $class, $class.Capacity) -eq 0 -or
-                $class.ToString() -cne 'ConsoleWindowClass') {
-                throw 'Expected a private Windows console window to close'
-            }
-            if (-not [HoddTestConsole]::FreeConsole()) { throw 'Could not leave the target console' }
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            # WM_CLOSE asks the console host to deliver CTRL_CLOSE_EVENT to attached clients.
-            if (-not [HoddTestConsole]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
-                throw "Could not close the private console - $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-            }
-            if (-not $supervisor.WaitForExit(8000) -or $timer.Elapsed.TotalSeconds -lt 2) {
-                throw "Supervisor exited outside the console close window ($($timer.Elapsed.TotalSeconds)s)"
-            }
+            # Also checks how long after the close the supervisor ends.
+            Send-ConsoleEvent 'console-close'
             if (Test-Path -LiteralPath $done) { throw 'Gated cleanup unexpectedly finished' }
         }
 
