@@ -32,9 +32,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Condvar, OnceLock};
-#[cfg(windows)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::platform;
 
@@ -48,14 +46,18 @@ const CLOSING: u64 = 3;
 /// Windows allows a close event about five seconds before it ends the process.
 #[cfg(windows)]
 const CLOSE_GRACE: Duration = Duration::from_secs(4);
-/// Cooperative waits leave this part of the grace to the journal and status writes. It is an
+/// Cooperative waits leave this part of the grace to the journal and status writes; only
+/// waits for the log go a little into it (`logging::delivery`). It is an
 /// allowance, not a bound: file I/O cannot be cut, and giving up on it would not help, since
 /// a disk that stalls past the grace loses the status either way. More reserve would come
 /// out of the worker's reap, the VSS release and the cleanup hooks. Leaving out the syncs
 /// would let a shutdown, which is a close too, replace the last status with an empty file
 /// if the power then fails. What the journal holds by then is what the next run resolves.
-#[cfg(windows)]
 const CLOSE_RESERVE: Duration = Duration::from_secs(1);
+/// How long after [`close_deadline`] the last log flush may go on, once the status is out.
+/// The rest of the reserve is for ending the process before the handler returns.
+pub const CLOSE_LOG_END: Duration = Duration::from_millis(900);
+const _: () = assert!(CLOSE_LOG_END.as_nanos() < CLOSE_RESERVE.as_nanos());
 
 static STATE: AtomicU64 = AtomicU64::new(IDLE);
 static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);

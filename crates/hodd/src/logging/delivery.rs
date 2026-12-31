@@ -15,7 +15,9 @@
 //!   its own while the relay keeps reading, and a line it wrote survives its death.
 //! - Dropped lines are counted, in the log itself once the sink accepts writes again and
 //!   in status ([`Delivery::loss`]).
-//! - Flushes wait at most [`Limits::flush`] per sink and run, cut by a console close.
+//! - Flushes wait at most [`Limits::flush`] per sink and run, cut by a console close. The
+//!   waits before them (hooks, worker, VSS) can use up the close deadline, and a line just
+//!   logged still needs its writer to wake, so flushes go a little past it ([`Phase`]).
 //!
 //! Not covered: a hard stop loses what is queued, a panic message is written straight to
 //! stderr, and a writer in uninterruptible I/O can delay the process's exit.
@@ -27,9 +29,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::deadline::Deadline;
+use crate::interrupt;
 
 /// How often a flush looks for a console close.
 const CLOSE_POLL: Duration = Duration::from_millis(100);
+/// Enough for a writer to be scheduled on a busy host: a healthy sink takes no longer.
+const CLOSE_CONFIRM: Duration = Duration::from_millis(100);
+/// Leaves most of the close reserve to the status write.
+const CLOSE_CONFIRM_END: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
@@ -39,6 +46,44 @@ pub(super) struct Limits {
     pub(super) relay_wait: Duration,
     /// All the time flushes may wait for one sink in one run.
     pub(super) flush: Duration,
+    /// The process's close deadline, once a console close is recorded.
+    pub(super) close: fn() -> Option<Instant>,
+    /// How long [`Phase::Confirm`] waits in a closing console even if the close deadline
+    /// is over.
+    pub(super) confirm: Duration,
+    /// How far past the close deadline that may reach.
+    pub(super) confirm_end: Duration,
+    /// How far past the close deadline [`Phase::Last`] may reach.
+    pub(super) last_end: Duration,
+}
+
+const _: () = {
+    let limits = Limits::BACKUP;
+    assert!(limits.confirm.as_nanos() <= limits.confirm_end.as_nanos());
+    assert!(limits.confirm_end.as_nanos() < limits.last_end.as_nanos());
+};
+
+/// What a flush is for, which decides how far into the close reserve it may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before the status is written. A healthy sink only needs its writer to wake. A
+    /// stalled one must not use up the time the status needs, so a flush that starts late
+    /// gets less, down to nothing.
+    Confirm,
+    /// After the status is written: the log is all that is left to do.
+    Last,
+}
+
+impl Phase {
+    /// When a flush in a closing console ends, if it saw the close at `seen`.
+    fn end(self, limits: &Limits, close: Instant, seen: Instant) -> Instant {
+        match self {
+            Self::Confirm => (seen + limits.confirm)
+                .min(close + limits.confirm_end)
+                .max(close),
+            Self::Last => close + limits.last_end,
+        }
+    }
 }
 
 impl Limits {
@@ -46,6 +91,10 @@ impl Limits {
         queue: 4 << 20,
         relay_wait: Duration::from_secs(30),
         flush: Duration::from_secs(5),
+        close: interrupt::close_deadline,
+        confirm: CLOSE_CONFIRM,
+        confirm_end: CLOSE_CONFIRM_END,
+        last_end: interrupt::CLOSE_LOG_END,
     };
 
     /// The part of a queue relayed lines may fill.
@@ -109,6 +158,19 @@ struct State {
     stderr: Queue,
     file: Option<Queue>,
     relay_left: Duration,
+    /// The close deadline, kept once seen: the flush on drop comes after
+    /// [`interrupt::take`], which forgets it.
+    close: Option<Instant>,
+    /// The waits begun so far, each noted under the lock it then gives up.
+    #[cfg(test)]
+    waits: Vec<Wait>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Relay,
+    Flush(Phase),
 }
 
 impl State {
@@ -154,6 +216,9 @@ impl Delivery {
                 stderr: Queue::new(&limits),
                 file: None,
                 relay_left: limits.relay_wait,
+                close: None,
+                #[cfg(test)]
+                waits: Vec::new(),
             }),
             work: Condvar::new(),
             progress: Condvar::new(),
@@ -205,6 +270,8 @@ impl Delivery {
                 if left.is_zero() {
                     break;
                 }
+                #[cfg(test)]
+                state.waits.push(Wait::Relay);
                 state = self
                     .progress
                     .wait_timeout(state, left)
@@ -293,21 +360,28 @@ impl Delivery {
         }
     }
 
-    /// Waits for `sink` to write everything admitted, within what is left of its budget.
-    fn settle(&self, sink: Sink) -> MutexGuard<'_, State> {
+    /// Waits for `sink` to write everything admitted, within what is left of its budget
+    /// and, in a closing console, until the end of `phase`.
+    fn settle(&self, sink: Sink, phase: Phase) -> MutexGuard<'_, State> {
         let mut state = self.lock();
+        let mut end = None;
         loop {
+            let start = Instant::now();
+            state.close = state.close.or_else(self.limits.close);
+            // Fixed when the close is first seen, so that no wakeup extends it.
+            end = end.or_else(|| Some(phase.end(&self.limits, state.close?, start)));
             let Some(queue) = state.queue(sink) else {
                 return state;
             };
             if !queue.has_work() && queue.writing == 0 {
                 return state;
             }
-            let start = Instant::now();
-            let bound = Deadline::after(start, queue.flush_left).live();
+            let bound = Deadline::after(start, queue.flush_left).with_close(end);
             let Ok(left) = bound.remaining(start) else {
                 return state;
             };
+            #[cfg(test)]
+            state.waits.push(Wait::Flush(phase));
             state = self
                 .progress
                 .wait_timeout(state, left.min(CLOSE_POLL))
@@ -321,18 +395,18 @@ impl Delivery {
 
     pub(super) fn flush(&self) {
         for sink in [Sink::File, Sink::Stderr] {
-            drop(self.settle(sink));
+            drop(self.settle(sink, Phase::Last));
         }
     }
 
-    /// What the primary sink is known to miss after a flush, for status.
+    /// What the primary sink misses or may miss after a flush, for status.
     pub(super) fn loss(&self) -> Option<String> {
         let (sink, name) = if self.lock().file.is_some() {
             (Sink::File, "the run log")
         } else {
             (Sink::Stderr, "the log on stderr")
         };
-        let mut state = self.settle(sink);
+        let mut state = self.settle(sink, Phase::Confirm);
         let queue = state.queue(sink)?;
         let mut parts = Vec::new();
         if let Some(e) = &queue.error {
@@ -340,15 +414,19 @@ impl Delivery {
         }
         if queue.dropped > 0 {
             parts.push(format!(
-                "{} lines were dropped because it did not keep up",
+                "lines dropped because it did not keep up: {}",
                 queue.dropped
             ));
         }
+        // The writer may still get these out, or have done so and not said it yet.
+        let verb = if parts.is_empty() { "may be" } else { "is" };
         let pending = queue.lines + queue.writing;
         if pending > 0 {
-            parts.push(format!("{pending} lines were still not written"));
+            parts.push(format!(
+                "lines not confirmed as written when the status was built: {pending}"
+            ));
         }
-        (!parts.is_empty()).then(|| format!("{name} is incomplete: {}", parts.join("; ")))
+        (!parts.is_empty()).then(|| format!("{name} {verb} incomplete: {}", parts.join("; ")))
     }
 }
 
@@ -359,6 +437,8 @@ mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(20);
+    /// Well below [`LONG`], so that a wait nobody wakes is told from one that is woken.
+    const WAKE: Duration = Duration::from_secs(10);
     const SHORT: Duration = Duration::from_millis(50);
 
     fn limits(queue: usize) -> Limits {
@@ -366,7 +446,22 @@ mod tests {
             queue,
             relay_wait: LONG,
             flush: LONG,
+            close: || None,
+            confirm: Duration::ZERO,
+            confirm_end: Duration::ZERO,
+            last_end: Duration::ZERO,
         }
+    }
+
+    /// Waits until `wait` has begun. The waiter holds the lock from noting it until it is
+    /// parked, so whatever the caller then does under the lock finds it parked.
+    fn begun(delivery: &Delivery, wait: Wait) -> anyhow::Result<()> {
+        let start = Instant::now();
+        while !delivery.lock().waits.contains(&wait) {
+            anyhow::ensure!(start.elapsed() < WAKE, "{wait:?} did not begin");
+            thread::yield_now();
+        }
+        Ok(())
     }
 
     fn notice(n: u64) -> String {
@@ -450,7 +545,8 @@ mod tests {
         String::from_utf8_lossy(&out.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
     }
 
-    /// A delivery whose file writer is stuck in the write of `first`.
+    /// A delivery whose file writer is stuck in the write of `first`, with nothing left in
+    /// the stderr queue.
     fn stalled_file(limits: Limits) -> anyhow::Result<(Arc<Delivery>, Shared, Gate)> {
         let stderr = Shared::default();
         let (gate, file) = Gate::new();
@@ -458,7 +554,22 @@ mod tests {
         delivery.attach(file)?;
         delivery.push(b"first\n");
         gate.entered.recv_timeout(LONG)?;
+        delivery.settled(Sink::Stderr)?;
+        delivery.lock().waits.clear();
         Ok((delivery, stderr, gate))
+    }
+
+    impl Delivery {
+        /// Flushes `sink` and fails if that leaves anything in its queue.
+        fn settled(&self, sink: Sink) -> anyhow::Result<()> {
+            let mut state = self.settle(sink, Phase::Last);
+            let done = state
+                .queue(sink)
+                .is_some_and(|q| !q.has_work() && q.writing == 0);
+            drop(state);
+            anyhow::ensure!(done, "{sink:?} did not settle");
+            Ok(())
+        }
     }
 
     #[test]
@@ -470,14 +581,14 @@ mod tests {
         // Two lines fit the queue; the rest and the oversized one are dropped.
         for line in ["aaaaaaa\n", "bbbbbbb\n", "ccccccc\n"] {
             delivery.push(line.as_bytes());
-            drop(delivery.settle(Sink::Stderr));
+            delivery.settled(Sink::Stderr)?;
         }
         delivery.push(b"longer than the whole queue\n");
-        drop(delivery.settle(Sink::Stderr));
+        delivery.settled(Sink::Stderr)?;
         assert_eq!(
             delivery.loss().as_deref(),
             Some(
-                "the run log is incomplete: 2 lines were dropped because it did not keep up; 3 lines were still not written"
+                "the run log is incomplete: lines dropped because it did not keep up: 2; lines not confirmed as written when the status was built: 3"
             )
         );
         // The budget is spent once, not per flush.
@@ -529,16 +640,15 @@ mod tests {
                     delivery.relay(line.as_bytes(), &live);
                 }
             });
-            // Six lines fill the relayed part of the queue; the seventh has to wait.
-            while delivery.lock().file.as_ref().is_some_and(|q| q.lines < 6) {
-                thread::yield_now();
-            }
+            // The relayed part of the queue is full and the next line has to wait.
+            let waited = begun(&delivery, Wait::Relay);
             // One write at a time, then the rest.
             for _ in 0..10 {
                 _ = gate.open.send(());
             }
             drop(gate.open);
-        });
+            waited
+        })?;
         delivery.flush();
         assert_eq!(text(&gate.out), format!("first\n{sent}"));
         assert_eq!(delivery.loss(), None);
@@ -571,6 +681,7 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("writer panicked"))??;
             Ok(())
         })?;
+        delivery.settled(Sink::Stderr)?;
         assert!(text(&stderr.0).contains("xxx"));
         let received = gate.finish(&delivery);
         let kept = received.lines().filter(|l| l.starts_with('x')).count();
@@ -587,19 +698,103 @@ mod tests {
         let live = AtomicBool::new(true);
         delivery.relay(b"relay 1\n", &live);
         let input = b"late 2\nlate 3\n";
-        thread::scope(|scope| {
-            let parked = scope.spawn(|| {
-                super::super::relay_into(&input[..], &live, |line| {
+        let (ended_tx, ended) = mpsc::channel();
+        thread::scope(|scope| -> anyhow::Result<()> {
+            scope.spawn(|| {
+                let result = super::super::relay_into(&input[..], &live, |line| {
                     delivery.relay(format!("{line}\n").as_bytes(), &live);
-                })
+                });
+                _ = ended_tx.send(result);
             });
-            thread::sleep(SHORT);
+            let parked = begun(&delivery, Wait::Relay);
             delivery.revoke(&live);
-            parked.join()
-        })
-        .map_err(|_| anyhow::anyhow!("relay panicked"))??;
+            parked?;
+            Ok(ended.recv_timeout(WAKE)??)
+        })?;
         assert_eq!(gate.finish(&delivery), "first\nrelay 1\n");
         assert_eq!(text(&stderr.0), "first\nrelay 1\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_flush_in_a_closing_console_leaves_the_status_its_time() {
+        let limits = Limits::BACKUP;
+        let close = Instant::now();
+        let ms = Duration::from_millis;
+        let confirm = |seen| Phase::Confirm.end(&limits, close, seen);
+        // Seen early, the close deadline itself is the end.
+        assert_eq!(confirm(close - ms(500)), close);
+        assert_eq!(confirm(close - ms(40)), close + ms(60));
+        assert_eq!(confirm(close), close + ms(100));
+        assert_eq!(confirm(close + ms(200)), close + ms(250));
+        // Too late: no wait at all.
+        assert_eq!(confirm(close + ms(600)), close + ms(250));
+        assert_eq!(
+            Phase::Last.end(&limits, close, close + ms(600)),
+            close + ms(900)
+        );
+    }
+
+    /// The hooks used up the close deadline, and the writer is still busy when the status
+    /// asks. That alone is no loss.
+    #[test]
+    fn a_past_close_deadline_still_lets_the_file_confirm() -> anyhow::Result<()> {
+        let mut limits = limits(64);
+        limits.close = || Some(Instant::now());
+        limits.confirm = LONG;
+        limits.confirm_end = LONG;
+        limits.last_end = LONG;
+        let (delivery, _, gate) = stalled_file(limits)?;
+        let loss = thread::scope(|scope| -> anyhow::Result<_> {
+            let loss = scope.spawn(|| delivery.loss());
+            let waited = begun(&delivery, Wait::Flush(Phase::Confirm));
+            drop(gate.open);
+            waited?;
+            loss.join().map_err(|_| anyhow::anyhow!("loss panicked"))
+        })?;
+        assert_eq!(loss, None);
+        assert_eq!(text(&gate.out), "first\n");
+        Ok(())
+    }
+
+    /// A stall costs the status no more than its share, and the last flush waits anew.
+    #[test]
+    fn a_file_that_recovers_after_the_status_gets_the_last_line() -> anyhow::Result<()> {
+        let mut limits = limits(64);
+        limits.close = || Some(Instant::now());
+        limits.last_end = LONG;
+        let (delivery, _, gate) = stalled_file(limits)?;
+        assert_eq!(
+            delivery.loss().as_deref(),
+            Some(
+                "the run log may be incomplete: lines not confirmed as written when the status was built: 1"
+            )
+        );
+        delivery.push(b"finished\n");
+        thread::scope(|scope| {
+            scope.spawn(|| delivery.flush());
+            let waited = begun(&delivery, Wait::Flush(Phase::Last));
+            drop(gate.open);
+            waited
+        })?;
+        assert_eq!(text(&gate.out), "first\nfinished\n");
+        Ok(())
+    }
+
+    /// The flush on drop, after the end of the operation has cleared the close.
+    #[test]
+    fn a_close_once_seen_bounds_every_later_flush() -> anyhow::Result<()> {
+        static SEEN: AtomicBool = AtomicBool::new(false);
+        let mut limits = limits(64);
+        limits.close = || (!SEEN.swap(true, Ordering::SeqCst)).then(Instant::now);
+        let (gate, stderr) = Gate::new();
+        let delivery = Delivery::start(limits, notice, stderr)?;
+        // Nothing is queued yet, and the close is seen all the same.
+        delivery.flush();
+        delivery.push(b"late\n");
+        delivery.flush();
+        assert!(delivery.lock().waits.is_empty());
+        drop(gate.open);
         Ok(())
     }
 

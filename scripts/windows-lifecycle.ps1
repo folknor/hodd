@@ -436,6 +436,14 @@ timeout = "20s"
         if ($close -and $cleanup[0].error -notlike '*timed out at the console close grace after *') {
             throw "Expected the console close cutoff, got $($cleanup[0].error)"
         }
+        # On a close the hook has used up the close deadline, which is no sign of a stalled log.
+        if ($status.warnings -match '^the run log (is|may be) incomplete') {
+            throw "The status doubts a healthy run log: $($status.warnings -join '; ')"
+        }
+        # Logged after the status, so it depends on the last flush before the process ends.
+        if (-not (Select-String -LiteralPath $status.log -SimpleMatch 'finished: exit ' -Quiet)) {
+            throw 'The run log lacks its final record'
+        }
         if ($mode -eq 'interrupt-close' -and ($status.hooks.Count -ne 2 -or
             $status.hooks[0].name -ne 'before' -or $status.hooks[0].ok -ne $false -or
             $status.hooks[0].error -ne 'interrupted')) {
