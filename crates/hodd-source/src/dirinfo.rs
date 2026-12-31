@@ -5,6 +5,8 @@
 
 use std::mem::size_of;
 
+use hodd_vss::path::{ShadowPath, classify_shadow_path, is_drive};
+
 use crate::le_cursor::LeCursor;
 
 /// Offset of `NextEntryOffset` (u32).
@@ -43,6 +45,26 @@ pub fn parse_entries(buf: &[u8]) -> Option<Vec<(Vec<u16>, u32)>> {
     }
 }
 
+/// Splits a read path into the directory that lists it and its name there. `None` for the root
+/// of a volume, live or shadow, which no directory lists.
+///
+/// The directory keeps its trailing separator: without it, a shadow device's path names the
+/// device and not its root directory, and `C:` is no absolute path. [`std::path::Path::parent`]
+/// drops it, and also gives a parent to a shadow device's root.
+#[must_use]
+pub fn listed_in(path: &[u16]) -> Option<(&[u16], &[u16])> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    match classify_shadow_path(path) {
+        ShadowPath::Malformed => return None,
+        ShadowPath::Shadow { device_len } if device_len == path.len() => return None,
+        ShadowPath::Shadow { .. } | ShadowPath::Live => {}
+    }
+    let path = path.strip_suffix(&[BACKSLASH]).unwrap_or(path);
+    let name_start = path.iter().rposition(|&c| c == BACKSLASH)? + 1;
+    let (dir, name) = path.split_at(name_start);
+    (!name.is_empty() && !is_drive(name)).then_some((dir, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +96,40 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_path_is_split_into_its_directory_and_its_name() {
+        use hodd_vss::path::{SHADOW_DEVICE_NAMESPACE, verbatim_disk_path};
+
+        fn split(path: &[u16]) -> Option<(Vec<u16>, Vec<u16>)> {
+            listed_in(path).map(|(dir, name)| (dir.to_vec(), name.to_vec()))
+        }
+        for (path, expected) in [
+            (r"C:\Shares", Some((r"C:\", "Shares"))),
+            (r"C:\a\b", Some((r"C:\a\", "b"))),
+            (r"C:\a\b\", Some((r"C:\a\", "b"))),
+            (r"C:\", None),
+        ] {
+            let plain = expected.map(|(dir, name)| (w(dir), w(name)));
+            assert_eq!(split(&w(path)), plain, "{path}");
+            let verbatim = |path| verbatim_disk_path(&w(path)).expect("a disk path");
+            let expected = expected.map(|(dir, name)| (verbatim(dir), w(name)));
+            assert_eq!(split(&verbatim(path)), expected, "verbatim {path}");
+        }
+        assert_eq!(split(&w("C:")), None);
+
+        // The root of a shadow device has no name, with or without its separator.
+        let device = format!("{SHADOW_DEVICE_NAMESPACE}HarddiskVolumeShadowCopy7");
+        assert_eq!(split(&w(&device)), None);
+        assert_eq!(split(&w(&format!(r"{device}\"))), None);
+        for (rel, dir, name) in [("Shares", "", "Shares"), (r"a\b", r"a\", "b")] {
+            assert_eq!(
+                split(&w(&format!(r"{device}\{rel}"))),
+                Some((w(&format!(r"{device}\{dir}")), w(name)))
+            );
+        }
+        assert_eq!(split(&w(SHADOW_DEVICE_NAMESPACE)), None, "malformed");
     }
 
     #[test]

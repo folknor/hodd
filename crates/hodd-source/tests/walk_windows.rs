@@ -304,6 +304,7 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     };
     assert!(dir.node.is_dir());
     assert!(target.node.is_dir());
+    assert_eq!(target.node.meta.links, 0, "restic counts no links here");
     assert!(junction_entry.node.is_symlink());
     let junction_target = junction_entry
         .node

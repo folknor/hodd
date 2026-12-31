@@ -22,7 +22,8 @@
 //! Alternate data streams are not backed up: the walk reports each entry that has them.
 //! Storing them as `name:stream` files would restore as the wrong thing off NTFS, and blobs
 //! named only in a generic attribute would be deleted by restic's prune, which follows file
-//! content. Nodes record link counts without encoding hard-link relationships between paths.
+//! content. Nodes of the types stock restic records link counts for have them, without encoding
+//! hard-link relationships between paths.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -61,6 +62,7 @@ pub enum WalkNoteKind {
     AlternateDataStreams,
     AlternateDataStreamsUnchecked,
     ZoneIdentifier,
+    RecallUnchecked,
     Timestamp,
     OwnerNames,
     ExcludedByGlob,
@@ -91,6 +93,7 @@ impl WalkNoteKind {
             Self::AlternateDataStreams => "alternate data streams not backed up",
             Self::AlternateDataStreamsUnchecked => "alternate data streams not checked",
             Self::ZoneIdentifier => "download marks not backed up",
+            Self::RecallUnchecked => "backup roots not checked for a recall attribute",
             Self::Timestamp => "timestamps omitted",
             Self::OwnerNames => "user or group names not recorded",
             Self::ExcludedByGlob => "entries excluded by glob",
@@ -195,6 +198,13 @@ impl Notes {
                 WalkNoteKind::AlternateDataStreamsUnchecked,
                 Some(path),
                 error,
+            ),
+            MetadataNote::RecallUnchecked(error) => self.warn(
+                WalkNoteKind::RecallUnchecked,
+                Some(path),
+                &format!(
+                    "the recall attribute could not be looked up in the parent directory: {error}"
+                ),
             ),
         }
     }
@@ -437,6 +447,15 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     }
     let name = stored_name(original).unwrap_or(original.as_os_str().into());
     let mtime = timestamp(st.mtime, original, "mtime", notes);
+    // Only the types restic records a count for, so that both write the same tree for the same
+    // directory. For a directory the count adds nothing: it follows from the subdirectories.
+    let links = match node_type {
+        NodeType::File
+        | NodeType::Symlink { .. }
+        | NodeType::Dev { .. }
+        | NodeType::Chardev { .. } => st.links,
+        NodeType::Dir | NodeType::Fifo | NodeType::Socket => 0,
+    };
     let meta = Metadata {
         extended_attributes: if mount_link {
             Vec::new()
@@ -455,7 +474,7 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
         inode: st.id.inode(),
         device_id: st.id.volume,
         size: st.size,
-        links: st.links,
+        links,
     };
     let mut node = Node::new_node(&name, node_type, meta);
     // Encode Windows metadata in restic's node format (crate::winattrs).
@@ -1553,6 +1572,7 @@ mod tests {
         notes.metadata(path, &MetadataNote::SecurityDescriptor("SD error".into()));
         notes.metadata(path, &MetadataNote::Inheritance("DACL error".into()));
         notes.metadata(path, &MetadataNote::ExtendedAttributes("EA error".into()));
+        notes.metadata(path, &MetadataNote::RecallUnchecked("query error".into()));
         notes.metadata(path, &MetadataNote::SaclDropped);
 
         for kind in [
@@ -1560,7 +1580,9 @@ mod tests {
             WalkNoteKind::SecurityDescriptor,
             WalkNoteKind::InheritanceUnknown,
             WalkNoteKind::ExtendedAttributes,
+            WalkNoteKind::RecallUnchecked,
         ] {
+            assert!(!kind.log_only(), "{kind:?}");
             let of = recorded.of(kind);
             assert_eq!(of.len(), 1, "{kind:?}");
             assert_eq!(of[0].0.as_deref(), Some(path));

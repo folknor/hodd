@@ -654,7 +654,7 @@ globs = ["**/excluded.txt"]
             for node in [&mut ours, &mut stock] {
                 let node = node.as_object_mut().context("node")?;
                 // Other tests create directories in some of these between the two backups.
-                for changing in ["mtime", "atime", "ctime", "links", "subtree"] {
+                for changing in ["mtime", "atime", "ctime", "subtree"] {
                     _ = node.remove(changing);
                 }
             }
@@ -664,35 +664,21 @@ globs = ["**/excluded.txt"]
         let mut kinds = std::collections::BTreeSet::new();
         let mut dirs = vec![data];
         while let Some(dir) = dirs.pop() {
-            let (mut ours, stock) = (nodes(&id, &dir)?, nodes(&stock_id, &dir)?);
-            let mut stock = stock;
+            let (ours, stock) = (nodes(&id, &dir)?, nodes(&stock_id, &dir)?);
             let count = |tree: &Value| tree["nodes"].as_array().map(Vec::len);
             assert_eq!(count(&ours), Some(fs::read_dir(&dir)?.count()));
             assert_eq!(count(&ours), count(&stock));
-            let ours = ours["nodes"].as_array_mut().context("nodes")?;
-            let stock = stock["nodes"].as_array_mut().context("nodes")?;
-            for (ours, stock) in ours.iter_mut().zip(stock) {
-                let (ours, stock) = (
-                    ours.as_object_mut().context("node")?,
-                    stock.as_object_mut().context("node")?,
-                );
+            let ours = ours["nodes"].as_array().context("nodes")?;
+            let stock = stock["nodes"].as_array().context("nodes")?;
+            for (ours, stock) in ours.iter().zip(stock) {
+                // A directory's node holds the id of its tree, so stock restic finds the trees
+                // hodd stored and stores none of them again.
+                assert_eq!(ours, stock, "{}", dir.display());
                 let kind = ours["type"].as_str().context("type")?.to_owned();
-                if kind == "dir" || kind == "fifo" {
-                    // Restic records link counts of other types only. Nothing reads these.
-                    let path = dir.join(ours["name"].as_str().context("name")?);
-                    let links = ours.remove("links").context("links")?;
-                    assert_eq!(links, path.symlink_metadata()?.nlink());
-                    assert!(!stock.contains_key("links"));
-                }
                 if kind == "dir" {
-                    // The link counts change the ids up to the root. The trees behind them
-                    // are compared instead.
-                    for node in [&mut *ours, &mut *stock] {
-                        assert!(node.remove("subtree").is_some_and(|id| id.is_string()));
-                    }
+                    assert!(ours["subtree"].is_string(), "{ours}");
                     dirs.push(dir.join(ours["name"].as_str().context("name")?));
                 }
-                assert_eq!(ours, stock, "{}", dir.display());
                 kinds.insert(kind);
             }
         }
@@ -707,6 +693,7 @@ globs = ["**/excluded.txt"]
         assert_eq!(socket["type"], "socket");
         assert_eq!(socket["inode"], meta.ino());
         assert_eq!(socket["uid"], meta.uid());
+        assert!(socket.get("links").is_none(), "{socket}");
         // Go's mode bit for a socket above the permissions.
         assert_eq!(socket["mode"], (1 << 24) | (meta.mode() & 0o777));
         // Restic passes over the socket and restores what is beside it.

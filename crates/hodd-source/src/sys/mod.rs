@@ -180,6 +180,7 @@ pub struct Stat {
     /// id without a recordable name, and where an entry is opened only to check its identity.
     pub user: Option<String>,
     pub group: Option<String>,
+    /// The hard link count, for every kind. The walker decides which nodes record it.
     pub links: u64,
     /// Restic's Windows generic attributes (empty on Unix). Like the two fields below, empty
     /// where an entry is opened only to check its identity.

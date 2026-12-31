@@ -220,7 +220,10 @@ unit tests. (vss, binary-control)
 links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). All but
 `shadow_walk_crosses_two_volume_mounts`, which needs a mount fixture, pass in Windows CI. Still
 uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
-volume mount traversal and alias detection, and legacy FAT ids. (source)
+volume mount traversal and alias detection, and legacy FAT ids. The lookup of a root's recall
+attribute in its parent directory has a test, `recall_lookup_finds_the_entry_in_its_parent` in
+`sys/windows.rs`, that has not run yet. It does not cover a root directly below a shadow device or
+a parent that denies listing. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers
 

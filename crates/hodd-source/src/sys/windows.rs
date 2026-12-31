@@ -19,7 +19,7 @@
 //!   junction after the stat is never descended (a directory opened by path,
 //!   a root or a crossed mount's target, is checked against its path stat's id the same way);
 //! - `FILE_ATTRIBUTE_RECALL_ON_OPEN` is taken from enumeration only (the child's
-//!   `FILE_FULL_DIR_INFO`, or `FindFirstFileW` for a path), never from a handle, where the
+//!   `FILE_FULL_DIR_INFO`, or for a root a query of its parent), never from a handle, where the
 //!   same bit is `FILE_ATTRIBUTE_EA`; metadata handles are opened with no-recall;
 //! - file content is opened relative to the parent handle (`FILE_NON_DIRECTORY_FILE`), and
 //!   the opened file id must equal the enumerated one and the handle must classify as the
@@ -40,21 +40,21 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hodd_repo::relative::{self, nt_error};
 use hodd_vss::filetime_to_system_time;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_NO_RECALL, FILE_SEQUENTIAL_ONLY,
-    NtQueryEaFile,
+    FileFullDirectoryInformation, NtQueryDirectoryFile, NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
     ERROR_PRIVILEGE_NOT_HELD, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
     STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED,
-    STATUS_NO_EAS_ON_FILE,
+    STATUS_NO_EAS_ON_FILE, STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -100,6 +100,8 @@ use crate::winattrs::{self, WindowsAttributes};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_BUFFER_WORDS: usize = 8192;
+/// Room for one `FILE_FULL_DIR_INFO` with the longest name, 255 UTF-16 units.
+const ENTRY_BUFFER_WORDS: usize = 128;
 const INITIAL_EA_BUFFER_BYTES: usize = 1024;
 const MAX_EA_BUFFER_BYTES: usize = 1 << 20;
 const INITIAL_STREAM_BUFFER_BYTES: usize = 1024;
@@ -156,16 +158,26 @@ pub struct WalkState {
     /// here rather than on the stat result, so a stat that fails after the switch, or an
     /// entry dropped after it, cannot lose the one warning.
     unreported: AtomicBool,
+    /// Why the last path stat could not look up the entry's recall attribute, not taken yet.
+    /// Here because the root's listing can fail after its stat, and the stat's own notes are
+    /// reported only with a node.
+    recall_unchecked: Mutex<Option<String>>,
 }
 
 impl WalkState {
-    /// Problems that belong to the walk and not to one entry, each returned once: here the
-    /// switch to SACL-less reads.
+    /// Problems to report even if the entry just stat'ed is dropped, each returned once: the
+    /// switch to SACL-less reads, and a root's recall attribute that was not looked up.
     pub fn take_notes(&self) -> Vec<MetadataNote> {
         let dropped = self.unreported.swap(false, Ordering::Relaxed);
+        let unchecked = self
+            .recall_unchecked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         dropped
             .then_some(MetadataNote::SaclDropped)
             .into_iter()
+            .chain(unchecked.map(MetadataNote::RecallUnchecked))
             .collect()
     }
 }
@@ -902,36 +914,77 @@ pub fn pin_at(
     Ok((st.kind == Kind::Dir).then_some((Pinned(f), st)))
 }
 
-/// The enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for a path's final component, read
-/// from its parent's listing. False where there is no parent entry (a volume root) or the
-/// lookup fails: the hint only ever vetoes, so a missing one reads as no veto.
-fn enumerated_recall(path: &Path) -> bool {
-    if path.parent().is_none() {
-        return false;
+/// The enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for a path's final component, asked of
+/// the directory that lists it. False for the root of a volume, which none lists (so for every
+/// crossed mount's target).
+///
+/// The directory is opened with backup intent, so one that denies listing can still be asked
+/// under SeBackupPrivilege, which `FindFirstFileW` does not promise. Links are followed: a live
+/// root may be reached through a junction. If the directory is itself only partly present, the
+/// query can make its provider fetch entries, as opening the root by name can. No-recall is no
+/// documented guarantee against that.
+fn enumerated_recall(path: &Path) -> io::Result<bool> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let Some((dir, name)) = dirinfo::listed_in(&wide) else {
+        return Ok(false);
+    };
+    let dir = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | SYNCHRONIZE)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
+        .open(PathBuf::from(OsString::from_wide(dir)))?;
+    let mut name = name.to_vec();
+    let name_bytes = u16::try_from(size_of_val(name.as_slice()))
+        .map_err(|_| io::Error::other("name too long"))?;
+    // Matched as Win32 matches names: any case, and a short name too. A configured root holds
+    // no wildcard (`hodd_vss::path::parse`).
+    let name = UNICODE_STRING {
+        Length: name_bytes,
+        MaximumLength: name_bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    // u64 elements: FILE_FULL_DIR_INFO needs 8-byte alignment.
+    let mut buf = [0u64; ENTRY_BUFFER_WORDS];
+    let size = u32::try_from(size_of_val(&buf)).map_err(io::Error::other)?;
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is live and synchronous, `buf` is writable for `size` bytes and
+    // aligned, and `name` and the units it points to outlive the call.
+    let status = unsafe {
+        NtQueryDirectoryFile(
+            dir.as_raw_handle(),
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null(),
+            &raw mut iosb,
+            buf.as_mut_ptr().cast::<c_void>(),
+            size,
+            FileFullDirectoryInformation,
+            1,
+            &raw const name,
+            1,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(nt_error("NtQueryDirectoryFile", status));
     }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    // FindFirstFileW rejects a trailing separator.
-    while wide.len() > 1
-        && matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/'))
-    {
-        _ = wide.pop();
-    }
-    wide.push(0);
-    let mut data = WIN32_FIND_DATAW::default();
-    // SAFETY: `wide` is NUL-terminated and `data` is writable for the duration of the call.
-    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-    if handle == INVALID_HANDLE_VALUE {
-        return false;
-    }
-    // SAFETY: the successful search returned a live handle owned by this call.
-    unsafe { FindClose(handle) };
-    data.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+    // SAFETY: plain bytes view of the initialised u64 buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
+    let attributes = bytes
+        .get(..iosb.Information)
+        .and_then(dirinfo::parse_entries)
+        .and_then(|entries| entries.first().map(|(_, attributes)| *attributes))
+        .ok_or_else(|| io::Error::other("malformed directory information"))?;
+    Ok(attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0)
 }
 
 /// Check the mapped shadow path from the volume down before any lookup of the leaf.
 /// Each no-follow open checks one more component. The VSS volume is read-only, so a
 /// checked ancestor cannot be replaced between this check and the leaf open. The probe is the
 /// one the requester verified the root with, so what it was told to refuse does not get here.
+///
+/// The enumeration's recall attribute is not looked up for these directories, nor for those
+/// recorded above a root ([`pin_at`]): they are passed through or recorded, never listed as
+/// part of the backup, and the lookup would itself query the directory above each.
 fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
     use hodd_vss::path::{Ancestor, ShadowPath, classify_shadow_path};
 
@@ -961,15 +1014,30 @@ fn check_shadow_ancestors(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Stats a path (a root, a crossed mount's target), with the recall hint from its parent's
-/// enumeration ([`enumerated_recall`]).
+/// Stats a path (a root, a crossed mount's target), with the recall hint from its parent
+/// directory ([`enumerated_recall`]).
+///
+/// The hint only ever vetoes, so a root is not lost over a failed lookup. The failure is
+/// recorded on `policy` where a veto would have kept the entry from being read. An entry that
+/// is refused anyway, or whose stat fails, has its own error.
 pub fn stat(path: &Path, policy: &WalkState) -> io::Result<Stat> {
     check_shadow_ancestors(path)?;
-    stat_full(
+    // Before the entry is opened: opening it can change what its provider reports.
+    let recall = enumerated_recall(path);
+    let st = stat_full(
         &|access| path_open(path, access, FILE_FLAG_OPEN_NO_RECALL),
-        enumerated_recall(path),
+        matches!(recall, Ok(true)),
         policy,
-    )
+    )?;
+    if let Err(e) = recall
+        && matches!(st.kind, Kind::Dir | Kind::File | Kind::FilterFile(_))
+    {
+        *policy
+            .recall_unchecked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+    }
+    Ok(st)
 }
 
 /// Stats the child `name` of `parent`; `recall_on_open` is its enumeration's hint.
@@ -1268,6 +1336,58 @@ mod tests {
             assert_eq!(descriptor::dacl_marks(sd), Some(expected), "{path:?}");
             assert!(st.notes.is_empty(), "{path:?}: {:?}", st.notes);
         }
+        Ok(())
+    }
+
+    /// The lookup finds a root's entry by its long and its differently cased name, also through
+    /// a parent spelled with links, and asks nothing for a volume root. A failure is an error.
+    #[test]
+    fn recall_lookup_finds_the_entry_in_its_parent() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let verbatim = |path: &Path| {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            hodd_vss::path::verbatim_disk_path(&wide)
+                .map(|wide| PathBuf::from(OsString::from_wide(&wide)))
+                .ok_or_else(|| anyhow::anyhow!("{path:?} is not drive-absolute"))
+        };
+        let target = fixture.path().join("target");
+        std::fs::create_dir(&target)?;
+        let long = "n".repeat(255);
+        std::fs::write(target.join("File"), b"")?;
+        std::fs::write(verbatim(&target.join(&long))?, b"")?;
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j", "junction", "target"])
+            .current_dir(fixture.path())
+            .output()?;
+        anyhow::ensure!(output.status.success(), "mklink /j failed: {output:?}");
+        for path in [
+            target.clone(),
+            target.join("fILE"),
+            target.join(&long),
+            fixture.path().join("junction").join("File"),
+        ] {
+            let path = verbatim(&path)?;
+            assert!(!enumerated_recall(&path)?, "{path:?}");
+            let policy = WalkState::default();
+            _ = stat(&path, &policy)?;
+            assert!(
+                !policy
+                    .take_notes()
+                    .iter()
+                    .any(|note| matches!(note, MetadataNote::RecallUnchecked(_))),
+                "{path:?}"
+            );
+        }
+        for missing in ["missing", r"missing\below"] {
+            let path = verbatim(&target.join(missing))?;
+            assert!(enumerated_recall(&path).is_err(), "{path:?}");
+        }
+        // No such device: an attempted lookup would fail.
+        let device = format!(
+            r"{}HarddiskVolumeShadowCopy4294967295\",
+            hodd_vss::path::SHADOW_DEVICE_NAMESPACE
+        );
+        assert!(!enumerated_recall(Path::new(&device))?);
         Ok(())
     }
 

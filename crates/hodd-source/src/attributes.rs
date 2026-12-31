@@ -80,6 +80,9 @@ pub enum MetadataNote {
     ZoneIdentifier(String),
     /// The entry may have alternate data streams, but they could not all be listed.
     StreamsUnchecked(String),
+    /// The recall attribute that only the parent's listing shows could not be looked up for
+    /// this backup root, and why.
+    RecallUnchecked(String),
 }
 
 /// One Linux extended attribute or Windows EA as the system returned it.
