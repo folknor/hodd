@@ -404,9 +404,11 @@ mod tests {
                 anyhow::bail!("accepted {markers:?}");
             };
             assert_eq!(err.kind(), ErrorKind::Internal);
+            // Display includes the backtrace from each error's own capture site.
             assert_eq!(
-                err.to_string(),
-                Box::<RusticError>::from(expected).to_string()
+                err.display_log(),
+                Box::<RusticError>::from(expected).display_log(),
+                "{markers:?}"
             );
         }
         Ok(())
