@@ -18,6 +18,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
 impl LiveSet for Session<'_> {
     fn complete(self, deadline: Instant) -> Completion {
+        // BackupComplete may use the entire wait budget. Even on success,
+        // the writer status gather then reports Unavailable.
         Session::complete(self, &Budget::until(deadline))
     }
 
