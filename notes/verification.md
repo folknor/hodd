@@ -52,12 +52,10 @@ Check on Server 2019 that `C:\Windows\System32\GroupPolicyUsers` no longer warns
 
 (spar work on security descriptors)
 
-## VER-232 - The shared script modules still need a Windows rerun and SQL coverage
+## VER-232 - The full server smoke has not run with the shared script modules
 
-Run 52997991110 passed the VSS, e2e, cache and lifecycle checks and the fixture-only server smoke with the
-shared modules. `test-windows-scripts.ps1` reached PASS but left the expected child failure as the step's exit
-code. Verify the explicit success exit in Actions. The SQL job was skipped, so `windows-sql.ps1` still needs a
-run with the modules. The smoke beyond `-FixtureOnly` needs a server. (swarm work on the script modules)
+Windows runs 52997991110 and 53008478673 passed every other script that uses the shared modules, the SQL job
+included. The smoke ran only with `-FixtureOnly`; the rest of it needs a server. (swarm work on the script modules)
 
 ## VER-233 - Lifecycle case cleanup can kill an unrelated process
 
