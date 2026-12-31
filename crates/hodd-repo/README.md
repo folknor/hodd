@@ -142,7 +142,8 @@ in this directory, copied from upstream). hodd's changes are under the same term
   makes a retry succeed, a conflicting occupant returns FILE_EXISTS. On hodd's
   REST backend a failed `write_bytes` also succeeds if the file reads back identical,
   unless the server reported a failure of its own, and different bytes are an error
-  without that code.
+  without that code. Only a 200 confirms a write there. Any other reply that is not an
+  error status, such as a 202, fails it without a retry or a read-back.
 - Keys, nonces, salts, random IDs and Rabin polynomials draw from the OS CSPRNG
   through `getrandom`. Entropy failures are returned to the caller. Rabin polynomial
   selection follows restic's degree-53 irreducibility rule.
@@ -174,6 +175,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   Golden chunk fixtures pin those boundaries.
 - The Rabin iterator constructs the rolling hash from the same window definition used
   for validation and prefill. The window stays at 64 bytes for existing chunk boundaries.
+- `ChunkerParams::for_backup` makes the one `DataChunker` of a backup, which owns the Rabin
+  tables of the repository polynomial and lends them to every file. Upstream builds them
+  again for each file, which takes longer than chunking a small file.
 - Pack and chunk sizes use the typed binary units in `src/units.rs`. Keep binary unit
   definitions there and import the constant matching the byte count's integer type.
 - Fixed limits live beside the code that enforces them, not in a crate-wide limits or
@@ -468,7 +472,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   a separate argument, so the two cannot differ.
 - The index entry of an uncompressed blob omits `uncompressed_length`, as restic's does.
   Upstream writes `null`, which restic's development index decoder refuses. A missing,
-  `null` or zero value reads as uncompressed.
+  `null` or zero value reads as uncompressed. A private flat record in `indexfile.rs` states
+  the fields of a blob entry, where upstream flattens `BlobLocation` into it: serde buffers a
+  flattened record, which slowed index parsing. Hexadecimal IDs decode through a lookup
+  table, which also sped up parsing an index, with an ID for every blob.
 - `BlobLocation` ordering compares offset, stored length and uncompressed length, matching
   equality.
 - `PackSizer` computes target sizes with saturating `u64` arithmetic, capped before

@@ -422,13 +422,21 @@ impl Reply {
         Ok(self)
     }
 
-    /// Whether the server did what a write asked: only a 2xx says so. A redirect that was
-    /// not followed stored nothing.
+    /// Whether the server did what a write asked. Only a 200 says so: rest-server answers
+    /// every completed write with it, and stock restic accepts nothing else. A 202 says that
+    /// the write is still to be done, and may never be. A 201 or 204 cannot come from
+    /// rest-server, and a redirect that was not followed stored nothing.
     fn acknowledged(&self) -> Result<(), RequestError> {
-        if self.status().is_success() {
+        let status = self.status();
+        if status == StatusCode::OK {
             Ok(())
-        } else {
+        } else if status.is_client_error() || status.is_server_error() {
             Err(self.status_error())
+        } else {
+            Err(RequestError::new(
+                &self.url,
+                Failure::Unacknowledged(status),
+            ))
         }
     }
 }
@@ -672,7 +680,10 @@ struct RequestError {
 
 #[derive(Debug)]
 enum Failure {
+    /// A 4xx or 5xx.
     Status(StatusCode),
+    /// A reply to a write that neither refuses nor confirms it: see [`Reply::acknowledged`].
+    Unacknowledged(StatusCode),
     Transport(ureq::Error),
     TooManyRedirects,
     InvalidUrl,
@@ -691,7 +702,7 @@ impl RequestError {
 
     fn status(&self) -> Option<StatusCode> {
         match self.failure {
-            Failure::Status(status) => Some(status),
+            Failure::Status(status) | Failure::Unacknowledged(status) => Some(status),
             _ => None,
         }
     }
@@ -701,6 +712,10 @@ impl RequestError {
         match &self.failure {
             // A server can supply its own reason phrase; this is the status code's.
             Failure::Status(status) => format!("HTTP {status}"),
+            Failure::Unacknowledged(status) => format!(
+                "HTTP {status}, which unlike 200 OK does not confirm the write (it may still \
+                 have taken effect)"
+            ),
             Failure::Transport(err) => {
                 let mut text = err.to_string();
                 let mut source = std::error::Error::source(err);
@@ -796,7 +811,10 @@ impl Transient for RequestError {
             // sees the reply. A bad header is a permanent refusal either way.
             Failure::Transport(ureq::Error::Protocol(ureq_proto::Error::BadHeader(_))) => true,
             Failure::Transport(_) => false,
-            Failure::TooManyRedirects | Failure::InvalidUrl | Failure::Abandoned => true,
+            Failure::Unacknowledged(_)
+            | Failure::TooManyRedirects
+            | Failure::InvalidUrl
+            | Failure::Abandoned => true,
         }
     }
 
@@ -809,8 +827,7 @@ fn permanent_status(status: StatusCode) -> bool {
     match status {
         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => false,
         StatusCode::INSUFFICIENT_STORAGE => true,
-        // A redirect is an error only for a write that does not follow it.
-        _ => status.is_client_error() || status.is_redirection(),
+        _ => status.is_client_error(),
     }
 }
 
@@ -1595,7 +1612,9 @@ impl RestBackend {
 
     /// POSTs the file (retried like every write) and decides from what the attempts said:
     ///
-    /// * A redirect that is not followed: not acknowledged, an error.
+    /// * A reply that is neither a 200 nor an error, such as a 202 or a redirect that is not
+    ///   followed: not acknowledged, an error. It is not retried or read back: whatever
+    ///   queued the upload could serve matching bytes and still lose them.
     /// * Acknowledged: done for [`Publication::Bytes`], and for the config, which
     ///   rest-server creates exclusively. Other files of [`Publication::New`] are read back,
     ///   since a server may acknowledge an upload whose name is already taken; only
@@ -1610,7 +1629,7 @@ impl RestBackend {
     ///   error stands, since a readback would ignore the same limit.
     /// * Otherwise (lost replies, then 403 or no answer): the stored bytes decide. Over
     ///   REST this proves the file is visible; whether the server synced it after a lost
-    ///   reply cannot be asked.
+    ///   reply, or a proxy that queues uploads has passed it on, cannot be asked.
     fn publish(
         &self,
         tpe: FileType,
@@ -1654,7 +1673,7 @@ impl RestBackend {
                 }
             };
         };
-        let redirected = failure.status().is_some_and(|s| s.is_redirection());
+        let unacknowledged = matches!(failure.failure, Failure::Unacknowledged(_));
         let stopped = failure.retry_after.is_some_and(|wait| !wait.is_zero())
             || crate::interrupt::requested()
             || self.endpoint.budget.as_ref().is_some_and(Budget::exhausted);
@@ -1670,7 +1689,7 @@ impl RestBackend {
                 .attach_context("published_id", id.to_hex().to_string())
                 .attach_context("published_status", status.to_string()));
         }
-        if redirected || stopped {
+        if unacknowledged || stopped {
             return Err(err);
         }
         match self.read_back(tpe, id, &url, content, redirects) {
@@ -2832,6 +2851,55 @@ mod tests {
                     connection: close\r\n\r\n";
         let err = bytes(vec![("post", Some(busy.into()))], 0)?;
         assert!(unwrap_error(err).display_log().contains("120s"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_200_acknowledges_a_write() -> anyhow::Result<()> {
+        for status in [
+            "201 Created",
+            "202 Accepted",
+            "204 No Content",
+            "206 Partial Content",
+            "302 Found",
+        ] {
+            // One request each: neither retried nor read back.
+            for publication in [Publication::Bytes, Publication::New] {
+                let script = vec![("post", Some(response(status, "")))];
+                let err = unwrap_error(upload(publication, script, 2)?);
+                assert!(err.display_log().contains(status), "{err}");
+            }
+            let (url, rx) = server(status);
+            let be = RestBackend::new(&RestTarget::new(&url, RestOptions::default())?, None)?
+                .without_backoff();
+            let config = Bytes::from_static(b"abcd");
+            for (written, method) in [
+                (
+                    be.write_new(FileType::Config, &Id::default(), config),
+                    "post ",
+                ),
+                (be.create(), "post "),
+                (be.remove(FileType::Snapshot, &Id::default()), "delete "),
+            ] {
+                let err = unwrap_error(written);
+                assert!(err.display_log().contains(status), "{err}");
+                assert!(rx.try_recv()?[0].starts_with(method), "{status}");
+            }
+            assert_eq!(rx.try_iter().count(), 0, "{status}");
+        }
+
+        for publication in [Publication::Bytes, Publication::New] {
+            // Earlier attempts do not make the last reply an acknowledgement.
+            let accepted = || ("post", Some(response("202 Accepted", "")));
+            let err = unwrap_error(upload(publication, vec![("post", None), accepted()], 2)?);
+            assert!(err.display_log().contains("202 Accepted"), "{err}");
+            let failed = ("post", Some(response("500 Internal Server Error", "")));
+            let err = unwrap_error(upload(publication, vec![failed, accepted()], 2)?);
+            assert_eq!(
+                err.context_value("published_status"),
+                Some("500 Internal Server Error")
+            );
+        }
         Ok(())
     }
 
