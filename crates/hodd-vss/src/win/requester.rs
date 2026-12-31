@@ -131,7 +131,7 @@ fn apply_status(
     warnings: &mut Vec<WriterFinding>,
 ) -> Result<(), Error> {
     let verdict = decide(policy, phase, inventory, &report);
-    if let StatusReport::Collected(list) = report {
+    if let StatusReport::Collected(list) | StatusReport::Incomplete(list, _) = report {
         writers.extend(list);
     }
     warnings.extend(verdict.warnings);
@@ -291,6 +291,9 @@ mod tests {
         });
         let com = ComGuard::init()?;
         let budget = Budget::until(Instant::now() + Duration::from_mins(10));
+        // The portable retry tests assert the exact backoff passed to sleep,
+        // the terminal attempt count and the shared budget. Elapsed time here
+        // would include a teardown and another snapshot, hiding a missed sleep.
         let mut first_failure = None;
         let (session, created) = create(
             &com,
@@ -298,14 +301,13 @@ mod tests {
             &opts,
             budget,
             Some(&mut |attempt| {
-                let Some((id, failed_at)) = first_failure else {
-                    first_failure = Some((attempt.snapshot_ids()[0], Instant::now()));
+                let Some(id) = first_failure else {
+                    first_failure = Some(attempt.snapshot_ids()[0]);
                     return Err(com_err(
                         "injected after snapshot",
                         VSS_E_SNAPSHOT_SET_IN_PROGRESS,
                     ));
                 };
-                assert!(failed_at.elapsed() >= retry::jittered_backoff(0));
                 assert_ne!(attempt.snapshot_ids()[0], id);
                 let error = attempt
                     .snapshot_properties(id, None)
@@ -326,6 +328,10 @@ mod tests {
             );
         };
         assert!(prior.cleanup.is_empty(), "{:?}", prior.cleanup);
+        // The supervisor puts these details in status even though creation succeeded.
+        assert!(created.details().any(|detail| {
+            detail.starts_with("VSS attempt 1 failed and was retried: injected after snapshot")
+        }));
         assert!(matches!(
             prior.kind,
             ErrorKind::Com { op: "injected after snapshot", hr }

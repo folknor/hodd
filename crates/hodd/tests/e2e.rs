@@ -531,7 +531,7 @@ fn rewritten_partial_snapshot_never_reconciles_as_complete() -> Result<()> {
             .rfind(|entry| entry["run_id"] == run_id)
             .context("no entry of the run")
     };
-    let (code, err) = e.hodd(&["backup"])?;
+    let (code, err) = e.hodd(&["backup", "--dry-run"])?;
     assert_eq!(code, 3, "{err}");
     let entry = last(&e)?;
     assert_eq!(entry["state"], "committed", "{entry}");
@@ -562,6 +562,13 @@ fn rewritten_partial_snapshot_never_reconciles_as_complete() -> Result<()> {
         );
         assert!(status["last_success"].is_null(), "{status}");
     }
+
+    // Simulate a close after the later commit but before closing the old run.
+    // Even a dry run can now finish that work without making a fresh commit.
+    e.append_started(run_id)?;
+    assert_eq!(e.hodd(&["backup", "--dry-run"])?.0, 3);
+    assert_eq!(last(&e)?["reconciled"], true);
+    assert!(e.status()?["warnings"].to_string().contains(&closing));
 
     // Looked up again: without the copy nothing in the repository carries the run's tag.
     let run_tag = format!("hodd-run={run_id}");
@@ -1633,6 +1640,12 @@ fn a_clean_vss_release_still_reports_an_unavailable_writer_status() -> Result<()
     let s = e.status()?;
     assert_eq!(s["vss_release"], "completed", "{s}");
     assert_eq!(s["cleanup"], "ok", "{s}");
+    assert!(
+        s["warnings"]
+            .to_string()
+            .contains("VSS attempt 1 failed and was retried: StartSnapshotSet failed"),
+        "{s}"
+    );
     assert!(
         s["warnings"]
             .to_string()

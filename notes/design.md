@@ -5,9 +5,6 @@ source, vss, binary-control, binary-reporting, windows-scripts), one Opus hunter
 what in each scope is in the wrong shape or in the wrong place. Hunt reports are work
 documents: an entry may be wrong, and the work pass judges before acting. The raw reports are
 in git history as `notes/hunt-design-<scope>.md`, removed in the commit that filed this.
-Findings that describe the same mechanism as an entry in `bugs-defect.md`, `bugs.md`,
-`hygiene.md`, `hygiene-policy.md` or `hygiene-values.md` are recorded there as addenda;
-concrete defects the hunters demonstrated are filed in `bugs-defect.md`.
 
 ```
 1. An entry is removed entirely when completely resolved. No historical record
@@ -181,8 +178,7 @@ Whether a failure means "bad bytes" or "could not fetch" is therefore decided by
 layer remembered `.attach_error_code(...)`. `undecodable_file` re-wraps decrypt errors to add
 C009, and the cache's `with_cached_failure` re-wraps errors and keeps the code only because it
 appends rather than replaces. The `error.rs` module doc prescribes local error types for `pub(crate)`
-functions and nothing in the crate follows it (the stale doc itself is also recorded with the
-stale-doctrine entry in `hygiene.md`).
+functions and nothing in the crate follows it.
 
 Right shape. At the storage layer, return a typed outcome, for example `enum FileReadError {
 Fetch(RusticError), TooLarge{..}, IdMismatch{..}, Undecodable{..} }`; listing and key search
@@ -207,8 +203,7 @@ mapping function. (repo-storage)
   binary's extension point, the binary can carry its own warning channel, or the variant can be
   generic ("transport retry").
 
-Reach: small each; most of it falls out of DES-001. (The fourth item in the hunter's list, the
-public `MasterKey` name clash, is recorded with the master-key entry in `hygiene.md`.)
+Reach: small each; most of it falls out of DES-001.
 (repo-storage)
 
 ## DES-008 - commands/ in hodd-repo is a CLI-shaped remnant
@@ -218,8 +213,7 @@ for any `S` only to reach `repo.be` and `repo.name`. `key.rs` is one function (`
 a one-field `KeyOptions`. Key-file creation and search (`keyfile.rs::find_key`,
 `read_key_file`, `key_file`) together with init's resume logic are one concern, "the key
 directory and the config singleton", and belong in one `repository/keys.rs` module beside
-`open`. (The hunter's note that `KeyFile::generate` writes `created: None` and `username: None`
-is recorded with the small one-offs entry in `hygiene.md`.) (repo-storage)
+`open`. (repo-storage)
 
 ## DES-009 - One backup has four thread lifetimes and three stop mechanisms
 
@@ -307,21 +301,6 @@ reading and writing tree blobs during a backup, and returns the unrepaired set. 
 only walks trees, `TreeArchiver` only assembles them, and `blob/tree.rs` goes back to being the
 tree format (serialize, deserialize, sort order). The repair must keep following from the order
 of the walk alone, without a map shared between the threads. (repo-pipeline)
-
-## DES-013 - The marked-pack read path is a rustic-prune remnant
-
-`packs_to_delete`/`packs_to_recover` are a rustic index extension; stock restic never writes
-them, and hodd leaves prune to stock restic. So `MarkedTrees`, `IndexCollector::extend_marked`,
-`ReadIndex::get_marked_trees`, the second `read_first` in `parent_from_backend`,
-`LiveRead::Failed { marked }`, and `LiveReadFailure::marked` with its use in
-`ListedTrees::fail` exist to serve a repository a rustic prune touched, which is outside
-what hodd is (one repository per server, pruned by restic). The hodd-repo README bullet on tree
-blobs of marked packs presents this as a feature; the hunter reads the document as recording a
-carry-over that should be cut, along with the
-`skipped_tree_without_retained_bytes_is_written_from_marked_bytes` test. Keeping the index files'
-fields for parsing (and for unreferenced-pack cache eviction) is fine; holding their trees in
-memory and reading from them is not. Reach: `index.rs`, `binarysorted.rs`, `blob/tree.rs`,
-`parent.rs`, `listed_trees.rs`, `tree_archiver.rs`, `parallelism/budget.rs`. (repo-pipeline)
 
 ## DES-014 - SnapshotSummary is assembled by six hands
 
@@ -556,8 +535,7 @@ project says it does not honour; the callers (`journal.rs`, `supervisor.rs`, `co
 `cli.rs`, hodd-source) could depend on `jiff` directly at the pinned workspace version. Right
 shape: rewrite the crate doc for what hodd-repo is (init, open, archive, exact snapshot read,
 the listing hodd's status command uses), drop the serde claim, remove the feature-gated modules
-from the public surface (DES-020 and the instrumentation and hodd-bench entries in
-`hygiene.md`), and drop the `jiff` re-export for a workspace dependency. The code is fine; the
+from the public surface (DES-020), and drop the `jiff` re-export for a workspace dependency. The code is fine; the
 doc is stale. (repo-verify)
 
 ## DES-026 - The verifier's Reader::drop turns a missing first read into a gate timeout
@@ -920,9 +898,7 @@ the release state exists only when a set did. Times are `jiff::Timestamp` (serde
 ids `RunId`/`Id`. `LastSuccess` carries a required snapshot id. Preserve the existing status and journal formats across upgrades. The reporting hunter calls it a
 medium-sized rewrite that removes a class of bugs instead of guarding against them. Reach:
 `exit.rs`, `status.rs`, `journal.rs`, the supervisor's state fields and
-`publish`/`publish_status`, `report::status`, and the e2e assertions on `status.json`. (The
-`Exit::Interrupted` to `Outcome::Failed` mapping, which the two hunts read differently, is
-recorded with the exit-code entry in `hygiene.md`.) (binary-control, binary-reporting)
+`publish`/`publish_status`, `report::status`, and the e2e assertions on `status.json`. (binary-control, binary-reporting)
 
 ## DES-048 - run_worker mixes transport and supervision, and the transcript is scattered
 
@@ -966,8 +942,7 @@ beside `protocol.rs`. (binary-control)
   lineage, not the supervisor-worker wire; `config.rs` imports them from `protocol` to validate
   user tags. They belong in a lineage module (DES-050).
 
-(The hunter's further bullet on the double version gate is with the version-string entry in
-`hygiene.md`; its compatibility leftovers are gone.) (binary-control)
+(binary-control)
 
 ## DES-050 - Lineage and run-history semantics live in the supervisor, not the journal
 
@@ -1086,8 +1061,7 @@ outcome and truncates on the typed value (`st.errors.truncate(..)`, `st.warnings
 before serializing compactly; `status::write` returns `()`; `publish_status` builds the final
 `Status` (adjusted for a write failure), writes the file, then emits the event from the same
 value. The "truncation does not redact" note at the top of `status.rs` belongs to the event log.
-Reach: `eventlog.rs`, `status::write`'s signature, the end of `publish_status`; small. (The
-truncation-order and overflow-notice defects are in `bugs-defect.md` and `bugs.md`.)
+Reach: `eventlog.rs`, `status::write`'s signature, the end of `publish_status`; small.
 (binary-reporting)
 
 ## DES-055 - The repository existence probe is a separate client stack, and repository glue picks exit codes
@@ -1117,8 +1091,7 @@ probe(&self) -> Probe` on hodd's own backend enum, or a `ReadBackend` extension)
 `OpenError { Missing, Denied(u16), WrongPassword, Other(..) }`, and the supervisor and commands
 map it to `Exit` in one place (an `impl From<&OpenError> for Exit` in `exit.rs`). Probe then open
 becomes `Repo::connect(..) -> Backends`, `backends.probe()`, then `Repository::open(backends)`.
-Reach: `rest.rs` (`probe_config` folds into `RestBackend`), `repo.rs`, the supervisor preflight;
-pairs with the repository-location entry in `hygiene.md`. (binary-reporting, binary-control)
+Reach: `rest.rs` (`probe_config` folds into `RestBackend`), `repo.rs`, the supervisor preflight. (binary-reporting, binary-control)
 
 ## DES-056 - rest.rs is a repository backend living in the binary, and it reads the binary's global interrupt flag
 
@@ -1180,8 +1153,7 @@ Reach: small. (binary-reporting)
   directory, or two configs may not share a status directory), the lock, the temp sweep's
   lock-based safety argument and the corresponding layout restriction could all go.
 
-(The hunter's `WriterStatus` and logging notes are recorded with the VSS-strings and log entries
-in `hygiene.md`.) (binary-reporting)
+(binary-reporting)
 
 ## DES-059 - Scheduling is owned by a PowerShell script while the binary owns every fact it needs
 
@@ -1258,8 +1230,7 @@ the stage) is admitted, backed up as absent, and found missing only after the sn
 committed, although the supervisor has the compiled rules and could refuse before VSS.
 `Artifact.path` is a `String` whose meaning (original Windows path, to be mapped into a snapshot
 path by `node_from_path`'s component handling) is implicit. (The manifest is now strictly
-`{run_id, files: [{path, size}]}`, unknown fields refused; the Windows-to-restic path mapping
-re-derived in the scripts is with the PowerShell entry in `hygiene.md`.)
+`{run_id, files: [{path, size}]}`, unknown fields refused.)
 
 Right shape. At manifest read, after the archive key is resolved (refusing reparse points on the
 way is not done yet: a link below the root resolves through and fails only at the tree check),
@@ -1301,8 +1272,7 @@ credentials as this account, touch the cache) is incidental to its name, so a cl
 snapshot list into the cache and prints a one-line verdict (key id, snapshot count), used by the
 cache tests and CheckSystem. Whether `snapshots` then stays is a separate call: the README and the
 brief disagree, and the hunter thinks the brief is right that listing is restic's. Reach:
-`cli.rs`, `commands.rs`, `server-smoke.ps1`, `windows-cache.ps1`, README. (The cache-without-lock
-defect of the same command is in `bugs.md`.) (windows-scripts)
+`cli.rs`, `commands.rs`, `server-smoke.ps1`, `windows-cache.ps1`, README. (windows-scripts)
 
 ## DES-064 - server-smoke.ps1's default run is computed, not declared
 

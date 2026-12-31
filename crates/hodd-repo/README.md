@@ -333,7 +333,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   reads and unchecked ranges bypass the cache, and removal evicts any eligible copy.
 - Local and cached range reads share the same bounds check. The decrypt backend takes
   its compression and write-verification settings from the repository config at
-  construction. Opening the config decrypts it directly with the key.
+  construction. `extra_verify` checks prepared bytes before upload. Even a successful
+  `write_new` can rest on a server acknowledgement if read-back failed. Neither
+  establishes that a replacement can be read from storage. Opening the config decrypts it directly with the key.
 - The local backend and the cache list strictly (`backend::layout::RepoLayout::list`): a type
   folder that is missing lists empty, but one that cannot be read, a shard that is not a
   directory, a file in the wrong shard, or a size that cannot be read or does not fit `u32`
@@ -357,7 +359,13 @@ in this directory, copied from upstream). hodd's changes are under the same term
   temporary file's own handle in `durable`, which NTFS documents as
   flushed before returning. Windows documents no directory flush, so there nothing makes a
   newly created directory durable, nor the entry of an identical file another writer
-  published that a no-replace write accepts (open limitations; not yet run on Windows).
+  published that a no-replace write accepts. Windows tests exercise NTFS file visibility,
+  including a destination beyond MAX_PATH. They do not simulate power loss or
+  establish crash durability for mapped drives or shares.
+  `LocalBackend::remove` unlinks without a directory sync. A released lock can return
+  after a crash, so removal has no durability guarantee.
+  Matching parent files relies on the source serving the same logical bytes
+  across transparent compression and deduplication changes.
   The cache does not sync directories: a lost cache file is fetched again.
   The crate denies unsafe code by default, with scoped allowances for platform calls
   in `durable`, cache cleanup in `backend::layout` and the Windows opens relative to a
@@ -653,3 +661,5 @@ in this directory, copied from upstream). hodd's changes are under the same term
   raw 32-byte IDs. The crate locates blobs through the index.
 - The snapshot summary test checks that zero unrepaired tree counts are omitted
   and default to zero when read back.
+- The Windows node tests round-trip the raw nodes of a stock restic tree captured
+  on Server 2022, alongside a transcribed fixture with non-UTC timestamps.

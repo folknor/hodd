@@ -70,6 +70,10 @@ impl RepoLayout {
         self.file_dir(root, tpe, id).join(self.filename(tpe, id))
     }
 
+    /// Lookup inventory for readers and the cache. A missing directory counts as
+    /// empty, so a destructive operation must require the directories in the very
+    /// listing it acts on. A damage survey also needs its own walk to report stray
+    /// names and continue past malformed entries (see `list_files`).
     pub(crate) fn list(
         self,
         root: &Path,

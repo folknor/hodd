@@ -180,39 +180,41 @@ pub(crate) fn decide(
             v.warnings.push(f);
         }
     };
-    let list = match statuses {
-        StatusReport::Collected(list) => list,
-        StatusReport::NotCollected | StatusReport::Unavailable(_) => {
-            let error = match statuses {
-                StatusReport::Unavailable(e) => e.to_string(),
-                _ => "not collected".into(),
-            };
-            let f = WriterFinding::StatusUnavailable {
+    if let StatusReport::Collected(list) = statuses {
+        for id in inventory {
+            if !list
+                .iter()
+                .any(|s| s.identity.instance_id == id.instance_id)
+            {
+                let required = required_ids.contains(&id.instance_id);
+                push(
+                    &mut v,
+                    required,
+                    WriterFinding::MissingInstance {
+                        identity: id.clone(),
+                        phase,
+                    },
+                );
+            }
+        }
+    } else {
+        // A prefix can establish failure, never health. Keep the same policy
+        // and consistency flags as a gather that returned no rows.
+        let error = match statuses {
+            StatusReport::Unavailable(e) | StatusReport::Incomplete(_, e) => e.to_string(),
+            _ => "not collected".into(),
+        };
+        push(
+            &mut v,
+            !required_ids.is_empty(),
+            WriterFinding::StatusUnavailable {
                 phase,
                 error,
                 instances: inventory.iter().map(|id| id.instance_id).collect(),
-            };
-            push(&mut v, !required_ids.is_empty(), f);
-            return v;
-        }
-    };
-    for id in inventory {
-        if !list
-            .iter()
-            .any(|s| s.identity.instance_id == id.instance_id)
-        {
-            let required = required_ids.contains(&id.instance_id);
-            push(
-                &mut v,
-                required,
-                WriterFinding::MissingInstance {
-                    identity: id.clone(),
-                    phase,
-                },
-            );
-        }
+            },
+        );
     }
-    for s in list {
+    for s in statuses.rows() {
         if !healthy(s) {
             let required = required_ids.contains(&s.identity.instance_id);
             push(&mut v, required, WriterFinding::Failed(s.clone()));
@@ -279,7 +281,9 @@ mod tests {
         assert_eq!(decide(&p, Phase::Prepare, &inv, &r).fatal.len(), 1);
     }
 
-    /// Either the state or the failure code is enough.
+    /// Either the state or the failure code is enough. Inject both reports here.
+    /// Forcing a real installed writer to fail could disrupt other requesters,
+    /// and such a failure need not exercise both forms of the report.
     #[test]
     fn failed_after_backup_complete() {
         let a = ident(1, 10, "A");
@@ -382,6 +386,35 @@ mod tests {
         assert!(warn.fatal.is_empty());
         assert_eq!(warn.warnings.len(), 1);
         assert_eq!(warned_instances(&warn.warnings), vec![g(1)]);
+    }
+
+    #[test]
+    fn failed_row_before_an_incomplete_gather() {
+        let inventory = [ident(1, 10, "A"), ident(2, 20, "B")];
+        for phase in [Phase::Prepare, Phase::Snapshot] {
+            let row = status(&inventory[0], phase, WriterState::Stable, 1);
+            let report = StatusReport::Incomplete(vec![row.clone()], ErrorKind::NoRoots.into());
+            for others in [OtherWriters::Warn, OtherWriters::Fail] {
+                let v = decide(&policy(vec![], others), phase, &inventory, &report);
+                let findings = if others == OtherWriters::Fail {
+                    assert!(v.warnings.is_empty());
+                    v.fatal
+                } else {
+                    assert!(v.fatal.is_empty());
+                    v.warnings
+                };
+                assert!(matches!(findings.as_slice(), [
+                    WriterFinding::StatusUnavailable { .. }, WriterFinding::Failed(s)
+                ] if *s == row));
+            }
+            let required = policy(vec![WriterSelector::Name("B".into())], OtherWriters::Warn);
+            let v = decide(&required, phase, &inventory, &report);
+            assert!(matches!(
+                v.fatal.as_slice(),
+                [WriterFinding::StatusUnavailable { .. }]
+            ));
+            assert_eq!(v.warnings, [WriterFinding::Failed(row)]);
+        }
     }
 
     #[test]

@@ -142,6 +142,20 @@ vssadmin list writers
 vssadmin list shadows
 ```
 
+### Cloud folders
+
+- [ ] On each provider in use, compare the restored bytes of a downloaded file
+  with its original, both live and through a shadow. Include a root below a
+  cloud folder. Check `vss` in the status so fallback cannot pass for a shadow.
+  Check the provider's activity during discovery as well as during the walk.
+  Looking up a root or a mount can fetch directory entries.
+- [ ] A recall attribute on a child directory skips its whole subtree. Use a
+  disposable partly populated folder with a local file and an online-only
+  sibling to check the warning and the empty directory in the restore.
+  A partly present root itself is an error. Keep the full path and tree
+  locally available, rerun the backup and compare the restore before relying
+  on it. An exit code alone cannot establish provider behavior.
+
 ### Optional fixture-only restore
 
 If you have **another initialized test repository**, run this single command
@@ -272,6 +286,16 @@ Get-Acl -LiteralPath "$dest\D\Shares\example.txt" | Format-List
 - [ ] Match hashes, owner, group and permissions against the recorded
   originals. Open representative files. Check writers and shadows
   again. Investigate any new VSS or Volsnap errors and leftover shadows.
+- [ ] Compare inherited and explicit permissions, protection and audit
+  entries on representative folders with older ACLs. On Server 2019,
+  include `C:\Windows\System32\GroupPolicyUsers` if the backup covers it.
+  Compare `Get-Acl -Audit` before backup and after restore into a restricted
+  directory with different inherited permissions. Review the run log for
+  inheritance warnings even when the command succeeds.
+- [ ] Where a volume is mounted in a folder, compare a file inside the
+  mount with the original on the child volume. A listed folder alone can
+  be a link. Check each hop of nested mounts. Keep drive assignments and
+  mounts stable from discovery until the snapshot is taken.
 
 ## 6. Decide and close out
 

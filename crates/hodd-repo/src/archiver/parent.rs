@@ -247,6 +247,9 @@ impl Parent {
 
     /// Whether the parent node named `name` matches `node` (type, size, mtime,
     /// device id, ctime, and inode unless either side records inode 0).
+    /// A transparent Windows filter may change the storage class without changing
+    /// any of these fields. The source promises logical bytes for either class,
+    /// so that alone does not invalidate a match.
     /// Both timestamp comparisons require equal values or absence on both sides.
     /// A one-sided gap forces a reread. Matching two missing timestamps allows
     /// incremental backups when the source consistently cannot supply one.

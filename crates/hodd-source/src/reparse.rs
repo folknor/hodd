@@ -111,7 +111,13 @@ impl std::fmt::Display for EntryClass {
 /// directory whose bytes are in its own stream, read from the no-follow handle. An open that
 /// follows the tag would fail on a volume where the cloud filter is not attached. The pinned
 /// and unpinned attributes state what the user wants kept, not what is there, and are not
-/// consulted. Unproven until run on Windows.
+/// consulted. Verify the provider on the target host, including through VSS.
+///
+/// A partly populated directory can contain local, even unsynced, children.
+/// Do not probe for them. The [on-disk-only query flag](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex)
+/// asks a filter to pass a directory query through. It cannot prevent recall on the directory open
+/// before that query, or establish that all children were enumerated. Keep
+/// the directory marked uncaptured and warn about the entire subtree.
 ///
 /// `attributes` come from the entry's handle, where `0x40000` means `FILE_ATTRIBUTE_EA` and
 /// is ignored. `recall_on_open` is the enumeration's `FILE_ATTRIBUTE_RECALL_ON_OPEN` for the

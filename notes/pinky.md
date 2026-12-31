@@ -26,8 +26,8 @@ in this file has landed.
 **Sources.** All in `notes/replace-restic/`: "restore", "check", "prune" and "server" are the
 `research-*.md` reports, "contract" is `contract.md`, and a number after the name is the section. Where
 the contract differs from the prune or server report, the contract wins (its section 11). A lateral is
-cited as report and L number, such as "check L4". `notes/findings.md` holds the laterals themselves;
-an item here only says which ones it resolves on the way.
+cited as report and L number, such as "check L4". The reports hold the laterals. An item here only says
+which ones it resolves on the way.
 
 **Fields.** Each item has:
 
@@ -1791,7 +1791,7 @@ called restic's, because it is.
   something that must never write or prune it (contract 7).
 - A text rule in `brokkr.toml` fails the gate when shipped code, a unit or an operator script runs either program.
 - Remove what no longer has a caller, such as the backend's old removal path (DES-003).
-- Delete `notes/replace-restic/` when neither this file nor `notes/findings.md` cites it.
+- Delete `notes/replace-restic/` when this file no longer cites it.
 
 **Depends on.** 025, 046, 052, 053, 054, 057, 058, 059.
 

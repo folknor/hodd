@@ -457,7 +457,7 @@ fn derive_test_config(
     Ok(Exit::Ok)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -572,6 +572,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_derived_test_config_is_private() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -590,6 +591,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_test_config_is_not_derived_through_an_alias() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -693,6 +695,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_reports_and_vss_test_reject_root_aliases() -> Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;

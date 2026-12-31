@@ -7,6 +7,7 @@ param(
     # hodd-fixture, which sends the console events. Start this harness through its
     # run-with-ctrl-c, or the supervisors can inherit that Ctrl-C is ignored.
     [Parameter(Mandatory)][string]$FixtureExe,
+    [Parameter(Mandatory)][string]$Restic,
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Logs
 )
@@ -67,10 +68,19 @@ function Wait-Ready([Diagnostics.Process]$Process, [scriptblock]$Find) {
 
 # A live child keeps its PID. Reuse after exit can make us wait up to five
 # seconds for a different process and falsely report that the child survived.
+# Use these IDs only to observe. Killing by a PID from a marker (even through a
+# freshly opened process object) could kill an unrelated process. Cleanup ends
+# the supervisor by its original handle and lets its jobs take the descendants.
 function Assert-Reaped([int[]]$Ids) {
     foreach ($id in $Ids) {
         $process = Get-Process -Id $id -ErrorAction SilentlyContinue
-        if ($process -and -not $process.WaitForExit(5000)) { throw "PID $id survived" }
+        if ($process) {
+            try {
+                if (-not $process.WaitForExit(5000)) { throw "PID $id survived" }
+            } finally {
+                $process.Dispose()
+            }
+        }
     }
 }
 
@@ -83,13 +93,13 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
         $cfg = Join-Path $dir 'hodd.toml'
         $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
         $supervisor = $null
+        $caseStart = Get-Date
         $observed = @()
         $facts = $null
         try {
             . $Body
         } finally {
             if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
-            foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
             if ($supervisor) { $supervisor.Dispose() }
             Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
             if ($facts) {
@@ -103,16 +113,19 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
 
 # Writes a case config and returns hodd's facts for it: the case's state paths come from
 # there, never from a file name spelled here.
-function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '', [string]$Url = $repo) {
+function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '', [string]$Url = $repo,
+    [string]$Vss = 'off', [string]$Cleanup = '2s', [switch]$EventLog) {
     Write-HoddTestConfig -Path $File -Repository $Url -PasswordFile (Join-Path $fixture 'password') `
-        -PasswordFormat 'plain' -Roots $data -Vss 'off' -MaxRuntime $Runtime -CleanupBudget '2s' -Extra $Extra
+        -PasswordFormat 'plain' -Roots $data -Vss $Vss -MaxRuntime $Runtime -CleanupBudget $Cleanup -Extra $Extra `
+        -EventLog:$EventLog
     $result = Get-HoddConfigFacts $Exe $File
     Assert-HoddConfigFacts $result $data
     $result
 }
 
-function Start-Supervisor([string]$Program, [switch]$NewConsole) {
-    Start-Process -FilePath $Program -ArgumentList "-vv backup --dry-run --config `"$cfg`"" -NoNewWindow:(-not $NewConsole) -PassThru `
+function Start-Supervisor([string]$Program, [switch]$NewConsole, [switch]$Commit) {
+    $modeFlag = if ($Commit) { '' } else { '--dry-run' }
+    Start-Process -FilePath $Program -ArgumentList "-vv backup $modeFlag --config `"$cfg`"" -NoNewWindow:(-not $NewConsole) -PassThru `
         -RedirectStandardOutput (Join-Path $caseLogs 'stdout.txt') `
         -RedirectStandardError (Join-Path $caseLogs 'stderr.txt')
 }
@@ -123,14 +136,33 @@ function Get-ExitCode($Facts, [string]$Name) {
     $code
 }
 
-function Assert-Exit([string]$Name) {
+function Assert-Exit([string]$Name, [int]$WaitMilliseconds = 25000) {
     $expected = Get-ExitCode $facts $Name
-    if (-not $supervisor.WaitForExit(25000)) { throw 'Supervisor did not exit within 25 seconds' }
+    if (-not $supervisor.WaitForExit($WaitMilliseconds)) { throw "Supervisor did not exit within $WaitMilliseconds ms" }
     if ($supervisor.ExitCode -ne $expected) { throw "Expected exit $Name ($expected), got $($supervisor.ExitCode)" }
     $status = Read-HoddStatus $facts
     if ($status.exit_code -ne $expected -or $status.commit -ne 'not' -or $status.cleanup -ne 'ok') {
         throw "Unexpected status - $($status | ConvertTo-Json -Depth 10 -Compress)"
     }
+}
+
+# The e2e scheduled run registers the source. Filter by run as well as provider so
+# another case cannot supply an event with the expected level.
+function Assert-RunEvent([int]$Id, [int]$Level) {
+    $status = Read-HoddStatus $facts
+    $events = @(Get-WinEvent -FilterHashtable @{
+        LogName = $facts.event_log.log
+        ProviderName = $facts.event_log.source
+        StartTime = $caseStart
+    } | Where-Object { $_.Properties.Value -like "*$($status.run_id)*" })
+    if ($events.Count -ne 1 -or $events[0].Id -ne $Id -or $events[0].Level -ne $Level) {
+        throw "Expected one event $Id at level $Level for $($status.run_id)"
+    }
+    $rendered = $events[0].Message | ConvertFrom-Json
+    if ($rendered.run_id -ne $status.run_id -or $rendered.exit_code -ne $status.exit_code) {
+        throw 'Rendered event differs from the published outcome'
+    }
+    $events[0]
 }
 
 $init = Join-Path $fixture 'init.toml'
@@ -185,7 +217,8 @@ foreach ($access in 'Read', 'ReadWrite') {
 foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
     Invoke-LifecycleCase "worker-$mode" {
         $globs = @(0..2047 | ForEach-Object { '"**/' + ('x' * 500) + "-$_.skip`"" })
-        $facts = Write-FixtureConfig $cfg '14s' ("[exclude]`nglobs = [" + ($globs -join ',') + ']')
+        $facts = Write-FixtureConfig $cfg '14s' ("[exclude]`nglobs = [" + ($globs -join ',') + ']') `
+            -EventLog:($mode -eq 'deadline')
         $env:HODD_FAKE_WORKER_HANG = 'before-read'
         $env:HODD_FAKE_WORKER_MARKER = Join-Path $dir 'before-read'
         $supervisor = Start-Supervisor $DriverExe -NewConsole:($mode -eq 'interrupt')
@@ -199,15 +232,67 @@ foreach ($mode in 'hard-kill', 'deadline', 'interrupt') {
         Write-Host "Observed worker PID $observed before stdin read"
         switch ($mode) {
             'hard-kill' { $supervisor.Kill(); $supervisor.WaitForExit() }
-            'deadline' { Assert-Exit 'timeout' }
+            'deadline' { Assert-Exit 'timeout'; $null = Assert-RunEvent 1003 2 }
             'interrupt' { Send-ConsoleEvent 'console-interrupt' $observed; Assert-Exit 'interrupted' }
         }
         Assert-Reaped $observed
     }
 }
 
+# Force enough real sharing violations to overflow the event insertion string.
+# Keep a readable file beside them so the dry run still processes a file.
+Invoke-LifecycleCase 'partial-event' {
+    $facts = Write-FixtureConfig $cfg '45s' -EventLog
+    $handles = [Collections.Generic.List[IO.FileStream]]::new()
+    $folder = Join-Path $data 'locked'
+    try {
+        $deep = $folder
+        # Each of the first 20 errors contains the full path.
+        foreach ($i in 1..9) { $deep = Join-Path $deep ('d' * 180) }
+        $null = [IO.Directory]::CreateDirectory($deep)
+        foreach ($i in 1..21) {
+            $handle = [IO.File]::Open((Join-Path $deep "$i.txt"), 'CreateNew', 'ReadWrite', 'None')
+            $handles.Add($handle)
+            $handle.WriteByte(1)
+            $handle.Flush()
+        }
+        $supervisor = Start-Supervisor $Exe
+        Assert-Exit 'partial'
+        $record = Assert-RunEvent 1001 3
+        $message = $record.Properties[0].Value
+        # event_log_omitted is only in the event, never in status.json.
+        $eventBody = $message | ConvertFrom-Json
+        if ($message.Length -lt 27000 -or $message.Length -gt 31000 -or
+            $eventBody.event_log_omitted.errors -lt 1 -or $eventBody.summary.error_count -ne $handles.Count) {
+            throw "Expected a shortened partial event near the insertion limit, got $($message.Length) units"
+        }
+    } finally {
+        foreach ($handle in $handles) { $handle.Dispose() }
+        if ([IO.Directory]::Exists($folder)) { [IO.Directory]::Delete($folder, $true) }
+    }
+}
+
+# The Linux driver exercises the supervisor's release decisions with a fake provider.
+# Here the worker decodes the real shadow map, then stalls before walking the source.
+Invoke-LifecycleCase 'vss-worker-deadline' {
+    $facts = Write-FixtureConfig $cfg '90s' -Vss 'required' -Cleanup '30s'
+    $env:HODD_FAKE_WORKER_HANG = 'after-started'
+    $env:HODD_FAKE_WORKER_MARKER = Join-Path $dir 'after-started'
+    $supervisor = Start-Supervisor $DriverExe
+    Assert-Exit 'timeout' 100000
+    $status = Read-HoddStatus $facts
+    if ($status.vss -ne 'used' -or $status.vss_release -ne 'aborted') {
+        throw 'Expected an aborted real shadow set after the worker deadline'
+    }
+    $observed = @([int](Get-Content -LiteralPath $env:HODD_FAKE_WORKER_MARKER -Raw))
+    Assert-Reaped $observed
+}
+
 # The server takes the connection and never answers TLS. A Ctrl-C then gives up on the step, and
-# the process has to end without the thread that is still in it.
+# the process has to end without the thread that is still in it. This exercises the same waiting
+# code as paths, passwords, manifest reads, repository open and listing. The step tests control
+# the deadline directly. A REST timeout can race that deadline and return normally. Neither test
+# establishes how fast Windows cancels a blocked filesystem call when the process exits.
 Invoke-LifecycleCase 'repository-interrupt' {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
@@ -328,6 +413,42 @@ timeout = "$timeout"
 }
 Remove-Item Env:HODD_TEST_PRIVATE
 
+foreach ($mode in 'batch', 'missing') {
+    Invoke-LifecycleCase "hook-$mode" {
+        $program = Join-Path $dir 'missing program.exe'
+        if ($mode -eq 'batch') {
+            $program = Join-Path $dir 'hook probe.cmd'
+            Set-Content -LiteralPath $program -Encoding ascii -Value '@echo [%~1] [%~2]'
+        }
+        $argv = ConvertTo-Json -InputObject @($program, 'two words', 'more') -Compress
+        $facts = Write-FixtureConfig $cfg '45s' -EventLog @"
+[[hook]]
+name = "probe"
+when = "before-snapshot"
+command = $argv
+on-failure = "abort"
+timeout = "15s"
+"@
+        $supervisor = Start-Supervisor $Exe
+        if ($mode -eq 'batch') {
+            Assert-Exit 'ok'
+            $status = Read-HoddStatus $facts
+            $log = Join-Path $facts.state.runs "$($status.run_id)/probe.log"
+            if ((Get-Content -LiteralPath $log -Raw).Trim() -cne '[two words] [more]') {
+                throw 'Unexpected batch hook arguments'
+            }
+        } else {
+            Assert-Exit 'hook_abort'
+            $status = Read-HoddStatus $facts
+            if ($status.hooks.Count -ne 1 -or $status.hooks[0].ok -or
+                $status.hooks[0].error -notlike '*starting *missing program.exe*') {
+                throw 'Expected the missing executable to fail during hook start'
+            }
+            $null = Assert-RunEvent 1002 2
+        }
+    }
+}
+
 Invoke-LifecycleCase 'hook-cmd-log' {
     $argv = ConvertTo-Json -InputObject @(
         (Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d', '/c',
@@ -348,6 +469,50 @@ timeout = "15s"
     foreach ($sentinel in 'cmd stdout sentinel', 'cmd stderr sentinel') {
         if ($sentinel -cnotin $log) { throw "Missing $sentinel" }
     }
+}
+
+# Close while the before hook is still running. A dry run takes no repository
+# lock, and a close first delivered during cleanup would come after its release.
+Invoke-LifecycleCase 'before-close' {
+    $options = @('--repo', $repo, '--password-file', (Join-Path $fixture 'password'))
+    # The default hostname of stock restic on this host, independent of hodd.
+    Invoke-Native $Restic ($options + @('backup', $data)) | Out-Host
+    $snapshots = (Invoke-Native $Restic ($options + @('snapshots', '--json'))) -join "`n" | ConvertFrom-Json
+    if (-not $snapshots.hostname) { throw 'Missing stock restic hostname' }
+    $pwsh = Join-Path $PSHOME 'pwsh.exe'
+    $command = @($pwsh, '-NoProfile', '-NonInteractive', '-File', $hook)
+    $before = ConvertTo-Json -InputObject ($command + 'wait') -Compress
+    $cleanup = ConvertTo-Json -InputObject ($command + 'cleanup') -Compress
+    $facts = Write-FixtureConfig $cfg '60s' @"
+[[hook]]
+name = "before"
+when = "before-snapshot"
+command = $before
+on-failure = "abort"
+timeout = "30s"
+[[hook]]
+name = "cleanup"
+when = "always-after"
+command = $cleanup
+timeout = "20s"
+"@
+    $supervisor = Start-Supervisor $Exe -NewConsole -Commit
+    $ready = Wait-HookMarker 'ready'
+    $observed = [int[]]((Get-Content -LiteralPath $ready.FullName -Raw).Trim().Split(','))
+    $locks = Join-Path $repo 'locks'
+    $files = @(Get-ChildItem -LiteralPath $locks -File -Force)
+    if ($files.Count -ne 1) { throw 'Expected a repository lock' }
+    $lock = (Invoke-Native $Restic ($options + @('--no-lock', 'cat', 'lock', $files[0].Name))) -join "`n" | ConvertFrom-Json
+    if ($lock.hostname -cne $snapshots.hostname -or $lock.pid -ne $supervisor.Id) {
+        throw 'Unexpected host or process in the repository lock'
+    }
+    Send-ConsoleEvent 'console-close'
+    $status = Read-HoddStatus $facts
+    if ($status.exit_code -ne (Get-ExitCode $facts 'interrupted') -or $status.commit -ne 'not') {
+        throw 'Expected an interrupted backup on close'
+    }
+    if (Get-ChildItem -LiteralPath $locks -File -Force) { throw 'Console close left a repository lock' }
+    Assert-Reaped $observed
 }
 
 foreach ($mode in 'interrupt', 'interrupt-twice', 'close', 'interrupt-close') {

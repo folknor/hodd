@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use hodd_vss::{
     BelowPartlyPresent, CleanupIssue, Completion, CreateError, Created, Guid, OtherWriters,
-    StatusReport, WriterFinding, WriterPolicy, WriterSelector, WriterStatus,
+    WriterFinding, WriterPolicy, WriterSelector, WriterStatus,
 };
 
 use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
@@ -53,10 +53,7 @@ impl Finished {
     /// Writer statuses after `BackupComplete`.
     pub fn writers(&self) -> &[WriterStatus] {
         match self {
-            Self::Completed(Completion {
-                writers: StatusReport::Collected(writers),
-                ..
-            }) => writers,
+            Self::Completed(c) => c.writers.rows(),
             _ => &[],
         }
     }
@@ -634,13 +631,23 @@ mod fake {
                 return Err(Failure::Vss(Box::new(failure())));
             }
             note(self.log.as_deref(), "create");
+            let mut created = super::empty_set(SET);
+            created.writers = vec![writer(Phase::Snapshot, WriterState::Stable, HResult::S_OK)];
+            // This case carries diagnostics from both sides of the successful
+            // backup. A warning on release must not replace the create history.
+            if self.mode == FakeVssMode::StatusUnavailable {
+                created
+                    .history
+                    .prior_failures
+                    .push(AttemptError::new(ErrorKind::Com {
+                        op: "StartSnapshotSet",
+                        hr: HResult::SNAPSHOT_SET_IN_PROGRESS,
+                    }));
+            }
             Ok(Box::new(FakeSet {
                 mode: self.mode,
                 log: self.log.clone(),
-                created: Created {
-                    writers: vec![writer(Phase::Snapshot, WriterState::Stable, HResult::S_OK)],
-                    ..super::empty_set(SET)
-                },
+                created,
             }))
         }
     }
@@ -710,6 +717,7 @@ mod fake {
 
 #[cfg(test)]
 mod tests {
+    use hodd_vss::StatusReport;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Instant;
 

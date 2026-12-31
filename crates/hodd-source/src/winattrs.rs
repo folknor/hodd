@@ -9,6 +9,11 @@
 //! - `windows.file_attributes`: `uint32` → a JSON number;
 //! - `windows.security_descriptor`: `[]byte` → standard padded base64 of the self-relative SD.
 //!
+//! Neither a directory's case sensitivity nor a link's reparse tag is in this map.
+//! A private attribute would make stock restic warn on restore without restoring
+//! either property. Missing information about case sensitivity means unknown,
+//! even for a directory whose current names all differ when folded.
+//!
 //! Windows extended attributes go into the ordinary `extended_attributes` list, except for
 //! what that list cannot hold ([`crate::attributes`]). The
 //! `FILE_FULL_EA_INFORMATION` buffer parser here follows restic's `ea_windows.go` (which

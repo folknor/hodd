@@ -200,6 +200,12 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// Sorts and serializes the current tree, counts it in the summary, and packs it
     /// unless the index already holds it (see [`ListedTrees`]).
     ///
+    /// The walk can omit excluded and unreadable entries. A restore that deletes
+    /// extra names would need positive evidence of complete membership bound to
+    /// this exact tree id (on its parent node, or the snapshot for the root).
+    /// A private attribute on every directory would make stock restic warn on
+    /// ordinary restores.
+    ///
     /// # Arguments
     ///
     /// * `path` - The path of the tree.

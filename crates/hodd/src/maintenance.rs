@@ -152,6 +152,9 @@ pub fn run(args: &Args) -> Result<Exit> {
         "all snapshots in {} disappeared during maintenance. Check that its volumes are mounted. Nothing was pruned.",
         args.repository.display()
     );
+    // Restic may remove unindexed packs before it repacks. The initial check
+    // therefore has to establish coverage of all referenced blobs from the
+    // indexes alone, even if an unindexed pack still holds a recoverable copy.
     restic(args, "prune", [], !args.apply).context("repository prune")?;
     if args.apply {
         // Reading here can only report damage, no longer prevent it, and costs a second pass
@@ -170,6 +173,10 @@ pub fn run(args: &Args) -> Result<Exit> {
 /// unmounted volume can look like that, with the directory missing or empty. So can a
 /// repository whose first backup never finished. The two cannot be told apart, and keeping
 /// the data is right for both.
+///
+/// This catches total loss of the snapshot listing. Detecting an individual
+/// disappearance would require an independent record of publications and
+/// deliberate removals. No backup host's bounded journal supplies that.
 fn has_snapshots(repository: &Path) -> Result<bool> {
     for tpe in [
         FileType::Key,

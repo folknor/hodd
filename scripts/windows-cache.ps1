@@ -2,10 +2,9 @@
 # The cache cases of windows-e2e.ps1, which calls this once a snapshot has been committed and listed.
 param(
     [Parameter(Mandatory)][string]$Hodd,
-    [Parameter(Mandatory)][string]$Config,
-    # Where $Config has its cache, from hodd check-config.
+    # Where the committed backup has its cache, from hodd check-config.
     [Parameter(Mandatory)][string]$CacheDirectory,
-    # The snapshot in the repository of $Config.
+    # The snapshot in the same repository.
     [Parameter(Mandatory)][string]$SnapshotId,
     # Arguments of Write-HoddTestConfig for the same repository.
     [Parameter(Mandatory)][hashtable]$ConfigInputs,
@@ -40,16 +39,27 @@ Invoke-TestGroup 'the cache checks' {
 
     Invoke-TestCase 'cache replacement with a second process holding the damaged file open' {
         $knownGood = (Get-FileHash -LiteralPath $cachedSnapshot).Hash
+        # Damage only a private cache. A failed repair can then be inspected as
+        # it ended, and no subsequent case inherits either repair or damage.
+        $dir = (New-Item -ItemType Directory (Join-Path $Root 'cache-replacement')).FullName
+        $cfg = Join-Path $dir 'config.toml'
+        $state = Join-Path $dir 'state'
+        Write-HoddTestConfig @ConfigInputs -Path $cfg -Roots $Source -StateDir $state -Vss 'off'
+        $privateFacts = Get-HoddConfigFacts $Hodd $cfg
+        Assert-HoddConfigFacts $privateFacts $Source $state
+        $relative = [IO.Path]::GetRelativePath($CacheDirectory, $cachedSnapshot)
+        $damaged = Join-Path $privateFacts.state.cache $relative
+        $null = New-Item -ItemType Directory -Force (Split-Path $damaged)
         $bad = [byte[]]::new((Get-Item -LiteralPath $cachedSnapshot).Length)
-        [IO.File]::WriteAllBytes($cachedSnapshot, $bad)
+        [IO.File]::WriteAllBytes($damaged, $bad)
         $marker = Join-Path $Root 'cache-reader-ready'
         $release = Join-Path $Root 'cache-reader-release'
         $readerScript = Join-Path $PSScriptRoot 'windows-cache-reader.ps1'
         # The reader must retain the damaged bytes from before hodd atomically replaces the file.
-        $preReplacementHash = (Get-FileHash -LiteralPath $cachedSnapshot).Hash
+        $preReplacementHash = (Get-FileHash -LiteralPath $damaged).Hash
         $output = Join-Path $Logs 'cache-reader.txt'
         $reader = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -PassThru `
-            -ArgumentList "-NoProfile -File `"$readerScript`" `"$cachedSnapshot`" `"$marker`" `"$release`"" `
+            -ArgumentList "-NoProfile -File `"$readerScript`" `"$damaged`" `"$marker`" `"$release`"" `
             -RedirectStandardOutput $output -RedirectStandardError (Join-Path $Logs 'cache-reader.stderr.txt')
         try {
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -57,8 +67,8 @@ Invoke-TestGroup 'the cache checks' {
                 if ($reader.HasExited -or $timer.Elapsed.TotalSeconds -gt 10) { throw 'Cache reader never opened the file' }
                 Start-Sleep -Milliseconds 50
             }
-            Invoke-DryRun 'cache-repair' $Config
-            if ((Get-FileHash -LiteralPath $cachedSnapshot).Hash -ne $knownGood) { throw 'Snapshot cache was not repaired' }
+            Invoke-DryRun 'cache-repair' $cfg
+            if ((Get-FileHash -LiteralPath $damaged).Hash -ne $knownGood) { throw 'Snapshot cache was not repaired' }
             Set-Content -LiteralPath $release -Value 'read now'
             if (-not $reader.WaitForExit(10000) -or $reader.ExitCode -ne 0) { throw 'Cache reader failed' }
             if ((Get-Content -LiteralPath $output -Raw).Trim() -ne $preReplacementHash) {
@@ -67,8 +77,6 @@ Invoke-TestGroup 'the cache checks' {
         } finally {
             if (-not $reader.HasExited) { $reader.Kill() }
             $reader.Dispose()
-            # The first repair was asserted above; restore the fixture for subsequent cases.
-            Invoke-DryRun 'cache-restore-fixture' $Config
         }
     }
 

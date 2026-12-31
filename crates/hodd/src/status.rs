@@ -20,6 +20,9 @@ use hodd_repo::jiff::Timestamp;
 
 /// Fixed sample and text bounds for run diagnostics.
 pub(crate) mod limits {
+    /// Separate allowances so healthy writers cannot crowd out failures.
+    pub(crate) const MAX_WRITERS: usize = 256;
+    pub(crate) const MAX_WRITER_FINDINGS: usize = 256;
     pub(crate) const MAX_WARNINGS: usize = 50;
     pub(crate) const MAX_UNRESOLVED_RUNS: usize = 20;
     pub(crate) const UNRESOLVED_RUN_ID_BYTES: usize = 128;
@@ -162,7 +165,7 @@ pub struct WriterStatus {
 impl From<&hodd_vss::WriterStatus> for WriterStatus {
     fn from(s: &hodd_vss::WriterStatus) -> Self {
         Self {
-            name: s.identity.name.clone(),
+            name: limits::bounded(s.identity.name.clone(), limits::MESSAGE_BYTES),
             state: s.state.to_string(),
             phase: Some(s.phase.to_string()),
             failure: (!s.failure.is_ok()).then(|| s.failure.to_string()),
@@ -236,6 +239,8 @@ pub struct Status {
     pub unresolved_runs: Vec<String>,
     /// Earlier unresolved runs beyond the sample.
     pub omitted_unresolved_runs: usize,
+    /// Local evidence of a complete backup. A later deletion is invisible until a
+    /// backup lists the repository again. Presence alone cannot establish quality.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub last_success: Option<LastSuccess>,
     /// The repository id the state directory's journal is bound to, which

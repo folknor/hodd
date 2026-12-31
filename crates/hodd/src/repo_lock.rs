@@ -289,6 +289,18 @@ pub fn describe(err: &LockError) -> String {
 mod tests {
     use super::*;
 
+    /// Suspend can leave the monotonic clock unchanged while the wall clock
+    /// advances. Reproduce that skew without suspending the test host. The
+    /// refresh test below checks the response to a lock lost in this interval.
+    #[test]
+    fn sleep_counts_toward_refresh_even_if_the_monotonic_clock_stopped() {
+        let mut refreshed = Refreshed::now();
+        let age = Pace::default().refresh;
+        assert!(!refreshed.older_than(age));
+        refreshed.1 = refreshed.1.checked_sub(age).expect("recent timestamp");
+        assert!(refreshed.older_than(age));
+    }
+
     /// A lock that is there while the flag is set.
     struct Fake {
         there: Arc<AtomicBool>,

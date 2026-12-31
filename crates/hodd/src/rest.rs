@@ -841,6 +841,9 @@ impl Transient for RequestError {
     }
 }
 
+/// Rest-server can report a content mismatch as 400 and a quota exhausted mid-upload
+/// as 500. Neither status distinguishes that case from other errors. Only an explicit
+/// integrity error would justify retrying a 400, and only 507 identifies storage exhaustion.
 fn permanent_status(status: StatusCode) -> bool {
     match status {
         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => false,
@@ -1684,6 +1687,8 @@ impl RestBackend {
                 .attach_context("id", id.to_hex().to_string())),
                 ReadBack::Other(err) => Err(err),
                 ReadBack::Unknown(err) => {
+                    // This publication adds a file. Its acknowledgement alone must never
+                    // justify removing an older key, pack or index (see WriteBackend).
                     warn!(
                         "repository {}: {tpe} {} was acknowledged but could not be read back: {}",
                         self.endpoint.target.base(),
@@ -2810,6 +2815,19 @@ mod tests {
         for body in ["abcde", "abc", "abxd", ""] {
             let err = unwrap_error(acknowledged(body)?);
             assert!(err.is_code(hodd_repo::FILE_EXISTS), "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_request_stops_upload_retries_but_checks_for_a_prior_write() -> anyhow::Result<()> {
+        for publication in [Publication::Bytes, Publication::New] {
+            let script = vec![
+                ("post", Some(response("400 Bad Request", ""))),
+                ("get", Some(response("404 Not Found", ""))),
+            ];
+            let err = unwrap_error(upload(publication, script, 2)?);
+            assert!(err.display_log().contains("400 Bad Request"), "{err}");
         }
         Ok(())
     }

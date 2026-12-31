@@ -114,9 +114,11 @@ pub(crate) fn check_status(
     phase: Phase,
     set_id: Guid,
 ) -> StatusReport {
-    match gather(c, budget, phase, set_id) {
-        Ok(list) => StatusReport::Collected(list),
-        Err(e) => StatusReport::Unavailable(e),
+    let mut rows = Vec::new();
+    match gather(c, budget, phase, set_id, &mut rows) {
+        Ok(()) => StatusReport::Collected(rows),
+        Err(e) if rows.is_empty() => StatusReport::Unavailable(e),
+        Err(e) => StatusReport::Incomplete(rows, e),
     }
 }
 
@@ -125,7 +127,8 @@ fn gather(
     budget: &Budget,
     phase: Phase,
     set_id: Guid,
-) -> Result<Vec<WriterStatus>, Error> {
+    out: &mut Vec<WriterStatus>,
+) -> Result<(), Error> {
     // SAFETY: live interface, valid out pointer.
     run_async(budget, "GatherWriterStatus", |p| unsafe {
         c.GatherWriterStatus(p)
@@ -142,7 +145,7 @@ fn gather(
             budget.call("GetWriterStatusCount", || unsafe {
                 c.GetWriterStatusCount(&mut count)
             })?;
-            let mut out = Vec::with_capacity(count.min(WRITER_INITIAL_CAPACITY) as usize);
+            out.reserve(count.min(WRITER_INITIAL_CAPACITY) as usize);
             for i in 0..count {
                 let (mut inst, mut class, mut name) = (GUID::zeroed(), GUID::zeroed(), BSTR::new());
                 let mut state: VSS_WRITER_STATE = 0;
@@ -171,7 +174,7 @@ fn gather(
                     consistency_unverified: false,
                 });
             }
-            Ok(out)
+            Ok(())
         },
     )
 }

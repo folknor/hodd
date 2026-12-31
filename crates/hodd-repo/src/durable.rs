@@ -447,6 +447,9 @@ pub fn remove_leftovers(dir: &Path, prefix: &str) {
 /// visible, so a later reader that is about to rely on it calls this first to confirm it.
 ///
 /// On Windows this is a no-op because directory handles have no documented flush.
+/// A volume flush needs administrator access and stalls unrelated I/O on a live
+/// server. Publishing new directories by rename could not cover an existing tree
+/// or another publisher. Require durable ancestors for the file guarantee instead.
 ///
 /// # Errors
 ///
@@ -852,6 +855,25 @@ mod tests {
         let message = messages.try_recv()?;
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(messages.try_recv().is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_beyond_max_path() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let parent = dir.path().join("x".repeat(150)).join("y".repeat(150));
+        std::fs::create_dir_all(&parent)?;
+        let target = parent.join("out");
+        let mut tmp = TempFile::create(&parent, ".t.tmp-")?;
+        tmp.write_all(b"first")?;
+        assert!(tmp.commit(&target, false)?);
+        let verbatim = parent.canonicalize()?;
+        let mut tmp = TempFile::create(&verbatim, ".t.tmp-")?;
+        tmp.write_all(b"second")?;
+        tmp.replace_durably(OsStr::new("out"))?;
+        assert_eq!(std::fs::read(&target)?, b"second");
+        assert_eq!(names(&parent)?, ["out"]);
         Ok(())
     }
 

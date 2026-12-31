@@ -92,7 +92,7 @@ pub struct Entry {
     pub quality: Option<Quality>,
     /// Set when a later run looked this one up in the repository. On a run that is still
     /// `started`, `unknown`, or committed without a quality, it means that the lookup could
-    /// not settle it and that the later run has made a newer backup: the run is closed as it
+    /// not settle it and that a newer backup was committed: the run is closed as it
     /// is ([`Entry::closed`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconciled: bool,
@@ -186,6 +186,22 @@ pub fn rechecked_runs(entries: &[Entry]) -> BTreeSet<&str> {
             .map(|e| e.run_id.as_str())
     };
     newest(true).chain(newest(false)).collect()
+}
+
+/// The newest commit that can close older undecided runs. Even a partial
+/// backup counts. Its presence is not tracked by [`presence_changes`], so
+/// consult the complete listing directly when available.
+pub fn last_commit(
+    entries: &[Entry],
+    listed: Option<&BTreeSet<String>>,
+) -> Option<(usize, String)> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| e.state == State::Committed && !e.snapshot_missing)
+        .filter(|(_, e)| listed.is_none_or(|ids| e.is_listed(ids)))
+        .find_map(|(index, e)| Some((index, e.snapshot_id.clone()?)))
 }
 
 /// The newest good run whose snapshot is not known to be gone.
@@ -888,6 +904,24 @@ mod tests {
         assert_eq!(ids, ["current", "listed", "gone-1", "gone-2"]);
         assert_eq!(read.repositories, ["repo-a"]);
         Ok(())
+    }
+
+    #[test]
+    fn forgotten_partial_commit_cannot_close_an_older_run() {
+        let mut partial = Entry::new("later", State::Committed);
+        partial.snapshot_id = Some("snapshot".into());
+        partial.quality = Some(Quality::Partial);
+        let entries = [
+            Entry::new("old", State::Started),
+            partial,
+            Entry::new("last", State::Unknown),
+        ];
+        let expected = Some((1, "snapshot".to_owned()));
+        assert_eq!(last_commit(&entries, None), expected);
+        let mut listed = BTreeSet::new();
+        assert_eq!(last_commit(&entries, Some(&listed)), None);
+        listed.insert("snapshot".into());
+        assert_eq!(last_commit(&entries, Some(&listed)), expected);
     }
 
     /// The times of the good runs disagree with the journal order, as after a corrected

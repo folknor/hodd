@@ -9,14 +9,14 @@ user is not agreement.
 What the user said:
 
 - hodd is running on their servers now, and they want it working properly as soon as possible. Bugs in the
-  current code should be fixed for the next version, whatever 2.0 keeps. `findings.md` lists them.
+  current code should be fixed for the next version, whatever 2.0 keeps.
 - They have to think about 2.0. No design work starts until they say so.
 
 Consequences for the current version, from the agent:
 
 - Fixes keep existing configs, scheduled tasks, repositories and snapshots working. The research was told
   that there were no deployments, so distrust any fix in it that relies on that.
-- Several entries in `findings.md` wait for a new server, store, check, prune or restore. Where the current
+- Some proposals in the research depend on a new server, store, check, prune or restore. Where the current
   version can have its own fix, it gets one. For example, a lost reply to an upload can be settled by
   reading the file back.
 - `pinky.md` and `replace-restic/contract.md` are on hold. They improve restic's design and never question

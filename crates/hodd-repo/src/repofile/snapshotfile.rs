@@ -392,6 +392,10 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 /// [`SnapshotFile`] deliberately has no equality and no order. Clients choose `time`, and two
 /// snapshots can share one, so only `id` tells whether two values are the same snapshot. Code
 /// that sorts names its key, with the id last where ties matter.
+///
+/// Use this type to create snapshots. Editing an existing snapshot or tree needs
+/// the original JSON to preserve unknown fields. For example, reading a restic
+/// snapshot into this type drops its `excludes`.
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
     #[serde(with = "crate::repofile::RusticTime")]
@@ -409,7 +413,8 @@ pub struct SnapshotFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parents: Vec<SnapshotId>,
 
-    /// The tree blob id where the contents of this snapshot are stored
+    /// The root tree id. It identifies the recorded entries, with no claim that
+    /// every child of the source was included.
     pub tree: TreeId,
 
     /// Label for the snapshot

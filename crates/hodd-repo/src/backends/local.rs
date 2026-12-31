@@ -406,9 +406,10 @@ impl WriteBackend for LocalBackend {
             ensure_shard_dir(&RepoLayout::shard_dir(&pack_dir, i))?;
         }
 
-        // Make the layout durable: `data/` holds the shard entries, the root the type
+        // On Unix make the layout durable: `data/` holds the shard entries, the root the type
         // directories, and every ancestor the entry of the next (any may have just been
-        // created, here or by an earlier failed attempt).
+        // created, here or by an earlier failed attempt). On Windows both sync calls
+        // are no-ops. The write-through rename of a file cannot cover these ancestors.
         for dir in [&pack_dir, &self.path] {
             sync_dir(dir).map_err(|err| {
                 io_err("Failed to sync the directory `{path}` to disk.", dir, err)
@@ -461,7 +462,9 @@ impl WriteBackend for LocalBackend {
         self.write_file(tpe, id, &content.into(), false)
     }
 
-    /// Remove the given file.
+    /// Unlink without syncing the directory. A stale lock can reappear after a
+    /// power loss. Prune and repair need durable ordering across directories,
+    /// since a resurrected index can point to a pack that stayed deleted.
     ///
     /// # Arguments
     ///

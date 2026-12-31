@@ -301,12 +301,25 @@ pub struct Snapshot {
     pub created: SystemTime,
 }
 
-/// Writer statuses gathered after `BackupComplete`.
+/// Writer statuses for one phase.
 #[derive(Debug)]
 pub enum StatusReport {
     NotCollected,
     Collected(Vec<WriterStatus>),
     Unavailable(Error),
+    /// A later row failed. Keep the evidence already read without treating the
+    /// unread tail as missing writers or the gather as a successful health check.
+    Incomplete(Vec<WriterStatus>, Error),
+}
+
+impl StatusReport {
+    /// Rows read successfully, even if the gather failed partway through.
+    pub fn rows(&self) -> &[WriterStatus] {
+        match self {
+            Self::Collected(rows) | Self::Incomplete(rows, _) => rows,
+            Self::NotCollected | Self::Unavailable(_) => &[],
+        }
+    }
 }
 
 /// A drive whose directories above the backup roots will not be read from the set.
@@ -383,10 +396,7 @@ impl Completion {
     /// status is no finding, unlike in a create. Its service may have stopped during a backup
     /// of hours, and the backup no longer depends on it.
     pub fn findings(&self) -> Vec<WriterFinding> {
-        match &self.writers {
-            StatusReport::Collected(statuses) => writer::failed(statuses).collect(),
-            StatusReport::NotCollected | StatusReport::Unavailable(_) => Vec::new(),
-        }
+        writer::failed(self.writers.rows()).collect()
     }
 
     /// What went wrong other than [`findings`](Self::findings), one line each. There can be
@@ -396,7 +406,7 @@ impl Completion {
         if let Err(e) = &self.notify {
             lines.push(format!("BackupComplete: {e}"));
         }
-        if let StatusReport::Unavailable(e) = &self.writers {
+        if let StatusReport::Unavailable(e) | StatusReport::Incomplete(_, e) = &self.writers {
             lines.push(format!(
                 "after BackupComplete: writer status unavailable: {e}"
             ));
@@ -517,6 +527,12 @@ mod tests {
             findings[0].starts_with("writer `A` failed-at-backup-complete in the complete status"),
             "{findings:?}"
         );
+
+        done.writers =
+            StatusReport::Incomplete(done.writers.rows().to_vec(), ErrorKind::NoRoots.into());
+        assert!(done.ok());
+        assert_eq!(done.findings().len(), 1);
+        assert_eq!(done.problems().len(), 1);
 
         done.writers = StatusReport::Unavailable(ErrorKind::NoRoots.into());
         assert!(done.ok() && done.findings().is_empty());

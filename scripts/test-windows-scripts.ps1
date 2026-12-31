@@ -48,6 +48,16 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
     throw "Expected a failure like $Pattern"
 }
 
+# Registration normally sees only resolved file names. Exercise parser boundary
+# cases directly, including quotes that cannot occur in Windows file names.
+. (Get-ProductionFunction (Join-Path $repo 'ps/register-task.ps1') 'ConvertTo-WindowsCommandLineArgument')
+foreach ($case in @(
+        @('', '""'), @('C:\a b\file', '"C:\a b\file"'),
+        @('a"b', '"a\"b"'), @('a\"b', '"a\\\"b"'),
+        @('x\', '"x\\"'), @('x\\', '"x\\\\"'))) {
+    Assert-Equal (ConvertTo-WindowsCommandLineArgument $case[0]) $case[1] 'Task argument quoting'
+}
+
 $pwsh = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
 $root = (New-Item -ItemType Directory (Join-Path $repo "data/test-scratch/windows-scripts-$([guid]::NewGuid())")).FullName
 try {

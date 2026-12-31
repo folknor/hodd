@@ -72,7 +72,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | Tee-Object windows-logs/workspace.txt
-      - name: Ignored walker tests, which need 8.3 names
+      - name: Windows tests that need 8.3 names
         if: ${{ !cancelled() }}
         # Mode 2 leaves 8.3 names to each volume. The short-name test fails if the scratch volume
         # still makes none. windows-vss.ps1 runs the skipped test when it is given a mount fixture.
@@ -81,6 +81,9 @@ jobs:
           fsutil 8dot3name set 2
           fsutil 8dot3name set $drive 0
           fsutil 8dot3name query $drive
+          cargo test --locked -p hodd --lib short_name_counts_between_configs -- --ignored |
+            Tee-Object windows-logs/config-short-name.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Short-name configuration test failed' }
           cargo test --locked --workspace --all-features --test walk_windows -- --ignored --skip shadow_walk_crosses_two_volume_mounts 2>&1 |
             Tee-Object windows-logs/walk-ignored.txt
       - name: Shared code of the Windows scripts
@@ -107,11 +110,18 @@ jobs:
         run: |
           cargo build --locked -p hodd -p hodd-test-fixture --bin hodd-test --bin hodd-fixture --features hodd/test-seams 2>&1 |
             Tee-Object windows-logs/test-programs-build.txt
-      - name: Windows end-to-end checks
+      - name: Windows end-to-end checks at the PowerShell floor
         # Run despite unrelated test failures, but only when every executable exists.
         if: ${{ !cancelled() && steps.build_release.outcome == 'success' && steps.build_test_programs.outcome == 'success' }}
         run: |
-          ./scripts/windows-e2e.ps1 -Exe target/x86_64-pc-windows-msvc/release/hodd.exe `
+          Import-Module ./scripts/HoddTest.psm1
+          $version = Get-InteropPin POWERSHELL_VERSION ./scripts/lint-versions.env
+          $expected = Get-InteropPin POWERSHELL_WINDOWS_X64_SHA256 ./scripts/lint-versions.env
+          $asset = "PowerShell-$version-win-x64.zip"
+          Invoke-WebRequest "https://github.com/PowerShell/PowerShell/releases/download/v$version/$asset" -OutFile $asset -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ine $expected) { throw "SHA-256 mismatch for $asset" }
+          Expand-Archive -LiteralPath $asset -DestinationPath ./pwsh-floor
+          ./pwsh-floor/pwsh.exe -NoProfile -NonInteractive -File ./scripts/windows-e2e.ps1 -Exe target/x86_64-pc-windows-msvc/release/hodd.exe `
             -DriverExe target/debug/hodd-test.exe -FixtureExe target/debug/hodd-fixture.exe `
             -LogDirectory windows-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

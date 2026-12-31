@@ -17,6 +17,8 @@ pub struct HResult(pub i32);
 
 impl HResult {
     pub const S_OK: HResult = HResult(S_OK);
+    /// Another requester is already building a snapshot set.
+    pub const SNAPSHOT_SET_IN_PROGRESS: HResult = HResult(VSS_E_SNAPSHOT_SET_IN_PROGRESS);
 
     pub fn is_ok(self) -> bool {
         self.0 >= 0
@@ -188,7 +190,7 @@ impl ErrorKind {
     pub fn is_retryable(&self) -> bool {
         match self {
             ErrorKind::Com { hr, .. } | ErrorKind::Async { hr, .. } => {
-                hr.0 == VSS_E_SNAPSHOT_SET_IN_PROGRESS
+                *hr == HResult::SNAPSHOT_SET_IN_PROGRESS
             }
             ErrorKind::Writers { findings, .. } => {
                 !findings.is_empty()

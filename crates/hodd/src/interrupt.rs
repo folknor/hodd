@@ -268,6 +268,9 @@ impl Drop for Registration {
 }
 
 #[cfg(windows)]
+// These three notifications share the same transition once delivered. The lifecycle
+// fixture closes a classic console. It cannot make a pseudoconsole, logoff or shutdown
+// deliver that callback, or choose the order in which the worker and supervisor get it.
 unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
     use windows_sys::Win32::System::Console::{
         CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,

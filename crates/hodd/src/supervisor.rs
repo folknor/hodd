@@ -244,8 +244,8 @@ struct Run<'a> {
     artifacts: Vec<Artifact>,
     manifest_failed: bool,
     entries: Vec<Entry>,
-    /// The unresolved runs this run's listing could not settle, each with the reason.
-    undecided: Vec<(String, &'static str)>,
+    /// Indices in journal order. Entries are updated in place or appended, never reordered.
+    undecided: Vec<(usize, &'static str)>,
     /// The history read and every append of this run succeeded, so compaction may run and
     /// undecided runs may be closed.
     journal_intact: bool,
@@ -257,8 +257,7 @@ struct Run<'a> {
     /// Snapshot set held through worker exit confirmation.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
-    writers: Vec<WriterStatus>,
-    writer_findings: Vec<String>,
+    writers: WriterSample,
     /// Whether a worker process may still read through the snapshot set.
     worker: Worker,
     /// The run's lock in the repository, until it is released.
@@ -788,8 +787,7 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         history_clean,
         vss_set: None,
         vss_release: None,
-        writers: Vec::new(),
-        writer_findings: Vec::new(),
+        writers: WriterSample::default(),
         worker: Worker::NotSpawned,
         lock: None,
         lock_unproven: false,
@@ -827,6 +825,50 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
     // Settle VSS ownership before the after hooks.
     run.release_vss();
     run.finish(exit)
+}
+
+/// Keep the status schema unchanged. Limits apply after policy evaluation,
+/// across all phases, and omissions reach the report even if warnings are full.
+#[derive(Default)]
+struct WriterSample {
+    rows: Vec<WriterStatus>,
+    findings: Vec<String>,
+    omitted_rows: usize,
+    omitted_findings: usize,
+}
+
+impl WriterSample {
+    fn record(&mut self, rows: &[hodd_vss::WriterStatus]) {
+        let keep = rows
+            .len()
+            .min(status::limits::MAX_WRITERS - self.rows.len());
+        self.rows
+            .extend(rows[..keep].iter().map(WriterStatus::from));
+        self.omitted_rows += rows.len() - keep;
+    }
+
+    fn findings(&mut self, findings: &[WriterFinding]) {
+        let keep = findings
+            .len()
+            .min(status::limits::MAX_WRITER_FINDINGS - self.findings.len());
+        self.findings.extend(
+            findings[..keep]
+                .iter()
+                .map(|f| bounded(f.to_string(), MESSAGE_BYTES)),
+        );
+        self.omitted_findings += findings.len() - keep;
+    }
+
+    fn publish(self, status: &mut Status, diagnostics: &mut Diagnostics) {
+        status.writers = self.rows;
+        status.writer_findings = self.findings;
+        if self.omitted_rows != 0 || self.omitted_findings != 0 {
+            diagnostics.notice(format!(
+                "VSS report omitted {} writer status row(s) and {} writer finding(s)",
+                self.omitted_rows, self.omitted_findings
+            ));
+        }
+    }
 }
 
 fn unresolved_run_sample(entries: &[Entry], current: &str) -> (Vec<String>, usize) {
@@ -868,6 +910,11 @@ fn hex_id(snapshot: &SnapshotFile) -> String {
 ///
 /// Claimants on another host count as evidence (`rewrite --new-host` makes them, and so
 /// does a changed `host` setting) but are never the run's snapshot.
+///
+/// A complete listing only describes the present. If the original was forgotten,
+/// we can mistake the run for one that never committed or accept a sole matching
+/// forgery even for parent selection. Rest-server has no independent record tying
+/// a run to the published id. Prefer the journal's id whenever we have it.
 fn published_snapshot<'a>(
     listing: &'a SnapshotListing,
     host: &str,
@@ -1244,6 +1291,14 @@ impl Run<'_> {
                 all_listed = Some(listed);
             }
         }
+        // A closing console can cut every run short after the commit. Finish
+        // deferred closures before starting another backup, in journal order.
+        if !self.undecided.is_empty()
+            && let Some((index, snapshot)) =
+                journal::last_commit(&self.entries, all_listed.as_ref())
+        {
+            self.close_undecided(index, &snapshot);
+        }
         let parent = snaps
             .as_ref()
             .zip(self.host.as_deref())
@@ -1603,7 +1658,7 @@ impl Run<'_> {
             Start::Shadow(set) => {
                 let c = set.created();
                 self.vss = Vss::Used;
-                self.writers.extend(c.writers.iter().map(Into::into));
+                self.writers.record(&c.writers);
                 let label = c.label();
                 self.accept_findings(&label, &c.findings);
                 for warning in c.details() {
@@ -1621,14 +1676,13 @@ impl Run<'_> {
     fn accept_findings(&mut self, label: &str, findings: &[WriterFinding]) {
         for finding in findings {
             log::warn!("{label}: {finding}");
-            self.writer_findings.push(finding.to_string());
         }
+        self.writers.findings(findings);
     }
 
     /// Records what a failed create reported besides its cause.
     fn vss_failure_details(&mut self, failure: &vss::Failure) {
-        self.writer_findings
-            .extend(failure.findings().iter().map(ToString::to_string));
+        self.writers.findings(failure.findings());
         for detail in failure.details() {
             self.diagnostics.warn(format!("VSS create: {detail}"));
         }
@@ -1697,7 +1751,7 @@ impl Run<'_> {
                     _ if f.ok() => Cleanup::Ok,
                     _ => Cleanup::Warnings,
                 });
-                self.writers.extend(f.writers().iter().map(Into::into));
+                self.writers.record(f.writers());
                 self.accept_findings(&label, &f.findings());
                 // Also for a release that is ok: the writers' status may be unknown.
                 for message in f.messages() {
@@ -1769,7 +1823,7 @@ impl Run<'_> {
     /// `not` with `reconciled` set, which says what this listing held and no more. An upload
     /// can still finish after it, so later listings look such a run up again (see
     /// [`journal::rechecked_runs`]) and it stays `not` until one settles it as committed.
-    /// A run left unresolved is closed once this one has made a backup of its own (see
+    /// A run left unresolved is closed once a newer commit is known (see
     /// [`Self::close_undecided`]), and looked up again the same way. If
     /// the snapshot was forgotten, or lost its run tag, before the lookup, nothing in the
     /// repository shows that the run committed. `record_outcome` keeps that rare by
@@ -1782,23 +1836,25 @@ impl Run<'_> {
             return;
         };
         let rechecked = journal::rechecked_runs(&self.entries);
-        let open: Vec<Entry> = self
+        let open: Vec<usize> = self
             .entries
             .iter()
-            .filter(|e| e.is_unresolved() || rechecked.contains(e.run_id.as_str()))
-            .filter(|e| e.run_id != self.run_id)
-            .cloned()
+            .enumerate()
+            .filter(|(_, e)| e.is_unresolved() || rechecked.contains(e.run_id.as_str()))
+            .filter(|(_, e)| e.run_id != self.run_id)
+            .map(|(index, _)| index)
             .collect();
-        for run in open {
+        for index in open {
+            let run = &self.entries[index];
             let id = &run.run_id;
-            let e = match reconciled_entry(listing, host, &run) {
+            let e = match reconciled_entry(listing, host, run) {
                 // Still absent, as recorded.
                 Ok(e) if e.state == State::Not && run.state == State::Not => continue,
                 Ok(e) => e,
                 Err(reason) => {
                     if run.is_unresolved() {
                         log::info!("run {id} left unresolved: {reason}");
-                        self.undecided.push((id.clone(), reason));
+                        self.undecided.push((index, reason));
                     }
                     continue;
                 }
@@ -1814,9 +1870,7 @@ impl Run<'_> {
                 e.state,
                 Quality::label(e.quality)
             );
-            if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == *id) {
-                *slot = e;
-            }
+            self.entries[index] = e;
         }
     }
 
@@ -1844,29 +1898,17 @@ impl Run<'_> {
         })
     }
 
-    /// Closes the runs this run's listing could not settle, now that this run has committed a
-    /// snapshot of its own. What stood in the way can stay for good, and `unresolved_runs`
-    /// must be able to empty without anyone editing the journal. While no newer backup exists
-    /// the older one may still be the last there is, so its run stays unresolved.
-    ///
-    /// Each run is closed by itself: the first journal failure, or a closing console, leaves
-    /// the rest to the next run. The status warns once, and an ending before the status leaves
-    /// that to the run log.
-    fn close_undecided(&mut self) {
-        let Some(newer) = self
-            .snapshot_id
-            .clone()
-            .filter(|_| self.commit == Commit::Committed)
-        else {
-            return;
-        };
-        for (id, reason) in std::mem::take(&mut self.undecided) {
+    /// Close only runs before the newer commit. A run after it may still be
+    /// the last backup there is. The first journal failure or a closing console
+    /// leaves the rest for another listing.
+    fn close_undecided(&mut self, before: usize, newer: &str) {
+        let count = self.undecided.partition_point(|(index, _)| *index < before);
+        for (index, reason) in self.undecided.drain(..count) {
             if !self.journal_intact || interrupt::close_deadline().is_some() {
                 return;
             }
-            let Some(slot) = self.entries.iter_mut().find(|e| e.run_id == id) else {
-                continue;
-            };
+            let slot = &mut self.entries[index];
+            let id = slot.run_id.clone();
             let closed = slot.closed();
             if let Err(err) = self.journal.append(&closed) {
                 self.journal_intact = false;
@@ -2528,7 +2570,11 @@ impl Run<'_> {
                 ));
             }
         }
-        self.close_undecided();
+        if self.commit == Commit::Committed
+            && let Some(snapshot) = self.snapshot_id.clone()
+        {
+            self.close_undecided(self.entries.len(), &snapshot);
+        }
         self.publish_status(exit, late.as_ref())
     }
 
@@ -2577,8 +2623,7 @@ impl Run<'_> {
         st.parent_id = counts.parent_id;
         st.vss = self.vss;
         st.vss_release = self.vss_release;
-        st.writers = self.writers;
-        st.writer_findings = self.writer_findings;
+        self.writers.publish(&mut st, &mut self.diagnostics);
         st.summary = counts.summary;
         let mut tail = self
             .diagnostics
@@ -3235,6 +3280,55 @@ mod tests {
         let other_paths = ["/other".to_owned()].into();
         assert_eq!(select_parent(&entries, &snaps, "local", &other_paths), None);
         Ok(())
+    }
+
+    #[test]
+    fn writer_samples_bound_phases_and_findings_independently() {
+        use status::limits::{MAX_WRITER_FINDINGS, MAX_WRITERS};
+        let row = hodd_vss::WriterStatus {
+            phase: hodd_vss::Phase::Prepare,
+            identity: hodd_vss::WriterIdentity {
+                instance_id: hodd_vss::Guid::NIL,
+                class_id: hodd_vss::Guid::NIL,
+                name: "\u{1f600}".repeat(MESSAGE_BYTES / 4 + 1),
+            },
+            state: hodd_vss::WriterState::FailedAtFreeze,
+            raw_state: 0,
+            failure: hodd_vss::HResult::S_OK,
+            consistency_unverified: true,
+        };
+        let mut sample = WriterSample::default();
+        sample.record(std::slice::from_ref(&row));
+        sample.record(&vec![row.clone(); MAX_WRITERS]);
+        sample.findings(&vec![WriterFinding::Failed(row); MAX_WRITER_FINDINGS + 2]);
+        assert_eq!(sample.rows.len(), MAX_WRITERS);
+        assert_eq!(sample.findings.len(), MAX_WRITER_FINDINGS);
+        assert_eq!((sample.omitted_rows, sample.omitted_findings), (1, 2));
+        assert!(
+            sample
+                .rows
+                .iter()
+                .all(|r| r.name.len() <= MESSAGE_BYTES && r.name.ends_with("..."))
+        );
+        assert!(
+            sample
+                .findings
+                .iter()
+                .all(|f| f.len() <= MESSAGE_BYTES && f.ends_with("..."))
+        );
+        let mut diagnostics = Diagnostics::default();
+        for _ in 0..status::limits::MAX_WARNINGS {
+            diagnostics.warn("unrelated".into());
+        }
+        let mut status = Status::new(None, "r".into(), "a".into(), "b".into(), 0, Commit::Not);
+        sample.publish(&mut status, &mut diagnostics);
+        diagnostics.write_status(&mut status, Vec::new(), 0);
+        assert!(
+            status
+                .warnings
+                .iter()
+                .any(|w| w == "VSS report omitted 1 writer status row(s) and 2 writer finding(s)")
+        );
     }
 
     #[test]

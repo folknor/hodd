@@ -642,14 +642,27 @@ mod tests {
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test fixture mtimes")]
-    #[cfg(unix)]
     fn old_run_dirs_are_pruned_keeping_the_current_one() -> Result<()> {
+        fn set_mtime(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+                };
+                options
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+            options.read(true).open(path)?.set_modified(time)
+        }
+
         let d = hodd_test_fixture::TestDir::new()?;
         let runs = crate::state::StateDir::new(d.path().into()).runs();
         let current = RunId::random()?.to_string();
         std::fs::create_dir_all(runs.join(&current))?;
-        let file = std::fs::File::open(runs.join(&current))?;
-        file.set_modified(std::time::UNIX_EPOCH)?;
+        set_mtime(&runs.join(&current), std::time::UNIX_EPOCH)?;
         let mut ids = Vec::new();
         for n in 0..KEPT_RUN_DIRS + 3 {
             let id = RunId::random()?.to_string();
@@ -657,7 +670,7 @@ mod tests {
             std::fs::create_dir(&dir)?;
             std::fs::write(dir.join("h.log"), b"x")?;
             let age = std::time::Duration::from_secs(1000 - u64::try_from(n)?);
-            std::fs::File::open(&dir)?.set_modified(std::time::SystemTime::now() - age)?;
+            set_mtime(&dir, std::time::SystemTime::now() - age)?;
             ids.push(id);
         }
         std::fs::create_dir(runs.join("not-a-run"))?;
@@ -843,10 +856,13 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     }
 
     #[test]
-    #[cfg(unix)]
     fn artifact_paths_must_lie_under_a_root() -> Result<()> {
-        let roots = Roots::parse(&["/s", "/data/db"])?;
-        let within = |p: &str| hodd_source::artifact_key(p, &roots).is_ok();
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let path = |suffix: &str| {
+            format!("{}{suffix}", dir.path().display()).replace('/', std::path::MAIN_SEPARATOR_STR)
+        };
+        let roots = Roots::parse(&[&path("/s"), &path("/data/db")])?;
+        let within = |p: &str| hodd_source::artifact_key(&path(p), &roots).is_ok();
         assert!(within("/s/x.bak"));
         assert!(within("/data/db/a/b.bak"));
         assert!(!within("/data/dbx/b.bak"));

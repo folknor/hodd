@@ -139,6 +139,12 @@ therefore fails if `keys/`, `snapshots/`, `index/` or `data/` is missing, or if 
 but no snapshot. It looks at the start and again right before prune. Restic then lists the
 files itself, so keep the volumes mounted until maintenance has ended.
 
+If just one snapshot disappears while others remain, the check can still pass.
+It checks the snapshots present and has no independent record of which should
+exist. The backup hosts keep limited journal history. To detect unexpected
+losses, keep a separate list of snapshot IDs and compare it with the repository
+and the snapshots deliberately removed or rewritten.
+
 A repository whose first backup was interrupted can also have data and no snapshot. Maintenance
 then fails until a backup finishes, and that backup can use the data already indexed. In a unit
 with several repositories, the ones after it are skipped for as long, so add a repository to the
@@ -276,6 +282,11 @@ to keep without reading either. A damaged copy, or one forged by a client,
 could otherwise survive while the good one is deleted. Maintenance stops
 before changing anything if this check finds a bad pack.
 
+Restic can delete unindexed packs before repacking. If you suspect a lost
+index, stop automatic maintenance and preserve the repository before another
+`--apply`. An unindexed pack can hold a recoverable copy that the check never
+read. See [Backups fail on an index file](#backups-fail-on-an-index-file).
+
 The check in a preview and the check after prune validate repository structure and
 pack presence. `--read-data` makes them read every pack too. After prune, that
 verifies all surviving packs, including those prune just wrote, before the
@@ -401,16 +412,19 @@ restic -r /path/to/working-copy repair snapshots --dry-run
 Restic commands that write replacement snapshots (`repair snapshots`, `tag`,
 `rewrite` and `copy`) drop hodd's error counts. Hodd treats completeness as
 unknown and may read every file again on the next backup. An unfinished run
-with only a rewritten snapshot stays in `unresolved_runs` until a later run has
-looked for it and committed a backup of its own, unless it had recorded that it
-committed. Either way it is then closed without a quality. If you delete an
-unfinished run's last snapshot or remove its last `hodd-run` tag before the next run, hodd
-records the run as `not` once it gets a complete listing.
+with only a rewritten snapshot stays in `unresolved_runs` until a later lookup
+finds a newer commit in the journal or the current backup commits, unless
+the unfinished run itself had already recorded its commit. Either way it is
+then closed without a quality. If the run never recorded its commit and you
+delete its last snapshot or remove its last `hodd-run` tag before the next run,
+hodd records it as `not` once it gets a complete listing.
 
 Even without `--forget`, an actual snapshot repair can delete a snapshot
 whose root tree cannot be loaded. `repair packs` can delete packs after a
-read failure. Keep the original for recovery and review any lost paths and
-snapshots before accepting a repair. Run `restic check --read-data` against
+read failure. If a file refers to a chunk missing from the source index,
+`restic copy` can save the snapshot without the chunk. Keep the original for
+recovery and review any lost paths and snapshots before accepting a repair.
+Run `restic check --read-data` against
 the recovered repository, test restores and review a fresh maintenance
 preview before resuming automatic deletion.
 

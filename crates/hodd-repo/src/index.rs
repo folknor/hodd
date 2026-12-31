@@ -244,6 +244,10 @@ impl GlobalIndex {
             {
                 _ = unreferenced.remove(&*pack.id);
             }
+            // Any exclusion supplied outside the index files must split the packs
+            // before this call, in every file. An excluded pack can still supply
+            // a parent tree through extend_marked, but even one live entry here
+            // would let a new backup depend on a pack scheduled for removal.
             collector.extend(index.packs);
             // Packs a pruner (rustic) marked stay out of the index proper;
             // their trees are kept only as parent read hints.

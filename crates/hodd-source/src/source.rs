@@ -283,7 +283,7 @@ struct Read {
     from: OpenFrom,
     path: PathBuf,
     expect: FileId,
-    filter: Option<u32>,
+    filter: Option<(u32, u64)>,
 }
 
 impl BackupFile {
@@ -304,6 +304,10 @@ mod reader {
     #[derive(Debug)]
     pub enum BackupReader {
         File(File),
+        // The size limit and parent comparison use logical EOF. A filter delivering
+        // another length could be serving its backing data. Even on a live volume
+        // we cannot distinguish that from a concurrent write, so fail this file.
+        Filter { file: File, remaining: u64 },
         Empty,
     }
 
@@ -311,6 +315,24 @@ mod reader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self {
                 Self::File(f) => f.read(buf),
+                Self::Filter { file, remaining } => {
+                    let n = file.read(buf)?;
+                    if n == 0 && !buf.is_empty() && *remaining != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "filter-backed file ended {remaining} bytes before logical EOF"
+                            ),
+                        ));
+                    }
+                    *remaining = remaining.checked_sub(n as u64).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "filter-backed file exceeded logical EOF",
+                        )
+                    })?;
+                    Ok(n)
+                }
                 Self::Empty => Ok(0),
             }
         }
@@ -328,12 +350,18 @@ impl ReadSourceOpen for BackupFile {
                 path,
                 expect,
                 filter,
-            }) => match from {
-                OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect, filter),
-                OpenFrom::Path => sys::open(&path, expect, filter),
+            }) => {
+                let tag = filter.map(|(tag, _)| tag);
+                let file = match from {
+                    OpenFrom::At(dir, name) => sys::open_at(&dir, &name, expect, tag),
+                    OpenFrom::Path => sys::open(&path, expect, tag),
+                }
+                .map_err(|e| io_error(&self.original, &path, "open", e))?;
+                Ok(match filter {
+                    Some((_, remaining)) => BackupReader::Filter { file, remaining },
+                    None => BackupReader::File(file),
+                })
             }
-            .map(BackupReader::File)
-            .map_err(|e| io_error(&self.original, &path, "open", e)),
         }
     }
 }
@@ -644,6 +672,9 @@ impl<R: Resolver> ShadowWalk<R> {
     ) -> Option<Item> {
         let (node_type, open) = match &st.kind {
             Kind::Dir => {
+                // Even a planned mount comes here if the shadow contains
+                // an ordinary folder. Planning supplies volumes, never a
+                // second path lookup that could redirect this directory.
                 return self.dir(
                     original,
                     Some(st),
@@ -664,7 +695,7 @@ impl<R: Resolver> ShadowWalk<R> {
                 self.shared.notes.warn(
                     WalkNoteKind::MetadataOnly,
                     Some(&original),
-                    &format!("directory recorded empty, children not read ({why})"),
+                    &format!("directory recorded empty, all children skipped including local files ({why})"),
                 );
                 (NodeType::Dir, None)
             }
@@ -798,7 +829,7 @@ impl<R: Resolver> ShadowWalk<R> {
                     from,
                     path: read.to_path_buf(),
                     expect: st.id,
-                    filter,
+                    filter: filter.map(|tag| (tag, st.size)),
                 }),
             }),
         ))
@@ -1503,6 +1534,25 @@ mod tests {
         let mut content = String::new();
         io::Read::read_to_string(&mut open_file(entry.open)?, &mut content)?;
         assert_eq!(content, "file content");
+        for (size, kind) in [
+            (11, io::ErrorKind::InvalidData),
+            (13, io::ErrorKind::UnexpectedEof),
+        ] {
+            st.size = size;
+            let entry = next_entry(walk.visit_stat(
+                PathBuf::from("/original/file"),
+                &file,
+                None,
+                false,
+                &st,
+            ))?;
+            let mut reader = open_file(entry.open)?;
+            assert_eq!(io::Read::read(&mut reader, &mut [])?, 0);
+            let Err(error) = io::Read::read_to_end(&mut reader, &mut Vec::new()) else {
+                anyhow::bail!("accepted incorrect logical size {size}");
+            };
+            assert_eq!(error.kind(), kind);
+        }
 
         let mut st = sys::stat(&file, &sys::WalkState::default())?;
         st.kind = Kind::MetadataOnly(Unread::UnsupportedReparseTag {
@@ -1534,7 +1584,7 @@ mod tests {
         assert_eq!(metadata_only.len(), 2);
         assert_eq!(
             metadata_only[0].1,
-            "directory recorded empty, children not read (cloud placeholder, recall attribute set)"
+            "directory recorded empty, all children skipped including local files (cloud placeholder, recall attribute set)"
         );
         Ok(())
     }

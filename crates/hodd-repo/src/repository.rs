@@ -521,7 +521,9 @@ impl Repository<IndexedIdsStatus> {
 
     /// Get a [`Node`] from a [`SnapshotFile`] and a `path`
     ///
-    /// This traverses into the path to get the node.
+    /// This traverses cached or stored trees starting from the supplied snapshot.
+    /// It checks no file data and gives no proof that the store can still serve
+    /// the snapshot, its index or the whole path.
     ///
     /// # Arguments
     ///

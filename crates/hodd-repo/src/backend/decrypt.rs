@@ -710,7 +710,8 @@ pub struct DecryptBackend<C: CryptoKey> {
     key: C,
     /// The zstd level to write with; `None` writes uncompressed.
     zstd: Option<Level>,
-    /// Whether to do an extra verification by decompressing and decrypting the data
+    /// Check prepared bytes before upload. Repair and copy must verify unconditionally
+    /// and also read back the stored result before relying on it.
     extra_verify: bool,
     read_warnings: ReadWarningSink,
 }

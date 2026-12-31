@@ -290,9 +290,10 @@ if ($uncovered.Count -gt 0) {
 # Do not sweep partials from earlier runs. A failed attempt removes its own when the server
 # reported the statement over (above); what remains is a killed hook's or a lost
 # connection's, and proving no BACKUP still writes it needs server-wide request visibility
-# (VIEW SERVER STATE), a tie from request to file, and a guarantee nothing reopens it after
-# the check. A killed hook may leave SQL Server writing one;
-# deleting it can discard a still-running backup, and even a sharing violation would fail
+# beyond the hook's required permissions, a tie from request to file, and a guarantee
+# nothing reopens it after the check. Neither age nor a fresh run id proves that.
+# Each interrupted run can leave another full-sized file per database.
+# Deleting it can discard a still-running backup, and even a sharing violation would fail
 # this hook before its manifest is written. Remove leftovers manually after confirming that
 # no SQL BACKUP is still writing them.
 

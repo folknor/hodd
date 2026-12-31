@@ -121,7 +121,7 @@ function Write-HoddTestConfig {
         [Parameter(Mandatory)][string]$PasswordFile,
         [Parameter(Mandatory)][ValidateSet('dpapi', 'plain')][string]$PasswordFormat,
         [Parameter(Mandatory)][string[]]$Roots,
-        [Parameter(Mandatory)][ValidateSet('required', 'off')][string]$Vss,
+        [Parameter(Mandatory)][ValidateSet('required', 'preferred', 'off')][string]$Vss,
         [Parameter(Mandatory)][string]$MaxRuntime,
         [Parameter(Mandatory)][string]$CleanupBudget,
         # Without it, hodd keeps its state beside the config.

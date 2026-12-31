@@ -227,6 +227,8 @@ function Get-FixturePath {
 # state directory, the test server's login or none, no hooks, no maintenance window, no
 # event log. It refuses a test repository at the production endpoint (a different endpoint
 # reaching the same storage is not caught, so the test repository must be a dedicated one).
+# Derivation does no authenticated production reads. Enforce isolation at the
+# server by denying the test account writes to the production repository.
 function New-BackupConfig([string]$Step) {
     $path = Join-Path (Join-Path $work $Step) 'smoke.toml'
     $derive = @('derive-test-config', '--config', $Config, '--output', $path,
@@ -298,6 +300,10 @@ function Restore-TestFolder {
     $folder = Get-FixturePath
     $resticPath = ConvertTo-ResticPath $folder
     $target = Join-Path $work 'restore'
+    # Only the built-in probe changes owner and group to distinguish a restore
+    # from the token defaults. Never change the caller's tree. SACLs, EAs,
+    # attributes and times need controlled fixtures like the Windows end-to-end
+    # suite's, with audit privilege and a separate helper for native EAs.
     $aclProbe = if (-not $TestFolder) { $folder }
     New-SmokeRestoreTarget $target $aclProbe
     Invoke-TestRestic @('restore', $id, '--target', $target, '--include', $resticPath)

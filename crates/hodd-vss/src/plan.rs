@@ -25,6 +25,9 @@ pub(crate) struct SourceRoot {
 /// The drive roots that two discoveries, one before and one after that of the source roots,
 /// found to be the same directory, and a warning for each drive where they did not. A letter
 /// moved in between would put another volume's directories above a root.
+/// Test the two observations with a scripted topology. Reassigning a real
+/// drive on a timer cannot target that interval, or supply a second GUID for
+/// a volume on demand. Verification against the shadow still follows.
 #[cfg(any(windows, test))]
 pub(crate) fn stable_drives<E: std::fmt::Display>(
     before: Vec<(ParsedPath, Result<SourceRoot, E>)>,

@@ -475,6 +475,10 @@ impl Layout {
     /// a link that is removed later would uncover. Not seen are aliases made after the
     /// check, and storage reached under names the filesystem does not resolve to one path: a
     /// local directory and a share exporting it, two overlapping shares, a bind mount.
+    /// Mapped drives and folder mounts count only where canonicalization
+    /// supplies a common spelling. Do not probe shares or create files to
+    /// establish identity here: the test can have different credentials and
+    /// its state and repository may not exist yet.
     pub fn check_apart(&self, production: &Self) -> Result<()> {
         let test = &self.resolved().context("the test config")?;
         let production = &production.resolved().context("the production config")?;
@@ -637,7 +641,6 @@ mod tests {
     }
 
     /// A layout in `dir`, with its state directory in `state` below it.
-    #[cfg(unix)]
     fn layout_in(dir: &Path) -> Layout {
         Layout::new(
             &StateDir::new(dir.join("state")),
@@ -756,16 +759,7 @@ mod tests {
             .current_dir(fixture.path())
             .status()?;
         anyhow::ensure!(status.success(), "mklink failed: {status}");
-        let layout = |dir: &str| {
-            let dir = at(dir);
-            Layout::new(
-                &StateDir::new(dir.join("state")),
-                &dir.join("status.json"),
-                &dir.join("password"),
-                None,
-                &dir.join("hodd.toml"),
-            )
-        };
+        let layout = |dir: &str| layout_in(&at(dir));
         let production = layout("Target");
         for dir in [
             "Junction",
@@ -777,6 +771,68 @@ mod tests {
         }
         layout(r"Junction\own").check_apart(&production)?;
         layout("Own").check_apart(&production)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires 8.3 aliases on the scratch volume"]
+    fn short_name_counts_between_configs() -> Result<()> {
+        use std::os::windows::process::CommandExt as _;
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let dir = fixture.path().join("Long Directory Name");
+        std::fs::create_dir(&dir)?;
+        // Expand only the fixed ASCII leaf. The scratch path can be non-ASCII.
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(fixture.path())
+            .args(["/d", "/c"])
+            .raw_arg(r#"for %I in ("Long Directory Name") do @echo %~snxI"#)
+            .output()?;
+        anyhow::ensure!(output.status.success(), "short name lookup failed");
+        let short = fixture
+            .path()
+            .join(std::str::from_utf8(&output.stdout)?.trim());
+        assert_ne!(short, dir);
+        assert!(same_place(&short, &dir)?);
+        assert!(layout_in(&short).check_apart(&layout_in(&dir)).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn substituted_and_absent_drives_between_configs() -> Result<()> {
+        use std::process::Command;
+        struct Drive(String);
+        impl Drop for Drive {
+            fn drop(&mut self) {
+                _ = Command::new("subst.exe").args([&self.0, "/d"]).status();
+            }
+        }
+
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let production = layout_in(fixture.path());
+        for letter in ('D'..='Z').rev() {
+            let drive = format!("{letter}:");
+            if !Command::new("subst.exe")
+                .arg(&drive)
+                .arg(fixture.path())
+                .output()?
+                .status
+                .success()
+            {
+                continue;
+            }
+            let mapped = Drive(drive);
+            let root = PathBuf::from(format!(r"{}\", mapped.0));
+            let alias = layout_in(&root);
+            assert!(same_place(&root, fixture.path())?);
+            assert!(alias.check_apart(&production).is_err());
+            layout_in(&root.join("own")).check_apart(&production)?;
+            drop(mapped);
+            assert!(spellings(&root).is_err());
+            assert!(alias.check_apart(&production).is_err());
+            return Ok(());
+        }
+        bail!("no drive letter for subst")
     }
 
     #[cfg(windows)]

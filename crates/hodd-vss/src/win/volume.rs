@@ -88,13 +88,16 @@ impl Drop for Handle {
     }
 }
 
-/// Opens `path` without following a final reparse point.
+/// Opens `path` without following a final reparse point. Live discovery
+/// needs the resolved name and volume even under a cloud-managed ancestor.
+/// Looking up a child there can fetch directory entries. No-recall on the
+/// final component would not constrain those intermediate lookups.
 fn open_no_follow(path: &[u16], access: u32, budget: &Budget) -> Result<Handle, Error> {
     budget.win32("CreateFileW", path, || open_with(path, access, 0))
 }
 
 /// Classifies the directory `path` above a source root in a shadow copy
-/// ([`classify_ancestor`]). Follows no final reparse point and recalls nothing. The walker and
+/// ([`classify_ancestor`]). Requests no recall and follows no final reparse point. The walker and
 /// [`verify_root`] both ask here, so they make the same calls and apply the same rule.
 pub fn probe_ancestor(path: &[u16]) -> io::Result<Ancestor> {
     let handle = open_with(path, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL)?;

@@ -19,6 +19,8 @@
 //!   after one more look at the deadline and the interrupt. A start that was given up never
 //!   runs any of its program. Its thread can stay behind in the system call, so the process
 //!   must then be ended without it ([`start_left_behind`]).
+//!   The bound is on supervision. Windows may still have to finish cancelling
+//!   I/O inside process creation before the supervisor process disappears.
 //! - Linux: the forked child does all that can block (`linux`), and is killed like a running
 //!   one. Its program can still begin in the moment before the kill.
 
@@ -1456,6 +1458,46 @@ mod win {
             },
             group: Group(None),
         })
+    }
+
+    // Give up the start on either side of the send. Keep a process handle so that
+    // the exit check cannot race PID reuse. The marker would be the command's first
+    // action if the primary thread were ever resumed.
+    #[test]
+    fn abandoned_start_closes_the_job_without_running_the_child() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let marker = dir.path().join("ran");
+        let mut launch = Launch::new("cmd.exe".into(), std::env::vars_os().collect());
+        launch.cwd = Some(dir.path().to_owned());
+        launch.no_console = true;
+        launch.args = ["/d", "/c", "echo ran>ran"].map(Into::into).into();
+        for sent_first in [false, true] {
+            let wanted = Arc::new(());
+            let created = create(
+                &launch,
+                &[null()?, null()?, null()?],
+                &Arc::downgrade(&wanted),
+            )?;
+            let process = created.process.try_clone()?;
+            let (sender, result) = mpsc::sync_channel(1);
+            let starting = Starting {
+                result,
+                ended: Arc::new(Wake::new()?),
+                _wanted: wanted,
+            };
+            if sent_first {
+                assert!(sender.send(Ok(created)).is_ok());
+                drop(starting);
+            } else {
+                drop(starting);
+                assert!(sender.send(Ok(created)).is_err());
+            }
+            // SAFETY: process is a live duplicate with synchronize access.
+            let wait = unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+            assert_eq!(wait, WAIT_OBJECT_0);
+            assert!(!marker.try_exists()?);
+        }
+        Ok(())
     }
 
     /// Looks the program up and creates its process, suspended.

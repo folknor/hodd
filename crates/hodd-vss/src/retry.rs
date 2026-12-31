@@ -209,6 +209,7 @@ mod tests {
         );
         let e = out.expect_err("the retries run out");
         assert_eq!(e.history.prior_failures.len(), 2);
+        assert!(e.to_string().ends_with("(after 3 attempts)"));
         assert!(!skipped(&e));
         assert_eq!(slept.len(), 2);
         let (out, _) = script(

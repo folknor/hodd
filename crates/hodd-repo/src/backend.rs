@@ -992,8 +992,13 @@ pub trait WriteBackend: ReadBackend {
     /// The file is created only if the name is free; an existing file is never replaced.
     /// If the name is taken, the call succeeds only if the stored bytes equal `content`, so
     /// a retry after a lost reply (or a re-run of the same write) is idempotent while a
-    /// file another writer published makes it fail. Durability errors are never excused:
-    /// a write that may not survive a crash fails even if the bytes are already in place.
+    /// different file another writer published makes it fail. An observed durability
+    /// error fails the write even if the bytes are already in place. This cannot
+    /// establish the durability of a directory entry on Windows or of a remote store.
+    ///
+    /// Success can rest on an acknowledgement alone if read-back failed. Before
+    /// retiring any original, read and verify its replacement from the store,
+    /// bypassing the cache.
     ///
     /// # Errors
     ///
@@ -1001,7 +1006,8 @@ pub trait WriteBackend: ReadBackend {
     /// * If a different file already exists under the name (code [`FILE_EXISTS`]).
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()>;
 
-    /// Removes the given file.
+    /// Removes the given file. The removal can be lost on a crash. Do not use this
+    /// to order the removal of indexes and the packs they name.
     ///
     /// # Arguments
     ///

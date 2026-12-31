@@ -155,6 +155,59 @@ fn volume_mount(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read kernel output directly, independently of the walker's link classification.
+/// The mount target is synthetic, but even that buffer goes through NTFS.
+#[test]
+fn kernel_reparse_buffers_decode_to_the_original_targets() -> anyhow::Result<()> {
+    use hodd_vss::path::parse_reparse_link;
+    use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+
+    let scratch = TestDir::new()?;
+    let root = scratch.path();
+    let target = root.join("Target");
+    fs::create_dir(&target)?;
+    junction(root)?;
+    symlink_dir(&target, root.join("Absolute"))?;
+    symlink_dir("Target", root.join("Relative"))?;
+    fs::create_dir(root.join("Mount"))?;
+    volume_mount(&root.join("Mount"))?;
+    let absolute = target.to_str().context("non-Unicode test path")?;
+    for (name, expected, flags) in [
+        ("Absolute", absolute, Some(0)),
+        ("Relative", "Target", Some(1)),
+        ("Junction", absolute, None),
+        ("Mount", MOUNTED, None),
+    ] {
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root.join(name))?;
+        let mut bytes = vec![0u8; 16 * 1024];
+        let mut returned = 0;
+        // SAFETY: live handle, no input, writable output of the supplied size, synchronous I/O.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle.as_raw_handle(),
+                FSCTL_GET_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+                bytes.as_mut_ptr().cast(),
+                u32::try_from(bytes.len())?,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error()).context("FSCTL_GET_REPARSE_POINT");
+        }
+        let link = parse_reparse_link(&bytes[..usize::try_from(returned)?]).context(name)?;
+        assert_eq!(link.symlink_flags, flags, "{name}");
+        let path = hodd_vss::path::win32_link_target(&link.substitute_name);
+        assert_eq!(String::from_utf16(&path)?, expected, "{name}");
+    }
+    Ok(())
+}
+
 struct ReadOnly(PathBuf);
 
 impl Drop for ReadOnly {
@@ -369,6 +422,7 @@ fn live_walk_uses_ntfs_entries_and_reads_logical_bytes() -> anyhow::Result<()> {
     assert!(compressed.node.is_file());
     assert_eq!(attributes(compressed)? & FILE_ATTRIBUTE_REPARSE_POINT, 0);
     assert_eq!(read(compressed)?, logical);
+    assert_eq!(compressed.node.meta.size, u64::try_from(logical.len())?);
     let notes = notes
         .0
         .lock()
@@ -616,6 +670,13 @@ fn live_link_roots_are_error_entries_and_junction_aliases_are_rejected() -> anyh
         assert!(walk.next().is_none());
     }
 
+    // A hook can reach the same root through a junction at the same depth.
+    // Its manifest must still name the artifact the way the snapshot does.
+    let selected = canonical_roots(&roots(&[root.join("Target")])?)?;
+    let alias = root.join(r"Junction\payload");
+    let key = hodd_source::artifact_key(alias.to_str().context("junction path")?, &selected)?;
+    assert_eq!(Path::new(&key), selected.as_paths()[0].join("Payload"));
+
     let roots = roots(&[root.join("Target"), root.join(r"Junction\Payload")])?;
     assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
     Ok(())
@@ -650,6 +711,15 @@ fn short_name_root_alias_is_rejected() -> anyhow::Result<()> {
         "scratch directory has no short alias for {}",
         long.display()
     );
+    // The same stage directory may be spelled with an 8.3 component in a
+    // hook manifest, both as a root and as a child of the configured root.
+    fs::write(long.join("Probe.bak"), b"artifact")?;
+    let alias = short.join("Probe.bak");
+    for root in [long.as_path(), fixture.path()] {
+        let selected = canonical_roots(&roots(&[root.to_path_buf()])?)?;
+        let key = hodd_source::artifact_key(alias.to_str().context("short path")?, &selected)?;
+        assert_eq!(Path::new(&key), long.join("Probe.bak"));
+    }
     let roots = roots(&[long, short])?;
     assert!(matches!(check_aliases(&roots), Err(RootError::Alias(..))));
     Ok(())
@@ -684,6 +754,9 @@ fn relative_file_open_rejects_a_replaced_entry() -> anyhow::Result<()> {
 #[test]
 #[ignore = "needs an elevated Windows VM and an explicit two-hop volume-mount fixture"]
 fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
+    // The hosted VSS provider rejected nested VHDX snapshots. Supplying the
+    // fixture opts into a real three-volume set. Never substitute a live
+    // child here, which would make a missing shadow invisible to this test.
     let fixture = std::env::var_os("HODD_VSS_MOUNT_FIXTURE")
         .filter(|path| !path.is_empty())
         .context("set HODD_VSS_MOUNT_FIXTURE to a supported two-hop mount fixture")?;
@@ -959,6 +1032,75 @@ fn volume_mounts_are_crossed_by_target_and_junctions_are_not() -> anyhow::Result
             &[Some(mount.as_path())]
         };
         assert_eq!(warned, expected, "{notes:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn native_multi_root_walk_orders_components_before_children() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let first = fixture.path().join(r"a\leaf");
+    let last = fixture.path().join("a-z");
+    for root in [&first, &last] {
+        fs::create_dir_all(root)?;
+        fs::write(root.join("child"), b"data")?;
+    }
+    let selected = canonical_roots(&roots(&[last.clone(), first.clone()])?)?;
+    let (entries, _) = collect(selected, LiveResolver, &ExcludeRules::default())?;
+    let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+    assert_eq!(
+        paths,
+        [
+            first.clone(),
+            first.join("child"),
+            last.clone(),
+            last.join("child")
+        ]
+    );
+    Ok(())
+}
+
+/// Real NTFS mount records with the captured volume supplied by the resolver.
+/// The root-volume case must stop at the link even with a folder above the mounts.
+#[test]
+fn renamed_mount_parent_siblings_and_return_to_root() -> anyhow::Result<()> {
+    let fixture = TestDir::new()?;
+    let source = fixture.path().join("Source");
+    let volume = fixture.path().join("Volume");
+    fs::create_dir(&volume)?;
+    fs::write(volume.join("probe"), b"mounted")?;
+    for name in ["one", "two"] {
+        let path = source.join("before").join(name);
+        fs::create_dir_all(&path)?;
+        volume_mount(&path)?;
+    }
+    let selected = canonical_roots(&roots(std::slice::from_ref(&source))?)?;
+    let captured = Mounted(live(&volume)?);
+    fs::rename(source.join("before"), source.join("after"))?;
+    let rules = ExcludeRules::default();
+    let (entries, _) = collect(selected.clone(), captured, &rules)?;
+    let (back, notes) = collect(selected, Mounted(live(&source)?), &rules)?;
+    let notes = notes
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for name in ["one", "two"] {
+        let path = source.join("after").join(name);
+        let child = path.join("probe");
+        let entry = entries
+            .iter()
+            .find(|e| e.path == child)
+            .context("missing child of renamed mount")?;
+        assert_eq!(read(entry)?, b"mounted");
+        assert!(back.iter().any(|e| e.path == path && e.node.is_symlink()));
+        assert!(
+            notes.iter().any(|(kind, at, detail)| {
+                *kind == WalkNoteKind::BlockedMount
+                    && at.as_ref() == Some(&path)
+                    && detail.contains(&format!("from {},", source.display()))
+            }),
+            "{notes:?}"
+        );
     }
     Ok(())
 }

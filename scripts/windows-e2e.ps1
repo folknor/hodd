@@ -250,6 +250,28 @@ function Test-FixtureSmoke {
         $env:RESTIC_REST_USERNAME = $user
         $env:RESTIC_REST_PASSWORD = $secret
         Assert-FixtureSmoke $lines $options $secret
+
+        # Only the disposable sentinel is in the configured roots. The full range
+        # must restore the small snapshot even though the full one is newer.
+        $range = @(Invoke-Native (Join-Path $PSHOME 'pwsh.exe') @(
+            '-NoProfile', '-NonInteractive', '-File', $smoke, '-Exe', $hodd, '-Config', $cfg,
+            '-Through', 'Restore', '-ResticExe', $restic, '-ResticPasswordFile', $resticPasswordFile,
+            '-TestRepositoryUrl', $repo, '-TestHttpUser', $user, '-TestHttpPasswordFile', $httpPasswordFile
+        ) | Tee-Object -FilePath (Join-Path $logs 'range-smoke.txt'))
+        $steps = 'CheckConfig', 'CheckSystem', 'VssTest', 'DryRun', 'SmallBackup', 'FullBackup', 'Restore'
+        if (($range -match '^PASS ' -join ',') -ne "PASS $($steps -join ',PASS ')" -or
+            !($range -match '^Compared 2 entries from ')) {
+            throw 'Expected the full smoke sequence and a successful fixture comparison'
+        }
+        $zip = ($range -match '^Diagnostic zip ')[0] -replace '^Diagnostic zip ', ''
+        $diagnostics = Join-Path $root 'range-diagnostics'
+        Expand-Archive -LiteralPath $zip -DestinationPath $diagnostics
+        $status = Get-Content -LiteralPath (Join-Path $diagnostics 'logs/FullBackup-status.json') -Raw | ConvertFrom-Json
+        Assert-CompleteBackup $status
+        $sentinel = ConvertTo-ResticPath (Join-Path $outside 'sentinel.txt')
+        if ((Invoke-Native $restic ($options + @('ls', $status.snapshot_id, $sentinel))) -cnotcontains $sentinel) {
+            throw 'FullBackup did not include the configured root sentinel'
+        }
     } finally {
         Remove-Item Env:RESTIC_REST_USERNAME, Env:RESTIC_REST_PASSWORD -ErrorAction SilentlyContinue
         if (-not $loginServer.process.HasExited) { $loginServer.process.Kill() }
@@ -600,7 +622,10 @@ function Invoke-Setup {
     Invoke-TestCase 'hodd check-config' { Invoke-Hodd 'check-config' }
 }
 
-# hodd's own backup while a file is locked. Every later check of a snapshot needs this one.
+# Share mode zero distinguishes this backup from live reads (the lifecycle harness
+# checks the sharing violation). The VSS test exclusive_file_reads_frozen_content
+# writes after snapshot creation and checks the old bytes. This harness has no
+# snapshot-created signal. A timed write here could change the snapshot itself.
 function Invoke-FirstBackup {
     try {
         Invoke-TestCase 'hold source file with share mode zero' {
@@ -634,6 +659,10 @@ function Invoke-FirstBackup {
         Invoke-TestCase 'keep the status of the backup' {
             Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'backup-status.json')
         }
+    }
+    Invoke-TestCase 'append-only repository lock was released' {
+        $locks = Join-Path $root 'repository/smoke/locks'
+        if (Get-ChildItem -LiteralPath $locks -Force -File) { throw 'Backup left a repository lock' }
     }
     # The worker's debug line proves its stderr reaches the run log through the supervisor's
     # relay, tagged with the run. The e2e test of the hodd crate looks for the start of the same
@@ -686,6 +715,81 @@ function Invoke-RestoreCases {
     }
 }
 
+# Both drive letters are on one NTFS volume. This exercises a real shadow
+# through subst without requiring a second VSS provider or changing mount points.
+function Test-DriveRestore {
+    $parent = (New-Item -ItemType Directory (Join-Path $root 'above')).FullName
+    $first = (New-Item -ItemType Directory (Join-Path $parent 'first')).FullName
+    $drive = (New-Item -ItemType Directory (Join-Path $root 'alias-target')).FullName
+    $second = (New-Item -ItemType Directory (Join-Path $drive 'second')).FullName
+    # Restic unquotes the bytes of a node name and Go on Windows converts
+    # WTF-8 to UTF-16. Keep this name out of native argv and PowerShell JSON.
+    $name = 'lone-' + [char]0xd800 + '.txt'
+    [IO.File]::WriteAllText([IO.Path]::Combine($second, $name), 'surrogate')
+    $link = Join-Path $first 'file'
+    [IO.File]::WriteAllText($link, 'linked')
+    $null = New-Item -ItemType HardLink -Path (Join-Path $first 'alias') -Target $link
+    [IO.File]::WriteAllText("$($link):extra", 'not backed up')
+    if ('extra' -cnotin (Get-Item -LiteralPath $link -Stream *).Stream) { throw 'Missing fixture stream' }
+    $sparse = Join-Path $first 'sparse'
+    $payload = [byte[]]::new(4MB)
+    $payload[0] = 1
+    $payload[-1] = 2
+    [IO.File]::WriteAllBytes($sparse, $payload)
+    Invoke-Native 'fsutil.exe' @('sparse', 'setflag', $sparse) | Out-Host
+    Invoke-Native 'fsutil.exe' @('sparse', 'setrange', $sparse, '1048576', '2097152') | Out-Host
+    # A made-up ancestor would lack the timestamps. Use different, stable
+    # values so a lookup of the physical drive for the alias also fails.
+    [IO.Directory]::SetLastWriteTimeUtc($parent, [datetime]'2006-08-09T01:02:03Z')
+    [IO.Directory]::SetLastWriteTimeUtc($drive, [datetime]'2007-08-09T04:05:06Z')
+    $letter = 90..71 | ForEach-Object { "$([char]$_):" } |
+        Where-Object { "$_\" -notin [IO.Directory]::GetLogicalDrives() } | Select-Object -First 1
+    if (!$letter) { throw 'No letter for subst' }
+    Invoke-Native 'subst.exe' @($letter, $drive)
+    try {
+        $paths = @($first, "$letter\second")
+        $cfg = Join-Path $root 'drive-restore.toml'
+        $layoutState = Join-Path $root 'drive-state'
+        Write-HoddTestConfig @configInputs -Path $cfg -Roots $paths -StateDir $layoutState
+        $layoutFacts = Get-E2eFacts $cfg $paths $layoutState
+        Invoke-LoggedHodd -Exe $hodd -Logs $logs -Label 'drive-restore' -Arguments @('backup', '--config', $cfg)
+        $status = Read-HoddStatus $layoutFacts
+        Assert-CompleteBackup $status
+        if (!($status.warnings -like '*alternate data streams not backed up*')) { throw 'Missing stream warning' }
+    } finally {
+        Invoke-Native 'subst.exe' @($letter, '/d')
+    }
+    $target = Join-Path $root 'drive-restore'
+    Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'restore',
+        $status.snapshot_id, '--target', $target, '--sparse')
+    $restored = Get-ResticRestorePath $target $first
+    $aliasDrive = Get-ResticRestorePath $target "$letter\"
+    $original = [IO.Path]::Combine($aliasDrive, 'second', $name)
+    if ([IO.File]::ReadAllText($original) -cne 'surrogate') { throw 'Lone surrogate lost on restore' }
+    foreach ($pair in @(@($parent, (Split-Path $restored)), @($drive, $aliasDrive))) {
+        if ([IO.Directory]::GetLastWriteTimeUtc($pair[0]) -ne [IO.Directory]::GetLastWriteTimeUtc($pair[1])) {
+            throw "Wrong restored ancestor timestamp for $($pair[0])"
+        }
+    }
+    $physical = Get-ResticRestorePath $target ([IO.Path]::GetPathRoot($first))
+    foreach ($folder in $physical, $aliasDrive) {
+        if ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]'Hidden, System') {
+            throw "$folder inherited volume attributes"
+        }
+    }
+    $copy = Join-Path $restored 'sparse'
+    if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $sparse).Hash) {
+        throw 'Sparse file content differs'
+    }
+    # Holes depend on the restorer and destination. Retain the actual allocation
+    # for diagnosis without requiring the same extent boundaries as the source.
+    Invoke-Native 'fsutil.exe' @('file', 'queryallocranges', 'offset=0', 'length=4194304', $copy) | Out-Host
+    $restoredLink = Join-Path $restored 'file'
+    if ('extra' -cin (Get-Item -LiteralPath $restoredLink -Stream *).Stream) { throw 'Unexpected alternate stream' }
+    [IO.File]::WriteAllText($restoredLink, 'changed')
+    if ([IO.File]::ReadAllText((Join-Path $restored 'alias')) -cne 'changed') { throw 'Hard link identity lost' }
+}
+
 function Invoke-ScheduledCases {
     Invoke-TestCase -Required 'register and run scheduled backup as SYSTEM' {
         $previousRunId = (Read-Status).run_id
@@ -703,6 +807,17 @@ function Invoke-ScheduledCases {
         if (-not $status.run_id -or $status.run_id -eq $previousRunId) { throw 'Expected fresh scheduled status' }
         Assert-CompleteBackup $status
         $script:scheduled = $status
+    }
+
+    Invoke-TestCase 'SYSTEM snapshot cache file inherits its shard permissions' {
+        # Only the scheduled run could have published this new snapshot ID.
+        $files = @(Get-ChildItem -LiteralPath $facts.state.cache -Recurse -File -Force -Filter $scheduled.snapshot_id)
+        if ($files.Count -ne 1) { throw 'Expected exactly one cached scheduled snapshot' }
+        $acl = Get-Acl -LiteralPath $files[0].FullName
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if ($acl.AreAccessRulesProtected -or !$rules.Count -or ($rules | Where-Object { !$_.IsInherited })) {
+            throw "Expected inherited cache permissions for SYSTEM, got $($acl.Sddl)"
+        }
     }
 
     Invoke-TestCase 'scheduled backup reuses the unchanged source' {
@@ -741,8 +856,10 @@ function Invoke-ScheduledCases {
         if (-not $provider -or -not $eventLogName) { throw 'No event source or log in config facts' }
         $record = Get-WinEvent -FilterHashtable @{ LogName = $eventLogName; StartTime = $started } -ErrorAction Stop |
             Where-Object { $_.ProviderName -eq $provider -and $_.Properties.Value -like "*$($scheduled.run_id)*" } |
-            Select-Object -First 1
-        if (-not $record) { throw "No event for run $($scheduled.run_id)" }
+            Select-Object -First 2
+        if (@($record).Count -ne 1 -or $record.Id -ne 1000 -or $record.Level -ne 4) {
+            throw "Expected exactly one Information event 1000 for run $($scheduled.run_id)"
+        }
         $message = $record.Message
         $message | Set-Content (Join-Path $logs 'scheduled-event.txt')
         $rendered = $message | ConvertFrom-Json -ErrorAction Stop
@@ -800,7 +917,7 @@ function Invoke-BackupCases {
     Invoke-FirstBackup
     Invoke-TestCase 'hodd status' { Invoke-Hodd 'status' @('--json') }
     Invoke-TestCase 'hodd snapshots' { Invoke-Hodd 'snapshots' @('--json') }
-    & (Join-Path $PSScriptRoot 'windows-cache.ps1') -Hodd $hodd -Config $config -CacheDirectory $facts.state.cache `
+    & (Join-Path $PSScriptRoot 'windows-cache.ps1') -Hodd $hodd -CacheDirectory $facts.state.cache `
         -SnapshotId $backup.snapshot_id -ConfigInputs $configInputs -Source $source -Root $root -Logs $logs
     Invoke-TestCase 'stock restic check --read-data' {
         Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'check', '--read-data')
@@ -808,6 +925,34 @@ function Invoke-BackupCases {
     Invoke-TestCase 'whole source tree nodes agree with stock restic' { Compare-StockResticTree }
     Invoke-TestGroup 'the restored tree checks' { Invoke-RestoreCases }
     Invoke-TestGroup 'the scheduled backup checks' { Invoke-ScheduledCases }
+    Invoke-TestCase 'VSS restore across two drive letters' { Test-DriveRestore }
+}
+
+# Fail real VSS creation at inventory without disabling an installed writer.
+# A hung release is injected by the Linux driver, since stalling a real writer
+# could also hold up unrelated requesters.
+function Test-VssFallback([string]$Mode) {
+    $dir = Join-Path $root "missing-writer-$Mode"
+    $cfg = Join-Path $root "missing-writer-$Mode.toml"
+    $missing = 'absent-hodd-fixture-writer'
+    $policy = ConvertTo-Json -Compress -InputObject @($missing)
+    Write-HoddTestConfig @configInputs -Path $cfg -Roots $source -StateDir $dir -Vss $Mode -VssWriters $policy
+    $caseFacts = Get-E2eFacts $cfg @($source) $dir
+    $expected = if ($Mode -eq 'preferred') { $caseFacts.exit_codes.ok } else { $caseFacts.exit_codes.vss_failed }
+    Invoke-LoggedHodd -Exe $hodd -Logs $logs -Label "missing-$Mode" -ExpectedExit $expected `
+        -Arguments @('backup', '--dry-run', '--config', $cfg)
+    $status = Read-HoddStatus $caseFacts
+    if ($status.exit_code -ne $expected -or $status.commit -ne 'not' -or
+        !($status.writer_findings -like "required writer *$missing* not present")) {
+        throw 'The missing writer was not reported'
+    }
+    if ($Mode -eq 'preferred') {
+        if ($status.vss -ne 'fallback' -or $status.summary.total_bytes_processed -le 0 -or
+            !($status.warnings -like '*reading live files*')) { throw 'Expected a live backup after VSS failure' }
+    } elseif ($status.vss_release -ne 'failed' -or $status.summary.total_files_processed -ne 0 -or
+        $status.summary.total_bytes_processed -ne 0 -or $status.summary.error_count -ne 0) {
+        throw 'Expected the VSS failure to stop the backup before the walk'
+    }
 }
 
 function Invoke-ProcessCases {
@@ -819,7 +964,7 @@ function Invoke-ProcessCases {
         $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
         # Whatever started this script may ignore Ctrl-C, which the supervisors would inherit.
         $arguments = "run-with-ctrl-c `"$ps`" -NoProfile -NonInteractive -File `"$scriptFile`" " +
-            "-Exe `"$hodd`" -DriverExe `"$driver`" -FixtureExe `"$fixtureTool`" -Root `"$root`" -Logs `"$logs`""
+            "-Exe `"$hodd`" -DriverExe `"$driver`" -FixtureExe `"$fixtureTool`" -Root `"$root`" -Logs `"$logs`" -Restic `"$restic`""
         $output = Join-Path $logs 'lifecycle.txt'
         $harness = Start-Process -FilePath $fixtureTool -ArgumentList $arguments -PassThru `
             -RedirectStandardOutput $output -RedirectStandardError (Join-Path $logs 'lifecycle.stderr.txt')
@@ -850,8 +995,11 @@ try {
             return
         }
         Invoke-TestCase 'hodd vss-test' { Invoke-Hodd 'vss-test' }
+        foreach ($mode in 'required', 'preferred') {
+            Invoke-TestCase "missing VSS writer with $mode" { Test-VssFallback $mode }
+        }
         Invoke-TestGroup 'the checks of a backup' { Invoke-BackupCases }
-        Invoke-TestCase 'fixture-only smoke backs up and restores just the probe' { Test-FixtureSmoke }
+        Invoke-TestCase 'fixture-only and full-range server smoke' { Test-FixtureSmoke }
         Invoke-ProcessCases
     }
 } finally {

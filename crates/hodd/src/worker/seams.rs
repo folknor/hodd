@@ -38,7 +38,8 @@ pub enum FakeVssMode {
     Fail,
     /// `complete` and `abort` never return.
     Hang,
-    /// `complete` succeeds, but the writers' status cannot be read afterwards.
+    /// Create succeeds on retry, then `complete` succeeds but the writers'
+    /// status cannot be read afterwards.
     StatusUnavailable,
     /// `complete` succeeds, but a writer failed while it handled it.
     WriterFailed,

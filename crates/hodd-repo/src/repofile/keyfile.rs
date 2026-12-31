@@ -378,6 +378,9 @@ impl KeyFilePayload {
 /// Finds the key that opens the repository: a key file the password opens whose master key
 /// authenticates `config` (the stored config file).
 ///
+/// This search can succeed with an old key. Before retiring one, read the
+/// exact replacement file from storage and authenticate the config with it.
+///
 /// Up to 16 listed key files are considered, until one authenticates the config. A
 /// stray key (left by an `init` that lost to a concurrent one, or written by another tool)
 /// can hold another master key. Key files are read checked against their id

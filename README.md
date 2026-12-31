@@ -109,6 +109,20 @@ Without `backup.state-dir` the state files go in the config file's directory, an
 `status.file` the status goes to `status.json` in the state directory. There is no
 maintenance window, size limit, exclude or extra tag unless you set one.
 
+If uploads repeatedly fail with HTTP 500, check the free space and quota on
+rest-server. It can report a full quota during an upload as 500, which hodd
+retries. Hodd stops retrying on 507 (insufficient storage) or 400 (bad request).
+A 400 can mean the uploaded bytes failed the server's integrity check. Check
+the server log for the cause.
+
+During VSS creation, `vss-writers = "strict"` rejects the snapshot set if
+any writer fails or its status cannot be collected. A list requires the named
+writers (by name or class GUID) and tolerates failures of other writers.
+An incomplete status check cannot satisfy required writers, even if they
+appeared healthy before the check stopped. `"lenient"` records such findings
+and allows creation to continue. If creation fails, `vss = "preferred"`
+can fall back to live reads for every root. Use `"required"` to prevent that.
+
 With `vss = "off"`, hodd attempts to read live files even when another process
 has them open. On Windows the worker tries to enable
 [`SeBackupPrivilege`](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)
@@ -123,6 +137,13 @@ blocks a live read of the locked bytes. Hodd counts either failure in
 `summary.error_count` and reports `partial` (exit 3). Use `vss = "required"`
 when you need a consistent point-in-time view.
 
+Windows Data Deduplication and Windows Overlay Filter (WOF) are expected to
+preserve file contents when they change how a file is stored. Hodd can reuse
+matching parent content across that change. If a file has a visible Dedup or
+WOF tag and a read returns more or fewer bytes than its reported logical size,
+hodd counts a file error even for a live read. Test a restore on the actual
+volume to check the installed filter.
+
 The SQL hook writes `COPY_ONLY` backups to `-Stage` before the snapshot. Its coverage set
 is every user database in any state, excluding database snapshots and the four system
 databases, as found when the hook starts; `-Databases` replaces that set (each name must
@@ -135,6 +156,13 @@ needs `CREATE DATABASE` in `master`, which `CREATE ANY DATABASE` grants (`RESTOR
 VERIFYONLY` requires it, and without it offline databases are invisible to the hook), and
 `BACKUP DATABASE` in each covered database, which `db_backupoperator` grants. The SQL Server service account must be able to write to the stage folder. Keep the stage under a configured backup root
 and make sure the backup excludes and size limit allow its artifacts.
+
+Monitor free space in the stage. The last verified `<database>.bak` stays even
+after a database is dropped or renamed. Each interruption or lost connection
+can also leave a full-sized `*.bak.partial` per affected database. The hook
+never sweeps older partials because SQL Server can keep writing after it exits.
+Before removing leftovers, stop new runs and have the database administrator
+confirm the corresponding backups and verification have ended.
 
 With `manifest = true`, hodd requires a valid manifest within the run's artifact report
 budget and checks its listed artifacts in the committed snapshot. If the hook or manifest
@@ -175,15 +203,21 @@ tag. If the listing
 is incomplete, several snapshots carry the tag, or only copies rewritten by restic
 (`tag`, `rewrite`, `repair snapshots`) are left, the run stays under `unresolved_runs`:
 those commands drop hodd's error counts, so a copy cannot show whether the backup was
-complete. The run leaves that list once a later run has looked, could not tell either, and
-committed a backup of its own. That later run warns about it once. The next backups still look
+complete. After an inconclusive lookup the run leaves that list once there is a newer
+commit. If console close interrupted this step, the next lookup can finish it using the
+journal, even on a dry run. The run that closes it warns once. The next backups still look
 the latest such runs up again, in case the repository can answer after all. For the same reason
 `hodd snapshots` prints `errors=?` for such a copy. A
 backup builds only on the exact snapshot the journal recorded, so after such a rewrite the
 next backup may read every file again.
 If a complete listing holds no snapshot with the tag, the run is recorded as not committed.
 Later backups look the latest such runs up again, since an upload can finish after its run
-ended.
+ended. A snapshot forgotten before that listing can also look like a run that
+never committed. Keep unfinished runs' snapshots and tags intact. Anyone with
+the repository key and write access can put a run tag on another snapshot.
+If that is the only matching snapshot left, hodd can accept it as the run's
+result and reuse it as a parent.
+
 Every hodd snapshot also carries `hodd` and `hodd-run=<run_id>`; `[backup] tags` adds
 your own, and config validation refuses `hodd-manifest-failed`, `hodd-artifact-checks`
 and any `hodd-run=` tag there. hodd itself sets `hodd-unrepaired-trees` on a snapshot with
@@ -257,7 +291,10 @@ and a leading UTF-8 BOM, so the password you typed is the one hodd uses.
 To restore with restic, put that exact password in a UTF-8 file and pass it with
 `--password-file`, and protect the HTTP password there too. On Windows, create the password file's directory and the status file's directory beforehand if a file hodd
 writes there must survive a crash right after it is written: hodd creates a missing
-directory but cannot make that creation durable.
+directory but cannot make that creation durable. The same limit applies to the
+state directory and to local repository directories, including pack shards.
+The Windows file guarantee assumes a durable directory tree on NTFS. It does
+not extend to another writer's existing files, mapped drives or shares.
 
 ## Schedule
 
@@ -338,7 +375,9 @@ status write that fails after the hooks ran exits 1 with the event 1002 while th
 `ok`. A repeated Ctrl-C, Ctrl-Break, SIGINT or SIGTERM ends the process at once with 130. It
 abandons cleanup and whatever was not yet published, usually the status and the event. After a
 console close hodd ignores Ctrl-C and Ctrl-Break, so that the status still gets written in the few seconds
-that Windows leaves it.
+that Windows leaves it. Logoff and shutdown use the same grace period
+if Windows delivers the notification. A session ending without that
+notification, or a forced stop, can leave the previous status in place.
 
 | `HODD_RESULT` | Event | Exits |
 |---|---|---|
@@ -396,11 +435,15 @@ precautions:
 
 - If a directory contains names that differ only in case, such as `A` and `a`,
   restore to a case-sensitive destination. On ordinary Windows directories
-  both names refer to the same path and you may lose one file.
+  both names refer to the same path and you may lose one file. Hodd does
+  not record which Windows directories had case sensitivity enabled. Check
+  the original settings if available, even when no names collide.
 - Avoid `--delete`. A full restore of `C:\Users` to `C:\` puts the snapshot's
   `/C/Users` under `C:\C\Users`. Restic can delete everything else on the
   drive as extra. Even in a smaller target, restic can skip an out-of-order
   entry in a damaged or hostile tree and delete the corresponding live file.
+  Even a complete backup can omit excluded names. A directory in the snapshot
+  gives no assurance that it lists every child on disk.
 - Check empty files against the cloud provider before replacing anything.
   Hodd records a cloud placeholder, or a file under a reparse tag it cannot
   read, as an empty file. Restoring over the live file could truncate it.
@@ -455,7 +498,9 @@ precautions:
   parent can pass on permissions too, so an empty destination is no protection. Restore to a place others cannot
   reach, and check the permissions (`Get-Acl`) before giving access or moving the files. A run warns where
   hodd's read of the marks failed or did not fit the rest of the permissions. It cannot tell when Windows
-  itself reports none.
+  itself reports none or when it derived them from a different parent.
+  Hodd takes audit permissions from the full descriptor. Check them with
+  `Get-Acl -Audit` too, especially on folders with older permissions.
 - Even with `--overwrite never`, a restored hard link could point to an
   existing file and change its metadata. On Windows, restoring a symlink's
   creation time could change the target's creation time. Keep live targets
@@ -552,8 +597,11 @@ If upgrading from a version without `http-user` in `[repository]`, check these f
   reads every file again, on each run until one is complete.
 - Look for servers with OneDrive or Azure File Sync folders in or above a backup path. Signs
   are `cloud placeholder (not hydrated)` in the last run log, exit code 22, or `vss` showing
-  `fallback` in the status. Hodd now backs up what is stored locally in such folders, so the
-  first run can read and upload far more than before. Check the excludes, and raise
+  `fallback` in the status. Hodd now reads local files in fully populated folders, so the
+  first run can read and upload far more than before. **A partly populated folder inside
+  a backup tree is recorded empty**, even if it contains local files that have never
+  synced. The log names the folder once. Download the entire tree or keep unsynced
+  work outside it, then verify a restore. Check the excludes, and raise
   `max-runtime` if needed and register the task again. If a folder above a backup path is only
   partly downloaded, `vss = "preferred"` keeps reading live files, with `vss` showing
   `fallback`. With `vss = "required"`, that path fails with "shadow ancestor is not a directory
@@ -622,6 +670,10 @@ changed:
 - `warnings` is filled more often, for example by files with alternate data streams.
 - `writer_findings` now also names VSS writers that Windows shows as unhealthy after the
   backup was written. That does not change the exit code. `hodd status` now shows this list.
+  If a status query fails partway through, failures already read are still reported.
+  The incomplete check counts as unavailable under the selected writer policy during
+  creation. The report keeps the first 256 rows of `writers` and 256 `writer_findings`
+  across phases, with up to 4096 bytes per name or finding. A warning counts omitted rows.
 - A server that is shut down during the first seconds of a backup now usually reports that run,
   with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
   also exits 130 on Windows.
@@ -661,11 +713,17 @@ It verifies a small restore before backing up real shares.
 
 Run `gh workflow run windows.yml` to start the Windows tests. The Windows end-to-end job backs up to an append-only
 rest-server, checks the repository data with stock restic, and restores a fixture with
-long Unicode paths, links and NTFS metadata. Start it by hand with `-f sql=true` to also install SQL Server
-2022 Express: that job verifies that the required SqlServerWriter completes a VSS backup,
-checks the SQL repository with stock restic, and restores the hook's native `COPY_ONLY`
-backup for `DBCC CHECKDB`. The workflow pins `windows-2022`
+long Unicode paths, links and NTFS metadata. It runs the full smoke sequence
+under PowerShell 7.2. Start it by hand with `-f sql=true` to also install SQL Server
+2022 Express on a disposable runner. That job tests SqlServerWriter by name
+and class, attaches the restored VSS data and log files, runs the native
+`COPY_ONLY` hook as SYSTEM, checks log replay across both backups and restores
+the hook's backup for `DBCC CHECKDB`. The workflow pins `windows-2022`
 to keep the Windows Server version stable across runner label migrations.
+The console tests require a classic console window. They exercise Ctrl-C
+and close without ending a user session. The time limits bound hodd's
+waits. Windows can still take longer to finish cancelling a blocked call
+on a disconnected share.
 Download `hodd-x86_64-pc-windows-msvc` and `windows-logs` from the run. The SQL
 job publishes `windows-sql-logs`.
 
@@ -688,8 +746,11 @@ Use `-StartAt` and `-Through` to opt into a range of steps. The order is
 freeze I/O.
 
 Use `-FixtureOnly` to back up a temporary fixture and restore that exact snapshot
-with stock restic. The script compares file contents, owner, group and DACL. This
-mode runs only `SmallBackup` and `Restore`. The inclusive range
+with stock restic. The script compares file contents, owner, group and DACL.
+It leaves SACLs, attributes, timestamps and extended attributes to the Windows
+end-to-end fixtures. With a custom `-TestFolder` the owner and group may already
+match the restoring account's defaults. Use the built-in probe to distinguish
+restored values from defaults. This mode runs only `SmallBackup` and `Restore`. The inclusive range
 `-StartAt SmallBackup -Through Restore` also runs a **full backup of the configured roots**.
 
 ```powershell
@@ -706,12 +767,14 @@ parser and keeps its roots, excludes, host, repository options and durations. It
 swaps in the test repository, a fresh state directory and the test password, and drops
 hooks, the maintenance window and the event log. It refuses a test URL that names the
 production endpoint. Another name for the same server is not caught, so the test
-repository must be a dedicated one. It also refuses an output where the two configs'
+repository must be a dedicated one. Deny the test account write access to
+production on the server. The script also refuses an output where the two configs'
 files would be in each other's way, such as in production's cache or run directories, also
 through links, junctions or short names that exist at that time. For that it resolves the
 state, status, password and config paths and local repositories of both configs, so the drives
 they are on must be present and the account must be able to look them up. A local directory and
-a share exporting it are not recognized as the same place.
+a share exporting it are not recognized as the same place. Use separate storage even
+when a mapped drive, volume mount or second share gives it a different path.
 If the test server needs an HTTP login, pass `-TestHttpUser` and `-TestHttpPasswordFile`,
 a file with the password on a single line. The script and `derive-test-config` refuse a
 login in the test URL, which process listings would show. The production login and any

@@ -25,6 +25,9 @@
 //!   the opened file id must equal the enumerated one and the handle must classify as the
 //!   stat did; a file under a data-transparent filter (Data Deduplication, WOF) is then
 //!   reopened from that handle without the reparse flag so the filter serves its bytes.
+//!   Only transparent storage changes qualify. Both classes archive as regular files,
+//!   so a parent match can reuse the logical bytes across compression or deduplication.
+//!   No read can certify transparency for a different filter or its future versions.
 //!
 //! Path-based opens remain for roots and where the resolver moves to another volume.
 //!
@@ -329,6 +332,8 @@ fn file_id(f: &File, bh: &BY_HANDLE_FILE_INFORMATION) -> io::Result<FileId> {
 }
 
 /// Whether the handle's filesystem is one that has only the legacy 64-bit file index.
+/// This is a filesystem capability check. An NTFS test that forces the newer
+/// query to fail must still fail closed and cannot stand in for FAT media.
 fn legacy_id_volume(f: &File) -> io::Result<bool> {
     let mut name = [0u16; FILESYSTEM_NAME_UNITS];
     // SAFETY: only the filesystem-name buffer is requested, sized as passed.
@@ -631,6 +636,12 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
 ///
 /// Reads of a live object can fall on either side of a change, so a pair that does not fit is
 /// read once more. After that the descriptor is recorded as `info` gave it, with a note.
+/// This includes a split or merged entry. Both reads use the same handle, but
+/// Windows does not report which parent it consulted to derive inheritance
+/// (or whether it found one). Two agreeing reads cannot detect missing marks
+/// or a live parent consulted for a shadow handle. Only the DACL has a second
+/// source here. Rebuilding a SACL from a narrower read could lose audit data
+/// or turn a missing SACL into an empty one.
 fn recorded_descriptor(
     f: &File,
     info: u32,
@@ -812,6 +823,8 @@ fn stat_open(
         "creation",
         &mut notes,
     );
+    // The per-directory case sensitivity flag is separate from these attributes.
+    // We skip that query because stock restic cannot restore it (see winattrs).
     win.file_attributes = Some(recorded);
     // A mount can be emitted as a directory. Read its metadata through the same
     // no-follow handle used for its stat. SD and EA reads on this kind of handle
@@ -1222,6 +1235,26 @@ pub fn identity_chain(path: &Path, chain: &mut Vec<FileId>) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn denied_traverse_retries_only_the_metadata_access() -> anyhow::Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let calls = std::cell::RefCell::new(Vec::new());
+        let directory = with_traverse(
+            |mask| {
+                calls.borrow_mut().push(mask);
+                if mask & FILE_TRAVERSE != 0 {
+                    return Err(win32_error(ERROR_ACCESS_DENIED));
+                }
+                path_open(fixture.path(), mask, FILE_FLAG_OPEN_NO_RECALL)
+            },
+            access,
+        )?;
+        assert!(directory.metadata()?.is_dir());
+        assert_eq!(calls.into_inner(), [access | FILE_TRAVERSE, access]);
+        Ok(())
+    }
+
     // The WOF driver can hide the tag on both handles. Exercise the same reopen
     // and post-open checks directly even when the walk would see a plain file.
     #[test]
@@ -1261,6 +1294,7 @@ mod tests {
         let mut bytes = Vec::new();
         reopened.read_to_end(&mut bytes)?;
         assert_eq!(bytes, logical);
+        assert_eq!(stat.size, u64::try_from(bytes.len())?);
 
         let mut wrong = stat.id;
         wrong.index ^= 1;
@@ -1339,6 +1373,32 @@ mod tests {
             assert_eq!(descriptor::dacl_marks(sd), Some(expected), "{path:?}");
             assert!(st.notes.is_empty(), "{path:?}: {:?}", st.notes);
         }
+        Ok(())
+    }
+
+    /// Inject the enumeration bit separately from the real handle. The same
+    /// bit on the handle denotes EAs and must not override the listing.
+    #[test]
+    fn enumeration_recall_vetoes_local_children() -> anyhow::Result<()> {
+        use crate::attributes::Unread;
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        std::fs::write(fixture.path().join("file"), b"bytes")?;
+        std::fs::create_dir(fixture.path().join("folder"))?;
+        let parent = open_dir(fixture.path(), None)?;
+        let state = WalkState::default();
+        let child = |name: &str, recall| stat_at(&parent, OsStr::new(name), recall, &state);
+        assert!(matches!(child("file", false)?.kind, Kind::File));
+        assert!(matches!(child("folder", false)?.kind, Kind::Dir));
+        let skipped = child("file", true)?;
+        assert_eq!(skipped.size, 0);
+        assert!(matches!(
+            skipped.kind,
+            Kind::MetadataOnly(Unread::CloudPlaceholder)
+        ));
+        assert!(matches!(
+            child("folder", true)?.kind,
+            Kind::OpaqueDir(Unread::CloudPlaceholder)
+        ));
         Ok(())
     }
 

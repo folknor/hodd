@@ -10,7 +10,9 @@
 //!
 //! - [`CONTENT_NOT_CAPTURED`]: the entry is recorded empty because its default file data or
 //!   its directory children were not read ([`Unread`]). Its absence proves nothing: older
-//!   hodd versions and restic do not write it.
+//!   hodd versions and restic do not write it. Never use a marked file to replace live
+//!   content or a marked directory to decide which children to delete. Even an unmarked
+//!   directory can lack excluded or unreadable children.
 //! - [`EXTENDED_ATTRIBUTES`]: what the ordinary `extended_attributes` list cannot say
 //!   ([`ExtendedAttributes::remainder`]).
 

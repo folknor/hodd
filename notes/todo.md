@@ -2,21 +2,20 @@
 
 The VSS requester's contracts are documented in the code (`hodd_vss::SnapshotSet` and
 the `win` requester modules). `.github/workflows/windows.yml` (started by hand)
- builds `hodd.exe` and runs the native tests, the elevated VSS tests and
-`scripts/windows-e2e.ps1` on a GitHub Windows Server 2022 runner; it passes. Proven
-there: VSS backup with a locked file, DPAPI, stock restic check and restore with owner,
-DACL, SACL, attributes, times and EAs, junction encoding, the scheduled task as SYSTEM,
-the Application event rendering the status JSON, cache link refusal, the NTFS atomic
-write tests, and every worker and hook lifecycle case (hard kill, deadline, interrupt).
-The scripts have since moved to `check-config --json` for state paths, render every e2e
-config from its inputs, and run the five hook lifecycle cases on the release `hodd.exe`
-(the `hodd-test` driver only for the worker-hang cases); run 51764786420 passed at a11e9f6 on 2026-12-25, SQL job included.
-The SQL job (`-f sql=true`) passes too: on SQL Server 2022 Express the hook's
-`COPY_ONLY` backup lands verified in the snapshot, restores through stock restic and
-passes `DBCC CHECKDB`. SQL Server writes no msdb history for hodd's non-component
-`VSS_BT_COPY` snapshot, so database files in a snapshot are a file copy, not a recorded
-SQL backup: restore from the hook's `.bak` files, and hodd does not disturb the backup
-history or log chain.
+builds `hodd.exe` and runs the native tests, the elevated VSS tests and
+`scripts/windows-e2e.ps1` on Windows Server 2022. Run 51764786420 passed at a11e9f6
+on 2026-12-25, SQL job included. That run covered a locked source file, DPAPI,
+stock restic check and restore with owner, DACL, SACL, attributes, times and EAs,
+junction encoding, the scheduled task as SYSTEM, Application event rendering,
+cache link refusal, NTFS atomic writes and process lifecycle cases. The locked
+file shows that hodd can read through VSS. A separate requester test changes
+a file after snapshot creation and checks the frozen bytes.
+
+The SQL job (`-f sql=true`) restored the hook's native `COPY_ONLY` backup from
+stock restic and passed `DBCC CHECKDB`. No new msdb history appeared for the
+non-component `VSS_BT_COPY` snapshot. That alone cannot establish log-chain
+continuity. Use the hook's `.bak` for SQL recovery. The current tests go beyond
+that run, including log replay and a SYSTEM login for the hook.
 
 ## Windows, still open
 
