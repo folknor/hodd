@@ -75,17 +75,10 @@ Steps 1 to 3 are done.
    thousands of lines behind a decoder that faces hostile input, and zstd is not the
    bottleneck against the NAS link. The RustCrypto AES, CTR, Poly1305 and SHA-256 crates
    are constant-time and hardware-accelerated; a second implementation buys little and
-   fails silently. Two narrow items instead, both `write-l2`:
-   - In-tree scrypt over the existing salsa20 and PBKDF2 pieces (a few hundred lines),
-     so its password-derived work buffers are wiped and concurrent opens can be
-     memory-bounded. The `scrypt` crate frees them unwiped today. Verify against the
-     published test vectors and restic key files.
+   fails silently. One narrow item instead, `write-l2`:
    - Profile the per-chunk hash, compress, encrypt and MAC passes on the pipeline bench
      and see whether fusing or batching them at hodd's call sites pays; no new
      primitives.
-   Worth checking first: whether straumr-tls, already the TLS stack, exposes raw AES and
-   SHA-256 in a form restic's format can use, which would let RustCrypto crates go
-   without hodd owning any primitive.
 
 Open laterals:
 

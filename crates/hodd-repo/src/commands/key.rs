@@ -1,10 +1,11 @@
 //! `key` subcommand
 use bytes::Bytes;
+use hodd_scrypt::Params;
 
 use crate::{
     crypto::{aespoly1305::Key, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
-    repofile::{KeyFile, KeyId, keyfile::ScryptCost},
+    repofile::{KeyFile, KeyId, keyfile::WRITER_COST},
 };
 
 #[derive(Debug, Clone)]
@@ -13,20 +14,20 @@ use crate::{
 pub struct KeyOptions {
     /// Set 'hostname' in public key information
     pub hostname: Option<String>,
-    /// The scrypt cost of the key file: [`ScryptCost::WRITER`] except in this crate's
-    /// unit tests. Not settable from outside the crate (see [`ScryptCost`]), so other
+    /// The scrypt cost of the key file: [`WRITER_COST`] except in this crate's
+    /// unit tests. Not settable from outside the crate (see [`WRITER_COST`]), so other
     /// crates' tests, the doctest and the verifier pay the production derivation when
     /// they create a key or open by password. That is the price of no public way to
     /// write a weak key; the workspace builds the KDF crates optimised in the dev profile
     /// to keep it small.
-    pub(crate) cost: ScryptCost,
+    pub(crate) cost: Params,
 }
 
 impl Default for KeyOptions {
     fn default() -> Self {
         Self {
             hostname: None,
-            cost: ScryptCost::WRITER,
+            cost: WRITER_COST,
         }
     }
 }
@@ -46,7 +47,7 @@ impl KeyOptions {
     pub(crate) fn cheap_kdf() -> Self {
         Self {
             hostname: None,
-            cost: ScryptCost::TEST,
+            cost: crate::repofile::keyfile::TEST_COST,
         }
     }
 }

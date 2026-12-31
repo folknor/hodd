@@ -6,6 +6,7 @@ Backup tool for Windows servers to a restic-format repository (rest-server on th
 
 - `crates/hodd/` - The binary: CLI, scheduling, worker protocol, status and journal
 - `crates/hodd-repo/` - Restic-format repository access: our hard fork of rustic_core plus rustic_backend's local backend. No upstream tracking. Keep upstream's licence files and record changes in the crate's README
+- `crates/hodd-repo/scrypt/` - `hodd-scrypt`: the scrypt key derivation of key files, a package of its own so that the dev profile optimises it
 - `crates/hodd-source/` - hodd's `ReadSource` for hodd-repo: original-path walk through a resolver, excludes, roots
 - `crates/hodd-vss/` - Windows Volume Shadow Copy (VSS) requester: writer-coordinated snapshots
 - `tools/vss-bindgen/` - Generates hodd-vss's VSS and COM bindings with `windows-bindgen`

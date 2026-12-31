@@ -237,7 +237,7 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
- "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -317,15 +317,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hmac"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
-dependencies = [
- "digest",
-]
-
-[[package]]
 name = "hodd"
 version = "0.1.0"
 dependencies = [
@@ -375,19 +366,27 @@ dependencies = [
  "ctr",
  "displaydoc",
  "getrandom",
+ "hodd-scrypt",
  "hodd-test-fixture",
  "jiff",
  "libc",
  "log",
  "mzstd",
  "poly1305",
- "scrypt",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "thiserror",
  "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
+name = "hodd-scrypt"
+version = "0.0.0"
+dependencies = [
+ "sha2",
  "zeroize",
 ]
 
@@ -700,16 +699,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "pbkdf2"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
-dependencies = [
- "digest",
- "hmac",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -785,28 +774,6 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "salsa20"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
-dependencies = [
- "cfg-if",
- "cipher",
-]
-
-[[package]]
-name = "scrypt"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d87af57419b594aa23fa95f09f0e06d80d84ba01c26148c43844cad6ff4485f0"
-dependencies = [
- "cfg-if",
- "pbkdf2",
- "salsa20",
- "sha2",
 ]
 
 [[package]]

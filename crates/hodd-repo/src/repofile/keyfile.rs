@@ -6,8 +6,8 @@ use std::{
 use base64::Engine as _;
 use bytes::Bytes;
 
+use hodd_scrypt::{Params, ParamsError};
 use jiff::ZonedDateTime;
-use scrypt::Params;
 use serde::{Deserialize, Serialize, de, ser};
 use zeroize::Zeroizing;
 
@@ -31,78 +31,31 @@ pub const KEY_FILES_UNUSABLE: ErrorCode = ErrorCode::KeyFilesUnusable;
 /// belong to another repository (e.g. strays of an interrupted `init`).
 pub const CONFIG_UNDER_NO_KEY: ErrorCode = ErrorCode::ConfigUnderNoKey;
 
-// Each attempt has its own scrypt ceiling and its own bounded file read.
+// Each attempt has its own bounded file read, and `Params` bounds its scrypt.
 const MAX_KEY_FILES_PER_OPEN: usize = 16;
 
-pub(super) mod constants {
-    /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p)` bytes.
-    ///
-    /// Key files are read from the backend before the password is checked, so their parameters
-    /// can't be trusted. Keys created by rustic use 128 MiB, keys created by restic at most 60 MiB.
-    pub(super) const MAX_SCRYPT_MEMORY: u128 = 1 << 30;
+/// Salt length restic requires (and writes).
+const SALT_LEN: usize = 64;
 
-    /// Maximum work for `scrypt` for a key file, i.e. `128 * r * N * p`. The runtime grows linearly
-    /// with it; keys created by rustic or restic need about `2^27`, i.e. less than a second.
-    pub(super) const MAX_SCRYPT_WORK: u128 = 1 << 32;
-
-    /// Salt length restic requires (and writes).
-    pub(super) const SALT_LEN: usize = 64;
-}
-
-/// Whether scrypt with `N = n` and `r`, `p` would exceed hodd's reader limits: memory
-/// `128 * r * (N + p)` and work `128 * r * N * p`. The one check for both the key files
-/// hodd reads and the cost it writes with.
-const fn exceeds_reader_limits(n: u128, r: u128, p: u128) -> bool {
-    128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY || 128 * r * n * p > constants::MAX_SCRYPT_WORK
-}
-
-/// The scrypt cost a new key file is written with.
+/// The scrypt cost of a new key file: N = 2^17, r = 8, p = 1 (128 MiB).
 ///
-/// Crate-private on purpose: the reader limits are a ceiling, not a floor, so a public
-/// cost would be a supported way to write a key file that is cheap to brute-force
-/// offline. Every public write path uses [`ScryptCost::WRITER`]; only this crate's unit
-/// tests write with [`ScryptCost::TEST`], to skip the 128 MiB derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScryptCost {
-    log_n: u8,
-    r: u32,
-    p: u32,
-}
+/// Crate-private on purpose: [`Params`] has a ceiling and no floor, so a public cost would be
+/// a supported way to write a key file that is cheap to brute-force offline. Every public
+/// write path uses this one; only this crate's unit tests write with [`TEST_COST`], to skip
+/// the 128 MiB derivation.
+pub(crate) const WRITER_COST: Params = cost(1 << 17, 8, 1);
 
-impl ScryptCost {
-    /// N = 2^17, r = 8, p = 1 (128 MiB). Kept fixed even if scrypt raises its
-    /// recommended cost.
-    pub(crate) const WRITER: Self = Self {
-        log_n: 17,
-        r: 8,
-        p: 1,
-    };
+/// N = 16, r = 8, p = 1: a cheap cost for unit tests only.
+#[cfg(test)]
+pub(crate) const TEST_COST: Params = cost(16, 8, 1);
 
-    /// N = 16, r = 8, p = 1: a cheap cost for unit tests only.
-    #[cfg(test)]
-    pub(crate) const TEST: Self = Self {
-        log_n: 4,
-        r: 8,
-        p: 1,
-    };
-
-    fn params(self) -> RusticResult<Params> {
-        Params::new(self.log_n, self.r, self.p).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Invalid scrypt writer parameters.",
-                err,
-            )
-        })
+/// A cost known at compile time, where one that hodd could not read back does not build.
+const fn cost(n: u32, r: u32, p: u32) -> Params {
+    match Params::new(n, r, p) {
+        Ok(params) => params,
+        Err(_) => panic!("not a cost hodd reads"),
     }
 }
-
-// A key file hodd writes must be one hodd can read back.
-const _: () = assert!(!exceeds_reader_limits(
-    1 << ScryptCost::WRITER.log_n,
-    ScryptCost::WRITER.r as u128,
-    ScryptCost::WRITER.p as u128,
-));
 
 impl_repoid!(KeyId, FileType::Key);
 
@@ -164,61 +117,52 @@ pub(crate) enum Unwrapped {
 }
 
 impl KeyFile {
-    /// Why this key file cannot be used whatever the password, checked before `scrypt` runs:
-    /// restic's checks (only `scrypt`, a 64-byte salt, `N` a power of two above 1, framed
-    /// data) plus hodd's resource limits for `scrypt`.
-    fn envelope_problem(&self) -> Option<String> {
+    /// The scrypt cost of this key file, or why the file cannot be used whatever the password.
+    ///
+    /// These are restic's checks (only `scrypt`, a 64-byte salt, `N` a power of two above 1,
+    /// framed data) plus hodd's resource limits for `scrypt`.
+    fn check_envelope(&self) -> Result<Params, String> {
         if self.kdf != "scrypt" {
-            return Some(format!(
+            return Err(format!(
                 "its key derivation function `{}` is not supported (only scrypt)",
                 self.kdf
             ));
         }
-        if self.salt.len() != constants::SALT_LEN {
-            return Some(format!(
-                "its salt is {} bytes, not {}",
-                self.salt.len(),
-                constants::SALT_LEN
+        if self.salt.len() != SALT_LEN {
+            return Err(format!(
+                "its salt is {} bytes, not {SALT_LEN}",
+                self.salt.len()
             ));
         }
-        if self.n < 2 || !self.n.is_power_of_two() || self.r == 0 || self.p == 0 {
-            return Some(format!(
-                "its scrypt parameters N = {}, r = {}, p = {} are invalid",
+        let params = Params::new(self.n, self.r, self.p).map_err(|err| {
+            let problem = match err {
+                ParamsError::Invalid => "are invalid",
+                ParamsError::TooCostly => {
+                    "exceed hodd's resource limits (stock restic may still open it)"
+                }
+            };
+            format!(
+                "its scrypt parameters N = {}, r = {}, p = {} {problem}",
                 self.n, self.r, self.p
-            ));
-        }
-        // scrypt allocates `128 * r * (N + p)` bytes and its runtime grows with `128 * r * N * p`
-        let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
-        if exceeds_reader_limits(n, r, p) {
-            return Some(format!(
-                "its scrypt parameters N = {}, r = {}, p = {} exceed hodd's resource limits \
-                 (stock restic may still open it)",
-                self.n, self.r, self.p
-            ));
-        }
-        framing_problem(&self.data).map(|problem| format!("its encrypted master key {problem}"))
+            )
+        })?;
+        framing_problem(&self.data).map_or(Ok(params), |problem| {
+            Err(format!("its encrypted master key {problem}"))
+        })
     }
 
     /// Tries the password on this key file.
     ///
     /// # Errors
     ///
-    /// * If `scrypt` fails on parameters that passed the checks (an internal error).
+    /// * If there is no memory for `scrypt`, which says nothing about the password.
     pub(crate) fn unwrap_master_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Unwrapped> {
-        if let Some(problem) = self.envelope_problem() {
-            return Ok(Unwrapped::Unusable(problem));
-        }
-        // `n` is a power of two, so `ilog2` is exact (and below 32)
-        let log_n = u8::try_from(self.n.ilog2()).map_err(|err| {
-            RusticError::with_source(ErrorKind::Internal, "log2 of N does not fit u8.", err)
-        })?;
-        let params = Params::new(log_n, self.r, self.p).map_err(|err| {
-            RusticError::with_source(ErrorKind::Internal, "Invalid scrypt parameters.", err)
-        })?;
+        let params = match self.check_envelope() {
+            Ok(params) => params,
+            Err(problem) => return Ok(Unwrapped::Unusable(problem)),
+        };
         let plain = {
-            let user_key = Key::derive(passwd.as_ref(), &self.salt, &params).map_err(|err| {
-                RusticError::with_source(ErrorKind::Internal, "scrypt output length invalid.", err)
-            })?;
+            let user_key = derive_wrapping_key(passwd.as_ref(), &self.salt, params)?;
 
             // The framing was checked, so the only failure left is authentication (C001).
             user_key.decrypt_secret(&self.data)
@@ -252,11 +196,11 @@ impl KeyFile {
     /// * `key` - The key to use for encryption
     /// * `passwd` - The password to use for the key derivation function
     /// * `hostname` - The hostname to use for the [`KeyFile`]
-    /// * `cost` - The scrypt cost; [`ScryptCost::WRITER`] outside unit tests
+    /// * `cost` - The scrypt cost; [`WRITER_COST`] outside unit tests
     ///
     /// # Errors
     ///
-    /// * If the scrypt parameters or output length are invalid
+    /// * If there is no entropy for the salt or no memory for `scrypt`
     ///
     /// # Returns
     ///
@@ -265,19 +209,12 @@ impl KeyFile {
         key: &Key,
         passwd: &impl AsRef<[u8]>,
         hostname: Option<String>,
-        cost: ScryptCost,
+        cost: Params,
     ) -> RusticResult<Self> {
-        let params = cost.params()?;
-        let mut salt = vec![0; constants::SALT_LEN];
+        let mut salt = vec![0; SALT_LEN];
         crate::randomness::fill(&mut salt)?;
 
-        let wrapping_key = Key::derive(passwd.as_ref(), &salt, &params).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "scrypt output length invalid while generating a key file.",
-                err,
-            )
-        })?;
+        let wrapping_key = derive_wrapping_key(passwd.as_ref(), &salt, cost)?;
         let (encrypt, k, r) = key.to_keys();
         let data = seal_master_key(
             &wrapping_key,
@@ -292,14 +229,28 @@ impl KeyFile {
             // Key creation has no explicit operator identity to record.
             username: None,
             kdf: "scrypt".to_string(),
-            n: 2_u32.pow(u32::from(params.log_n())),
-            r: params.r(),
-            p: params.p(),
+            n: cost.n(),
+            r: cost.r(),
+            p: cost.p(),
             created: Some(super::snapshotfile::now_utc()),
             data,
             salt,
         })
     }
+}
+
+fn derive_wrapping_key(passwd: &[u8], salt: &[u8], cost: Params) -> RusticResult<Key> {
+    Key::derive(passwd, salt, cost).map_err(|err| {
+        RusticError::with_source(
+            ErrorKind::Cryptography,
+            "Not enough memory to derive a key from the password with scrypt (N = {n}, r = {r}, \
+             p = {p}).",
+            err,
+        )
+        .attach_context("n", cost.n().to_string())
+        .attach_context("r", cost.r().to_string())
+        .attach_context("p", cost.p().to_string())
+    })
 }
 
 // Restic's key fields use padded standard base64 on write and accept omitted padding.
@@ -441,7 +392,8 @@ impl KeyFilePayload {
 /// # Errors
 ///
 /// * If `config` cannot be a ciphertext (too short, zero nonce).
-/// * If listing or reading key files fails, or the search reaches its per-open limit.
+/// * If listing or reading key files fails, there is no memory for `scrypt`, or the search
+///   reaches its per-open limit.
 /// * If the password opens key files but `config` authenticates under none of them (code
 ///   [`CONFIG_UNDER_NO_KEY`]), naming them and every unusable key file.
 /// * If there are no key files, or no key opened and some key files are unusable (code
@@ -461,7 +413,9 @@ pub(crate) fn find_key<B: ReadBackend>(
     let mut opened_wrong_master = false;
     for (id, size) in listed.iter().take(MAX_KEY_FILES_PER_OPEN) {
         let unwrapped = match read_key_file(be, id, *size, warnings)? {
-            Ok((keyfile, _)) => keyfile.unwrap_master_key(passwd)?,
+            Ok((keyfile, _)) => keyfile
+                .unwrap_master_key(passwd)
+                .map_err(|err| err.attach_context("key", id.to_hex().as_str()))?,
             Err(problem) => Unwrapped::Unusable(problem),
         };
         match unwrapped {
@@ -660,20 +614,16 @@ mod tests {
     /// A key file for `master` under `passwd`, written by the real generator at the
     /// test cost.
     fn keyfile(master: &Key, passwd: impl AsRef<[u8]>) -> anyhow::Result<KeyFile> {
-        Ok(KeyFile::generate(master, &passwd, None, ScryptCost::TEST)?)
+        Ok(KeyFile::generate(master, &passwd, None, TEST_COST)?)
     }
 
-    /// The writer cost is exactly restic-compatible N = 2^17, r = 8, p = 1; the const
-    /// assertion beside it only proves it fits the reader limits.
+    /// The writer cost is exactly restic-compatible N = 2^17, r = 8, p = 1. That it
+    /// builds only proves that it fits the reader limits.
     #[test]
     fn the_writer_cost_is_pinned() {
         assert_eq!(
-            ScryptCost::WRITER,
-            ScryptCost {
-                log_n: 17,
-                r: 8,
-                p: 1
-            }
+            (WRITER_COST.n(), WRITER_COST.r(), WRITER_COST.p()),
+            (131_072, 8, 1)
         );
     }
 
@@ -685,7 +635,7 @@ mod tests {
             (file.kdf.as_str(), file.n, file.r, file.p),
             ("scrypt", 16, 8, 1)
         );
-        assert_eq!(file.salt.len(), constants::SALT_LEN);
+        assert_eq!(file.salt.len(), SALT_LEN);
         let Unwrapped::Opened(opened) = file.unwrap_master_key(&"pw")? else {
             anyhow::bail!("the password must open the generated key file");
         };
@@ -962,8 +912,7 @@ mod tests {
     #[test]
     fn malformed_master_key_diagnostic_omits_plaintext() -> anyhow::Result<()> {
         let mut file = keyfile(&Key::new()?, "pw")?;
-        let params = ScryptCost::TEST.params()?;
-        let wrapping_key = Key::derive(b"pw", &file.salt, &params)?;
+        let wrapping_key = Key::derive(b"pw", &file.salt, TEST_COST)?;
         file.data = wrapping_key.encrypt_data(br#"{"mac":"secret-value"}"#)?;
         let Unwrapped::Unusable(problem) = file.unwrap_master_key(&"pw")? else {
             anyhow::bail!("expected unusable key file");
@@ -976,8 +925,7 @@ mod tests {
     #[test]
     fn an_invalid_master_key_payload_is_unusable_not_a_panic() -> anyhow::Result<()> {
         let mut keyfile = keyfile(&Key::new()?, "pw")?;
-        let params = ScryptCost::TEST.params()?;
-        let params_key = Key::derive(b"pw", &keyfile.salt, &params)?;
+        let params_key = Key::derive(b"pw", &keyfile.salt, TEST_COST)?;
         let master = Key::new()?;
         let (encrypt, k, r) = master.to_keys();
         for (encrypt, k, r, expected) in [

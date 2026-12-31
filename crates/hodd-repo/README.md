@@ -117,8 +117,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
   caller's zeroizing buffer for the worker handoff.
 - `Key` is not `Copy`. Repository handles and credentials share one redacted allocation
   that is zeroized when its last owner drops; key generation and scrypt write straight
-  into it. Key-file plaintext and base64 buffers are zeroized, and AES, CTR and Poly1305
-  state is scoped to each operation. The on-disk key format is unchanged.
+  into it. scrypt is hodd's own (`scrypt/`, the package `hodd-scrypt`) instead of the
+  `scrypt` crate, which frees its work memory unwiped and aborts the process if it cannot
+  reserve it. hodd's wipes that memory, and if it cannot reserve it, the key search ends
+  with an error. A process runs one derivation at a time. Key-file plaintext and base64
+  buffers are zeroized, and AES, CTR and Poly1305 state is scoped to each operation. The on-disk key format is unchanged.
 - `open` reads the config once and tries up to 16 listed key files until one holds
   the master key the config authenticates under. If none of those does and the limit
   left keys untried, the search reports C006 and the untried count. Key files that
@@ -135,7 +138,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   list does not mean the key directory is clean. `find_key_in_backend`'s unused key hint is gone,
   as are the public `KeyFile::kdf_key`, `key_from_data` and `key_from_password`.
 - New key files use fixed scrypt parameters (N = 2^17, r = 8, p = 1), below the reader
-  limits.
+  limits, which are in `hodd_scrypt::Params`.
   Append-only protection depends on the backend (for example rest-server with
   `--append-only`), not on any config field. Local content-addressed writes publish
   without replacing existing files: an identical regular file under the expected name

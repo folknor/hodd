@@ -1,4 +1,4 @@
-use std::{mem, sync::Arc};
+use std::{collections::TryReserveError, mem, sync::Arc};
 
 use aes::{
     Aes128Enc, Aes256Enc,
@@ -141,10 +141,10 @@ impl Key {
     pub(crate) fn derive(
         password: &[u8],
         salt: &[u8],
-        params: &scrypt::Params,
-    ) -> Result<Self, scrypt::errors::InvalidOutputLen> {
+        params: hodd_scrypt::Params,
+    ) -> Result<Self, TryReserveError> {
         let mut key = Self::zeroed();
-        scrypt::scrypt(password, salt, params, key.fresh_bytes())?;
+        hodd_scrypt::derive(password, salt, params, key.fresh_bytes())?;
         Ok(key)
     }
 

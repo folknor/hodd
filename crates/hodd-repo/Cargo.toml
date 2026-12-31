@@ -26,12 +26,15 @@ thiserror.workspace = true
 log.workspace = true
 
 # crypto
+# straumr-crypto, which hodd's TLS brings in, cannot replace these: its AES blocks, CTR and
+# Poly1305 are private. Its SHA-256 is public, but `sha2` names every blob, and a wrong hash
+# would only show at a restore, so the far more widely used crate stays.
 aes = { version = "0.9.4", features = ["zeroize"] }
 ctr = { version = "0.10.1", features = ["zeroize"] }
 poly1305 = { version = "0.9.1", features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 getrandom = "0.4"
-scrypt = { version = "0.12.0", default-features = false }
+hodd-scrypt.workspace = true
 zeroize.workspace = true
 
 # serialization / packing
