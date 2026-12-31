@@ -110,18 +110,16 @@ on replacing publication through `TempFile::commit`.
 Reach: medium. `backend.rs`, `layout.rs`, `local.rs`, `rest.rs`, `repository.rs`, `init.rs`,
 `decrypt.rs`, `configfile.rs`, the binary's `repo.rs`. (repo-storage)
 
-## DES-003 - Two write calls share one contract, and the store trait has a `remove` nobody needs
+## DES-003 - Two write calls share one contract
 
 Shape now. `write_new` and `write_bytes` both accept a taken name only with identical bytes, and
 the trait says so. They differ in three ways: `write_bytes` may replace the config on the local
 backend, REST reads an acknowledged `write_new` back but not an acknowledged `write_bytes`, and
 REST follows a 307 or 308 only for `write_bytes`. In `rest.rs` both already go through one
-`publish` with a `Publication` mode. `remove` is part of `WriteBackend` and the cache and dry-run
-layers implement it, but no backup-path code calls it: hodd does not prune, so it is a rustic
-remnant every store has to implement.
+`publish` with a `Publication` mode. `remove`, also part of `WriteBackend`, stays: the
+repository lock deletes its own lock files through it (`repository/lock.rs`).
 
-Right shape. One publish operation on the trait, `put_new(kind, id, bytes)`. Drop `remove` from
-the store trait; cache eviction is the cache's own business (DES-004).
+Right shape. One publish operation on the trait, `put_new(kind, id, bytes)`.
 
 Reach: medium. The trait, `local.rs`, `rest.rs`, the cache, the packer and indexer call sites.
 (repo-storage)
@@ -467,7 +465,7 @@ Shape now. The verifier has `verify::Source` over fixture entries read from disk
 (SlowHead, SlowWriter, PackWrite, ...), a `Probe::wait` condvar gate with timeout, and enters
 through `commands::backup::prepare_archive` with its `Probe` as the archive's observer. The pipeline bench has `bench::pipeline::Source` over a
 generated xorshift template, `bench::pipeline::Sink` that counts and drops bytes with a gated
-fault, the `Scenario` enum (SlowHead, SlowSink, Cancel, Steady), `edges::writer_backlogged`
+fault, the `Scenario` enum, `edges::writer_backlogged`
 polling every 250 us, and enters through `Archiver::new` directly with a hand-built
 `ConfigFile` and `Key::new()`. "slow-head" and "slow-writer"/"slow-sink" are the same
 experiment in both; the bench's cancel scenario and the verifier's pack-write-failure case are

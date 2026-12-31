@@ -33,6 +33,12 @@ assertions now read the named `exit_codes` from `check-config --json`. The two W
 task results that mean unfinished are named once, in `ps/HoddSmoke.psm1`.
 (supervisor, operator, tooling)
 
+## HYG-234 - AGENTS.md says `brokkr check` passes libtest arguments, which its test lane refuses
+
+The Commands section says that arguments after a second `--` go to the test binary. The check sweep in `brokkr.toml`
+uses `harness = "nextest"`, and `brokkr man test-lanes` says that this lane refuses trailing libtest arguments. Read,
+not run. (swarm work on test synchronization)
+
 ## HYG-044 - The handle-relative Windows cache cleanup has not run
 
 Stale-temp cleanup on Windows now opens, checks and deletes everything below the cache root relative to
