@@ -53,29 +53,6 @@ Several entries share files, so compare footprints before running two side by si
 
 # Part 1: does not depend on new work
 
-## LAT-038 - Index parsing may be slower than it needs to be
-
-**Sources:** check L14. **Evidence:** inferred. Measure it before changing anything.
-**When:** now.
-
-`IndexBlob` uses `#[serde(flatten)]`, which buffers every entry while parsing. This may be a large part
-of the time to load an index. Restic claims about 50 percent from a hand-written decoder (its pull
-22221).
-
-**Fix:** measure index loading, then replace the flatten if it pays.
-**Footprint:** `repo/repofile/indexfile.rs`, `repo/blob.rs`.
-
-## LAT-039 - Index entries in memory are 8 bytes larger than needed
-
-**Sources:** check L12. **Evidence:** confirmed by arithmetic; the compiled layout was not measured.
-**When:** now. Matters more once hodd's restore, check and prune keep more entries in memory.
-
-`SortedEntry` stores its pack number as a `usize`. With a `u32` an entry is 48 bytes instead of 56,
-which is 0.32 GB less for 40 million blobs held with full locations. Today only trees are.
-
-**Fix:** use a `u32` pack number.
-**Footprint:** `repo/index/binarysorted.rs`.
-
 ## LAT-091 - A mount folder's name can be taken from another directory if a parent becomes a junction
 
 **Sources:** swarm work on VSS mounts (the implementer's partner). **Evidence:** read in source, not run.
@@ -108,17 +85,6 @@ be changed.
 
 **Fix:** none proposed.
 **Footprint:** `src/journal.rs`.
-
-## LAT-098 - The README says hodd is not ready for production use
-
-**Sources:** swarm work on the run journal (scout). **Evidence:** read in `README.md` and `AGENTS.md`.
-**When:** now.
-
-`README.md` says "Not ready for production use." while `AGENTS.md` says hodd runs on live servers. Which of the
-two should give way is the owner's call.
-
-**Fix:** none proposed.
-**Footprint:** `README.md`.
 
 ## LAT-101 - A mount stored under an alias of its volume's name is not crossed
 
@@ -181,33 +147,6 @@ as text (`state::normalize` is lexical). An alias into production's cache, run d
 **Fix:** none proposed.
 **Footprint:** `src/state.rs`, `src/config.rs`.
 
-## LAT-117 - A console close can still be cut short of its last steps
-
-**Sources:** swarm work on interrupts (scout). **Evidence:** read in source, not run.
-**When:** now.
-
-A Ctrl-C or Ctrl-Break that arrives after a console close counts as a repeated interrupt, since the close is already
-recorded. The handler then ends the process at once, during close cleanup and possibly before the status is written.
-Separately, the event log write still follows the status inside the close grace, so a slow journal retry or event log
-can lose the event when Windows ends the process. Compaction and run directory pruning are already left to the next
-run.
-
-**Fix:** none proposed.
-**Footprint:** `src/interrupt.rs` (`request`, `on_console`), `src/supervisor.rs` (`publish_status`).
-
-## LAT-121 - The content-defined chunker rebuilds its tables for every file
-
-**Sources:** swarm work on interop coverage (implementer). **Evidence:** measured in a debug build only, about 1 ms per
-file with three reader threads loaded. The release cost was not measured.
-**When:** now. It takes a first backup, or any backup that reads many small files.
-
-`RabinChunkIter::new` calls `Rabin64::new_with_polynom`, which computes two tables of 256 entries, one with 63
-polynomial reductions per entry. `file_archiver.rs` makes one chunk iterator for each file it reads, also for a file
-shorter than the minimum chunk, which is never hashed. The tables depend only on the repository's polynomial.
-
-**Fix:** build the tables once per repository or archive and share them. Measure a release build first.
-**Footprint:** `repo/chunker/rabin.rs`, `repo/chunker/rolling.rs`, `repo/archiver/file_archiver.rs`.
-
 ## LAT-122 - hodd records a link count for directories and named pipes, restic does not
 
 **Sources:** swarm work on interop coverage (implementer). **Evidence:** found by comparing every node field with stock
@@ -224,33 +163,6 @@ changes the tree ids of the next backup once, with no effect on reuse of file co
 
 **Fix:** none decided.
 **Footprint:** `source/source.rs`, `crates/hodd/tests/rest_server.rs`.
-
-## LAT-125 - A run without a worker result reports a summary of zeros
-
-**Sources:** swarm work on run results (scout). **Evidence:** read in source, not run.
-**When:** now. It takes a worker that ends without sending its result.
-
-`publish_status` takes the result with `unwrap_or_default()`, so status shows a summary of all zeros, no artifacts
-and no file error samples, even when the snapshot was committed with real counts.
-
-Filing note: the warning counts no longer depend on the result, since the worker sends them as they change. The
-summary and the file error samples still do.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs`.
-
-## LAT-126 - A state disk fault at the end of a run can show only in the log
-
-**Sources:** swarm work on the run journal (scout). **Evidence:** read in source.
-**When:** now. It takes a status write that is not durable, or a failed journal compaction.
-
-`status::write` returns success on `ReplaceError::NotDurable` after one `log::warn!`, and a failed compaction is also
-only a `log::warn!`, after status is written. Neither reaches `status.json` or the event.
-
-Filing note: the code documents both as deliberate. Check those reasons first.
-
-**Fix:** none proposed.
-**Footprint:** `src/status.rs`, `src/supervisor.rs`.
 
 ## LAT-127 - The pipeline's input lock also covers the source walk
 
@@ -291,19 +203,6 @@ returned nor logged.
 **Footprint:** `crates/hodd-vss/src/win/worker.rs`, `crates/hodd-vss/src/win/requester.rs`.
 **Existing entries:** HYG-050.
 
-## LAT-134 - A console close can leave a false journal warning and no upkeep
-
-**Sources:** upgrade review of 0b9ecf0 to 3016f7e. **Evidence:** read in commits, not run.
-**When:** now. It takes a console close or a Task Scheduler stop.
-
-In a closing console the second try at the journal append comes after the status, so status can say the outcome cannot
-be confirmed in the journal although the retry then succeeds. A host whose runs all end in a console close never
-compacts its journal or prunes run directories, which are left to the next ordinary end.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs`.
-**Existing entries:** LAT-117, VER-222.
-
 ## LAT-135 - What a given-up repository step does afterwards is not in status
 
 **Sources:** upgrade review of 0b9ecf0 to 3016f7e. **Evidence:** read in commits, not run.
@@ -317,21 +216,6 @@ so a next run could for a moment share the cache with it.
 **Fix:** none proposed.
 **Footprint:** `src/supervisor.rs`, `src/repo.rs`.
 **Existing entries:** BUG-011.
-
-## LAT-136 - A failed look-up of an artifact is reported as a missing file
-
-**Sources:** swarm work on artifact results (the implementer's spar partner). **Evidence:** read in source, not run.
-**When:** now. It takes a store that stops answering right after the snapshot was saved.
-
-After the commit the worker reloads the index and reads each manifest file's entry back from the snapshot
-(`check_artifacts` in `src/worker.rs`). If the index cannot be reloaded or a tree cannot be read, the artifacts get
-`in_snapshot: false`, and `Run::judge` writes "artifact X missing from the snapshot: could not reload the repository
-index: ...". The partial verdict is right, since hooks that delete a stage act on it, but the word "missing" is not:
-the snapshot's own count can say that the file is there.
-
-**Fix:** say that the file could not be verified when the look-up failed, and keep "missing" for confirmed absence.
-Keep the partial verdict.
-**Footprint:** `src/worker.rs`, `src/supervisor.rs`; `status.json` carries the artifact fields.
 
 ## LAT-137 - A stopped backup that cannot save its index says so only at debug level
 
@@ -347,56 +231,6 @@ Filing note: `brokkr.toml` bans `warn!` in the archiver, so a report has to go t
 **Fix:** none proposed.
 **Footprint:** `repo/archiver.rs`, `repo/diagnostics.rs`, `src/worker.rs`.
 **Existing entries:** HYG-210.
-
-## LAT-138 - Yesterday's dump can pass the artifact check
-
-**Sources:** upgrade review follow-up. **Evidence:** read in source, not run.
-**When:** now. A hook leaves an old dump or another file of the promised size at the promised path.
-
-`ExpectedFiles::saw` and `check_artifacts` both accept a regular file of that size there. Neither checks
-which dump it is. With no other errors the backup counts as complete for retention too.
-
-**Fix:** none proposed.
-**Footprint:** `repo/archiver/expected.rs`, `src/worker.rs`.
-**Existing entries:** LAT-062.
-
-## LAT-139 - A queued upload counts as stored
-
-**Sources:** upgrade review follow-up. **Evidence:** read in source, not run.
-**When:** now, behind a proxy that answers 202 Accepted and later loses the upload.
-
-`Reply::acknowledged` accepts every 2xx. For `Publication::Bytes`, `publish` takes that reply without
-reading back the file. A lost pack can leave a successful backup with missing data. Rest-server itself
-answers 200.
-
-**Fix:** none proposed.
-**Footprint:** `src/rest.rs`.
-
-## LAT-140 - Linux owner names can vary between backups
-
-**Sources:** upgrade review 3, finding 7. **Evidence:** read in source, not run.
-**When:** now, with many owners and a slow account directory.
-
-One walk waits 60 seconds in total for user and group lookups. Where time runs out can change each
-night. Numeric ids stay, but names can disappear and return, changing directory metadata and causing
-repeated warnings.
-
-**Fix:** none proposed.
-**Footprint:** `crates/hodd-source/src/sys/owners.rs`.
-
-## LAT-141 - Console close can falsely report an incomplete run log
-
-**Sources:** WIN-TESTS. **Evidence:** status and uploaded logs from Windows run 51694045963. Run 51764786420
-gave the same warning in both cases.
-**When:** now, on console close, logoff or shutdown while an after hook runs.
-
-In both `cleanup-close` and `cleanup-interrupt-close`, status warned that one line was still
-unwritten. Each uploaded `hodd.log` held every line, including that warning and the final record.
-The hook warning came in the same millisecond. The cleanup hook had used up the close deadline,
-so `Delivery::loss` gave `settle` no time to confirm delivery of that line.
-
-**Fix:** none proposed.
-**Footprint:** `crates/hodd/src/logging/delivery.rs`.
 
 # Part 2: waits on, or resolved by, new work
 

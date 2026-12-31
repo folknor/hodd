@@ -801,31 +801,28 @@ least take `&[ParsedPath]` so the two crates cannot disagree on grammar. (vss)
 ## DES-040 - The VSS requester sequence is not testable off Windows, though everything around it is
 
 Planning (the `Topology` trait), retry and writer verdicts are portable and tested.
-`requester::steps` (InitializeForBackup, inventory, plan, StartSnapshotSet, AddToSnapshotSet,
-Prepare arming abort, status check, DoSnapshotSet arming deletion, status check, properties,
-root verification) and `worker::complete` call COM directly. The parts with the most failure
-paths (which cleanup is armed at which step, what a timed-out Prepare leaves, whether a
+`requester::steps` holds the sequence, and `win::session::Session` makes the requester's COM calls
+and records which abort and deletion are owed. Both work on COM directly. The parts with the most
+failure paths (which cleanup is owed after which step, what a timed-out Prepare leaves, whether a
 writer-verdict failure after DoSnapshotSet deletes the set) are exactly those with no tests that
 run. `tests/windows.rs` has one fault hook (`fail_after_prepare`), compiled behind a feature into
 the production crate.
 
 Right shape. A narrow trait over the requester calls hodd makes (about a dozen methods,
 returning `HResult` and `WaitOutcome`), implemented for `IVssBackupComponents` in `win/`, with
-`steps`, `complete`, `teardown` and `delete_set` moved into portable code generic over it. A
-scripted fake then replaces the `fault-injection` feature entirely and covers every arming point
-on Linux. `com::wait`'s outcome classification is pure over three HRESULTs and can move with it.
-Reach: most of `win/requester.rs`, `win/worker.rs`, `win/com.rs`; `fault.rs` deleted. The
-session-state typestate this enables is the VSS session entry in `hygiene.md`. (vss)
+`steps` and `Session` moved into portable code generic over it. A scripted fake then replaces
+the `fault-injection` feature entirely and covers every arming point on Linux. `com::wait`'s outcome classification is pure over three HRESULTs and can move with it.
+Reach: most of `win/requester.rs`, `win/session.rs`, `win/com.rs`; `fault.rs` deleted. (vss)
 
 The 2026-12-13 verification hunt adds: `failure_after_prepare_aborts` cannot see the failure it is
 named for. The fault fires after `PrepareForBackup` and before `DoSnapshotSet`
-(`win/requester.rs`), when `session.creation == NotAttempted`, so no shadow copy exists and
-`teardown` never calls `delete_set`. The test asserts only that the error kind is the injected one
+(`win/requester.rs`), when no deletion is owed, so no shadow copy exists and
+`teardown` never calls DeleteSnapshots. The test asserts only that the error kind is the injected one
 and that `err.cleanup.is_empty()` (AbortBackup returned success); it does not prove abort reached
 the writers and cannot detect a leaked shadow, since none can exist. Never exercised on Windows:
-failure after `DoSnapshotSet` (`Creation::Succeeded`: a Snapshot-phase writer verdict,
+failure after `DoSnapshotSet` (`SetOwed::Created`: a Snapshot-phase writer verdict,
 `verify_root`, `GetSnapshotProperties`, `BadTimestamp`, the `FinishCreate` budget), where
-`delete_set` runs inside `attempt` teardown; unresolved creation after a timeout; and the retry
+the deletion runs inside `attempt` teardown; unresolved creation after a timeout; and the retry
 loop's real teardown-then-retry, which needs a retryable injected error. The one hook covers the
 cheapest branch. If fault injection stays, it should fail at each step boundary (after Prepare,
 after DoSnapshotSet, after properties) and inject `VSS_E_SNAPSHOT_SET_IN_PROGRESS` so the real
@@ -1366,10 +1363,10 @@ it and refuse; or DES-059 moves registration into hodd. (windows-scripts)
 
 ## DES-232 - status.json cannot tell "no worker report" from a report of zeros
 
-Publication fills `Status.summary` with `self.result.take().unwrap_or_default()` and
-`artifacts` with an empty list, so a run whose worker never reported shows the same counters
-as one that reported nothing done, and an empty artifact list means either "none requested" or
-"never checked". `status.json` records the worker's `Summary` and `ArtifactCheck`s as reported
-(one type for wire and status, by design), so the fix is to make the report's presence explicit
-(`null` without one), not a second type. Reach: `supervisor.rs` publish, `status.rs`.
-(supervisor)
+The worker reports its counts right after the archive, and its artifact checks with the final
+result. A run that received neither, because the worker was stopped or died earlier or never
+started, still publishes a `Status.summary` of zeros, the same as a report of nothing done. An
+empty `artifacts` means either "none requested" or "never checked". Making the absence explicit
+(`null`) needs a new `STATUS_VERSION` with a reader for version 5, which older hodds and
+monitoring on live servers refuse, so it is best done together with another change of the format.
+Reach: `supervisor.rs` `publish_status`, `status.rs`. (supervisor)

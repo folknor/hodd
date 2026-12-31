@@ -14,7 +14,8 @@ Alternate data streams on NTFS are not backed up. A run warns about each entry t
 them, and about each one it could not check. An entry whose only such stream is
 `Zone.Identifier`, the mark Windows puts on downloads, is listed in the run log alone.
 
-Not ready for production use.
+The author currently uses hodd on several Windows Server hosts and has performed test
+restores, but does not rely on it exclusively yet.
 
 ## Install
 
@@ -145,9 +146,29 @@ to check carries `hodd-artifact-checks`, and its summary counts them in `expecte
 those not in the snapshot in `expected_files_missing`. If that run ended before reporting the
 checks, the next run judges the snapshot by these counts. A snapshot from an older hodd has no
 counts and is recorded as `partial`.
+
+Hodd confirms that each listed file is in the snapshot as a regular file with the listed path
+and size. It does not check that the file is the right one, so a hook that lists yesterday's
+dump gets a `complete` backup. A manifest hook of your own must therefore:
+
+- Write each dump to a new file with `HODD_RUN_ID` in its name, check that the dump command
+  succeeded, verify the dump if you can, and only then rename it to the name it lists.
+- If it collects a dump that another job made, have proof from that job that this is the
+  successful dump it means to collect.
+- Exit nonzero if any dump is missing or failed.
+- Leave the listed files unchanged until the snapshot is taken, or with live reads until the
+  backup has ended.
+
+If hodd cannot look a file up after the backup, for example because the server stopped
+answering, the backup is `partial` and the error says that the file could not be verified. An
+error that says `missing from the snapshot` means that the file is not there.
+
 A run that committed but ended before its result was known has a null `quality` in its
 status. The next run looks up the snapshot it recorded and judges it `complete` or
 `partial`. If that snapshot is gone, the run stays without a quality.
+If the worker ended before it could report what it had read, `summary` in the status holds
+only zeros and `artifacts` is empty. The error in the status says that the worker sent no report
+or was stopped.
 The next run looks up any other unfinished run on the same backup host, by its `hodd-run`
 tag. If the listing
 is incomplete, several snapshots carry the tag, or only copies rewritten by restic
@@ -172,6 +193,9 @@ trees it could not repair; listed in `[backup] tags` it is ignored, and `check-c
 Keep upload verification enabled on rest-server. Concurrent uploads to the same
 name can race even in append-only mode. With verification enabled, both uploads
 must match the hash in the name.
+
+A proxy in front of rest-server must pass its status codes through, and answer an
+upload with 200 only once rest-server has. Hodd takes no other status as success.
 
 On a shared rest-server, enable authentication and run with `--append-only`
 and `--private-repos`. Give each backup host its own HTTP user and unique
@@ -309,8 +333,10 @@ refusal after the configuration loads. A configuration that does not load goes t
 only, since the event-log setting is not known yet. Every other backup publishes one event and gives after hooks its result as
 `HODD_RESULT`; both are fixed by how the backup settled, before status is written, so a
 status write that fails after the hooks ran exits 1 with the event 1002 while the hooks saw
-`ok`. A repeated Ctrl-C, SIGINT or SIGTERM ends the process at once with 130. It abandons
-cleanup and whatever was not yet published, usually the status and the event.
+`ok`. A repeated Ctrl-C, Ctrl-Break, SIGINT or SIGTERM ends the process at once with 130. It
+abandons cleanup and whatever was not yet published, usually the status and the event. After a
+console close hodd ignores Ctrl-C and Ctrl-Break, so that the status still gets written in the few seconds
+that Windows leaves it.
 
 | `HODD_RESULT` | Event | Exits |
 |---|---|---|
@@ -322,7 +348,8 @@ cleanup and whatever was not yet published, usually the status and the event.
 
 A backup whose outcome cannot be written to the run journal keeps its exit code, 0 for a
 complete one, and the status and the event list the failure under `errors`. If a second try
-succeeds, it is only a warning. Check the disk that holds the state directory. If the journal
+succeeds, it is only a warning. After a console close the second try comes after the status, so
+the failure stays under `errors` even if that try succeeds. Check the disk that holds the state directory. If the journal
 then still shows the run as unfinished, the next backup looks it up in the repository. It
 may record it as `partial`, as not committed if its snapshot was forgotten, or leave it
 unresolved. If the journal stays unwritable, the next backup exits 1.
@@ -339,8 +366,8 @@ the run id on every line); only the newest run directories are kept. When hodd c
 run log, `status.json` gives its path in `log` (`null` when the log could not be created,
 in which case the details are on stderr). If a log stops accepting writes, hodd drops lines
 rather than stall the backup. Each log reports its dropped lines when it can, and the
-status warnings report known losses and say when worker output may be missing, up to the
-time status is built. If the worker is stopped, the status keeps the warning counts it last
+status warnings report known losses and say when worker output may be missing or lines were
+not confirmed as written, up to the time status is built. If the worker is stopped, the status keeps the warning counts it last
 sent and says that they can be too low. A run refused before its run log opens (lock held, `no-start-after`,
 a config that does not load) logs to stderr; the first two also send the refusal event
 described above when `event-log` is enabled.
@@ -389,8 +416,11 @@ precautions:
 - Restic restores owners by numeric id. With `--ownership-by-name` it uses the
   recorded names, and the ids where a snapshot has no name: older versions of
   hodd recorded none, and a run warns about names it could not record. One backup waits
-  at most a minute in total for name lookups, so a directory service that hangs costs names,
-  not the backup.
+  about a minute in total for name lookups, so a directory service that hangs costs names, not
+  the backup. The first tenth of a second of each lookup that gets an answer does not count,
+  even if the answer is that there is no such account, so a host with many owners can wait
+  longer. When a slow service uses up the time, the owners left without a name can differ from
+  one backup to the next.
 - Restoring as an ordinary user can lose extended attributes without a message, and restic
   still reports success. Only root can set file capabilities, SELinux labels and other `security.*` or `trusted.*`
   attributes. At the first attribute the system refuses, restic skips the rest of that
@@ -431,7 +461,8 @@ precautions:
   symlink, and restic recreates both as symlinks. SMB clients follow symlinks
   themselves and can refuse to, so recreate junctions inside shares by hand.
   A link keeps the target Windows follows, which can differ from the one
-  Explorer or `dir` displays.
+  Explorer or `dir` displays. The permissions of the link itself are not in the
+  snapshot, as with stock restic.
 - After a failed restore, retry in a new directory or rerun in the staging
   directory with `--overwrite always --verify` to compare contents and verify
   restored files. A partial file can have the expected size and modification
@@ -495,6 +526,10 @@ If upgrading from a version without `http-user` in `[repository]`, check these f
 - Pipe only one line to `password set`. It rejects extra data buffered after the newline.
 - Check proxies that return HTTP 503. Hodd now honours `Retry-After` waits up to an hour per
   attempt, which can exhaust `max-runtime`.
+- Check proxies that change the status of successful uploads. Hodd now fails a backup whose
+  upload is answered with a success status other than 200, such as 201 or 202. The upload,
+  even of the snapshot, may still have been stored, so list the snapshots before repeating
+  the backup.
 - If restic's `tag`, `rewrite` or `repair snapshots` replaced snapshots of a server, take one
   complete backup with the old hodd after that, and leave its snapshot as it is. The new one
   does not build on a rewritten snapshot. If no older complete one is left untouched either, it

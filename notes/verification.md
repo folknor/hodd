@@ -24,22 +24,6 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
-## VER-230 - A log delivery test fails now and then
-
-`a_revoked_relay_wakes_and_adds_nothing` in `crates/hodd/src/logging/delivery.rs` failed once in a full `brokkr check`
-and in 1 of 50 runs by itself: stderr had `dropped 1` where `relay 1` was expected. It relays right after the setup, and
-the limit is 16 bytes. Most likely the stderr writer had not yet taken `first` from its queue, so the relayed line did not
-fit (inferred). Waiting for `first` on stderr before the relay should settle it. (spar work on ancestor metadata)
-
-## VER-227 - A maintenance test runs close to the test time limit
-
-`maintenance_never_lets_partial_snapshots_displace_complete_ones` in `crates/hodd/tests/maintenance.rs` takes a
-large part of brokkr's limit of 20 seconds for one test. It took 14.4 s alone after opening the repository with the
-master key, and before that change it passed the limit once in a full `brokkr check`, which stops the whole run.
-Most of the time should be the password derivation in each restic call (inferred, not profiled), so a slower or
-busier machine can fail it again. Splitting its two `--apply` runs into two tests, or a cheaper key in the test
-repositories, would give it room. (swarm work on maintenance guards)
-
 ## VER-226 - No test backs up a real block device
 
 Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
@@ -57,24 +41,23 @@ restores for the drive's folder. The Windows e2e compares nodes with stock resti
 
 ## VER-231 - What the second DACL read rests on is only partly known
 
-The fix passes on Windows Server 2022 in CI: through VSS with the SACL and a stock restic restore, and for live reads
-without it. The single read showed the defect in both. It has not run on Server 2019, where most affected files were
-found. That a SACL marked auto-inherited is what stops Windows from working out the marks is inferred from a few measurements, and
-Microsoft documents none of it. Also open:
+Snapshots made on Windows Server 2019 and in CI on 2022 have the marks the second read is there for. Open, and only
+Windows can answer:
 
-- Whether Windows looks up the parent in the shadow copy or on the live volume. The two agree in the fixture. A
-  parent changed after the snapshot would tell: the marks would then be wrong without a warning. What Windows returns
-  when it finds no parent is not known either. If both reads then lack the marks, nothing warns.- Whether the marks can be missing from a SACL in the same way, with an old-style SACL beside a modern DACL. A restore
+- Entries that Windows reorders when it works out the marks. Seen on 2019 and since then accepted, but only tested with
+  made-up descriptors. `mixed.txt` of the `unmarked-acl` fixture covers it in the next Windows run. If its setup fails
+  there, that Windows did not reorder. On 2019, `C:\Windows\System32\GroupPolicyUsers` should no longer warn.
+- Entries that Windows splits or merges, which the documentation of `ConvertToAutoInheritPrivateObjectSecurity` allows.
+  hodd then warns and records the full read's DACL. That `GetSecurityInfo` does the same as that function is inferred.
+- Whether Windows looks up the parent in the shadow copy or on the live volume. The two agree in the fixture. A parent
+  changed after the snapshot would tell: the marks would then be wrong without a warning.
+- What Windows returns when it finds no parent. The function above would mark the DACL protected. If both reads lack
+  the marks instead, nothing warns.
+- Whether the marks can be missing from a SACL in the same way, with an old-style SACL beside a modern DACL. A restore
   would then add the new parent's audit entries. The SACL is recorded as the full read gives it. Compare that with a
   read of the SACL alone, for absent, NULL, empty and filled ones, before changing anything.
-- Whether Windows ever reorders or merges entries when it works out the marks. hodd would then warn and record the
-  full read's DACL. (spar work on security descriptors)
 
-## VER-222 - The journal retry of a closing console is untested
-
-When the append of a run's outcome fails and the console is closing, `publish` leaves the retry to `publish_status`,
-which makes it after the status is written. No test covers that path, since nothing outside Windows records a close
-deadline. (swarm work on interrupts)
+(spar work on security descriptors)
 
 ## VER-220 - The two-hop mount test passes without its fixture
 
@@ -121,11 +104,6 @@ only echo the stub. The real correctness gates live in `backup-v1.py summarize` 
 `run_pipeline`, which the contracts never exercise. The positional checks
 (`origins[7] == "input"`, `argv[3] == "8"`) are tied to argument order, so a reordering breaks
 them with no behaviour change. (repo-verify)
-
-## VER-042 - source.rs and walk.rs define the same ok() helper
-
-The `source.rs` tests and `walk.rs` each define an identical `ok()` helper, minor duplication
-coming from the cfg split; a shared test-support module would remove it. (source)
 
 ## VER-047 - The Linux VSS end-to-end tests never run the production resolver
 
@@ -334,8 +312,11 @@ data files under the root, restored into an isolated location and attached. (vss
 ## VER-057 - Windows session interrupt coverage is incomplete
 
 VER-178 covers console close cutting a cleanup hook. Verify logoff, shutdown, the VSS leave-set
-path and the worker-first interrupt fallback with a Windows session fixture or a driver seam
-injecting close state. (binary-control)
+path and the worker-first interrupt fallback with a Windows session fixture. On Linux the driver
+can take SIGTERM for a console close (`HODD_FAKE_CONSOLE_CLOSE`), which reaches what the
+supervisor does with one, such as the VSS leave-set path. A Ctrl-C or Ctrl-Break after a console
+close, which must no longer end the process, is only tested that way: the Windows handler's part
+of it has not run. (binary-control)
 
 ## VER-054 - The VSS retry test leaves gaps
 
@@ -352,7 +333,8 @@ a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cut
 hook. These passed in run 51465912829 at b47c179. Run 51694045963 passed
 `cleanup-interrupt`, `cleanup-close` and `cleanup-interrupt-close` again. The events have since
 moved from the harness to `hodd-fixture`; the cleanup cases passed with it in run 52705107225
-at 7fa294f. `cleanup-interrupt`
-has no direct acknowledgement that the
+at 7fa294f. The close cases now also fail if status calls the run log incomplete, as it falsely
+did when the hook had used up the close deadline. That check has not run on Windows yet.
+`cleanup-interrupt` has no direct acknowledgement that the
 handler ran before release, and the close cases need a classic console window, so pseudoconsole
 behaviour is uncovered. (binary-control)
