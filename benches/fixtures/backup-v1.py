@@ -10,6 +10,8 @@ import sys
 BLOCK = 65536
 MTIME = 1_700_000_000
 EDIT_MTIME = 1_700_086_400
+FILE_MODE = 0o644
+DIRECTORY_MODE = 0o755
 TEXT = b"2023-11-14 INFO backup fixture: completed synthetic record\n"
 
 
@@ -76,21 +78,22 @@ def prepare(recipe_path, work, config, files, mib, repository_path, max_runtime_
                 content += stream(name.encode("ascii"), seed_file, block, random_size)
                 f.write(content)
                 digest.update(content)
-        os.chmod(path, 0o644)
+        os.chmod(path, FILE_MODE)
         os.utime(path, (MTIME, MTIME))
         hashes.append(digest.hexdigest())
     for path in sorted((work / "source").rglob("*"), reverse=True):
         if path.is_dir():
-            os.chmod(path, 0o755)
+            os.chmod(path, DIRECTORY_MODE)
             os.utime(path, (MTIME, MTIME))
-    os.chmod(work / "source", 0o755)
+    os.chmod(work / "source", DIRECTORY_MODE)
     os.utime(work / "source", (MTIME, MTIME))
     save(work / "hashes.json", hashes)
     save(work / "fixture.json", {
         "recipe": name, "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "files": count, "file_bytes": length, "logical_bytes": count * length,
         "directories_in_source": 1 + sum(p.is_dir() for p in (work / "source").rglob("*")),
-        "mtime_unix": MTIME, "file_mode": "0644", "directory_mode": "0755",
+        "mtime_unix": MTIME, "file_mode": f"{FILE_MODE:04o}",
+        "directory_mode": f"{DIRECTORY_MODE:04o}",
         "edit_bytes_per_file": recipe["edit_bytes"],
         "planned_edit_files": (max(1, count * recipe["edit_files"] // recipe["files"])
                                if recipe["edit_files"] else 0),
@@ -165,29 +168,24 @@ def mutate(work):
 
 
 def summarize(work, report, mode):
+    """Collect the facts of a run. backup.lua refuses a run that did other work than requested."""
     fixture = load(work / "fixture.json")
     status = load(work / "state/status.json")
     worker = load(report)
     seed = fixture.get("seed")
-    included = fixture.get("included_files", fixture["files"])
-    expected_opens = fixture["planned_edit_files"] if seed else included
-    require(status["parent_id"] == (seed and seed["snapshot_id"]), "unexpected parent selection")
-    require(worker["summary"]["total_files_processed"] == included
-            and worker["source"]["file_opens"] == expected_opens
-            and worker["source"]["chunk_bytes"] == expected_opens * fixture["file_bytes"],
-            "backup did different source work than requested")
     fixture["content_sha256"] = hashlib.sha256(
         b"".join(bytes.fromhex(digest) for digest in load(work / "hashes.json"))
     ).hexdigest()
+    # The worker's report comes first, so that it cannot replace what was collected here.
     print(json.dumps({
-        "fixture": fixture, "mode": mode, "os_cache": "as-prepared",
+        **worker, "fixture": fixture, "mode": mode, "os_cache": "as-prepared",
         "client_cache_before": "seeded" if seed else "empty",
         "repository_before": seed or {
             kind: {"files": 0, "bytes": 0} for kind in ("snapshots", "indexes", "packs")
         },
         "repository_after": repository_shape(work),
         "snapshot_id": status["snapshot_id"], "parent_id": status["parent_id"],
-        "warnings": status["warnings"], **worker,
+        "warnings": status["warnings"],
     }, sort_keys=True))
 
 

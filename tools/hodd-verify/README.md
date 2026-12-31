@@ -38,8 +38,11 @@ the serializer, node model, index reader and crypto with the writer.
 Restorability. Every snapshot a case publishes, including the recovery backup
 after each failure case, both incremental snapshots and both same-input
 repositories, goes through stock `restic check --read-data` and a `restic
-restore` of its exact id. The restored tree must match the fixture's plaintext,
-permission bits and mtimes, with no path missing or extra.
+restore` of its exact id. The restored tree must match the fixture on disk:
+plaintext, permission bits, owner and mtimes to the nanosecond, with no path
+missing or extra. The fixture is read with plain `stat`, not with hodd's walker,
+so this does not check how hodd captures metadata. The interop tests in
+`crates/hodd/tests/rest_server.rs` do.
 
 Each case runs in a subprocess under a watchdog. Gates wait for pipeline
 events within that case budget. On timeout the watchdog kills the case's

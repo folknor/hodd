@@ -15,7 +15,7 @@ exercise benchmark orchestration, reservations, timing selection and recording.
 Each iteration gets its own source, repository, client state and disposable
 password. Preparation clones the repository fixture before measured wall.
 The few-edits mode also performs a seed backup and rewrites the selected regions
-before timing. Both backups use the same root and config. The helper requires the
+before timing. Both backups use the same root and config. The script requires the
 chosen parent and source work counts to match the requested workload.
 
 | Recipe | Default input |

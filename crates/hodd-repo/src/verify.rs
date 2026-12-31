@@ -7,7 +7,8 @@
 //! reader and crypto with the writer, so it cannot see restic-format drift. Restorability
 //! is checked by stock restic: every snapshot a case publishes goes through `restic check
 //! --read-data` and a `restic restore` of its exact id, compared with the fixture's
-//! plaintext, permissions and mtimes rather than with anything hodd-repo decoded.
+//! plaintext and its metadata on disk rather than with anything hodd-repo decoded. How
+//! hodd captures metadata is not checked here: the fixture is not read by its walker.
 
 mod fixture;
 mod storage;

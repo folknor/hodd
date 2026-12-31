@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -45,33 +46,28 @@ pub(super) struct Entry {
     pub(super) path: PathBuf,
     pub(super) node: Node,
     pub(super) content: Option<Bytes>,
-    /// What a stock restic restore must reproduce, taken from the manifest rather than from
-    /// `node`, so the restore comparison does not lean on hodd-repo's node model.
+    /// What a stock restic restore must reproduce, kept apart from `node` so the restore
+    /// comparison does not lean on hodd-repo's node model.
     #[cfg_attr(
         not(unix),
         expect(dead_code, reason = "read by the unix restore comparison")
     )]
+    stat: Stat,
+}
+
+/// The metadata of a fixture entry as it is on disk. The manifest also states modes and
+/// mtimes, but only for the generator's own files, and for the benchmark's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stat {
     permissions: u32,
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "read by the unix restore comparison")
-    )]
-    mtime: i64,
+    mtime: (i64, i64),
+    uid: u32,
+    gid: u32,
 }
 
 #[derive(Deserialize)]
 struct Manifest {
-    mtime_unix: i64,
-    file_mode: String,
-    directory_mode: String,
     planned_edit_files: usize,
-    mutation: Option<Mutation>,
-}
-
-#[derive(Deserialize)]
-struct Mutation {
-    mtime_unix: i64,
-    regions: Vec<(usize, usize, usize)>,
 }
 
 pub(super) struct Fixture {
@@ -111,10 +107,20 @@ impl Fixture {
         };
         #[cfg(not(unix))]
         let zero_name = OsStr::new("zeros");
-        fs::write(
-            work.join("source").join(zero_name),
-            vec![0; 2 * DEFAULT_CHUNK_MIN_SIZE + 17],
-        )?;
+        let zeros = work.join("source").join(zero_name);
+        fs::write(&zeros, vec![0; 2 * DEFAULT_CHUNK_MIN_SIZE + 17])?;
+        // The generator's mtimes are whole seconds. A microsecond is fine enough to catch a
+        // lost fraction, and some file systems store nothing finer.
+        let fractional = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_000);
+        fs::File::options()
+            .write(true)
+            .open(&zeros)?
+            .set_modified(fractional)?;
+        let stored = fs::metadata(&zeros)?.modified()?;
+        ensure!(
+            stored == fractional,
+            "the scratch file system stored mtime {stored:?} for {fractional:?}"
+        );
         fs::write(work.join("source/empty"), b"")?;
         Self::load(work)
     }
@@ -142,56 +148,57 @@ impl Fixture {
             order: Vec::new(),
             planned_edits: manifest.planned_edit_files,
         };
-        fixture.walk(work, Path::new("source"), &manifest)?;
+        fixture.walk(work, Path::new("source"))?;
         Ok(fixture)
     }
 
-    fn walk(&mut self, work: &Path, path: &Path, manifest: &Manifest) -> Result<()> {
+    /// Take the entry at `path` and all below it as they are on disk.
+    ///
+    /// This is a plain `stat`, not hodd's walker, so a case proves that the archiver keeps
+    /// the metadata it is given. The interop tests of the hodd crate compare what the real
+    /// walker captures with what stock restic restores.
+    fn walk(&mut self, work: &Path, path: &Path) -> Result<()> {
         let name = path.file_name().context("fixture entry has no name")?;
         let physical = work.join(path);
-        let dir = physical.is_dir();
-        let mode = if dir {
-            &manifest.directory_mode
-        } else {
-            &manifest.file_mode
-        };
-        let mut mtime = manifest.mtime_unix;
+        let meta = fs::symlink_metadata(&physical)?;
+        let dir = meta.is_dir();
+        ensure!(
+            dir || meta.is_file(),
+            "{} is neither a file nor a directory",
+            path.display()
+        );
         let content = if dir {
             None
         } else {
-            if let Some(mutation) = &manifest.mutation {
-                let number: usize = name
-                    .to_str()
-                    .context("non-Unicode fixture entry")?
-                    .strip_prefix('f')
-                    .context("unexpected fixture filename")?
-                    .parse()?;
-                if mutation
-                    .regions
-                    .iter()
-                    .any(|&(edited, _, _)| edited == number)
-                {
-                    mtime = mutation.mtime_unix;
-                }
-            }
-            Some(Bytes::from(fs::read(&physical)?))
+            let content = Bytes::from(fs::read(&physical)?);
+            ensure!(
+                content.len() as u64 == meta.len(),
+                "{} changed while it was read",
+                path.display()
+            );
+            Some(content)
         };
-        let permissions = u32::from_str_radix(mode, 8)?;
-        let (uid, gid) = owner(work)?;
+        let stat = stat(&meta);
+        // Go has its own bits for these, which the nodes here do not map.
+        ensure!(
+            stat.permissions & 0o7000 == 0,
+            "{} has special mode bits: {:o}",
+            path.display(),
+            stat.permissions
+        );
         let node = Node::new_node(
             name,
             if dir { NodeType::Dir } else { NodeType::File },
             Metadata {
                 mode: Some(if dir {
-                    GO_MODE_DIR | permissions
+                    GO_MODE_DIR | stat.permissions
                 } else {
-                    permissions
+                    stat.permissions
                 }),
-                mtime: Some(Timestamp::from_second(mtime)?),
-                // The restoring user, so a stock restic restore's lchown is a no-op.
-                uid,
-                gid,
-                size: content.as_ref().map_or(0, |content| content.len() as u64),
+                mtime: Some(Timestamp::new(stat.mtime.0, i32::try_from(stat.mtime.1)?)?),
+                uid: Some(stat.uid),
+                gid: Some(stat.gid),
+                size: if dir { 0 } else { meta.len() },
                 ..Metadata::default()
             },
         );
@@ -199,8 +206,7 @@ impl Fixture {
             path: path.to_path_buf(),
             node,
             content,
-            permissions,
-            mtime,
+            stat,
         });
         if dir {
             self.order.push(Handoff::Enter(path.to_path_buf()));
@@ -209,7 +215,7 @@ impl Fixture {
                 .collect::<std::io::Result<Vec<_>>>()?;
             children.sort_unstable();
             for child in children {
-                self.walk(work, &path.join(child), manifest)?;
+                self.walk(work, &path.join(child))?;
             }
             self.order.push(Handoff::Leave);
         } else {
@@ -326,7 +332,7 @@ impl Fixture {
     }
 
     /// Stock restic must accept the repository and restore this exact snapshot to the
-    /// fixture's plaintext, permissions and mtimes, with no path missing or extra.
+    /// fixture's plaintext, permissions, mtimes and owners, with no path missing or extra.
     fn check_restic(
         &self,
         harness: &Harness,
@@ -387,6 +393,16 @@ impl Fixture {
             snapshot.parent == Some(parent.id),
             "incremental backup did not record the seed as its parent"
         );
+        ensure!(
+            self.entries.len() == edited.entries.len()
+                && self
+                    .entries
+                    .iter()
+                    .zip(&edited.entries)
+                    .all(|(old, new)| old.path == new.path
+                        && old.content.is_some() == new.content.is_some()),
+            "fixture edits added, removed or replaced an entry"
+        );
         let expected_opens: BTreeSet<_> = self
             .entries
             .iter()
@@ -425,22 +441,26 @@ impl Fixture {
     }
 }
 
-/// The owner of the scratch directory, which is the user the restore runs as.
 #[cfg(unix)]
-fn owner(work: &Path) -> Result<(Option<u32>, Option<u32>)> {
+fn stat(meta: &fs::Metadata) -> Stat {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(work)?;
-    Ok((Some(meta.uid()), Some(meta.gid())))
+    Stat {
+        permissions: meta.mode() & 0o7777,
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        uid: meta.uid(),
+        gid: meta.gid(),
+    }
 }
 
+/// Only lets the module compile: the verifier needs Linux.
 #[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same signature as the unix owner lookup"
-)]
-fn owner(_: &Path) -> Result<(Option<u32>, Option<u32>)> {
-    // What a node without owners reads back as.
-    Ok((Some(0), Some(0)))
+fn stat(_: &fs::Metadata) -> Stat {
+    Stat {
+        permissions: 0,
+        mtime: (0, 0),
+        uid: 0,
+        gid: 0,
+    }
 }
 
 /// Walk what stock restic restored under `root`, matching every entry to the fixture
@@ -452,7 +472,6 @@ fn compare_restored(
     expected: &BTreeMap<&Path, &Entry>,
     seen: &mut usize,
 ) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for child in fs::read_dir(root.join(relative))? {
         let path = relative.join(child?.file_name());
         let entry = expected
@@ -481,19 +500,12 @@ fn compare_restored(
             );
             compare_restored(root, &path, expected, seen)?;
         }
+        let restored = stat(&meta);
         ensure!(
-            meta.permissions().mode() & 0o7777 == entry.permissions,
-            "stock restic restored mode {:o} at {}, expected {:o}",
-            meta.permissions().mode() & 0o7777,
+            restored == entry.stat,
+            "stock restic restored {restored:?} at {}, expected {:?}",
             path.display(),
-            entry.permissions
-        );
-        ensure!(
-            meta.mtime() == entry.mtime,
-            "stock restic restored mtime {} at {}, expected {}",
-            meta.mtime(),
-            path.display(),
-            entry.mtime
+            entry.stat
         );
     }
     Ok(())
