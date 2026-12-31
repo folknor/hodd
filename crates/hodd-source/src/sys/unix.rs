@@ -364,7 +364,7 @@ mod xattrs {
         #[test]
         fn a_failed_value_keeps_the_others_and_marks_the_list() {
             let (xattrs, notes) = collect_with(
-                || Ok(b"user.b system.posix_acl_access user.a ".to_vec()),
+                || Ok(b"user.b\0system.posix_acl_access\0user.a\0".to_vec()),
                 |name| match name.to_bytes() {
                     b"system.posix_acl_access" => Err(errno(libc::EIO)),
                     _ => Ok(Vec::new()),
@@ -402,13 +402,13 @@ mod xattrs {
 
         #[test]
         fn only_an_unlisted_name_counts_as_removed() {
-            for (later, incomplete) in [(&b"user.a "[..], false), (b"user.a user.gone ", true)] {
+            for (later, incomplete) in [(&b"user.a\0"[..], false), (b"user.a\0user.gone\0", true)] {
                 let calls = std::cell::Cell::new(0);
                 let (xattrs, notes) = collect_with(
                     || {
                         calls.set(calls.get() + 1);
                         Ok(if calls.get() == 1 {
-                            b"user.a user.gone ".to_vec()
+                            b"user.a\0user.gone\0".to_vec()
                         } else {
                             later.to_vec()
                         })
