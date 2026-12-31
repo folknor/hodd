@@ -45,5 +45,6 @@ needs a host with a mount fixture: a mount below a folder renamed after planning
 sibling mounts of one volume, and a mount back to the volume of the root, whose warning must name
 the root. Nor has a mount stored under a second GUID name of its volume been seen on a machine:
 planning asks Windows for the volume of each stored name and the map lists that name, tested on
-Linux only. (vss-tooling)
+Linux and Windows with a fake topology. Run 52997991110 also passed live enumeration and target
+lookup for two mount folders of one volume. That test never walks through them. (vss-tooling)
 

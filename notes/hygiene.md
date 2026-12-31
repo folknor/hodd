@@ -32,11 +32,3 @@ scripts, but runs the smoke only with `-FixtureOnly` (small backup and restore).
 assertions now read the named `exit_codes` from `check-config --json`. The two Windows
 task results that mean unfinished are named once, in `ps/HoddSmoke.psm1`.
 (supervisor, operator, tooling)
-
-## HYG-044 - The handle-relative Windows cache cleanup has not run
-
-Stale-temp cleanup on Windows now opens, checks and deletes everything below the cache root relative to
-directory handles and holds no directory against other processes. It is only linted from Linux. A run of the
-Windows workflow settles it: `stale_cache_cleanup_holds_nothing_against_other_processes` and
-`only_stale_cache_temps_are_removed` in `backend/layout.rs`, the link cases of `scripts/windows-cache.ps1`,
-and the walk tests of `hodd-source`, whose relative open moved to `hodd_repo::relative`. (storage)

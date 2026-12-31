@@ -28,20 +28,18 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
 
 The code that reads them there, `pin_top` and `pin_at` in `sys/windows.rs` and the drive lookup in the VSS requester,
 is only partly tested. In `walk_windows.rs` the test with an empty `subst` drive as a root and the one with an ordinary
-parent and a parent behind a junction pass in CI. Not covered by any Windows test: the lookup through a shadow copy, a
+parent and a parent behind a junction pass in CI. Still unproven on a real volume: the lookup through a shadow copy, a
 `subst` drive under VSS, a volume with several GUID names, a drive letter moved during discovery (tested with made-up
-lookups on Linux), a parent in a partly present cloud directory, one that denies `FILE_TRAVERSE`, and what stock restic
+lookups on Linux and Windows), a parent in a partly present cloud directory, one that denies `FILE_TRAVERSE`, and what stock restic
 restores for the drive's folder. The Windows e2e compares nodes with stock restic only from the root down.
 (spar work on ancestor metadata)
 
 ## VER-231 - What the second DACL read rests on is only partly known
 
-Snapshots made on Windows Server 2019 and in CI on 2022 have the marks the second read is there for. Open, and only
-Windows can answer:
+Windows run 52997991110 on Server 2022 passed the unmarked ACL fixture, backup and restore checks.
+On `mixed.txt` Windows moved the explicit entry ahead of the inherited entries when computing the marks.
+Check on Server 2019 that `C:\Windows\System32\GroupPolicyUsers` no longer warns. Also open:
 
-- Entries that Windows reorders when it works out the marks. Seen on 2019 and since then accepted, but only tested with
-  made-up descriptors. `mixed.txt` of the `unmarked-acl` fixture covers it in the next Windows run. If its setup fails
-  there, that Windows did not reorder. On 2019, `C:\Windows\System32\GroupPolicyUsers` should no longer warn.
 - Entries that Windows splits or merges, which the documentation of `ConvertToAutoInheritPrivateObjectSecurity` allows.
   hodd then warns and records the full read's DACL. That `GetSecurityInfo` does the same as that function is inferred.
 - Whether Windows looks up the parent in the shadow copy or on the live volume. The two agree in the fixture. A parent
@@ -54,13 +52,12 @@ Windows can answer:
 
 (spar work on security descriptors)
 
-## VER-232 - The Windows test scripts have not run on Windows since they moved to shared modules
+## VER-232 - The shared script modules still need a Windows rerun and SQL coverage
 
-`ps/HoddSmoke.psm1` and `scripts/HoddTest.psm1` now hold what the smoke and the Windows tests share, and
-`windows-e2e.ps1`, `windows-cache.ps1`, `windows-sql.ps1`, `windows-lifecycle.ps1`, `windows-vss.ps1` and
-`server-smoke.ps1` were rewritten around them. On Linux only the lint and the mock tests,
-`test-windows-scripts.ps1` among them, have run. A run of the Windows workflow with the SQL job settles it, apart
-from the smoke beyond `-FixtureOnly`. (swarm work on the script modules)
+Run 52997991110 passed the VSS, e2e, cache and lifecycle checks and the fixture-only server smoke with the
+shared modules. `test-windows-scripts.ps1` reached PASS but left the expected child failure as the step's exit
+code. Verify the explicit success exit in Actions. The SQL job was skipped, so `windows-sql.ps1` still needs a
+run with the modules. The smoke beyond `-FixtureOnly` needs a server. (swarm work on the script modules)
 
 ## VER-233 - Lifecycle case cleanup can kill an unrelated process
 
@@ -69,14 +66,13 @@ case observed, also after those processes have exited and been checked. If Windo
 process by then and the runner may end it, the cleanup kills that process. Keeping process objects instead of bare ids
 would tie the cleanup to the processes observed. (swarm work on settled findings)
 
-## VER-234 - Starting a child through a suspended process has not run on Windows
+## VER-234 - Giving up a suspended child start is unproven on Windows
 
-`platform::spawn` creates every hook and the worker on a thread of its own, suspended in its job, and
-`ContainedChild::supervise` resumes it after a last look at the deadline and the interrupt. On Windows this is only
-linted. The Linux start is another mechanism, so its tests say nothing about it. A Windows run has to show:
+Run 52997991110 exercised the suspended start and resume of workers and hooks. The lifecycle cases passed
+for worker and hook termination, interrupt and timeout, and for full paths to `pwsh.exe` and `cmd.exe`.
+`hook_abort_and_partial` ran hooks by bare `pwsh.exe` name. Still to show:
 
-- Hooks (`.exe`, `.cmd`, a bare name found in `PATH`, a missing program) and the worker start, run and are stopped as
-  before. `scripts/windows-lifecycle.ps1` covers most of that.
+- A `.cmd` hook and a missing program behave as expected. The command interpreter case runs `cmd.exe /c echo`.
 - An interrupt, a hook's timeout and a console close each end a start that hangs, with the status written. This needs
   a program or a `PATH` directory on a share that does not answer, and no test does it.
 - The program of a start that was given up never runs, and its suspended process is gone afterwards.
@@ -85,9 +81,10 @@ linted. The Linux start is another mechanism, so its tests say nothing about it.
 
 (swarm work on the bounded child start)
 
-## VER-235 - The repository lock has not run on Windows
+## VER-235 - Windows repository lock coverage gaps
 
-The shared restic lock that a backup holds is only linted there. A Windows run has to show:
+Run 52997991110 logged lock acquisition during backup against append-only rest-server. The lock tests passed,
+including refresh, release beside another shared lock and detection of a removed lock. Still to show:
 
 - The lock names the machine as a restic on the same host does (`machine_host_name`).
 - A backup leaves `locks/` empty, also after a console close, where the release comes after the status and the event.
@@ -143,16 +140,6 @@ notes that writing through `$held` would close the gap only if timed after snaps
 which the script cannot observe, and would accept the split as long as it is known which test
 proves what. (vss, windows-scripts)
 
-## VER-053 - The tests of live mount discovery and of a handle gone before handoff have not run on Windows
-
-In `win/volume.rs`, `root_verification_rejects_a_different_file_id` now also covers the canonical
-volume name and the ancestor search, and `a_mount_folder_gives_its_own_name_and_target` (elevated)
-mounts a volume in two folders of its own, enumerates them and reads each one's name and target.
-In `win/mod.rs`, `a_handle_gone_before_the_handoff_leaves_no_snapshots` (elevated) checks a real
-set. Linux tests cover the planner's comparisons, the ancestor rules and the order of the handoff,
-not the Win32 enumeration, the handle queries or the COM cleanup. A run of the Windows workflow
-settles it. (vss)
-
 ## VER-071 - The event log ids and levels are unproven on Windows
 
 The unit test pins `event_for`, the pure mapping. The Windows e2e case "Application event renders
@@ -186,8 +173,8 @@ CI on exactly the metadata that differs between hosts. (windows-scripts)
 
 ## VER-039 - Multi-root walk order on Windows is unproven
 
-A Windows-only unit test now sorts roots whose native component order differs from raw string
-order. A native multi-root walk through real directory entries is still not run anywhere, and the
+The unit test for roots whose native component order differs from raw string order passed
+in Windows run 52997991110. A native multi-root walk through real directory entries is still not run anywhere, and the
 Windows e2e has a single root. (source)
 
 ## VER-044 - Mount crossing through a real shadow is unproven
@@ -207,7 +194,7 @@ but later cases always start on a repaired cache. (binary-reporting)
 
 ## VER-003 - Most hodd and hodd-source tests still do not run on Windows
 
-The pure hook tests now compile on Windows. The run-directory pruning test still uses Unix
+The hook environment tests passed in Windows run 52997991110. The run-directory pruning test still uses Unix
 directory handles and the artifact-path test Unix root syntax, and the wider gap stands: the
 commands tests are unix-only and `platform.rs`'s Windows process, job and console code has no
 unit tests. (vss, binary-control)
@@ -218,10 +205,9 @@ unit tests. (vss, binary-control)
 links, WOF, EAs, 8.3 alias, a replaced entry, a junction and a volume mount by target). All but
 `shadow_walk_crosses_two_volume_mounts`, which needs a mount fixture, pass in Windows CI. Still
 uncovered: a positive recall-on-open signal, VSS shadow-ancestor checks, real
-volume mount traversal and alias detection, and legacy FAT ids. The lookup of a root's recall
-attribute in its parent directory has a test, `recall_lookup_finds_the_entry_in_its_parent` in
-`sys/windows.rs`, that has not run yet. It does not cover a root directly below a shadow device or
-a parent that denies listing. (source)
+volume mount traversal and alias detection, and legacy FAT ids. The parent-directory lookup test
+`recall_lookup_finds_the_entry_in_its_parent` passed in Windows run 52997991110. It does not cover a root
+directly below a shadow device or a parent that denies listing. (source)
 
 ## VER-036 - Reparse parsing has no captured kernel buffers
 
@@ -261,8 +247,8 @@ artifact; those bytes still have to be reviewed and wired into the test. (source
 
 The SQL job now covers selection by writer name and an inventory refusal for a missing required
 writer. Selection by class GUID and the README's `strict` preset have not run on the runner.
-The findings judged after `BackupComplete` are tested only with made-up statuses on Linux; no real
-writer failure has been exercised on Windows. (vss; swarm work on writer findings)
+The `failed_after_backup_complete` test passed with made-up statuses on Windows in run 52997991110.
+No real writer failure has been exercised on Windows. (vss; swarm work on writer findings)
 
 ## VER-050 - The SQL job restores the hook's .bak, not the VSS-captured files
 
@@ -294,11 +280,10 @@ a hook stopped on Ctrl-C, a cleanup hook surviving Ctrl-C, and console close cut
 hook. These passed in run 51465912829 at b47c179. Run 51694045963 passed
 `cleanup-interrupt`, `cleanup-close` and `cleanup-interrupt-close` again. The events have since
 moved from the harness to `hodd-fixture`; the cleanup cases passed with it in run 52705107225
-at 7fa294f. The close cases now also fail if status calls the run log incomplete, as it falsely
-did when the hook had used up the close deadline. That check has not run on Windows yet.
-`cleanup-interrupt` now releases the hook only once the supervisor has logged that the interrupt
-leaves it running, which has not run on Windows either. The close cases need a classic console window, so pseudoconsole
-behaviour is uncovered.
+at 7fa294f. Run 52997991110 passed both close cases with the check for a falsely incomplete
+run log after the hook used up the close deadline. It also passed `cleanup-interrupt` with the hook
+held until the supervisor logged that it would keep running, and `cleanup-interrupt-twice`.
+The close cases need a classic console window, so pseudoconsole behaviour is uncovered.
 
 Of the steps before the worker that the supervisor gives up on (`step::wait_for`), only one Ctrl-C during the
 repository probe is covered there (`repository-interrupt`). Not run on Windows: giving up the check of the backup

@@ -71,18 +71,17 @@ root is read, and `enumerated_recall` queries the partly present parent for the 
 **Fix:** none decided. First find out whether Windows can list only the local entries.
 **Footprint:** `source/reparse.rs`, `source/sys/windows.rs`, `source/source.rs`.
 
-## LAT-115 - The test config guard's path resolution has not run on Windows
+## LAT-115 - The test config guard still needs other Windows path spellings
 
-**Sources:** swarm work on the test login and config paths (implementer). **Evidence:** the resolution is tested with
-symlinks on Linux; the Windows cases were not run.
-**When:** the next Windows workflow run, for junctions. The rest needs new cases.
+**Sources:** swarm work on the test login and config paths (implementer). **Evidence:** symlinks on Linux and
+`a_junction_counts_between_configs` in Windows run 52997991110 passed.
+**When:** needs new cases.
 
 `derive-test-config` compares paths as the filesystem resolves them (`spellings` in `src/state.rs`, on
-`std::fs::canonicalize`). `a_junction_counts_between_configs` covers a junction but has not run yet. No test covers a
-short name, a `subst` or mapped drive, a volume mounted in a folder, a path on a share, or an absent drive, which should
-be refused.
+`std::fs::canonicalize`). No test of this guard covers a short name, a `subst` or mapped drive, a volume mounted
+in a folder, a path on a share, or an absent drive, which should be refused.
 
-**Fix:** run the junction test, and add the cases a hosted runner can set up.
+**Fix:** add the cases a hosted runner can set up.
 **Footprint:** `src/state.rs`.
 
 ## LAT-143 - Unresolved runs are never closed where every later commit ends in a console close
