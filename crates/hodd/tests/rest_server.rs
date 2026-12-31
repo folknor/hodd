@@ -888,9 +888,10 @@ globs = ["**/excluded.txt"]
         let null = |id: &str| -> Result<Value> {
             Ok(tree_node(&nodes(id, Path::new("/dev"))?, "null")?.clone())
         };
-        assert_eq!(null(&id)?["type"], "chardev");
-        assert_eq!(null(&id)?["device"], device.metadata()?.rdev());
-        assert_eq!(null(&id)?, null(&stock_id)?);
+        let ours = null(&id)?;
+        assert_eq!(ours["type"], "chardev");
+        assert_eq!(ours["device"], device.metadata()?.rdev());
+        assert_eq!(ours, null(&stock_id)?);
 
         for above in directories_above(&data) {
             let found = fs::metadata(above)?;

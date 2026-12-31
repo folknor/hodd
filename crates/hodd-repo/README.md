@@ -48,6 +48,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
   fixtures. The workspace's `hodd-test-fixture` crate provides owned scratch directories
   under `data/test-scratch`. Deterministic byte vectors report the seed and length on
   failure.
+- Stock restic inspects private fixtures with `cat` and `list` between writes.
+  The helper omits the lock wait for those reads. The rewrite test reads each
+  ancestor once per snapshot and checks its metadata and subtree together.
 
 ## Nodes and snapshot metadata
 

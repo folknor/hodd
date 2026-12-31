@@ -351,16 +351,14 @@ fn stock_restic_rewrites_hodd_trees_and_finds_nothing_to_repair() -> Result<()> 
         let node = nodes.iter().find(|node| node["name"] == name);
         Ok(node.context("directory node")?.clone())
     };
-    for id in [&id, rewritten] {
+    let ancestor = |id: &str| -> Result<Value> {
         let made_up = node(id, "/", "ancestor")?;
         assert_eq!(made_up.get("inode"), None, "{made_up}");
         let read = node(id, "/ancestor", "data")?;
         assert_eq!(read["inode"], ROOT_INODE, "{read}");
-    }
-    assert_ne!(
-        node(&id, "/", "ancestor")?["subtree"],
-        node(rewritten, "/", "ancestor")?["subtree"]
-    );
+        Ok(made_up)
+    };
+    assert_ne!(ancestor(&id)?["subtree"], ancestor(rewritten)?["subtree"]);
     Ok(())
 }
 

@@ -135,7 +135,10 @@ impl Restic {
     ///
     /// The environment is cleared but for [`Self::login`], so no inherited `RESTIC_*` setting can redirect the
     /// repository, the password or the features, and `--no-cache` keeps restic from needing a
-    /// home directory. The time zone is UTC: restic records file times with the local offset,
+    /// home directory. For `cat` and `list` the caller must own a quiescent fixture.
+    /// These inspections omit the 200 ms lock wait per object. Commands that exercise
+    /// locking, including `check`, still take their usual locks.
+    /// The time zone is UTC: restic records file times with the local offset,
     /// and hodd records them in UTC. Stdin is closed.
     ///
     /// # Errors
@@ -156,6 +159,11 @@ impl Restic {
             let _ = command
                 .env("RESTIC_REST_USERNAME", user)
                 .env("RESTIC_REST_PASSWORD", password);
+        }
+        if let Some(first) = args.first()
+            && matches!(first.as_ref().to_str(), Some("cat" | "list"))
+        {
+            let _ = command.arg("--no-lock");
         }
         let output = command
             .arg("--no-cache")
