@@ -161,10 +161,12 @@ fn format_generated(root: &Path, edition: &str, path: &Path) {
 
 const NAME_PREFIXES: &[&str] = &["VSS_E_", "VSS_S_", "E_", "RPC_E_"];
 
-// The pinned bindgen exposes Rust output, while direct metadata access requires
-// separate windows-default and windows-metadata dependencies. Verify every selected
-// HRESULT is present so a bindgen output change cannot silently drop a diagnostic.
-/// Extracts `pub const NAME: windows_core::HRESULT = windows_core::HRESULT(0x...u32 as _);`
+// The table is read from the emitted bindings, not from the Win32 metadata, so it holds the
+// values hodd compiles. Metadata access would need windows-default and windows-metadata as
+// direct dependencies, in step with bindgen, for the same output. A bindgen output change
+// fails here: a declaration of another form panics, and so does a selected name that is
+// missing or appears twice.
+/// Extracts `pub const NAME: windows_core::HRESULT = windows_core::HRESULT(0x..._u32 as _);`
 /// declarations for the name table, plus the constants used by portable code.
 pub fn names_table(bindings: &str) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
@@ -192,17 +194,15 @@ pub fn names_table(bindings: &str) -> String {
         if !is_named_hresult(name) {
             continue;
         }
-        if !rest.contains("HRESULT(") {
-            continue;
-        }
-        let Some(value) = rest
-            .split("HRESULT(")
-            .nth(1)
-            .and_then(|v| v.split(')').next())
-        else {
+        let Some(initializer) = rest.trim().strip_prefix("windows_core::HRESULT = ") else {
             continue;
         };
-        let value = value.trim().trim_end_matches(" as _").trim();
+        let value = hresult_literal(initializer)
+            .unwrap_or_else(|| panic!("unexpected form of HRESULT {name}: {initializer}"));
+        assert!(
+            entries.iter().all(|(found, _)| found != name),
+            "HRESULT {name} is declared twice in bindgen output"
+        );
         entries.push((name.to_owned(), value.to_owned()));
     }
     let selected_names = FILTERS
@@ -231,11 +231,7 @@ pub fn names_table(bindings: &str) -> String {
     out.push('\n');
     let mut table = String::from("pub(crate) const NAMES: &[(i32, &str)] = &[\n");
     for (name, value) in entries {
-        let value = if value.ends_with("u32") {
-            format!("{value}.cast_signed()")
-        } else {
-            value
-        };
+        let value = format!("{value}.cast_signed()");
         if PORTABLE.contains(&name.as_str()) {
             out.push_str(&format!("pub(crate) const {name}: i32 = {value};\n"));
             table.push_str(&format!("    ({name}, \"{name}\"),\n"));
@@ -249,7 +245,39 @@ pub fn names_table(bindings: &str) -> String {
     out
 }
 
+/// The `0x..._u32` literal of an initializer that consists of nothing else.
+fn hresult_literal(initializer: &str) -> Option<&str> {
+    let literal = initializer
+        .strip_prefix("windows_core::HRESULT(")?
+        .strip_suffix(" as _)")?;
+    let digits = literal.strip_prefix("0x")?.strip_suffix("_u32")?;
+    u32::from_str_radix(digits, 16).ok()?;
+    Some(literal)
+}
+
 fn is_named_hresult(name: &str) -> bool {
     NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
         || matches!(name, "S_OK" | "S_FALSE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_hresult_literal_is_accepted() {
+        assert_eq!(
+            hresult_literal("windows_core::HRESULT(0x80042301_u32 as _)"),
+            Some("0x80042301_u32")
+        );
+        for other in [
+            "windows_core::HRESULT(-2147212543)",
+            "windows_core::HRESULT(0x80042301_u32 as u16 as _)",
+            "windows_core::HRESULT(0x180042301_u32 as _)",
+            "windows_core::HRESULT(0x1_u32 as _).other()",
+            "OTHER",
+        ] {
+            assert_eq!(hresult_literal(other), None, "{other}");
+        }
+    }
 }

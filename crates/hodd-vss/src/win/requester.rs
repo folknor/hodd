@@ -3,20 +3,17 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
-use windows_core::{BSTR, GUID, Interface};
-
-use super::com::{Budget, WaitOutcome, check, com_err, run_async};
-use super::status::{self, guid};
-use super::sys::*;
-use super::volume::{self, LiveTopology, from_pwstr, lossy, nul_terminated, to_path};
-use super::worker::{Creation, Session};
+use super::com::{Budget, ComGuard};
+use super::session::Session;
+use super::status::guid;
+use super::volume::{self, LiveTopology, lossy, to_path};
 use crate::error::{Error, ErrorKind};
 use crate::path::{ParsedPath, ShadowMap};
 use crate::plan::{self, PlanError, SourceRoot};
 use crate::retry;
 use crate::types::{
-    CancelResult, Guid, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity,
-    WriterStatus, filetime_to_system_time,
+    Guid, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity, WriterStatus,
+    filetime_to_system_time,
 };
 use crate::writer::{WriterFinding, WriterPolicy, decide};
 
@@ -24,7 +21,7 @@ use crate::writer::{WriterFinding, WriterPolicy, decide};
 const CREATE_RETRIES: u32 = 2;
 
 #[cfg(all(test, feature = "fault-injection"))]
-type AfterSnapshot<'a> = Option<&'a mut dyn FnMut(&Session) -> Result<(), Error>>;
+type AfterSnapshot<'a> = Option<&'a mut dyn FnMut(&Session<'_>) -> Result<(), Error>>;
 
 /// Plain-data result of a successful create, handed to the caller's thread.
 #[derive(Debug)]
@@ -43,13 +40,14 @@ pub(crate) struct Created {
 /// Discovers roots once, then runs fresh requester attempts under the same soft budget
 /// using [`retry::run`]. The budget was fixed by the caller before the worker thread
 /// started, so worker and COM setup count against it.
-pub(crate) fn create(
+pub(crate) fn create<'com>(
+    com: &'com ComGuard,
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
     warnings: Vec<String>,
     #[cfg(all(test, feature = "fault-injection"))] mut after_snapshot: AfterSnapshot<'_>,
-) -> Result<(Session, Created), Error> {
+) -> Result<(Session<'com>, Created), Error> {
     // The drives' own directories, for the metadata of what lies above a root. Failing to
     // find one only costs that metadata. The lookups do share the budget, so with little of
     // it left they can still be what makes a later mandatory step run out.
@@ -86,6 +84,7 @@ pub(crate) fn create(
         // `attempt` has fully torn down its requester before returning an error.
         || {
             attempt(
+                com,
                 &sources,
                 &drives,
                 opts,
@@ -104,35 +103,15 @@ pub(crate) fn create(
     Ok((session, created))
 }
 
-/// A requester on this thread, initialized for backup. The caller sets its context.
-pub(crate) fn new_components(budget: &Budget) -> Result<IVssBackupComponents, Error> {
-    const OP: &str = "CreateVssBackupComponentsInternal";
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: valid out pointer.
-    budget.call(OP, || unsafe {
-        CreateVssBackupComponentsInternal(&mut raw)
-    })?;
-    if raw.is_null() {
-        return Err(com_err(OP, E_POINTER));
-    }
-    // SAFETY: an owned, non-null IVssBackupComponents pointer from the constructor.
-    let components = unsafe { IVssBackupComponents::from_raw(raw) };
-    // SAFETY: a live requester on its owning thread.
-    budget.call("InitializeForBackup", || unsafe {
-        components.InitializeForBackup(&BSTR::new())
-    })?;
-    Ok(components)
-}
-
-fn attempt(
+fn attempt<'com>(
+    com: &'com ComGuard,
     sources: &[SourceRoot],
     drives: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
     #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
-) -> Result<(Session, Created), Error> {
-    // An initialized requester has nothing to clean up yet beyond its release.
-    let mut session = Session::new(new_components(budget)?);
+) -> Result<(Session<'com>, Created), Error> {
+    let mut session = Session::open(com, budget)?;
     let result = steps(&mut session, sources, drives, opts, budget);
     #[cfg(all(test, feature = "fault-injection"))]
     let result = result.and_then(|created| {
@@ -173,23 +152,14 @@ fn apply_status(
 }
 
 fn steps(
-    session: &mut Session,
+    session: &mut Session<'_>,
     sources: &[SourceRoot],
     drives: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
 ) -> Result<Created, Error> {
-    let c = session.components();
-    // Use the auto-release backup context and declare a non-component copy backup.
-    // SAFETY (all calls below): `c` is a live requester on its owning thread; out pointers are
-    // valid for the duration of each call.
-    budget.call("SetContext", || unsafe { c.SetContext(VSS_CTX_BACKUP) })?;
-    budget.call("SetBackupState", || unsafe {
-        c.SetBackupState(false, false, VSS_BT_COPY, false)
-    })?;
-
     // Establish the required writer inventory before planning volumes.
-    let inventory = status::inventory(&c, budget)?;
+    let inventory = session.inventory(budget)?;
     let verdict = decide(
         opts.writers(),
         Phase::Inventory,
@@ -205,14 +175,7 @@ fn steps(
     let mut writer_warnings = verdict.warnings;
 
     // Plan mount traversal and probe volume support before starting a set.
-    let plan = plan::plan(
-        sources,
-        &mut LiveTopology {
-            components: &c,
-            budget,
-        },
-    )
-    .map_err(|e| match e {
+    let plan = plan::plan(sources, &mut LiveTopology { session, budget }).map_err(|e| match e {
         PlanError::Topology(e) => e,
         PlanError::Unsupported { volume } => Error::new(ErrorKind::VolumeNotSupported {
             volume: lossy(&volume),
@@ -232,35 +195,17 @@ fn steps(
             )),
         }),
     })?;
-    let mut set_id = GUID::zeroed();
-    budget.call("StartSnapshotSet", || unsafe {
-        c.StartSnapshotSet(&mut set_id)
-    })?;
-    session.set_id = set_id;
-    // VSS requires AbortBackup if backup ends after StartSnapshotSet succeeds and
-    // before DoSnapshotSet returns. The AbortBackup result and writer callbacks
-    // when aborting before PrepareForBackup have not been verified on Windows.
-    session.abort_armed = true;
-
+    session.start_set(budget)?;
     for v in &plan.volumes {
-        let mut name = nul_terminated(&v.name);
-        let mut id = GUID::zeroed();
-        budget.call("AddToSnapshotSet", || unsafe {
-            c.AddToSnapshotSet(name.as_mut_ptr(), GUID::zeroed(), &mut id)
-        })?;
-        session.snapshot_ids.push(id);
+        session.add_volume(&v.name, budget)?;
     }
-    // If writer preparation is unresolved, end the backup through the armed abort.
-    run_async(budget, "PrepareForBackup", |p| unsafe {
-        c.PrepareForBackup(p)
-    })?
-    .into_result("PrepareForBackup")?;
+    session.prepare(budget)?;
     #[cfg(feature = "fault-injection")]
     if opts.fault_injection().fail_after_prepare {
         return Err(ErrorKind::Injected.into());
     }
     let mut writers = Vec::new();
-    let report = status::check_status(&c, budget, Phase::Prepare);
+    let report = session.check_status(budget, Phase::Prepare);
     apply_status(
         opts.writers(),
         Phase::Prepare,
@@ -270,25 +215,9 @@ fn steps(
         &mut writer_warnings,
     )?;
 
-    // Arm deletion as soon as creation is attempted. Even an initiating call error
-    // can leave a set behind. Skip explicit deletion only on a definite operation
-    // failure or cancellation. Cancel returning S_OK leaves creation unresolved.
-    let outcome = run_async(budget, "DoSnapshotSet", |p| {
-        session.creation = Creation::Unresolved;
-        unsafe { c.DoSnapshotSet(p) }
-    })?;
-    session.creation = match outcome {
-        WaitOutcome::Finished => Creation::Succeeded,
-        WaitOutcome::Failed(_)
-        | WaitOutcome::Cancelled
-        | WaitOutcome::TimedOut {
-            cancel: CancelResult::AlreadyCancelled | CancelResult::OperationFailed(_),
-        } => Creation::Failed,
-        WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. } => Creation::Unresolved,
-    };
-    outcome.into_result("DoSnapshotSet")?;
+    session.create_shadows(budget)?;
 
-    let report = status::check_status(&c, budget, Phase::Snapshot);
+    let report = session.check_status(budget, Phase::Snapshot);
     apply_status(
         opts.writers(),
         Phase::Snapshot,
@@ -301,8 +230,8 @@ fn steps(
     // Read properties for the map. Teardown also uses the IDs to verify absence.
     let mut snapshots = Vec::with_capacity(plan.volumes.len());
     let mut devices = Vec::with_capacity(plan.volumes.len());
-    for (v, &id) in plan.volumes.iter().zip(&session.snapshot_ids) {
-        let (device, ticks) = snapshot_properties(&c, id, Some(budget))?;
+    for (v, &id) in plan.volumes.iter().zip(session.snapshot_ids()) {
+        let (device, ticks) = session.snapshot_properties(id, Some(budget))?;
         let created = filetime_to_system_time(ticks).ok_or(ErrorKind::BadTimestamp { ticks })?;
         snapshots.push(Snapshot {
             volume: lossy(&v.name),
@@ -343,9 +272,9 @@ fn steps(
     for w in &mut writers {
         w.consistency_unverified = unavailable || unverified.contains(&w.identity.instance_id);
     }
-    budget.check("FinishCreate")?;
+    budget.finish_create()?;
     Ok(Created {
-        set_id: guid(&session.set_id),
+        set_id: guid(&session.set_id()),
         snapshots,
         map,
         inventory,
@@ -357,59 +286,14 @@ fn steps(
     })
 }
 
-/// (device path with one trailing `\`, creation timestamp ticks).
-pub(crate) fn snapshot_properties(
-    c: &IVssBackupComponents,
-    id: GUID,
-    budget: Option<&Budget>,
-) -> Result<(Vec<u16>, i64), Error> {
-    const OP: &str = "GetSnapshotProperties";
-    // Creation is budgeted. The teardown absence probe must run even after expiry.
-    if let Some(budget) = budget {
-        budget.check(OP)?;
-    }
-    struct Free(*mut VSS_SNAPSHOT_PROP);
-    impl Drop for Free {
-        fn drop(&mut self) {
-            // SAFETY: properties filled by a successful GetSnapshotProperties.
-            unsafe { VssFreeSnapshotPropertiesInternal(self.0) };
-        }
-    }
-    let mut prop = VSS_SNAPSHOT_PROP::default();
-    // SAFETY: valid out pointer.
-    check(OP, unsafe { c.GetSnapshotProperties(id, &mut prop) })?;
-    let free = Free(&raw mut prop);
-    // SAFETY: `free.0` points at the filled struct; fields are read by value (packed).
-    let (dev_ptr, ticks) = unsafe {
-        (
-            (*free.0).m_pwszSnapshotDeviceObject,
-            (*free.0).m_tsCreationTimestamp,
-        )
-    };
-    // SAFETY: VSS returns a NUL-terminated device name.
-    let mut device = unsafe { from_pwstr(dev_ptr) };
-    drop(free);
-    if device.last() != Some(&(b'\\' as u16)) {
-        device.push(u16::from(b'\\'));
-    }
-    // Refused before `verify_root` opens anything assembled from it: the walker and its
-    // ancestor check recognise shadow reads by exactly this shape.
-    if !crate::path::is_shadow_device(&device) {
-        return Err(ErrorKind::BadDevice {
-            device: lossy(&device),
-        }
-        .into());
-    }
-    Ok((device, ticks))
-}
-
 #[cfg(all(test, feature = "fault-injection"))]
 mod tests {
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::win::com::{ComGuard, hres, security};
+    use crate::win::com::{com_err, hres};
+    use crate::win::sys::{VSS_E_OBJECT_NOT_FOUND, VSS_E_SNAPSHOT_SET_IN_PROGRESS};
     use crate::writer::OtherWriters;
 
     #[test]
@@ -422,26 +306,27 @@ mod tests {
             required: Vec::new(),
             others: OtherWriters::Warn,
         });
-        let _com = ComGuard::init()?;
-        let warnings = security()?.into_iter().collect();
+        let (com, warning) = ComGuard::init()?;
         let budget = Budget::until(Instant::now() + Duration::from_mins(10));
         let mut first_failure = None;
-        let (mut session, created) = create(
+        let (session, created) = create(
+            &com,
             &[root],
             &opts,
             budget,
-            warnings,
+            warning.into_iter().collect(),
             Some(&mut |attempt| {
                 let Some((id, failed_at)) = first_failure else {
-                    first_failure = Some((attempt.snapshot_ids[0], Instant::now()));
+                    first_failure = Some((attempt.snapshot_ids()[0], Instant::now()));
                     return Err(com_err(
                         "injected after snapshot",
                         VSS_E_SNAPSHOT_SET_IN_PROGRESS,
                     ));
                 };
                 assert!(failed_at.elapsed() >= retry::jittered_backoff(0));
-                assert_ne!(attempt.snapshot_ids[0], id);
-                let error = snapshot_properties(&attempt.components(), id, None)
+                assert_ne!(attempt.snapshot_ids()[0], id);
+                let error = attempt
+                    .snapshot_properties(id, None)
                     .expect_err("the previous attempt's snapshot must already be gone");
                 assert!(matches!(
                     error.kind,

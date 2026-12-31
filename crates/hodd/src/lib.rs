@@ -11,6 +11,8 @@
 //! points that call [`main`] with the [`Binary`] they are.
 
 #![deny(unsafe_code)]
+// Only tests may panic on a failed expectation.
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 
 mod cli;
 mod commands;

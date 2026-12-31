@@ -5,7 +5,6 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use windows_core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -21,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use super::com::Budget;
-use super::sys::IVssBackupComponents;
+use super::session::Session;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
     Ancestor, BACKSLASH, ParsedPath, classify_ancestor, is_cloud_tag, is_extended_unc_path,
@@ -68,11 +67,7 @@ pub(crate) unsafe fn from_pwstr(p: *const u16) -> Vec<u16> {
     }
 }
 
-fn win32_err(op: &'static str, path: &[u16]) -> Error {
-    win32_error(op, path, io::Error::last_os_error())
-}
-
-fn win32_error(op: &'static str, path: &[u16], source: io::Error) -> Error {
+pub(crate) fn win32_error(op: &'static str, path: &[u16], source: io::Error) -> Error {
     Error::new(ErrorKind::Win32 {
         op,
         path: Some(to_path(path)),
@@ -91,9 +86,7 @@ impl Drop for Handle {
 
 /// Opens `path` without following a final reparse point.
 fn open_no_follow(path: &[u16], access: u32, budget: &Budget) -> Result<Handle, Error> {
-    const OP: &str = "CreateFileW";
-    budget.check(OP)?;
-    open_with(path, access, 0).map_err(|source| win32_error(OP, path, source))
+    budget.win32("CreateFileW", path, || open_with(path, access, 0))
 }
 
 /// Classifies the directory `path` above a source root in a shadow copy
@@ -149,9 +142,10 @@ fn tag_info(h: &Handle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
 pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot, Error> {
     let original = root.original();
     let drive = nul_terminated(&root.drive_root());
-    budget.check("GetDriveTypeW")?;
-    // SAFETY: NUL-terminated.
-    let kind = unsafe { GetDriveTypeW(drive.as_ptr()) };
+    let kind = budget.win32("GetDriveTypeW", &original, || {
+        // SAFETY: NUL-terminated.
+        Ok(unsafe { GetDriveTypeW(drive.as_ptr()) })
+    })?;
     if kind == DRIVE_REMOTE {
         return Err(Error::new(ErrorKind::NotLocal {
             root: to_path(&original),
@@ -181,11 +175,11 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
         Err(error) => return Err(error),
     };
     let (volume, rel) = split_volume_path(&final_path).ok_or_else(|| {
-        Error::new(ErrorKind::Win32 {
-            op: "GetFinalPathNameByHandleW",
-            path: Some(to_path(&original)),
-            source: io::Error::new(io::ErrorKind::InvalidData, "not a volume GUID path"),
-        })
+        win32_error(
+            FINAL_PATH_OP,
+            &original,
+            io::Error::new(io::ErrorKind::InvalidData, "not a volume GUID path"),
+        )
     })?;
     Ok(SourceRoot {
         original: root.clone(),
@@ -200,9 +194,7 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
 /// a root to be or to lie under. The root's own recall attribute is left to the walker, which
 /// judges the root from its own handle and can fail it alone.
 fn redirecting_tag(h: &Handle, path: &[u16], budget: &Budget) -> Result<Option<u32>, Error> {
-    const OP: &str = "GetFileInformationByHandleEx";
-    budget.check(OP)?;
-    let info = tag_info(h).map_err(|source| win32_error(OP, path, source))?;
+    let info = budget.win32("GetFileInformationByHandleEx", path, || tag_info(h))?;
     let tagged = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     Ok((tagged && !is_cloud_tag(info.ReparseTag)).then_some(info.ReparseTag))
 }
@@ -211,19 +203,22 @@ fn file_id(h: &Handle, path: &[u16], budget: &Budget) -> Result<[u8; 16], Error>
     const OP: &str = "GetFileInformationByHandleEx(FileIdInfo)";
     #[expect(clippy::cast_possible_truncation, reason = "a small fixed-size struct")]
     const SIZE: u32 = size_of::<FILE_ID_INFO>() as u32;
-    budget.check(OP)?;
-    let mut info = FILE_ID_INFO::default();
-    // SAFETY: buffer of the declared size for this information class.
-    let ok = unsafe { GetFileInformationByHandleEx(h.0, FileIdInfo, (&raw mut info).cast(), SIZE) };
-    if ok == 0 {
-        return Err(win32_err(OP, path));
-    }
+    let info = budget.win32(OP, path, || {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: buffer of the declared size for this information class.
+        let ok =
+            unsafe { GetFileInformationByHandleEx(h.0, FileIdInfo, (&raw mut info).cast(), SIZE) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    })?;
     if info.FileId.Identifier == [0; 16] {
-        return Err(Error::new(ErrorKind::Win32 {
-            op: OP,
-            path: Some(to_path(path)),
-            source: io::Error::new(io::ErrorKind::Unsupported, "filesystem returned no file ID"),
-        }));
+        return Err(win32_error(
+            OP,
+            path,
+            io::Error::new(io::ErrorKind::Unsupported, "filesystem returned no file ID"),
+        ));
     }
     Ok(info.FileId.Identifier)
 }
@@ -282,20 +277,20 @@ fn open_shadow_leaf<'a>(
     budget: &Budget,
     admit: impl Fn(&[u16], Ancestor) -> Result<(), Error>,
 ) -> Result<(Handle, Vec<u16>), Error> {
-    const OP: &str = "probing a shadow ancestor";
     let mut path = device.to_vec();
     if let Some(leaf) = components.next_back() {
         for component in components {
             push_component(&mut path, component);
-            budget.check(OP)?;
             let ancestor =
-                probe_ancestor(&path).map_err(|source| win32_error(OP, &path, source))?;
+                budget.win32("probing a shadow ancestor", &path, || probe_ancestor(&path))?;
             admit(&path, ancestor)?;
         }
         push_component(&mut path, leaf);
     }
     Ok((open_no_follow(&path, access, budget)?, path))
 }
+
+const FINAL_PATH_OP: &str = "GetFinalPathNameByHandleW";
 
 fn query_final_path(
     h: &Handle,
@@ -306,12 +301,14 @@ fn query_final_path(
     let mut capacity: u32 = 512;
     let mut buf = vec![0u16; capacity as usize];
     loop {
-        budget.check("GetFinalPathNameByHandleW")?;
-        // SAFETY: buffer length passed in characters.
-        let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), capacity, flags) };
-        if n == 0 {
-            return Err(win32_err("GetFinalPathNameByHandleW", original));
-        }
+        let n = budget.win32(FINAL_PATH_OP, original, || {
+            // SAFETY: buffer length passed in characters.
+            let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), capacity, flags) };
+            if n == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n)
+        })?;
         if n < capacity {
             buf.truncate(n as usize);
             return Ok(buf);
@@ -323,7 +320,7 @@ fn query_final_path(
 
 /// The live topology plus the requester's `IsVolumeSupported`.
 pub(crate) struct LiveTopology<'a> {
-    pub components: &'a IVssBackupComponents,
+    pub session: &'a Session<'a>,
     pub budget: &'a Budget,
 }
 
@@ -340,14 +337,14 @@ fn normalized_mount_folder(
     let handle = open_no_follow(&path, 0, budget)?;
     let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
     mount_folder_components(volume, &final_path).ok_or_else(|| {
-        Error::new(ErrorKind::Win32 {
-            op: "GetFinalPathNameByHandleW",
-            path: Some(to_path(&path)),
-            source: io::Error::new(
+        win32_error(
+            FINAL_PATH_OP,
+            &path,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "mount folder did not resolve to a directory path on its parent volume",
             ),
-        })
+        )
     })
 }
 
@@ -394,22 +391,6 @@ impl Topology for LiveTopology<'_> {
             located: Vec::new(),
             unlocated: Vec::new(),
         };
-        self.budget.check("FindFirstVolumeMountPointW")?;
-        let z = nul_terminated(volume);
-        let mut buf = vec![0u16; MOUNT_BUF as usize];
-        // SAFETY: NUL-terminated root, buffer length in characters.
-        let h = unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF) };
-        if h == INVALID_HANDLE_VALUE {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
-                return Ok(out);
-            }
-            return Err(Error::new(ErrorKind::Win32 {
-                op: "FindFirstVolumeMountPointW",
-                path: Some(to_path(volume)),
-                source: e,
-            }));
-        }
         struct Find(HANDLE);
         impl Drop for Find {
             fn drop(&mut self) {
@@ -417,7 +398,22 @@ impl Topology for LiveTopology<'_> {
                 let _ = unsafe { FindVolumeMountPointClose(self.0) };
             }
         }
-        let find = Find(h);
+        let z = nul_terminated(volume);
+        let mut buf = vec![0u16; MOUNT_BUF as usize];
+        let first = self
+            .budget
+            .win32("FindFirstVolumeMountPointW", volume, || {
+                // SAFETY: NUL-terminated root, buffer length in characters.
+                let h =
+                    unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF) };
+                if h == INVALID_HANDLE_VALUE {
+                    return end_of_mounts(io::Error::last_os_error()).map(|()| None);
+                }
+                Ok(Some(Find(h)))
+            })?;
+        let Some(find) = first else {
+            return Ok(out);
+        };
         loop {
             // SAFETY: the API wrote a NUL-terminated string into `buf`.
             let folder = unsafe { from_pwstr(buf.as_ptr()) };
@@ -437,25 +433,21 @@ impl Topology for LiveTopology<'_> {
                     });
                 }
             }
-            self.budget.check("FindNextVolumeMountPointW")?;
-            // SAFETY: as above.
-            let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };
-            if ok == 0 {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
-                    return Ok(out);
+            let more = self.budget.win32("FindNextVolumeMountPointW", volume, || {
+                // SAFETY: a live find handle, buffer length in characters.
+                let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };
+                if ok == 0 {
+                    return end_of_mounts(io::Error::last_os_error()).map(|()| false);
                 }
-                return Err(Error::new(ErrorKind::Win32 {
-                    op: "FindNextVolumeMountPointW",
-                    path: Some(to_path(volume)),
-                    source: e,
-                }));
+                Ok(true)
+            })?;
+            if !more {
+                return Ok(out);
             }
         }
     }
 
     fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Error> {
-        self.budget.check("GetVolumeNameForVolumeMountPointW")?;
         let mut full = volume.to_vec();
         full.extend_from_slice(folder);
         if full.last() != Some(&BACKSLASH) {
@@ -463,26 +455,32 @@ impl Topology for LiveTopology<'_> {
         }
         let z = nul_terminated(&full);
         let mut buf = vec![0u16; VOLUME_NAME_BUF as usize];
-        // SAFETY: NUL-terminated input; buffer length in characters.
-        let ok = unsafe {
-            GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), VOLUME_NAME_BUF)
-        };
-        if ok == 0 {
-            return Err(win32_err("GetVolumeNameForVolumeMountPointW", &full));
-        }
+        self.budget
+            .win32("GetVolumeNameForVolumeMountPointW", &full, || {
+                // SAFETY: NUL-terminated input; buffer length in characters.
+                let ok = unsafe {
+                    GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), VOLUME_NAME_BUF)
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })?;
         // SAFETY: NUL-terminated on success.
         Ok(unsafe { from_pwstr(buf.as_ptr()) })
     }
 
     fn is_supported(&mut self, volume: &[u16]) -> Result<bool, Error> {
-        let mut z = nul_terminated(volume);
-        let mut supported = BOOL(0);
-        // SAFETY: NUL-terminated volume name and writable out pointer.
-        self.budget.call("IsVolumeSupported", || unsafe {
-            self.components
-                .IsVolumeSupported(GUID::zeroed(), z.as_mut_ptr(), &raw mut supported)
-        })?;
-        Ok(supported.as_bool())
+        self.session.is_volume_supported(volume, self.budget)
+    }
+}
+
+/// Running out of mount folders is how the enumeration ends, not a failure.
+fn end_of_mounts(e: io::Error) -> io::Result<()> {
+    if e.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
+        Ok(())
+    } else {
+        Err(e)
     }
 }
 

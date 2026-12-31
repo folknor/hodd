@@ -33,6 +33,9 @@
 //! The requester API ([`SnapshotSet`]) and [`probe_ancestor`] exist only on Windows; paths,
 //! errors, options and the writer policy are portable.
 
+// Only tests may panic on a failed expectation.
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 mod error;
 mod hresult_names;
 pub mod path;

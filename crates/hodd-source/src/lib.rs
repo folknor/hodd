@@ -8,6 +8,9 @@
 //! Portable parts (excludes, roots, reparse buffer parsing, the walk itself) are tested on
 //! Linux; the `sys` module holds the per-OS file system calls.
 
+// Only tests may panic on a failed expectation.
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 mod attributes;
 #[cfg(any(windows, test))]
 mod descriptor;

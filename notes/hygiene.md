@@ -131,47 +131,6 @@ but the fake mirrors a format instead of producing it. Proposed: build a real
 exercises the real `from_error` mapping, which today only `writer_error_names_the_missing_writer`
 covers. (vss)
 
-## HYG-051 - VSS session state and COM security rest on call order
-
-`Session`'s `prepare_attempted` and `creation` are written inside `run_async` closures, after
-the outcome in `steps`, and by hand in `worker::complete`, which sets `creation = Failed` to
-mean "already deleted", overloading a state that elsewhere means "VSS said creation failed".
-`Session::components()` panics with `.expect("session already torn down")`. `com::SECURITY`
-caches the first `CoInitializeSecurity` result forever, grounded in "one VSS set per process",
-so a long-running mode would never retry and `HostManaged` then `LocalRequester` returns a
-result that never ran. Proposed: `Creation::Deleted` or an explicit teardown plan;
-`ManuallyDrop` or an inner type; `components()` returning `Option`; a security proof token
-from an init call in `main`. Enforce: `clippy::expect_used` in the workspace deny set (also
-catches the supervisor's). (vss, supervisor)
-
-The 2026-12-13 design hunt adds: `Session` tracks obligations with `components: Option<_>`,
-`prepare_attempted: bool` and `creation: Creation { NotAttempted, Unresolved, Succeeded, Failed
-}`; `teardown` derives "should I AbortBackup" from the bool and "should I DeleteSnapshots" from
-`creation`, and `delete_set` reads `creation == Succeeded` to decide whether
-`VSS_E_OBJECT_NOT_FOUND` is acceptable, so overloading `creation` is exactly how a later change
-makes `delete_set`'s not-found leniency or teardown's skip wrong. Two independent flags plus an
-Option allow combinations no sequence produces (for example `creation = Succeeded` with
-`prepare_attempted = false`), in the code deciding whether shadow copies leak on the server, which
-is only clippy-checked. Proposed: model obligations, not history, `Obligations { abort: bool,
-delete: Delete { None, Owed { verify_absence: bool } } }`, or a typestate (`Started`, `Prepared`,
-`Created`, `Finished`) where each transition consumes the previous state and each state's `Drop`
-does the right cleanup; `complete` transitions to `Finished` rather than lying about creation; the
-pure state machine can be portable and unit-tested on Linux against a fake `IVssBackupComponents`
-trait (the requester-sequence entry in `design.md`), as `plan` is tested against `FakeTopology`.
-Reach: `worker.rs`, `requester.rs`. On `security()`'s process-wide `OnceLock` caching the first
-`CoInitializeSecurity` result including a failure: if a second set per process ever appears (say a
-supervisor-level retry), the cached failure is replayed; moving the call into hodd's `main` (hodd
-is the COM host) makes the invariant structural and removes `ComSecurity`. (vss)
-
-## HYG-049 - VSS HRESULT names and checkpoint lint rules
-
-Requester calls now go through one `Budget::call` helper, access denied is classified at the
-call, and the generator selects `VSS_E_NESTED_VOLUME_LIMIT` from one export list. What remains:
-the proposed textlint rules (`budget.check(` outside `com.rs`, VSS hex literals outside generated
-files) are not in `brokkr.toml`, and the generator still scrapes its own formatted Rust output
-instead of reading Win32 metadata (that needs `windows-metadata` as a direct dependency).
-(vss)
-
 ## HYG-044 - Stale-temp cleanup still depends on openat2 and exclusive Windows ancestors
 
 Cleanup now warns when it cannot pin its directories and works through directory descriptors on

@@ -298,6 +298,20 @@ pattern = '\blink!\s*\('
 require_live_paths = true
 message = "generate only VSS and COM entry points; take plain Win32 calls from windows-sys"
 
+# A code spelled by hand can be mistyped and hides that the generated table lacks its name.
+# Tests spell values independently of that table.
+[[textlint]]
+name = "vss-hresult-owner"
+paths = ["crates/**/*.rs", "tools/**/*.rs"]
+exclude = ["crates/hodd-vss/src/win/sys/bindings.rs", "crates/hodd-vss/src/hresult_names.rs"]
+# The bound of VSS's error range, which also holds codes without a name.
+except = ['^\s*const VSS_ERROR_START: u32 = 0x8004_2300;$']
+pattern = '(?i)\b0x_*8_*0_*0_*4_*2_*[34](?:_*[0-9a-f]){2}(?:_*[iu](?:32|64|128|size))?\b'
+region = "code"
+test_code = "skip"
+require_live_paths = true
+message = "use the generated VSS_E_ constant; add a missing one to vss_bindgen::FILTERS, or to PORTABLE for code outside win/"
+
 # Production millisecond intervals need names. Test code can use literal timings.
 # Keep the constructor on the declaration line so textlint can see the owner.
 [[textlint]]

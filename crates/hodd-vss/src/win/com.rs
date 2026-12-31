@@ -1,11 +1,14 @@
 //! COM apartment guard, process-wide security, and waiting on `IVssAsync`.
 
+use std::io;
+use std::marker::PhantomData;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_core::HRESULT;
 
 use super::sys::*;
+use super::volume::win32_error;
 use crate::error::{Error, ErrorKind, HResult};
 use crate::types::CancelResult;
 
@@ -28,17 +31,21 @@ pub(crate) fn check(op: &'static str, hr: HRESULT) -> Result<(), Error> {
     }
 }
 
-/// Balances a successful `CoInitializeEx` (`S_OK` or `S_FALSE`). Must be dropped after every
-/// interface on this thread is released.
-pub(crate) struct ComGuard(());
+/// COM initialized on this thread, with the process security set. Balances a successful
+/// `CoInitializeEx` (`S_OK` or `S_FALSE`), so it must stay on its thread, and every interface
+/// must be released before it drops: whatever owns an interface borrows the guard.
+pub(crate) struct ComGuard(PhantomData<*const ()>);
 
 impl ComGuard {
-    pub fn init() -> Result<Self, Error> {
+    /// Also returns a warning when the process had already fixed a security policy.
+    pub fn init() -> Result<(Self, Option<String>), Error> {
         // SAFETY: plain FFI call on this thread; reserved pointer must be null.
         let hr =
             unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED.cast_unsigned()) };
         if hr == S_OK || hr == S_FALSE {
-            Ok(ComGuard(()))
+            let guard = ComGuard(PhantomData);
+            let warning = security()?;
+            Ok((guard, warning))
         } else {
             // RPC_E_CHANGED_MODE cannot happen on our fresh thread; any failure is an error.
             Err(com_err("CoInitializeEx", hr))
@@ -53,12 +60,16 @@ impl Drop for ComGuard {
     }
 }
 
-// hodd's command path creates one VSS set per process, so a failed first result is not
-// retried during that run. Keep the process-wide initialization result shared by callers.
+// COM accepts one security policy per process, and a call after a successful one returns
+// RPC_E_TOO_LATE, so the first result has to be kept. That covers a failure too, which is then
+// final for every later worker: hodd starts one VSS worker per process, whose create attempts
+// share this result, and what COM answers after a failed first call has not been checked on
+// Windows. The call is made here and not at process start because it needs an initialized
+// apartment, which commands without VSS have no use for.
 static SECURITY: OnceLock<i32> = OnceLock::new();
 
 /// Initializes process-wide COM security for the local requester once.
-pub(crate) fn security() -> Result<Option<String>, Error> {
+fn security() -> Result<Option<String>, Error> {
     let hr = HRESULT(*SECURITY.get_or_init(|| {
         // SAFETY: all pointer arguments are null/None as documented; -1 lets COM
         // choose authentication services.
@@ -91,8 +102,10 @@ pub(crate) fn security() -> Result<Option<String>, Error> {
 }
 
 /// A shared soft time budget with a per-operation limit. It gates entry into synchronous
-/// calls at explicit checkpoints and sizes async waits. Synchronous COM calls, cancellation
-/// and teardown can overrun it. A hard cutoff requires a process boundary.
+/// calls and sizes async waits. The checkpoint is private, so a call outside this module takes
+/// it through [`call`](Self::call) or [`win32`](Self::win32), under the name its error
+/// carries. Synchronous COM calls, cancellation and teardown can overrun the budget. A hard
+/// cutoff requires a process boundary.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Budget {
     started: Instant,
@@ -123,7 +136,7 @@ impl Budget {
     }
 
     /// Fix the deadline before issuing the initiating call.
-    pub fn phase_deadline(&self, op: &'static str) -> Result<Instant, Error> {
+    fn phase_deadline(&self, op: &'static str) -> Result<Instant, Error> {
         let now = Instant::now();
         let remaining = self.total.saturating_sub(now.duration_since(self.started));
         let limit = remaining.min(self.phase);
@@ -138,7 +151,23 @@ impl Budget {
         check(op, invoke())
     }
 
-    pub fn check(&self, op: &'static str) -> Result<(), Error> {
+    /// The same for calls that report through the thread's last error. `invoke` reads it.
+    pub fn win32<T>(
+        &self,
+        op: &'static str,
+        path: &[u16],
+        invoke: impl FnOnce() -> io::Result<T>,
+    ) -> Result<T, Error> {
+        self.check(op)?;
+        invoke().map_err(|source| win32_error(op, path, source))
+    }
+
+    /// The last budgeted checkpoint of a create. It guards no call.
+    pub fn finish_create(&self) -> Result<(), Error> {
+        self.check("FinishCreate")
+    }
+
+    fn check(&self, op: &'static str) -> Result<(), Error> {
         if self.remaining().is_zero() {
             return Err(Error::new(ErrorKind::Timeout { op, cancel: None }));
         }

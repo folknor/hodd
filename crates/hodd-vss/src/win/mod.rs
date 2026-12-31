@@ -2,6 +2,7 @@
 
 mod com;
 mod requester;
+mod session;
 mod status;
 mod sys;
 mod volume;
@@ -352,8 +353,9 @@ mod tests {
 
     use windows_core::GUID;
 
-    use super::com::{ComGuard, check, hres, security};
-    use super::sys::{VSS_CTX_ALL, VSS_E_OBJECT_NOT_FOUND};
+    use super::com::{ComGuard, hres};
+    use super::session::Session;
+    use super::sys::VSS_E_OBJECT_NOT_FOUND;
     use crate::writer::{OtherWriters, WriterPolicy};
 
     /// Dropping the handle leaves no snapshot behind once the worker is done. A second
@@ -367,12 +369,9 @@ mod tests {
             required: Vec::new(),
             others: OtherWriters::Warn,
         });
-        let _com = ComGuard::init()?;
-        security()?;
-        let observer =
-            requester::new_components(&Budget::until(Instant::now() + Duration::from_secs(60)))?;
-        // SAFETY: a live requester on this thread.
-        check("SetContext", unsafe { observer.SetContext(VSS_CTX_ALL) })?;
+        let (com, _) = ComGuard::init()?;
+        let budget = Budget::until(Instant::now() + Duration::from_secs(60));
+        let observer = Session::observer(&com, &budget)?;
 
         let (creating, worker) = SnapshotSet::start_inner(&[root], &opts, None, None)?;
         let set = creating.wait_to_end()?;
@@ -386,7 +385,7 @@ mod tests {
             .collect();
         let visible = ids
             .iter()
-            .try_for_each(|&id| requester::snapshot_properties(&observer, id, None).map(drop));
+            .try_for_each(|&id| observer.snapshot_properties(id, None).map(drop));
 
         // Join before judging `visible`, so no teardown runs into the next test.
         drop(set);
@@ -394,7 +393,8 @@ mod tests {
         assert!(!ids.is_empty());
         visible?;
         for id in ids {
-            let error = requester::snapshot_properties(&observer, id, None)
+            let error = observer
+                .snapshot_properties(id, None)
                 .expect_err("the snapshot must be gone");
             assert!(
                 matches!(
